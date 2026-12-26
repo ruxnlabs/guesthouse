@@ -6,8 +6,9 @@
 //! The same file holds the other end, `Connection`, which the app uses.
 
 use crate::agent::Agent;
+use crate::file_lock::FileLock;
 use guesthouse_basics::capped_line::read_capped_line;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -73,6 +74,7 @@ pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
             }
         }
         agent.check_for_wake();
+        agent.adopt_external();
         if !agent.is_idle() {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= IDLE_LIMIT {
@@ -88,7 +90,7 @@ const SOCKET_MODE: u32 = 0o600;
 const FOLDER_MODE: u32 = 0o700;
 
 /// Prepare the folder before opening the lock, including on the first launch.
-fn listen(path: &Path) -> Result<(UnixListener, File), ServeError> {
+fn listen(path: &Path) -> Result<(UnixListener, FileLock), ServeError> {
     if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
         fs::create_dir_all(folder)?;
         fs::set_permissions(folder, fs::Permissions::from_mode(FOLDER_MODE))?;
@@ -124,7 +126,7 @@ fn peer_is_this_user(stream: &UnixStream) -> bool {
     found && uid == unsafe { libc::geteuid() }
 }
 
-fn lock_file(path: &Path) -> Result<File, ServeError> {
+fn lock_file(path: &Path) -> Result<FileLock, ServeError> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -136,17 +138,11 @@ fn lock_file(path: &Path) -> Result<File, ServeError> {
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(io::Error::other("expected a regular agent lock file with one name").into());
     }
-    // SAFETY: flock on a descriptor we own; the lock goes when the file is closed.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return Err(if error.kind() == io::ErrorKind::WouldBlock {
-            ServeError::AlreadyRunning
-        } else {
-            error.into()
-        });
-    }
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
+    let lock = FileLock::try_lock(file).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock { ServeError::AlreadyRunning } else { error.into() }
+    })?;
+    lock.file().set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(lock)
 }
 
 /// The longest response or event read by a socket client.

@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host-to-guest input routing for `MachineControlTarget` (`send_key` and `send_input`):
-//! injects directly into `<run_dir>/kosm-input.shm` (under advisory `flock` + direct MSI-X 4)
-//! once the guest Kosm-Input driver is active, and falls back to PL011 serial RX injection
+//! injects directly into `<run_dir>/guesthouse-input.shm` (under advisory `flock` + direct MSI-X 4)
+//! once the guest Guesthouse-Input driver is active, and falls back to PL011 serial RX injection
 //! during pre-OS UEFI boot.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use guesthouse_kosm_bus_proto::KosmInputEvent;
+use guesthouse_bus_proto::GhInputEvent;
 
 use crate::arch::x86_64::Com1Serial;
 use crate::control::held::InputOrder;
 use crate::control::qcode_to_evdev;
 use crate::devices::pl011::{Pl011, uefi_evdev_to_bytes, uefi_qcode_to_bytes};
-use crate::pci::{KosmBusPci, XhciPci};
+use crate::pci::{GuesthouseBusPci, XhciPci};
 use crate::traits::VmmInputEvent;
 
-const KOSM_INPUT_FLAG_SYNC: u8 = 1 << 0;
-const KOSM_INPUT_POINTER_TABLET: u32 = 0;
-const KOSM_INPUT_POINTER_MOUSE: u32 = 1;
+const GH_INPUT_FLAG_SYNC: u8 = 1 << 0;
+const GH_INPUT_POINTER_TABLET: u32 = 0;
+const GH_INPUT_POINTER_MOUSE: u32 = 1;
 
-const KOSM_INPUT_KIND_KEY: u8 = 1;
-const KOSM_INPUT_KIND_BTN: u8 = 2;
-const KOSM_INPUT_KIND_REL: u8 = 3;
-const KOSM_INPUT_KIND_ABS: u8 = 4;
-const KOSM_INPUT_KIND_WHEEL: u8 = 5;
-const KOSM_INPUT_KIND_POINTER_TARGET: u8 = 6;
-const KOSM_INPUT_KIND_SYNC: u8 = 7;
+const GH_INPUT_KIND_KEY: u8 = 1;
+const GH_INPUT_KIND_BTN: u8 = 2;
+const GH_INPUT_KIND_REL: u8 = 3;
+const GH_INPUT_KIND_ABS: u8 = 4;
+const GH_INPUT_KIND_WHEEL: u8 = 5;
+const GH_INPUT_KIND_POINTER_TARGET: u8 = 6;
+const GH_INPUT_KIND_SYNC: u8 = 7;
 
 enum SerialRxFallback {
     #[cfg_attr(not(any(test, all(target_os = "macos", target_arch = "aarch64"))), allow(dead_code))]
@@ -44,10 +44,10 @@ impl SerialRxFallback {
     }
 }
 
-/// Routes `vmm.sock` `send_key` / `send_input` calls to Kosm-Input BAR 4 SHM, xHCI USB HID,
+/// Routes `vmm.sock` `send_key` / `send_input` calls to Guesthouse-Input BAR 4 SHM, xHCI USB HID,
 /// or serial console RX (PL011 on ARM64, COM1 on x86_64).
 pub(crate) struct MachineInputRouter {
-    kosm_bus: Option<Arc<KosmBusPci>>,
+    guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     xhci: Option<Arc<XhciPci>>,
     serial: SerialRxFallback,
     xhci_had_input: AtomicBool,
@@ -57,34 +57,34 @@ pub(crate) struct MachineInputRouter {
 
 impl MachineInputRouter {
     #[cfg(test)]
-    pub(crate) fn new(kosm_bus: Option<Arc<KosmBusPci>>, pl011: Arc<Pl011>) -> Self {
-        Self::with_serial(kosm_bus, None, SerialRxFallback::Pl011(pl011))
+    pub(crate) fn new(guesthouse_bus: Option<Arc<GuesthouseBusPci>>, pl011: Arc<Pl011>) -> Self {
+        Self::with_serial(guesthouse_bus, None, SerialRxFallback::Pl011(pl011))
     }
 
     #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) fn with_xhci(
-        kosm_bus: Option<Arc<KosmBusPci>>,
+        guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
         xhci: Option<Arc<XhciPci>>,
         pl011: Arc<Pl011>,
     ) -> Self {
-        Self::with_serial(kosm_bus, xhci, SerialRxFallback::Pl011(pl011))
+        Self::with_serial(guesthouse_bus, xhci, SerialRxFallback::Pl011(pl011))
     }
 
     #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn with_com1(
-        kosm_bus: Option<Arc<KosmBusPci>>,
+        guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
         xhci: Option<Arc<XhciPci>>,
         com1: Arc<Com1Serial>,
     ) -> Self {
-        Self::with_serial(kosm_bus, xhci, SerialRxFallback::Com1(com1))
+        Self::with_serial(guesthouse_bus, xhci, SerialRxFallback::Com1(com1))
     }
 
     fn with_serial(
-        kosm_bus: Option<Arc<KosmBusPci>>,
+        guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
         xhci: Option<Arc<XhciPci>>,
         serial: SerialRxFallback,
     ) -> Self {
-        Self { kosm_bus, xhci, serial, xhci_had_input: AtomicBool::new(false), order: Arc::default() }
+        Self { guesthouse_bus, xhci, serial, xhci_had_input: AtomicBool::new(false), order: Arc::default() }
     }
 
     fn release_xhci_if_used(&self) {
@@ -98,22 +98,22 @@ impl MachineInputRouter {
     pub(crate) fn send_key(&self, qcode: &str) -> Result<(), String> {
         let evdev = qcode_to_evdev(qcode).ok_or_else(|| format!("unknown qcode '{qcode}'"))?;
 
-        if let Some(ref kb) = self.kosm_bus
+        if let Some(ref kb) = self.guesthouse_bus
             && kb.host().input_guest_ready()
         {
             self.release_xhci_if_used();
             let batch = [
-                KosmInputEvent {
-                    kind: KOSM_INPUT_KIND_KEY,
-                    flags: KOSM_INPUT_FLAG_SYNC,
+                GhInputEvent {
+                    kind: GH_INPUT_KIND_KEY,
+                    flags: GH_INPUT_FLAG_SYNC,
                     pad: 0,
                     code: u32::from(evdev),
                     value: 1,
                     seq_or_ts: 0,
                 },
-                KosmInputEvent {
-                    kind: KOSM_INPUT_KIND_KEY,
-                    flags: KOSM_INPUT_FLAG_SYNC,
+                GhInputEvent {
+                    kind: GH_INPUT_KIND_KEY,
+                    flags: GH_INPUT_FLAG_SYNC,
                     pad: 0,
                     code: u32::from(evdev),
                     value: 0,
@@ -131,7 +131,7 @@ impl MachineInputRouter {
             return xhci.inject_key(evdev);
         }
 
-        // Pre-OS UEFI boot (or USB/Kosm-Input absent): route common boot/ASCII keys to serial RX.
+        // Pre-OS UEFI boot (or USB/Guesthouse-Input absent): route common boot/ASCII keys to serial RX.
         if let Some(bytes) = uefi_qcode_to_bytes(qcode) {
             self.serial.inject_rx(bytes);
         }
@@ -149,20 +149,24 @@ impl MachineInputRouter {
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn has_relative_mouse(&self) -> bool {
-        let kosm = self.kosm_bus.as_ref().is_some_and(|kb| kb.host().input_guest_ready());
-        kosm || self.xhci.as_ref().is_some_and(|xhci| xhci.has_relative_mouse())
+        let bus = self.guesthouse_bus.as_ref().is_some_and(|kb| kb.host().input_guest_ready());
+        bus || self.xhci.as_ref().is_some_and(|xhci| xhci.has_relative_mouse())
     }
 
     /// Whom buttons and the wheel go to until the pointer next moves the other way.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn select_pointer(&self, relative: bool) -> Result<(), String> {
-        if let Some(ref kb) = self.kosm_bus
+        if let Some(ref kb) = self.guesthouse_bus
             && kb.host().input_guest_ready()
         {
-            let target = if relative { KOSM_INPUT_POINTER_MOUSE } else { KOSM_INPUT_POINTER_TABLET };
-            let event = |kind, code| KosmInputEvent { kind, flags: 0, pad: 0, code, value: 0, seq_or_ts: 0 };
-            let batch = [event(KOSM_INPUT_KIND_POINTER_TARGET, target), event(KOSM_INPUT_KIND_SYNC, 0)];
-            return kb.host().push_input_batch(&batch).map(drop).map_err(|e| format!("kosm-input: {e}"));
+            let target = if relative { GH_INPUT_POINTER_MOUSE } else { GH_INPUT_POINTER_TABLET };
+            let event = |kind, code| GhInputEvent { kind, flags: 0, pad: 0, code, value: 0, seq_or_ts: 0 };
+            let batch = [event(GH_INPUT_KIND_POINTER_TARGET, target), event(GH_INPUT_KIND_SYNC, 0)];
+            return kb
+                .host()
+                .push_input_batch(&batch)
+                .map(drop)
+                .map_err(|e| format!("guesthouse-input: {e}"));
         }
         if let Some(ref xhci) = self.xhci {
             xhci.select_pointer(relative);
@@ -175,13 +179,13 @@ impl MachineInputRouter {
             return Ok(());
         }
 
-        if let Some(ref kb) = self.kosm_bus
+        if let Some(ref kb) = self.guesthouse_bus
             && kb.host().has_input_service()
         {
             if kb.host().input_guest_ready() {
                 self.release_xhci_if_used();
-                let kosm_events = translate_to_kosm_events(events, kb.host().input_active_pointer());
-                return push_whole(kb, &kosm_events);
+                let bus_events = translate_to_bus_events(events, kb.host().input_active_pointer());
+                return push_whole(kb, &bus_events);
             }
 
             // Pre-OS UEFI / WinPE: prefer xHCI USB HID keyboard/tablet when configured.
@@ -190,7 +194,7 @@ impl MachineInputRouter {
             }
 
             // Pre-OS UEFI boot: deliver key-down events to serial RX without leaving stale events
-            // queued in `kosm-input.shm` for the OS to replay later.
+            // queued in `guesthouse-input.shm` for the OS to replay later.
             for &ev in events {
                 if let VmmInputEvent::Key { code, down: true } = ev
                     && let Some(bytes) = uefi_evdev_to_bytes(code)
@@ -205,7 +209,7 @@ impl MachineInputRouter {
             return Ok(());
         }
 
-        // No Kosm-Input service attached: support key-only serial injection, reject pointer ops. To let go what
+        // No Guesthouse-Input service attached: support key-only serial injection, reject pointer ops. To let go what
         // could never be pressed is no error, or it would be tried again for good.
         let mut saw_non_key = false;
         for &ev in events {
@@ -221,41 +225,41 @@ impl MachineInputRouter {
                 _ => saw_non_key = true,
             }
         }
-        if saw_non_key { Err("kosm-bus input service is not attached".to_string()) } else { Ok(()) }
+        if saw_non_key { Err("guesthouse-bus input service is not attached".to_string()) } else { Ok(()) }
     }
 }
 
 /// All of it or an error: a caller that is refused sends the whole batch again, or takes none of its
 /// keys for held.
-fn push_whole(kb: &KosmBusPci, events: &[KosmInputEvent]) -> Result<(), String> {
+fn push_whole(kb: &GuesthouseBusPci, events: &[GhInputEvent]) -> Result<(), String> {
     match kb.host().push_whole_input(events) {
         Ok(true) => Ok(()),
-        Ok(false) => Err("kosm-input ring is full".to_string()),
-        Err(e) => Err(format!("kosm-input push failed: {e}")),
+        Ok(false) => Err("guesthouse-input ring is full".to_string()),
+        Err(e) => Err(format!("guesthouse-input push failed: {e}")),
     }
 }
 
-fn translate_to_kosm_events(events: &[VmmInputEvent], active_pointer: u32) -> Vec<KosmInputEvent> {
+fn translate_to_bus_events(events: &[VmmInputEvent], active_pointer: u32) -> Vec<GhInputEvent> {
     let has_abs = events.iter().any(|e| matches!(e, VmmInputEvent::Abs { .. }));
     let has_rel = events.iter().any(|e| matches!(e, VmmInputEvent::Rel { .. }));
     let needs_trailing_sync = !matches!(events.last(), Some(VmmInputEvent::Sync));
 
     let mut out = Vec::with_capacity(events.len() + 2);
-    if has_abs && !has_rel && active_pointer != KOSM_INPUT_POINTER_TABLET {
-        out.push(KosmInputEvent {
-            kind: KOSM_INPUT_KIND_POINTER_TARGET,
+    if has_abs && !has_rel && active_pointer != GH_INPUT_POINTER_TABLET {
+        out.push(GhInputEvent {
+            kind: GH_INPUT_KIND_POINTER_TARGET,
             flags: 0,
             pad: 0,
-            code: KOSM_INPUT_POINTER_TABLET,
+            code: GH_INPUT_POINTER_TABLET,
             value: 0,
             seq_or_ts: 0,
         });
-    } else if has_rel && !has_abs && active_pointer != KOSM_INPUT_POINTER_MOUSE {
-        out.push(KosmInputEvent {
-            kind: KOSM_INPUT_KIND_POINTER_TARGET,
+    } else if has_rel && !has_abs && active_pointer != GH_INPUT_POINTER_MOUSE {
+        out.push(GhInputEvent {
+            kind: GH_INPUT_KIND_POINTER_TARGET,
             flags: 0,
             pad: 0,
-            code: KOSM_INPUT_POINTER_MOUSE,
+            code: GH_INPUT_POINTER_MOUSE,
             value: 0,
             seq_or_ts: 0,
         });
@@ -265,61 +269,46 @@ fn translate_to_kosm_events(events: &[VmmInputEvent], active_pointer: u32) -> Ve
         let raw = match ev {
             // Windows' driver reports what is held at a sync, so a key pressed and let go before the next
             // one would never have been pressed. Each change is a report of its own, as with QEMU.
-            VmmInputEvent::Key { code, down } => KosmInputEvent {
-                kind: KOSM_INPUT_KIND_KEY,
-                flags: KOSM_INPUT_FLAG_SYNC,
+            VmmInputEvent::Key { code, down } => GhInputEvent {
+                kind: GH_INPUT_KIND_KEY,
+                flags: GH_INPUT_FLAG_SYNC,
                 pad: 0,
                 code: u32::from(code),
                 value: i32::from(down),
                 seq_or_ts: 0,
             },
-            VmmInputEvent::Button { code, down } => KosmInputEvent {
-                kind: KOSM_INPUT_KIND_BTN,
-                flags: KOSM_INPUT_FLAG_SYNC,
+            VmmInputEvent::Button { code, down } => GhInputEvent {
+                kind: GH_INPUT_KIND_BTN,
+                flags: GH_INPUT_FLAG_SYNC,
                 pad: 0,
                 code,
                 value: i32::from(down),
                 seq_or_ts: 0,
             },
-            VmmInputEvent::Rel { axis, value } => KosmInputEvent {
-                kind: KOSM_INPUT_KIND_REL,
-                flags: 0,
-                pad: 0,
-                code: axis,
-                value,
-                seq_or_ts: 0,
-            },
-            VmmInputEvent::Abs { axis, value } => KosmInputEvent {
-                kind: KOSM_INPUT_KIND_ABS,
+            VmmInputEvent::Rel { axis, value } => {
+                GhInputEvent { kind: GH_INPUT_KIND_REL, flags: 0, pad: 0, code: axis, value, seq_or_ts: 0 }
+            }
+            VmmInputEvent::Abs { axis, value } => GhInputEvent {
+                kind: GH_INPUT_KIND_ABS,
                 flags: 0,
                 pad: 0,
                 code: axis,
                 value: value.clamp(0, 32767),
                 seq_or_ts: 0,
             },
-            VmmInputEvent::Wheel { axis, value } => KosmInputEvent {
-                kind: KOSM_INPUT_KIND_WHEEL,
-                flags: 0,
-                pad: 0,
-                code: axis,
-                value,
-                seq_or_ts: 0,
-            },
-            VmmInputEvent::Sync => KosmInputEvent {
-                kind: KOSM_INPUT_KIND_SYNC,
-                flags: 0,
-                pad: 0,
-                code: 0,
-                value: 0,
-                seq_or_ts: 0,
-            },
+            VmmInputEvent::Wheel { axis, value } => {
+                GhInputEvent { kind: GH_INPUT_KIND_WHEEL, flags: 0, pad: 0, code: axis, value, seq_or_ts: 0 }
+            }
+            VmmInputEvent::Sync => {
+                GhInputEvent { kind: GH_INPUT_KIND_SYNC, flags: 0, pad: 0, code: 0, value: 0, seq_or_ts: 0 }
+            }
         };
         out.push(raw);
     }
 
     if needs_trailing_sync {
-        out.push(KosmInputEvent {
-            kind: KOSM_INPUT_KIND_SYNC,
+        out.push(GhInputEvent {
+            kind: GH_INPUT_KIND_SYNC,
             flags: 0,
             pad: 0,
             code: 0,
@@ -338,13 +327,13 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom};
 
     #[cfg(unix)]
-    use guesthouse_kosm_bus_proto::{
-        KOSM_BUS_BAR4_INPUT_SIZE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_SLICE_CAPACITY, KOSM_IRQ_ARMED, KosmRingHdr,
+    use guesthouse_bus_proto::{
+        GH_BUS_BAR4_INPUT_SIZE, GH_INPUT_SHM_FILE, GH_INPUT_SLICE_CAPACITY, GH_IRQ_ARMED, GhRingHdr,
     };
     #[cfg(target_os = "macos")]
-    use guesthouse_kosm_bus_proto::{
-        KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_MSIX_TABLE_OFFSET, KOSM_INPUT_SLICE_DESC_OFFSET,
-        KOSM_INPUT_SLICE_ENTRY_SIZE, KOSM_IRQ_FIRED,
+    use guesthouse_bus_proto::{
+        GH_BUS_MSIX_INPUT_BASE, GH_BUS_MSIX_TABLE_OFFSET, GH_INPUT_SLICE_DESC_OFFSET,
+        GH_INPUT_SLICE_ENTRY_SIZE, GH_IRQ_FIRED,
     };
 
     use super::*;
@@ -362,7 +351,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     use crate::pci::ecam::PciEcamDevice;
     #[cfg(unix)]
-    use crate::pci::parse_kosm_bus_services;
+    use crate::pci::parse_guesthouse_bus_services;
     use crate::pci::xhci::tests::with_a_keyboard;
     use crate::traits::MmioDevice;
 
@@ -383,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn send_key_routes_to_pl011_when_no_kosm_input_is_attached() {
+    fn send_key_routes_to_pl011_when_no_bus_input_is_attached() {
         let irq = Arc::new(FakeIrqSink::new());
         let pl011 = Arc::new(Pl011::with_writer(irq.clone(), None));
         let router = MachineInputRouter::new(None, pl011.clone());
@@ -395,13 +384,13 @@ mod tests {
         assert_eq!(read_pl011_rx(&pl011, 5), b" \r\x1b[A");
         assert!(router.send_key("no_such_key").is_err());
 
-        // Verify Kosm event translation logic cross-platform.
-        let translated = translate_to_kosm_events(
+        // Verify Guesthouse-Bus event translation logic cross-platform.
+        let translated = translate_to_bus_events(
             &[VmmInputEvent::Abs { axis: 0, value: 16384 }, VmmInputEvent::Button { code: 0, down: true }],
-            KOSM_INPUT_POINTER_MOUSE,
+            GH_INPUT_POINTER_MOUSE,
         );
         assert!(translated.len() >= 4);
-        assert_eq!(translated.last().unwrap().kind, KOSM_INPUT_KIND_SYNC);
+        assert_eq!(translated.last().unwrap().kind, GH_INPUT_KIND_SYNC);
     }
 
     #[test]
@@ -412,21 +401,21 @@ mod tests {
             VmmInputEvent::Button { code: 0, down: true },
             VmmInputEvent::Button { code: 0, down: false },
         ];
-        let sent = translate_to_kosm_events(&batch, KOSM_INPUT_POINTER_MOUSE);
-        let reports: Vec<_> = sent.iter().filter(|e| e.flags == KOSM_INPUT_FLAG_SYNC).collect();
+        let sent = translate_to_bus_events(&batch, GH_INPUT_POINTER_MOUSE);
+        let reports: Vec<_> = sent.iter().filter(|e| e.flags == GH_INPUT_FLAG_SYNC).collect();
         assert_eq!(reports.iter().map(|e| e.value).collect::<Vec<_>>(), [1, 0, 1, 0]);
 
         // The two axes of one move stay one report.
-        let sent = translate_to_kosm_events(
+        let sent = translate_to_bus_events(
             &[VmmInputEvent::Rel { axis: 0, value: 4 }, VmmInputEvent::Rel { axis: 1, value: 2 }],
-            KOSM_INPUT_POINTER_MOUSE,
+            GH_INPUT_POINTER_MOUSE,
         );
         assert!(sent.iter().all(|e| e.flags == 0), "{sent:?}");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn send_key_and_send_input_use_pl011_pre_os_then_kosm_input_once_guest_ready() {
+    fn send_key_and_send_input_use_pl011_pre_os_then_bus_input_once_guest_ready() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let irq = Arc::new(FakeIrqSink::new());
         let stage2 = Arc::new(FakeStage2Mapper::new());
@@ -434,10 +423,10 @@ mod tests {
         let bdf = PciBdf::new(0, 0x10, 1);
 
         let kb = Arc::new(
-            KosmBusPci::create(
+            GuesthouseBusPci::create(
                 bdf,
                 dir.path().to_path_buf(),
-                parse_kosm_bus_services("input").unwrap(),
+                parse_guesthouse_bus_services("input").unwrap(),
                 irq.clone(),
                 stage2.clone(),
                 Arc::new(|| 0),
@@ -449,13 +438,13 @@ mod tests {
         let ecam = bus.ecam_device();
         let mmio32 = bus.mmio32_device();
 
-        // Enable MEMORY decoding + MSI-X vector 4 (Kosm-Input).
+        // Enable MEMORY decoding + MSI-X vector 4 (Guesthouse-Input).
         ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
         let bar0_rel = bus.mapped_bar_ipa(bdf, 0).unwrap() - PCIE_MMIO32_BASE;
         let vec4_off =
-            bar0_rel + u64::from(KOSM_BUS_MSIX_TABLE_OFFSET) + u64::from(KOSM_BUS_MSIX_INPUT_BASE) * 16;
+            bar0_rel + u64::from(GH_BUS_MSIX_TABLE_OFFSET) + u64::from(GH_BUS_MSIX_INPUT_BASE) * 16;
         mmio32.write(vec4_off, 8, GICM_DOORBELL_IPA);
-        mmio32.write(vec4_off + 8, 4, u64::from(MSI_INTID_BASE + u32::from(KOSM_BUS_MSIX_INPUT_BASE)));
+        mmio32.write(vec4_off + 8, 4, u64::from(MSI_INTID_BASE + u32::from(GH_BUS_MSIX_INPUT_BASE)));
         mmio32.write(vec4_off + 12, 4, 0);
         ecam.write(PciEcamDevice::encode_offset(bdf, 0x42), 2, 1 << 15);
 
@@ -468,20 +457,20 @@ mod tests {
         router.send_key("up").unwrap();
         assert_eq!(pl011.rx_pending(), 5);
         assert_eq!(read_pl011_rx(&pl011, 5), b" \r\x1b[A");
-        assert!(irq.take_events().is_empty(), "pre-OS send_key must not fire Kosm-Input MSI-X");
+        assert!(irq.take_events().is_empty(), "pre-OS send_key must not fire Guesthouse-Input MSI-X");
 
         // Unknown qcode is rejected cleanly.
         assert!(router.send_key("no_such_key").is_err());
 
-        // 2. Simulate guest `kosm_input` driver arming `irq_state = KOSM_IRQ_ARMED`.
-        let shm_path = dir.path().join(KOSM_INPUT_SHM_FILE);
+        // 2. Simulate guest `guesthouse_input` driver arming `irq_state = GH_IRQ_ARMED`.
+        let shm_path = dir.path().join(GH_INPUT_SHM_FILE);
         let shm_file = OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
         use std::os::fd::AsRawFd;
-        // SAFETY: mapping existing 64 KiB `kosm-input.shm` created by `KosmBusPci`.
+        // SAFETY: mapping existing 64 KiB `guesthouse-input.shm` created by `GuesthouseBusPci`.
         let mapped = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                KOSM_BUS_BAR4_INPUT_SIZE as usize,
+                GH_BUS_BAR4_INPUT_SIZE as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 shm_file.as_raw_fd(),
@@ -489,26 +478,26 @@ mod tests {
             )
         };
         assert_ne!(mapped, libc::MAP_FAILED);
-        // SAFETY: page-aligned 64 KiB SHM starts with `KosmRingHdr`.
-        let hdr = unsafe { &*(mapped.cast::<KosmRingHdr>()) };
-        hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+        // SAFETY: page-aligned 64 KiB SHM starts with `GhRingHdr`.
+        let hdr = unsafe { &*(mapped.cast::<GhRingHdr>()) };
+        hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Release);
         assert!(kb.host().input_guest_ready());
 
-        // `send_key("ret")` now injects into `kosm-input.shm` (press + release) and raises MSI-X 4!
+        // `send_key("ret")` now injects into `guesthouse-input.shm` (press + release) and raises MSI-X 4!
         router.send_key("ret").unwrap();
         assert_eq!(pl011.rx_pending(), 0, "guest-ready send_key must not touch PL011");
         assert_eq!(hdr.head.load(Ordering::Acquire), 2);
-        assert_eq!(hdr.irq_state.load(Ordering::Acquire), KOSM_IRQ_FIRED);
+        assert_eq!(hdr.irq_state.load(Ordering::Acquire), GH_IRQ_FIRED);
         assert_eq!(
             irq.take_events(),
             vec![IrqEvent::Msi {
                 address: GICM_DOORBELL_IPA,
-                intid: MSI_INTID_BASE + u32::from(KOSM_BUS_MSIX_INPUT_BASE),
+                intid: MSI_INTID_BASE + u32::from(GH_BUS_MSIX_INPUT_BASE),
             }]
         );
 
         // Re-arm and test `send_input` with abs + btn + wheel (auto-sync appended).
-        hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+        hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Release);
         router
             .send_input(&[
                 VmmInputEvent::Abs { axis: 0, value: 16384 },
@@ -522,32 +511,32 @@ mod tests {
             irq.take_events(),
             vec![IrqEvent::Msi {
                 address: GICM_DOORBELL_IPA,
-                intid: MSI_INTID_BASE + u32::from(KOSM_BUS_MSIX_INPUT_BASE),
+                intid: MSI_INTID_BASE + u32::from(GH_BUS_MSIX_INPUT_BASE),
             }]
         );
 
         // Read back the 6 slots from disk/SHM and verify exact 16-byte wire format.
         let mut f = shm_file;
-        f.seek(SeekFrom::Start(u64::from(KOSM_INPUT_SLICE_DESC_OFFSET))).unwrap();
-        let mut raw = vec![0u8; 6 * KOSM_INPUT_SLICE_ENTRY_SIZE as usize];
+        f.seek(SeekFrom::Start(u64::from(GH_INPUT_SLICE_DESC_OFFSET))).unwrap();
+        let mut raw = vec![0u8; 6 * GH_INPUT_SLICE_ENTRY_SIZE as usize];
         f.read_exact(&mut raw).unwrap();
         let kind_at = |i: usize| raw[i * 16];
         let code_at = |i: usize| u32::from_le_bytes(raw[i * 16 + 4..i * 16 + 8].try_into().unwrap());
         let val_at = |i: usize| i32::from_le_bytes(raw[i * 16 + 8..i * 16 + 12].try_into().unwrap());
-        assert_eq!((kind_at(0), code_at(0), val_at(0)), (KOSM_INPUT_KIND_KEY, 28, 1));
-        assert_eq!((kind_at(1), code_at(1), val_at(1)), (KOSM_INPUT_KIND_KEY, 28, 0));
-        assert_eq!((kind_at(2), code_at(2), val_at(2)), (KOSM_INPUT_KIND_ABS, 0, 16384));
-        assert_eq!((kind_at(3), code_at(3), val_at(3)), (KOSM_INPUT_KIND_ABS, 1, 8192));
-        assert_eq!((kind_at(4), code_at(4), val_at(4)), (KOSM_INPUT_KIND_BTN, 0, 1));
-        assert_eq!(kind_at(5), KOSM_INPUT_KIND_SYNC);
+        assert_eq!((kind_at(0), code_at(0), val_at(0)), (GH_INPUT_KIND_KEY, 28, 1));
+        assert_eq!((kind_at(1), code_at(1), val_at(1)), (GH_INPUT_KIND_KEY, 28, 0));
+        assert_eq!((kind_at(2), code_at(2), val_at(2)), (GH_INPUT_KIND_ABS, 0, 16384));
+        assert_eq!((kind_at(3), code_at(3), val_at(3)), (GH_INPUT_KIND_ABS, 1, 8192));
+        assert_eq!((kind_at(4), code_at(4), val_at(4)), (GH_INPUT_KIND_BTN, 0, 1));
+        assert_eq!(kind_at(5), GH_INPUT_KIND_SYNC);
 
         // SAFETY: `mapped` was returned by `mmap`.
-        unsafe { libc::munmap(mapped, KOSM_BUS_BAR4_INPUT_SIZE as usize) };
+        unsafe { libc::munmap(mapped, GH_BUS_BAR4_INPUT_SIZE as usize) };
         bus.reset_all();
     }
 
     #[test]
-    fn send_key_without_kosm_bus_injects_into_pl011() {
+    fn send_key_without_guesthouse_bus_injects_into_pl011() {
         let irq = Arc::new(FakeIrqSink::new());
         let pl011 = Arc::new(Pl011::with_writer(irq, None));
         let router = MachineInputRouter::new(None, pl011.clone());
@@ -557,7 +546,7 @@ mod tests {
         router.send_key("backspace").unwrap();
         assert_eq!(read_pl011_rx(&pl011, 3), b"\x1b\t\x08");
 
-        // Non-key pointer events without Kosm-Input return a clear error.
+        // Non-key pointer events without Guesthouse-Input return a clear error.
         assert!(router.send_input(&[VmmInputEvent::Abs { axis: 0, value: 100 }]).is_err());
     }
 
@@ -589,7 +578,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn handoff_to_kosm_input_releases_held_xhci_keys_and_buttons() {
+    fn handoff_to_bus_input_releases_held_xhci_keys_and_buttons() {
         use crate::mem::GuestMemory;
         use crate::pci::xhci::XhciConfig;
 
@@ -599,10 +588,10 @@ mod tests {
         let stage2 = Arc::new(FakeStage2Mapper::new());
         let pl011 = Arc::new(Pl011::with_writer(irq.clone(), None));
         let kb = Arc::new(
-            KosmBusPci::create(
+            GuesthouseBusPci::create(
                 PciBdf::new(0, 0x10, 1),
                 dir.path().to_path_buf(),
-                parse_kosm_bus_services("input").unwrap(),
+                parse_guesthouse_bus_services("input").unwrap(),
                 irq.clone(),
                 stage2,
                 Arc::new(|| 0),
@@ -612,17 +601,17 @@ mod tests {
         let xhci = Arc::new(XhciPci::new(XhciConfig::default(), mem, irq).unwrap());
         let router = MachineInputRouter::with_xhci(Some(kb.clone()), Some(xhci.clone()), pl011);
 
-        // Mark xhci_had_input via state transition check: simulate guest arming kosm-input.shm.
+        // Mark xhci_had_input via state transition check: simulate guest arming guesthouse-input.shm.
         assert!(!kb.host().input_guest_ready());
         router.xhci_had_input.store(true, Ordering::Release);
-        let shm_path = dir.path().join(KOSM_INPUT_SHM_FILE);
+        let shm_path = dir.path().join(GH_INPUT_SHM_FILE);
         let shm_file = OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
         use std::os::fd::AsRawFd;
-        // SAFETY: mapping existing 64 KiB `kosm-input.shm`.
+        // SAFETY: mapping existing 64 KiB `guesthouse-input.shm`.
         let mapped = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                KOSM_BUS_BAR4_INPUT_SIZE as usize,
+                GH_BUS_BAR4_INPUT_SIZE as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 shm_file.as_raw_fd(),
@@ -630,16 +619,16 @@ mod tests {
             )
         };
         assert_ne!(mapped, libc::MAP_FAILED);
-        // SAFETY: page-aligned SHM starts with `KosmRingHdr`.
-        let hdr = unsafe { &*(mapped.cast::<KosmRingHdr>()) };
-        hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+        // SAFETY: page-aligned SHM starts with `GhRingHdr`.
+        let hdr = unsafe { &*(mapped.cast::<GhRingHdr>()) };
+        hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Release);
 
         router.send_input(&[VmmInputEvent::Key { code: 30, down: false }, VmmInputEvent::Sync]).unwrap();
         assert!(!router.xhci_had_input.load(Ordering::Acquire));
 
         // With room for one event a batch is refused whole, so sending it again presses nothing twice.
         let head = hdr.head.load(Ordering::Acquire);
-        hdr.tail.store(head.wrapping_sub(u64::from(KOSM_INPUT_SLICE_CAPACITY) - 1), Ordering::Release);
+        hdr.tail.store(head.wrapping_sub(u64::from(GH_INPUT_SLICE_CAPACITY) - 1), Ordering::Release);
         let tap = [VmmInputEvent::Key { code: 30, down: true }, VmmInputEvent::Key { code: 30, down: false }];
         assert!(router.send_input(&tap).is_err());
         assert!(router.send_key("a").is_err());
@@ -649,7 +638,7 @@ mod tests {
         assert_eq!(hdr.head.load(Ordering::Acquire), head + 3, "down, up and a sync");
 
         // SAFETY: `mapped` was returned by `mmap`.
-        unsafe { libc::munmap(mapped, KOSM_BUS_BAR4_INPUT_SIZE as usize) };
+        unsafe { libc::munmap(mapped, GH_BUS_BAR4_INPUT_SIZE as usize) };
         let _ = xhci;
     }
 }

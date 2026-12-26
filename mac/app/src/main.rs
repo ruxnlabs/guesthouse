@@ -121,6 +121,9 @@ mod mac_main {
             msg_tx.clone(),
             running_count.clone(),
         );
+        if opts.pending_osmose().is_some() {
+            shell.hide_app();
+        }
         let initial = app.build_model();
         let closing = app.closing.clone();
         let (ui_tx, ui_rx) = flume::unbounded();

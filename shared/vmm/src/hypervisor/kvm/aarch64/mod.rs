@@ -200,7 +200,7 @@ struct TimerState {
     offset_ns: u64,
 }
 
-/// Preserve the exact raw counter across stop/cont. Linux Kosm-Bus expects
+/// Preserve the exact raw counter across stop/cont. Linux Guesthouse-Bus expects
 /// CLOCK_MONOTONIC nanoseconds for the offset, independent of CNTFRQ_EL0.
 pub struct Arm64VtimerTracker {
     counter: Arc<dyn Arm64VirtualCounter>,

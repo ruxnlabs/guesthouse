@@ -17,8 +17,8 @@ path = "src/main.rs"
 [dependencies]
 guesthouse-basics = { path = "../basics" }
 guesthouse-jail = { path = "../jail" }
-guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
-guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
+guesthouse-bus-host = { path = "../../mac/guesthouse-bus-host" }
+guesthouse-bus-proto = { path = "../guesthouse-bus-proto" }
 guesthouse-tpm = { path = "../tpm" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

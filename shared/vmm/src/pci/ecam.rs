@@ -139,16 +139,18 @@ mod tests {
             }
         }
 
-        fn on_bar_mapped(&self, bar: u8, ipa: u64) {
+        fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
             if bar == 4 {
                 self.stage2.map(self.backing.host_ptr(), ipa, 0x4_0000, true).expect("stage2 map BAR4");
             }
+            true
         }
 
-        fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) {
+        fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) -> bool {
             if bar == 4 {
                 self.stage2.unmap(old_ipa, 0x4_0000).expect("stage2 unmap BAR4");
             }
+            true
         }
 
         fn reset(&self) {}

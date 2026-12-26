@@ -20,13 +20,13 @@ pub(super) fn rules() -> impl Iterator<Item = Rule> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::kosm_fs_supervisor;
+    use super::super::bus_fs_supervisor;
     use super::*;
 
     #[test]
     fn only_a_writable_share_s_open_files_get_other_times() {
         let times = |writable| {
-            let rules = kosm_fs_supervisor(writable).rules;
+            let rules = bus_fs_supervisor(writable).rules;
             rules.into_iter().filter(|rule| rule.call == SYS_utimensat).collect::<Vec<_>>()
         };
         assert_eq!(times(true), [Rule::when(SYS_utimensat, Condition::All(NO_PATH), Action::Allow)]);

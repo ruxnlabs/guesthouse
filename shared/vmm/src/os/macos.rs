@@ -6,6 +6,9 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::macos::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -306,8 +309,9 @@ pub(super) unsafe fn discard_guest_ram(ptr: *mut u8, len: usize, _fd: RawFd, _fi
 
     // SAFETY: `ptr..ptr+len` is a valid shared mmap range owned by the caller.
     unsafe {
-        libc::madvise(ptr.cast(), len, libc::MADV_FREE_REUSABLE);
-        libc::madvise(ptr.cast(), len, libc::MADV_FREE);
+        if libc::madvise(ptr.cast(), len, libc::MADV_FREE_REUSABLE) != 0 {
+            libc::madvise(ptr.cast(), len, libc::MADV_FREE);
+        }
     }
 }
 
@@ -336,10 +340,29 @@ pub(super) unsafe fn advise_anon_reuse(ptr: *mut u8, len: usize) {
 }
 
 pub(super) fn configure_disk_nocache(fd: RawFd, nocache: bool) {
-    if nocache {
-        // SAFETY: valid file descriptor; `F_NOCACHE` takes an integer flag (1 = enabled).
-        // Best-effort: some virtual filesystems reject `F_NOCACHE`, so ignore non-fatal errors.
-        let _ = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1 as libc::c_int) };
+    // Said either way, as a descriptor that was handed over may have it set already.
+    // SAFETY: valid file descriptor; `F_NOCACHE` takes an integer flag (1 = enabled).
+    // Best-effort: some virtual filesystems reject `F_NOCACHE`, so ignore non-fatal errors.
+    let _ = unsafe { libc::fcntl(fd, libc::F_NOCACHE, libc::c_int::from(nocache)) };
+}
+
+/// Whether a volume (or a device) has no such flush, unlike one whose flush failed.
+fn has_no_such_sync(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY | libc::ENODEV))
+}
+
+/// The most that a volume without `F_FULLFSYNC` can do. `File::sync_all` and `File::sync_data` are both
+/// `F_FULLFSYNC` on macOS, so they would only fail in the same way again.
+fn plain_fsync(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: valid open file descriptor.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
@@ -354,11 +377,8 @@ pub(super) fn sync_file_barrier(file: &File) -> io::Result<()> {
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        // Fallback to `sync_data` if a non-APFS volume rejects `F_BARRIERFSYNC`.
-        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-            return file.sync_data();
-        }
-        return Err(err);
+        // A non-APFS volume can reject `F_BARRIERFSYNC` and still know the full flush.
+        return if has_no_such_sync(&err) { sync_file_full(file) } else { Err(err) };
     }
 }
 
@@ -373,7 +393,7 @@ pub(super) fn sync_file_full(file: &File) -> io::Result<()> {
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        return Err(err);
+        return if has_no_such_sync(&err) { plain_fsync(file) } else { Err(err) };
     }
 }
 
@@ -406,8 +426,183 @@ pub(super) fn punch_hole_file(fd: RawFd, offset: u64, len: u64) -> io::Result<bo
     }
 }
 
+/// Always `Ok(false)`: macOS clones a file only under a new name, never into one that is open already. See
+/// [`clone_unlinked`].
 pub(super) fn reflink_file(_src_fd: RawFd, _dst_fd: RawFd) -> io::Result<bool> {
     Ok(false)
+}
+
+// From `<sys/clonefile.h>`, which the `libc` crate leaves out.
+const CLONE_NOFOLLOW: u32 = 0x1;
+const CLONE_NOOWNERCOPY: u32 = 0x2;
+
+/// Clone the file at `src` to `name` inside `dir_fd`. `Ok(false)` if there is something at `name`,
+/// or if a clone can't be made there: on another volume, one that isn't APFS, or in a folder we may
+/// not write to.
+fn clone_to_at(src: RawFd, dir_fd: RawFd, name: &CStr) -> io::Result<bool> {
+    loop {
+        // SAFETY: `name` ends with a NUL, and the kernel checks both descriptors.
+        let rc =
+            unsafe { libc::fclonefileat(src, dir_fd, name.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(
+                libc::EEXIST
+                | libc::ENOTSUP
+                | libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EACCES
+                | libc::EPERM
+                | libc::EROFS,
+            ) => Ok(false),
+            _ => Err(err),
+        };
+    }
+}
+
+fn open_dir_fd(dir: &Path) -> io::Result<OwnedFd> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes())?;
+    loop {
+        // SAFETY: `c_dir` is a valid NUL-terminated path.
+        let raw = unsafe { libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if raw >= 0 {
+            // SAFETY: `raw` is a newly opened directory descriptor.
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+struct StagingDirGuard {
+    parent_fd: RawFd,
+    stage_name: CString,
+    stage_fd: Option<OwnedFd>,
+    clone_created: bool,
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.clone_created
+            && let Some(ref stage_fd) = self.stage_fd
+        {
+            // SAFETY: `stage_fd` is open and `c"clone"` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(stage_fd.as_raw_fd(), c"clone".as_ptr(), 0);
+            }
+        }
+        drop(self.stage_fd.take());
+        // SAFETY: `parent_fd` stays open longer than this guard and `stage_name` is NUL-terminated.
+        unsafe {
+            libc::unlinkat(self.parent_fd, self.stage_name.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
+}
+
+fn clone_unlinked_in_dirfd(src: &File, dir_fd: RawFd, on_staged: impl FnOnce()) -> io::Result<Option<File>> {
+    /// From `<sys/stat.h>`, which the `libc` crate leaves out.
+    const SF_NOUNLINK: u32 = 0x0010_0000;
+    /// A clone has these from its source, and could then be neither written nor removed.
+    const LOCKED: u32 =
+        libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND | SF_NOUNLINK;
+    if src.metadata()?.st_flags() & LOCKED != 0 {
+        return Ok(None);
+    }
+
+    // Create a private 0700 staging directory under `dir_fd` and perform every operation relative
+    // to directory descriptors so (1) no other user can reach the clone before its mode is narrowed
+    // to 0600, and (2) renaming `dir` concurrently can never strand a named file behind.
+    let stage_name = CString::new(format!(".guesthouse-{:016x}", super::get_random_u64()?))?;
+    // SAFETY: `dir_fd` is an open directory fd and `stage_name` is NUL-terminated.
+    if unsafe { libc::mkdirat(dir_fd, stage_name.as_ptr(), 0o700) } != 0 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(
+                libc::EEXIST
+                | libc::ENOTSUP
+                | libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EACCES
+                | libc::EPERM
+                | libc::EROFS,
+            ) => Ok(None),
+            _ => Err(err),
+        };
+    }
+
+    let mut guard = StagingDirGuard { parent_fd: dir_fd, stage_name, stage_fd: None, clone_created: false };
+    // SAFETY: `dir_fd` is open and `guard.stage_name` was just created with `mkdirat`.
+    let raw_stage = unsafe {
+        libc::openat(
+            dir_fd,
+            guard.stage_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_stage < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_stage` is a newly opened directory descriptor.
+    let stage_fd = unsafe { OwnedFd::from_raw_fd(raw_stage) };
+    let stage_raw = stage_fd.as_raw_fd();
+    guard.stage_fd = Some(stage_fd);
+
+    if !clone_to_at(src.as_raw_fd(), stage_raw, c"clone")? {
+        return Ok(None);
+    }
+    guard.clone_created = true;
+    on_staged();
+
+    // Narrow mode to 0600 relative to `stage_fd` before opening for read/write.
+    // SAFETY: `stage_raw` is an open directory fd and `c"clone"` is NUL-terminated.
+    if unsafe { libc::fchmodat(stage_raw, c"clone".as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let raw_file = loop {
+        // SAFETY: `stage_raw` is an open directory fd and `c"clone"` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(stage_raw, c"clone".as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
+    // SAFETY: `raw_file` is a newly opened regular file descriptor.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw_file) });
+
+    // Unlink both the clone and the staging directory strictly through open directory fds.
+    // SAFETY: `stage_raw` is open and `c"clone"` is NUL-terminated.
+    if unsafe { libc::unlinkat(stage_raw, c"clone".as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    guard.clone_created = false;
+    drop(guard.stage_fd.take());
+    // SAFETY: `dir_fd` is open and `guard.stage_name` is an empty directory.
+    let rmdir_rc = unsafe { libc::unlinkat(dir_fd, guard.stage_name.as_ptr(), libc::AT_REMOVEDIR) };
+    std::mem::forget(guard);
+    if rmdir_rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(file))
+}
+
+/// A private, writable copy of the open file `src` that shares its blocks and is gone on the last close. It has a
+/// name in an owner-only staging directory under `dir` only until it is open. `Ok(None)` if no clone can be made there.
+pub(crate) fn clone_unlinked(src: &File, dir: &Path) -> io::Result<Option<File>> {
+    let dir_fd = open_dir_fd(dir)?;
+    clone_unlinked_in_dirfd(src, dir_fd.as_raw_fd(), || {})
 }
 
 // ---------------------------------------------------------------------------
@@ -578,7 +773,105 @@ pub(super) fn host_cache_geometry() -> crate::acpi::AcpiCacheGeometry {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+
     use super::*;
+
+    /// Where on the volume the file has what is at `offset`.
+    fn place_on_disk(file: &File, offset: i64) -> i64 {
+        // SAFETY: plain numbers, for which zeros are fine.
+        let mut place: libc::log2phys = unsafe { std::mem::zeroed() };
+        place.l2p_contigbytes = 4096;
+        place.l2p_devoffset = offset;
+        // SAFETY: a live descriptor, and the structure this command reads and writes.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &raw mut place) };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        place.l2p_devoffset
+    }
+
+    #[test]
+    fn a_clone_shares_the_blocks_until_it_is_written_and_has_no_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.raw");
+        let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        // One that nobody may write to can be cloned as well, and the clone is still ours alone.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let base = File::open(&path).unwrap();
+        base.sync_all().unwrap();
+        let clone = clone_unlinked(&base, dir.path()).unwrap().expect("the temporary folder is on APFS");
+        let meta = clone.metadata().unwrap();
+        assert_eq!((meta.nlink(), meta.mode() & 0o777, meta.len()), (0, 0o600, data.len() as u64));
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["base.raw"]);
+
+        let all = |file: &File| {
+            let mut found = vec![0; data.len()];
+            file.read_exact_at(&mut found, 0).unwrap();
+            found
+        };
+        assert!(all(&clone) == data);
+        assert_eq!(place_on_disk(&clone, 0), place_on_disk(&base, 0), "a copy, not a clone");
+        clone.write_all_at(&[0xee; 4096], 8192).unwrap();
+        clone.sync_all().unwrap();
+        assert_ne!(place_on_disk(&clone, 8192), place_on_disk(&base, 8192));
+        assert!(all(&base) == data);
+        let mut expected = data.clone();
+        expected[8192..8192 + 4096].fill(0xee);
+        assert!(all(&clone) == expected);
+    }
+
+    #[test]
+    fn where_no_clone_can_be_made_nothing_is_changed_or_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, taken) = (dir.path().join("base.raw"), dir.path().join("taken.raw"));
+        fs::write(&path, [0x11; 4096]).unwrap();
+        fs::write(&taken, b"someone's").unwrap();
+        let base = File::open(&path).unwrap();
+        let dir_fd = open_dir_fd(dir.path()).unwrap();
+        assert!(!clone_to_at(base.as_raw_fd(), dir_fd.as_raw_fd(), c"taken.raw").unwrap());
+        assert_eq!(fs::read(&taken).unwrap(), b"someone's");
+        // An open file can't become a clone either.
+        let open = File::options().write(true).open(&taken).unwrap();
+        assert!(!reflink_file(base.as_raw_fd(), open.as_raw_fd()).unwrap());
+        assert_eq!(fs::read(&taken).unwrap(), b"someone's");
+
+        // Renaming the containing directory mid-clone must not strand any file or staging dir.
+        let orig_work = dir.path().join("work-orig");
+        let moved_work = dir.path().join("work-moved");
+        fs::create_dir(&orig_work).unwrap();
+        let work_fd = open_dir_fd(&orig_work).unwrap();
+        let cloned = clone_unlinked_in_dirfd(&base, work_fd.as_raw_fd(), || {
+            fs::rename(&orig_work, &moved_work).unwrap();
+        })
+        .unwrap()
+        .expect("APFS clone survives directory rename");
+        let meta = cloned.metadata().unwrap();
+        assert_eq!((meta.nlink(), meta.mode() & 0o777), (0, 0o600));
+        assert_eq!(fs::read_dir(&moved_work).unwrap().count(), 0);
+        drop(cloned);
+        drop(work_fd);
+        fs::remove_dir(&moved_work).unwrap();
+
+        // `/dev` is another volume, and no APFS.
+        assert!(clone_unlinked(&base, Path::new("/dev")).unwrap().is_none());
+        assert!(clone_unlinked(&base, &dir.path().join("missing")).is_err());
+        let closed = dir.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(clone_unlinked(&base, &closed).unwrap().is_none());
+
+        // A clone of a locked file would be locked, too, and stay for good.
+        let locked = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a path that ends with a NUL.
+        let lock = |flags| assert_eq!(unsafe { libc::chflags(locked.as_ptr(), flags) }, 0);
+        lock(libc::UF_IMMUTABLE);
+        let cloned = clone_unlinked(&base, dir.path());
+        lock(0);
+        assert!(cloned.unwrap().is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
     #[test]
     fn host_cache_geometry_reports_valid_cache_sizes() {
@@ -601,5 +894,41 @@ mod tests {
     fn apply_vcpu_thread_qos_succeeds_on_spawned_thread() {
         let ok = std::thread::spawn(apply_vcpu_thread_qos).join().expect("vcpu qos test thread panicked");
         assert!(ok, "apply_vcpu_thread_qos should succeed on macOS");
+    }
+
+    #[test]
+    fn a_file_without_a_full_flush_gets_a_plain_one_and_a_failed_flush_stays_an_error() {
+        // `/dev/null` refuses both of macOS's own flushes and takes `fsync`.
+        let null = File::options().read(true).write(true).open("/dev/null").unwrap();
+        assert!(null.sync_all().is_err(), "or the fallback could go through the standard library");
+        sync_file_full(&null).unwrap();
+        sync_file_barrier(&null).unwrap();
+        // A pipe takes none.
+        let (_read, write) = io::pipe().unwrap();
+        let pipe = File::from(OwnedFd::from(write));
+        assert!(sync_file_full(&pipe).is_err());
+        assert!(sync_file_barrier(&pipe).is_err());
+        for (code, falls_back) in [
+            (libc::ENOTSUP, true),
+            (libc::EINVAL, true),
+            (libc::ENOTTY, true),
+            (libc::EIO, false),
+            (libc::ENOSPC, false),
+        ] {
+            assert_eq!(has_no_such_sync(&io::Error::from_raw_os_error(code)), falls_back, "{code}");
+        }
+    }
+
+    #[test]
+    fn the_cache_can_be_turned_off_and_on_again() {
+        /// How XNU marks an open file whose cache is off (`FNOCACHE`), which `F_GETFL` shows.
+        const FNOCACHE: libc::c_int = 0x4_0000;
+        let file = tempfile::tempfile().unwrap();
+        for nocache in [true, false, true] {
+            configure_disk_nocache(file.as_raw_fd(), nocache);
+            // SAFETY: a live descriptor, and a command without an argument.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(flags & FNOCACHE != 0, nocache, "{flags:#x}");
+        }
     }
 }

@@ -4,9 +4,10 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::devices::{AcpiGed, Ged};
 use crate::firmware::PFlashNvram;
@@ -14,21 +15,25 @@ use crate::hypervisor::hvf::VcpuManager;
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::mem::GuestMemory;
-use crate::pci::{AhciPci, KosmBusPci, NvmePci, PvgFwdPci, XhciPci};
+use crate::pci::{AhciPci, GuesthouseBusPci, NvmePci, PvgFwdPci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
-use crate::storage::patience::PAUSE_PATIENCE;
+use crate::storage::patience::{Aside, PAUSE_PATIENCE};
 use crate::traits::{
-    AccelStats, BlockStats, DiscError, PowerState, VmControlTarget, VmStatus, VmmInputEvent,
+    AccelStats, BlockStats, DiscError, PowerState, VmControlTarget, VmStatus, VmmGamepadState, VmmInputEvent,
 };
 use crate::virtio::VirtioBlkDevice;
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+/// Sent through the pipe in place of a signal's number when the watcher is no longer needed. No signal has it.
+const NO_SIGNAL: u8 = 0;
+
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
     let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte: u8 = 1;
+        // Those this is installed for are far below 256.
+        let byte = sig as u8;
         // SAFETY: `write(2)` is async-signal-safe and `fd` is non-blocking.
         unsafe {
             libc::write(fd, (&raw const byte).cast(), 1);
@@ -47,12 +52,36 @@ pub(super) struct MachineControlTarget {
     pub(super) blk_devices: Vec<Arc<VirtioBlkDevice>>,
     pub(super) ahci: Option<Arc<AhciPci>>,
     pub(super) xhci: Option<Arc<XhciPci>>,
-    pub(super) usb_helper: Option<Arc<kosm_bus_host::UsbHelperClient>>,
+    pub(super) usb_helper: Option<Arc<guesthouse_bus_host::UsbHelperClient>>,
     pub(super) pvg_fwd: Option<Arc<PvgFwdPci>>,
-    pub(super) kosm_bus: Option<Arc<KosmBusPci>>,
+    pub(super) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(super) input: MachineInputRouter,
     pub(super) mixer: Mutex<(u8, bool)>,
     pub(super) sandbox_report: Arc<OnceLock<SandboxReport>>,
+}
+
+// NVRAM can live on the same unresponsive host disk as a guest image. Start its
+// sync alongside the disk flushes and give them a single pause budget.
+fn flush_for_pause(
+    patience: Duration,
+    disks: impl FnOnce(Duration) -> Vec<String>,
+    nvram: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Vec<String> {
+    let start = Instant::now();
+    let sync = Aside::default();
+    let result = Arc::new(OnceLock::new());
+    let answer = Arc::clone(&result);
+    sync.run("pause-nvram", Duration::ZERO, move || {
+        let _ = answer.set(nvram());
+    });
+    let mut errors = disks(patience.saturating_sub(start.elapsed()));
+    sync.wait(patience.saturating_sub(start.elapsed()));
+    match result.get() {
+        Some(Ok(())) => {}
+        Some(Err(e)) => errors.push(format!("flush NVRAM failed: {e}")),
+        None => errors.push("flush NVRAM failed: the disk has not answered".into()),
+    }
+    errors
 }
 
 impl VmControlTarget for MachineControlTarget {
@@ -67,37 +96,39 @@ impl VmControlTarget for MachineControlTarget {
     fn stop(&self) -> Result<(), String> {
         // 1. Synchronously pause all vCPUs.
         self.vcpus.stop()?;
-        // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM. The machine stands still
-        //    whatever comes of it, and the host takes an error for a machine that runs on.
+        // 2. Flush all block devices and persistent UEFI NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        for error in flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &[], stick) {
-            eprintln!("guesthouse-vmm: a pause did not save everything: {error}");
-        }
-        if let Err(e) = self.pflash1.sync() {
-            eprintln!("guesthouse-vmm: a pause did not save everything: flush NVRAM: {e}");
-        }
-        // 3. Notify Kosm-Bus and pvg-fwd that the VM is paused.
-        if let Some(ref kb) = self.kosm_bus {
+        let nvram = Arc::clone(&self.pflash1);
+        let errors = flush_for_pause(
+            PAUSE_PATIENCE,
+            |patience| flush_disks(patience, nvme, &self.blk_devices, &[], stick),
+            move || nvram.sync(),
+        );
+        // 3. Notify Guesthouse-Bus and pvg-fwd that the VM is paused.
+        if let Some(ref kb) = self.guesthouse_bus {
             kb.vm_state_change(false);
         }
         if let Some(ref pvg) = self.pvg_fwd {
             pvg.vm_state_change(false);
         }
+        if !errors.is_empty() {
+            return Err(format!("VM remains paused: {}", errors.join(", ")));
+        }
         Ok(())
     }
 
     fn cont(&self) -> Result<(), String> {
-        // 1. Resume all vCPUs and advance `vtimer_offset` for the paused interval.
-        self.vcpus.cont()?;
-        // 2. Strictly AFTER `vtimer_offset` is updated, resync pvg-fwd and Kosm-Bus clocks.
-        if let Some(ref pvg) = self.pvg_fwd {
-            pvg.vm_state_change(true);
-        }
-        if let Some(ref kb) = self.kosm_bus {
-            kb.vm_state_change(true);
-        }
-        Ok(())
+        // Resync pvg-fwd and Guesthouse-Bus clocks strictly AFTER `vtimer_offset` is advanced for the paused
+        // interval, and strictly BEFORE any vCPU runs and can compare them with its own.
+        self.vcpus.cont_with(|| {
+            if let Some(ref pvg) = self.pvg_fwd {
+                pvg.vm_state_change(true);
+            }
+            if let Some(ref kb) = self.guesthouse_bus {
+                kb.vm_state_change(true);
+            }
+        })
     }
 
     fn powerdown(&self) -> Result<(), String> {
@@ -123,6 +154,13 @@ impl VmControlTarget for MachineControlTarget {
 
     fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
         self.input.send_input(events)
+    }
+
+    fn send_gamepad(&self, state: VmmGamepadState) -> Result<(), String> {
+        let Some(ref xhci) = self.xhci else {
+            return Err("xHCI controller is not attached".to_string());
+        };
+        xhci.update_gamepad(state)
     }
 
     fn block_stats(&self) -> BlockStats {
@@ -200,7 +238,7 @@ impl VmControlTarget for MachineControlTarget {
     }
 
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-        if let Some(ref kb) = self.kosm_bus
+        if let Some(ref kb) = self.guesthouse_bus
             && let Some(state) = kb.audio_mixer(desired)
         {
             return Ok(state);
@@ -239,13 +277,30 @@ impl VmControlTarget for MachineControlTarget {
     }
 }
 
+/// Ends the machine for a signal from outside and records the signal in `recorded` so teardown
+/// can emit the signal marker as the final stderr line (even if stats or device shutdown logs run
+/// after the signal arrives). A signal that arrives once shutdown is already under way changes
+/// nothing about why the machine ended.
+pub(super) fn end_for_signal(vcpus: &VcpuManager, recorded: &AtomicU8, sig: u8) {
+    if !vcpus.psci().is_shutting_down() {
+        let _ = recorded.compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    }
+    vcpus.request_shutdown(ExitReason::Quit);
+}
+
+pub(super) fn signal_line(sig: u8) -> String {
+    format!("guesthouse-vmm: terminating on signal {sig}")
+}
+
+/// Waits for the first SIGTERM or SIGINT. Later ones do nothing as long as this is there.
 pub(super) struct SignalWatcher {
     write_fd: OwnedFd,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SignalWatcher {
-    pub(super) fn install(vcpus: Arc<VcpuManager>) -> Option<Self> {
+    /// `on_signal` gets the signal's number, on a thread of its own.
+    pub(super) fn install(on_signal: impl FnOnce(u8) + Send + 'static) -> Option<Self> {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: valid 2-int array.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -273,12 +328,9 @@ impl SignalWatcher {
                         }
                         break;
                     }
-                    if n == 0 || byte[0] == 2 {
-                        // Normal shutdown sentinel.
-                        break;
+                    if n > 0 && byte[0] != NO_SIGNAL {
+                        on_signal(byte[0]);
                     }
-                    // Byte 1 = SIGTERM/SIGINT received -> clean VM quit.
-                    vcpus.request_shutdown(ExitReason::Quit);
                     break;
                 }
             })
@@ -304,11 +356,67 @@ impl Drop for SignalWatcher {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
-        let sentinel = [2u8; 1];
-        // SAFETY: non-blocking write to wake the watcher thread with sentinel 2.
+        let sentinel = [NO_SIGNAL];
+        // SAFETY: non-blocking write to wake the watcher thread.
         let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), sentinel.as_ptr().cast(), 1) };
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_collects_disk_and_nvram_failures() {
+        assert_eq!(PAUSE_PATIENCE, Duration::from_secs(20));
+        let errors = flush_for_pause(
+            PAUSE_PATIENCE,
+            |_| vec!["flush NVMe 0 failed".into(), "flush virtio-blk 0 failed".into()],
+            || Err(std::io::Error::other("no space left")),
+        );
+        assert_eq!(
+            errors,
+            ["flush NVMe 0 failed", "flush virtio-blk 0 failed", "flush NVRAM failed: no space left"]
+        );
+        assert!(flush_for_pause(PAUSE_PATIENCE, |_| Vec::new(), || Ok(())).is_empty());
+    }
+
+    #[test]
+    fn a_signal_is_told_by_its_number_and_the_end_of_the_watch_is_none() {
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watcher = SignalWatcher::install(move |sig| tell.send(sig).unwrap()).unwrap();
+            // SAFETY: the handler for it has just been installed.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+            assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(sig as u8));
+            // A second one doesn't end the process while the disks are still being saved.
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+            drop(watcher);
+        }
+        // SIGINT is 2, which is not to be taken for the end of the watch, nor that for a signal.
+        let mut watcher = SignalWatcher::install(|sig| panic!("there was no signal, not {sig}")).unwrap();
+        let thread = watcher.thread.take().unwrap();
+        drop(watcher);
+        thread.join().unwrap();
+        assert_eq!(signal_line(15), "guesthouse-vmm: terminating on signal 15");
+    }
+
+    #[test]
+    fn pause_returns_while_nvram_sync_is_still_waiting() {
+        let (release, held) = std::sync::mpsc::channel();
+        let errors = flush_for_pause(
+            Duration::from_millis(20),
+            |_| Vec::new(),
+            move || {
+                held.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(errors, ["flush NVRAM failed: the disk has not answered"]);
     }
 }

@@ -60,6 +60,69 @@ fn pause_resume_barrier_advances_vtimer_offset_and_handles_off_vcpus() {
 }
 
 #[test]
+fn the_clocks_are_told_of_a_resume_while_every_vcpu_is_still_parked() {
+    let sync = Arc::new(VmSyncState::new(1, 10_000));
+    let psci = Arc::new(PsciCoordinator::new(1, Arc::new(|| {})));
+    sync.cont_with(|| panic!("it isn't paused")).unwrap();
+
+    // The offset with which the vCPU runs on.
+    let (runs, resumed) = std::sync::mpsc::channel();
+    let (vcpu_sync, vcpu_psci) = (Arc::clone(&sync), Arc::clone(&psci));
+    let vcpu = thread::spawn(move || {
+        while !vcpu_sync.wait_if_paused(0, &vcpu_psci) {
+            thread::yield_now();
+        }
+        runs.send(vcpu_sync.vtimer_offset()).unwrap();
+    });
+    sync.stop(&psci).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    let mut told = 0;
+    sync.cont_with(|| {
+        told = sync.vtimer_offset();
+        assert!(told > 10_000, "the new offset is there");
+        assert!(resumed.recv_timeout(Duration::from_millis(50)).is_err(), "no vCPU runs yet");
+        assert_eq!(psci.state(0), VcpuPowerState::Paused);
+        assert!(sync.is_paused());
+    })
+    .unwrap();
+    assert_eq!(resumed.recv_timeout(Duration::from_secs(5)), Ok(told));
+    vcpu.join().unwrap();
+}
+
+#[test]
+fn a_shutdown_gets_through_while_a_resume_tells_the_clocks() {
+    let sync = Arc::new(VmSyncState::new(1, 0));
+    let psci = Arc::new(PsciCoordinator::new(1, Arc::new(|| {})));
+    sync.set_parked(0, true);
+    sync.stop(&psci).unwrap();
+    let other = Arc::clone(&sync);
+    sync.cont_with(|| thread::spawn(move || other.wake_for_shutdown()).join().unwrap()).unwrap();
+    assert!(!sync.is_paused());
+}
+
+#[test]
+fn a_vcpu_does_not_end_while_it_is_being_kicked() {
+    let sync = Arc::new(VmSyncState::new(1, 0));
+    let psci = PsciCoordinator::new(1, Arc::new(|| {}));
+    sync.register_vcpu_id(0, 7);
+    let (gone, ended) = std::sync::mpsc::channel();
+    let mut vcpu = None;
+    sync.sample_accel_stats_with_kick(&psci, Duration::from_secs(5), |ids| {
+        assert_eq!(ids, [7]);
+        let sync = Arc::clone(&sync);
+        vcpu = Some(thread::spawn(move || {
+            sync.unregister_vcpu_id(0);
+            gone.send(()).unwrap();
+            sync.mark_exited(0);
+        }));
+        assert!(ended.recv_timeout(Duration::from_millis(50)).is_err(), "its handle is in use");
+    });
+    ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    vcpu.unwrap().join().unwrap();
+    assert!(sync.active_vcpu_ids().is_empty());
+}
+
+#[test]
 fn accel_stats_aggregates_tso_wfi_and_psci_suspends() {
     let sync = VmSyncState::new(2, 0);
     let psci = PsciCoordinator::new(2, Arc::new(|| {}));

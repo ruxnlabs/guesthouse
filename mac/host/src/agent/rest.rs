@@ -33,6 +33,7 @@ impl Agent {
             let ticket = if new != before {
                 slot.ticket += 1;
                 slot.resume_pending = true;
+                slot.idle_watch.record_held(now);
                 self.set(id, slot, new);
                 Some(slot.ticket)
             } else {
@@ -81,6 +82,7 @@ impl Agent {
                             rest::note_on_continue(slot.for_apps, true, Some(ContinueFor::OpenApp));
                         slot.ticket += 1;
                         slot.resume_pending = true;
+                        slot.idle_watch.record_held(now);
                         let ticket = slot.ticket;
                         self.set(id, slot, Status::Running);
                         Some((ticket, slot.for_apps))
@@ -266,7 +268,7 @@ mod tests {
     const CPU_WINDOW: Duration = Duration::from_millis(20);
     const NOTHING_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\nNone.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
     const VIDEO_POWER: &str = "DISPLAY:\n[PROCESS] vlc.exe\nPlaying video\n\nSYSTEM:\nNone.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
-    const SOUND_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\n[DRIVER] Kosm Audio\nAn audio stream is currently in use.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
+    const SOUND_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\n[DRIVER] Guesthouse Audio\nAn audio stream is currently in use.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
 
     struct Rig {
         _dir: tempfile::TempDir,
@@ -672,7 +674,15 @@ mod tests {
                 let _ = writeln!(stream, "{resp}");
             }
         });
-        let agent = Agent::with_all(config(machines), Some("1"), None, false, REST_WAIT, CPU_WINDOW);
+        let agent = Agent::with_all(
+            config(machines),
+            Some("1"),
+            None,
+            false,
+            REST_WAIT,
+            CPU_WINDOW,
+            crate::agent::idle_watch::WATCH_INTERVAL,
+        );
         process::write_file(&run.join(PID_FILE), &pid).unwrap();
         {
             let mut slots = lock(&agent.shared.slots);

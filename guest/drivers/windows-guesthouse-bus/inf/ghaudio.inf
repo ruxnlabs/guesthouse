@@ -1,0 +1,92 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; ghaudio.inf: installs ghaudio.sys (WaveRT / PortCls 48 kHz stereo PCM
+; playback/capture + BAR 4 atomic mixer) on child PDO GHBUS\AUDIO.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ruxn%
+CatalogFile = ghbus.cat
+DriverVer   = 12/25/2026,1.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ghaudio.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64.10.0...16299
+
+[ruxn.NTarm64.10.0...16299]
+%GhAudioDesc% = GhAudio_Install, GHBUS\AUDIO
+
+[GhAudio_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = GhAudio_CopyFiles
+AddReg    = GhAudio_AddReg
+
+[GhAudio_CopyFiles]
+ghaudio.sys
+
+[GhAudio_AddReg]
+HKR,, AssociatedFilters, , "wdmaud,redbook"
+HKR,, Driver,            , ghaudio.sys
+HKR, Drivers, SubClasses, , "wave,mixer"
+HKR, Drivers\wave\wdmaud.drv,  Driver,      , wdmaud.drv
+HKR, Drivers\mixer\wdmaud.drv, Driver,      , wdmaud.drv
+HKR, Drivers\wave\wdmaud.drv,  Description, , %GhAudioDesc%
+HKR, Drivers\mixer\wdmaud.drv, Description, , %GhAudioDesc%
+
+[GhAudio_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveRT%,   GhAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveRT%,   GhAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveRT%,   GhAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveRT%,   GhAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Topology%, GhAudio_Topo_Iface
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_Topology%, GhAudio_Topo_Iface
+
+[GhAudio_WaveRT_Iface]
+AddReg = GhAudio_WaveRT_Iface.AddReg
+
+[GhAudio_WaveRT_Iface.AddReg]
+HKR,, FriendlyName, , %GhAudioWaveName%
+HKR,, CLSID,        , %Proxy.CLSID%
+
+[GhAudio_Topo_Iface]
+AddReg = GhAudio_Topo_Iface.AddReg
+
+[GhAudio_Topo_Iface.AddReg]
+HKR,, FriendlyName, , %GhAudioTopoName%
+
+[GhAudio_Install.NT.Services]
+AddService = ghaudio, 0x00000002, GhAudio_Service
+
+[GhAudio_Service]
+DisplayName   = %GhAudioDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ghaudio.sys
+
+[Strings]
+ruxn                = "ruxn"
+GhAudioDesc         = "Guesthouse-Bus CoreAudio PCM Controller"
+GhAudioWaveName     = "Guesthouse-Bus Audio WaveRT"
+GhAudioTopoName     = "Guesthouse-Bus Audio Mixer"
+DiskName            = "Guesthouse-Bus Driver Disk"
+Proxy.CLSID         = "{17CCA740-ABEC-11D0-94AB-00A0C91110ED}"
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE  = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSNAME_WaveRT       = "GhWaveRT"
+KSNAME_Topology     = "GhTopology"

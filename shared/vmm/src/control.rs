@@ -20,7 +20,7 @@ mod scm;
 mod server;
 mod worker;
 
-pub use input::{MAX_INPUT_EVENTS_PER_RPC, parse_send_input_events, qcode_to_evdev};
+pub use input::{MAX_INPUT_EVENTS_PER_RPC, parse_gamepad_state, parse_send_input_events, qcode_to_evdev};
 pub use ops::{dispatch_rpc, dispatch_rpc_with_fd};
 #[cfg(windows)]
 pub use pipe_server::{BoundControlServer, ControlServer};

@@ -89,7 +89,7 @@ pub trait IrqChip: Send + Sync {
 }
 
 /// Thread-safe Stage-2 / EPT guest physical memory mapper used for dynamic PCIe BARs
-/// (such as Kosm-Bus BAR 4 shared memory, BAR 2 hostmem apertures, and GPU windows).
+/// (such as Guesthouse-Bus BAR 4 shared memory, BAR 2 hostmem apertures, and GPU windows).
 pub trait Stage2Mapper: Send + Sync {
     /// Map page-aligned host virtual memory `[host_ptr, host_ptr + size)` at guest physical
     /// address `ipa`.
@@ -251,7 +251,7 @@ pub trait VmClock: Send + Sync {
     /// Advance/restore guest clock state when resuming vCPUs from `paused_at`.
     fn resume_clock(&self, paused_at: u64) -> Result<(), VmmError>;
 
-    /// Current guest-visible clock offset (used by Kosm-Bus and PV devices for clock sync).
+    /// Current guest-visible clock offset (used by Guesthouse-Bus and PV devices for clock sync).
     fn clock_offset(&self) -> u64;
 
     /// Current monotonic guest virtual time in nanoseconds (used by Hyper-V TimeSync v4).

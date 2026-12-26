@@ -15,7 +15,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub fn supported(entry: &MachineEntry) -> bool {
-    entry.machine.kind == "windows" || entry.install.as_ref().is_some_and(|i| i.guest == Guest::Fedora)
+    entry.machine.kind == "windows"
+        || entry.install.as_ref().is_some_and(|i| matches!(i.guest, Guest::Fedora | Guest::GamingLinux))
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +112,7 @@ impl App {
         self.machines
             .iter()
             .filter_map(|m| m.install.as_ref())
-            .filter(|i| matches!(i.guest, Guest::Windows | Guest::Fedora))
+            .filter(|i| matches!(i.guest, Guest::Windows | Guest::Fedora | Guest::GamingLinux))
             .map(|i| self.driver_checks.next_check(i.guest))
             .min()
     }
@@ -121,7 +122,7 @@ impl App {
         if self.driver_checks.checking || (!manual && !self.automatic_driver_checks()) {
             return;
         }
-        let guests: Vec<_> = [Guest::Windows, Guest::Fedora]
+        let guests: Vec<_> = [Guest::Windows, Guest::Fedora, Guest::GamingLinux]
             .into_iter()
             .filter(|&guest| manual || self.driver_checks.due(guest))
             .filter(|&guest| {

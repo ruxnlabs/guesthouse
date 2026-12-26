@@ -80,7 +80,7 @@ pub fn set_share_virtiofs(machines: &Path, id: &str, enabled: bool) -> Result<()
         } else if settings["shared_folder_virtiofs"] == true
             || !settings["shared_folder_virtiofs_write"].is_null()
         {
-            // A VirtIO-FS grant does not authorize writes through 9p.
+            // Turning off explicit VirtIO-FS drops write grants and restores Read Only.
             settings["shared_folder_read_only"] = true.into();
         }
         if let Some(fields) = settings.as_object_mut() {

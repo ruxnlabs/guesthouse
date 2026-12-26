@@ -115,6 +115,9 @@ pub fn create_disk(
         .open(&disk_path)
         .and_then(|file| file.set_len(bytes))
         .map_err(|e| format!("Cannot create {}: {e}", disk_path.display()))?;
+    if folder.is_some() && crate::backup::machine_excluded(&machine) {
+        let _ = crate::backup::set_excluded_from_backup(&disk_path, true);
+    }
 
     let entry = ExtraDisk {
         path: stored_path,
@@ -250,6 +253,10 @@ fn is_owned_disk(machine: &store::Machine, disk: &Path) -> bool {
         let dir_real = Path::new(dir).canonicalize().unwrap_or_else(|_| PathBuf::from(dir));
         parent == dir_real
     })
+}
+
+pub(crate) fn push_extra_entry(machines: &Path, id: &str, entry: &ExtraDisk) -> Result<(), String> {
+    push_entry(machines, id, entry)
 }
 
 fn push_entry(machines: &Path, id: &str, entry: &ExtraDisk) -> Result<(), String> {

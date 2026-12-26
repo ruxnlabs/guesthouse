@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Stand-in legacy QEMU and Kosm-Bus BAR 4 input ring consumers for unit and integration tests.
+//! Stand-in legacy QEMU and Guesthouse-Bus BAR 4 input ring consumers for unit and integration tests.
 
 use super::*;
 
@@ -52,9 +52,9 @@ impl FakeRingServer {
         unsafe { std::ptr::write_bytes(base.as_ptr(), 0, map_size) };
 
         let hdr = unsafe { &*(base.as_ptr() as *const RingHeader) };
-        hdr.version.store(KOSM_INPUT_VERSION, Ordering::Relaxed);
+        hdr.version.store(GH_INPUT_VERSION, Ordering::Relaxed);
         hdr.capacity.store(capacity, Ordering::Relaxed);
-        hdr.entry_size.store(KOSM_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
+        hdr.entry_size.store(GH_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
         hdr.flags.store(caps, Ordering::Relaxed);
         hdr.qemu_pid.store(std::process::id(), Ordering::Relaxed);
         hdr.generation.store(0x1234_5678_9ABC_DEF0, Ordering::Relaxed);
@@ -74,7 +74,7 @@ impl FakeRingServer {
         }
         let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_wake) };
 
-        hdr.magic.store(KOSM_INPUT_MAGIC, Ordering::Release);
+        hdr.magic.store(GH_INPUT_MAGIC, Ordering::Release);
         Ok(Self { base, map_size, capacity, mask: capacity - 1, wake_fd, ring_path, wake_path })
     }
 
@@ -103,7 +103,7 @@ impl FakeRingServer {
                     let slot = ((tail.wrapping_add(i)) & self.mask) as usize;
                     let ev = unsafe {
                         std::ptr::read(
-                            self.base.as_ptr().add(KOSM_INPUT_HEADER_SIZE).cast::<RingEvent>().add(slot),
+                            self.base.as_ptr().add(GH_INPUT_HEADER_SIZE).cast::<RingEvent>().add(slot),
                         )
                     };
                     out.push(ev);
@@ -133,8 +133,8 @@ impl Drop for FakeRingServer {
     }
 }
 
-/// Stand-in Kosm-Bus BAR 4 (`kosm-input.shm` + `kosm-input.wake`) guest consumer for tests.
-pub struct FakeKosmInputServer {
+/// Stand-in Guesthouse-Bus BAR 4 (`guesthouse-input.shm` + `guesthouse-input.wake`) guest consumer for tests.
+pub struct FakeBusInputServer {
     base: NonNull<u8>,
     map_size: usize,
     capacity: u32,
@@ -144,14 +144,13 @@ pub struct FakeKosmInputServer {
     pub wake_path: PathBuf,
 }
 
-unsafe impl Send for FakeKosmInputServer {}
+unsafe impl Send for FakeBusInputServer {}
 
-impl FakeKosmInputServer {
+impl FakeBusInputServer {
     pub fn create(shm_path: PathBuf, capacity: u32, caps: u32) -> io::Result<Self> {
         assert!(capacity_valid(capacity));
         let wake_path = wake_path_for_ring(&shm_path);
-        let map_size =
-            (KOSM_BUS_INPUT_DESC_OFFSET + (capacity as usize) * KOSM_INPUT_ENTRY_SIZE).max(64 * 1024);
+        let map_size = (GH_BUS_INPUT_DESC_OFFSET + (capacity as usize) * GH_INPUT_ENTRY_SIZE).max(64 * 1024);
         let _ = std::fs::remove_file(&shm_path);
         let _ = std::fs::remove_file(&wake_path);
 
@@ -182,14 +181,14 @@ impl FakeKosmInputServer {
         let base = NonNull::new(mapped.cast::<u8>()).unwrap();
         unsafe { std::ptr::write_bytes(base.as_ptr(), 0, map_size) };
 
-        let hdr = unsafe { &*(base.as_ptr() as *const KosmRingHdr) };
-        hdr.version.store(KOSM_BUS_RING_VERSION, Ordering::Relaxed);
-        hdr.service_id.store(KOSM_BUS_SVC_INPUT, Ordering::Relaxed);
+        let hdr = unsafe { &*(base.as_ptr() as *const GhRingHdr) };
+        hdr.version.store(GH_BUS_RING_VERSION, Ordering::Relaxed);
+        hdr.service_id.store(GH_BUS_SVC_INPUT, Ordering::Relaxed);
         hdr.capacity.store(capacity, Ordering::Relaxed);
-        hdr.entry_size.store(KOSM_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
-        hdr.desc_offset.store(KOSM_BUS_INPUT_DESC_OFFSET as u32, Ordering::Relaxed);
+        hdr.entry_size.store(GH_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
+        hdr.desc_offset.store(GH_BUS_INPUT_DESC_OFFSET as u32, Ordering::Relaxed);
         hdr.region_size.store(map_size as u64, Ordering::Relaxed);
-        hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Relaxed);
+        hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Relaxed);
         hdr.caps.store(caps, Ordering::Relaxed);
 
         let c_wake = c_path(&wake_path)?;
@@ -206,12 +205,12 @@ impl FakeKosmInputServer {
         }
         let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_wake) };
 
-        hdr.magic.store(KOSM_BUS_RING_MAGIC, Ordering::Release);
+        hdr.magic.store(GH_BUS_RING_MAGIC, Ordering::Release);
         Ok(Self { base, map_size, capacity, mask: capacity - 1, wake_fd, shm_path, wake_path })
     }
 
-    pub fn header(&self) -> &KosmRingHdr {
-        unsafe { &*(self.base.as_ptr() as *const KosmRingHdr) }
+    pub fn header(&self) -> &GhRingHdr {
+        unsafe { &*(self.base.as_ptr() as *const GhRingHdr) }
     }
 
     pub fn read_wake_bytes(&self) -> usize {
@@ -231,7 +230,7 @@ impl FakeKosmInputServer {
     pub fn read_event_at(&self, slot: usize) -> RingEvent {
         assert!(slot < self.capacity as usize);
         unsafe {
-            std::ptr::read(self.base.as_ptr().add(KOSM_BUS_INPUT_DESC_OFFSET).cast::<RingEvent>().add(slot))
+            std::ptr::read(self.base.as_ptr().add(GH_BUS_INPUT_DESC_OFFSET).cast::<RingEvent>().add(slot))
         }
     }
 
@@ -254,7 +253,7 @@ impl FakeKosmInputServer {
     }
 }
 
-impl Drop for FakeKosmInputServer {
+impl Drop for FakeBusInputServer {
     fn drop(&mut self) {
         self.header().magic.store(0, Ordering::Release);
         unsafe { libc::munmap(self.base.as_ptr().cast(), self.map_size) };

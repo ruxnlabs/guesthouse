@@ -244,7 +244,7 @@ fn on_the_own_vmm(test: &str, (vmm, kernel): (PathBuf, PathBuf)) -> (Setup, Arc<
         initrd: files.join("initrd"),
         append: guest::command_line(),
     };
-    let sound_helper = built("guesthouse-kosm-helper.exe");
+    let sound_helper = built("guesthouse-bus-helper.exe");
     let parts = Parts {
         vmm,
         sound_helper,

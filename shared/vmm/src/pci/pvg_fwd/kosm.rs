@@ -7,6 +7,12 @@ use super::*;
 use crate::layout::host_page_size;
 
 impl PvgFwdPci {
+    /// The entire nonempty range must fit in one guest RAM span. checked_offset
+    /// checks both the GPA addition and the offset into the backing memory.
+    fn valid_guest_range(&self, gpa: u64, len: u64) -> bool {
+        len != 0 && usize::try_from(len).is_ok_and(|len| self.shared.mem.checked_offset(gpa, len).is_some())
+    }
+
     fn hostmem_discard(&self, off: u64, len: u64) {
         let Some(ref hm) = self.hostmem else {
             return;
@@ -64,6 +70,10 @@ impl PvgFwdPci {
                 PVG_FWD_KOSM_FB_LENGTH => regs.fb_length = value,
                 PVG_FWD_KOSM_FB_DEPTH => regs.fb_depth = value,
                 PVG_FWD_KOSM_FB_MODE => {
+                    let fb_gpa = u64::from(regs.fb_page) << 14;
+                    if !self.valid_guest_range(fb_gpa, u64::from(regs.fb_length)) {
+                        return;
+                    }
                     let bytes = u64::from(value & 0xffff) * u64::from(value >> 16) * 4;
                     if regs.fb_on != 0
                         && regs.fb_mode != 0
@@ -166,24 +176,32 @@ impl PvgFwdPci {
                 if self.shared.gone.load(Ordering::Acquire) {
                     return;
                 }
-                let (kblock, devpage, kblock_size, hm_gpa) = {
+                let (kblock, devpage, kblock_size) = {
                     let regs = self.regs.lock().unwrap();
                     (
                         regs.kosm_reg[(PVG_FWD_KOSM_KBLOCK / 8) as usize],
                         regs.kosm_reg[(PVG_FWD_KOSM_DEVPAGE / 8) as usize],
                         regs.kosm_reg[(PVG_FWD_KOSM_KBLOCK_SIZE / 8) as usize],
-                        regs.hostmem_gpa,
                     )
                 };
-                if !self.send_clock() {
+                if !self.valid_guest_range(kblock, kblock_size)
+                    || !self.valid_guest_range(devpage, PVG_FWD_KOSM_PAGE)
+                {
                     return;
                 }
-                if !self.send_hostmem_gpa(hm_gpa) {
-                    return;
-                }
-                let setup_msg =
+                // Sampling the clock can race a BAR move. Read the GPA afterwards
+                // and put all the frames on the queue in one operation.
+                let clock = self.clock_message();
+                let setup =
                     PvgFwdMessage { kind: PVG_FWD_SETUP_KOSM, arg: 0, a: kblock, b: devpage, c: kblock_size };
-                if !self.send_async(setup_msg) {
+                let _order = self.hostmem_gpa_order.lock().unwrap();
+                let queued = if self.hostmem_size == 0 {
+                    self.send_batch(&[clock, setup])
+                } else {
+                    let gpa = self.regs.lock().unwrap().hostmem_gpa;
+                    self.send_batch(&[clock, self.hostmem_gpa_message(gpa), setup])
+                };
+                if !queued {
                     return;
                 }
                 {

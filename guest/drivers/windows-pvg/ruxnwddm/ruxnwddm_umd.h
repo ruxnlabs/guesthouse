@@ -22,9 +22,14 @@ struct ruxnwddm_umd_adapter_info {
 	unsigned int reserved[3];
 };
 
-// Mesh stages: KOSM_FEATURE_MESH, from protocol 1.10 on (caps.c checks both).
+// Mesh stages (1.10) and inline ray queries / mesh ranges / Split-ICD Vulkan
+// (1.12); caps.c static-asserts each bit against kosm_protocol.h.
 #define RUXNWDDM_UMD_KOSM_MESH		(1u << 14)
+#define RUXNWDDM_UMD_KOSM_RAY_QUERY	(1u << 18)
+#define RUXNWDDM_UMD_KOSM_MESH_RANGE	(1u << 19)
+#define RUXNWDDM_UMD_KOSM_VK_SPLIT	(1u << 25)
 #define RUXNWDDM_UMD_KOSM_MESH_VERSION	((1u << 16) | 10u)
+#define RUXNWDDM_UMD_KOSM_RT_VERSION	((1u << 16) | 12u)
 
 // What an allocation holds.
 #define RUXNWDDM_ALLOC_TEXTURE		1	// a 2D picture, rows of pitch bytes

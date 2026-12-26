@@ -3,7 +3,7 @@
 
 use super::XhciPci;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::{PortState, SlotState, XhciCore, XhciState, passthrough::*, regs::*};
+use super::{PortState, XhciCore, XhciState, passthrough::*, regs::*};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ impl XhciPci {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn attach_passthrough(
         &self,
-        client: &Arc<kosm_bus_host::UsbHelperClient>,
+        client: &Arc<guesthouse_bus_host::UsbHelperClient>,
         device_id: &str,
         vendor_id: u16,
         product_id: u16,
@@ -51,8 +51,9 @@ impl XhciPci {
         }
         // By the ports this controller has, of the speed the device needs.
         let superspeed = xhci_speed == SPEED_SUPER;
+        let max_pt_port = port_count(st.mouse.is_some(), MORE_USB2_PORTS);
         let usable =
-            |&(_, (port_id, usb3)): &(usize, (usize, bool))| usb3 == superspeed && port_id <= st.port_count();
+            |&(_, (port_id, usb3)): &(usize, (usize, bool))| usb3 == superspeed && port_id <= max_pt_port;
         let ports: Vec<(usize, (usize, bool))> =
             PASSTHROUGH_PORTS.into_iter().enumerate().filter(usable).collect();
         let Some(&(pi, (port_id, _))) = ports.iter().find(|(i, _)| st.passthrough[*i].is_none()) else {
@@ -117,13 +118,9 @@ impl XhciCore {
         for idx in 0..MAX_SLOTS {
             if st.slots[idx].port_id == port_id {
                 st.cancel_slot(idx);
-                if HELPER_TELLS {
-                    // The slot stays the guest's until it disables it. A device that is plugged in again
-                    // could get its number before, and the guest would then take the new one down.
-                    st.slots[idx].port_id = 0;
-                } else {
-                    st.slots[idx] = SlotState::default();
-                }
+                // Reserve the slot until Disable Slot. A late teardown must
+                // never disable a replacement that already reused the port.
+                st.slots[idx].port_id = 0;
             }
         }
         let removed = st.worker.detach(dev);

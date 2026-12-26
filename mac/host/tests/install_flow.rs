@@ -31,7 +31,7 @@ impl Support {
         let path = std::env::temp_dir().join(format!("ghi-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("Machines")).unwrap();
-        // The driver's files, as its build gathers them, and QEMU's firmware.
+        // The driver's files, as its build gathers them.
         let driver = path.join("driver");
         fs::create_dir_all(&driver).unwrap();
         for name in guesthouse_core::install::driver::REQUIRED {

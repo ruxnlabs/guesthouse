@@ -504,7 +504,7 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 			placed_tag(slot, hk->id, k->placed_offset, (uint32_t)info->length,
 				   info->options, bid, gpu);
 		}
-		objects[heap_h].references++;
+		InterlockedIncrement(&objects[heap_h].references);
 		WMT_MEMPTR_SET(info->memory, NULL);
 		info->gpu_address = gpu;
 		return h;
@@ -521,7 +521,7 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 	k->gpu_address = hk->gpu_address + offset;
 	k->cpu_va = (uint8_t *)hk->cpu_va + offset;
 	k->over = heap_h;
-	objects[heap_h].references++;
+	InterlockedIncrement(&objects[heap_h].references);
 	WMT_MEMPTR_SET(info->memory, k->cpu_va);
 	info->gpu_address = k->gpu_address;
 	return h;

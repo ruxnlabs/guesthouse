@@ -461,10 +461,10 @@ fn an_old_or_missing_driver_is_said_after_memory_and_disk_and_points_to_the_upda
     assert_eq!(rig.starts().len(), 4);
 }
 
-// New Machine → Use an Existing Disk: QEMU's firmware for ARM, where the agent's install finds it.
+// New Machine → Use an Existing Disk: ARM64 UEFI firmware, where the agent's install finds it.
 
 #[test]
-fn firmware_is_looked_for_beside_the_apps_qemu_then_the_bundle_the_environment_and_homebrew_last() {
+fn firmware_is_looked_for_beside_the_apps_vmm_then_the_bundle_the_environment_and_homebrew_last() {
     use crate::actions::new_machine::{HOMEBREW_FIRMWARE, find_firmware_files, firmware_dirs};
 
     let tmp = tempfile::tempdir().unwrap();

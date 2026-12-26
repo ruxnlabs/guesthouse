@@ -11,8 +11,8 @@
 #   SIGNED_DIR  holds the driver's files as the release build signed them (ruxnwddm-full.inf, its
 #               catalog and every file the INF names), GuesthouseResize.exe (built from
 #               GuesthouseResize.csproj), ruxnmft.dll, ruxnmft32.dll and optionally
-#               guesthouse-kosm-panel.exe, uninstall.exe, and kosmbus/ (kosmbus.cat plus
-#               the five signed Kosm-Bus INF/SYS pairs).
+#               guesthouse-kosm-panel.exe, uninstall.exe, and ghbus/ (ghbus.cat plus
+#               the five signed Guesthouse-Bus INF/SYS pairs).
 #               With ruxn-driver.cer, the PUBLIC certificate, the package is a test-signed one and
 #               setup.ps1 trusts it and turns test signing on; without it the catalog must be
 #               Microsoft's.
@@ -21,7 +21,7 @@
 #                 GuesthouseResize.exe
 #                 uninstall.exe             when SIGNED_DIR has one
 #                 driver\                   the INF, the catalog, the INF's files, the certificate
-#                 kosmbus\                  optional Kosm-Bus catalog, INFs, and signed .sys files
+#                 ghbus\                    optional Guesthouse-Bus catalog, INFs, and signed .sys files
 #                 Kosmodrom\guesthouse-kosm-panel.exe
 #                 media\ruxnmft*.dll        ARM64X and x86
 #                 LICENSE ...               the licences beside the driver's source
@@ -77,21 +77,21 @@ done
 if [ -f "$signed/ruxn-driver.cer" ]; then
 	cp "$signed/ruxn-driver.cer" "$out/driver/ruxn-driver.cer"
 fi
-if [ -d "$signed/kosmbus" ]; then
-	for file in "$signed/kosmbus"/*; do
+if [ -d "$signed/ghbus" ]; then
+	for file in "$signed/ghbus"/*; do
 		[ -e "$file" ] || continue
 		case $(basename "$file" | tr '[:upper:]' '[:lower:]') in
 		*.pfx | *.p12 | *.pvk | *.key | *.snk) die "$file looks like a private key. A package carries the public certificate only." ;;
 		esac
 	done
-	mkdir -p "$out/kosmbus"
-	[ -s "$signed/kosmbus/kosmbus.cat" ] || die "$signed/kosmbus/kosmbus.cat is missing or empty."
-	cp "$signed/kosmbus/kosmbus.cat" "$out/kosmbus/kosmbus.cat"
-	for drv in kosmbus kosminput kosmstream kosmnet kosmaudio; do
+	mkdir -p "$out/ghbus"
+	[ -s "$signed/ghbus/ghbus.cat" ] || die "$signed/ghbus/ghbus.cat is missing or empty."
+	cp "$signed/ghbus/ghbus.cat" "$out/ghbus/ghbus.cat"
+	for drv in ghbus ghinput ghstream ghnet ghaudio; do
 		for ext in inf sys; do
-			src_file=$signed/kosmbus/$drv.$ext
+			src_file=$signed/ghbus/$drv.$ext
 			[ -s "$src_file" ] || die "$src_file is missing or empty."
-			cp "$src_file" "$out/kosmbus/$drv.$ext"
+			cp "$src_file" "$out/ghbus/$drv.$ext"
 		done
 	done
 fi

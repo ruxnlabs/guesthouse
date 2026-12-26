@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Where a machine stands, and the moves between states. It is a pure function of the state and
-//! an event, so every rule is tested without a process: the agent turns what happens (a request,
-//! QEMU answering, QEMU exiting) into events and applies them one at a time.
+//! an event, so every rule is tested without a process. The agent turns requests, VMM replies
+//! and process exits into events and applies them one at a time.
 
+use crate::vmm::NATIVE_VMM_BINARY;
 use guesthouse_state_core::common::State;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -18,16 +19,16 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Stopped,
-    /// QEMU is started but has not opened its control socket yet.
+    /// The VMM is starting and has yet to open its control socket.
     Starting,
     Running,
-    /// A live QEMU whose monitor has not confirmed the run state yet.
+    /// The VMM is alive but has yet to confirm whether the guest is running.
     Unresponsive,
-    /// QEMU holds the guest (QMP `stop`): its processors stand, its memory and devices stay, its
-    /// disk writes are flushed. Only this host has it; see `PAUSED`.
+    /// The VMM holds the guest with `stop`. Its processors pause, memory and devices stay
+    /// in place, and the VMM flushes disk writes. See `PAUSED`.
     Paused,
-    /// The guest was asked to power off, or QEMU is being forced off. `stalled` is set when it
-    /// has not gone in time; only then does the card offer Force Off.
+    /// The guest was asked to power off, or the VMM is being forced off. The card offers
+    /// Force Off once the shutdown times out and `stalled` is set.
     ShuttingDown {
         stalled: bool,
     },
@@ -109,7 +110,7 @@ impl Status {
         matches!(self, Status::ShuttingDown { stalled: true })
     }
 
-    /// Whether a QEMU process is, or may be, there.
+    /// Whether the VMM process may still be alive.
     pub fn is_alive(&self) -> bool {
         matches!(
             self,
@@ -128,39 +129,42 @@ pub enum Event {
     Start,
     ShutDown,
     ForceOff,
-    /// Hold a running machine (QMP `stop`). A paused one stays paused.
+    /// Hold a running machine (`stop`). A paused one stays paused.
     Pause,
-    /// Let a paused machine go on (QMP `cont`). A running one stays running.
+    /// Let a paused machine go on (`cont`). A running one stays running.
     Continue,
     /// The start that follows a guest's own restart (`Ending::restarts`).
     StartAgain,
-    /// QEMU could not be started at all.
+    /// The VMM could not be started.
     StartRefused {
         reason: String,
     },
-    /// QEMU opened its control socket.
+    /// The VMM answered on its control socket.
     Ready,
-    /// QEMU did not open its control socket in time.
+    /// The VMM did not open its control socket in time.
     StartTimedOut,
     /// The guest has not gone in time after being asked, or after a force off.
     ShutdownStalled,
     /// The guest was asked to power off and is known to pass over it, so it runs on.
     ShutdownPassedOver,
-    /// The QEMU process is gone (or the graphics process, which takes the machine with it).
+    /// The VMM process is gone (or the graphics process, which takes the machine with it).
     Exited(Ending),
 }
 
-/// What is known of how QEMU ended.
+/// What is known of how the VMM ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ending {
-    /// It ended the way a guest that powers itself off ends it: exit status 0 with no word of a
-    /// signal, or, for a QEMU the agent found running, removal of its pid file without a
-    /// signal or fatal error. A running machine that ends clean is stopped, not failed.
+    /// A child exited with status 0 and no signal, or an adopted VMM removed its pid file
+    /// without reporting a signal or fatal error. A clean exit stops a running machine.
     pub clean: bool,
     /// The guest restarts (Restart in the guest, or Force Restart): the VMM left so that another
     /// can take its place.
     pub restarts: bool,
-    /// How it ended, in words ("QEMU crashed (signal 11, SIGSEGV)"); empty when nothing is known.
+    /// The VMM could not save all guest disks, NVRAM, or TPM state before exiting (exit 74 /
+    /// `LastSaves` timeout or flush error). Even a requested shutdown or restart must surface this
+    /// as a failure and must not automatically start the VM again.
+    pub unsaved: bool,
+    /// How it ended in words ("guesthouse-vmm crashed (signal 11, SIGSEGV)"), empty if unknown.
     pub how: String,
     /// The first line it printed, which says why a start failed.
     pub first_line: Option<String>,
@@ -176,23 +180,19 @@ impl Ending {
         Ending { clean, how: how.into(), ..Ending::default() }
     }
 
-    fn backend_name(&self) -> &'static str {
-        crate::vmm::VmmKind::GuesthouseVmm.display_name()
-    }
-
     /// Why a start failed: the first line the VMM printed, else how it ended.
     fn start_reason(&self) -> String {
         self.first_line
             .clone()
             .or_else(|| (!self.how.is_empty()).then(|| self.how.clone()))
-            .unwrap_or_else(|| format!("{} exited before it was ready", self.backend_name()))
+            .unwrap_or_else(|| format!("{NATIVE_VMM_BINARY} exited before it was ready"))
     }
 
     /// Why a running machine is gone: how it ended, and the last line it printed.
     fn run_reason(&self) -> String {
         let fallback;
         let how = if self.how.is_empty() {
-            fallback = format!("{} ended without being asked", self.backend_name());
+            fallback = format!("{NATIVE_VMM_BINARY} ended without being asked");
             fallback.as_str()
         } else {
             self.how.as_str()
@@ -214,8 +214,8 @@ impl fmt::Display for Refused {
     }
 }
 
-/// The state after `event`. What the user asks for that does not fit is refused; what the
-/// machinery reports late (QEMU answering after a force off, say) changes nothing.
+/// The state after `event`. Invalid requests are refused. Late events, such as a VMM reply
+/// after Force Off, leave the state unchanged.
 pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
     use Status::*;
     let unchanged = || Ok(status.clone());
@@ -234,7 +234,7 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
         Event::ForceOff => match status {
-            // QMP `quit` ends a held QEMU as well; it is not continued first.
+            // `quit` also ends a paused guest without resuming it first.
             Starting | Running | Paused | Unresponsive | ShuttingDown { .. } => {
                 Ok(ShuttingDown { stalled: false })
             }
@@ -260,7 +260,7 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::StartRefused { reason } => match status {
             Starting => Ok(Failed { reason: reason.clone(), stage: Stage::Start, log: None }),
-            // Forced off before there was a QEMU, and now there will be none.
+            // Force Off arrived before the VMM could start.
             ShuttingDown { .. } => Ok(Stopped),
             _ => unchanged(),
         },
@@ -270,7 +270,7 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::StartTimedOut => match status {
             Starting => Ok(Failed {
-                reason: "QEMU did not open its control socket in time".into(),
+                reason: format!("{NATIVE_VMM_BINARY} did not open its control socket in time"),
                 stage: Stage::Start,
                 log: None,
             }),
@@ -294,7 +294,11 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             Running | Paused | Unresponsive => {
                 Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() })
             }
-            // Whatever the status, it went because it was asked to.
+            // Whatever the status, it went because it was asked to — unless it could not save its
+            // disks/NVRAM/TPM, which must surface as Failed and suppress any queued restart.
+            ShuttingDown { .. } if ending.unsaved => {
+                Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() })
+            }
             ShuttingDown { .. } => Ok(Stopped),
             Stopped | Failed { .. } => unchanged(),
         },
@@ -436,45 +440,51 @@ mod tests {
 
     #[test]
     fn a_failed_start_keeps_its_reason() {
-        let refused = Event::StartRefused { reason: "no QEMU".into() };
-        assert_eq!(next(&Starting, &refused), Ok(failed("no QEMU")));
+        let refused = Event::StartRefused { reason: "guesthouse-vmm unavailable".into() };
+        assert_eq!(next(&Starting, &refused), Ok(failed("guesthouse-vmm unavailable")));
         assert_eq!(next(&Starting, &exited(false, "cannot open disk")), Ok(failed("cannot open disk")));
         // Even a clean exit before the machine was up is a failure.
         assert_eq!(
             next(&Starting, &exited(true, "")),
             Ok(failed("guesthouse-vmm exited before it was ready"))
         );
-        assert!(matches!(next(&Starting, &Event::StartTimedOut), Ok(Failed { .. })));
+        assert_eq!(
+            next(&Starting, &Event::StartTimedOut),
+            Ok(failed("guesthouse-vmm did not open its control socket in time"))
+        );
     }
 
     #[test]
     fn exiting_by_itself_is_told_from_a_crash() {
         assert_eq!(next(&Running, &exited(true, "")), Ok(Stopped));
         assert_eq!(
-            next(&Running, &exited(false, "QEMU exited with status 3")),
-            Ok(failed_running("QEMU exited with status 3"))
+            next(&Running, &exited(false, "guesthouse-vmm exited with status 3")),
+            Ok(failed_running("guesthouse-vmm exited with status 3"))
         );
     }
 
     #[test]
     fn a_failure_says_whether_it_came_at_the_start_or_in_the_middle_of_a_run() {
-        let log = PathBuf::from("/run/win/qemu.log");
+        let log = PathBuf::from("/run/win/vmm.log");
         let ending = Ending {
             clean: false,
             restarts: false,
-            how: "QEMU was ended by signal 9 (SIGKILL)".into(),
-            first_line: Some("qemu: warning: an early word".into()),
-            last_line: Some("qemu: hvf: something late".into()),
+            unsaved: false,
+            how: "guesthouse-vmm was ended by signal 9 (SIGKILL)".into(),
+            first_line: Some("guesthouse-vmm: warning: an early word".into()),
+            last_line: Some("guesthouse-vmm: hvf: something late".into()),
             log: Some(log.clone()),
         };
         let at_start = next(&Starting, &Event::Exited(ending.clone())).unwrap();
         assert_eq!(at_start.stage(), Some(Stage::Start));
-        assert_eq!(at_start.reason(), Some("qemu: warning: an early word"));
+        assert_eq!(at_start.reason(), Some("guesthouse-vmm: warning: an early word"));
         let mid_run = next(&Running, &Event::Exited(ending)).unwrap();
         assert_eq!(mid_run.stage(), Some(Stage::Run));
         assert_eq!(
             mid_run.reason(),
-            Some("QEMU was ended by signal 9 (SIGKILL). Its log ends: qemu: hvf: something late")
+            Some(
+                "guesthouse-vmm was ended by signal 9 (SIGKILL). Its log ends: guesthouse-vmm: hvf: something late"
+            )
         );
         assert_eq!(mid_run.log(), Some(log.as_path()));
         // Nothing known is said as such, never as a clean stop.
@@ -499,7 +509,7 @@ mod tests {
         assert_eq!(next(&failed("x"), &exited(true, "")), Ok(failed("x")));
         let late = Event::StartRefused { reason: "r".into() };
         assert_eq!(next(&Running, &late), Ok(Running));
-        // Forced off while it started: there is no QEMU whose end would be told.
+        // Force Off interrupted startup before a VMM could report its exit.
         assert_eq!(next(&ShuttingDown { stalled: true }, &late), Ok(Stopped));
     }
 
@@ -542,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn qemu_ending_while_paused_ends_the_machine_as_if_it_ran() {
+    fn vmm_ending_while_paused_ends_the_machine_as_if_it_ran() {
         assert_eq!(next(&Paused, &exited(true, "")), Ok(Stopped));
         assert_eq!(next(&Paused, &exited(false, "signal 9")), Ok(failed_running("signal 9")));
         // What the machinery reports late leaves a paused machine paused.

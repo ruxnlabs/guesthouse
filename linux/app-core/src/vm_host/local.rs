@@ -21,10 +21,10 @@ use crate::kept_logs;
 use crate::log::write_log;
 use crate::machine::{Machine, sorted_names};
 use crate::native_vmm::{
-    KOSM_SWTPM_PID_FILE, NATIVE_FORWARDS_FILE, NamespaceHost, NativeForwardsNote, NativeHelperKind,
+    BUS_SWTPM_PID_FILE, NATIVE_FORWARDS_FILE, NamespaceHost, NativeForwardsNote, NativeHelperKind,
     NativeHelperSpec, NativeTpmSpec, NativeVmmLaunchPlan, TPM_SUBDIR, VMM_NOTE_FILE,
 };
-use crate::processes::{kosm_helper_pids, memory_taken, passt_pid, qemu_pid};
+use crate::processes::{bus_helper_pids, memory_taken, passt_pid, qemu_pid};
 use crate::run_files::GUEST_SERIAL;
 use crate::setup::swtpm_profile::{self, missing_rules};
 use crate::start_checks::SECOND_INSTANCE_REFUSAL;
@@ -289,7 +289,7 @@ impl LocalHost<'_> {
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
         plan.note_remote_view_forward()?;
         self.end_passt();
-        self.end_kosm_helpers();
+        self.end_bus_helpers();
         self.clear_native_notes();
         let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
         let _ = fs::remove_file(self.run_file(VMM_CONTROL_SOCKET));
@@ -612,7 +612,7 @@ impl VmHost for LocalHost<'_> {
             how = crate::stopped::saved(self.context, machine).and(how);
         }
         self.end_passt();
-        self.end_kosm_helpers();
+        self.end_bus_helpers();
         crate::remote_view::end(self.context, None);
         crate::remote_view::sweep_clocks(self.context, machine);
         crate::plugins::end(self.context, None);
@@ -628,7 +628,7 @@ impl VmHost for LocalHost<'_> {
         }
         if qemu_pid(self.context, None).is_none() {
             self.end_passt();
-            self.end_kosm_helpers();
+            self.end_bus_helpers();
             crate::remote_view::end(self.context, None);
             crate::plugins::end(self.context, None);
         }

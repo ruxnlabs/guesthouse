@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
 use super::regs::SPEED_SUPER;
 use super::storage::{CBW_SIG, build_csw, handle_bot_control};
-use crate::os::FileExt;
+use crate::os::{FileExt, sync_file_barrier, sync_file_full};
 use crate::storage::{Flushed, open_own};
 
 const SECTOR_SIZE: u64 = 512;
@@ -79,7 +79,7 @@ impl StickImage {
         let guard = self.writes.lock().unwrap();
         self.file.write_all_at(&target.buf, target.byte_offset)?;
         drop(guard);
-        if target.fua { self.sync_with(File::sync_data) } else { Ok(()) }
+        if target.fua { self.sync_with(sync_file_barrier) } else { Ok(()) }
     }
 
     fn sync_with(&self, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
@@ -92,10 +92,9 @@ impl StickImage {
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
-        self.sync_with(File::sync_all)
+        self.sync_with(sync_file_full)
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub(crate) fn save(&self) -> bool {
         let saved = self.sync();
         if let Err(e) = &saved {
@@ -110,16 +109,8 @@ impl StickImage {
     }
 }
 
-// Elsewhere LastSaves waits for the image. A second sync here would have no time limit.
-#[cfg(target_os = "macos")]
-impl Drop for StickImage {
-    fn drop(&mut self) {
-        let _ = self.file.sync_all();
-    }
-}
-
 impl UsbMassStorageStick {
-    /// Open a regular read-write disk image without following symlinks.
+    /// Open a regular read-write disk image without following symlinks and claim it exclusively.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let file = open_own(OpenOptions::new().read(true).write(true), path)?;
         let meta = file.metadata()?;
@@ -129,6 +120,8 @@ impl UsbMassStorageStick {
                 format!("USB stick path {} is not a regular file", path.display()),
             ));
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::storage::claim_alone(&file)?;
         let byte_len = meta.len();
         if byte_len < SECTOR_SIZE {
             return Err(io::Error::new(
@@ -404,7 +397,7 @@ impl UsbMassStorageStick {
             0x2a => self.handle_write10(tag, data_len, dir_in, &cdb),
             0x35 => {
                 // SYNCHRONIZE CACHE(10).
-                match self.image.sync_with(File::sync_data) {
+                match self.image.sync_with(sync_file_barrier) {
                     Ok(()) => self.finish_no_data_ok(tag, data_len, dir_in),
                     Err(_) => self.fail_command(
                         tag,
@@ -760,7 +753,7 @@ impl UsbDevice for UsbMassStorageStick {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::storage::last_saves::tests::a_dead_disk_is_given_up_and_a_slow_one_is_saved;
@@ -773,10 +766,22 @@ mod tests {
         a_dead_disk_is_given_up_and_a_slow_one_is_saved(move || stick.save(), || drop(held));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_later_sync_cannot_hide_a_stick_writeback_error_at_shutdown() {
         let image = StickImage { file: tempfile::tempfile().unwrap(), writes: Mutex::default() };
         image.fail_sync();
         assert!(!image.save());
+    }
+
+    #[test]
+    fn a_writable_usb_stick_cannot_be_opened_twice_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stick.img");
+        std::fs::write(&path, vec![0u8; 4 * 512]).unwrap();
+        let first = UsbMassStorageStick::open(&path).unwrap();
+        assert!(UsbMassStorageStick::open(&path).is_err(), "second concurrent open must fail");
+        drop(first);
+        assert!(UsbMassStorageStick::open(&path).is_ok(), "reopen after drop must succeed");
     }
 }

@@ -7,8 +7,8 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::OwnedHandle;
 use std::process::{Command, Stdio};
 
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
 use super::tpm::Tpm;
 use super::*;

@@ -86,8 +86,16 @@ pub mod gpu_flag {
     pub const UNIFIED_AUX_SURFACE: u64 = 1 << 37;
 }
 
-/// Flags.Info bits.
+/// Flags.Info bits (gmmlib's `GMM_RESOURCE_FLAG.Info`).
 pub mod info_flag {
+    /// CPU-cacheable allocation; belongs in cached guest pages rather than write-combined VRAM.
+    pub const CACHEABLE: u64 = 1 << 2;
+    /// Backed by existing system memory.
+    pub const EXISTING_SYS_MEM: u64 = 1 << 5;
+    /// 5-bit GTT mapping type field (bits 8..=12).
+    pub const GTT_MAP_TYPE_MASK: u64 = 0x1F << 8;
+    /// Cached (write-back) GTT mapping type (value 4 in `GTT_MAP_TYPE_MASK`).
+    pub const GTT_MAP_CACHED: u64 = 4 << 8;
     pub const LINEAR: u64 = 1 << 19;
     pub const MEDIA_COMPRESSED: u64 = 1 << 20;
     pub const NOT_LOCKABLE: u64 = 1 << 24;
@@ -256,15 +264,29 @@ impl Resource {
             && (self.compressed() || (self.info_flags & info_flag::NOT_LOCKABLE != 0 && render_or_depth));
         let kind_bits =
             if compress { self.usage | COMPRESSED_KIND_BIT } else { self.usage & !COMPRESSED_KIND_BIT };
+        let cpu_cached_or_sysmem = self.info_flags & (info_flag::CACHEABLE | info_flag::EXISTING_SYS_MEM)
+            != 0
+            || (self.info_flags & info_flag::GTT_MAP_TYPE_MASK) == info_flag::GTT_MAP_CACHED;
+        // Taken up only with GUESTHOUSE_INTEL_VRAM_LOCK=1; CPU views do not decompress FlatCCS.
+        // CPU-cacheable and ExistingSysMem allocations move to cached guest pages instead of
+        // losing CACHED_FOR_CPU over the write-combined BAR.
+        let cpu_in_video = self.bytes() != 0 && self.size_is_sane() && !compress && !cpu_cached_or_sysmem;
         AllocationShape {
             size: exact.next_multiple_of(PAGE),
             exact_size: exact,
             surface: self.surface(),
             gpu_cached: false,
             kind: MemoryKind(kind_bits),
-            // Taken up only with GUESTHOUSE_INTEL_VRAM_LOCK=1; CPU views do not decompress FlatCCS.
-            cpu_in_video: !compress,
+            cpu_in_video,
         }
+    }
+
+    /// [`Self::shape`] for a card: an integrated GPU's video memory is write-back system RAM with
+    /// no BAR to lay into the window.
+    pub fn shape_on(&self, has_vram: bool) -> AllocationShape {
+        let mut shape = self.shape();
+        shape.cpu_in_video &= has_vram;
+        shape
     }
 
     /// A 2D resource's shape, for copies to the screen. The format word the guest's kernel reads
@@ -313,6 +335,13 @@ pub(crate) mod tests {
         put_qword(&mut data, at::PITCH, 1024);
         put_qword(&mut data, at::SIZE, 0x1_0000);
         put_dword(&mut data, at::BUILD_STAMP, 0x000F_0001);
+        data
+    }
+
+    /// A linear render target with the given `Flags.Info` value.
+    pub fn render_target_with_info(info_flags: u64) -> Vec<u8> {
+        let mut data = render_target();
+        put_qword(&mut data, at::INFO_FLAGS, info_flags);
         data
     }
 
@@ -479,5 +508,36 @@ pub(crate) mod tests {
         let linear_shape = Resource::parse(&linear).unwrap().shape();
         assert_eq!(linear_shape.kind.0 & COMPRESSED_KIND_BIT, 0);
         assert!(linear_shape.cpu_in_video);
+    }
+
+    #[test]
+    fn cacheable_and_existing_sysmem_move_to_guest_pages_and_igpu_never_stays_in_vram() {
+        const GTT_MAP_WC: u64 = 1 << 8;
+        const UNRELATED_HIGH_BITS: u64 = 1 << 51 | 1 << 55;
+
+        let with_info_flags =
+            |info_flags: u64| Resource::parse(&render_target_with_info(info_flags)).unwrap();
+
+        for flags in [info_flag::LINEAR | GTT_MAP_WC, info_flag::LINEAR | GTT_MAP_WC | UNRELATED_HIGH_BITS] {
+            let resource = with_info_flags(flags);
+            assert!(resource.shape().cpu_in_video, "{flags:#x}");
+            assert!(resource.shape_on(true).cpu_in_video, "{flags:#x}");
+            assert!(!resource.shape_on(false).cpu_in_video, "{flags:#x}");
+        }
+
+        for flags in [
+            info_flag::LINEAR | info_flag::CACHEABLE | info_flag::GTT_MAP_CACHED,
+            info_flag::LINEAR | info_flag::GTT_MAP_CACHED | UNRELATED_HIGH_BITS,
+            info_flag::LINEAR | info_flag::EXISTING_SYS_MEM | GTT_MAP_WC,
+        ] {
+            let resource = with_info_flags(flags);
+            assert!(!resource.shape().cpu_in_video, "{flags:#x}");
+            assert!(!resource.shape_on(true).cpu_in_video, "{flags:#x}");
+        }
+
+        assert!(!Resource::parse(&[]).unwrap().shape().cpu_in_video);
+        let mut oversized = render_target();
+        put_qword(&mut oversized, at::SIZE, LARGEST + 1);
+        assert!(!Resource::parse(&oversized).unwrap().shape().cpu_in_video);
     }
 }

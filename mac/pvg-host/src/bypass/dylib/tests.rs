@@ -17,6 +17,28 @@ fn a_dylib_that_does_not_load_is_not_offered() {
 }
 
 #[test]
+fn hdr10_flags_default_to_v2_and_honor_legacy_opt_in_and_kill_switch() {
+    assert_eq!(hdr10_flags_from_env(None), KOSM_HOST_OWNED_SCANOUT_HDR10_V2);
+    assert_eq!(hdr10_flags_from_env(Some("")), KOSM_HOST_OWNED_SCANOUT_HDR10_V2);
+    assert_eq!(
+        hdr10_flags_from_env(Some("1")),
+        KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2
+    );
+    assert_eq!(
+        hdr10_flags_from_env(Some("true")),
+        KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2
+    );
+    assert_eq!(
+        hdr10_flags_from_env(Some(" ON ")),
+        KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2
+    );
+    assert_eq!(hdr10_flags_from_env(Some("0")), 0);
+    assert_eq!(hdr10_flags_from_env(Some("false")), 0);
+    assert_eq!(hdr10_flags_from_env(Some(" OFF ")), 0);
+    assert_ne!(KOSM_HOST_OWNED_SCANOUT_HDR10_V2, KOSM_HOST_OWNED_SCANOUT_ZERO_COPY);
+}
+
+#[test]
 fn k_show_routes_storage_and_transfer_to_matching_slots() {
     assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
     assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));
@@ -166,25 +188,33 @@ fn per_vm_pipeline_archive_isolation_traversal_fallback_and_dev_override() {
     use std::ffi::OsStr;
 
     let support = Path::new("/tmp/support-root");
+    let gpu_key = "apple10-m4-27d12-a1b2c3d4";
+    let other_gpu_key = "apple9-m4-26e01-55667788";
 
     // Two distinct VMs receive distinct per-VM archive files and writable folders.
-    let (arc_a, dir_a) = resolve_archive_with(None, Some(support), "lane1");
-    let (arc_b, dir_b) = resolve_archive_with(None, Some(support), "lane2");
+    let (arc_a, dir_a) = resolve_archive_with_key(None, Some(support), "lane1", gpu_key);
+    let (arc_b, dir_b) = resolve_archive_with_key(None, Some(support), "lane2", gpu_key);
+    let (arc_a_other, dir_a_other) = resolve_archive_with_key(None, Some(support), "lane1", other_gpu_key);
     assert_eq!(dir_a, Some(support.join("kosm/machines/lane1")));
     assert_eq!(dir_b, Some(support.join("kosm/machines/lane2")));
+    assert_eq!(dir_a_other, dir_a);
     assert_eq!(
         arc_a.unwrap().to_str().unwrap(),
-        "/tmp/support-root/kosm/machines/lane1/kosm-pipelines.mtl4archive"
+        format!("/tmp/support-root/kosm/machines/lane1/{gpu_key}/kosm-pipelines.mtl4archive")
     );
     assert_eq!(
         arc_b.unwrap().to_str().unwrap(),
-        "/tmp/support-root/kosm/machines/lane2/kosm-pipelines.mtl4archive"
+        format!("/tmp/support-root/kosm/machines/lane2/{gpu_key}/kosm-pipelines.mtl4archive")
+    );
+    assert_eq!(
+        arc_a_other.unwrap().to_str().unwrap(),
+        format!("/tmp/support-root/kosm/machines/lane1/{other_gpu_key}/kosm-pipelines.mtl4archive")
     );
 
     // Path-traversal and unusual VM IDs hash deterministically to distinct `vm-<16hex>` folders
     // strictly inside `kosm/machines/` rather than colliding on `default` (`SEC-W3D-04`).
-    let (arc_trav_a, dir_trav_a) = resolve_archive_with(None, Some(support), "../../etc");
-    let (arc_trav_b, dir_trav_b) = resolve_archive_with(None, Some(support), "../../var");
+    let (arc_trav_a, dir_trav_a) = resolve_archive_with_key(None, Some(support), "../../etc", gpu_key);
+    let (arc_trav_b, dir_trav_b) = resolve_archive_with_key(None, Some(support), "../../var", gpu_key);
     let dir_trav_a = dir_trav_a.expect("hashed traversal dir A");
     let dir_trav_b = dir_trav_b.expect("hashed traversal dir B");
     assert_eq!(dir_trav_a.parent(), Some(support.join("kosm/machines").as_path()));
@@ -193,31 +223,55 @@ fn per_vm_pipeline_archive_isolation_traversal_fallback_and_dev_override() {
     assert!(dir_trav_a.file_name().unwrap().to_str().unwrap().starts_with("vm-"));
     assert_eq!(
         arc_trav_a.unwrap().to_str().unwrap(),
-        dir_trav_a.join("kosm-pipelines.mtl4archive").to_str().unwrap()
+        dir_trav_a.join(gpu_key).join("kosm-pipelines.mtl4archive").to_str().unwrap()
     );
     assert_eq!(
         arc_trav_b.unwrap().to_str().unwrap(),
-        dir_trav_b.join("kosm-pipelines.mtl4archive").to_str().unwrap()
+        dir_trav_b.join(gpu_key).join("kosm-pipelines.mtl4archive").to_str().unwrap()
     );
 
     // Only a completely empty VM ID falls back to `default`.
-    let (arc_empty, dir_empty) = resolve_archive_with(None, Some(support), "");
+    let (arc_empty, dir_empty) = resolve_archive_with_key(None, Some(support), "", gpu_key);
     assert_eq!(dir_empty, Some(support.join("kosm/machines/default")));
     assert_eq!(
         arc_empty.unwrap().to_str().unwrap(),
-        "/tmp/support-root/kosm/machines/default/kosm-pipelines.mtl4archive"
+        format!("/tmp/support-root/kosm/machines/default/{gpu_key}/kosm-pipelines.mtl4archive")
     );
 
     // Explicit GUESTHOUSE_KOSM_ARCHIVE dev override wins; empty disables archive without dir.
-    let (arc_ov, dir_ov) = resolve_archive_with(
+    let (arc_ov, dir_ov) = resolve_archive_with_key(
         Some(OsStr::new("/tmp/dev-override/custom.mtl4archive")),
         Some(support),
         "lane1",
+        gpu_key,
     );
     assert_eq!(dir_ov, Some(PathBuf::from("/tmp/dev-override")));
     assert_eq!(arc_ov.unwrap().to_str().unwrap(), "/tmp/dev-override/custom.mtl4archive");
 
-    let (arc_off, dir_off) = resolve_archive_with(Some(OsStr::new("")), Some(support), "lane1");
+    let (arc_off, dir_off) = resolve_archive_with_key(Some(OsStr::new("")), Some(support), "lane1", gpu_key);
     assert_eq!(dir_off, None);
     assert_eq!(arc_off.unwrap().to_str().unwrap(), "");
+}
+
+#[test]
+fn canonicalize_best_effort_resolves_symlinked_support_dir_even_before_subdirs_exist() {
+    let base = std::env::temp_dir().join(format!("gh-pvg-sym-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_support = base.join("real-volume/Guesthouse");
+    let link_support = base.join("Application Support/Guesthouse");
+    std::fs::create_dir_all(&real_support).unwrap();
+    std::fs::create_dir_all(link_support.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real_support, &link_support).unwrap();
+
+    let canon_support = canonicalize_best_effort(link_support.clone());
+    let expected_support = std::fs::canonicalize(&real_support).unwrap();
+    assert_eq!(canon_support, expected_support);
+
+    let nested = link_support.join("kosm/machines/vm1/apple10-m4-26b123-d948e7ba/kosm-pipelines.mtl4archive");
+    let canon_nested = canonicalize_best_effort(nested);
+    assert_eq!(
+        canon_nested,
+        expected_support.join("kosm/machines/vm1/apple10-m4-26b123-d948e7ba/kosm-pipelines.mtl4archive")
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

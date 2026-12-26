@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Kosmodrom device, host-memory, and Kosm-Bus service launch tests.
+//! Kosmodrom device and host-memory launch tests.
 
 use super::*;
 
@@ -12,7 +12,9 @@ fn a_start_needs_the_dylib_beside_the_graphics_process() {
     assert!(kosm_cannot_start(true, &host).unwrap().contains(KOSM_DYLIB));
     std::fs::write(folder.join(KOSM_DYLIB), b"").unwrap();
     assert_eq!(kosm_cannot_start(true, &host), None);
-    assert!(kosm_cannot_start(false, &host).unwrap().contains("kosm-only"));
+    let unsupported = kosm_cannot_start(false, &host).unwrap();
+    assert_eq!(unsupported, "this VMM does not support kosm-only graphics");
+    assert!(unsupported.contains("kosm-only"));
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -69,31 +71,16 @@ fn unified_ram_budget_scales_auto_hostmem_on_16gb_macs_and_flags_overcommit() {
     let win = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, COMPACT_HOST_RAM_MB, None);
     assert_eq!(win.hostmem_bar2_mb, 0);
     assert!(!win.hostmem_scaled);
+    let win_large = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, 32 * 1024, None);
+    assert_eq!(win_large.hostmem_bar2_mb, 0);
+    assert!(!win_large.hostmem_scaled);
+    let win_opt_in = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, 32 * 1024, Some("1024"));
+    assert_eq!(win_opt_in.hostmem_bar2_mb, 1024);
+    assert!(!win_opt_in.hostmem_scaled);
+    let mac_kind = budget_for_launch_with_override("macos", true, 8192, 0, None, 32 * 1024, None);
+    assert_eq!(mac_kind.hostmem_bar2_mb, 0);
+    assert!(!mac_kind.hostmem_scaled);
     let unknown = budget_for_launch_with_override(LINUX, true, 8192, 0, None, 0, None);
     assert_eq!(unknown.hostmem_bar2_mb, DEFAULT_HOSTMEM_MB);
     assert!(!unknown.overcommitted);
-}
-
-#[test]
-fn kosm_bus_services_override_defaults_to_input_stream_and_parses_wave2_services() {
-    assert_eq!(
-        kosm_bus_services_with_override(None),
-        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("")),
-        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("input+stream+fs+net+audio")),
-        KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("fs:net|audio")),
-        KosmBusServices { input: false, stream: false, fs: true, net: true, audio: true }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("unknown")),
-        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
-    );
 }

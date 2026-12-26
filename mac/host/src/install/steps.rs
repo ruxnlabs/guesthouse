@@ -270,7 +270,7 @@ impl RealSteps<'_> {
                     "Windows needs an installer you choose. Save the Windows 11 installer for ARM from Microsoft's page, then choose it here.",
                 ));
             }
-            (Guest::Ubuntu | Guest::Debian | Guest::Fedora, Source::File { path }) => {
+            (Guest::Ubuntu | Guest::Debian | Guest::Fedora | Guest::GamingLinux, Source::File { path }) => {
                 let path = PathBuf::from(path);
                 if !path.is_file() {
                     return Err(StepError::coded(
@@ -312,7 +312,7 @@ impl RealSteps<'_> {
                     None => return Ok(Ended::Stopped),
                 }
             }
-            (Guest::Fedora, Source::Download) => {
+            (Guest::Fedora | Guest::GamingLinux, Source::Download) => {
                 // The checksum file is named for the compose, which the folder's listing says.
                 let listing = self.transport.text(fedora::RELEASE_URL).map_err(from_fetch)?;
                 let sums_name = fedora::sums_name(&listing).map_err(StepError::new)?;
@@ -333,7 +333,7 @@ impl RealSteps<'_> {
             }
         };
         // A cloud image becomes the machine's disk; it is no disc to start from.
-        let cloud = matches!(self.setup.guest, Guest::Debian | Guest::Fedora);
+        let cloud = matches!(self.setup.guest, Guest::Debian | Guest::Fedora | Guest::GamingLinux);
         let key = if cloud { DISK_IMAGE_KEY } else { "installer" };
         set_keys(&self.folder(), &[(key, Some(&installer.display().to_string()))])?;
         // The driver comes with the installer, so a missing package stops the install here and
@@ -398,6 +398,11 @@ impl RealSteps<'_> {
             File::create(&disk)
                 .and_then(|file| file.set_len(self.setup.disk_gb * 1024 * 1024 * 1024))
                 .map_err(|e| StepError::new(format!("Cannot make the disk: {e}")))?;
+            if disk.parent() != Some(folder.as_path())
+                && crate::backup::is_excluded_from_backup(&folder).unwrap_or(false)
+            {
+                let _ = crate::backup::set_excluded_from_backup(&disk, true);
+            }
         }
         if !folder.join("code.fd").exists() || !folder.join("vars.fd").exists() {
             let (code, vars) = find_firmware(&self.setup.firmware_dirs)?;
@@ -452,6 +457,7 @@ impl RealSteps<'_> {
         let label = match self.setup.guest {
             Guest::Windows => {
                 let language = setting(&folder, "installer_language");
+                let win_keyboard = crate::keyboard_layout::mac_windows_layout();
                 let answers_data = windows::Answers {
                     account: &account,
                     password: &secret,
@@ -459,6 +465,7 @@ impl RealSteps<'_> {
                     edition: if express { "" } else { windows::EDITION },
                     ui_language: language.as_deref(),
                     time_zone: Some(windows::host_time_zone()),
+                    keyboard_locale: win_keyboard.map(|k| k.input_locale),
                     lean: self.setup.lean,
                 };
                 let text = if express {
@@ -578,7 +585,7 @@ impl RealSteps<'_> {
                 }
                 "CIDATA"
             }
-            Guest::Debian | Guest::Fedora => {
+            Guest::Debian | Guest::Fedora | Guest::GamingLinux => {
                 self.cloud_answers(&answers, &account, &secret)?;
                 "CIDATA"
             }
@@ -683,7 +690,7 @@ impl RealSteps<'_> {
         let folder = self.folder();
         let disk = self.disk_path();
         let size = self.setup.disk_gb * 1024 * 1024 * 1024;
-        if matches!(self.setup.guest, Guest::Debian | Guest::Fedora) {
+        if matches!(self.setup.guest, Guest::Debian | Guest::Fedora | Guest::GamingLinux) {
             self.image_disk(&folder, &disk, size)?;
         } else {
             File::create(&disk)
@@ -733,7 +740,7 @@ impl RealSteps<'_> {
         let usual = match guest {
             Guest::Windows => 25 * 60_000,
             Guest::Ubuntu => UBUNTU_INSTALL_USUAL_MS,
-            Guest::Debian | Guest::Fedora => DEBIAN_INSTALL_USUAL_MS,
+            Guest::Debian | Guest::Fedora | Guest::GamingLinux => DEBIAN_INSTALL_USUAL_MS,
         };
         if guest == Guest::Windows && boot_disc {
             self.pass_boot_prompt()?;
@@ -750,7 +757,7 @@ impl RealSteps<'_> {
                     "autoinstall",
                     "Ubuntu's installer reported an error. Its log is in the machine's serial.log.",
                 ))),
-                Guest::Debian | Guest::Fedora if text.contains(ubuntu::FAILED) => {
+                Guest::Debian | Guest::Fedora | Guest::GamingLinux if text.contains(ubuntu::FAILED) => {
                     Some(Err(StepError::coded(
                         "autoinstall",
                         format!(
@@ -759,7 +766,7 @@ impl RealSteps<'_> {
                         ),
                     )))
                 }
-                Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
+                Guest::Ubuntu | Guest::Debian | Guest::Fedora | Guest::GamingLinux => {
                     text.contains(ubuntu::FINISHED).then_some(Ok(()))
                 }
             },
@@ -891,7 +898,7 @@ impl RealSteps<'_> {
                     Ok(Ended::Stopped)
                 }
             }
-            Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
+            Guest::Ubuntu | Guest::Debian | Guest::Fedora | Guest::GamingLinux => {
                 let with_driver = info.status_of(Step::InstallDriver) == StepStatus::Done;
                 set_keys(&folder, &[("stick", None)])?;
                 self.linux_first_start(with_driver, progress)

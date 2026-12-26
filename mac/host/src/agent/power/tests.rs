@@ -162,32 +162,35 @@ fn a_running_machine_picks_up_each_saved_sleep_setting_without_restarting() {
 }
 
 #[test]
-fn only_opted_in_running_guests_are_held_and_all_must_answer_before_allow() {
+fn only_enabled_running_guests_are_held_and_all_must_answer_before_allow() {
     let (_dir, agent) = world();
     let a = machine(&agent, "a", Status::Running, Some(true));
     let b = machine(&agent, "b", Status::Running, Some(true));
-    let absent = machine(&agent, "absent", Status::Running, None);
+    let default_on = machine(&agent, "default_on", Status::Running, None);
     let off = machine(&agent, "off", Status::Running, Some(false));
     let paused = machine(&agent, "user", Status::Paused, Some(true));
     let starting = machine(&agent, "starting", Status::Starting, Some(true));
-    let (one, two) = (qmp(&a, 2), qmp(&b, 2));
+    let (one, two, three) = (qmp(&a, 2), qmp(&b, 2), qmp(&default_on, 2));
     let allowed = notify(&agent, WILL_SLEEP, BUDGET);
     let mut first = expect(&one, "stop");
     reply(&mut expect(&two, "stop"));
+    reply(&mut expect(&three, "stop"));
     assert_eq!(allowed.recv_timeout(QUIET), Err(mpsc::RecvTimeoutError::Timeout));
     reply(&mut first);
     allowed.recv_timeout(WAIT).unwrap();
     assert_eq!(state(&agent, "a"), Status::Paused);
     assert_eq!(state(&agent, "b"), Status::Paused);
-    assert_eq!(state(&agent, "absent"), Status::Running);
+    assert_eq!(state(&agent, "default_on"), Status::Paused);
     assert_eq!(state(&agent, "off"), Status::Running);
     agent.power(Simulated(DID_WAKE), BUDGET);
     reply(&mut expect(&one, "cont"));
     reply(&mut expect(&two, "cont"));
+    reply(&mut expect(&three, "cont"));
     assert_eq!(state(&agent, "a"), Status::Running);
     assert_eq!(state(&agent, "b"), Status::Running);
+    assert_eq!(state(&agent, "default_on"), Status::Running);
     assert_eq!(state(&agent, "user"), Status::Paused);
-    for listener in [absent, off, paused, starting] {
+    for listener in [off, paused, starting] {
         untouched(&listener);
     }
 }

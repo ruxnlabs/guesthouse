@@ -2,7 +2,7 @@
 
 use crate::encode::EncodedImage;
 use crate::keys::{CoordSpace, InputAction};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -55,6 +55,26 @@ pub struct ClipboardAsk {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecAsk {
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ExecReply {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
 /// Structured error returned to `ruxn-mcp` with `code` matching its `DisplayTransport` mapping.
 #[derive(Debug, Clone)]
 pub struct RpcError {
@@ -98,6 +118,12 @@ pub trait LocalScreenBackend {
     fn clipboard(&mut self, _req: ClipboardAsk) -> Result<(), RpcError> {
         Err(RpcError::unsupported("clipboard is not available on this local screen backend"))
     }
+    fn clipboard_get(&mut self) -> Result<String, RpcError> {
+        Err(RpcError::unsupported("clipboard get is not available on this local screen backend"))
+    }
+    fn exec(&mut self, _req: ExecAsk) -> Result<ExecReply, RpcError> {
+        Err(RpcError::unsupported("guest exec is not available on this local screen backend"))
+    }
     fn status(&mut self) -> Result<Value, RpcError>;
 }
 
@@ -139,8 +165,20 @@ fn dispatch<B: LocalScreenBackend>(backend: &mut B, id: u64, op: &str, req: Valu
             Err(e) => Err(RpcError::invalid(format!("invalid resize request: {e}"))),
         },
         "clipboard" => match serde_json::from_value::<ClipboardAsk>(req) {
+            Ok(ask) if ask.action == "get" => backend.clipboard_get().map(|text| json!({"text": text})),
             Ok(ask) => backend.clipboard(ask).map(|()| json!({})),
             Err(e) => Err(RpcError::invalid(format!("invalid clipboard request: {e}"))),
+        },
+        "exec" => match serde_json::from_value::<ExecAsk>(req) {
+            Ok(ask) => backend.exec(ask).map(|reply| {
+                json!({
+                    "exit_code": reply.exit_code,
+                    "stdout": reply.stdout,
+                    "stderr": reply.stderr,
+                    "timed_out": reply.timed_out,
+                })
+            }),
+            Err(e) => Err(RpcError::invalid(format!("invalid exec request: {e}"))),
         },
         "status" => backend.status(),
         other => Err(RpcError::invalid(format!("unknown op '{other}'"))),
@@ -208,10 +246,23 @@ mod tests {
         fn status(&mut self) -> Result<Value, RpcError> {
             Ok(json!({"connected": true, "width": 1, "height": 1}))
         }
+
+        fn clipboard_get(&mut self) -> Result<String, RpcError> {
+            Ok("copied-text".into())
+        }
+
+        fn exec(&mut self, req: ExecAsk) -> Result<ExecReply, RpcError> {
+            Ok(ExecReply {
+                exit_code: 0,
+                stdout: req.argv.join(" "),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
     }
 
     #[test]
-    fn stdio_loop_handles_connect_screenshot_input_resize_and_disconnect() {
+    fn stdio_loop_handles_connect_screenshot_input_resize_clipboard_get_exec_and_disconnect() {
         let reqs = concat!(
             r#"{"id":1,"op":"connect","width":1280,"height":800}"#,
             "\n",
@@ -221,19 +272,26 @@ mod tests {
             "\n",
             r#"{"id":4,"op":"resize","width":1920,"height":1080}"#,
             "\n",
-            r#"{"id":5,"op":"disconnect"}"#,
+            r#"{"id":5,"op":"clipboard","action":"get"}"#,
+            "\n",
+            r#"{"id":6,"op":"exec","argv":["echo","hi"]}"#,
+            "\n",
+            r#"{"id":7,"op":"disconnect"}"#,
             "\n",
         );
         let mut out = Vec::new();
         serve_stdio(&mut FakeBackend, Cursor::new(reqs.as_bytes()), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 7);
         assert_eq!(lines[0]["ok"], true);
         assert_eq!(lines[1]["format"], "png");
         assert!(lines[1]["data"].as_str().is_some_and(|d| !d.is_empty()));
         assert_eq!(lines[2]["dispatched"], 1);
         assert_eq!(lines[3]["width"], 1920);
-        assert_eq!(lines[4]["ok"], true);
+        assert_eq!(lines[4]["text"], "copied-text");
+        assert_eq!(lines[5]["exit_code"], 0);
+        assert_eq!(lines[5]["stdout"], "echo hi");
+        assert_eq!(lines[6]["ok"], true);
     }
 }

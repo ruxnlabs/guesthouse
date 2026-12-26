@@ -584,3 +584,97 @@ fn unknown_windows_sha256_needs_a_separate_choice_and_never_looks_verified() {
     assert!(details(&app).disc.unwrap().subtitle.contains("not recognized"));
     assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
 }
+
+#[test]
+fn one_click_gaming_linux_card_sends_gaming_linux_appliance_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut agent) = new_app(tmp.path());
+    open_kind(&mut app, MacNewKind::GamingLinux);
+    let dialog = app.build_model().areas.new_machine.dialog.unwrap();
+    let vm = dialog.details.unwrap();
+    assert_eq!(vm.name, "Gaming Linux");
+    assert!(vm.system.is_none(), "1-click Gaming Linux profile needs no distro selector");
+    assert!(vm.desktop.is_none(), "1-click Gaming Linux profile locks minimal Weston + gamescope");
+    assert_eq!(vm.disk.value, 64);
+    assert!(vm.ram.value >= 4 && vm.ram.value <= 8);
+    assert!(vm.verdict_text.contains("gamescope") && vm.verdict_text.contains("EnTSO"));
+    assert!(dialog.can_create);
+
+    ui(&mut app, NewMachineAction::Create);
+    let op = agent.next_install();
+    let (guest, desktop, name, file) = install_of(op);
+    assert_eq!(
+        (guest.as_str(), desktop.as_deref(), name.as_str(), file),
+        ("gaming-linux", Some("weston"), "Gaming Linux", None)
+    );
+}
+
+#[test]
+fn recipes_fit_sizes_prompt_before_user_recipes_and_send_chosen_recipe_on_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let yours = tmp.path().join("Recipes");
+    std::fs::create_dir_all(&yours).unwrap();
+    std::fs::write(
+        yours.join("rust-dev.toml"),
+        r#"
+name = "Rust Dev"
+description = "Rust toolchain and tools"
+guest = "ubuntu"
+
+[settings]
+cores = 6
+ram_gib = 6
+disk_gib = 48
+
+[steps]
+packages = ["git"]
+script = "echo rust-ready"
+"#,
+    )
+    .unwrap();
+    let (mut app, mut agent) = new_app(tmp.path());
+    app.telemetry = Some(guesthouse_core::telemetry::TelemetrySnapshot {
+        host_total_memory_bytes: 16 << 30,
+        host_available_memory_bytes: 12 << 30,
+        host_cpu_count: 8,
+        total_guest_allocated_mb: 0,
+        total_guest_resident_bytes: 0,
+        machines: vec![],
+    });
+
+    open_kind(&mut app, MacNewKind::Linux);
+    let vm = details(&app);
+    let recipes_vm = vm.recipes.expect("Ubuntu shows available recipes");
+    assert_eq!(recipes_vm.chosen, 0);
+    let rust_idx =
+        recipes_vm.labels.iter().position(|label| label == "Rust Dev").expect("user recipe listed");
+    ui(&mut app, NewMachineAction::ChooseRecipe(rust_idx));
+    let vm = details(&app);
+    assert_eq!((vm.cores.value, vm.ram.value, vm.disk.value), (6, 6, 48));
+    assert!(vm.recipes.as_ref().unwrap().can_show);
+    assert!(vm.recipes.as_ref().unwrap().subtitle.contains("Rust toolchain"));
+
+    // ShowRecipe opens the non-confirm viewer; ViewerClose closes it.
+    ui(&mut app, NewMachineAction::ShowRecipe);
+    let viewer = app.build_model().areas.new_machine.viewer.expect("viewer open");
+    assert_eq!(viewer.title, "Rust Dev");
+    assert!(viewer.yes.is_none());
+    assert!(viewer.text.contains("echo rust-ready"));
+    ui(&mut app, NewMachineAction::ViewerClose);
+    assert!(app.build_model().areas.new_machine.viewer.is_none());
+
+    // Creating with a user recipe asks for confirmation via the viewer first.
+    ui(&mut app, NewMachineAction::Create);
+    let confirm = app.build_model().areas.new_machine.viewer.expect("confirm viewer open");
+    assert_eq!(confirm.yes.as_deref(), Some("Create"));
+    assert!(app.areas.new_machine.open);
+
+    // Accepting sends Op::Install with the chosen recipe.
+    ui(&mut app, NewMachineAction::ViewerYes);
+    let Op::Install { recipe, cores, memory_mb, disk_gb, .. } = agent.next_install() else {
+        panic!("expected Install");
+    };
+    let chosen = recipe.expect("chosen recipe sent on Install");
+    assert_eq!(chosen.recipe.name, "Rust Dev");
+    assert_eq!((cores, memory_mb, disk_gb), (Some(6), Some(6144), Some(48)));
+}

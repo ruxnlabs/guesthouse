@@ -6,6 +6,7 @@
 #include "wm_internal.h"
 #include "wm_kosm.h"
 #include "kosm_records.h"
+#include "wm_kosm_placed_tex.h"
 
 #define PRIV_SLAB_BYTES		(16u << 20)
 #define MOST_PRIV_SLABS		128u
@@ -185,22 +186,29 @@ static bool send_create_texture(uint32_t id, const struct WMTTextureInfo *info,
 obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo *info, uint64_t offset)
 {
 	struct object *heap = get(heap_h, K_HEAP);
+	struct wm_kosm_obj *hk;
+	struct wm_kosm_placed_tex_plan plan;
 	uint32_t tid = wm_kosm_alloc_id(true);
 	uint64_t res_id = 0;
 	uint32_t levels = 1;
 	obj_handle_t h;
 
-	(void)offset;
-
-	if (!heap || heap->u.kosm.subkind != WK_HEAP || !tid) {
+	if (!heap || heap->u.kosm.subkind != WK_HEAP || !info || !tid) {
 		if (tid)
 			wm_kosm_free_id(tid);
 		return 0;
 	}
-	if (!send_create_texture(tid, info, KOSM_REGION_PRIVATE, 0,
+	hk = &heap->u.kosm;
+	if (!wm_kosm_plan_placed_texture(hk->is_private, hk->id, hk->size, hk->heap_shift,
+					 offset, &plan)) {
+		pvg_log("FAILED: kosm heap newTexture offset %llu out of range (size %llu)",
+			(unsigned long long)offset, (unsigned long long)hk->size);
+		wm_kosm_free_id(tid);
+		return 0;
+	}
+	if (!send_create_texture(tid, info, plan.region, plan.offset,
 				 info->width, info->height,
-				 KOSM_TEXTURE_OPTIMIZED, 0,
-				 &res_id, &levels)) {
+				 plan.flags, 0, &res_id, &levels)) {
 		wm_kosm_defer_id_destroy(tid, wm_kosm_last_commit());
 		return 0;
 	}
@@ -214,6 +222,10 @@ obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo
 	k->subkind = WK_TEXTURE;
 	k->id = tid;
 	k->owns_id = true;
+	if (plan.placed_in_heap) {
+		k->over = heap_h;
+		InterlockedIncrement(&objects[heap_h].references);
+	}
 	k->tex_info = *info;
 	k->tex_info.pixel_format = wm_base_format(info->pixel_format);
 	k->tex_levels = levels;
@@ -371,11 +383,19 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 	if (wm_surface_wanted(info)) {
 		ULONG sh = 0;
 		ULONG64 token = 0;
+		bool imported = false;
 		uint32_t reg = 0, ser = 0, sw = 0, shh = 0, spitch = 0;
+		uint32_t fmt = wm_base_format(info->pixel_format);
+		bool ok;
 
-		if (!wm_surface_acquire(info, &sh, &token) ||
-		    !wm_kosm_region_import_surface(token, wm_base_format(info->pixel_format),
-						   &reg, &ser, &sw, &shh, &spitch)) {
+		if (!wm_surface_acquire(info, &sh, &token, &imported)) {
+			wm_kosm_free_id(tid);
+			return 0;
+		}
+		ok = imported
+			? wm_kosm_region_import_surface(token, fmt, &reg, &ser, &sw, &shh, &spitch)
+			: wm_kosm_region_own_surface(sh, fmt, &reg, &ser, &sw, &shh, &spitch);
+		if (!ok) {
 			if (sh)
 				wm_surface_release(sh);
 			wm_kosm_free_id(tid);
@@ -404,6 +424,7 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 		k->owns_id = true;
 		k->is_surface = true;
 		k->surf_handle = sh;
+		k->surface_token = token;
 		k->region_id = reg;
 		k->region_serial = ser;
 		k->tex_info = *info;
@@ -478,7 +499,7 @@ obj_handle_t wm_kosm_buffer_new_texture(obj_handle_t buffer, struct WMTTextureIn
 	k->owns_id = true;
 	k->is_view = true;
 	k->over = buffer;
-	objects[buffer].references++;
+	InterlockedIncrement(&objects[buffer].references);
 	k->tex_info = *info;
 	k->tex_info.pixel_format = wm_base_format(info->pixel_format);
 	k->tex_levels = 1;
@@ -558,7 +579,7 @@ obj_handle_t wm_kosm_new_texture_view(obj_handle_t texture, enum WMTPixelFormat 
 		objects[h].u.kosm.surf_handle = 0;
 		objects[h].u.kosm.region_id = 0;
 		objects[h].u.kosm.over = texture;
-		objects[texture].references++;
+		InterlockedIncrement(&objects[texture].references);
 		if (out_gpu_resource_id)
 			*out_gpu_resource_id = t->u.kosm.resource_id;
 		return h;
@@ -602,8 +623,9 @@ obj_handle_t wm_kosm_new_texture_view(obj_handle_t texture, enum WMTPixelFormat 
 	k->id = vid;
 	k->owns_id = true;
 	k->is_view = true;
+	k->surface_token = t->u.kosm.surface_token;
 	k->over = texture;
-	objects[texture].references++;
+	InterlockedIncrement(&objects[texture].references);
 	k->tex_info = t->u.kosm.tex_info;
 	k->tex_info.type = texture_type;
 	k->tex_info.pixel_format = base_fmt;

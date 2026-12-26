@@ -24,6 +24,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -135,20 +136,32 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
     // SAFETY: CoreFoundation owns the returned bundle; no reference is kept.
     unsafe { CFBundleGetMainBundle() };
 
-    // Redirect Metal's shader, modules, and gpuarchiver caches into the per-VM `cache_real/metal-cache`
-    // directory strictly BEFORE `MTLCreateSystemDefaultDevice()` so the Seatbelt profile needs ZERO
-    // rules (no read, no write, no `file-issue-extension`) anywhere under `<DARWIN_USER_CACHE_DIR>`.
-    let metal_per_vm_cache = cache_real.join("metal-cache");
+    // Redirect Metal's shader, modules, and gpuarchiver caches strictly BEFORE
+    // `MTLCreateSystemDefaultDevice()`: inside `cache_real/metal-cache` on internal volumes, or
+    // in `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/machines/<vm>/metal-cache` when
+    // `cache_real` resides on an external volume (`/Volumes/*`).
+    let probe_vm_id = format!("probe-{}", std::process::id());
+    let metal_per_vm_cache = guesthouse_pvg_host::sandbox::metal_shader_cache_dir(&cache_real, &probe_vm_id);
     let redirected = guesthouse_pvg_host::sandbox::redirect_metal_shader_cache(&metal_per_vm_cache);
-    let writable = vec![cache_real.clone()];
+    let metal_cache_real =
+        fs::canonicalize(&metal_per_vm_cache).unwrap_or_else(|_| metal_per_vm_cache.clone());
+    let mut writable = vec![cache_real.clone()];
+    let separate_metal_cache = redirected && !metal_cache_real.starts_with(&cache_real);
+    if separate_metal_cache {
+        writable.push(metal_cache_real.clone());
+    }
     let darwin_cache = darwin_user_cache_dir().expect("Darwin user cache dir");
     let gpuarchiver_dir = darwin_cache.join("com.apple.gpuarchiver");
     let metal_cache_dir = darwin_cache.join("com.apple.metal");
     let metalfe_cache_dir = darwin_cache.join("com.apple.metalfe");
+    let sibling_metal_cache =
+        darwin_cache.join("com.ruxn.guesthouse.pvg-host/machines/sibling-vm/metal-cache");
     fs::create_dir_all(&gpuarchiver_dir).unwrap();
     let _ = fs::create_dir_all(&metal_cache_dir);
     let _ = fs::create_dir_all(&metalfe_cache_dir);
+    let _ = fs::create_dir_all(&sibling_metal_cache);
     let gpuarchiver_real = fs::canonicalize(&gpuarchiver_dir).unwrap();
+    let sibling_real = fs::canonicalize(&sibling_metal_cache).unwrap_or(sibling_metal_cache);
     let extension_only = if redirected { Vec::new() } else { vec![gpuarchiver_real.clone()] };
 
     // Enter pvg-host's Seatbelt sandbox with ONLY `writable` (per-VM) writable.
@@ -189,6 +202,11 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
         refused(fs::read_dir(&gpuarchiver_real)),
         "direct listing of com.apple.gpuarchiver must be denied"
     );
+    assert!(
+        refused(fs::write(sibling_real.join("poison.bin"), b"x")),
+        "write to sibling VM metal-cache must be denied"
+    );
+    assert!(refused(fs::read_dir(&sibling_real)), "listing sibling VM metal-cache must be denied");
 
     // When `MTLSetShaderCachePath` redirected Metal caches to `cache_real/metal-cache`, even
     // `sandbox_extension_issue_file` on `<DARWIN_USER_CACHE_DIR>/com.apple.gpuarchiver` is denied.
@@ -284,16 +302,19 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
         "Metal device, shader compilation, GPU rendering, and MTL4 archive must work under pvg_host sandbox",
     );
     if redirected {
-        let entries = fs::read_dir(&metal_per_vm_cache)
-            .expect("list per-VM metal-cache")
-            .filter_map(Result::ok)
-            .count();
+        let entries =
+            fs::read_dir(&metal_cache_real).expect("list per-VM metal-cache").filter_map(Result::ok).count();
         assert!(entries > 0, "per-VM metal-cache must receive Metal cache entries when redirected");
     }
-    println!("T-JAIL-PVG Metal probe PASS (redirected={redirected}): {probe_info}");
+    println!(
+        "T-JAIL-PVG Metal probe PASS (redirected={redirected}, separate={separate_metal_cache}): {probe_info}"
+    );
 
-    // Clean up inside cache dir (parent dir removal happens from unconfined parent or OS tmp).
+    // Clean up inside cache dirs (parent dir removal happens from unconfined parent or OS tmp).
     let _ = fs::remove_dir_all(&cache_real);
+    if separate_metal_cache {
+        let _ = fs::remove_dir_all(&metal_cache_real);
+    }
 }
 
 fn control_cmd(control: &Path, line: &str) -> String {
@@ -331,6 +352,7 @@ fn run_binary_sandbox_check(jail_off: bool) {
     }
     (&ram_file).write_all(&fb_bytes).unwrap();
     let (bell_r, _bell_w) = UnixStream::pair().unwrap();
+    bell_r.set_nonblocking(true).unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_guesthouse-pvg-host"));
     cmd.env_remove("GUESTHOUSE_JAIL")
@@ -377,6 +399,7 @@ fn run_binary_sandbox_check(jail_off: bool) {
     let mut ready = [0u8; MESSAGE_BYTES];
     qemu.read_exact(&mut ready).unwrap();
     assert_eq!(u32::from_le_bytes(ready[0..4].try_into().unwrap()), 0x82, "expected READY");
+    assert_ne!(ready[24] & 8, 0, "stub must offer CLOCK acknowledgements");
     send(&qemu, &wire_msg(6, 0, 0, 0, 0), Some(bell_r.as_fd())).unwrap();
 
     // Wait for control socket to answer `status` (which proves sandbox entry has completed).
@@ -448,6 +471,34 @@ fn run_binary_sandbox_check(jail_off: bool) {
             }
         }
     }
+
+    // SETUP starts the stub after sandbox entry. Leave the guest doorbell
+    // quiet and read the shared clock as soon as the live CLOCK is answered.
+    const PAGE: u64 = 0x4000;
+    const BLOCK: u64 = 0x8000;
+    ram_file.write_all_at(&0x1_0600u32.to_le_bytes(), BLOCK + 8).unwrap();
+    ram_file.write_all_at(&0x4000u32.to_le_bytes(), BLOCK + 12).unwrap();
+    send(&qemu, &wire_msg(8, 0, 123, 0, 0), None).unwrap();
+    send(&qemu, &wire_msg(7, 0, RAM_GPA + BLOCK, RAM_GPA + PAGE, 0x2_0000), None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut word = [0; 4];
+    loop {
+        ram_file.read_exact_at(&mut word, PAGE + 128).unwrap();
+        if u32::from_le_bytes(word) == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stub did not enter its doorbell wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    send(&qemu, &wire_msg(8, 1, 456, 0, 0), None).unwrap();
+    let mut reply = [0; MESSAGE_BYTES];
+    qemu.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, wire_msg(0x80, 0, 0, 0, 0));
+    ram_file.read_exact_at(&mut word, PAGE + 384).unwrap();
+    assert_eq!(u32::from_le_bytes(word), 4);
+    let mut offset = [0; 8];
+    ram_file.read_exact_at(&mut offset, PAGE + 408).unwrap();
+    assert_eq!(u64::from_le_bytes(offset), 456);
 
     // Verify QEMU RESET (kind=5) still gets Reply(0) inside the sandbox.
     send(&qemu, &wire_msg(5, 0, 0, 0, 0), None).unwrap();
@@ -546,6 +597,68 @@ fn t_jail_pvg_per_vm_archive_isolation_blocks_sibling_vm_and_parent_kosm() {
         unsafe { libc::free(ext_b.cast()) };
         panic!("VM A must not issue file extension for VM B archive");
     }
+}
+
+#[test]
+fn t_jail_pvg_shared_mtl4_archive_seed_and_sandbox_isolation() {
+    const NAME: &str = "t_jail_pvg_shared_mtl4_archive_seed_and_sandbox_isolation";
+    if env::var(CHILD_VAR).as_deref() != Ok(NAME) {
+        run_in_child(NAME);
+        return;
+    }
+
+    use guesthouse_pvg_host::sandbox::cache_key::{
+        GpuCacheFingerprint, SeedOutcome, promote_archive_to_shared, seed_vm_archive_from_shared,
+        shared_archive_dir, verify_mtl4_archive, vm_keyed_archive_path,
+    };
+
+    let root = PathBuf::from(env::var_os(ROOT_VAR).expect("ROOT_VAR set by parent"));
+    let support = root.join("support");
+    let build_dir = root.join("build-mtl4");
+    fs::create_dir_all(&build_dir).unwrap();
+
+    // Generate a real Metal 4 pipeline archive on the host GPU before entering Seatbelt.
+    let probe_info = guesthouse_pvg_host::sandbox::metal_sandbox_probe(&build_dir)
+        .expect("Metal 4 archive generation probe must succeed pre-sandbox");
+    let fp = GpuCacheFingerprint::detect().expect("Metal GPU fingerprint");
+    let gpu_key = fp.cache_key();
+
+    let vm_clone_root = guesthouse_pvg_host::sandbox::archive_dir_for_vm(&support, "vm-clone");
+    fs::create_dir_all(&vm_clone_root).unwrap();
+
+    if fp.metal4 {
+        let built_archive = build_dir.join("probe.mtl4archive");
+        assert!(built_archive.is_file(), "expected real MTL4 archive from probe ({probe_info})");
+        let promoted = promote_archive_to_shared(&built_archive, &support, &gpu_key, verify_mtl4_archive)
+            .expect("verified real MTL4 archive must promote atomically");
+        assert!(promoted > 0);
+        assert_eq!(
+            seed_vm_archive_from_shared(&support, "vm-clone", &gpu_key),
+            SeedOutcome::Seeded { bytes: promoted }
+        );
+    }
+
+    let vm_clone_real = fs::canonicalize(&vm_clone_root).unwrap();
+    let shared_dir = shared_archive_dir(&support, &gpu_key).unwrap();
+    let shared_real = fs::canonicalize(&shared_dir).unwrap_or(shared_dir);
+
+    let _applied = jail::pvg_host(std::slice::from_ref(&vm_clone_real), &[])
+        .expect("pvg_host sandbox entry must succeed")
+        .expect("sandbox must be active");
+    assert!(is_sandboxed(std::process::id()));
+
+    if fp.metal4 {
+        let seeded_path = vm_keyed_archive_path(&support, "vm-clone", &gpu_key).unwrap();
+        let seeded_real = vm_clone_real.join(&gpu_key).join(seeded_path.file_name().unwrap());
+        assert!(verify_mtl4_archive(&seeded_real), "seeded MTL4Archive must open inside Seatbelt sandbox");
+        // Shared archive folder must remain strictly inaccessible inside Seatbelt.
+        assert!(refused(fs::read_dir(&shared_real)), "VM must not list shared archive dir");
+        assert!(
+            refused(fs::write(shared_real.join("poison.mtl4archive"), b"x")),
+            "VM must not write shared archive dir"
+        );
+    }
+    println!("T-JAIL-PVG shared MTL4Archive seed+isolation PASS key={gpu_key} ({probe_info})");
 }
 
 #[test]

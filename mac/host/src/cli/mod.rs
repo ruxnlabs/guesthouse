@@ -2,9 +2,11 @@
 //! `guesthouse-vm`: headless CLI for managing Guesthouse machines on macOS.
 
 pub mod args;
+mod interact;
 mod mcp_screen;
 mod ops;
 mod settings;
+mod xpc;
 
 use crate::launch;
 use crate::store::{self, Machine};
@@ -23,11 +25,25 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   status MACHINE             detailed state of one machine
   start MACHINE [--no-wait]  start a machine via the agent or detached
   stop MACHINE               ask guest to shut down and wait
-  off MACHINE                power off (QMP quit + SIGTERM fallback)
-  log MACHINE [--lines N]    print QEMU log tail
-  command MACHINE            print the QEMU command line
+  pause MACHINE              pause a running machine
+  continue MACHINE           resume a paused machine
+  off MACHINE                power off (VMM quit + SIGTERM fallback)
+  ssh MACHINE [--user U] [--port P] [-- ARGS...]
+                             connect to a running machine over SSH (auto-forwards port 22)
+  shell MACHINE [--user U] [--port P] [-- ARGS...]
+                             open an interactive shell in a running machine over SSH
+  exec MACHINE [--cwd DIR] [--timeout SECS] [--] COMMAND [ARGS...]
+                             run a command in a running guest over the guest channel
+  screen MACHINE             open or focus the screen viewer for a running machine
+  app MACHINE PROGRAM [--start-menu]
+                             open a program in a running guest
+  log MACHINE [--lines N]    print VMM log tail
+  command MACHINE            print the VMM command line
   new NAME --disk-image IMG --code CODE --vars VARS [--cores N] [--ram GIB]
                              [--disk-folder PATH] [--kind windows|linux]
+                             [--set-up-for RECIPE] [--skip-scanning on|off] [--yes]
+  recipes                    list available shipped and user recipes
+  recipe MACHINE             run a machine's chosen recipe on a running guest
   remove MACHINE --yes       delete a stopped machine folder
   duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]]
   export MACHINE FILE        export a stopped machine to .guesthouse archive
@@ -46,7 +62,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              auto-snapshot, throwaway, share, share-read-only,
                              share-virtiofs, share-project-files, share-cache-ms,
                              system-disk-virtio, vmm, tpm, secure-boot,
-                             remote-desktop, ssh, allow-mcp, disk-flush, pause-on-sleep
+                             remote-desktop, ssh, allow-mcp, allow-mcp-exec,
+                             disk-flush, pause-on-sleep
   set MACHINE tso on|off|auto
                              a Linux or Windows VM's processors in x86's memory
                              ordering, from its next start (auto is off)
@@ -62,7 +79,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              clipboard-drag-to-guest, clipboard-drag-to-mac
   set MACHINE disk-flush full|fsync|none
                              default fsync. none ignores flushes and risks data loss
-  forward MACHINE add|remove tcp|udp HOST GUEST
+  forward MACHINE list|auto|add|remove [tcp|udp HOST GUEST]
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete]
   disk MACHINE controller N nvme|virtio-blk|virtio-blk-iothread
                              stopped Linux guest, extra disk number from disk list
@@ -76,12 +93,14 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   check-update [--nightly]   check for newer Guesthouse releases
 
 For Linux VirtIO-FS, shut down, choose a share, set share-read-only on, then
-share-virtiofs on. Only set share-read-only off to allow changes and deletions
-in that folder. While shut down, set share-project-files on|off independently.
-Turning it on exposes all dotfiles, including .env and .git, to the guest.
-With write access the guest can change Git configuration, hooks, owner
-permissions and timestamps. Choosing a folder or switching back to 9p
-restores Read Only and turns off Project Files.
+share-virtiofs on to enable directory-pinned write, project-file, and cache
+controls. Legacy Linux shares also run over VirtIO-FS automatically. Only set
+share-read-only off to allow changes and deletions in that folder. While shut
+down, set share-project-files on|off independently. Turning it on exposes all
+dotfiles, including .env and .git, to the guest. With write access the guest
+can change Git configuration, hooks, owner permissions and timestamps. Choosing
+a folder or turning share-virtiofs off restores Read Only and turns off Project
+Files.
 
 MACHINE may be a machine ID or name (case-insensitive).";
 
@@ -118,11 +137,37 @@ pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), 
             ops::start(machines, &find_machine(machines, &machine)?, wait, out)?
         }
         Command::Stop(name) => ops::stop(machines, &find_machine(machines, &name)?, false, out)?,
+        Command::Pause(name) => interact::pause(machines, &find_machine(machines, &name)?, out)?,
+        Command::Continue(name) => interact::cont(machines, &find_machine(machines, &name)?, out)?,
         Command::Off(name) => ops::stop(machines, &find_machine(machines, &name)?, true, out)?,
+        Command::Ssh { machine, user, port, command, force_tty } => {
+            interact::ssh_cmd(
+                machines,
+                &find_machine(machines, &machine)?,
+                user.as_deref(),
+                port,
+                force_tty,
+                &command,
+            )?;
+        }
+        Command::Exec { machine, cwd, timeout_secs, argv } => {
+            interact::exec_cmd(
+                machines,
+                &find_machine(machines, &machine)?,
+                &argv,
+                cwd.as_deref(),
+                timeout_secs,
+                out,
+            )?;
+        }
+        Command::Screen(name) => interact::screen_cmd(machines, &find_machine(machines, &name)?, out)?,
+        Command::App { machine, program, start_menu } => {
+            interact::app_cmd(machines, &find_machine(machines, &machine)?, &program, start_menu, out)?;
+        }
         Command::Log { machine, lines } => {
             show_log(machines, &find_machine(machines, &machine)?, lines, out)?
         }
-        Command::ShowCommand(name) => show_command(&find_machine(machines, &name)?, out)?,
+        Command::ShowCommand(name) => show_command(machines, &find_machine(machines, &name)?, out)?,
         Command::New { name, options } => settings::new_machine(machines, &name, &options, out)?,
         Command::Remove { machine, yes } => {
             ops::remove(machines, &find_machine(machines, &machine)?, yes, out)?
@@ -158,6 +203,8 @@ pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), 
         Command::Idle { machine, minutes } => {
             ops::idle_check(machines, &find_machine(machines, &machine)?, minutes, out)?;
         }
+        Command::Recipes => settings::list_recipes(machines, out)?,
+        Command::RunRecipe(name) => settings::run_recipe(machines, &find_machine(machines, &name)?, out)?,
         Command::Lean(name) => ops::lean_apply(machines, &find_machine(machines, &name)?, out)?,
         Command::ScanAll(name) => ops::scan_all(machines, &find_machine(machines, &name)?, out)?,
         Command::Usb(action) => ops::usb_cmd(machines, &action, out)?,
@@ -202,6 +249,7 @@ fn list_machines(machines: &Path, json: bool, out: &mut dyn Write) -> Result<(),
                     "running": state.state.eq_ignore_ascii_case("running"),
                     "state": state.state,
                     "allow_mcp": m.allow_mcp,
+                    "allow_mcp_exec": m.allow_mcp_exec,
                     "remote_view": remote,
                 })
             })
@@ -233,12 +281,13 @@ fn show_status(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Resul
     writeln!(out, "Disk:     {}", machine.disk)?;
     writeln!(out, "Cores:    {}", machine.cores)?;
     writeln!(out, "RAM:      {} MiB", machine.memory_mb)?;
+    writeln!(out, "LocalDNS: {}", crate::local_dns::machine_hostname(&machine.name))?;
     Ok(())
 }
 
 fn show_log(machines: &Path, machine: &Machine, lines: usize, out: &mut dyn Write) -> Result<(), Problem> {
     let run_dir = store::run_folder(machines, &machine.id);
-    let log_path = crate::vmm::backend_for_run_dir(&run_dir).log_file_path(&run_dir);
+    let log_path = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
     writeln!(out, "Log: {}", log_path.display())?;
     let Ok(contents) = fs::read_to_string(&log_path) else {
         writeln!(out, "(no log written yet)")?;
@@ -291,34 +340,52 @@ fn find_share_program() -> Option<std::path::PathBuf> {
     crate::tools::locate(crate::tools::Tool::Share, &places).ok().map(|f| f.path)
 }
 
-fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) -> Result<(), Problem> {
+fn populate_share_for_command(
+    machines: &Path,
+    machine: &Machine,
+    launch: &mut launch::Launch,
+) -> Result<(), Problem> {
     if launch.shared_folder.is_some() {
         return Ok(());
     }
     let Some(folder) = machine.shared_folder.as_deref().filter(|p| !p.is_empty()) else {
         return Ok(());
     };
+    let all = store::list(machines)
+        .map(|listing| listing.machines)
+        .map_err(|e| Problem::Failed(format!("Cannot check machine disks before sharing: {e}")))?;
+    if let Some(problem) = crate::share::share_problem(machines.parent(), &all, folder) {
+        return Err(Problem::Failed(problem));
+    }
     let way = match launch.kind.as_str() {
-        launch::LINUX if machine.shared_folder_virtiofs => launch::ShareWay::VirtioFs {
-            project_files: machine.shared_folder_project_files,
-            cache_ms: machine.shared_folder_virtiofs_cache_ms,
-            iothread: true,
-        },
+        launch::LINUX => {
+            // Auto-promote legacy Linux 9p configurations to VirtIO-FS, matching the agent.
+            let cache_ms = if machine.shared_folder_virtiofs {
+                machine.shared_folder_virtiofs_cache_ms
+            } else {
+                store::DEFAULT_VIRTIOFS_CACHE_MS
+            };
+            launch::ShareWay::VirtioFs {
+                project_files: machine.shared_folder_project_files,
+                cache_ms,
+                iothread: true,
+            }
+        }
         _ if machine.shared_folder_virtiofs => {
             return Err(Problem::Failed("VirtIO-FS requires a Linux guest.".into()));
         }
-        launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
         launch::WINDOWS => {
             let Some(program) = find_share_program() else { return Ok(()) };
             let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return Ok(()) };
-            // A standalone QEMU command has no agent to run a socket server.
+            // A standalone VMM command has no agent to run a socket server.
             launch::ShareWay::WebDav { program, key, socket: false, folders: vec![] }
         }
         _ => return Ok(()),
     };
+    let is_virtiofs = matches!(way, launch::ShareWay::VirtioFs { .. });
     launch.shared_folder = Some(launch::SharedFolder {
-        path: if matches!(way, launch::ShareWay::VirtioFs { .. }) {
-            machine.virtiofs_path(folder).map_err(Problem::Failed)?
+        path: if is_virtiofs {
+            machine.virtiofs_path_or_resolve(folder).map_err(Problem::Failed)?
         } else {
             folder.into()
         },
@@ -326,21 +393,31 @@ fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) ->
         quarantine: machine.share_quarantine,
         way,
     });
+    if is_virtiofs {
+        launch.bus_services.fs = true;
+    }
     Ok(())
 }
 
-fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+fn show_command(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     let mut launch = machine
         .launch
         .clone()
         .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
-    populate_share_for_command(machine, &mut launch)?;
+    populate_share_for_command(machines, machine, &mut launch)?;
     let args = crate::vmm::native::command_args(
         &launch,
         &launch.run_dir,
-        launch.kosm_fs_bin.as_deref(),
-        launch.kosm_bus_services,
+        launch.bus_fs_bin.as_deref(),
+        launch.bus_services,
     );
+    if machine.require_confinement && !args.windows(2).any(|w| w == ["--require-sandbox", "1"]) {
+        return Err(Problem::Failed(
+            "This machine requires hypervisor confinement (require_confinement=true) and needs \
+             agent-managed helpers; start it with `guesthouse-vm start` instead."
+                .into(),
+        ));
+    }
     let quoted: Vec<String> = args.into_iter().map(|a| shell_quote(&a)).collect();
     writeln!(out, "{} \\", crate::vmm::NATIVE_VMM_BINARY)?;
     for (idx, arg) in quoted.iter().enumerate() {
@@ -446,535 +523,4 @@ fn check_update(nightly: bool, out: &mut dyn Write) -> Result<(), Problem> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct Scratch(std::path::PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn scratch() -> Scratch {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "gh-cli-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
-
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|w| (*w).to_owned()).collect()
-    }
-
-    fn run_str(machines: &Path, words: &[&str]) -> Result<String, Problem> {
-        let mut buf = Vec::new();
-        run(machines, &argv(words), &mut buf)?;
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
-
-    #[test]
-    fn disk_controller_round_trip_and_rejection() {
-        use crate::extra_disks::DiskController;
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        let folder = machines.join("test");
-        fs::create_dir_all(&folder).unwrap();
-        for file in ["disk.img", "code.fd", "vars.fd", "data.img"] {
-            fs::write(folder.join(file), b"payload").unwrap();
-        }
-        let config = folder.join(store::MACHINE_FILE);
-        let mut settings = serde_json::json!({
-            "name":"Test", "kind":"windows", "cores":2, "memory_mb":2048,
-            "disk":"disk.img", "firmware_code":"code.fd", "firmware_vars":"vars.fd",
-            "extra_disks":[{"path":"data.img","read_only":true,"label":"Data","future":1}]
-        });
-        fs::write(&config, settings.to_string()).unwrap();
-        let change = |n: &str, name: &str| run_str(&machines, &["disk", "test", "controller", n, name]);
-        assert!(change("1", "virtio-blk").is_err());
-        settings["kind"] = "linux".into();
-        fs::write(&config, settings.to_string()).unwrap();
-        assert!(change("0", "virtio-blk").is_err());
-        assert!(change("2", "virtio-blk").is_err());
-        assert!(change("1", "unknown").is_err());
-        assert!(run_str(&machines, &["disk", "test", "list"]).unwrap().contains("(nvme)"));
-        // A second settings change waits for one that holds the folder, then goes through.
-        let held = fs::File::open(&folder).unwrap();
-        held.lock().unwrap();
-        let waiting = std::thread::spawn({
-            let machines = machines.clone();
-            move || run_str(&machines, &["disk", "test", "controller", "1", "virtio-blk"]).is_ok()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!fs::read_to_string(&config).unwrap().contains("virtio-blk"));
-        drop(held);
-        assert!(waiting.join().unwrap());
-        let written: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        assert_eq!(written["extra_disks"][0]["controller"], "virtio-blk");
-        change("1", "virtio-blk-iothread").unwrap();
-        let copy = crate::duplicate::duplicate(&machines, "test", "Copy", false).unwrap();
-        let archive = dir.0.join("test.guesthouse");
-        crate::carry::export(&machines, "test", &archive).unwrap();
-        let imported = crate::carry::import(&machines, &archive, None, None).unwrap();
-        for id in ["test", &copy, &imported] {
-            let m = store::find(&machines, id).unwrap();
-            let extra = &m.extra_disks[0];
-            assert_eq!(extra.controller, DiskController::VirtioBlkIoThread);
-            assert!(extra.read_only);
-            assert_eq!(extra.label.as_deref(), Some("Data"));
-            assert_eq!(fs::read(&extra.path).unwrap(), b"payload");
-            let launch = m.launch.unwrap();
-            assert_eq!(launch.extra_disks[0].controller, extra.controller);
-        }
-        // A copy keeps every key of the entry, a newer version's too.
-        let copied: serde_json::Value =
-            serde_json::from_slice(&fs::read(machines.join(&copy).join(store::MACHINE_FILE)).unwrap())
-                .unwrap();
-        assert_eq!(copied["extra_disks"][0]["future"], 1);
-        assert_eq!(copied["extra_disks"][0]["path"], "extra-1.img");
-        change("1", "nvme").unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&fs::read(config).unwrap()).unwrap(),
-            settings
-        );
-    }
-
-    #[test]
-    fn virtiofs_writes_are_explicit_and_limited_to_the_selected_folder() {
-        let dir = scratch();
-        let machines = dir.0.join("Support/Machines");
-        let vm = machines.join("lin");
-        let first = dir.0.join("First");
-        let second = dir.0.join("Second");
-        for folder in [&vm, &first, &second] {
-            fs::create_dir_all(folder).unwrap();
-        }
-        fs::write(
-            vm.join(store::MACHINE_FILE),
-            serde_json::json!({
-                "name": "lin", "kind": "linux", "cores": 2, "memory_mb": 2048,
-                "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let set = |key, value| run_str(&machines, &["set", "lin", key, value]);
-        let command = || run_str(&machines, &["command", "lin"]).unwrap();
-        let show = || run_str(&machines, &["show", "lin"]).unwrap();
-        set("share", first.to_str().unwrap()).unwrap();
-        assert!(command().contains("--fs-tag guesthouse-fs") || show().contains("Shared folder:"));
-        assert!(set("share-cache-ms", "1000").is_err());
-        assert!(set("share-project-files", "on").is_err());
-        assert!(set("share-virtiofs", "on").is_err());
-        set("share-read-only", "on").unwrap();
-        set("share-virtiofs", "on").unwrap();
-        assert!(command().contains("guesthouse-vmm") && show().contains("Share VirtIO-FS: on"));
-        assert!(show().contains("Share read-only: on"));
-        assert!(show().contains("Share cache lifetime: 1000 ms") || set("share-cache-ms", "1000").is_ok());
-        assert!(show().contains("Share cache lifetime: 1000 ms"));
-        for invalid in ["5001", "-1", "1.5", "abc", "4294967296"] {
-            assert!(set("share-cache-ms", invalid).is_err());
-        }
-        set("share-cache-ms", "5000").unwrap();
-        assert!(show().contains("Share cache lifetime: 5000 ms"));
-        set("share-cache-ms", "0").unwrap();
-        assert!(show().contains("Share cache lifetime: 0 ms"));
-        set("share-cache-ms", "1000").unwrap();
-        assert!(show().contains("Share cache lifetime: 1000 ms"));
-        assert!(show().contains("Share project files: off"));
-        assert!(set("share-project-files", "maybe").is_err());
-        set("share-project-files", "on").unwrap();
-        assert!(show().contains("Share project files: on"));
-        assert!(show().contains("Share read-only: on"));
-        let run = store::run_folder(&machines, "lin");
-        fs::create_dir_all(&run).unwrap();
-        let pid = run.join(crate::agent::PID_FILE);
-        let me = crate::process::identify(std::process::id() as i32).unwrap();
-        crate::process::write_file(&pid, &me).unwrap();
-        assert!(set("share-read-only", "off").is_err());
-        assert!(set("share-project-files", "off").is_err());
-        assert!(set("share-cache-ms", "0").is_err());
-        assert!(set("share", second.to_str().unwrap()).is_err());
-        assert!(set("share-virtiofs", "off").is_err());
-        fs::remove_file(pid).unwrap();
-
-        set("share-read-only", "off").unwrap();
-        assert!(show().contains("Share read-only: off"));
-        set("share-project-files", "off").unwrap();
-        assert!(show().contains("Share project files: off"));
-        set("share-project-files", "on").unwrap();
-        let previous = store::find(&machines, "lin").unwrap();
-        set("share-cache-ms", "0").unwrap();
-        set("share", second.to_str().unwrap()).unwrap();
-        assert!(store::set_share_read_only(&machines, &previous, false).is_err());
-        assert!(store::set_share_project_files(&machines, &previous, true).is_err());
-        assert!(show().contains("Share read-only: on"));
-        assert!(show().contains("Share project files: off"));
-        assert!(show().contains("Share cache lifetime: 1000 ms"));
-        assert!(show().contains(&format!("Shared folder:   {}", second.display())));
-        set("share-read-only", "off").unwrap();
-        assert!(show().contains("Share read-only: off"));
-        set("share-read-only", "on").unwrap();
-        assert!(show().contains("Share read-only: on"));
-        set("share-read-only", "off").unwrap();
-        set("share-project-files", "on").unwrap();
-        set("share-virtiofs", "off").unwrap();
-        assert!(show().contains("Share VirtIO-FS: off"));
-        set("share-virtiofs", "on").unwrap();
-        assert!(show().contains("Share VirtIO-FS: on"));
-    }
-
-    #[test]
-    fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        let assets = dir.0.join("Assets");
-        fs::create_dir_all(&assets).unwrap();
-        let disk = assets.join("disk.img");
-        let code = assets.join("code.fd");
-        let vars = assets.join("vars.fd");
-        fs::write(&disk, vec![0u8; 64 * 1024]).unwrap();
-        fs::write(&code, b"code").unwrap();
-        fs::write(&vars, b"vars").unwrap();
-
-        assert!(run_str(&machines, &["list"]).unwrap().contains("No machines yet."));
-        assert!(run_str(&machines, &["help"]).unwrap().contains("usage: guesthouse-vm"));
-
-        let created = run_str(
-            &machines,
-            &[
-                "new",
-                "TestBox",
-                "--disk-image",
-                disk.to_str().unwrap(),
-                "--code",
-                code.to_str().unwrap(),
-                "--vars",
-                vars.to_str().unwrap(),
-                "--cores",
-                "2",
-                "--ram",
-                "4",
-                "--kind",
-                "linux",
-            ],
-        )
-        .unwrap();
-        assert!(created.contains("Created machine `TestBox`"));
-
-        let listed = run_str(&machines, &["list"]).unwrap();
-        assert!(listed.contains("TestBox") && listed.contains("off"));
-
-        run_str(&machines, &["set", "testbox", "tpm", "on"]).unwrap();
-        run_str(&machines, &["forward", "testbox", "add", "tcp", "2222", "22"]).unwrap();
-        run_str(&machines, &["disk", "testbox", "add", "1"]).unwrap();
-
-        let shown = run_str(&machines, &["show", "testbox"]).unwrap();
-        assert!(shown.contains("vTPM 2.0:        on"));
-        assert!(shown.contains("tcp 127.0.0.1:2222 -> 22"));
-        assert!(shown.contains("Extra disks:     1"));
-
-        let cmd_out = run_str(&machines, &["command", "testbox"]).unwrap();
-        assert!(cmd_out.contains("guesthouse-vmm") && cmd_out.contains("--tpm-socket"), "{cmd_out}");
-
-        run_str(&machines, &["take-snapshot", "testbox", "clean"]).unwrap();
-        let snaps = run_str(&machines, &["snapshots", "testbox"]).unwrap();
-        assert!(snaps.contains("clean"));
-
-        run_str(&machines, &["duplicate", "testbox", "--name", "TestCopy"]).unwrap();
-        assert!(run_str(&machines, &["status", "TestCopy"]).unwrap().contains("TestCopy"));
-
-        assert!(run_str(&machines, &["remove", "TestCopy"]).is_err());
-        run_str(&machines, &["remove", "TestCopy", "--yes"]).unwrap();
-        assert!(run_str(&machines, &["status", "TestCopy"]).is_err());
-
-        run_str(&machines, &["forward", "testbox", "remove", "tcp", "2222", "22"]).unwrap();
-        run_str(&machines, &["set", "testbox", "bridge", "en0"]).unwrap();
-        run_str(&machines, &["set", "testbox", "network", "bridged"]).unwrap();
-        let bridged_show = run_str(&machines, &["show", "testbox"]).unwrap();
-        assert!(bridged_show.contains("Network mode:    bridged"));
-        assert!(bridged_show.contains("Bridge iface:    en0"));
-
-        let shared = scratch();
-        run_str(&machines, &["set", "testbox", "network", "nat"]).unwrap();
-        run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
-        let share_show = run_str(&machines, &["show", "testbox"]).unwrap();
-        assert!(share_show.contains(&format!("Shared folder:   {}", shared.0.display())), "{share_show}");
-        let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
-        assert!(share_cmd.contains("guesthouse-vmm"), "{share_cmd}");
-    }
-
-    #[test]
-    fn on_close_follows_the_app_until_the_machine_has_its_own_choice() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        let folder = machines.join("vm");
-        fs::create_dir_all(&folder).unwrap();
-        let file = folder.join(store::MACHINE_FILE);
-        fs::write(&file, r#"{"name":"Work","kind":"linux","disk":"main.img","cores":2,"memory_mb":2048,"pause_on_sleep":true}"#).unwrap();
-        let show = || run_str(&machines, &["show", "vm"]).unwrap();
-        assert!(show().contains("On close:        default"));
-        for value in ["keep", "pause", "shutdown", "default"] {
-            run_str(&machines, &["set", "vm", "on-close", value]).unwrap();
-            assert!(show().contains(&format!("On close:        {value}")));
-            assert!(show().contains("Pause on sleep:  on"));
-        }
-        assert!(run_str(&machines, &["set", "vm", "on-close", "force"]).is_err());
-    }
-
-    #[test]
-    fn pause_on_sleep_is_opt_in_and_keeps_other_settings() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        let folder = machines.join("vm");
-        fs::create_dir_all(&folder).unwrap();
-        let file = folder.join(store::MACHINE_FILE);
-        fs::write(
-            &file,
-            r#"{"name":"Work","kind":"windows","disk":"main.img","cores":2,"memory_mb":2048,"future":17}"#,
-        )
-        .unwrap();
-        let set = |value| run_str(&machines, &["set", "vm", "pause-on-sleep", value]);
-        let show = || run_str(&machines, &["show", "vm"]).unwrap();
-        assert!(show().contains("Pause on sleep:  off"));
-        set("on").unwrap();
-        assert!(set("sometimes").is_err());
-        assert!(show().contains("Pause on sleep:  on"));
-        set("off").unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-        assert_eq!(saved["future"], 17);
-        assert_eq!(saved["pause_on_sleep"], false);
-    }
-
-    #[test]
-    fn disk_flush_is_saved_per_machine_and_only_applied_to_writable_disks() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        for kind in ["windows", "linux"] {
-            let folder = machines.join(kind);
-            fs::create_dir_all(&folder).unwrap();
-            let settings = serde_json::json!({
-                "name": kind, "kind": kind, "cores": 2, "memory_mb": 2048,
-                "disk": "main,disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
-                "stick": "stick.img",
-                "extra_disks": [{"path":"data.img"}, {"path":"fixed.img", "read_only":true}]
-            });
-            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
-        }
-        let command = |id| run_str(&machines, &["command", id]).unwrap();
-        let original = command("linux");
-        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("Disk flush:      fsync"));
-        let set = |mode| run_str(&machines, &["set", "linux", "disk-flush", mode]);
-        for (mode, flush_arg) in [("full", "--disk-flush \\\n  full"), ("none", "--disk-flush \\\n  none")] {
-            let message = set(mode).unwrap();
-            assert_eq!(message.contains("Warning"), mode == "none");
-            let args = command("linux");
-            assert!(args.contains(&format!("--disk-flush \\\n  {mode}")), "{mode}: {args}");
-            let _ = flush_arg;
-            assert!(!command("windows").contains(&format!("--disk-flush \\\n  {mode}")));
-            assert!(
-                run_str(&machines, &["show", "linux"]).unwrap().contains(&format!("Disk flush:      {mode}"))
-            );
-            assert!(matches!(set("bad"), Err(Problem::Usage(_))));
-            assert_eq!(command("linux"), args);
-        }
-        set("fsync").unwrap();
-        assert_eq!(command("linux"), original);
-    }
-
-    #[test]
-    fn telemetry_puts_guest_ram_first_and_marks_the_process_counters_that_count_it_twice() {
-        let mut snapshot = telemetry::TelemetrySnapshot {
-            host_total_memory_bytes: 32 << 30,
-            host_available_memory_bytes: 12 << 30,
-            host_cpu_count: 12,
-            total_guest_allocated_mb: 16384,
-            total_guest_resident_bytes: 14 << 30,
-            machines: vec![telemetry::MachineTelemetry {
-                id: "linux".into(),
-                name: "Fedora".into(),
-                kind: "linux".into(),
-                running: true,
-                allocated_memory_mb: 16384,
-                guest_ram_resident_bytes: Some(7 << 30),
-                resident_memory_bytes: Some(14 << 30),
-                phys_footprint_bytes: Some(26 << 30),
-                graphics_memory_bytes: Some(1 << 30),
-                frames_published: None,
-            }],
-        };
-        let render = |snap: &telemetry::TelemetrySnapshot| {
-            let mut out = Vec::new();
-            write_telemetry(snap, &mut out).unwrap();
-            String::from_utf8(out).unwrap()
-        };
-        let reading = render(&snapshot);
-        let lines: Vec<&str> = reading.lines().collect();
-        assert_eq!(lines[1], "VMs:  16384 MiB allocated, 7.00 GiB guest RAM resident");
-        assert!(lines[2].ends_with("running  16384 MiB  7.00 GiB guest RAM resident"), "{reading}");
-        assert_eq!(lines[3].trim(), "process: 14.00 GiB VMM RSS*, 26.00 GiB VMM footprint*");
-        assert!(lines[4].starts_with("* macOS can count guest RAM twice"));
-        assert_eq!(lines.len(), 5);
-        snapshot.machines[0].guest_ram_resident_bytes = None;
-        let legacy = render(&snapshot);
-        assert!(legacy.contains("VMs:  16384 MiB allocated, guest RAM of 1 not read\n"), "{legacy}");
-        assert!(!legacy.contains("guest RAM resident"));
-        assert!(legacy.contains("16384 MiB  guest RAM not read"));
-        assert!(legacy.contains("process: 14.00 GiB VMM RSS*, 26.00 GiB VMM footprint*"));
-        let off = &mut snapshot.machines[0];
-        (off.running, off.resident_memory_bytes, off.phys_footprint_bytes) = (false, None, None);
-        let off = render(&snapshot);
-        assert!(!off.contains("not read") && !off.contains("process:") && !off.contains('*'), "{off}");
-    }
-
-    #[test]
-    fn system_disk_virtio_round_trip_and_rejection() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        for kind in ["windows", "linux"] {
-            let folder = machines.join(kind);
-            fs::create_dir_all(&folder).unwrap();
-            for file in ["disk.img", "code.fd", "vars.fd"] {
-                fs::write(folder.join(file), b"payload").unwrap();
-            }
-            let settings = serde_json::json!({
-                "name": kind, "kind": kind, "cores": 4, "memory_mb": 2048,
-                "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
-            });
-            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
-        }
-        assert!(run_str(&machines, &["set", "windows", "system-disk-virtio", "on"]).is_err());
-        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     nvme"));
-        let before = run_str(&machines, &["command", "linux"]).unwrap();
-        assert!(before.contains("--disk-controller") && before.contains("nvme"), "{before}");
-
-        run_str(&machines, &["set", "linux", "system-disk-virtio", "on"]).unwrap();
-        assert!(
-            run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     virtio-blk-iothread")
-        );
-        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
-        run_str(&machines, &["set", "linux", "vmm", "qemu"]).unwrap();
-        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
-        run_str(&machines, &["set", "linux", "vmm", "guesthouse-vmm"]).unwrap();
-        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             guesthouse-vmm"));
-        assert!(run_str(&machines, &["set", "linux", "vmm", "invalid"]).is_err());
-        run_str(&machines, &["set", "linux", "vmm", "auto"]).unwrap();
-        let after = run_str(&machines, &["command", "linux"]).unwrap();
-        assert!(after.contains("--disk-controller") && after.contains("virtio"), "{after}");
-
-        // Preserved across duplicate and export/import.
-        let copy = crate::duplicate::duplicate(&machines, "linux", "Linux Copy", false).unwrap();
-        let archive = dir.0.join("linux.guesthouse");
-        crate::carry::export(&machines, "linux", &archive).unwrap();
-        let imported = crate::carry::import(&machines, &archive, None, None).unwrap();
-        for id in ["linux", &copy, &imported] {
-            let m = store::find(&machines, id).unwrap();
-            assert!(m.system_disk_virtio, "{id}");
-            assert!(m.launch.unwrap().system_disk_virtio, "{id}");
-        }
-
-        // Rejected while running.
-        let run = store::run_folder(&machines, "linux");
-        fs::create_dir_all(&run).unwrap();
-        let pid = run.join(crate::agent::PID_FILE);
-        let me = crate::process::identify(std::process::id() as i32).unwrap();
-        crate::process::write_file(&pid, &me).unwrap();
-        assert!(run_str(&machines, &["set", "linux", "system-disk-virtio", "off"]).is_err());
-        fs::remove_file(pid).unwrap();
-
-        run_str(&machines, &["set", "linux", "system-disk-virtio", "off"]).unwrap();
-        assert_eq!(run_str(&machines, &["command", "linux"]).unwrap(), before);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(machines.join("linux").join(store::MACHINE_FILE)).unwrap())
-                .unwrap();
-        assert!(saved.get("system_disk_virtio").is_none());
-    }
-
-    #[test]
-    fn tso_is_kept_as_chosen_and_the_guest_hears_of_it_only_when_it_is_on() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        for kind in ["linux", "windows"] {
-            let folder = machines.join(kind);
-            fs::create_dir_all(&folder).unwrap();
-            let settings = serde_json::json!({
-                "name": kind, "kind": kind, "cores": 6, "memory_mb": 4096,
-                "disk": "main.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd", "future": 17
-            });
-            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
-            let file = folder.join(store::MACHINE_FILE);
-            let set = |value| run_str(&machines, &["set", kind, "tso", value]);
-            let check = |mode: &str, saved: Option<bool>| {
-                let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-                assert_eq!(json["future"], 17);
-                assert_eq!(json.get("tso"), saved.map(serde_json::Value::Bool).as_ref());
-                let shown = run_str(&machines, &["show", kind]).unwrap();
-                assert!(shown.contains(&format!("TSO:             {mode}\n")));
-                assert_eq!(shown.contains("System disk:"), kind == "linux");
-                let command = run_str(&machines, &["command", kind]).unwrap();
-                let enabled = saved == Some(true);
-                assert!(command.contains(&format!("--tso \\\n  {}", u8::from(enabled))));
-                assert_eq!(command.contains("opt/com.ruxn.guesthouse/tso=1"), kind == "linux" && enabled);
-            };
-            check("auto (off)", None);
-            set("on").unwrap();
-            assert!(matches!(set("maybe"), Err(Problem::Usage(_))));
-            check("on", Some(true));
-            set("off").unwrap();
-            check("off", Some(false));
-            set("on").unwrap();
-            set("auto").unwrap();
-            check("auto (off)", None);
-        }
-    }
-
-    #[test]
-    fn nested_setting_round_trips_updates_show_and_command_and_rejects_windows() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        for kind in ["linux", "windows"] {
-            let folder = machines.join(kind);
-            fs::create_dir_all(&folder).unwrap();
-            let settings = serde_json::json!({
-                "name": kind, "kind": kind, "cores": 4, "memory_mb": 4096,
-                "disk": "main.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd", "future": 17
-            });
-            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
-        }
-        let file = machines.join("linux").join(store::MACHINE_FILE);
-        let set = |value| run_str(&machines, &["set", "linux", "nested", value]);
-        let check = |saved: Option<bool>| {
-            let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-            assert_eq!(json["future"], 17);
-            assert_eq!(json.get("nested"), saved.map(serde_json::Value::Bool).as_ref());
-            let enabled = saved == Some(true);
-            let shown = run_str(&machines, &["show", "linux"]).unwrap();
-            assert_eq!(shown.contains("Nested:          on\n"), enabled);
-            let command = run_str(&machines, &["command", "linux"]).unwrap();
-            assert_eq!(command.contains("--nested \\\n  1"), enabled);
-        };
-        check(None);
-        set("on").unwrap();
-        assert!(matches!(set("maybe"), Err(Problem::Usage(_))));
-        check(Some(true));
-        set("off").unwrap();
-        check(Some(false));
-        set("on").unwrap();
-        set("default").unwrap();
-        check(None);
-
-        assert!(!run_str(&machines, &["show", "windows"]).unwrap().contains("Nested:"));
-        for mode in ["on", "off", "default"] {
-            assert!(matches!(
-                run_str(&machines, &["set", "windows", "nested", mode]),
-                Err(Problem::Failed(msg)) if msg.contains("Linux")
-            ));
-        }
-    }
-}
+mod tests;

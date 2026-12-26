@@ -270,7 +270,13 @@ fn toggle(app: &mut App, machine: &Machine, switch: DisplaySwitch) {
             let on = !machine.android_play;
             plain(app, id, "play services", move |machine| machine.android_play = on);
         }
-        DisplaySwitch::SharpRetina => {}
+        DisplaySwitch::SharpRetina
+        | DisplaySwitch::AdaptivePacing
+        | DisplaySwitch::CmdSendsCtrl
+        | DisplaySwitch::RightCmdAltGr
+        | DisplaySwitch::PcKeyboard
+        | DisplaySwitch::NaturalScroll
+        | DisplaySwitch::MetalFxUpscaling => {}
     }
 }
 
@@ -311,7 +317,7 @@ fn choose(app: &mut App, machine: &Machine, choice: DisplayChoice, n: usize) {
             };
             plain(app, id, "android card", move |machine| machine.android_gpu = pci);
         }
-        DisplayChoice::FullscreenMonitor => {}
+        DisplayChoice::FullscreenMonitor | DisplayChoice::ScrollSpeed => {}
     }
 }
 

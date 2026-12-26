@@ -329,6 +329,8 @@ fn close_top(app: &mut App) {
         answered(app, false);
     } else if app.palette_open {
         app.palette_open = false;
+    } else if app.areas.new_machine.viewer.take().is_some() {
+        // Close the recipe or info viewer sheet first, keeping New Machine open underneath.
     } else if app.areas.new_machine.open {
         if !app.areas.new_machine.creating {
             app.areas.new_machine.close();

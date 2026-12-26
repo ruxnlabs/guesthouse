@@ -715,6 +715,32 @@ fn fedora_is_found_by_its_checksum_file_copied_into_its_disk_and_set_up_by_its_s
     let _ = fs::remove_dir_all(world.root);
 }
 
+#[test]
+fn gaming_linux_installs_with_fedora_image_gaming_seed_scripts_and_driver_package() {
+    let world = World::new("gaming-linux");
+    let mut control = Control::default();
+    control.says = vec![(60_000, ubuntu::FINISHED.into())];
+    control.stops_at = Some(90_000);
+    let info = run(&world, Guest::GamingLinux, Source::Download, &mut control, false, None);
+
+    let file = machine_file(&world);
+    let image = file["disk_image"].as_str().unwrap();
+    assert!(image.ends_with("fedora/Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2"));
+    assert_eq!(control.extracted, ["qcow2"]);
+    let (label, text) = &control.discs[0];
+    assert_eq!(label, "CIDATA");
+    assert!(text.contains("gamescope") && text.contains("fex-emu"));
+    assert!(text.contains("LIBVA_DRIVER_NAME=kosm") && text.contains("guesthouse-ram-swap.service"));
+    assert!(text.contains("guesthouse-gaming-bootstrap") && text.contains("vkd3d-proton"));
+
+    assert_eq!(info.state, Phase::Failed);
+    let failure = info.failure.clone().unwrap();
+    assert_eq!(failure.step, Step::InstallDriver);
+    assert!(failure.reason.contains("for Gaming Linux could not be downloaded"), "{}", failure.reason);
+    assert!(failure.reason.contains(driver::LINUX_FEDORA_BASE_URL), "{}", failure.reason);
+    let _ = fs::remove_dir_all(world.root);
+}
+
 include!("tests/boot_prompt.rs");
 
 #[test]

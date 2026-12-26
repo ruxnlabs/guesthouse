@@ -81,7 +81,7 @@ def dkms(root):
             if not path.name.endswith(".mod.c"):
                 put(root, f"{source}/{path.relative_to(PACKAGE.parent)}", path)
     # dkms.conf builds the bus's modules beside pvg.
-    bus = PACKAGE.parent.parent / "linux-kosm-bus"
+    bus = PACKAGE.parent.parent / "linux-guesthouse-bus"
     for pattern in ("Kbuild", "*.c", "*.h"):
         for path in bus.glob(pattern):
             if not path.name.endswith(".mod.c"):

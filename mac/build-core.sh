@@ -10,7 +10,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 export PATH="$HOME/.cargo/bin:$PATH"
 # The same minimum as the app, so the linker has nothing to warn about.
-export MACOSX_DEPLOYMENT_TARGET=27.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 target=aarch64-apple-darwin
 # Keep the builder's home folder out of the paths a panic message carries.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
@@ -48,14 +48,14 @@ cp "$cargo_target/$target/release/guesthouse-vmm" build/guesthouse-vmm
 chmod +x build/guesthouse-vmm
 codesign --force --options runtime --identifier com.ruxn.guesthouse.vmm \
     --entitlements ../shared/vmm/entitlements.plist --sign - build/guesthouse-vmm
-rm -f build/guesthouse-kosm-helper
+rm -f build/guesthouse-bus-helper
 cargo build --release --manifest-path ../Cargo.toml --target "$target" \
-    -p guesthouse-kosm-bus-host --bin guesthouse-kosm-helper
-cp "$cargo_target/$target/release/guesthouse-kosm-helper" build/guesthouse-kosm-helper
-chmod +x build/guesthouse-kosm-helper
-# Zero entitlements: the sandboxed Kosm-Bus helper must never carry hypervisor or restricted entitlements.
-codesign --force --options runtime --identifier com.ruxn.guesthouse.kosm-helper \
-    --sign - build/guesthouse-kosm-helper
+    -p guesthouse-bus-host --bin guesthouse-bus-helper
+cp "$cargo_target/$target/release/guesthouse-bus-helper" build/guesthouse-bus-helper
+chmod +x build/guesthouse-bus-helper
+# Zero entitlements: the sandboxed Guesthouse-Bus helper must never carry hypervisor or restricted entitlements.
+codesign --force --options runtime --identifier com.ruxn.guesthouse.bus-helper \
+    --sign - build/guesthouse-bus-helper
 sh ./fsd/build.sh --out build/guesthouse-fsd
 
 cargo build --release --manifest-path host/Cargo.toml --target "$target" --lib --bin guesthouse-share --bin guesthouse-vm

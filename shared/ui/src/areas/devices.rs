@@ -200,6 +200,8 @@ pub enum DevicesSwitch {
     Tso,
     /// Mac: a Linux machine gives the memory its guest has free back to the Mac.
     MemoryGiveBack,
+    /// Mac: a Linux machine's processors boot at EL2 so it can run KVM guests of its own.
+    Nested,
     /// The plugin setting row of the Plugins card with this index, a toggle: see
     /// [`DevicesField::PluginSetting`].
     PluginSetting(u16),

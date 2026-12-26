@@ -24,8 +24,14 @@ static PFN_D3D12_SERIALIZE_VERSIONED_RS serialize_rs;
 typedef BOOL (WINAPI *HDR10_SUPPORTED)(void);
 static HDR10_SUPPORTED hdr10_supported;
 typedef _Bool (__cdecl *HAS_KOSM_FEATURE)(void);
+typedef _Bool (__cdecl *QUERY_AS_SIZES)(unsigned int shape, unsigned int count,
+					unsigned long long *result_bytes,
+					unsigned long long *scratch_bytes);
 static HAS_KOSM_FEATURE has_timestamps;
 static HAS_KOSM_FEATURE has_logic_op;
+static HAS_KOSM_FEATURE has_ray_query;
+static HAS_KOSM_FEATURE has_mesh_range;
+static QUERY_AS_SIZES query_as_sizes;
 static SURFACE_NEXT surface_next;
 static SURFACE_IMPORT_NEXT surface_import_next;
 static SURFACE_TOKEN surface_token;
@@ -97,11 +103,15 @@ static BOOL CALLBACK load12(PINIT_ONCE once, PVOID param, PVOID *context)
 	hdr10_supported = (HDR10_SUPPORTED)(void *)GetProcAddress(wm, "RuxnSurfaceHdr10");
 	has_logic_op = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasLogicOp");
 	has_timestamps = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasTimestamps");
+	has_ray_query = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasRayQuery");
+	has_mesh_range = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasMeshRange");
+	query_as_sizes = (QUERY_AS_SIZES)(void *)GetProcAddress(wm, "RuxnKosmQueryAsSizes");
 	surface_next = (SURFACE_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceNext");
 	surface_import_next = (SURFACE_IMPORT_NEXT)(void *)
 		GetProcAddress(wm, "RuxnSurfaceImportNext");
 	surface_token = (SURFACE_TOKEN)(void *)GetProcAddress(wm, "RuxnSurfaceToken");
 	work_lost = (WORK_LOST)(void *)GetProcAddress(wm, "RuxnWorkLost");
+	umd_surfsync_bind_winemetal(wm);
 	return TRUE;
 }
 
@@ -161,6 +171,30 @@ BOOL umd12_inner_logic_op(void)
 BOOL umd12_inner_timestamps(void)
 {
 	return has_timestamps && has_timestamps();
+}
+
+BOOL umd12_inner_ray_query(void)
+{
+	return has_ray_query && has_ray_query();
+}
+
+BOOL umd12_inner_mesh_range(void)
+{
+	return has_mesh_range && has_mesh_range();
+}
+
+BOOL umd12_inner_query_as_sizes(UINT shape, UINT count, UINT64 *result_bytes, UINT64 *scratch_bytes)
+{
+	unsigned long long res = 0, scratch = 0;
+
+	InitOnceExecuteOnce(&load12_once, load12, NULL, NULL);
+	if (!query_as_sizes || !query_as_sizes(shape, count, &res, &scratch))
+		return FALSE;
+	if (result_bytes)
+		*result_bytes = res;
+	if (scratch_bytes)
+		*scratch_bytes = scratch;
+	return TRUE;
 }
 
 BOOL umd12_inner_surface_next(UINT width, UINT height)

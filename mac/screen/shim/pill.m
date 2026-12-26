@@ -423,9 +423,41 @@
 - (void)selectDisplay:(NSMenuItem *)item {
     [self.preferences setObject:item.representedObject forKey:@"fullscreenMonitor"];
 }
+- (void)toggleInputPref:(NSMenuItem *)item {
+    NSString *key = item.representedObject;
+    if (!key.length) return;
+    BOOL fallback = [key isEqualToString:@"inputNaturalScroll"];
+    BOOL cur = ([self.preferences objectForKey:key] != nil) ? [self.preferences boolForKey:key] : fallback;
+    [self.preferences setBool:!cur forKey:key];
+}
+- (void)selectScrollSpeed:(NSMenuItem *)item {
+    [self.preferences setInteger:item.tag forKey:@"inputScrollSpeedPct"];
+}
+- (void)toggleMetalFX:(NSMenuItem *)item {
+    (void)item;
+    BOOL next = ![self inputBoolForKey:@"viewerMetalFX" fallback:NO];
+    [self.preferences setBool:next forKey:@"viewerMetalFX"];
+    if ([self.superview isKindOfClass:[GHScreenView class]]) {
+        [((GHScreenView *)self.superview).presenter setMetalFXEnabled:next];
+    }
+}
+- (BOOL)inputBoolForKey:(NSString *)key fallback:(BOOL)fallback {
+    return ([self.preferences objectForKey:key] != nil) ? [self.preferences boolForKey:key] : fallback;
+}
+- (NSInteger)inputScrollSpeedPct {
+    id obj = [self.preferences objectForKey:@"inputScrollSpeedPct"];
+    NSInteger v = obj ? [self.preferences integerForKey:@"inputScrollSpeedPct"] : 100;
+    return (v <= 0) ? 100 : MAX(25, MIN(400, v));
+}
 - (void)onMinimize:(id)sender { (void)sender; if (_isFullscreen) [NSApp hide:nil]; else [self.window miniaturize:nil]; }
 - (void)onClose:(id)sender { (void)sender; [self.window performClose:nil]; }
 - (void)onToggleStats:(id)sender { (void)sender; if (_cb.on_toggle_stats) _cb.on_toggle_stats(_cb.ctx); }
+- (void)onToggleAdaptivePacing:(id)sender {
+    (void)sender;
+    id existing = [self.preferences objectForKey:@"viewerAdaptivePacing"];
+    BOOL current = existing ? [self.preferences boolForKey:@"viewerAdaptivePacing"] : YES;
+    [self.preferences setBool:!current forKey:@"viewerAdaptivePacing"];
+}
 - (void)onShutDown:(id)sender { (void)sender; if (_cb.on_shut_down) _cb.on_shut_down(_cb.ctx); }
 
 - (void)onSendKeyItem:(NSMenuItem *)item {
@@ -464,6 +496,40 @@
     clip.target = self;
     clip.enabled = _hasInput && _cb.on_send_clipboard;
 
+    NSMenuItem *inputRoot = [[NSMenuItem alloc] initWithTitle:@"Input" action:nil keyEquivalent:@""];
+    NSMenu *inputSub = [[NSMenu alloc] initWithTitle:@"Input"];
+    inputSub.autoenablesItems = NO;
+    BOOL pcMode = [self inputBoolForKey:@"inputPcKeyboard" fallback:NO];
+    NSArray<NSArray *> *toggles = @[
+        @[@"Command Sends Control", @"inputCmdSendsCtrl", @NO, @(!pcMode)],
+        @[@"Right Command as AltGr", @"inputRightCmdAltGr", @NO, @(!pcMode)],
+        @[@"PC Keyboard Layout", @"inputPcKeyboard", @NO, @YES],
+        @[@"Natural Scrolling", @"inputNaturalScroll", @YES, @YES],
+    ];
+    for (NSArray *spec in toggles) {
+        NSMenuItem *it = [inputSub addItemWithTitle:spec[0] action:@selector(toggleInputPref:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = spec[1];
+        it.state = [self inputBoolForKey:spec[1] fallback:[spec[2] boolValue]] ? NSControlStateValueOn : NSControlStateValueOff;
+        it.enabled = [spec[3] boolValue];
+    }
+    NSMenuItem *speedRoot = [[NSMenuItem alloc] initWithTitle:@"Scroll Speed" action:nil keyEquivalent:@""];
+    NSMenu *speedSub = [[NSMenu alloc] initWithTitle:@"Scroll Speed"];
+    NSInteger curSpeed = [self inputScrollSpeedPct];
+    NSArray<NSArray *> *speeds = @[
+        @[@"0.5×", @50], @[@"0.75×", @75], @[@"1×", @100], @[@"1.5×", @150], @[@"2×", @200], @[@"3×", @300],
+    ];
+    for (NSArray *sp in speeds) {
+        NSMenuItem *it = [speedSub addItemWithTitle:sp[0] action:@selector(selectScrollSpeed:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = [sp[1] integerValue];
+        it.state = (curSpeed == it.tag) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    speedRoot.submenu = speedSub;
+    [inputSub addItem:speedRoot];
+    inputRoot.submenu = inputSub;
+    [menu addItem:inputRoot];
+
     NSMenuItem *displayRoot = [[NSMenuItem alloc] initWithTitle:@"Full Screen Display" action:nil keyEquivalent:@""];
     displayRoot.submenu = [[NSMenu alloc] initWithTitle:displayRoot.title];
     NSString *preferred = [self.preferences stringForKey:@"fullscreenMonitor"] ?: @"";
@@ -477,10 +543,26 @@
         item.state = [preferred isEqualToString:name] ? NSControlStateValueOn : NSControlStateValueOff;
     }
     [menu addItem:displayRoot];
+    BOOL fxSupported = gh_screen_metalfx_supported();
+    NSMenuItem *fxItem = [[NSMenuItem alloc] initWithTitle:@"MetalFX Spatial Upscaling"
+                                                    action:@selector(toggleMetalFX:)
+                                             keyEquivalent:@""];
+    fxItem.target = self;
+    fxItem.enabled = fxSupported;
+    fxItem.state = (fxSupported && [self inputBoolForKey:@"viewerMetalFX" fallback:NO])
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:fxItem];
     NSMenuItem *statsItem = [[NSMenuItem alloc] initWithTitle:@"Performance Overlay" action:@selector(onToggleStats:) keyEquivalent:@""];
     statsItem.target = self;
     statsItem.state = _statsOn ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:statsItem];
+
+    id vrrObj = [self.preferences objectForKey:@"viewerAdaptivePacing"];
+    BOOL vrrOn = vrrObj ? [self.preferences boolForKey:@"viewerAdaptivePacing"] : YES;
+    NSMenuItem *vrrItem = [[NSMenuItem alloc] initWithTitle:@"Adaptive Refresh (ProMotion VRR)" action:@selector(onToggleAdaptivePacing:) keyEquivalent:@""];
+    vrrItem.target = self;
+    vrrItem.state = vrrOn ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:vrrItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 

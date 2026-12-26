@@ -229,12 +229,33 @@ void gh_mac_open_url(const char *url) {
     });
 }
 
+bool gh_mac_copy_text(const char *text) {
+    if (!text) return false;
+    NSString *str = [NSString stringWithUTF8String:text];
+    if (!str) return false;
+    __block BOOL ok = NO;
+    void (^copy)(void) = ^{
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        ok = [pb setString:str forType:NSPasteboardTypeString];
+    };
+    if (NSThread.isMainThread) copy();
+    else dispatch_sync(dispatch_get_main_queue(), copy);
+    return ok;
+}
+
 void gh_mac_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
+    });
+}
+
+void gh_mac_hide_app(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp hide:nil];
     });
 }
 
@@ -407,22 +428,46 @@ void gh_mac_set_menu_bar_items(bool show, const char *json_items,
         NSArray *items = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
         if ([items isKindOfClass:[NSArray class]]) {
             for (NSDictionary *entry in items) {
-                NSString *idStr = entry[@"id"] ?: @"";
-                NSString *name = entry[@"name"] ?: idStr;
-                NSString *state = entry[@"state"] ?: @"running";
+                if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                NSString *idStr = [entry[@"id"] isKindOfClass:[NSString class]] ? entry[@"id"] : @"";
+                NSString *name = [entry[@"name"] isKindOfClass:[NSString class]] && [entry[@"name"] length] > 0
+                    ? entry[@"name"] : idStr;
+                NSString *state = [entry[@"state"] isKindOfClass:[NSString class]] && [entry[@"state"] length] > 0
+                    ? entry[@"state"] : @"Running";
+                BOOL canOpen = entry[@"can_open"] ? [entry[@"can_open"] boolValue] : YES;
+                BOOL canPause = entry[@"can_pause"] ? [entry[@"can_pause"] boolValue] : NO;
+                BOOL canContinue = entry[@"can_continue"] ? [entry[@"can_continue"] boolValue] : NO;
+                BOOL canStop = entry[@"can_stop"] ? [entry[@"can_stop"] boolValue] : YES;
+
                 NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%@ (%@)", name, state] action:nil keyEquivalent:@""];
                 hdr.enabled = NO;
                 [menu addItem:hdr];
 
-                NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Screen" action:@selector(handleAction:) keyEquivalent:@""];
-                openItem.target = g_menu_target;
-                openItem.representedObject = @[@"screen", idStr];
-                [menu addItem:openItem];
+                if (canOpen) {
+                    NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Screen" action:@selector(handleAction:) keyEquivalent:@""];
+                    openItem.target = g_menu_target;
+                    openItem.representedObject = @[@"screen", idStr];
+                    [menu addItem:openItem];
+                }
 
-                NSMenuItem *stopItem = [[NSMenuItem alloc] initWithTitle:@"Shut Down" action:@selector(handleAction:) keyEquivalent:@""];
-                stopItem.target = g_menu_target;
-                stopItem.representedObject = @[@"stop", idStr];
-                [menu addItem:stopItem];
+                if (canContinue) {
+                    NSMenuItem *continueItem = [[NSMenuItem alloc] initWithTitle:@"Continue" action:@selector(handleAction:) keyEquivalent:@""];
+                    continueItem.target = g_menu_target;
+                    continueItem.representedObject = @[@"continue", idStr];
+                    [menu addItem:continueItem];
+                } else if (canPause) {
+                    NSMenuItem *pauseItem = [[NSMenuItem alloc] initWithTitle:@"Pause" action:@selector(handleAction:) keyEquivalent:@""];
+                    pauseItem.target = g_menu_target;
+                    pauseItem.representedObject = @[@"pause", idStr];
+                    [menu addItem:pauseItem];
+                }
+
+                if (canStop) {
+                    NSMenuItem *stopItem = [[NSMenuItem alloc] initWithTitle:@"Shut Down" action:@selector(handleAction:) keyEquivalent:@""];
+                    stopItem.target = g_menu_target;
+                    stopItem.representedObject = @[@"stop", idStr];
+                    [menu addItem:stopItem];
+                }
                 [menu addItem:[NSMenuItem separatorItem]];
             }
         }

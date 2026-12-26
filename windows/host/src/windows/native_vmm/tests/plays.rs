@@ -2,7 +2,7 @@
 //! plays, and the real player is started for that. All that is played is silence.
 
 use super::*;
-use kosm_bus_host::sound_player::DefaultSpeaker;
+use guesthouse_bus_host::sound_player::DefaultSpeaker;
 use std::process::Command;
 
 const NAME: &str = "guesthouse-test-plays";
@@ -109,7 +109,7 @@ fn players() -> Vec<String> {
 fn a_guest_that_plays_is_heard_for_as_long_as_it_runs() {
     let folder = Folder::new("plays");
     let Some(helper) = built(SOUND_HELPER) else {
-        skipped("guesthouse-kosm-helper isn't built");
+        skipped("guesthouse-bus-helper isn't built");
         return;
     };
     if !matches!(DefaultSpeaker::new().and_then(|speaker| speaker.now()), Ok(Some(_))) {

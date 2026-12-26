@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Runs guesthouse-fsd for a test inside Landlock, as guesthouse-kosm-helper does on Linux:
+"""Runs guesthouse-fsd for a test inside Landlock, as guesthouse-bus-helper does on Linux:
 python3 -IB confine.py /path/to/guesthouse-fsd [--shm] MODE SHARE [CACHE_MS]"""
 
 import ctypes

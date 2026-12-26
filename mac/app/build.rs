@@ -11,14 +11,14 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=bridge/osmose_launcher.m");
     println!("cargo:rerun-if-changed=../screen/shim/osmose_icon.h");
-    println!("cargo:rerun-if-changed=../Resources/Assets.xcassets/AppIcon.appiconset/icon_32x32@2x.png");
+    println!("cargo:rerun-if-changed=../Resources/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png");
     let status = Command::new("clang")
         .args([
             "-fobjc-arc",
             "-Os",
             "-Wall",
             "-Wextra",
-            "-mmacosx-version-min=27.0",
+            "-mmacosx-version-min=26.0",
             "bridge/osmose_launcher.m",
             "-framework",
             "AppKit",
@@ -44,7 +44,7 @@ fn main() {
                 "-O2",
                 "-Wall",
                 "-Wextra",
-                "-mmacosx-version-min=27.0",
+                "-mmacosx-version-min=26.0",
                 "-Ibridge",
                 "-c",
                 src,

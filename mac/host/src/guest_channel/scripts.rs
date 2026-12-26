@@ -127,10 +127,14 @@ param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
 # machine. 4: tools_health, individual device permissions and Lean directory checks.
-$helperVersion = 4
+# 5: desktop drop resolves the active user's Desktop and writes with their token using CREATE_NEW,
+# and trim_caches reclaims working sets and standby pages under host memory pressure.
+# 6: adds exec and listening_ports.
+$helperVersion = 6
 $script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
-$kosmPortName = '\\.\KosmAgent'
+$busPortName = '\\.\GuesthouseAgent'
+$legacyKosmPortName = '\\.\KosmAgent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
 $drops = @{}
 
@@ -192,7 +196,10 @@ public static class GhVioPort {
                     throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
         }
-        foreach (string name in new string[] { "KosmClipboard", "KosmApps", "KosmVdec" }) {
+        foreach (string name in new string[] {
+            "GuesthouseClipboard", "GuesthouseApps", "GuesthouseVdec",
+            "KosmClipboard", "KosmApps", "KosmVdec"
+        }) {
             using (var h = CreateFileW(@"\\.\" + name, WRITE_DAC, 0,
                     IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
                 if (h.IsInvalid) continue; // optional or already held by its user
@@ -298,12 +305,71 @@ public static class GhVioPort {
     static extern void WTSFreeMemory(IntPtr memory);
 
     // SYSTEM's own drive table is unrelated to the interactive user's.
-    [DllImport("wtsapi32.dll")]
+    [DllImport("wtsapi32.dll", SetLastError = true)]
     static extern bool WTSQueryUserToken(uint session, out IntPtr token);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
     [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
     static extern int WNetGetConnectionW(string drive, StringBuilder remote, ref int length);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
+
+    static Guid FOLDERID_Desktop = new Guid("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
+
+    public static string WriteDesktopDrop(string tempPath, string fileName) {
+        if (string.IsNullOrEmpty(fileName) || fileName == "." || fileName == ".." ||
+            fileName.IndexOfAny(new char[] { '\\', '/', ':' }) >= 0 ||
+            Path.GetFileName(fileName) != fileName) {
+            throw new ArgumentException("Invalid dropped file name.");
+        }
+        int session = ActiveSession();
+        if (session <= 0) throw new InvalidOperationException("No active desktop session.");
+        IntPtr token;
+        if (!WTSQueryUserToken((uint)session, out token)) {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "WTSQueryUserToken failed.");
+        }
+        try {
+            IntPtr pathPtr = IntPtr.Zero;
+            int hr = SHGetKnownFolderPath(ref FOLDERID_Desktop, 0, token, out pathPtr);
+            if (hr != 0 || pathPtr == IntPtr.Zero) {
+                throw new InvalidOperationException("Could not resolve user Desktop folder (0x" + hr.ToString("X8") + ").");
+            }
+            string desktopDir;
+            try { desktopDir = Marshal.PtrToStringUni(pathPtr); }
+            finally { Marshal.FreeCoTaskMem(pathPtr); }
+            if (string.IsNullOrEmpty(desktopDir)) {
+                throw new InvalidOperationException("User Desktop folder path was empty.");
+            }
+            string stem = Path.GetFileNameWithoutExtension(fileName);
+            string ext = Path.GetExtension(fileName);
+            using (var src = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                using (System.Security.Principal.WindowsIdentity.Impersonate(token)) {
+                    for (int n = 0; n < 1000; n++) {
+                        string candidate = n == 0 ? fileName : (stem + " (" + n + ")" + ext);
+                        string dstPath = Path.Combine(desktopDir, candidate);
+                        try {
+                            using (var dst = new FileStream(dstPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                                src.CopyTo(dst);
+                                dst.Flush();
+                            }
+                            return dstPath;
+                        } catch (IOException e) {
+                            int code = Win32Error(e);
+                            if (code == 80 || code == 183) {
+                                src.Position = 0;
+                                continue;
+                            }
+                            throw;
+                        }
+                    }
+                }
+            }
+            throw new IOException("Too many conflicting files with that name on Desktop.");
+        } finally {
+            CloseHandle(token);
+            try { File.Delete(tempPath); } catch {}
+        }
+    }
 
     public static int ActiveSession() {
         foreach (string row in Sessions().Split('\n')) {
@@ -326,7 +392,9 @@ public static class GhVioPort {
                     string path = remote.ToString();
                     if (path.StartsWith(@"\\10.0.2.4\", StringComparison.OrdinalIgnoreCase) ||
                         path.StartsWith(@"\\10.0.2.4@80\", StringComparison.OrdinalIgnoreCase) ||
-                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase)) return "ready";
+                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith(@"\\127.0.0.1@41980\", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith("http://127.0.0.1:41980/", StringComparison.OrdinalIgnoreCase)) return "ready";
                 }
             }
         } finally { CloseHandle(token); }
@@ -349,6 +417,18 @@ public static class GhVioPort {
 }
 
 '@
+Add-Type -Language CSharp -TypeDefinition @'
+"#,
+    include_str!("win_mem_trim.cs"),
+    r#"'@
+Add-Type -Language CSharp -TypeDefinition @'
+"#,
+    include_str!("win_share_bridge.cs"),
+    r#"'@
+Add-Type -Language CSharp -TypeDefinition @'
+"#,
+    include_str!("win_exec.cs"),
+    r#"'@
 $logPath = 'C:\ProgramData\Guesthouse\agent.log'
 function Write-AgentLog([string]$msg) {
     try {
@@ -381,19 +461,6 @@ function Get-RuxnDriverVersion {
 }
 
 try { Add-Type -TypeDefinition $code -Language CSharp } catch { Write-AgentLog ("Add-Type: " + $_.Exception.Message) }
-
-function Active-DesktopDir {
-    try {
-        $owner = (Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1).GetOwner()
-        if ($owner.User) {
-            $prof = Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$($owner.User)" } | Select-Object -First 1
-            if ($prof -and (Test-Path (Join-Path $prof.LocalPath 'Desktop'))) {
-                return (Join-Path $prof.LocalPath 'Desktop')
-            }
-        }
-    } catch {}
-    return [Environment]::GetFolderPath('Desktop')
-}
 
 # Load the same reader that can be run interactively, without entering its CLI loop.
 . {
@@ -514,7 +581,7 @@ function Active-DesktopDir {
         'drop_begin' {
             $id = [string]$req.id
             $name = Split-Path ([string]$req.name) -Leaf
-            if (-not $id -or -not $name) { return @{ ok = $false; error = 'Missing file name.' } }
+            if ($id -notmatch '^[A-Za-z0-9._-]{1,64}$' -or -not $name) { return @{ ok = $false; error = 'Invalid drop request.' } }
             $temp = Join-Path $dropRoot ($id + '.part')
             $fs = [System.IO.File]::Create($temp)
             $drops[$id] = @{ fs = $fs; temp = $temp; name = $name }
@@ -533,11 +600,13 @@ function Active-DesktopDir {
             if (-not $d) { return @{ ok = $false; error = 'Unknown transfer.' } }
             $d.fs.Close()
             $drops.Remove($id)
-            $destDir = Active-DesktopDir
-            if (-not $destDir) { $destDir = 'C:\Users\Public\Desktop' }
-            New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-            Move-Item -Force $d.temp (Join-Path $destDir $d.name)
-            return @{ ok = $true; path = (Join-Path $destDir $d.name) }
+            try {
+                $saved = [GhVioPort]::WriteDesktopDrop($d.temp, $d.name)
+                return @{ ok = $true; path = $saved }
+            } catch {
+                Remove-Item -LiteralPath $d.temp -Force -ErrorAction SilentlyContinue
+                return @{ ok = $false; error = $_.Exception.Message }
+            }
         }
         'set_remote_access' {
             if ($null -ne $req.PSObject.Properties['remote_desktop']) {
@@ -603,6 +672,73 @@ function Active-DesktopDir {
             $current = @((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath | Where-Object { $_ })
             return @{ ok = $true; folders = $current }
         }
+        'trim_caches' {
+            $lvl = if ($req.level -eq 'critical') { 'critical' } else { 'warn' }
+            $force = [bool]$req.force
+            $res = [GhMemTrim]::Trim($lvl, $force)
+            return @{
+                ok = $true
+                level = $lvl
+                throttled = ($res[0] -ne 0)
+                compacted = $false
+                freed_kib = [uint64]$res[1]
+                mem_available_kib = [uint64]$res[2]
+                cached_kib = [uint64]$res[3]
+            }
+        }
+        'set_keyboard_layout' {
+            $tip = [string]$req.input_locale
+            $klid = [string]$req.klid
+            $tag = [string]$req.tag
+            if ($tip -notmatch '^[0-9a-fA-F]{4}:[0-9a-fA-F]{8}$' -or $klid -notmatch '^[0-9a-fA-F]{8}$') {
+                return @{ ok = $false; error = 'Invalid Windows keyboard layout identifier.' }
+            }
+            try {
+                if ($tag -match '^[A-Za-z]{2,3}-[A-Za-z]{2,4}$') {
+                    $list = Get-WinUserLanguageList -ErrorAction SilentlyContinue
+                    if ($list) {
+                        $entry = $list | Where-Object { $_.LanguageTag -eq $tag } | Select-Object -First 1
+                        if (-not $entry) {
+                            $entry = New-WinUserLanguageList -Language $tag | Select-Object -First 1
+                            $list.Add($entry)
+                        }
+                        if ($entry -and -not ($entry.InputMethodTips -contains $tip)) {
+                            $entry.InputMethodTips.Insert(0, $tip)
+                        }
+                        Set-WinUserLanguageList $list -Force -ErrorAction SilentlyContinue | Out-Null
+                    }
+                }
+                Set-WinDefaultInputMethodOverride -InputTip $tip -ErrorAction SilentlyContinue | Out-Null
+                return @{ ok = $true; input_locale = $tip; klid = $klid }
+            } catch {
+                return @{ ok = $false; error = $_.Exception.Message }
+            }
+        }
+        'exec' {
+            $argv = $null
+            if ($null -ne $req.PSObject.Properties['argv'] -and $null -ne $req.argv) {
+                $argv = [string[]]@($req.argv | ForEach-Object { [string]$_ })
+            }
+            $cmd = if ($null -ne $req.PSObject.Properties['command'] -and $null -ne $req.command) { [string]$req.command } else { $null }
+            $cwd = if ($null -ne $req.PSObject.Properties['cwd'] -and $null -ne $req.cwd) { [string]$req.cwd } else { $null }
+            $timeoutMs = 30000
+            if ($null -ne $req.PSObject.Properties['timeout_ms'] -and $null -ne $req.timeout_ms) {
+                $timeoutMs = [int]$req.timeout_ms
+            }
+            $r = [GhExec]::Run($argv, $cmd, $cwd, $timeoutMs)
+            if (-not $r.Ok) { return @{ ok = $false; error = [string]$r.Error } }
+            return @{
+                ok = $true
+                exit_code = [int]$r.ExitCode
+                stdout = [string]$r.Stdout
+                stderr = [string]$r.Stderr
+                timed_out = [bool]$r.TimedOut
+            }
+        }
+        'listening_ports' {
+            $ports = [int[]]@([GhExec]::ListeningTcpPorts())
+            return @{ ok = $true; ports = $ports }
+        }
         default { return @{ ok = $false; error = "Unknown operation: $op" } }
     }
 }
@@ -617,11 +753,12 @@ if ($GpuBusy) {
 }
 
 New-Item -ItemType Directory -Force -Path $dropRoot | Out-Null
+try { [GhShareBridge]::StartBackground() } catch { Write-AgentLog 'share bridge start failed' }
 Write-AgentLog 'agent starting'
 while ($true) {
     $stream = $null
     try {
-        $stream = [GhVioPort]::OpenAny(@($portName, $kosmPortName))
+        $stream = [GhVioPort]::OpenAny(@($portName, $busPortName, $legacyKosmPortName))
         try { [GhVioPort]::GrantSessionPorts() } catch { Write-AgentLog 'Session port grant failed' }
         $pending = New-Object 'System.Collections.Generic.List[byte]'
         Write-AgentLog 'port opened'
@@ -667,130 +804,5 @@ WantedBy=multi-user.target
 pub const LINUX_AGENT_SCRIPT: &str = include_str!("guesthouse-guest-agent.py");
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_install_waits_for_retirement_and_checks_the_new_instance() {
-        let steps = [
-            "$prior.Stop(0)",
-            "while ($prior.State -eq 4 -or $prior.GetInstances(0).Count)",
-            "throw 'Previous helper did not stop'",
-            "[IO.File]::Replace($new, $dst, $old)",
-            "Register-ScheduledTask",
-            "$installed.Run($null)",
-            "while ($installed.State -ne 4 -or !$installed.GetInstances(0).Count)",
-            "throw 'Helper task did not start'",
-            "throw 'Helper task exited during startup'",
-            "[IO.File]::Replace($old, $dst, $new)",
-            "'guesthouse: agent installed ok'",
-        ];
-        let mut tail = WIN_INSTALL_SCRIPT;
-        for step in steps {
-            tail = tail.split_once(step).unwrap_or_else(|| panic!("missing step {step}")).1;
-        }
-    }
-
-    #[test]
-    fn windows_install_rejects_an_early_exit_before_discarding_the_backup() {
-        let (_, start) = WIN_INSTALL_SCRIPT.split_once("$watch.Restart()").unwrap();
-        let (monitor, rollback) = start.split_once("} catch {").unwrap();
-        assert!(monitor.contains("$installed.State -ne 4 -or !$installed.GetInstances(0).Count"));
-        assert!(monitor.contains("'guesthouse: agent failed startup-' + $installed.LastTaskResult"));
-        assert!(monitor.contains("GetLastWriteTimeUtc($log) -ne $before"));
-        assert!(monitor.contains(r"^\[.+\] agent starting$"));
-        assert!(monitor.contains("$watch.Elapsed.TotalSeconds -lt 10"));
-        let (restore, success) = rollback.split_once("finally { [IO.File]::Delete($new) }").unwrap();
-        assert!(restore.contains("Replace($old, $dst, $new)") && restore.contains("Move($old, $dst)"));
-        assert!(restore.contains("Start-ScheduledTask") && restore.contains("throw"));
-        assert!(success.contains("[IO.File]::Delete($old)"));
-    }
-
-    #[test]
-    fn the_agents_folder_is_locked_before_anything_is_copied_into_it() {
-        // Users may add files and folders to a new folder under ProgramData; SYSTEM runs this one's.
-        let lock = WIN_INSTALL_SCRIPT.find("icacls.exe $dir /inheritance:r").expect("the folder is locked");
-        assert!(lock > WIN_INSTALL_SCRIPT.find("New-Item -ItemType Directory").unwrap());
-        assert!(lock < WIN_INSTALL_SCRIPT.find("Copy-Item").unwrap());
-        for rule in ["'*S-1-5-18:(OI)(CI)F'", "'*S-1-5-32-544:(OI)(CI)F'", "'*S-1-5-32-545:(OI)(CI)RX'"] {
-            assert!(WIN_INSTALL_SCRIPT.contains(rule), "{rule}");
-            assert!(WIN_LOCK_FOLDER.contains(rule), "{rule}");
-        }
-        assert!(WIN_INSTALL_SCRIPT.contains(WIN_LOCK_FOLDER));
-    }
-
-    #[test]
-    fn lean_scripts_are_never_written_to_a_folder_someone_else_made() {
-        // apply_lean writes a script and runs it as SYSTEM. The check comes before both.
-        let lean = WIN_AGENT_SCRIPT
-            .split("'apply_lean' {")
-            .nth(1)
-            .unwrap()
-            .split("'set_scan_exclusions' {")
-            .next()
-            .unwrap();
-        let check =
-            lean.find("$leanOwner -notin @('S-1-5-18', 'S-1-5-32-544')").expect("the owner is checked");
-        assert!(lean.contains("[IO.FileAttributes]::ReparsePoint"), "a link is refused too");
-        assert!(check < lean.find("Set-Content -Path $dataFile").unwrap());
-        assert!(check < lean.find("Set-Content -Path $ps").unwrap());
-        assert!(check < lean.find("& powershell").unwrap());
-    }
-
-    #[test]
-    fn windows_logs_are_plain_strings_and_read_while_they_are_written() {
-        let logs = WIN_AGENT_SCRIPT.split("'logs' {").nth(1).unwrap().split("'report' {").next().unwrap();
-        assert!(logs.contains("[IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')"));
-        assert!(logs.contains("text = [string]$txt"));
-        assert!(!logs.contains("Get-Content -Raw"));
-    }
-
-    #[test]
-    fn windows_agent_falls_back_to_kosm_stream_devices_and_handles_idle_eof() {
-        assert!(WIN_AGENT_SCRIPT.contains(r"$kosmPortName = '\\.\KosmAgent'"));
-        assert!(WIN_AGENT_SCRIPT.contains("[GhVioPort]::OpenAny(@($portName, $kosmPortName))"));
-        let grants = WIN_AGENT_SCRIPT
-            .split("void GrantSessionPorts()")
-            .nth(1)
-            .unwrap()
-            .split("public static FileStream")
-            .next()
-            .unwrap();
-        assert!(grants.contains(r#"new string[] { "KosmClipboard", "KosmApps", "KosmVdec" }"#));
-        assert!(!grants.contains("KosmAgent"));
-        let read_line = WIN_AGENT_SCRIPT
-            .split("public static string ReadLine(")
-            .nth(1)
-            .unwrap()
-            .split("public static void WriteLine(")
-            .next()
-            .unwrap();
-        assert!(read_line.contains("pending.Clear();"));
-        assert!(read_line.contains("Thread.Sleep(100);"));
-        assert!(!read_line.contains("virtio-serial port closed"));
-    }
-
-    #[test]
-    fn the_lock_script_asks_windows_for_the_sessions_and_changes_nothing() {
-        // Its answers are the ones `power` reads, and a session with nobody in it is not locked.
-        assert!(WIN_LOCK_SCRIPT.contains("{ 'guesthouse: locked' } else { 'guesthouse: not locked' }"));
-        assert!(WIN_LOCK_SCRIPT.contains("Marshal.ReadInt16(data, 86) != 0"));
-        assert!(WIN_LOCK_SCRIPT.contains("$flags -contains 0 -and $flags -notcontains 1"));
-        // LogonUI is there as well while Windows shows which program holds a shutdown up.
-        assert!(!WIN_LOCK_SCRIPT.contains("LogonUI"));
-        for word in ["shutdown", "Stop-", "Set-", "Remove-", "logoff"] {
-            assert!(!WIN_LOCK_SCRIPT.contains(word), "{word}");
-        }
-    }
-
-    #[test]
-    fn the_network_script_only_reads_non_loopback_up_interfaces() {
-        assert!(WIN_NETWORK_SCRIPT.contains("NetworkInterfaceType -eq 'Loopback'"));
-        assert!(WIN_NETWORK_SCRIPT.contains("OperationalStatus -ne 'Up'"));
-        assert!(WIN_NETWORK_SCRIPT.contains("guesthouse-net: $rate"));
-        assert!(WIN_NETWORK_SCRIPT.contains("guesthouse-net: failed"));
-        for word in ["shutdown", "Stop-", "Set-", "Remove-", "Disable-"] {
-            assert!(!WIN_NETWORK_SCRIPT.contains(word), "{word}");
-        }
-    }
-}
+#[path = "scripts_tests.rs"]
+mod tests;

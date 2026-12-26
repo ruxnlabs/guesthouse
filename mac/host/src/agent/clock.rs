@@ -77,9 +77,11 @@ enum Look {
 
 impl Agent {
     pub(crate) fn check_for_wake(&self) {
+        let now = Instant::now();
         self.wake(false, slept_ms());
-        self.tick_rest(Instant::now());
-        self.tick_room(Instant::now());
+        self.tick_rest(now);
+        self.tick_idle_watch(now);
+        self.tick_room(now);
     }
 
     /// Check all running guests on wake, or one after an external continue.
@@ -135,7 +137,7 @@ impl Agent {
                     let scheduled = Instant::now();
                     let deadline = started + WINDOWS_UPDATE_TIMEOUT;
                     // Keep a client attached while Windows opens the replacement
-                    // port. A timeout does not mean QEMU closed the connection.
+                    // port. A timeout does not mean the VMM closed the connection.
                     #[cfg(not(test))]
                     let delays = 0..guest_channel::MAX_RESTART_PROBES;
                     #[cfg(test)]
@@ -756,7 +758,7 @@ mod tests {
         let update = lines.next().unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), update_request());
 
-        // QEMU keeps the socket open even when the task exits without replying.
+        // The VMM keeps the socket open even when the task exits without replying.
         // The host must leave time for confirmation even if this reply is lost.
         assert!(lines.next().is_none());
         let current = json!({

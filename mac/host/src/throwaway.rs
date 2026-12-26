@@ -2,9 +2,10 @@
 //! Throwaway machines and self-deleting copies.
 //!
 //! When `throwaway` is enabled, each start clones the machine's disk and NVRAM vars into
-//! `run_dir/throwaway/` (instant and space-sharing on APFS) and launches QEMU against those clones
-//! so the machine's saved files stay untouched. Once QEMU exits, those scratch clones are removed.
-//! Copies marked with `delete-when-stopped` remove their machine folder too after a run stops.
+//! `run_dir/throwaway/` (instant and space-sharing on APFS) and launches the VMM against those
+//! clones so the machine's saved files stay untouched. Once the VMM exits, those scratch clones
+//! are removed. Copies marked with `delete-when-stopped` remove their machine folder too after a
+//! run stops.
 
 use crate::create::{self, DISK_FILE, VARS_FILE};
 use crate::launch::Launch;
@@ -96,6 +97,9 @@ pub fn cleanup_after_stop(machines: &Path, id: &str, run_dir: &Path, delete_if_m
             eprintln!("guesthouse-agent: {id}: cannot remove throwaway copy {}: {error}", folder.display());
         }
         let _ = fs::remove_dir_all(run_dir);
+        if let Some(support) = machines.parent() {
+            let _ = fs::remove_dir_all(support.join("kosm").join("machines").join(id));
+        }
     }
 }
 
@@ -162,10 +166,9 @@ mod tests {
             memory_give_back: false,
             nested: false,
             host_swap_mb: 0,
-            kosm_input: false,
-            kosm_bus: false,
-            kosm_bus_services: Default::default(),
-            kosm_fs_bin: None,
+            guesthouse_bus: false,
+            bus_services: Default::default(),
+            bus_fs_bin: None,
             kosm_rom: None,
             hostmem_mb: 0,
             cores: 2,
@@ -185,9 +188,7 @@ mod tests {
             modes: vec![],
             frame_name: "guesthouse.demo".into(),
             run_dir: store::run_folder(&machines, "demo"),
-            control_socket: PathBuf::from("/tmp/qmp.sock"),
-            input_socket: PathBuf::from("/tmp/in.sock"),
-            remote_socket: PathBuf::from("/tmp/rem.sock"),
+            control_socket: PathBuf::from("/tmp/vmm.sock"),
             clipboard_socket: PathBuf::from("/tmp/clip.sock"),
             app_windows_socket: None,
             guest_agent_socket: PathBuf::from("/tmp/agent.sock"),
@@ -263,12 +264,20 @@ mod tests {
         fs::write(machines.join("temp").join(DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
         let run_dir = store::run_folder(&machines, "temp");
         fs::create_dir_all(run_dir.join(RUN_COPY_DIR)).unwrap();
+        let kosm_cache = root.0.join("kosm/machines/temp/apple10-m4-27d12-12345678");
+        fs::create_dir_all(&kosm_cache).unwrap();
+        fs::write(kosm_cache.join("kosm-pipelines.mtl4archive"), b"warm").unwrap();
 
         cleanup_after_stop(&machines, "temp", &run_dir, false);
         assert!(machines.join("temp").is_dir(), "failed start must not delete machine");
+        assert!(kosm_cache.is_dir(), "failed start must keep cache");
 
         cleanup_after_stop(&machines, "temp", &run_dir, true);
         assert!(!machines.join("temp").exists());
         assert!(!run_dir.exists());
+        assert!(
+            !root.0.join("kosm/machines/temp").exists(),
+            "stopped self-deleting copy must prune kosm cache"
+        );
     }
 }

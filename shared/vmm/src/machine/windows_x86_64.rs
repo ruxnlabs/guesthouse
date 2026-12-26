@@ -106,7 +106,7 @@ fn refuse_what_is_missing(cfg: &MachineConfig) -> Result<(), String> {
         ("--fs-supervisor-sock", cfg.fs_supervisor_sock.is_some()),
         ("--audio-helper-sock", cfg.audio_helper_sock.is_some()),
         ("--pvg-rom", cfg.pvg_rom.is_some()),
-        ("--kosm-bus", cfg.kosm_bus.is_some()),
+        ("--guesthouse-bus", cfg.guesthouse_bus.is_some()),
         ("--pvg-socket", cfg.pvg_socket.is_some()),
         ("--nvfwd-sock", cfg.nvfwd_sock.is_some()),
         ("--virgl-sock", cfg.virgl_sock.is_some()),
@@ -291,7 +291,7 @@ impl WindowsMachine {
             &board.sata_disks,
             board.xhci.as_ref().and_then(|x| x.stick.as_ref()),
             nvram.clone().map(|nvram| move || nvram.flush()),
-            board.tpm_crb.as_ref(),
+            board.tpm_crb.clone().map(|tpm| tpm as _),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);

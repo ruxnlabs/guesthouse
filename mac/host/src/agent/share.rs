@@ -2,9 +2,9 @@
 //! Running `rmhost serve` for a machine, so another device can view its screen with
 //! remoteman's viewer.
 //!
-//! rmhost is a separate program, started and ended like QEMU is: in its own process group,
-//! named by its pid and start time in `rmhost.pid` in the machine's run folder, and found
-//! again by a new agent. It runs only while the machine runs and the person has allowed it.
+//! Like the VMM, rmhost runs in its own process group. A new agent can find it by the pid
+//! and start time in `rmhost.pid` in the machine's run folder. It runs only while the machine
+//! runs and the person has allowed it.
 //! What it prints goes to `rmhost.log`, which a thread reads back to learn the fingerprint,
 //! whether pairing is open and who is watching.
 //!
@@ -31,6 +31,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,8 @@ const LISTEN_WAIT: Duration = Duration::from_secs(15);
 /// A machine's share, kept in its slot.
 #[derive(Default)]
 pub(super) struct ShareSlot {
+    /// Keep a stop from missing a child between spawn and publication of its pid.
+    turn: Arc<Mutex<()>>,
     info: Option<ShareInfo>,
     pid: Option<Pid>,
     /// Counts runs of rmhost: the threads of an older one do nothing.
@@ -51,6 +54,10 @@ pub(super) struct ShareSlot {
 }
 
 impl Agent {
+    fn share_turn(&self, id: &str) -> Arc<Mutex<()>> {
+        lock(&self.shared.slots).entry(id.to_string()).or_default().share.turn.clone()
+    }
+
     /// Remembers where the app says rmhost is, for when the machine is up.
     pub(super) fn remember_rmhost(&self, id: &str, path: Option<&str>) {
         if let Some(path) = path.filter(|path| !path.is_empty()) {
@@ -72,8 +79,10 @@ impl Agent {
         if let Some(seconds) = pairing {
             guesthouse_remote_view_core::share::pairing_seconds(Some(seconds))?;
         }
+        let turn = self.share_turn(id);
+        let _turn = lock(&turn);
         if !on {
-            self.share_stop(id);
+            self.stop_rmhost(id);
             return Ok(());
         }
         self.remember_rmhost(id, rmhost);
@@ -121,11 +130,36 @@ impl Agent {
         file.write_all(line.as_bytes()).map_err(|e| format!("cannot reach rmhost: {e}"))
     }
 
-    /// A machine is running (it has just come up, or an agent found it running again): shares
-    /// its screen if the person allowed it, however it was started.
-    pub(super) fn share_when_ready(&self, id: &str) {
+    /// A CLI launcher leaves the machines it only found to the agent that stays.
+    pub(super) fn share_adopted(&self, id: &str, run: u64) {
+        if !self.shared.for_one_start && self.shared.config.rmhost.is_some() && self.share_state(id).is_none()
+        {
+            let (agent, id) = (self.clone(), id.to_owned());
+            thread::spawn(move || agent.share_when_ready(&id, run));
+        }
+    }
+
+    /// A delayed readiness check must never replace a newer run's share or orphan a launcher's rmhost.
+    pub(super) fn share_when_ready(&self, id: &str, run: u64) {
+        let turn = self.share_turn(id);
+        let _turn = lock(&turn);
+        if !lock(&self.shared.slots).get(id).is_some_and(|slot| {
+            slot.run == run
+                && slot.status() == Status::Running
+                && slot.pid.as_ref().is_some_and(process::is_running)
+        }) || matches!(self.share_state(id), Some(ShareState::Starting | ShareState::Listening))
+        {
+            return;
+        }
+        let run_dir = self.run_dir(id);
+        let _file_lock = lock_rmhost(&run_dir);
+        if process::read_file(&run_dir.join(remote::PID_FILE)).is_some_and(|pid| process::is_running(&pid)) {
+            drop(_file_lock);
+            self.adopt_share(id, &run_dir);
+            return;
+        }
         let allowed = store::find(&self.shared.config.machines, id).is_ok_and(|m| m.remote_view);
-        if allowed && let Err(reason) = self.share_spawn(id) {
+        if allowed && let Err(reason) = self.share_spawn_locked(id) {
             eprintln!("guesthouse-agent: {id}: not sharing the screen: {reason}");
             // Say so where the app can see it, rather than only in the agent's own log.
             let generation = self.share_generation(id);
@@ -144,6 +178,13 @@ impl Agent {
 
     /// Ends the share, and waits a little for rmhost to go.
     pub(super) fn share_stop(&self, id: &str) {
+        let turn = self.share_turn(id);
+        let _turn = lock(&turn);
+        self.stop_rmhost(id);
+    }
+
+    /// Called with the machine's share turn held.
+    fn stop_rmhost(&self, id: &str) {
         let pid = {
             let mut slots = lock(&self.shared.slots);
             let Some(slot) = slots.get_mut(id) else {
@@ -177,6 +218,13 @@ impl Agent {
 
     /// Starts rmhost for the running machine `id`, replacing one that is already there.
     fn share_spawn(&self, id: &str) -> Result<(), String> {
+        let run_dir = self.run_dir(id);
+        let _file_lock = lock_rmhost(&run_dir);
+        self.share_spawn_locked(id)
+    }
+
+    /// Called with both the in-process share turn and cross-process `rmhost.lock` held.
+    fn share_spawn_locked(&self, id: &str) -> Result<(), String> {
         let mut machine = store::find(&self.shared.config.machines, id)?;
         if !machine.remote_view {
             return Err("Allow viewing from other devices is off for this machine.".into());
@@ -193,7 +241,9 @@ impl Agent {
             let slots = lock(&self.shared.slots);
             let slot = slots.get(id);
             (
-                slot.is_some_and(|slot| slot.status() == Status::Running),
+                slot.is_some_and(|slot| {
+                    slot.status() == Status::Running && slot.pid.as_ref().is_some_and(process::is_running)
+                }),
                 // The program the app named, else the agent's own (`GUESTHOUSE_RMHOST`).
                 slot.and_then(|slot| slot.share.rmhost.clone()).or_else(|| self.shared.config.rmhost.clone()),
             )
@@ -205,7 +255,7 @@ impl Agent {
             .filter(|path| path.is_file())
             .ok_or("rmhost, the program that shares the screen, was not found.")?;
 
-        self.share_stop(id);
+        self.stop_rmhost(id);
         let generation = self.begin_share(id, &machine)?;
         let run_dir = launch.run_dir.clone();
         let spawned = self.start_rmhost(&rmhost, &machine, &launch, port, &run_dir);
@@ -326,10 +376,16 @@ impl Agent {
 
     /// rmhost went. If the agent did not end it, that is a failure, and its last words say why.
     fn share_ended(&self, id: &str, generation: u64, run_dir: &Path, status: Option<ExitStatus>) {
-        if self.share_generation(id) != generation {
-            return;
+        let turn = self.share_turn(id);
+        let _turn = lock(&turn);
+        let pid = {
+            let mut slots = lock(&self.shared.slots);
+            let Some(slot) = slots.get_mut(id).filter(|s| s.share.generation == generation) else { return };
+            slot.share.pid.take()
+        };
+        if let Some(pid) = pid {
+            process::remove_file_of(&run_dir.join(remote::PID_FILE), &pid);
         }
-        let _ = fs::remove_file(run_dir.join(remote::PID_FILE));
         let reason = last_words(&run_dir.join(remote::LOG_FILE)).unwrap_or_else(|| match status {
             Some(status) => match (status.code(), status.signal()) {
                 (Some(code), _) => format!("rmhost exited with status {code}"),
@@ -404,6 +460,9 @@ impl Agent {
             let _ = fs::remove_file(run_dir.join(remote::PID_FILE));
             return;
         }
+        if lock(&self.shared.slots).get(id).is_some_and(|slot| slot.share.pid.as_ref() == Some(&pid)) {
+            return;
+        }
         let mut info =
             ShareInfo { machine: id.to_string(), state: ShareState::Starting, ..ShareInfo::default() };
         // What it said earlier says where it stands now. Pairing may have been open: it is
@@ -455,6 +514,23 @@ fn apply(info: &mut ShareInfo, event: LogEvent) {
         | LogEvent::Paired { .. }
         | LogEvent::PairingClosed { .. } => {}
     }
+}
+
+/// Cross-process lock serializing `rmhost.pid` inspection, spawn, and publication between an
+/// adopting agent and a concurrent `guesthouse-vm start` launcher.
+pub(super) const RMHOST_LOCK_FILE: &str = "rmhost.lock";
+
+fn lock_rmhost(run_dir: &Path) -> Option<crate::file_lock::FileLock> {
+    fs::create_dir_all(run_dir).ok()?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(run_dir.join(RMHOST_LOCK_FILE))
+        .ok()?;
+    crate::file_lock::FileLock::lock(file).ok()
 }
 
 /// Makes the named pipe that is rmhost's input, if it is not there, and opens it for reading

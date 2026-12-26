@@ -19,6 +19,7 @@
 // out. Depth bounds are not reported and ignored.
 
 #include "umd12.h"
+#include "umd12_query_chunk.h"
 
 #define REGION_BYTES		65536	// one region of fixed answers
 #define ANSWER_REGIONS		3
@@ -27,8 +28,9 @@
 #define REGION_ZERO		2
 #define OCCLUSION_SAMPLES	0x10000ull
 // Apple AGX MTL4CounterHeap rejects heaps larger than 4096 entries and
-// fails the Kosmodrom ring; fall back to CPU QPC timestamps above that.
-#define MTL4_COUNTER_HEAP_MAX	4096u
+// fails the Kosmodrom ring; shard larger timestamp heaps across chunks of
+// at most 4096 entries each so they stay on GPU hardware timestamps.
+#define MTL4_COUNTER_HEAP_MAX	UMD12_MTL4_COUNTER_HEAP_MAX
 
 static UMD12_COMMAND_LIST *cl_of(D3D12DDI_HCOMMANDLIST h)
 {
@@ -119,6 +121,71 @@ static BOOL count_occlusion(void)
 	return (n == 4 && !lstrcmpiA(value, "real")) || (n == 3 && !lstrcmpiA(value, "raw"));
 }
 
+void umd12_query_heap_destroy(UMD12_QUERY_HEAP *qh)
+{
+	UINT i;
+
+	if (!qh)
+		return;
+	if (qh->stamps) {
+		umd_free(qh->stamps);
+		qh->stamps = NULL;
+	}
+	if (qh->chunks) {
+		for (i = 0; i < qh->chunk_count; i++) {
+			if (qh->chunks[i])
+				ID3D12QueryHeap_Release(qh->chunks[i]);
+		}
+		umd_free(qh->chunks);
+		qh->chunks = NULL;
+		qh->inner = NULL;
+		qh->chunk_count = 0;
+		return;
+	}
+	if (qh->inner) {
+		ID3D12QueryHeap_Release(qh->inner);
+		qh->inner = NULL;
+	}
+	qh->chunk_count = 0;
+}
+
+static HRESULT init_timestamp_chunks(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh,
+				     const D3D12_QUERY_HEAP_DESC *desc)
+{
+	UINT nchunks = umd12_query_chunk_count(qh->count);
+	UINT i;
+	SIZE_T bytes;
+	HRESULT hr;
+
+	if (nchunks <= 1u) {
+		hr = ID3D12Device_CreateQueryHeap(dev->inner, desc, &IID_ID3D12QueryHeap,
+						  (void **)&qh->inner);
+		if (SUCCEEDED(hr))
+			qh->chunk_count = 1u;
+		return hr;
+	}
+	if (__builtin_mul_overflow((SIZE_T)nchunks, sizeof(ID3D12QueryHeap *), &bytes))
+		return E_OUTOFMEMORY;
+	qh->chunks = umd_alloc(bytes);
+	if (!qh->chunks)
+		return E_OUTOFMEMORY;
+	umd_zero(qh->chunks, bytes);
+	qh->chunk_count = nchunks;
+	for (i = 0; i < nchunks; i++) {
+		D3D12_QUERY_HEAP_DESC sub = *desc;
+
+		sub.Count = umd12_query_chunk_size(qh->count, i);
+		hr = ID3D12Device_CreateQueryHeap(dev->inner, &sub, &IID_ID3D12QueryHeap,
+						  (void **)&qh->chunks[i]);
+		if (FAILED(hr)) {
+			umd12_query_heap_destroy(qh);
+			return hr;
+		}
+	}
+	qh->inner = qh->chunks[0];
+	return S_OK;
+}
+
 // Select the backing store once. In particular a fixed visibility answer
 // needs no DXMT visibility buffers, even for a large occlusion heap.
 HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D12_QUERY_HEAP_DESC *desc)
@@ -132,10 +199,16 @@ HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D
 	switch (desc->Type) {
 	case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
 	case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
-		hw = umd12_inner_timestamps() && qh->count <= MTL4_COUNTER_HEAP_MAX;
-		umd_logf("umd12 timestamp queries: %s (count %u)",
-			 UMD_S(hw ? "MTL4CounterHeap (DXMT)" : "CPU QPC (stand-in)"), (ULONG64)qh->count);
-		if (!hw) {
+		hw = umd12_inner_timestamps();
+		if (hw) {
+			UINT nchunks = umd12_query_chunk_count(qh->count);
+
+			umd_logf("umd12 timestamp queries: MTL4CounterHeap (DXMT, %u chunks, count %u)",
+				 (ULONG64)nchunks, (ULONG64)qh->count);
+			return init_timestamp_chunks(dev, qh, desc);
+		}
+		umd_logf("umd12 timestamp queries: CPU QPC (stand-in, count %u)", (ULONG64)qh->count);
+		{
 			SIZE_T bytes = (SIZE_T)qh->count * sizeof(UINT64);
 
 			if (bytes / sizeof(UINT64) != qh->count)
@@ -143,7 +216,6 @@ HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D
 			qh->stamps = umd_alloc(bytes);
 			return qh->stamps ? S_OK : E_OUTOFMEMORY;
 		}
-		break;
 	case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
 		hw = count_occlusion();
 		umd_logf("umd12 occlusion queries: %s", UMD_S(hw ? "counted (DXMT)" : "always visible (stand-in)"));
@@ -156,8 +228,12 @@ HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D
 	default:
 		return E_INVALIDARG;
 	}
-	if (hw)
-		return ID3D12Device_CreateQueryHeap(dev->inner, desc, &IID_ID3D12QueryHeap, (void **)&qh->inner);
+	if (hw) {
+		hr = ID3D12Device_CreateQueryHeap(dev->inner, desc, &IID_ID3D12QueryHeap, (void **)&qh->inner);
+		if (SUCCEEDED(hr))
+			qh->chunk_count = 1u;
+		return hr;
+	}
 
 	umd12_lock(dev);
 	hr = dev->query_answers ? S_OK : create_answers(dev);
@@ -179,13 +255,23 @@ static void APIENTRY begin_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP 
 static void APIENTRY end_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh, D3D12DDI_QUERY_TYPE type,
 			       UINT index)
 {
+	UMD12_COMMAND_LIST *cl = cl_of(hcl);
 	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
 	LARGE_INTEGER now;
 
 	if (!qh || index >= qh->count)
 		return;
-	if (cl_of(hcl) && cl_of(hcl)->inner && qh->inner) {
-		ID3D12GraphicsCommandList_EndQuery(cl_of(hcl)->inner, qh->inner, (D3D12_QUERY_TYPE)type, index);
+	if (cl && cl->inner && qh->chunks) {
+		uint32_t chunk, local;
+
+		umd12_query_chunk_index(index, &chunk, &local);
+		if (chunk < qh->chunk_count && qh->chunks[chunk])
+			ID3D12GraphicsCommandList_EndQuery(cl->inner, qh->chunks[chunk],
+							   (D3D12_QUERY_TYPE)type, local);
+		return;
+	}
+	if (cl && cl->inner && qh->inner) {
+		ID3D12GraphicsCommandList_EndQuery(cl->inner, qh->inner, (D3D12_QUERY_TYPE)type, index);
 		return;
 	}
 	if (!qh->stamps)
@@ -256,6 +342,20 @@ static void APIENTRY resolve_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEA
 		count = qh->count - start;
 	if (!bytes) {
 		umd_logf("umd12 ResolveQueryData: query type %u not answered", (ULONG64)type);
+		return;
+	}
+	if (qh->chunks) {
+		uint32_t pos = start, rem = count;
+		uint64_t dst_off = offset;
+		struct umd12_query_slice sl;
+
+		while (umd12_query_resolve_next(&pos, &rem, &dst_off, (uint32_t)bytes, &sl)) {
+			if (sl.chunk < qh->chunk_count && qh->chunks[sl.chunk])
+				ID3D12GraphicsCommandList_ResolveQueryData(cl->inner, qh->chunks[sl.chunk],
+									   (D3D12_QUERY_TYPE)type,
+									   sl.local_start, sl.count,
+									   dst->inner, sl.dst_offset);
+		}
 		return;
 	}
 	if (qh->inner) {

@@ -20,8 +20,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
 # tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=75320b95ab58f303914bd38bf9e3cb13251f69c5
-MESA_TREE=db34206fb6feef6b486ac1d0f5631ef53bfb5d2e
+MESA_COMMIT=d388e9dfe8df8fc170d6826dc9251973a97e30fb
+MESA_TREE=291d7d6206a7f3728d104faa0297d5c73b6517ed
 MAKO=1.3.10
 PYYAML=6.0.2
 
@@ -108,7 +108,7 @@ mkdir -p "$gen/src/util/format" "$gen/src/vulkan/util" "$obj"
 
 # --- Compile and link -------------------------------------------------------------------------
 # The same minimum as the app and the graphics process.
-export MACOSX_DEPLOYMENT_TARGET=27.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 bridge=$src/src/kosmickrisp/bridge
 host=$bridge/remote/host
 set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarded-availability-new \

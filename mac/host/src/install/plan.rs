@@ -8,12 +8,13 @@ use super::ubuntu::Desktop;
 
 /// Which guest is being installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Guest {
     Windows,
     Ubuntu,
     Debian,
     Fedora,
+    GamingLinux,
 }
 
 impl Guest {
@@ -27,6 +28,7 @@ impl Guest {
             "ubuntu" => Some(Guest::Ubuntu),
             "debian" => Some(Guest::Debian),
             "fedora" => Some(Guest::Fedora),
+            "gaming-linux" => Some(Guest::GamingLinux),
             _ => None,
         }
     }
@@ -38,6 +40,7 @@ impl Guest {
             Guest::Ubuntu => "ubuntu",
             Guest::Debian => "debian",
             Guest::Fedora => "fedora",
+            Guest::GamingLinux => "gaming-linux",
         }
     }
 
@@ -50,6 +53,7 @@ impl Guest {
             Guest::Ubuntu => "Ubuntu 26.04",
             Guest::Debian => "Debian 13",
             Guest::Fedora => "Fedora 45",
+            Guest::GamingLinux => "Gaming Linux",
         }
     }
 
@@ -59,6 +63,7 @@ impl Guest {
     pub fn desktops(self) -> &'static [Desktop] {
         match self {
             Guest::Windows => &[],
+            Guest::GamingLinux => &[Desktop::Weston],
             Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
                 &[Desktop::Gnome, Desktop::Plasma, Desktop::Weston]
             }
@@ -72,20 +77,21 @@ impl Guest {
             Guest::Ubuntu => "Ubuntu",
             Guest::Debian => "Debian",
             Guest::Fedora => "Fedora",
+            Guest::GamingLinux => "Gaming Linux",
         }
     }
 
     /// Whether the guest is a Linux one: our driver as a package, a desktop to choose, the
     /// answers on a seed disc for cloud-init.
     pub fn is_linux(self) -> bool {
-        matches!(self, Guest::Ubuntu | Guest::Debian | Guest::Fedora)
+        matches!(self, Guest::Ubuntu | Guest::Debian | Guest::Fedora | Guest::GamingLinux)
     }
 
     /// The `kind` the machine's file gets: what the store and the launcher call this guest.
     pub fn machine_kind(self) -> &'static str {
         match self {
             Guest::Windows => "windows",
-            Guest::Ubuntu | Guest::Debian | Guest::Fedora => "linux",
+            Guest::Ubuntu | Guest::Debian | Guest::Fedora | Guest::GamingLinux => "linux",
         }
     }
 }
@@ -166,7 +172,7 @@ pub fn space_needed_gb(guest: Guest, disk_gb: u64) -> u64 {
         Guest::Windows => WINDOWS_INSTALLER_GB,
         Guest::Ubuntu => UBUNTU_INSTALLER_GB,
         Guest::Debian => DEBIAN_INSTALLER_GB,
-        Guest::Fedora => FEDORA_INSTALLER_GB,
+        Guest::Fedora | Guest::GamingLinux => FEDORA_INSTALLER_GB,
     };
     installer + space_needed_after_installer_gb(guest, disk_gb)
 }
@@ -179,7 +185,7 @@ pub fn space_needed_after_installer_gb(guest: Guest, disk_gb: u64) -> u64 {
         Guest::Windows => WINDOWS_SYSTEM_GB,
         Guest::Ubuntu => UBUNTU_SYSTEM_GB,
         Guest::Debian => DEBIAN_SYSTEM_GB,
-        Guest::Fedora => FEDORA_SYSTEM_GB,
+        Guest::Fedora | Guest::GamingLinux => FEDORA_SYSTEM_GB,
     };
     system.min(disk_gb) + INSTALL_MARGIN_GB
 }
@@ -237,10 +243,15 @@ mod tests {
 
     #[test]
     fn every_guest_is_named_as_it_is_read_and_its_desktops_are_ones_the_install_takes() {
-        for guest in [Guest::Windows, Guest::Ubuntu, Guest::Debian, Guest::Fedora] {
+        for guest in [Guest::Windows, Guest::Ubuntu, Guest::Debian, Guest::Fedora, Guest::GamingLinux] {
             assert_eq!(Guest::from_name(guest.name()), Some(guest));
             assert_eq!(serde_json::to_string(&guest).unwrap(), format!("\"{}\"", guest.name()));
-            assert_eq!(guest.release().split(' ').next(), Some(guest.title()));
+            if guest == Guest::GamingLinux {
+                assert_eq!(guest.release(), "Gaming Linux");
+                assert_eq!(guest.desktops(), &[Desktop::Weston]);
+            } else {
+                assert_eq!(guest.release().split(' ').next(), Some(guest.title()));
+            }
             assert_eq!(guest.desktops().is_empty(), !guest.is_linux());
             for desktop in guest.desktops() {
                 assert_eq!(Desktop::parse(desktop.word()), Some(*desktop));

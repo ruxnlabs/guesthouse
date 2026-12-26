@@ -1,4 +1,4 @@
-//! The filters: allow-lists for the daemon, `guesthouse-vmm`, `guesthouse-kosm-helper` and
+//! The filters: allow-lists for the daemon, `guesthouse-vmm`, `guesthouse-bus-helper` and
 //! `guesthouse-share`, and a deny-list for QEMU. Why they differ is in each module.
 
 mod daemon;
@@ -11,9 +11,9 @@ pub use daemon::daemon;
 pub use qemu::{qemu, tpm};
 pub use share_server::{share_channel, share_server};
 pub use vmm::{
-    kosm_audio_helper, kosm_fs_supervisor, kosm_net_helper, kosm_net_helper_bridged,
-    kosm_net_helper_only_through, kosm_net_helper_with_guestfwd, kosm_swtpm, kosm_usb_helper, nvfwd_sensord,
-    nvfwd_worker, virgl_worker, virgl_worker_software, vmm_strict, vmm_strict_with_drives,
+    bus_audio_helper, bus_fs_supervisor, bus_net_helper, bus_net_helper_bridged, bus_net_helper_only_through,
+    bus_net_helper_with_guestfwd, bus_swtpm, bus_usb_helper, nvfwd_sensord, nvfwd_worker, virgl_worker,
+    virgl_worker_software, vmm_strict, vmm_strict_with_drives,
 };
 
 use crate::seccomp::{Action, Rule};
@@ -250,15 +250,15 @@ mod tests {
             ("tpm", tpm()),
             ("vmm_strict", vmm_strict()),
             ("vmm_strict_with_drives", vmm_strict_with_drives()),
-            ("kosm_net_helper", kosm_net_helper()),
-            ("kosm_net_helper_with_guestfwd", kosm_net_helper_with_guestfwd()),
-            ("kosm_net_helper_only_through(false,true)", kosm_net_helper_only_through(false, true)),
-            ("kosm_net_helper_bridged", kosm_net_helper_bridged()),
-            ("kosm_audio_helper", kosm_audio_helper()),
-            ("kosm_usb_helper", kosm_usb_helper()),
-            ("kosm_fs_supervisor(false)", kosm_fs_supervisor(false)),
-            ("kosm_fs_supervisor(true)", kosm_fs_supervisor(true)),
-            ("kosm_swtpm", kosm_swtpm()),
+            ("bus_net_helper", bus_net_helper()),
+            ("bus_net_helper_with_guestfwd", bus_net_helper_with_guestfwd()),
+            ("bus_net_helper_only_through(false,true)", bus_net_helper_only_through(false, true)),
+            ("bus_net_helper_bridged", bus_net_helper_bridged()),
+            ("bus_audio_helper", bus_audio_helper()),
+            ("bus_usb_helper", bus_usb_helper()),
+            ("bus_fs_supervisor(false)", bus_fs_supervisor(false)),
+            ("bus_fs_supervisor(true)", bus_fs_supervisor(true)),
+            ("bus_swtpm", bus_swtpm()),
             ("nvfwd_worker(false)", nvfwd_worker(false)),
             ("nvfwd_worker(true)", nvfwd_worker(true)),
             ("nvfwd_sensord", nvfwd_sensord()),
@@ -333,7 +333,7 @@ mod tests {
             assert!(has_allow(&vmm_filter, call), "vmm_strict must allow generic syscall {call}");
         }
 
-        let fs_filter = kosm_fs_supervisor(false);
+        let fs_filter = bus_fs_supervisor(false);
         for call in [
             libc::SYS_inotify_init1,
             libc::SYS_openat,
@@ -350,7 +350,7 @@ mod tests {
             SYS_SETRLIMIT,
             libc::SYS_clone,
         ] {
-            assert!(has_allow(&fs_filter, call), "kosm_fs_supervisor must allow generic syscall {call}");
+            assert!(has_allow(&fs_filter, call), "bus_fs_supervisor must allow generic syscall {call}");
         }
     }
 
@@ -411,7 +411,7 @@ mod tests {
             assert!(!has_allow(&vmm_filter, denied), "vmm_strict(x86_64) must still deny {denied}");
         }
 
-        let fs_filter = kosm_fs_supervisor(false);
+        let fs_filter = bus_fs_supervisor(false);
         for allowed in [
             libc::SYS_inotify_init,
             libc::SYS_open,
@@ -422,18 +422,18 @@ mod tests {
             libc::SYS_setrlimit,
             libc::SYS_rmdir,
         ] {
-            assert!(has_allow(&fs_filter, allowed), "kosm_fs_supervisor(x86_64) must retain {allowed}");
+            assert!(has_allow(&fs_filter, allowed), "bus_fs_supervisor(x86_64) must retain {allowed}");
         }
         for denied in [libc::SYS_chmod, libc::SYS_fchmodat2, libc::SYS_chown] {
-            assert!(!has_allow(&fs_filter, denied), "kosm_fs_supervisor(x86_64) must still deny {denied}");
+            assert!(!has_allow(&fs_filter, denied), "bus_fs_supervisor(x86_64) must still deny {denied}");
         }
 
-        let swtpm_filter = kosm_swtpm();
+        let swtpm_filter = bus_swtpm();
         for allowed in [libc::SYS_select, libc::SYS_arch_prctl, libc::SYS_getrlimit] {
-            assert!(has_allow(&swtpm_filter, allowed), "kosm_swtpm(x86_64) must retain {allowed}");
+            assert!(has_allow(&swtpm_filter, allowed), "bus_swtpm(x86_64) must retain {allowed}");
         }
         for denied in [libc::SYS_fork, libc::SYS_vfork, libc::SYS_chmod, libc::SYS_fchmodat2] {
-            assert!(!has_allow(&swtpm_filter, denied), "kosm_swtpm(x86_64) must still deny {denied}");
+            assert!(!has_allow(&swtpm_filter, denied), "bus_swtpm(x86_64) must still deny {denied}");
         }
     }
 }

@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Keep color attachment formats for unwritten render targets, cache Metal pipeline
+# variants for null views, handle null depth descriptors, and request pixel-format
+# views for typed UAV clears and A8 mipmaps.
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index 6624ed6..9ff742a 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -366,8 +366,10 @@ CreateMTLTextureDescriptorInternal(
+     // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
+   }
+ 
+-  if (metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) {
+-    // well this is necessary for passing validation layer
++  // ClearUnorderedAccessViewUint uses an unsigned view even on a typed
++  // texture. GenerateMips uses an R8 view of A8.
++  if ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) || (BindFlags & D3D11_BIND_UNORDERED_ACCESS) ||
++      pDescOut->pixel_format == WMTPixelFormatA8Unorm) {
+     metal_usage |= WMTTextureUsagePixelFormatView;
+   }
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 54cf7f3..ae4698b 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -615,11 +615,11 @@ public:
+       for (unsigned i = 0; i < num_rtvs; i++) {
+         if (!rtvs[i].ptr)
+           continue;
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+         if (!AttachmentDesc.Texture)
+           continue;
++        effective_rtvs++;
+         auto &rt = render->colors[i];
+         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+         rt.depth_plane = AttachmentDesc.DepthPlane;
+@@ -630,11 +630,11 @@ public:
+         render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+       }
+       while (dsv.ptr) {
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, dsv);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+         if (!AttachmentDesc.Texture)
+-          continue;
++          break;
++        effective_rtvs++;
+         auto dsv_planar_flags = DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+         if (dsv_planar_flags & 1) {
+           auto &rt = render->depth;
+@@ -681,9 +681,13 @@ public:
+     }
+ 
+     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
++      auto &pass = *static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      auto pipeline = pso_graphics_->ForPass(pso_graphics_->GetRenderPipelineVariant(topology_), pass);
++      if (!pipeline)
++        return DrawCallStatus::Invalid;
+       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd_setpso.type = WMTRenderCommandSetPSO;
+-      cmd_setpso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++      cmd_setpso.pso = pipeline;
+ 
+       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+diff --git a/src/d3d12/d3d12_command_list_indirect_routes.inc b/src/d3d12/d3d12_command_list_indirect_routes.inc
+index 2f14b72..fe25e5a 100644
+--- a/src/d3d12/d3d12_command_list_indirect_routes.inc
++++ b/src/d3d12/d3d12_command_list_indirect_routes.inc
+@@ -295,9 +295,13 @@
+     if (PreDraw() == DrawCallStatus::Invalid)
+       return true;
+     {
++      auto &pass = *static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      auto pipeline = pso->ForPass(pso->ts_instanced_pso, pass);
++      if (!pipeline)
++        return true;
+       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+-      cmd.pso = pso->ts_instanced_pso;
++      cmd.pso = pipeline;
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+     }
+     for (UINT i = 0; i < MaxCommandCount; i++) {
+diff --git a/src/d3d12/d3d12_command_list_ts_native.inc b/src/d3d12/d3d12_command_list_ts_native.inc
+index 5917411..7f79f0f 100644
+--- a/src/d3d12/d3d12_command_list_ts_native.inc
++++ b/src/d3d12/d3d12_command_list_ts_native.inc
+@@ -75,9 +75,13 @@
+     if (PreDraw() == DrawCallStatus::Invalid)
+       return;
+     if (Instances > 1) {
++      auto &pass = *static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      auto pipeline = pso->ForPass(pso->ts_instanced_pso, pass);
++      if (!pipeline)
++        return;
+       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+-      cmd.pso = pso->ts_instanced_pso;
++      cmd.pso = pipeline;
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+     }
+     auto bind = [&](WMT::Buffer buffer, uint64_t offset, uint8_t index) {
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index f101c6b..308c0ca 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -230,6 +230,9 @@ public:
+   uint32_t ts_threads_per_patch = 0, ts_patches_per_group = 1, ts_block_size = 0, ts_factor_size = 0;
+   uint32_t tess_threads_per_patch;
+ 
++  virtual WMT::RenderPipelineState
++  ForPass(WMT::RenderPipelineState pipeline, const RenderEncoderData &pass) = 0;
++
+   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
+ 
+   virtual WMT::RenderPipelineState
+diff --git a/src/d3d12/d3d12_pipeline_conservative.inc b/src/d3d12/d3d12_pipeline_conservative.inc
+index c0757bf..277c75d 100644
+--- a/src/d3d12/d3d12_pipeline_conservative.inc
++++ b/src/d3d12/d3d12_pipeline_conservative.inc
+@@ -175,7 +175,7 @@ public:
+       info.mesh_function = mesh.handle;
+       info.fragment_function = ps_func.handle;
+       auto &state = strip ? pso_gs_strip : pso;
+-      state = metal.newRenderPipelineState(info, err);
++      state = MakePipeline(info, err);
+       if (!state) {
+         ERR("CreatePipelineState: conservative rasterization: ",
+             err ? err.description().getUTF8String() : "the pipeline was not made");
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 222658b..a5d5c13 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -16,6 +16,9 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <functional>
++#include <map>
++#include <mutex>
+ #include "config/config.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+@@ -299,6 +302,78 @@ protected:
+ 
+   WMT::Reference<WMT::RenderPipelineState> pso;
+ 
++  // A D3D12 PSO can be used with null descriptors. Keep its functions alive
++  // for the Metal variants that omit those attachments. Each topology has
++  // its own base pipeline. Only missing attachments need the cache lock.
++  struct Pipeline {
++    obj_handle_t base;
++    unsigned mask;
++    std::function<WMT::Reference<WMT::RenderPipelineState>(unsigned)> build;
++    std::map<unsigned, WMT::Reference<WMT::RenderPipelineState>> variants;
++  };
++  std::vector<Pipeline> pipelines;
++  std::mutex pipeline_mutex;
++
++  template <typename Info>
++  WMT::Reference<WMT::RenderPipelineState>
++  MakePipeline(const Info &info, WMT::Error &err) {
++    auto metal = device_->GetMTLDevice();
++    auto base = metal.newRenderPipelineState(info, err);
++    if (!base)
++      return {};
++    unsigned mask = (info.depth_pixel_format || info.stencil_pixel_format) ? 0x100 : 0;
++    for (unsigned i = 0; i < 8; i++)
++      if (info.colors[i].pixel_format)
++        mask |= 1u << i;
++    if (!mask)
++      return base;
++    auto keep = [](obj_handle_t handle) {
++      WMT::Function fn;
++      fn.handle = handle;
++      return WMT::Reference<WMT::Function>(fn);
++    };
++    std::array<WMT::Reference<WMT::Function>, 3> functions;
++    functions[0] = keep(info.fragment_function);
++    if constexpr (std::is_same_v<Info, WMTRenderPipelineInfo>) {
++      functions[1] = keep(info.vertex_function);
++    } else {
++      functions[1] = keep(info.object_function);
++      functions[2] = keep(info.mesh_function);
++    }
++    pipelines.push_back({base.handle, mask, [metal, info, functions](unsigned missing) mutable {
++      auto desc = info;
++      for (unsigned i = 0; i < 8; i++)
++        if (missing & (1u << i))
++          desc.colors[i] = {};
++      if (missing & 0x100)
++        desc.depth_pixel_format = desc.stencil_pixel_format = WMTPixelFormatInvalid;
++      WMT::Reference<WMT::Error> error;
++      return metal.newRenderPipelineState(desc, error);
++    }, {}});
++    return base;
++  }
++
++  WMT::RenderPipelineState
++  ForPass(WMT::RenderPipelineState base, const RenderEncoderData &pass) {
++    for (auto &pipeline : pipelines) {
++      if (pipeline.base != base.handle)
++        continue;
++      unsigned bound = pass.dsv_planar_flags ? 0x100 : 0;
++      for (unsigned i = 0; i < pass.render_target_count; i++)
++        if (pass.colors[i].attachment)
++          bound |= 1u << i;
++      unsigned missing = pipeline.mask & ~bound;
++      if (!missing)
++        break;
++      std::lock_guard lock(pipeline_mutex);
++      auto &variant = pipeline.variants[missing];
++      if (!variant)
++        variant = pipeline.build(missing);
++      return variant;
++    }
++    return base;
++  }
++
+ public:
+   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
+@@ -324,16 +399,17 @@ public:
+     for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
+       if (pDesc->RTVFormats[i] == DXGI_FORMAT_UNKNOWN)
+         continue;
+-      if (!(ref_ps.PixelShader.ValidRenderTargets & (1 << i)))
+-        continue;
+-      if (i >= 2 && dual_source_blending)
+-        break;
+       auto &rt = info.colors[i];
+       auto Format = pDesc->RTVFormats[i];
+       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
+         return hr;
+       }
+       rt.pixel_format = format_desc.PixelFormat;
++      // The render pass keeps all bound RTVs, including unwritten slots.
++      if (!(ref_ps.PixelShader.ValidRenderTargets & (1 << i)) || (i >= 2 && dual_source_blending)) {
++        rt.write_mask = WMTColorWriteMaskNone;
++        continue;
++      }
+ 
+       auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
+ 
+@@ -674,7 +750,7 @@ public:
+       info.vertex_function = vs_func.handle;
+       info.fragment_function = ps_func.handle;
+ 
+-      pso = metal.newRenderPipelineState(info, err);
++      pso = MakePipeline(info, err);
+ 
+       if (!pso) {
+         ERR("Failed to create PSO: ", err.description().getUTF8String());
+@@ -971,7 +1047,7 @@ public:
+       info.mesh_function = gs_func.handle;
+       info.fragment_function = ps_func.handle;
+ 
+-      auto pso = metal.newRenderPipelineState(info, err);
++      auto pso = MakePipeline(info, err);
+ 
+       if (!pso) {
+         ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+@@ -1209,7 +1285,7 @@ public:
+     info.mesh_function = ds_func.handle;
+     info.fragment_function = ps_func.handle;
+ 
+-    pso = metal.newRenderPipelineState(info, err);
++    pso = MakePipeline(info, err);
+ 
+     if (!pso) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+diff --git a/src/d3d12/d3d12_pipeline_gs_compute.inc b/src/d3d12/d3d12_pipeline_gs_compute.inc
+index 0b9bafb..693208c 100644
+--- a/src/d3d12/d3d12_pipeline_gs_compute.inc
++++ b/src/d3d12/d3d12_pipeline_gs_compute.inc
+@@ -167,7 +167,7 @@ public:
+     }
+     info.vertex_function = dv_func.handle;
+     info.fragment_function = ps_func.handle;
+-    pso = metal.newRenderPipelineState(info, err);
++    pso = MakePipeline(info, err);
+     if (!pso) {
+       ERR("CreatePipelineState: geometry shader in compute: ",
+           err ? err.description().getUTF8String() : "the draw pipeline was not made");
+diff --git a/src/d3d12/d3d12_pipeline_ts_native.inc b/src/d3d12/d3d12_pipeline_ts_native.inc
+index c3ee6ad..bee9a38 100644
+--- a/src/d3d12/d3d12_pipeline_ts_native.inc
++++ b/src/d3d12/d3d12_pipeline_ts_native.inc
+@@ -164,9 +164,9 @@ public:
+     }
+     info.fragment_function = ps_func.handle;
+     info.tessellation_factor_step = WMTTessellationFactorStepFunctionPerPatch;
+-    pso = metal.newRenderPipelineState(info, err);
++    pso = MakePipeline(info, err);
+     info.tessellation_factor_step = WMTTessellationFactorStepFunctionPerPatchAndPerInstance;
+-    ts_instanced_pso = metal.newRenderPipelineState(info, err);
++    ts_instanced_pso = MakePipeline(info, err);
+     if (!pso || !ts_instanced_pso) {
+       ERR("CreatePipelineState: tessellation: the patch pipeline was not made");
+       return E_FAIL;

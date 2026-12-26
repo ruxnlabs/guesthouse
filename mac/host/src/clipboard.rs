@@ -120,7 +120,7 @@ enum Message {
     /// The Mac's clipboard holds this PNG, numbered by `Clipboard::offer_image`.
     OfferImage(u64, Arc<Vec<u8>>),
     /// The `want` line of a fetch.
-    Want(u64, Out),
+    Want(u64, String, Out),
     Announce(Vec<&'static str>, Arc<Transfer>),
     PrepareDrop(u64, Arc<Transfer>),
     CancelDrop(u64, u64),
@@ -562,16 +562,16 @@ impl Clipboard {
             return Err(FetchError::NoOffer);
         }
         let want = session.want(id)?;
-        let _ = self.sender.send(Message::Want(session.epoch(), want));
+        let _ = self.sender.send(Message::Want(session.epoch(), offer.kind.clone(), want));
         let until = Instant::now() + wait;
-        loop {
+        let result = loop {
             if let Some(result) = session.take_fetched(id) {
-                return result;
+                break result;
             }
             let now = Instant::now();
             if now >= until {
                 session.gave_up(id);
-                return Err(FetchError::Timeout);
+                break Err(FetchError::Timeout);
             }
             session = self
                 .shared
@@ -579,7 +579,19 @@ impl Clipboard {
                 .wait_timeout(session, until - now)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+        };
+        // Sharing can change after body_read, and an immediate disconnect
+        // can replace a pending Off with Ended before this thread wakes.
+        if !policy(&self.settings).receives(&offer.kind) {
+            if let Ok(ref bytes) = result
+                && offer.kind == PNG
+            {
+                session.forget_shared_image_matching(bytes);
+            }
+            return Err(FetchError::Off);
         }
+        drop(session);
+        result
     }
 }
 
@@ -684,7 +696,20 @@ fn run(
                 stop = Some(transfer);
                 out.into_iter().collect()
             }
-            Ok(Message::Want(epoch, out)) if epoch == locked(shared).epoch() => vec![out],
+            Ok(Message::Want(epoch, kind, out)) if epoch == locked(shared).epoch() => {
+                // A queued request may have lost permission before reaching the wire.
+                // Complete the waiting fetch with Off without closing the port or disrupting
+                // unrelated outbound transfers.
+                if !policy(settings).receives(&kind) {
+                    let mut session = locked(shared);
+                    if session.epoch() == epoch {
+                        session.refuse_asked(FetchError::Off);
+                        shared.changed.notify_all();
+                    }
+                    continue;
+                }
+                vec![out]
+            }
             Ok(Message::Answer(from, epoch, outs)) if from == number && epoch == locked(shared).epoch() => {
                 // Legacy callers may have offered an item before the first hello.
                 // Keep the handshake even when sharing changed while they waited.
@@ -865,13 +890,18 @@ fn read_on_a_thread(
                 }
                 Arrival::Answer(_) => {}
                 Arrival::Body { id, bytes } => {
+                    // The session checked the header against the outstanding want.
+                    // A newer offer may already have replaced the one we asked for.
+                    let wire::Word::Data { kind, .. } = wire::word(&line) else { break };
                     let body = read_body(&mut reader, bytes);
                     let ended = body.is_err();
+                    // Drain a revoked frame without caching its PNG as shared.
+                    let allowed = p.receives(&kind) && policy(&settings).receives(&kind);
                     let mut session = locked(&shared);
                     if session.epoch() != epoch {
                         return;
                     }
-                    session.body_read(id, body, switched_on(&settings));
+                    session.body_read(id, body, allowed);
                     shared.changed.notify_all();
                     if ended {
                         break;

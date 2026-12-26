@@ -14,12 +14,12 @@ use std::path::PathBuf;
 pub(super) enum Card {
     /// virtio's, which every Linux has a driver for, and a Windows that QEMU moved to it.
     Virtio,
-    /// Our own on the Kosm-Bus, for a guest with our driver.
-    KosmNet,
+    /// Our own on the Guesthouse-Bus, for a guest with our driver.
+    BusNet,
 }
 
-const KOSM_NET_QUEUES: u16 = 2;
-const KOSM_NET_MTU: u16 = 32_768;
+const BUS_NET_QUEUES: u16 = 2;
+const BUS_NET_MTU: u16 = 32_768;
 /// A bridge's, and what a guest takes a virtio card for that names none.
 const USUAL_MTU: u16 = 1500;
 
@@ -28,16 +28,16 @@ impl Card {
     /// card QEMU gives it, and the other one there is Intel's, which `guesthouse-vmm` hasn't got.
     pub(super) fn of(machine: &Machine, has_helper: bool) -> Self {
         let no_driver = machine.kind == Kind::Windows && !machine.virtio_net;
-        // A virtio card has no network without the helper. Kosm-Net has one in `guesthouse-vmm` itself, for
-        // a machine started without a jail.
-        if no_driver || !has_helper { Self::KosmNet } else { Self::Virtio }
+        // A virtio card has no network without the helper. Guesthouse-Net has one in `guesthouse-vmm` itself,
+        // for a machine started without a jail.
+        if no_driver || !has_helper { Self::BusNet } else { Self::Virtio }
     }
 
     /// The queue pairs and the MTU.
     pub(super) fn shape(self, bridged: bool) -> (u16, u16) {
         match self {
-            Self::KosmNet if !bridged => (KOSM_NET_QUEUES, KOSM_NET_MTU),
-            Self::KosmNet | Self::Virtio => (1, USUAL_MTU),
+            Self::BusNet if !bridged => (BUS_NET_QUEUES, BUS_NET_MTU),
+            Self::BusNet | Self::Virtio => (1, USUAL_MTU),
         }
     }
 }
@@ -66,7 +66,7 @@ pub(super) fn arguments(
         words.push(("--link-net-helper-sock", sock.display().to_string()));
         words.push(("--link-net-mac", CONTROL_MAC.to_owned()));
     }
-    if card == Card::KosmNet {
+    if card == Card::BusNet {
         words.push(("--net-queues", queues.to_string()));
     }
     words.push(("--net-host-loopback", bool01(false)));
@@ -121,7 +121,7 @@ mod tests {
                 let machine = Machine { network_mode: mode, ..machine.clone() };
                 let plan = VmPlan::new(&context, &machine, boot.clone(), slots::first(), 0);
                 let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
-                let bus = flag_value(&native.args, "--kosm-bus").unwrap();
+                let bus = flag_value(&native.args, "--guesthouse-bus").unwrap();
                 let bridged = plan.network.mode == Mode::Bridged;
                 let what = format!("{:?} {mode:?}", machine.kind);
                 assert_eq!(bus.split('+').any(|service| service == "net"), !virtio, "{what}");
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn no_virtio_card_is_given_without_the_helper() {
         for kind in [Kind::Plain, Kind::Linux, Kind::Windows] {
-            assert_eq!(Card::of(&machine(kind, true), false), Card::KosmNet);
+            assert_eq!(Card::of(&machine(kind, true), false), Card::BusNet);
         }
     }
 }

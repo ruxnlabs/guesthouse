@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 use super::*;
+use guesthouse_basics::json_file::write_json;
+use serde_json::json;
 use std::io::{BufRead, Read};
 use std::os::unix::net::UnixListener;
 
@@ -58,7 +60,7 @@ fn the_socket_is_found_when_it_comes_and_again_after_it_went() {
 /// A settings file with sharing on, for tests of the socket alone.
 fn on_file() -> PathBuf {
     let file = std::env::temp_dir().join(format!("guesthouse-clip-{}.json", std::process::id()));
-    std::fs::write(&file, r#"{"clipboard":true}"#).unwrap();
+    write_json(&file, &json!({"clipboard": true})).unwrap();
     file
 }
 
@@ -101,9 +103,11 @@ fn cli_clipboard_settings_round_trip_and_preserve_unrelated_keys() {
         Ok::<_, crate::cli::Problem>(String::from_utf8(out).unwrap())
     };
     assert!(run(&["show", "m"]).unwrap().contains("clipboard-to-guest: automatic"));
+    let initial = policy(&file);
+    assert!(initial.clipboard, "newly created machines default clipboard sharing on");
     for switch in Switch::ALL {
         let key = switch.key().replace('_', "-");
-        let value = if switch.on(Policy::default()) { "off" } else { "on" };
+        let value = if switch.on(initial) { "off" } else { "on" };
         run(&["set", "m", &key, value]).unwrap();
         assert!(run(&["show", "m"]).unwrap().contains(&format!("{key}: {value}")));
     }
@@ -114,18 +118,45 @@ fn cli_clipboard_settings_round_trip_and_preserve_unrelated_keys() {
     assert!(run(&["set", "m", "clipboard-to-guest", "on"]).is_err());
     assert!(run(&["set", "m", "clipboard-to-mac", "always"]).is_err());
     assert_eq!(store::find(&machines, "m").unwrap().cores, 2);
-    std::fs::write(&file, r#"{"clipboard":true,"clipboard_to_mac":"bad"}"#).unwrap();
+    write_json(&file, &json!({"clipboard": true, "clipboard_to_mac": "bad"})).unwrap();
     assert!(!policy(&file).clipboard);
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn sharing_is_off_when_the_key_is_absent_and_reads_back_what_was_set() {
+fn sharing_defaults_on_for_new_machines_and_off_when_absent() {
     let (root, machines) = a_machine();
     let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
+    assert!(store::find(&machines, "m").unwrap().clipboard_shared);
+    assert!(store::clipboard_enabled(&file));
+    let p = policy(&file);
+    assert!(
+        p.clipboard
+            && p.clipboard_to_guest == ToGuest::Automatic
+            && p.clipboard_to_mac
+            && !p.clipboard_plain_text
+    );
+    assert!(p.sends("text") && p.sends(PNG) && p.receives("text") && p.receives(PNG));
+
+    // Install-created machines also start with clipboard enabled.
+    let win_id = crate::install::machine::create_machine(
+        &machines,
+        "Win",
+        crate::install::plan::Guest::Windows,
+        4,
+        8192,
+    )
+    .unwrap();
+    assert!(store::find(&machines, &win_id).unwrap().clipboard_shared);
+
+    // An older machine.json without the clipboard key still defaults safely to off.
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("clipboard");
+    std::fs::write(&file, serde_json::to_string(&raw).unwrap()).unwrap();
     assert!(!store::find(&machines, "m").unwrap().clipboard_shared);
     assert!(!store::clipboard_enabled(&file));
     assert!(!store::clipboard_enabled(&root.join("nothing.json")), "no file is off");
+
     set_enabled(&machines, "m", true).unwrap();
     assert!(store::find(&machines, "m").unwrap().clipboard_shared);
     assert!(store::clipboard_enabled(&file));
@@ -165,6 +196,7 @@ fn the_plain_text_limit_is_off_unless_set_and_leaves_the_other_settings() {
 #[test]
 fn while_off_nothing_is_offered_or_taken_and_it_goes_on_when_turned_on() {
     let (root, machines) = a_machine();
+    set_enabled(&machines, "m", false).unwrap();
     let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
     let path = root.join("clip.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -175,7 +207,7 @@ fn while_off_nothing_is_offered_or_taken_and_it_goes_on_when_turned_on() {
     assert!(!clipboard.enabled());
     // The guest says hello and copies something; the Mac copies something.
     guest.write_all(b"{\"hello\":1}\n{\"text\":\"from the guest\"}\n").unwrap();
-    thread::sleep(Duration::from_millis(300));
+    until("the hello while off", || clipboard.guest_version() == 1);
     clipboard.offer("from the Mac");
     let mut line = String::new();
     assert!(lines.read_line(&mut line).is_err(), "nothing was sent while off: {line:?}");
@@ -197,7 +229,7 @@ fn while_off_nothing_is_offered_or_taken_and_it_goes_on_when_turned_on() {
     }
     // Off again: what is waiting is not given.
     guest.write_all(b"{\"text\":\"late\"}\n").unwrap();
-    thread::sleep(Duration::from_millis(300));
+    until("the late text to be waiting", || clipboard.text_waiting());
     set_enabled(&machines, "m", false).unwrap();
     assert_eq!(clipboard.take(), None);
     drop(clipboard);
@@ -271,7 +303,7 @@ fn a_port(on: bool) -> (PathBuf, UnixListener, PathBuf) {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let settings = root.join("machine.json");
-    std::fs::write(&settings, format!("{{\"clipboard\":{on}}}")).unwrap();
+    write_json(&settings, &json!({"clipboard": on})).unwrap();
     let listener = UnixListener::bind(root.join("clip.sock")).unwrap();
     (root, listener, settings)
 }
@@ -291,14 +323,14 @@ fn running_port_rechecks_directions_and_revokes_prepared_copies() {
     let mut guest = Guest::accept(&listener, NEW_HELLO);
     assert_eq!(guest.line(), wire::hello_line());
     let prepared = cb.begin_transfer(Arc::default()).unwrap();
-    std::fs::write(&settings, r#"{"clipboard":true,"clipboard_to_guest":"off"}"#).unwrap();
+    write_json(&settings, &json!({"clipboard": true, "clipboard_to_guest": "off"})).unwrap();
     assert!(cb.send_transfer("text", b"before".to_vec(), prepared).is_err());
     assert!(cb.send_item("text", b"after".to_vec()).is_err());
     cb.offer("blocked legacy text");
     assert_eq!(cb.offer_image(png(1, 100)), Err(ImageRefused::Off));
     guest.send(b"{\"text\":\"inbound\"}\n");
     until("the incoming copy", || cb.take().as_deref() == Some("inbound"));
-    std::fs::write(&settings, r#"{"clipboard":true,"clipboard_to_mac":false}"#).unwrap();
+    write_json(&settings, &json!({"clipboard": true, "clipboard_to_mac": false})).unwrap();
     guest.send(b"{\"text\":\"ignored\"}\n{\"offer\":{\"id\":7,\"kind\":\"image/png\"}}\n");
     let id = cb.send_item(PNG, png(2, 100)).unwrap();
     assert_eq!(guest.data().0, id);
@@ -515,27 +547,93 @@ fn while_off_no_image_goes_or_is_fetched() {
     assert_eq!(guest.line(), wire::hello_line(), "the hello says nothing of the clipboard");
     assert_eq!(clipboard.offer_image(png(1, 100)), Err(ImageRefused::Off));
     guest.send(b"{\"offer\":{\"id\":1,\"kind\":\"image/png\"}}\n");
-    thread::sleep(Duration::from_millis(200));
+    // The restart hello is answered only after the reader has processed offer 1 while off.
+    guest.send(b"{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"image/png\"]}\n");
+    assert_eq!(guest.line(), wire::hello_line());
     assert_eq!(clipboard.take_image_offer(), None);
     assert_eq!(clipboard.fetch(1, Duration::from_secs(1)), Err(FetchError::Off));
     // On: an offer made now is heard and fetched; then off while the bytes come: dropped.
-    std::fs::write(&settings, r#"{"clipboard":true}"#).unwrap();
+    write_json(&settings, &json!({"clipboard": true})).unwrap();
     guest.send(b"{\"offer\":{\"id\":2,\"kind\":\"image/png\"}}\n");
-    until("the offer", || clipboard.take_image_offer().is_some());
+    until("offer 2", || clipboard.take_image_offer().is_some_and(|o| o.id == 2));
     let line_and_off = {
         let settings = settings.clone();
         thread::spawn(move || {
-            let line = guest.line();
-            std::fs::write(&settings, r#"{"clipboard":false}"#).unwrap();
+            assert_eq!(guest.line(), wire::want_line(2, PNG));
+            write_json(&settings, &json!({"clipboard": false})).unwrap();
             let theirs = png(5, 1000);
-            let wire::Word::Want { id, .. } = wire::word(line.trim_end()) else { panic!("{line}") };
-            guest.send(wire::data_line(id, wire::PNG, 1000, &wire::sha256(&theirs)).as_bytes());
+            guest.send(wire::data_line(2, PNG, 1000, &wire::sha256(&theirs)).as_bytes());
             guest.send(&theirs);
         })
     };
     assert_eq!(clipboard.fetch(2, Duration::from_secs(10)), Err(FetchError::Off));
     line_and_off.join().unwrap();
     assert_eq!(clipboard.offer_image(png(1, 100)), Err(ImageRefused::Off));
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_new_offer_during_a_fetch_does_not_change_which_body_was_requested() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings);
+    let mut guest = Guest::accept(&listener, NEW_HELLO);
+    assert_eq!(guest.line(), wire::hello_line());
+    guest.send(b"{\"offer\":{\"id\":1,\"kind\":\"image/png\"}}\n");
+    until("offer 1", || clipboard.take_image_offer().is_some_and(|o| o.id == 1));
+    thread::scope(|scope| {
+        let fetching = scope.spawn(|| clipboard.fetch(1, Duration::from_secs(10)));
+        assert_eq!(guest.line(), wire::want_line(1, PNG));
+        guest.send(b"{\"offer\":{\"id\":2,\"kind\":\"image/png\"}}\n");
+        let image = png(5, 1000);
+        guest.send(wire::data_line(1, PNG, 1000, &wire::sha256(&image)).as_bytes());
+        guest.send(&image);
+        assert_eq!(*fetching.join().unwrap().unwrap(), image);
+    });
+    assert_eq!(clipboard.take_image_offer().unwrap().id, 2);
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_disconnect_after_revocation_reports_off_even_without_an_answer() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings.clone());
+    let mut guest = Guest::accept(&listener, NEW_HELLO);
+    assert_eq!(guest.line(), wire::hello_line());
+    guest.send(b"{\"offer\":{\"id\":1,\"kind\":\"image/png\"}}\n");
+    until("offer 1", || clipboard.take_image_offer().is_some_and(|o| o.id == 1));
+    thread::scope(|scope| {
+        let fetching = scope.spawn(|| clipboard.fetch(1, Duration::from_secs(10)));
+        assert_eq!(guest.line(), wire::want_line(1, PNG));
+        write_json(&settings, &json!({"clipboard": false})).unwrap();
+        drop(guest);
+        assert_eq!(fetching.join().unwrap(), Err(FetchError::Off));
+    });
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn revoking_only_receive_permission_drops_the_body_and_keeps_the_port() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings.clone());
+    let mut guest = Guest::accept(&listener, NEW_HELLO);
+    assert_eq!(guest.line(), wire::hello_line());
+    guest.send(b"{\"offer\":{\"id\":3,\"kind\":\"image/png\"}}\n");
+    until("offer 3", || clipboard.take_image_offer().is_some_and(|o| o.id == 3));
+    let image = png(6, 1000);
+    thread::scope(|scope| {
+        let fetching = scope.spawn(|| clipboard.fetch(3, Duration::from_secs(10)));
+        assert_eq!(guest.line(), wire::want_line(3, PNG));
+        guest.send(wire::data_line(3, PNG, 1000, &wire::sha256(&image)).as_bytes());
+        write_json(&settings, &json!({"clipboard": true, "clipboard_to_mac": false})).unwrap();
+        guest.send(&image);
+        assert_eq!(fetching.join().unwrap(), Err(FetchError::Off));
+    });
+    // The refused copy must not count as a shared image and suppress the same PNG going out.
+    let id = clipboard.offer_image(image.clone()).unwrap();
+    assert_eq!(guest.data(), (id, image));
     drop(clipboard);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -743,4 +841,76 @@ fn a_guest_that_writes_a_byte_at_a_time_does_not_hold_the_port_check_up() {
     assert!(!answers(&path, Duration::from_millis(300)));
     assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
     guest.join().unwrap();
+}
+
+#[test]
+fn revoking_receive_permission_during_queued_want_keeps_outbound_session_alive() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings.clone());
+    let hello = wire::extended_hello();
+    let mut guest = Guest::accept(&listener, hello.as_bytes());
+    assert_eq!(guest.line(), hello);
+
+    guest.send(b"{\"offer\":{\"id\":9,\"kind\":\"image/png\"}}\n");
+    until("offer 9", || clipboard.take_offer().is_some_and(|o| o.id == 9));
+
+    // Queue a Want directly after revoking only guest->Mac receive permission while keeping Mac->guest on.
+    let epoch_before = locked(&clipboard.shared).epoch();
+    write_json(&settings, &json!({"clipboard": true, "clipboard_to_mac": false})).unwrap();
+    {
+        let mut session = locked(&clipboard.shared);
+        let want = session.want(9).unwrap();
+        let _ = clipboard.sender.send(Message::Want(epoch_before, PNG.to_owned(), want));
+    }
+    let got = {
+        let mut session = locked(&clipboard.shared);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(res) = session.take_fetched(9) {
+                break res;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "queued Want was not refused with Off");
+            session = clipboard.shared.changed.wait_timeout(session, left).unwrap().0;
+        }
+    };
+    assert_eq!(got, Err(FetchError::Off));
+    assert_eq!(
+        locked(&clipboard.shared).epoch(),
+        epoch_before,
+        "revoking receive permission must not tear down the clipboard socket"
+    );
+
+    // Outbound Mac->guest transfer continues on the exact same session without reconnect.
+    clipboard.offer("still connected");
+    assert_eq!(guest.line(), "{\"text\":\"still connected\"}\n");
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn revoked_fetched_png_does_not_suppress_later_outbound_offer_of_same_image() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings.clone());
+    let mut guest = Guest::accept(&listener, NEW_HELLO);
+    assert_eq!(guest.line(), wire::hello_line());
+
+    let sample = png(7, 128);
+    let sum = wire::sha256(&sample);
+    // Simulate body_read completing while enabled, followed by receive revocation before delivery.
+    {
+        let mut session = locked(&clipboard.shared);
+        let _ = session.arrived_if("{\"offer\":{\"id\":4,\"kind\":\"image/png\"}}", true, |_| true);
+        let _ = session.want(4).unwrap();
+        let _ = session.arrived_if(
+            wire::data_line(4, wire::PNG, sample.len() as u64, &sum).trim_end(),
+            true,
+            |_| true,
+        );
+        session.body_read(4, Ok(sample.clone()), true);
+        session.forget_shared_image_matching(&sample);
+        assert!(session.offered_image(1, Arc::new(sample)).unwrap().is_some());
+    }
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::{BoundNetHelper, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd};
+use guesthouse_bus_host::{BoundNetHelper, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, State as TcpState};

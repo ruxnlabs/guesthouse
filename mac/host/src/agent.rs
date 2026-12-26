@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The agent's machines: starts QEMU for a machine, watches it, asks it to stop, and finds it
-//! again if the agent itself restarts. What it says goes out as lines of `protocol`; how those
-//! lines travel (a Unix socket, XPC) is up to `server` and the Swift shell around it.
+//! The agent starts and watches each machine's VMM, asks it to stop, and finds it again
+//! if the agent restarts. The agent sends lines of `protocol` over a Unix socket or XPC
+//! through `server` and the Swift shell around it.
 //!
 //! Each machine has a slot with its status. Everything that happens to it, whether the user
 //! asked or a watcher noticed, becomes a `state::Event` applied under one lock, so the status
@@ -24,17 +24,20 @@ use std::time::{Duration, Instant};
 
 mod adopt;
 mod alpine;
+mod bus_helpers;
 mod clear_up;
 mod clock;
 mod diagnostics;
 mod disc;
+mod dns_watch;
 pub(crate) mod ending;
 mod guard;
 mod handle;
 mod helper;
+mod host_power;
+mod idle_watch;
 mod install;
 mod kali;
-mod kosm_helpers;
 mod memory_pressure;
 mod pairing;
 mod pause;
@@ -50,6 +53,7 @@ mod start_over;
 mod tpm;
 mod vdec;
 mod webdav;
+mod webdav_bridge;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -64,9 +68,11 @@ const POLL: Duration = Duration::from_millis(200);
 pub(crate) const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 /// How long after the power button Windows is asked whether it passes over it.
 pub(crate) const LOOK_AFTER: Duration = Duration::from_millis(700);
-/// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
+/// How long after `quit` the VMM has to go before it is sent SIGTERM, and how long after SIGTERM
+/// before PID-verified SIGKILL. `TERM_WAIT` exceeds `guesthouse-vmm`'s `LastSaves::LIMIT` (15 s)
+/// with teardown margin (20 s total from `quit`, 17 s even if only SIGTERM initiates shutdown).
 const QUIT_WAIT: Duration = Duration::from_secs(3);
-const TERM_WAIT: Duration = Duration::from_secs(5);
+const TERM_WAIT: Duration = Duration::from_secs(17);
 /// A reason is one line; longer ones are cut.
 const REASON_LIMIT: usize = 200;
 
@@ -109,8 +115,8 @@ pub struct InstallConfig {
     pub fake: bool,
     /// The folder the driver's build gathers its files in (`GUESTHOUSE_DRIVER_DIR`).
     pub driver_dir: Option<PathBuf>,
-    /// A folder holding QEMU's firmware (`edk2-aarch64-code.fd` and the vars file) and the option
-    /// ROM, tried after the folders beside QEMU (`GUESTHOUSE_FIRMWARE_DIR`).
+    /// A fallback folder for EDK2 firmware (`edk2-aarch64-code.fd` and the vars file)
+    /// and the option ROM (`GUESTHOUSE_FIRMWARE_DIR`).
     pub firmware_dir: Option<PathBuf>,
 }
 
@@ -118,7 +124,7 @@ pub struct InstallConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub machines: PathBuf,
-    /// Legacy QEMU binary path when a request names none (`GUESTHOUSE_QEMU`).
+    /// Legacy binary path (`GUESTHOUSE_QEMU`) used to locate sibling tools and firmware.
     pub qemu: Option<PathBuf>,
     /// Native `guesthouse-vmm` binary path when explicitly configured (`GUESTHOUSE_VMM_BIN`).
     pub native_vmm: Option<PathBuf>,
@@ -139,7 +145,7 @@ pub struct Config {
     pub shutdown_timeout: Duration,
     /// How long after the power button press a guest that is still running gets the one more.
     pub second_press_after: Duration,
-    /// How long QEMU has to open its control socket.
+    /// How long the VMM has to open its control socket.
     pub start_timeout: Duration,
 }
 
@@ -189,12 +195,14 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
-    /// Continue was requested, by itself or by a shutdown, but QEMU has not yet acknowledged it.
+    /// The VMM has yet to acknowledge a Continue requested on its own or during shutdown.
     resume_pending: bool,
-    /// Serialize pause, continue and snapshots per QEMU. One silent machine must not
+    /// Serialize pause, continue and snapshots per VMM. One silent machine must not
     /// take the other machines' entire sleep budget.
     run_state: Arc<Mutex<()>>,
     pid: Option<Pid>,
+    /// What we observed of a VMM whose exit status we cannot collect.
+    adopted: Option<ending::Found>,
     /// The machine's graphics process.
     host: Option<Pid>,
     /// The VideoToolbox decode helper of a Windows machine.
@@ -223,6 +231,10 @@ struct Slot {
     for_apps: bool,
     /// Per-machine automatic rest state machine.
     rest: crate::rest::Tracker,
+    /// Per-machine idle auto-pause/shutdown tracker.
+    idle_watch: idle_watch::IdleWatchSlot,
+    /// Pre-cap display modes saved when Battery / Travel Mode clamps refresh to 60 Hz.
+    travel_saved_modes: Option<Vec<String>>,
     /// When the screen size an ended Osmose viewer left was last given back, or tried (`room`).
     size_back: Option<Instant>,
 }
@@ -249,11 +261,13 @@ struct Shared {
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
     sleep: Mutex<Option<power::Sleep>>,
+    host_power: Mutex<power::HostPowerStatus>,
     pressure: Mutex<memory_pressure::Controller>,
     debug_power: bool,
     debug_pressure: bool,
     rest_wait: Duration,
     rest_cpu_window: Duration,
+    idle_watch_interval: Duration,
     /// This agent goes as soon as one machine runs (`guesthouse-vm start`): it leaves the others alone.
     for_one_start: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
@@ -262,6 +276,8 @@ struct Shared {
     next_subscriber: Mutex<u64>,
     /// Which build this agent is, told by the program that made it (`set_build`).
     build: std::sync::OnceLock<crate::agent_build::Identity>,
+    /// Live host AC/battery watcher, started only for live daemon processes (`set_build`).
+    host_power_watcher: std::sync::OnceLock<host_power::WatcherGuard>,
 }
 
 /// The agent. Cloning gives another handle on the same machines.
@@ -299,7 +315,12 @@ impl Agent {
 
     #[cfg(test)]
     fn with_rest_options(config: Config, rest_wait: Duration, rest_cpu_window: Duration) -> Agent {
-        Self::with_all(config, None, None, false, rest_wait, rest_cpu_window)
+        Self::with_all(config, None, None, false, rest_wait, rest_cpu_window, idle_watch::WATCH_INTERVAL)
+    }
+
+    #[cfg(test)]
+    fn with_idle_watch_options(config: Config, idle_watch_interval: Duration, cpu_window: Duration) -> Agent {
+        Self::with_all(config, None, None, false, crate::rest::EMPTY_FOR, cpu_window, idle_watch_interval)
     }
 
     /// The agent of a `guesthouse-vm start`, which is gone once that machine runs. The app's agent may
@@ -325,6 +346,7 @@ impl Agent {
             for_one_start,
             crate::rest::wait_from_env(),
             crate::idle::REST_SAMPLE_WINDOW,
+            idle_watch::WATCH_INTERVAL,
         )
     }
 
@@ -335,6 +357,7 @@ impl Agent {
         for_one_start: bool,
         rest_wait: Duration,
         rest_cpu_window: Duration,
+        idle_watch_interval: Duration,
     ) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
@@ -342,16 +365,19 @@ impl Agent {
                 debug_pressure: !config.signed && debug_pressure == Some("1"),
                 rest_wait,
                 rest_cpu_window,
+                idle_watch_interval,
                 for_one_start,
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
                 sleep: Mutex::new(None),
+                host_power: Mutex::new(power::HostPowerStatus::default()),
                 pressure: Mutex::new(memory_pressure::Controller::new()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
                 build: std::sync::OnceLock::new(),
+                host_power_watcher: std::sync::OnceLock::new(),
             }),
         };
         agent.adopt_running();
@@ -370,10 +396,17 @@ impl Agent {
         if let Some(identity) = identity {
             let _ = self.shared.build.set(identity);
         }
+        // Only the live agent daemon calls `set_build` at startup; unit tests calling `Agent::new`
+        // never spawn the background host power watcher.
+        let _ = self
+            .shared
+            .host_power_watcher
+            .get_or_init(|| host_power::spawn_watcher(Arc::downgrade(&self.shared)));
     }
 
     /// Every machine in the machines folder, and any running one whose folder is gone.
     pub fn list(&self) -> Vec<MachineState> {
+        self.adopt_external();
         let mut ids: Vec<String> = store::list(&self.shared.config.machines)
             .map(|listing| listing.machines.into_iter().map(|machine| machine.id).collect())
             .unwrap_or_default();
@@ -454,7 +487,14 @@ impl Agent {
                 )
                 .into());
             }
-            launch.modes = launch::modes_at_refresh(&launch.modes, hz);
+            let effective_hz = if machine.travel_mode && self.is_travel_power_active() {
+                hz.min(store::TRAVEL_REFRESH_HZ)
+            } else {
+                hz
+            };
+            launch.modes = launch::modes_at_refresh(&launch.modes, effective_hz);
+        } else if machine.travel_mode && self.is_travel_power_active() {
+            launch.modes = power::cap_modes_to_travel_hz(&launch.modes);
         }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
@@ -501,6 +541,7 @@ impl Agent {
         snapshots::restarting(waited, status == Some(Status::Starting))
     }
 
+    /// Resolve the legacy path hint for this start. The agent launches `guesthouse-vmm`.
     fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {
         requested
             .filter(|path| !path.is_empty())
@@ -555,6 +596,7 @@ impl Agent {
         slot.resume_pending = false;
         slot.ticket += 1;
         slot.pid = None;
+        slot.adopted = None;
         slot.graphics = GraphicsNews::default();
         slot.snapshotting = false;
         slot.again = None;
@@ -612,9 +654,12 @@ impl Agent {
 
     /// Stores a new status and tells everyone if it is a change.
     fn set(&self, id: &str, slot: &mut Slot, new: Status) {
-        if slot.status() == new {
+        let previous = slot.status();
+        if previous == new {
             return;
         }
+        let was_running = previous == Status::Running;
+        let is_running = new == Status::Running;
         eprintln!(
             "guesthouse-agent: {id}: {}{}",
             new.name(),
@@ -633,9 +678,19 @@ impl Agent {
         if new != Status::Running && !new.stalled() {
             slot.held_up = None;
         }
+        let was_starting = slot.status() == Status::Starting;
         let line = StateChange::line(slot.told(id, &new));
+        let auto_usb = was_starting && new == Status::Running;
         slot.status = Some(new);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+        if auto_usb {
+            crate::usb_rules::spawn_auto_connect(self.shared.config.machines.clone(), id.to_owned());
+        }
+        if (was_running || is_running)
+            && let Some(watcher) = self.shared.host_power_watcher.get()
+        {
+            watcher.notify();
+        }
     }
 
     /// Storage changes, and what holds a shutdown up, leave the power state alone. Tell other windows to refresh their cards.
@@ -651,7 +706,7 @@ impl Agent {
         let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
             return;
         };
-        // A graphics watcher can finish after the shutdown or QEMU's own exit.
+        // A graphics watcher can finish after shutdown or the VMM's own exit.
         if !slot.status().is_alive() || matches!(slot.status, Some(Status::ShuttingDown { .. })) {
             return;
         }

@@ -333,6 +333,9 @@ mod tests {
         assert_eq!(message, numbered(RANGE, 5));
         let copy = UnixStream::from(file.expect("the file came with it"));
         assert!(!closed(copy.as_raw_fd()));
+        // Shut down before dropping so a concurrent child spawn in another test cannot hold the
+        // peer descriptor open across `posix_spawn`'s pre-exec window.
+        other.shutdown(std::net::Shutdown::Both).unwrap();
         drop(other);
         assert!(closed(copy.as_raw_fd()));
         send(&near, &word(END), None).unwrap();

@@ -48,6 +48,13 @@ pub(crate) fn record_facts(
             slice_count: slices,
             subslice_count: dual_subslices,
             dual_subslice_count: dual_subslices,
+            l3_cache_size_kb: card.l3_cache_size_kb(),
+            l3_bank_count: card.l3_banks(),
+            max_fill_rate: config(hwconfig::MAX_PIXEL_FILL_RATE_PER_SLICE).saturating_mul(slices),
+            slm_size_kb: {
+                let per_core = card.hwconfig.slm_kb_per_core().unwrap_or(0);
+                if generation.xe2_tiling { per_core } else { per_core.saturating_mul(dual_subslices) }
+            },
             max_eu_per_subslice: card.hwconfig.most_eus_per_core().unwrap_or(0),
             max_slices: config(hwconfig::MAX_SLICES_SUPPORTED),
             max_subslices: most_dual_subslices,
@@ -117,5 +124,47 @@ pub(crate) fn urb(config: &Hwconfig, generation: &Generation, slices: u32) -> Ur
         task: entries(hwconfig::MIN_TASK_URB_ENTRIES, hwconfig::MAX_TASK_URB_ENTRIES),
         mesh: entries(hwconfig::MIN_MESH_URB_ENTRIES, hwconfig::MAX_MESH_URB_ENTRIES),
         max_starting_address: value(hwconfig::MAX_URB_STARTING_ADDRESS),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::tests::battlemage;
+    use crate::generation;
+    use crate::hwconfig::tests::table;
+    use crate::xe_query::TopologyMask;
+
+    #[test]
+    fn slm_l3_banks_and_fill_rate_follow_generation_and_hwconfig() {
+        let mut card = battlemage();
+        card.topology.push(TopologyMask { gt: 0, kind: TopologyMask::L3_BANK, mask: vec![0xFF, 0xFF, 0xFF] });
+        card.hwconfig = Hwconfig::parse(&table(&[
+            (hwconfig::MAX_SLICES_SUPPORTED, 5),
+            (hwconfig::MAX_SUBSLICE, 20),
+            (hwconfig::MAX_EU_PER_SUBSLICE, 8),
+            (hwconfig::NUM_THREADS_PER_EU, 8),
+            (hwconfig::L3_BANK_SIZE_IN_KB, 768),
+            (hwconfig::MAX_PIXEL_FILL_RATE_PER_SLICE, 16),
+            (hwconfig::SLM_SIZE_PER_SS, 160),
+        ]));
+        let xe2 = record_facts(&card, &generation::XE2_HPG, 0, Keying::BindingIndex, true);
+        assert_eq!(xe2.gt.l3_bank_count, 24);
+        assert_eq!(xe2.gt.max_fill_rate, 80);
+        assert_eq!(xe2.gt.slm_size_kb, 160);
+
+        card.hwconfig = Hwconfig::parse(&table(&[
+            (hwconfig::MAX_SLICES_SUPPORTED, 5),
+            (hwconfig::MAX_SUBSLICE, 20),
+            (hwconfig::MAX_EU_PER_SUBSLICE, 8),
+            (hwconfig::NUM_THREADS_PER_EU, 8),
+            (hwconfig::L3_BANK_SIZE_IN_KB, 768),
+            (hwconfig::MAX_PIXEL_FILL_RATE_PER_SLICE, 16),
+            (hwconfig::SLM_SIZE_PER_DSS, 128),
+        ]));
+        let pre_xe2 = record_facts(&card, &generation::XE_HPG, 0, Keying::BindingIndex, false);
+        assert_eq!(pre_xe2.gt.l3_bank_count, 24);
+        assert_eq!(pre_xe2.gt.max_fill_rate, 80);
+        assert_eq!(pre_xe2.gt.slm_size_kb, 128 * 20);
     }
 }

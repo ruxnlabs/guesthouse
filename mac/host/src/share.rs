@@ -158,24 +158,52 @@ $File = '@DRIVE@:\guesthouse-shared-folder.ps1'
 if (-not (Test-Path -LiteralPath $File)) { exit }
 $Line = Get-Content -LiteralPath $File -TotalCount 1
 if (-not ($Line -cmatch '^# (http://10\.0\.2\.4/([A-Za-z0-9]{1,128})/) ([A-Z]|-)$')) { exit }
-$Address = $Matches[1]
+$BaseAddress = $Matches[1]
+$Address = $BaseAddress
 $Key = $Matches[2]
 $Prefer = $Matches[3]
-# Select WebClient explicitly instead of trying an SMB share first.
-$Remote = "\\10.0.2.4@80\DavWWWRoot\$Key"
+# Prefer the Kosm-Bus loopback share tunnel (works in NAT, Bridged, and Offline modes),
+# falling back to NAT 10.0.2.4:80 on older guests without KosmShare.
+$KosmPort = 41980
+function Test-KosmShare {
+  $Tcp = $null
+  try {
+    $Tcp = New-Object Net.Sockets.TcpClient
+    $Ar = $Tcp.BeginConnect('127.0.0.1', $KosmPort, $null, $null)
+    if ($Ar.AsyncWaitHandle.WaitOne(500) -and $Tcp.Connected) { $Tcp.EndConnect($Ar); return $true }
+  } catch {} finally { if ($Tcp) { try { $Tcp.Close() } catch {} } }
+  return $false
+}
+function Select-Endpoint {
+  if (Test-KosmShare) {
+    $script:Address = "http://127.0.0.1:$KosmPort/$Key/"
+    $script:Remote = "\\127.0.0.1@$KosmPort\DavWWWRoot\$Key"
+  } else {
+    $script:Address = $BaseAddress
+    $script:Remote = "\\10.0.2.4@80\DavWWWRoot\$Key"
+  }
+}
+Select-Endpoint
 function Find-Drive {
   $Drives = $Network.EnumNetworkDrives()
   # WshCollection exposes Count as a method. Length is its numeric property.
   for ($i = 0; $i -lt $Drives.Length; $i += 2) {
     $Path = $Drives.Item($i+1).TrimEnd('\')
-    # EnumNetworkDrives can retain @80 but drop DavWWWRoot from a WebClient path.
-    if ($Path -in @($Remote, "\\10.0.2.4@80\$Key", "\\10.0.2.4\$Key", "\\10.0.2.4\DavWWWRoot\$Key", $Address.TrimEnd('/'))) {
+    # EnumNetworkDrives can retain @port but drop DavWWWRoot from a WebClient path.
+    $Known = @(
+      $script:Remote,
+      "\\127.0.0.1@$KosmPort\DavWWWRoot\$Key", "\\127.0.0.1@$KosmPort\$Key", "http://127.0.0.1:$KosmPort/$Key",
+      "\\10.0.2.4@80\DavWWWRoot\$Key", "\\10.0.2.4@80\$Key", "\\10.0.2.4\$Key", "\\10.0.2.4\DavWWWRoot\$Key",
+      $script:Address.TrimEnd('/')
+    )
+    if ($Path -in $Known) {
       $Local = $Drives.Item($i).ToUpperInvariant()
       if ($Local -cmatch '^[A-Z]:$') { return $Local }
     }
   }
 }
 function Sync-Drive {
+  Select-Endpoint
   $Network = New-Object -ComObject WScript.Network
   $Local = Find-Drive
   if (-not $Local) {
@@ -184,7 +212,7 @@ function Sync-Drive {
       if ($Letter -eq '-' -or $Used -contains ("$Letter" + ':\')) { continue }
       try {
         $Local = "$Letter" + ':'
-        $Network.MapNetworkDrive($Local, $Remote, $false)
+        $Network.MapNetworkDrive($Local, $script:Remote, $false)
         break
       } catch {
         # Only a letter collision can be resolved by trying another letter.
@@ -204,7 +232,7 @@ function Send-Report([string]$Report) {
     $Code = [uint16]$Report.Substring(1)
     $Bytes = [byte[]]@(33, ($Code -shr 8), ($Code -band 255))
   } else { $Bytes = [Text.Encoding]::ASCII.GetBytes($Report) }
-  $Request = [Net.HttpWebRequest]::Create($Address)
+  $Request = [Net.HttpWebRequest]::Create($script:Address)
   $Request.Proxy = $null
   $Request.AllowAutoRedirect = $false
   $Request.Timeout = 2000
@@ -410,8 +438,12 @@ mod tests {
             tso: false,
             tso_choice: None,
             system_disk_virtio: false,
-            pause_on_sleep: false,
+            pause_on_sleep: true,
             on_close: Default::default(),
+            idle_action: Default::default(),
+            idle_minutes: crate::store::DEFAULT_IDLE_MINUTES,
+            travel_mode: false,
+            travel_idle_minutes: crate::store::DEFAULT_TRAVEL_IDLE_MINUTES,
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,
@@ -435,6 +467,7 @@ mod tests {
             tpm: false,
             secure_boot: false,
             allow_mcp: false,
+            allow_mcp_exec: false,
             vmm: Default::default(),
             require_confinement: false,
             launch: None,
@@ -474,14 +507,17 @@ mod tests {
     fn explorer_recognizes_the_webclient_path_on_the_next_refresh() {
         let script = windows_share_script("abc123", Some('S')).unwrap();
         let find = script.split_once("function Sync-Drive").unwrap().0;
-        assert!(find.contains(r#"$Path -in @($Remote, "\\10.0.2.4@80\$Key","#));
+        assert!(find.contains(r#""\\10.0.2.4@80\$Key""#));
+        assert!(find.contains(r#""\\127.0.0.1@$KosmPort\DavWWWRoot\$Key""#));
+        assert!(find.contains("if ($Path -in $Known)"));
         assert!(find.contains("return $Local"));
     }
 
     #[test]
     fn mapping_uses_webclient_and_preserves_the_underlying_error() {
         let script = windows_share_script("abc123", Some('S')).unwrap();
-        assert!(script.contains(r#"$Remote = "\\10.0.2.4@80\DavWWWRoot\$Key""#));
+        assert!(script.contains(r#"$script:Remote = "\\10.0.2.4@80\DavWWWRoot\$Key""#));
+        assert!(script.contains(r#"$script:Remote = "\\127.0.0.1@$KosmPort\DavWWWRoot\$Key""#));
         assert!(script.contains("GetBaseException().HResult -band 65535"));
         assert!(script.contains("if ($Code -ne 85) { return '!' + $Code }"));
         assert!(script.contains("[byte[]]@(33, ($Code -shr 8), ($Code -band 255))"));

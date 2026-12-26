@@ -8,7 +8,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::{BoundNetHelper, NetConfig, NetHelperConfig};
+use guesthouse_bus_host::{BoundNetHelper, NetConfig, NetHelperConfig};
 
 use super::test_guest::*;
 use super::*;
@@ -20,7 +20,7 @@ use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
 struct Rig {
     lan: UnixDatagram,
-    stop: kosm_bus_host::NetHelperStopHandle,
+    stop: guesthouse_bus_host::NetHelperStopHandle,
     helper: Option<JoinHandle<()>>,
     guest: Guest,
     _folder: tempfile::TempDir,

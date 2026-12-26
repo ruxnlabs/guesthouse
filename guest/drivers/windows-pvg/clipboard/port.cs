@@ -4,7 +4,8 @@
 // .NET Framework's async FileStream silently turns ERROR_BROKEN_PIPE (109) and
 // ERROR_NO_DATA (232) into success inside FileStreamAsyncResult.AsyncFSCallback.
 // Reading and writing with ReadFile/WriteFile/GetOverlappedResult directly keeps
-// the exact Win32 error code on kosmstream.sys 1.0.2.0, 1.0.3.0, and vioser.sys.
+// the exact Win32 error code on ghstream.sys, legacy kosmstream.sys (1.0.2.0
+// and 1.0.3.0) and vioser.sys.
 // Compiled together with guesthouse-clipboard.cs (C# 5 only).
 namespace Guesthouse
 {

@@ -36,6 +36,8 @@ pub use pages::PrivatePages;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::next_data_range;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::clone_unlinked;
 #[cfg(unix)]
 pub use unix::*;
 #[cfg(all(test, windows))]
@@ -51,9 +53,16 @@ pub use windows::{
 };
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Writes one diagnostic line to stderr and flushes it without panicking on a broken pipe (`EPIPE`).
+pub fn write_stderr_line(line: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(format!("{line}\n").as_bytes());
+    let _ = stderr.flush();
+}
 
 /// The system's number for an open file, socket, event or piece of shared memory: a descriptor on Unix, a
 /// handle on Windows.

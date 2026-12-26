@@ -169,15 +169,18 @@ pub(super) unsafe extern "C" fn targets(ctx: *mut c_void, visible: bool) {
     }
 }
 
-fn program(key: &str) -> Option<Request> {
-    if !control::program_key(key) {
-        return None;
+fn program_command(cmd: &str) -> Option<(Request, String)> {
+    let (key, args) = control::parse_launch_command(cmd)?;
+    match key.strip_prefix("menu:") {
+        Some(id) => Some((Request::Launch(Launch::App(id.to_owned())), args.to_owned())),
+        None => {
+            Some((Request::Launch(Launch::Path { path: key.into(), args: args.to_owned() }), String::new()))
+        }
     }
-    let launch = match key.strip_prefix("menu:") {
-        Some(id) => Launch::App(id.to_owned()),
-        None => Launch::Path { path: key.into(), args: String::new() },
-    };
-    Some(Request::Launch(launch))
+}
+
+fn program(key: &str) -> Option<Request> {
+    program_command(key).map(|(req, _)| req)
 }
 
 fn text_requests(payload: &str) -> Vec<Request> {
@@ -403,7 +406,7 @@ struct Session {
     socket: UnixStream,
     model: Model,
     explorers: HashSet<String>,
-    pending: Vec<Request>,
+    pending: Vec<(Request, String)>,
     room: Option<Instant>,
     percent: u32,
     scale: ScaleAsk,
@@ -417,16 +420,21 @@ struct Session {
     opened: layout::Opened,
     ending: Option<Instant>,
     launches: std::collections::HashSet<u64>,
-    catalog: HashMap<u64, String>,
+    catalog: HashMap<u64, (String, String)>,
 }
 
 impl Session {
+    #[cfg(test)]
     fn new(socket: UnixStream, req: Request) -> Self {
+        Self::new_with_args(socket, req, String::new())
+    }
+
+    fn new_with_args(socket: UnixStream, req: Request, args: String) -> Self {
         Self {
             socket,
             model: Model::new(),
             explorers: HashSet::new(),
-            pending: vec![req],
+            pending: vec![(req, args)],
             room: None,
             percent: 0,
             scale: ScaleAsk::default(),
@@ -444,14 +452,19 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn launch(&mut self, req: Request, paused: bool) -> std::io::Result<()> {
+        self.launch_with_args(req, String::new(), paused)
+    }
+
+    fn launch_with_args(&mut self, req: Request, args: String, paused: bool) -> std::io::Result<()> {
         if self.pending.len() + self.launches.len() + self.catalog.len() >= MAX_LAUNCHES {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         if !paused && self.model.session().is_some() && self.room.is_none() {
-            self.start_program(req)
+            self.start_program(req, args)
         } else {
-            self.pending.push(req);
+            self.pending.push((req, args));
             Ok(())
         }
     }
@@ -490,25 +503,30 @@ impl Session {
             return Ok(());
         }
         self.room = None;
-        for req in std::mem::take(&mut self.pending) {
-            self.start_program(req)?;
+        for (req, args) in std::mem::take(&mut self.pending) {
+            self.start_program(req, args)?;
         }
         Ok(())
     }
 
     // A saved shortcut (including the Dock menu) may outlive its Start menu entry.
     // Ask on this session, even on a cold boot. Never launch the target string.
-    fn start_program(&mut self, req: Request) -> std::io::Result<()> {
+    fn start_program(&mut self, req: Request, args: String) -> std::io::Result<()> {
         if let Request::Launch(Launch::App(id)) = req {
             self.ask(Request::Apps { icons: false })?;
-            self.catalog.insert(self.number, id);
+            self.catalog.insert(self.number, (id, args));
             Ok(())
         } else {
             self.ask(req)
         }
     }
 
-    fn launch_from_catalog(&mut self, id: &str, a: cells::Answer) -> std::io::Result<Option<&'static str>> {
+    fn launch_from_catalog(
+        &mut self,
+        id: &str,
+        args: String,
+        a: cells::Answer,
+    ) -> std::io::Result<Option<&'static str>> {
         let Some(apps) = a.apps.filter(|apps| a.ok && apps.len() <= 2048) else {
             return Ok(Some("Windows could not read the Start menu. Try opening the program again."));
         };
@@ -520,7 +538,11 @@ impl Session {
                 "This program is no longer in the Windows Start menu. Remove its shortcut in Osmose.",
             ));
         };
-        self.ask(Request::Launch(Launch::App(app.id)))?;
+        if !args.is_empty() && !control::packaged_id(&app.id) && !app.target.is_empty() {
+            self.ask(Request::Launch(Launch::Path { path: app.target, args }))?;
+        } else {
+            self.ask(Request::Launch(Launch::App(app.id)))?;
+        }
         Ok(None)
     }
 
@@ -608,11 +630,11 @@ impl Session {
                     if let cells::Change::Added(cell) = change
                         && !cell.popup
                     {
-                        self.ask(Request::Icon { id: cell.id, size: 64 })?;
+                        self.ask(Request::Icon { id: cell.id, size: 256 })?;
                     }
                 }
                 for id in reidentified {
-                    self.ask(Request::Icon { id, size: 64 })?;
+                    self.ask(Request::Icon { id, size: 256 })?;
                 }
             }
             GuestMessage::Desktop(kind) => {
@@ -636,14 +658,14 @@ impl Session {
                     }
                     return Ok(());
                 }
-                if let Some(id) = self.catalog.remove(&a.re) {
-                    if let Some(error) = self.launch_from_catalog(&id, a)?
+                if let Some((id, args)) = self.catalog.remove(&a.re) {
+                    if let Some(error) = self.launch_from_catalog(&id, args, a)?
                         && self.errors.allow(Instant::now())
                     {
                         update(s, json!({"error":error}));
                     }
                 } else if let Some((id, pid)) = self.icons.take(a.re, &self.model) {
-                    if let Some(icon) = a.icon.filter(|i| a.ok && i.len() < 128 * 1024) {
+                    if let Some(icon) = a.icon.filter(|i| a.ok && i.len() < control::MAX_ICON_BASE64) {
                         if let (Some(cell), Some(launch)) = (self.model.get(&id), &s.machine.launch) {
                             static SLOT: std::sync::atomic::AtomicUsize =
                                 std::sync::atomic::AtomicUsize::new(0);
@@ -764,7 +786,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     }
                 }
                 Some(Event::Command(key)) if folder.join("app-windows").is_file() => {
-                    let Some(req) = program(&key) else { return Ok(()) };
+                    let Some((req, args)) = program_command(&key) else { return Ok(()) };
                     rest_link.opening(&s, paused);
                     paused = s.status.lock().unwrap().state == "paused";
                     if let Some(sess) = &mut session {
@@ -773,7 +795,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                             // The controller starts a new session after the old one exits.
                             reopen = Some(key);
                         } else {
-                            sess.launch(req, paused)?;
+                            sess.launch_with_args(req, args, paused)?;
                             update(&s, json!({"activate":true}));
                         }
                     } else {
@@ -781,7 +803,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
                         epoch += 1;
                         reader(socket.try_clone()?, epoch, tx.clone());
-                        session = Some(Session::new(socket, req));
+                        session = Some(Session::new_with_args(socket, req, args));
                         let _ = std::fs::write(&active, b"");
                         s.use_metal.store(true, Ordering::Release);
                         s.apps.store(true, Ordering::Release);

@@ -10,7 +10,7 @@
 //! - Gateway IPv6: `fe80::2` / `fd00:10:0:2::2` (SLAAC RA `fd00:10:0:2::/64`, NDP, ICMPv6)
 //! - DNS IPv6: `fd00:10:0:2::3` (RDNSS + wire-validated UDP DNS proxy)
 //! - `guestfwd` TCP -> host Unix domain socket (verified via `getpeereid()`, bounded under `NatBudget`)
-//! - Shared `kosm_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
+//! - Shared `guesthouse_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
 //!   link-local, multicast/broadcast, IPv6 transition prefixes, and host interface IPs
 //!   when `host_loopback = false`.
 //!
@@ -45,9 +45,9 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use kosm_bus_host::net::{FramePush, NetHelperFrameBridge, egress};
+use guesthouse_bus_host::net::{FramePush, NetHelperFrameBridge, egress};
 #[cfg(target_os = "macos")]
-pub use kosm_bus_host::{NetGuestFwd, NetHostFwd};
+pub use guesthouse_bus_host::{NetGuestFwd, NetHostFwd};
 #[cfg(target_os = "macos")]
 use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv6Address};
 #[cfg(target_os = "macos")]
@@ -96,7 +96,7 @@ pub const SUBNET_MASK: Ipv4Address = Ipv4Address::new(255, 255, 255, 0);
 pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
 pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`), unified with Kosm-Net.
+/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`), unified with Guesthouse-Net.
 #[cfg(target_os = "macos")]
 pub const GATEWAY_IPV6_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 #[cfg(target_os = "macos")]
@@ -743,6 +743,9 @@ fn net_worker_main(
                 break;
             };
             let written = write_rx_chain(&mem, &chain.descs, &frame);
+            if written == 0 {
+                stack.phy.tx_to_guest.record_drop();
+            }
             stack.recycle_tx_frame(frame);
             rx_q.push_used_no_notify(&mem, chain.head, written);
             rx_count += 1;
@@ -776,9 +779,26 @@ fn net_worker_main(
 #[cfg(target_os = "macos")]
 fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 {
     let hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    // Without MRG_RXBUF a single chain must hold the full header and frame.
+    // Validate the spans we will use before modifying any guest buffer.
+    let total = hdr.len() + frame.len();
+    let mut remaining = total;
+    for d in descs.iter().filter(|d| d.write && d.len != 0) {
+        let n = remaining.min(d.len as usize);
+        if mem.checked_offset(d.addr, n).is_none() {
+            return 0;
+        }
+        remaining -= n;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining != 0 {
+        return 0;
+    }
+
     let mut hdr_off = 0usize;
     let mut frame_off = 0usize;
-    let mut total_written = 0usize;
 
     for d in descs {
         if !d.write || d.len == 0 {
@@ -790,30 +810,28 @@ fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 
         if hdr_off < hdr.len() {
             let n = (hdr.len() - hdr_off).min(cap);
             if mem.write_bytes(d.addr, &hdr[hdr_off..hdr_off + n]).is_none() {
-                break;
+                return 0;
             }
             hdr_off += n;
             desc_off += n;
-            total_written += n;
         }
 
         if desc_off < cap && frame_off < frame.len() {
             let n = (frame.len() - frame_off).min(cap - desc_off);
             let Some(dst_addr) = d.addr.checked_add(desc_off as u64) else {
-                break;
+                return 0;
             };
             if mem.write_bytes(dst_addr, &frame[frame_off..frame_off + n]).is_none() {
-                break;
+                return 0;
             }
             frame_off += n;
-            total_written += n;
         }
 
         if frame_off >= frame.len() && hdr_off >= hdr.len() {
-            break;
+            return total as u32;
         }
     }
-    total_written as u32
+    0
 }
 
 #[cfg(all(test, target_os = "macos"))]

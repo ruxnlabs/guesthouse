@@ -404,6 +404,11 @@ pub enum Ending {
     RunsOn,
 }
 
+/// Inline helper to read a little-endian dword from `as_chunks::<4>()` output.
+fn dword_at(chunks: &[[u8; 4]], index: usize) -> u32 {
+    u32::from_le_bytes(chunks[index])
+}
+
 /// Reads the end of a batch from its last bytes. `tail` is as much of the batch's end as the
 /// caller could read, and a few dwords are enough. Bytes that aren't whole dwords run on.
 pub fn ending(tail: &[u8]) -> Ending {
@@ -411,43 +416,61 @@ pub fn ending(tail: &[u8]) -> Ending {
     if chunks.is_empty() || !rest.is_empty() {
         return Ending::RunsOn;
     }
-    let dwords: Vec<u32> = chunks.iter().map(|bytes| u32::from_le_bytes(*bytes)).collect();
-    let padding_from = |at: usize| dwords[at..].iter().all(|&dword| is(dword, NOOP));
+    let padding_from = |at: usize| chunks[at..].iter().all(|bytes| is(u32::from_le_bytes(*bytes), NOOP));
     // A chain's address can read as padding, so the chain is looked for before the padding is
     // skipped: a start instruction, its two address dwords, and nothing but padding after (or a
     // trailing copy of the two-dword target address emitted at the end of some OpenGL batches).
-    let chain = (0..dwords.len().saturating_sub(BATCH_START_DWORDS - 1)).rev().find(|&at| {
-        is(dwords[at], BATCH_START)
+    let chain = (0..chunks.len().saturating_sub(BATCH_START_DWORDS - 1)).rev().find(|&at| {
+        is(dword_at(chunks, at), BATCH_START)
             && (padding_from(at + BATCH_START_DWORDS)
-                || dwords[at + BATCH_START_DWORDS..] == dwords[at + 1..at + BATCH_START_DWORDS])
+                || chunks[at + BATCH_START_DWORDS..] == chunks[at + 1..at + BATCH_START_DWORDS])
     });
     if let Some(at) = chain {
-        return Ending::Chains(u64::from(dwords[at + 2]) << 32 | u64::from(dwords[at + 1]));
+        return Ending::Chains(
+            u64::from(dword_at(chunks, at + 2)) << 32 | u64::from(dword_at(chunks, at + 1)),
+        );
     }
-    let last = dwords.iter().rposition(|&dword| !is(dword, NOOP));
+    let last = chunks.iter().rposition(|bytes| !is(u32::from_le_bytes(*bytes), NOOP));
     // An end instruction ends the batch, unless it sits where a wait would keep its data or its
     // address: those two dwords can hold anything, and the dwords after them can't hold this.
     if let Some(last) = last
-        && dwords[last] == BATCH_END
+        && dword_at(chunks, last) == BATCH_END
     {
         let in_a_wait = WAIT_OPERANDS_THAT_CAN_BE_ANYTHING
             .into_iter()
-            .any(|back| last.checked_sub(back).is_some_and(|at| is_wait(dwords[at])));
+            .any(|back| last.checked_sub(back).is_some_and(|at| is_wait(dword_at(chunks, at))));
         if !in_a_wait {
             return Ending::Ends;
         }
     }
     // A wait with nothing but padding after its five dwords: a ring, parked.
-    let parks = dwords.len().checked_sub(SEMAPHORE_WAIT_DWORDS).is_some_and(|last_start| {
-        (0..=last_start).rev().any(|at| is_wait(dwords[at]) && padding_from(at + SEMAPHORE_WAIT_DWORDS))
+    let parks = chunks.len().checked_sub(SEMAPHORE_WAIT_DWORDS).is_some_and(|last_start| {
+        (0..=last_start)
+            .rev()
+            .any(|at| is_wait(dword_at(chunks, at)) && padding_from(at + SEMAPHORE_WAIT_DWORDS))
     });
     if parks {
         return Ending::Parks;
     }
     match last {
-        Some(last) if is(dwords[last], BATCH_END) => Ending::Ends,
+        Some(last) if is(dword_at(chunks, last), BATCH_END) => Ending::Ends,
         _ => Ending::RunsOn,
     }
+}
+
+/// Whether a truncated tail ending in `MI_BATCH_BUFFER_END` needs more bytes before it so a
+/// `MI_SEMAPHORE_WAIT` header cannot be missed just across the slice boundary.
+pub fn end_needs_left_context(tail: &[u8]) -> bool {
+    let (chunks, rest) = tail.as_chunks::<4>();
+    if chunks.is_empty() || !rest.is_empty() {
+        return false;
+    }
+    let last = chunks.iter().rposition(|bytes| !is(u32::from_le_bytes(*bytes), NOOP));
+    matches!(
+        last,
+        Some(index)
+            if is(dword_at(chunks, index), BATCH_END) && index < WAIT_OPERANDS_THAT_CAN_BE_ANYTHING.len()
+    )
 }
 
 /// [`ending`] for a batch whose read tail starts at `tail_address`, which also knows one more shape
@@ -460,22 +483,24 @@ pub fn ending_at(tail: &[u8], tail_address: u64) -> Ending {
     if found != Ending::RunsOn || !tail.len().is_multiple_of(4) {
         return found;
     }
-    let dwords: Vec<u32> = tail.as_chunks::<4>().0.iter().map(|bytes| u32::from_le_bytes(*bytes)).collect();
+    let (chunks, _) = tail.as_chunks::<4>();
     let filler = |dword: u32| is(dword, NOOP) || is(dword, ARB_CHECK);
-    let Some(chain) = (0..dwords.len().saturating_sub(BATCH_START_DWORDS - 1))
+    let Some(chain) = (0..chunks.len().saturating_sub(BATCH_START_DWORDS - 1))
         .rev()
-        .find(|&at| is(dwords[at], BATCH_START))
+        .find(|&at| is(dword_at(chunks, at), BATCH_START))
     else {
         return found;
     };
-    let target = u64::from(dwords[chain + 2]) << 32 | u64::from(dwords[chain + 1]);
+    let target = u64::from(dword_at(chunks, chain + 2)) << 32 | u64::from(dword_at(chunks, chain + 1));
     let after_chain = tail_address + 4 * (chain + BATCH_START_DWORDS) as u64;
-    let end = tail_address + 4 * dwords.len() as u64;
+    let end = tail_address + 4 * chunks.len() as u64;
     let into_own_tail = (after_chain..end).contains(&target) && target.is_multiple_of(4);
-    let rest_is_filler = dwords[chain + BATCH_START_DWORDS..].iter().all(|&dword| filler(dword));
+    let rest_is_filler =
+        chunks[chain + BATCH_START_DWORDS..].iter().all(|bytes| filler(u32::from_le_bytes(*bytes)));
     let waits_first = chain >= SEMAPHORE_WAIT_DWORDS
         && (0..=chain - SEMAPHORE_WAIT_DWORDS).rev().any(|at| {
-            is_wait(dwords[at]) && chain - (at + SEMAPHORE_WAIT_DWORDS) <= MOST_BETWEEN_WAIT_AND_CHAIN
+            is_wait(dword_at(chunks, at))
+                && chain - (at + SEMAPHORE_WAIT_DWORDS) <= MOST_BETWEEN_WAIT_AND_CHAIN
         });
     if into_own_tail && rest_is_filler && waits_first { Ending::Parks } else { found }
 }
@@ -493,6 +518,10 @@ fn is_wait(dword: u32) -> bool {
     const LENGTH_MASK: u32 = 0xFF;
     is(dword, SEMAPHORE_WAIT) && dword & LENGTH_MASK == SEMAPHORE_WAIT_HEADER & LENGTH_MASK
 }
+
+/// How many bytes of a batch's end are checked on the stack first, since ordinary batches end in
+/// their last few dwords, before falling back to [`ENDING_BYTES`].
+pub const FAST_ENDING_BYTES: usize = 64;
 
 /// How many bytes of a batch's end [`ending`] wants: room for a chain and some padding after it.
 pub const ENDING_BYTES: usize = 4096;
@@ -799,5 +828,18 @@ mod tests {
         assert_eq!(ending(&tail(&[0x6500_0000])), Ending::RunsOn);
         // A chain cut short: the start instruction with only one dword after it.
         assert_eq!(ending(&tail(&[BATCH_START_HEADER, 0x1000])), Ending::RunsOn);
+    }
+
+    #[test]
+    fn end_near_slice_start_needs_left_context() {
+        const BATCH_END_LIKE: u32 = BATCH_END | 0x1040;
+        assert!(end_needs_left_context(&tail(&[BATCH_END, NOOP, NOOP])));
+        assert!(end_needs_left_context(&tail(&[0x1234, BATCH_END, NOOP])));
+        assert!(!end_needs_left_context(&tail(&[0x1234, 0x5678, BATCH_END, NOOP])));
+        assert!(end_needs_left_context(&tail(&[BATCH_END_LIKE, NOOP, NOOP])));
+        assert!(end_needs_left_context(&tail(&[0x1234, BATCH_END_LIKE, NOOP])));
+        assert!(!end_needs_left_context(&tail(&[0x1234, 0x5678, BATCH_END_LIKE, NOOP])));
+        assert!(!end_needs_left_context(&tail(&[NOOP, NOOP])));
+        assert!(!end_needs_left_context(&[0, 0, 0, 5, 0]));
     }
 }

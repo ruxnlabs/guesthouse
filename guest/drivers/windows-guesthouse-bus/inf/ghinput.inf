@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; ghinput.inf: installs ghinput.sys (VHF virtual HID keyboard, relative
+; mouse, and absolute digitizer/tablet) on child PDO GHBUS\INPUT.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ruxn%
+CatalogFile = ghbus.cat
+DriverVer   = 12/25/2026,1.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ghinput.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64.10.0...16299
+
+[ruxn.NTarm64.10.0...16299]
+%GhInputDesc% = GhInput_Install, GHBUS\INPUT
+
+[GhInput_Install.NT]
+CopyFiles = GhInput_CopyFiles
+
+[GhInput_CopyFiles]
+ghinput.sys
+
+[GhInput_Install.NT.HW]
+AddReg = GhInput_VhfLowerFilter
+
+[GhInput_VhfLowerFilter]
+HKR,, "LowerFilters", 0x00010008, "vhf"
+
+[GhInput_Install.NT.Services]
+AddService = ghinput, 0x00000002, GhInput_Service
+
+[GhInput_Service]
+DisplayName   = %GhInputDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ghinput.sys
+
+[GhInput_Install.NT.Wdf]
+KmdfService = ghinput, GhInput_WdfSect
+
+[GhInput_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ruxn        = "ruxn"
+GhInputDesc = "Guesthouse-Bus Virtual HID Input Controller"
+DiskName    = "Guesthouse-Bus Driver Disk"

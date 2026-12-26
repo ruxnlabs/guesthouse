@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::usb::proto::MAX_USB_TRANSFER_PAYLOAD_BYTES;
-use kosm_bus_host::{UsbControlReply, UsbEvent, UsbHelperClient, UsbTransferReply};
+use guesthouse_bus_host::usb::proto::MAX_USB_TRANSFER_PAYLOAD_BYTES;
+use guesthouse_bus_host::{UsbControlReply, UsbEvent, UsbHelperClient, UsbTransferReply};
 
 use super::device::{REQ_SET_ADDRESS, TransferResult};
 use super::regs::{EP_STATE_RUNNING, MAX_RING_STEPS, USBSTS_HCH, dci_to_ep_addr};
@@ -29,8 +29,10 @@ pub struct AttachedUsbInfo {
     pub port_id: u8,
 }
 
-/// Whether the helper has events, and says when a device is unplugged.
-pub(super) const HELPER_TELLS: bool = cfg!(target_os = "linux");
+/// Whether the helper has events, and says when a device is unplugged or an async transfer finishes.
+pub(super) const HELPER_TELLS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+/// Whether NAK retries use macOS adaptive Interrupt-IN backoff (IOKit ReadPipeTO returns periodic NAKs).
+const ADAPTIVE_NAK_BACKOFF: bool = cfg!(target_os = "macos");
 /// It ends at once for anything the guest or the helper has.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 /// With helpers in turn, how long the events of the others wait.
@@ -101,6 +103,27 @@ impl Drop for UsbPassthroughDevice {
 struct Pending {
     td: Transfer,
     remaining: usize,
+    // There is only one TD per endpoint. Its retry history dies with it on
+    // completion, cancellation, reset or detach, even if the slot is reused.
+    interrupt_delay: Duration,
+}
+
+impl Pending {
+    fn nak_delay(&mut self, ep_type: u8, doorbell_pending: bool) -> Duration {
+        if ep_type != EP_INTERRUPT_IN {
+            return RETRY_DELAY;
+        }
+        // A doorbell during the RPC gets the same immediate retry as one
+        // during the wait. Keep the first polls short for bursts of input and
+        // cap the idle sleep at 20 ms so short HID taps are not missed while
+        // cutting idle wakeups well below the old 100/s rate.
+        self.interrupt_delay = if doorbell_pending {
+            Duration::ZERO
+        } else {
+            (self.interrupt_delay * 2).clamp(Duration::from_millis(2), Duration::from_millis(20))
+        };
+        self.interrupt_delay
+    }
 }
 
 /// A transfer that is open at the helper.
@@ -108,6 +131,7 @@ struct Open {
     client: Arc<UsbHelperClient>,
     handle: u32,
     job: Pending,
+    doorbell_pending: bool,
 }
 
 impl Open {
@@ -174,6 +198,7 @@ const MAX_BUFFERED_BYTES: usize = 4 * MAX_USB_TRANSFER_PAYLOAD_BYTES;
 /// that stops endpoints and never goes on with them comes near it.
 const MAX_ANSWER_BYTES: usize = 16 * MAX_USB_TRANSFER_PAYLOAD_BYTES;
 const RETRY_DELAY: Duration = Duration::from_millis(10);
+const EP_INTERRUPT_IN: u8 = 7; // xHCI endpoint context, EP Type
 
 #[derive(Default)]
 pub(super) struct PassthroughWorker {
@@ -321,12 +346,12 @@ impl PassthroughWorker {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn open_transfers(&self) -> impl Iterator<Item = &Transfer> {
         self.open.iter().map(|open| &open.job.td)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn kept_reads(&self) -> usize {
         self.kept.len()
     }
@@ -373,17 +398,34 @@ impl PassthroughWorker {
         }
         if let Some(open) = self.open.iter_mut().find(|open| open.endpoint() == (slot_i, dci)) {
             open.job.remaining = MAX_RING_STEPS;
+            open.doorbell_pending = true;
             return true;
         }
         if let Some(p) = self.queue.iter_mut().find(|p| p.endpoint == (slot_i, dci)) {
             if let Some(job) = &mut p.transfer {
                 job.remaining = MAX_RING_STEPS;
+                job.interrupt_delay = Duration::ZERO;
             }
             p.ready = Instant::now();
             self.wake();
             return true;
         }
         false
+    }
+
+    // A control request can change what the device reports on any of its
+    // interrupt endpoints. The worker is already awake to finish the request.
+    fn control_finished(&mut self, slot_i: usize) {
+        let now = Instant::now();
+        for p in &mut self.queue {
+            if p.endpoint.0 == slot_i
+                && let Some(job) = &mut p.transfer
+                && !job.interrupt_delay.is_zero()
+            {
+                job.interrupt_delay = Duration::ZERO;
+                p.ready = now;
+            }
+        }
     }
 
     pub(super) fn resume_drain(&mut self, slot_i: usize, dci: usize) {
@@ -425,7 +467,7 @@ impl PassthroughWorker {
         {
             return Some(td);
         }
-        self.schedule(Pending { td, remaining }, Instant::now());
+        self.schedule(Pending { td, remaining, interrupt_delay: Duration::ZERO }, Instant::now());
         None
     }
 }
@@ -632,7 +674,7 @@ fn submitted(
             }
             // The helper has its own copy.
             job.td.data_out = Vec::new();
-            st.worker.open.push(Open { client, handle, job });
+            st.worker.open.push(Open { client, handle, job, doorbell_pending: active.doorbell_pending });
             false
         }
     }
@@ -659,6 +701,9 @@ pub(super) fn tell(
             });
             let Some(at) = found else {
                 // The guest took it back while the event was on its way.
+                if reply == UsbTransferReply::Nak {
+                    return false;
+                }
                 let stopped = st.worker.cancelled.iter_mut().find(|cancelled| {
                     cancelled.keep
                         && cancelled.handle == handle
@@ -670,8 +715,21 @@ pub(super) fn tell(
                 }
                 return false;
             };
-            let job = st.worker.open.swap_remove(at).job;
-            finish(st, core, job, ended(reply))
+            let mut open = st.worker.open.swap_remove(at);
+            let (slot_i, dci) = (open.job.td.slot_i, open.job.td.dci);
+            if reply == UsbTransferReply::Nak && ep_addr & 0x80 != 0 && takes_transfers(st, slot_i, dci) {
+                let delay = if ADAPTIVE_NAK_BACKOFF {
+                    open.job.nak_delay(st.slots[slot_i].eps[dci].ep_type, open.doorbell_pending)
+                } else {
+                    RETRY_DELAY
+                };
+                st.worker.schedule(open.job, Instant::now() + delay);
+                return false;
+            }
+            if ADAPTIVE_NAK_BACKOFF && ep_addr == 0 {
+                st.worker.control_finished(slot_i);
+            }
+            finish(st, core, open.job, ended(reply))
         }
         Err(e) => {
             if !st.worker.stopping {
@@ -721,8 +779,16 @@ fn complete(
         job.remaining = MAX_RING_STEPS;
     }
     if result == TransferResult::Nak && takes_transfers(st, slot_i, dci) {
-        st.worker.schedule(job, Instant::now() + RETRY_DELAY);
+        let delay = if ADAPTIVE_NAK_BACKOFF {
+            job.nak_delay(st.slots[slot_i].eps[dci].ep_type, active.doorbell_pending)
+        } else {
+            RETRY_DELAY
+        };
+        st.worker.schedule(job, Instant::now() + delay);
         return false;
+    }
+    if ADAPTIVE_NAK_BACKOFF && job.td.setup().is_some() {
+        st.worker.control_finished(slot_i);
     }
     finish(st, core, job, result)
 }
@@ -748,6 +814,65 @@ fn finish(st: &mut XhciState, core: &XhciCore, job: Pending, result: TransferRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_read(slot_i: usize) -> Pending {
+        let mut job =
+            Pending { td: Transfer::read_of(slot_i, 3, 8), remaining: 1, interrupt_delay: Duration::ZERO };
+        for ms in [2, 4, 8, 16, 20] {
+            assert_eq!(job.nak_delay(EP_INTERRUPT_IN, false), Duration::from_millis(ms));
+        }
+        job
+    }
+
+    #[test]
+    fn an_idle_interrupt_read_polls_at_most_fifty_times_a_second_until_a_doorbell() {
+        let mut job = idle_read(0);
+        for _ in 0..1000 {
+            assert_eq!(job.nak_delay(EP_INTERRUPT_IN, false), Duration::from_millis(20));
+        }
+        // A doorbell raced the helper's NAK.
+        assert_eq!(job.nak_delay(EP_INTERRUPT_IN, true), Duration::ZERO);
+        assert_eq!(job.nak_delay(EP_INTERRUPT_IN, false), Duration::from_millis(2));
+
+        let mut worker = PassthroughWorker::default();
+        let later = Instant::now() + Duration::from_secs(1);
+        worker.schedule(idle_read(0), later);
+        worker.schedule(idle_read(1), later);
+        assert!(worker.already_pending(0, 3));
+        assert_eq!(worker.queue.len(), 2);
+        let mut first = worker.queue.pop_front().unwrap();
+        assert!(first.ready <= Instant::now());
+        let job = first.transfer.as_mut().unwrap();
+        assert_eq!(job.remaining, MAX_RING_STEPS);
+        assert_eq!(job.nak_delay(EP_INTERRUPT_IN, false), Duration::from_millis(2));
+        assert_eq!(worker.queue[0].ready, later);
+        worker.control_finished(1);
+        assert!(worker.queue[0].ready <= Instant::now());
+        assert!(worker.queue[0].transfer.as_ref().unwrap().interrupt_delay.is_zero());
+    }
+
+    #[test]
+    fn cancelled_or_reset_reads_leave_no_deadline_or_backoff_for_the_next_transfer() {
+        let mut st = XhciState::new(None, None, None, false, false);
+        for cancel in [0, 1, 2] {
+            st.worker.schedule(idle_read(0), Instant::now() + Duration::from_millis(50));
+            match cancel {
+                0 => st.cancel_endpoints(0, 1 << 3),
+                1 => st.cancel_slot(0), // detach invalidates the slot before reusing the port
+                _ => st.hard_reset(),
+            }
+            assert!(st.worker.queue.is_empty());
+            assert!(next_wait(&mut st, None).is_none());
+            assert!(st.worker.queue(Transfer::read_of(0, 3, 8), 1).is_none());
+            let scheduled = st.worker.queue.pop_front().unwrap();
+            assert!(scheduled.ready <= Instant::now());
+            let mut job = scheduled.transfer.unwrap();
+            for _ in 0..10 {
+                assert_eq!(job.nak_delay(6, false), RETRY_DELAY); // bulk IN
+            }
+            assert_eq!(job.nak_delay(EP_INTERRUPT_IN, false), Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn answers_the_guest_stopped_are_all_kept_and_no_device_is_asked_for_more_than_fits() {

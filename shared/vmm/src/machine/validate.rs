@@ -99,18 +99,6 @@ impl MachineConfig {
                 );
             }
         }
-        #[cfg(not(any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(windows, target_arch = "x86_64")
-        )))]
-        {
-            if self.code_path.as_os_str().is_empty() {
-                return Err("--code <edk2-aarch64-code.fd> is required".to_string());
-            }
-            if self.vars_path.as_os_str().is_empty() {
-                return Err("--vars <vars.fd> is required".to_string());
-            }
-        }
         if self.nested {
             if !cfg!(any(
                 all(windows, target_arch = "x86_64"),
@@ -398,7 +386,7 @@ impl MachineConfig {
                 ("--net-restrict 1", self.net_restrict),
                 ("--net-host-loopback 1", self.net_host_loopback),
                 ("--no-net 1", self.no_net),
-                ("--kosm-bus containing 'net'", self.kosm_net_active()),
+                ("--guesthouse-bus containing 'net'", self.bus_net_active()),
             ];
             if let Some((option, _)) = told.iter().find(|(_, there)| *there) {
                 return Err(format!("--net-helper-handles conflicts with {option}"));
@@ -439,8 +427,8 @@ impl MachineConfig {
                 return Err("--video hyperv requires --frame-sock <path>, where its picture goes".to_string());
             }
         }
-        if self.no_net && self.kosm_net_active() {
-            return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
+        if self.no_net && self.bus_net_active() {
+            return Err("--no-net 1 conflicts with --guesthouse-bus containing 'net'".to_string());
         }
         for (idx, disk) in self.disks.iter().enumerate() {
             if let Some(handed) = disk.handed {
@@ -557,6 +545,19 @@ impl MachineConfig {
                 return Err("--usb-helper-sock requires xHCI (cannot be combined with --xhci 0)".to_string());
             }
         }
+        // Only now, so that an option this host doesn't have is what gets named.
+        #[cfg(not(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(windows, target_arch = "x86_64")
+        )))]
+        {
+            if self.code_path.as_os_str().is_empty() {
+                return Err("--code <edk2-aarch64-code.fd> is required".to_string());
+            }
+            if self.vars_path.as_os_str().is_empty() {
+                return Err("--vars <vars.fd> is required".to_string());
+            }
+        }
         let _ = PciSlotPlan::from_config(self)?;
         if self.disk_queues == 0 || self.disk_queues > 8 {
             return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
@@ -577,17 +578,15 @@ impl MachineConfig {
                 return Err("--pvg-hostmem-mb requires --pvg-kosm-only 1".to_string());
             }
         }
-        if let Some(ref spec) = self.kosm_bus {
+        if let Some(ref spec) = self.guesthouse_bus {
             if self.run_dir.as_os_str().is_empty() {
-                return Err("--kosm-bus requires --run-dir <path>".to_string());
+                return Err("--guesthouse-bus requires --run-dir <path>".to_string());
             }
-            let mask = crate::pci::parse_kosm_bus_services(spec)?;
-            if (mask & KOSM_BUS_HOST_SVC_FS) != 0
-                && self.fs_path.is_none()
-                && self.fs_supervisor_sock.is_none()
+            let mask = crate::pci::parse_guesthouse_bus_services(spec)?;
+            if (mask & GH_BUS_HOST_SVC_FS) != 0 && self.fs_path.is_none() && self.fs_supervisor_sock.is_none()
             {
                 return Err(
-                    "--kosm-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
+                    "--guesthouse-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
                         .to_string(),
                 );
             }

@@ -1,18 +1,53 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VMM process spawning, startup readiness polling, and child exit watching.
 
-use super::{Agent, PID_FILE, POLL, StartAsk, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
+use super::{Agent, PID_FILE, POLL, StartAsk, alpine, bus_helpers, ending, kali, lock, vdec, webdav};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::snapshots::Denied;
 use crate::state::{Event, Status};
 use crate::store;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
+
+struct VmmSpawn<'a> {
+    binary: &'a Path,
+    tpm_enabled: bool,
+}
+
+/// Read each override once. An explicit service list, even an empty one, disables
+/// automatic additions for sound and shared folders.
+fn bus_for_launch(
+    kind: &str,
+    virtio_fs: bool,
+    sound: bool,
+    signed: bool,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> (bool, launch::BusServices) {
+    let read = |name, legacy| {
+        if signed { None } else { env(name).or_else(|| env(legacy)) }
+    };
+    let enabled = read(launch::BUS_ENV, launch::LEGACY_KOSM_BUS_ENV);
+    if !crate::vmm::native::guesthouse_bus_for(kind, enabled.as_deref().and_then(OsStr::to_str)) {
+        return (
+            false,
+            launch::BusServices { input: false, stream: false, fs: false, net: false, audio: false },
+        );
+    }
+    let requested = read(launch::BUS_SERVICES_ENV, launch::LEGACY_KOSM_BUS_SERVICES_ENV);
+    let mut services = launch::bus_services(requested.as_deref().and_then(OsStr::to_str));
+    if requested.is_none() {
+        services.fs = virtio_fs;
+        services.audio = sound;
+    }
+    services.fs &= kind == launch::LINUX;
+    (true, services)
+}
 
 impl Agent {
     /// Checks what starting needs, and starts it. The graphics process is started first, and a
@@ -32,31 +67,35 @@ impl Agent {
             return Err(problem.into());
         }
         let qemu_opt = self.start_qemu(qemu);
+        // Prefer an existing native graphics helper as the sibling hint so unsigned CLI launches
+        // discover CLI-adjacent `guesthouse-vmm`/`guesthouse-fsd` without QEMU, and ignore stale
+        // non-existent legacy paths so `/Applications/Guesthouse.app` fallback is not suppressed.
+        let sibling_hint = pvg_host
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.shared.config.pvg_host.clone())
+            .or_else(|| qemu_opt.clone())
+            .filter(|path| path.exists());
         let native_bin = self.shared.config.native_vmm.clone().or_else(|| {
-            crate::vmm::find_native_vmm_binary_for(qemu_opt.as_deref(), self.shared.config.signed)
+            crate::vmm::find_native_vmm_binary_for(sibling_hint.as_deref(), self.shared.config.signed)
         });
-        let mut routing = crate::vmm::VmmRoutingContext::from_machine_launch(
+        let routing = crate::vmm::VmmRoutingContext::for_machine(
             machine,
-            launch,
             crate::vmm::NativeBackend::is_available(native_bin.as_deref()),
-            false,
         );
-        if launch.kind == crate::launch::LINUX || launch.kind == crate::launch::WINDOWS {
-            routing.kosm_bus_disabled = !crate::vmm::native::kosm_bus_for(&launch.kind);
-        }
-        routing.require_confinement = machine.require_confinement;
-        let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing)?;
+        crate::vmm::resolve_vmm_decision(launch.vmm, &routing)?;
 
         let vmm_bin =
             native_bin.ok_or("guesthouse-vmm was requested, but the native VMM backend is not available.")?;
-        let tpm_builtin = crate::vmm::native::tpm_builtin_from_env();
-        if launch.tpm_socket.is_some() && !tpm_builtin {
+        let tpm_enabled = launch.tpm_socket.is_some() || launch.tpm_state.is_some();
+        let tpm_builtin = tpm_enabled && crate::vmm::native::tpm_builtin_from_env();
+        if tpm_enabled && !tpm_builtin {
             super::tpm::preflight(Some(&vmm_bin), self.shared.config.signed)?;
         }
         let resolved_fsd = self.resolve_shared_folder_native(
             machine,
             &vmm_bin,
-            qemu_opt.as_deref(),
+            sibling_hint.as_deref(),
             ask.share_program,
             launch,
         )?;
@@ -71,59 +110,38 @@ impl Agent {
             eprintln!("{line}");
         }
         let hostmem_mb = budget.hostmem_bar2_mb;
-        let kosm_bus = crate::vmm::native::kosm_bus_for(&launch.kind);
-        let mut kosm_bus_services = if kosm_bus {
-            let mut svc = launch::kosm_bus_services();
-            if launch.kind != launch::LINUX {
-                svc.fs = false;
-            }
-            svc
-        } else {
-            launch::KosmBusServices { input: false, stream: false, fs: false, net: false, audio: false }
-        };
-        if kosm_bus
-            && launch.kind == launch::LINUX
-            && crate::environment::development(launch::KOSM_BUS_SERVICES_ENV).is_none()
-            && matches!(
-                &launch.shared_folder,
-                Some(launch::SharedFolder { way: launch::ShareWay::VirtioFs { .. }, .. })
-            )
-        {
-            kosm_bus_services.fs = true;
-        }
-        if kosm_bus
-            && (launch.kind == launch::LINUX || launch.kind == launch::WINDOWS)
-            && sound
-            && crate::environment::development(launch::KOSM_BUS_SERVICES_ENV).is_none()
-        {
-            kosm_bus_services.audio = true;
-        }
-        if matches!(
+        let virtio_fs = matches!(
             &launch.shared_folder,
             Some(launch::SharedFolder { way: launch::ShareWay::VirtioFs { .. }, .. })
-        ) && !(kosm_bus && kosm_bus_services.fs)
-        {
+        );
+        let (guesthouse_bus, bus_services) = bus_for_launch(
+            &launch.kind,
+            virtio_fs,
+            sound,
+            self.shared.config.signed,
+            crate::environment::development,
+        );
+        if virtio_fs && !bus_services.fs {
             return Err(
-                "VirtIO-FS on guesthouse-vmm requires Kosm-Bus with the fs service enabled (unset GUESTHOUSE_KOSM_BUS=0)."
+                "VirtIO-FS on guesthouse-vmm requires Guesthouse-Bus with the fs service enabled (unset GUESTHOUSE_BUS=0)."
                     .into(),
             );
         }
-        let kosm_fs_bin = resolved_fsd.or_else(|| {
-            (kosm_bus && kosm_bus_services.fs)
-                .then(|| crate::vmm::find_fsd_binary(&vmm_bin, qemu_opt.as_deref()))
+        let bus_fs_bin = resolved_fsd.or_else(|| {
+            (guesthouse_bus && bus_services.fs)
+                .then(|| crate::vmm::find_fsd_binary(&vmm_bin, sibling_hint.as_deref()))
                 .flatten()
         });
-        let large_mtu = kosm_bus && kosm_bus_services.net;
+        let large_mtu = guesthouse_bus && bus_services.net;
         let mut launch = Launch {
             sound,
             tso,
             large_mtu,
             hostmem_mb,
             host_swap_mb,
-            kosm_input: false,
-            kosm_bus,
-            kosm_bus_services,
-            kosm_fs_bin,
+            guesthouse_bus,
+            bus_services,
+            bus_fs_bin,
             control_socket: launch.run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
             ..launch.clone()
         };
@@ -159,7 +177,7 @@ impl Agent {
             search_bins.push(q);
         }
         self.settle_kosm_for(&mut launch, true, &search_bins, &host)?;
-        kosm_helpers::preflight(&vmm_bin, &launch, self.shared.config.signed)?;
+        bus_helpers::preflight(&vmm_bin, &launch, self.shared.config.signed)?;
 
         let machines = &self.shared.config.machines;
         let starting =
@@ -169,27 +187,19 @@ impl Agent {
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
         webdav::stop_leftover(&run_dir);
         // The last run's agent may not have come to it yet.
-        kosm_helpers::stop_leftovers(&run_dir);
+        bus_helpers::stop_leftovers(&run_dir);
         // By their pid files, which go next.
         self.stop_vdec(&machine.id, &run_dir);
         self.stop_tpm(&run_dir);
+        super::clear_up::remove_bus_files(&run_dir);
         for stale in [
-            &launch.control_socket,
             &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
             &run_dir.join(crate::vmm::NATIVE_PID_FILE),
             &run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
-            &launch.input_socket,
-            &run_dir.join(launch::INPUT_RING_FILE),
-            &run_dir.join(launch::INPUT_WAKE_FILE),
-            &run_dir.join(crate::input_ring::KOSM_BUS_INPUT_SHM_FILE),
-            &run_dir.join(crate::input_ring::KOSM_BUS_INPUT_WAKE_FILE),
-            &run_dir.join(crate::guest_files::KOSM_STREAM_SHM_FILE),
-            &run_dir.join(crate::guest_files::KOSM_STREAM_WAKE_FILE),
-            &run_dir.join(crate::guest_files::KOSM_DROP_SPACE_WAKE_FILE),
-            &launch.remote_socket,
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
             &run_dir.join("serial.sock"),
+            &run_dir.join("camera.sock"),
             &run_dir.join(PID_FILE),
             &run_dir.join(crate::security::TPM_PID_FILE),
             &run_dir.join(crate::security::TPM_SOCKET),
@@ -197,10 +207,12 @@ impl Agent {
             &run_dir.join(vdec::VDEC_SOCKET_FILE),
             &run_dir.join(vdec::VDEC_PID_FILE),
             &run_dir.join(vdec::VDEC_LOG_FILE),
-            &run_dir.join(kosm_helpers::FSD_SUP_SOCK),
-            &run_dir.join(kosm_helpers::AUDIO_SUP_SOCK),
-            &run_dir.join(kosm_helpers::NET_SUP_SOCK),
-            &run_dir.join(kosm_helpers::MIC_SOCK),
+            &run_dir.join(bus_helpers::FSD_SUP_SOCK),
+            &run_dir.join(bus_helpers::AUDIO_SUP_SOCK),
+            &run_dir.join(bus_helpers::NET_SUP_SOCK),
+            &run_dir.join(bus_helpers::NET_CTL_SOCK),
+            &run_dir.join(bus_helpers::USB_SUP_SOCK),
+            &run_dir.join(bus_helpers::MIC_SOCK),
         ] {
             let _ = fs::remove_file(stale);
         }
@@ -216,7 +228,7 @@ impl Agent {
         // A copy that deletes itself has run if this was to go on with that run. An older version may
         // have left the mark in one that is no throwaway any more.
         let may_go = ask.again && machine.throwaway;
-        let machine_folder = PathBuf::from(&machine.folder);
+        let machine_name = machine.name.clone();
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
@@ -232,7 +244,12 @@ impl Agent {
                     .and_then(|()| {
                         wanted().inspect_err(|_| agent.stop_tpm(&launch.run_dir))?;
                         agent
-                            .spawn_vmm(&id, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
+                            .spawn_vmm(
+                                (&id, &machine_name),
+                                run,
+                                &mut launch,
+                                VmmSpawn { binary: &vmm_bin, tpm_enabled },
+                            )
                             .inspect(|_| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
@@ -260,35 +277,46 @@ impl Agent {
         Ok(())
     }
 
-    /// Starts the selected VMM process (`QEMU` or native `guesthouse-vmm`). Returns what starts the
-    /// threads that watch it.
+    /// Starts the `guesthouse-vmm` process. Returns what starts the threads that watch it.
     fn spawn_vmm(
         &self,
-        id: &str,
+        (id, machine_name): (&str, &str),
         run: u64,
-        machine_folder: &Path,
         launch: &mut Launch,
-        vmm_kind: crate::vmm::VmmKind,
-        binary: &Path,
+        vmm: VmmSpawn<'_>,
     ) -> Result<impl FnOnce() + use<>, String> {
         let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
         let run_dir = &launch.run_dir;
-        let _ =
-            fs::write(run_dir.join(crate::vmm::BACKEND_MARKER_FILE), format!("{}\n", vmm_kind.marker_name()));
-        let log_file = vmm_kind.log_file_name();
-        let log = crate::agent_log::output(&run_dir.join(log_file), false)
-            .map_err(|error| format!("cannot write {}: {error}", run_dir.join(log_file).display()))?;
+        let _ = fs::write(
+            run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
+            format!("{}\n", crate::vmm::NATIVE_VMM_BINARY),
+        );
+        let log_file = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
+        let log = crate::agent_log::output(&log_file, false)
+            .map_err(|error| format!("cannot write {}: {error}", log_file.display()))?;
         let webdav = webdav::start(launch)?;
-        let kosm_helpers =
-            kosm_helpers::KosmHelperGuard::start(binary, launch, run_dir, self.shared.config.signed)?;
-        let mut command = crate::environment::Child::Vmm.command(binary);
-        command.args(crate::vmm::native::command_args_with_helpers(
-            launch,
-            run_dir,
-            launch.kosm_fs_bin.as_deref(),
-            launch.kosm_bus_services,
-            kosm_helpers.sockets(),
-        ));
+        let mut bus_helpers =
+            bus_helpers::BusHelperGuard::start(vmm.binary, launch, run_dir, self.shared.config.signed)?;
+        if launch.network.mode == crate::network::NetworkMode::Nat {
+            let vmm_pid_file = run_dir.join(PID_FILE);
+            bus_helpers.register_local_dns(
+                vmm.binary,
+                run_dir,
+                machine_name,
+                &vmm_pid_file,
+                self.shared.config.signed,
+            );
+        }
+        let mut command = crate::environment::Child::Vmm.command(vmm.binary);
+        command.args(
+            crate::vmm::native::NativeLaunch::new(
+                launch,
+                run_dir,
+                launch.bus_fs_bin.as_deref(),
+                launch.bus_services,
+            )
+            .build_args_with_helpers(bus_helpers.sockets(), vmm.tpm_enabled),
+        );
         command
             .current_dir(run_dir)
             .stdin(Stdio::null())
@@ -297,7 +325,7 @@ impl Agent {
             // Its own process group, so a signal meant for the agent does not reach it.
             .process_group(0);
         let mut child =
-            command.spawn().map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
+            command.spawn().map_err(|error| format!("cannot run {}: {error}", vmm.binary.display()))?;
         let pid = process::identify(child.id() as i32).unwrap_or(Pid {
             pid: child.id() as i32,
             // It was gone before it could be looked at; the watcher is about to say so.
@@ -312,26 +340,20 @@ impl Agent {
         if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
             slot.pid = Some(pid);
         }
-        if vmm_kind == crate::vmm::VmmKind::GuesthouseVmm
-            && launch.kind == launch::WINDOWS
-            && let Err(err) = crate::vmm::VmmRoutingContext::mark_windows_kosm_bus_ready(machine_folder)
-        {
-            eprintln!("guesthouse-agent: {id}: cannot persist kosm-bus-ready marker: {err}");
-        }
         let agent = self.clone();
         let (id, run_dir) = (id.to_string(), run_dir.clone());
         Ok(move || {
             let (ready, ready_id) = (agent.clone(), id.clone());
-            let socket = run_dir.join(vmm_kind.control_socket_name());
+            let socket = run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET);
             thread::spawn(move || {
-                agent.watch_child(&id, run, child, &run_dir, webdav, kosm_helpers);
+                agent.watch_child(&id, run, child, &run_dir, webdav, bus_helpers);
                 drop(overlay);
             });
             thread::spawn(move || ready.wait_until_ready(&ready_id, run, &socket));
         })
     }
 
-    /// Waits for QEMU, our own child, and tells how it ended.
+    /// Waits for `guesthouse-vmm`, our own child, and tells how it ended.
     fn watch_child(
         &self,
         id: &str,
@@ -339,17 +361,17 @@ impl Agent {
         mut child: std::process::Child,
         run_dir: &Path,
         webdav: Option<webdav::Server>,
-        kosm_helpers: kosm_helpers::KosmHelperGuard,
+        bus_helpers: bus_helpers::BusHelperGuard,
     ) {
         let status = child.wait();
         let ending = ending::of_child(run_dir, status);
         self.run_ended(id, run, run_dir, ending, || {
-            drop(kosm_helpers);
+            drop(bus_helpers);
             drop(webdav);
         });
     }
 
-    /// Calls the machine running once QEMU answers on its control socket.
+    /// Calls the machine running once `guesthouse-vmm` answers on its control socket.
     fn wait_until_ready(&self, id: &str, run: u64, socket: &Path) {
         let deadline = Instant::now() + self.shared.config.start_timeout;
         let mut directory = crate::watch::Watch::parent(socket);
@@ -359,10 +381,10 @@ impl Agent {
             }
             if crate::vmm::control_for_socket(socket).ping().is_ok() {
                 self.apply(id, Some(run), Event::Ready);
-                self.share_when_ready(id);
+                self.share_when_ready(id, run);
                 return;
             }
-            // Creation can precede listen(). Only a QMP handshake counts,
+            // Creation can precede listen(). Only an answered `status` counts,
             // and the usual retry stays in place if nothing else is written.
             let left = POLL.min(deadline.saturating_duration_since(Instant::now()));
             if let Some((_, watch)) = &directory {
@@ -385,5 +407,124 @@ impl Agent {
         lock(&self.shared.slots)
             .get(id)
             .is_some_and(|slot| slot.run == run && slot.status() == Status::Starting)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{Config, InstallConfig};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn write_exec(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn bus_overrides_prefer_current_names_and_signed_builds_ignore_both() {
+        let options = |signed, vars: &[(&str, &str)]| {
+            bus_for_launch(launch::LINUX, true, true, signed, |name| {
+                vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).into())
+            })
+        };
+        let both = [
+            ("GUESTHOUSE_BUS", "1"),
+            ("GUESTHOUSE_KOSM_BUS", "0"),
+            ("GUESTHOUSE_BUS_SERVICES", "input+net"),
+            ("GUESTHOUSE_KOSM_BUS_SERVICES", "stream"),
+        ];
+        let input_net =
+            launch::BusServices { input: true, stream: false, fs: false, net: true, audio: false };
+        assert_eq!(options(false, &both), (true, input_net));
+        assert!(!options(false, &[("GUESTHOUSE_BUS", "0"), ("GUESTHOUSE_KOSM_BUS", "1")]).0);
+        assert!(!options(false, &[("GUESTHOUSE_KOSM_BUS", "0")]).0);
+        let legacy = [("GUESTHOUSE_KOSM_BUS_SERVICES", "input+net")];
+        assert_eq!(options(false, &legacy), (true, input_net));
+        // A present, empty override wins over the legacy list and still suppresses automatic services.
+        assert_eq!(
+            options(false, &[("GUESTHOUSE_BUS_SERVICES", ""), legacy[0]]),
+            (true, launch::BusServices::default()),
+        );
+        let automatic = launch::BusServices { fs: true, audio: true, ..Default::default() };
+        assert_eq!(options(false, &[]), (true, automatic));
+        assert_eq!(options(true, &both), (true, automatic));
+        assert_eq!(options(true, &[both[1], both[3]]), (true, automatic));
+        assert_eq!(options(true, &[("GUESTHOUSE_BUS", "0")]), (true, automatic));
+    }
+
+    #[test]
+    fn spawn_removes_stale_camera_and_bus_files_before_starting_vmm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let vm = machines.join("cam");
+        let helpers = dir.path().join("Helpers");
+        fs::create_dir_all(&vm).unwrap();
+        fs::create_dir_all(&helpers).unwrap();
+
+        fs::write(vm.join("disk.img"), vec![0x11u8; 4096]).unwrap();
+        fs::write(vm.join("code.fd"), b"code").unwrap();
+        fs::write(vm.join("vars.fd"), b"vars").unwrap();
+        fs::write(vm.join("kosmfb.rom"), b"rom").unwrap();
+        fs::write(
+            vm.join(store::MACHINE_FILE),
+            serde_json::json!({
+                "name": "Cam",
+                "kind": "linux",
+                "cores": 2,
+                "memory_mb": 1024,
+                "disk": "disk.img",
+                "firmware_code": "code.fd",
+                "firmware_vars": "vars.fd",
+                "network": {"mode": "none"},
+                "sound": false,
+                "vmm": "guesthouse-vmm"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+        // Graphics host exits immediately so spawn fails after pre-start cleanup without needing a full VMM.
+        write_exec(&helpers.join("guesthouse-pvg-host"), "#!/bin/sh\nexit 1\n");
+        write_exec(&helpers.join("guesthouse-vmm"), "#!/bin/sh\nexit 0\n");
+
+        let run_dir = store::run_folder(&machines, "cam");
+        fs::create_dir_all(&run_dir).unwrap();
+        let stale = ["camera.sock", "guesthouse-input.shm", "kosm-stream.wake", "qmp.sock", "input.ring"];
+        for file in stale {
+            fs::write(run_dir.join(file), b"stale").unwrap();
+        }
+
+        let agent = Agent::new(Config {
+            machines: machines.clone(),
+            qemu: None,
+            native_vmm: Some(helpers.join("guesthouse-vmm")),
+            rmhost: None,
+            pvg_host: Some(helpers.join("guesthouse-pvg-host")),
+            share: None,
+            vdec: None,
+            install: InstallConfig::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(2),
+            second_press_after: Duration::from_secs(1),
+            start_timeout: Duration::from_secs(2),
+        });
+
+        let machine = store::find(&machines, "cam").unwrap();
+        let mut launch = machine.launch.clone().unwrap();
+        let run = agent.begin("cam", Event::Start).unwrap();
+        agent.spawn(run, &machine, &mut launch, None, None, StartAsk::default()).unwrap();
+
+        for file in stale {
+            assert!(!run_dir.join(file).exists(), "spawn must remove stale {file} before launch");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&agent.shared.slots)["cam"].status().is_alive() {
+            assert!(Instant::now() < deadline, "failed spawn worker never settled");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

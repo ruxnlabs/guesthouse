@@ -18,6 +18,12 @@ pub(super) fn first(path: &Path) -> Option<String> {
 
 /// Only consider output since adoption, or the new file if it has shrunk.
 pub(super) fn last(path: &Path, since: u64, skip: Option<&str>, prefix: &str) -> Option<String> {
+    let line = find_tail(path, since, |line| !skip.is_some_and(|s| line.starts_with(s)))?;
+    Some(line.trim_start_matches(prefix).chars().take(REASON_LIMIT).collect())
+}
+
+/// Finds the newest non-empty line matching `predicate` within the bounded tail window since `since`.
+pub(super) fn find_tail(path: &Path, since: u64, predicate: impl Fn(&str) -> bool) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let end = file.metadata().ok()?.len();
     let since = if since > end { 0 } else { since };
@@ -29,12 +35,8 @@ pub(super) fn last(path: &Path, since: u64, skip: Option<&str>, prefix: &str) ->
     let text = String::from_utf8_lossy(&bytes);
     // Never interpret the middle of a long line as a new diagnostic.
     let text = if start > since { text.split_once('\n')?.1 } else { &text };
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !skip.is_some_and(|s| line.starts_with(s)))?;
-    Some(line.trim_start_matches(prefix).chars().take(REASON_LIMIT).collect())
+    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty() && predicate(line))?;
+    Some(line.chars().take(REASON_LIMIT).collect())
 }
 
 #[cfg(test)]

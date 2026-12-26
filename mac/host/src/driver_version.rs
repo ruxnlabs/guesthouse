@@ -58,14 +58,8 @@ pub fn record_reported(machine_folder: &Path, version: &str) -> Result<(), Strin
     if !is_version(version) {
         return Err(format!("{version} is not a version (three numbers)."));
     }
-    let trimmed = version.trim();
-    fs::write(machine_folder.join(REPORTED_FILE), format!("{trimmed}\n"))
-        .map_err(|e| format!("Cannot keep the driver's version: {e}"))?;
-    if !newer(crate::vmm::VmmRoutingContext::MIN_WINDOWS_KOSM_BUS_DRIVER, trimmed) {
-        crate::vmm::VmmRoutingContext::mark_windows_kosm_bus_ready(machine_folder)
-            .map_err(|e| format!("Cannot record Kosm-Bus readiness marker: {e}"))?;
-    }
-    Ok(())
+    fs::write(machine_folder.join(REPORTED_FILE), format!("{}\n", version.trim()))
+        .map_err(|e| format!("Cannot keep the driver's version: {e}"))
 }
 
 /// Makes `to` hold the version `from` holds: the same one, or none when `from` has none. A
@@ -141,46 +135,61 @@ mod tests;
 mod ratchet_tests {
     use super::*;
     use crate::vmm::{VmmKind, VmmPreference, VmmRoutingContext};
-    use std::os::unix::fs::PermissionsExt;
+
+    /// What an earlier app wrote into a Windows machine's folder. Nothing reads it any more.
+    const LEGACY_MARKER: &str = "kosm-bus-ready";
 
     #[test]
-    fn reporting_qualifying_version_persists_monotonic_kosm_bus_ready_marker() {
+    fn reporting_and_forgetting_a_version_touch_only_the_version_file() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let vm_dir = dir.path().join("win11");
-        fs::create_dir_all(&vm_dir).unwrap();
-        let marker = vm_dir.join(VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER);
+        let folder = dir.path();
+        let files = || -> Vec<_> { fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name()).collect() };
 
-        // Older version below 0.4.0 does not create the marker.
-        record_reported(&vm_dir, "0.3.200").unwrap();
-        assert!(!marker.exists());
-        assert!(!VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+        for version in ["0.3.200", "0.4.0", "1.0.0", "0.3.1"] {
+            record_reported(folder, version).unwrap();
+            assert_eq!(reported_version(folder).as_deref(), Some(version));
+            assert_eq!(files(), [REPORTED_FILE]);
+        }
+        assert!(record_reported(folder, "newest").is_err());
+        assert_eq!(reported_version(folder).as_deref(), Some("0.3.1"), "a refused version changes nothing");
 
-        // Reporting 0.4.0 creates kosm-bus-ready atomically with 0600 permissions.
-        record_reported(&vm_dir, "0.4.0").unwrap();
-        let meta = fs::symlink_metadata(&marker).unwrap();
-        assert!(meta.file_type().is_file());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        assert!(VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+        forget_reported(folder).unwrap();
+        assert_eq!(reported_version(folder), None);
+        assert!(files().is_empty());
+        forget_reported(folder).unwrap();
+    }
 
-        // A subsequent lower guest report overwrites driver-version.txt, but NEVER removes
-        // kosm-bus-ready or downgrades vmm=auto back to QEMU.
-        record_reported(&vm_dir, "0.3.1").unwrap();
-        assert_eq!(reported_version(&vm_dir).as_deref(), Some("0.3.1"));
-        assert!(marker.is_file());
-        assert!(VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+    #[test]
+    fn a_legacy_kosm_bus_ready_file_is_left_alone_and_breaks_nothing() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let folder = machines.join("win11");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(crate::store::MACHINE_FILE),
+            json!({
+                "name": "Windows 11", "kind": "windows", "cores": 4, "memory_mb": 4096,
+                "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let marker = folder.join(LEGACY_MARKER);
+        fs::write(&marker, "1\n").unwrap();
 
-        let ctx = VmmRoutingContext {
-            native_available: true,
-            is_windows: true,
-            windows_kosm_bus_ready: VmmRoutingContext::windows_kosm_bus_installed(&vm_dir),
-            ..Default::default()
+        let routes = || {
+            let machine = crate::store::find(&machines, "win11").unwrap();
+            VmmRoutingContext { is_unsupported_arch: false, ..VmmRoutingContext::for_machine(&machine, true) }
+                .resolve(VmmPreference::Auto)
         };
-        assert_eq!(ctx.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
-
-        // Even forgetting driver-version.txt keeps the host-side marker intact.
-        forget_reported(&vm_dir).unwrap();
-        assert_eq!(reported_version(&vm_dir), None);
-        assert!(marker.is_file());
-        assert!(VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+        assert_eq!(routes(), Ok(VmmKind::GuesthouseVmm));
+        for version in ["0.4.0", "0.3.1"] {
+            record_reported(&folder, version).unwrap();
+            assert_eq!(reported_version(&folder).as_deref(), Some(version));
+            assert_eq!(routes(), Ok(VmmKind::GuesthouseVmm));
+        }
+        forget_reported(&folder).unwrap();
+        assert_eq!(routes(), Ok(VmmKind::GuesthouseVmm));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "1\n");
     }
 }

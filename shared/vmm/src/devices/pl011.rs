@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ARM PrimeCell PL011 UART0 (`0x0900_0000`, GIC SPI 33) with line-buffered
-//! `<run_dir>/console.log` capture, interactive `<run_dir>/serial.sock` Unix stream
+//! `<run_dir>/console.log` capture on a thread of its own, interactive `<run_dir>/serial.sock` Unix stream
 //! server, and host-to-guest RX injection.
 
 #[cfg(unix)]
@@ -9,7 +9,6 @@ mod socket;
 mod tests;
 
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::io::ErrorKind;
 use std::io::{self, Write};
@@ -21,8 +20,9 @@ pub use socket::Pl011SerialSocket;
 #[cfg(unix)]
 use socket::SerialTxHub;
 
+use super::capped_log::CappedLog;
+use super::log_writer::LogWriter;
 use crate::layout::INTID_PL011;
-use crate::os::{keep_private, make_private, open_nofollow};
 use crate::traits::{IrqSink, MmioDevice};
 
 // Register offsets (PL011 TRM Table 3-1).
@@ -47,6 +47,9 @@ const FR_TXFF: u32 = 1 << 5;
 const FR_RXFF: u32 = 1 << 6;
 const FR_TXFE: u32 = 1 << 7;
 
+/// `UARTCR.LBE`: what is sent comes back, and nothing from outside is received.
+const CR_LBE: u32 = 1 << 7;
+
 // Interrupt bits (`UARTIMSC` / `UARTRIS` / `UARTMIS` / `UARTICR`).
 const INT_RX: u32 = 1 << 4;
 const INT_TX: u32 = 1 << 5;
@@ -67,10 +70,19 @@ pub const MAX_CLIENT_TX_BUF: usize = 64 * 1024;
 /// Default upper cap on `<run_dir>/console.log` growth (16 MiB) preventing host disk exhaustion.
 pub const DEFAULT_CONSOLE_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Where the guest's output is kept.
+enum LogSink {
+    None,
+    /// Written by the vCPU that says it.
+    Direct(Box<dyn Write + Send>),
+    /// Written by a thread of its own, so that no vCPU waits for the disk.
+    Queued(Arc<LogWriter<CappedLog>>),
+}
+
 struct Pl011Inner {
     rx_fifo: VecDeque<u8>,
     tx_buf: Vec<u8>,
-    log_sink: Option<Box<dyn Write + Send>>,
+    log_sink: LogSink,
     #[cfg(unix)]
     tx_hub: Option<Arc<SerialTxHub>>,
     bytes_written: u64,
@@ -84,14 +96,15 @@ struct Pl011Inner {
     cr: u32,
     ifls: u32,
     imsc: u32,
+    /// Without `INT_RX`, which is whether `rx_fifo` holds anything: see [`Self::raw_irqs`].
     ris: u32,
     dmacr: u32,
     irq_level: bool,
 }
 
 impl Pl011Inner {
-    fn new(log_sink: Option<Box<dyn Write + Send>>, max_log_bytes: u64) -> Self {
-        Self {
+    fn new(log_sink: LogSink, max_log_bytes: u64) -> Self {
+        let mut uart = Self {
             rx_fifo: VecDeque::with_capacity(64),
             tx_buf: Vec::with_capacity(TX_FLUSH_THRESHOLD),
             log_sink,
@@ -105,13 +118,24 @@ impl Pl011Inner {
             ibrd: 0,
             fbrd: 0,
             lcr_h: 0,
-            cr: 0x0300, // TXE | RXE enabled by default on reset
-            ifls: 0x12, // 1/2 full TX and RX FIFO trigger levels
+            cr: 0,
+            ifls: 0,
             imsc: 0,
-            ris: INT_TX, // TX FIFO starts empty
+            ris: 0,
             dmacr: 0,
             irq_level: false,
-        }
+        };
+        uart.set_registers_to_power_on();
+        uart
+    }
+
+    fn set_registers_to_power_on(&mut self) {
+        (self.rsr, self.ilpr, self.ibrd, self.fbrd, self.lcr_h) = (0, 0, 0, 0, 0);
+        self.cr = 0x0300; // TXE | RXE enabled by default on reset
+        self.ifls = 0x12; // 1/2 full TX and RX FIFO trigger levels
+        self.imsc = 0;
+        self.ris = INT_TX; // TX FIFO starts empty
+        self.dmacr = 0;
     }
 
     fn flags(&self) -> u32 {
@@ -132,18 +156,17 @@ impl Pl011Inner {
             return;
         }
         if !self.log_capped
-            && let Some(ref mut sink) = self.log_sink
+            && let LogSink::Direct(ref mut sink) = self.log_sink
         {
             let remaining = self.max_log_bytes.saturating_sub(self.bytes_written);
             if remaining == 0 {
                 self.log_capped = true;
             } else {
                 let take = (self.tx_buf.len() as u64).min(remaining) as usize;
-                if sink.write_all(&self.tx_buf[..take]).is_ok() {
-                    self.bytes_written += take as u64;
-                }
-                let _ = sink.flush();
-                if take < self.tx_buf.len() || self.bytes_written >= self.max_log_bytes {
+                let written = sink.write_all(&self.tx_buf[..take]).and_then(|()| sink.flush());
+                self.bytes_written += take as u64;
+                // A log that lost something in the middle would mislead whoever reads it, so it ends here too.
+                if written.is_err() || take < self.tx_buf.len() || self.bytes_written >= self.max_log_bytes {
                     self.log_capped = true;
                 }
             }
@@ -151,8 +174,38 @@ impl Pl011Inner {
         self.tx_buf.clear();
     }
 
+    /// `UARTRIS`. The receive interrupt goes by what is in the FIFO, so a guest that clears it with bytes
+    /// still unread is told again and doesn't wait for more input to see them.
+    fn raw_irqs(&self) -> u32 {
+        if self.rx_fifo.is_empty() { self.ris } else { self.ris | INT_RX }
+    }
+
+    /// Bytes for the guest, as far as there is room.
+    fn receive(&mut self, bytes: &[u8]) {
+        let room = RX_FIFO_CAP - self.rx_fifo.len();
+        self.rx_fifo.extend(&bytes[..bytes.len().min(room)]);
+        if !self.rx_fifo.is_empty() {
+            self.ris |= INT_RT;
+        }
+    }
+
+    fn log(&mut self, byte: u8) {
+        match self.log_sink {
+            LogSink::None => {}
+            LogSink::Direct(_) => {
+                if !self.log_capped {
+                    self.tx_buf.push(byte);
+                    if byte == b'\n' || self.tx_buf.len() >= TX_FLUSH_THRESHOLD {
+                        self.flush_tx();
+                    }
+                }
+            }
+            LogSink::Queued(ref log) => log.say(byte),
+        }
+    }
+
     fn update_irq(&mut self, irq_sink: &dyn IrqSink) {
-        let level = (self.ris & self.imsc) != 0;
+        let level = (self.raw_irqs() & self.imsc) != 0;
         if level != self.irq_level {
             self.irq_level = level;
             let _ = irq_sink.set_spi(INTID_PL011, level);
@@ -173,31 +226,26 @@ impl Pl011 {
         Self::new_with_cap(irq_sink, console_log, DEFAULT_CONSOLE_LOG_MAX_BYTES)
     }
 
-    /// Create a PL011 UART writing guest TX output to an optional log file path capped at
-    /// `max_log_bytes` bytes, opened with `0600` permissions and `O_NOFOLLOW | O_CLOEXEC`.
+    /// Create a PL011 UART writing guest TX output to an optional log file path held to `max_log_bytes`
+    /// bytes, opened with `0600` permissions and `O_NOFOLLOW | O_CLOEXEC`. A thread of the log's own
+    /// writes it, and past the size the file keeps its start and its newest end ([`CappedLog`]).
     /// Output is added to what the file holds: a guest that restarts gets a new process, and what
     /// it said before is still wanted. Whoever starts the machine removes the last run's file.
     pub fn new_with_cap(
         irq_sink: Arc<dyn IrqSink>,
         console_log: Option<&Path>,
-        mut max_log_bytes: u64,
+        max_log_bytes: u64,
     ) -> io::Result<Self> {
-        let sink: Option<Box<dyn Write + Send>> = match console_log {
+        let sink = match console_log {
             Some(path) => {
-                let file = open_nofollow(make_private(OpenOptions::new().create(true).append(true)), path)?;
-                if !file.metadata()?.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "console log must be a regular file",
-                    ));
-                }
-                keep_private(&file)?;
-                max_log_bytes = max_log_bytes.saturating_sub(file.metadata()?.len());
-                Some(Box::new(file))
+                let log = CappedLog::resume(path, max_log_bytes)?;
+                let log = LogWriter::new(log);
+                log.start()?;
+                LogSink::Queued(Arc::new(log))
             }
-            None => None,
+            None => LogSink::None,
         };
-        Ok(Self::with_writer_and_cap(irq_sink, sink, max_log_bytes))
+        Ok(Self { irq_sink, inner: Mutex::new(Pl011Inner::new(sink, max_log_bytes)) })
     }
 
     /// Create a PL011 UART backed by an arbitrary [`Write`] sink (e.g. for tests).
@@ -211,7 +259,8 @@ impl Pl011 {
         writer: Option<Box<dyn Write + Send>>,
         max_log_bytes: u64,
     ) -> Self {
-        Self { irq_sink, inner: Mutex::new(Pl011Inner::new(writer, max_log_bytes)) }
+        let sink = writer.map_or(LogSink::None, LogSink::Direct);
+        Self { irq_sink, inner: Mutex::new(Pl011Inner::new(sink, max_log_bytes)) }
     }
 
     /// Attach a quiescent interactive Unix stream socket server (`<run_dir>/serial.sock`)
@@ -247,19 +296,15 @@ impl Pl011 {
         }
     }
 
-    /// Inject host bytes into the guest RX FIFO and assert SPI 33 if `RXIM` is unmasked.
+    /// Inject host bytes into the guest RX FIFO and assert SPI 33 if `RXIM` is unmasked. A UART in
+    /// loopback is cut off from its line, so they are lost then.
     pub fn inject_rx(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for &b in bytes {
-            if st.rx_fifo.len() < RX_FIFO_CAP {
-                st.rx_fifo.push_back(b);
-            }
-        }
-        if !st.rx_fifo.is_empty() {
-            st.ris |= INT_RX | INT_RT;
+        if st.cr & CR_LBE == 0 {
+            st.receive(bytes);
             st.update_irq(self.irq_sink.as_ref());
         }
     }
@@ -269,15 +314,25 @@ impl Pl011 {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).rx_fifo.len()
     }
 
-    /// Flush any buffered guest TX output to the underlying log sink.
+    /// Flush any buffered guest TX output to the underlying log sink. For a guest that no longer talks:
+    /// this waits for the disk, though not for ever.
     pub fn flush(&self) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.flush_tx();
+        let queued = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.flush_tx();
+            match st.log_sink {
+                LogSink::Queued(ref log) => Some(Arc::clone(log)),
+                _ => None,
+            }
+        };
+        if queued.is_some_and(|log| !log.flush()) {
+            eprintln!("guesthouse-vmm: the end of the console log could not be written");
+        }
     }
 }
 
 /// Translate a QEMU `qcode` key name into ANSI/VT100 serial bytes for pre-OS UEFI console input
-/// (`ArmVirtQemu` `TerminalDxe` reads PL011 RX bytes when Kosm-Input is not yet active).
+/// (`ArmVirtQemu` `TerminalDxe` reads PL011 RX bytes when Guesthouse-Input is not yet active).
 pub fn uefi_qcode_to_bytes(qcode: &str) -> Option<&'static [u8]> {
     match qcode.trim().to_ascii_lowercase().as_str() {
         "spc" | "space" => Some(b" "),
@@ -458,7 +513,7 @@ impl MmioDevice for Pl011 {
             UARTDR => {
                 let byte = st.rx_fifo.pop_front().unwrap_or(0);
                 if st.rx_fifo.is_empty() {
-                    st.ris &= !(INT_RX | INT_RT);
+                    st.ris &= !INT_RT;
                     st.update_irq(self.irq_sink.as_ref());
                 }
                 u32::from(byte)
@@ -472,8 +527,8 @@ impl MmioDevice for Pl011 {
             UARTCR => st.cr,
             UARTIFLS => st.ifls,
             UARTIMSC => st.imsc,
-            UARTRIS => st.ris,
-            UARTMIS => st.ris & st.imsc,
+            UARTRIS => st.raw_irqs(),
+            UARTMIS => st.raw_irqs() & st.imsc,
             UARTDMACR => st.dmacr,
             0xfe0..=0xffc if offset.is_multiple_of(4) => {
                 let idx = ((offset - 0xfe0) >> 2) as usize;
@@ -490,15 +545,13 @@ impl MmioDevice for Pl011 {
         match offset {
             UARTDR => {
                 let byte = (v & 0xff) as u8;
-                if !st.log_capped && st.log_sink.is_some() {
-                    st.tx_buf.push(byte);
-                    if byte == b'\n' || st.tx_buf.len() >= TX_FLUSH_THRESHOLD {
-                        st.flush_tx();
-                    }
-                }
+                st.log(byte);
                 #[cfg(unix)]
                 if let Some(ref hub) = st.tx_hub {
                     hub.push_tx_byte(byte);
+                }
+                if st.cr & CR_LBE != 0 {
+                    st.receive(&[byte]);
                 }
                 st.ris |= INT_TX;
                 st.update_irq(self.irq_sink.as_ref());
@@ -513,7 +566,7 @@ impl MmioDevice for Pl011 {
                 // Flushing RX FIFO when FEN transitions 1 -> 0 matches hardware.
                 if (st.lcr_h & 0x10) != 0 && (v & 0x10) == 0 {
                     st.rx_fifo.clear();
-                    st.ris &= !(INT_RX | INT_RT);
+                    st.ris &= !INT_RT;
                 }
                 st.lcr_h = v & 0xff;
                 st.update_irq(self.irq_sink.as_ref());
@@ -531,6 +584,14 @@ impl MmioDevice for Pl011 {
             UARTDMACR => st.dmacr = v & 0x7,
             _ => {}
         }
+    }
+
+    /// The log and the attached clients are the host's, and stay.
+    fn reset(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.rx_fifo.clear();
+        st.set_registers_to_power_on();
+        st.update_irq(self.irq_sink.as_ref());
     }
 
     fn name(&self) -> &'static str {

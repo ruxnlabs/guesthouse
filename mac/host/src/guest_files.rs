@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Drag-and-drop file transfer over the guest agent (`run_dir/agent.sock`), with a multi-GB/s
-//! Kosm-Bus BAR 4 shared-memory fast-path (`run_dir/kosm-stream.shm`, Ch 2 RX ring) when
+//! Guesthouse-Bus BAR 4 shared-memory fast-path (`run_dir/guesthouse-stream.shm`, Ch 2 RX ring) when
 //! advertised by the guest (`drop_shm: 1`), and automatic fallback to binary framing
 //! (`drop_bin: 1`), base64 streaming (`drop_stream: 1`), and legacy per-chunk RPC.
 
@@ -29,10 +29,16 @@ const STREAM_CHUNK_BYTES: usize = 192 * 1024;
 const BIN_CHUNK_BYTES: usize = 256 * 1024;
 const DROP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Run-dir files for the Kosm-Bus BAR 4 stream service (12 MiB slice).
-pub const KOSM_STREAM_SHM_FILE: &str = "kosm-stream.shm";
-pub const KOSM_STREAM_WAKE_FILE: &str = "kosm-stream.wake";
-pub const KOSM_DROP_SPACE_WAKE_FILE: &str = "kosm-drop-space.wake";
+/// Run-dir files for the Guesthouse-Bus BAR 4 stream service (12 MiB slice).
+pub const BUS_STREAM_SHM_FILE: &str = "guesthouse-stream.shm";
+pub const BUS_STREAM_WAKE_FILE: &str = "guesthouse-stream.wake";
+pub const BUS_DROP_SPACE_WAKE_FILE: &str = "guesthouse-drop-space.wake";
+
+// Each stream must use the wake files published by the same VMM.
+pub(crate) const BUS_STREAM_FILES: [&str; 3] =
+    [BUS_STREAM_SHM_FILE, BUS_STREAM_WAKE_FILE, BUS_DROP_SPACE_WAKE_FILE];
+pub(crate) const LEGACY_BUS_STREAM_FILES: [&str; 3] =
+    ["kosm-stream.shm", "kosm-stream.wake", "kosm-drop-space.wake"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TransferReport {

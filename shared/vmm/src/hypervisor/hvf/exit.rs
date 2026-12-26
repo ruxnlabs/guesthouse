@@ -45,6 +45,21 @@ const ESR_SYSREG_CNTHP_TVAL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 2, 0);
 const ESR_SYSREG_CNTHP_CTL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 2, 1);
 const ESR_SYSREG_CNTHP_CVAL_EL2: u32 = encode_esr_sysreg(3, 4, 14, 2, 2);
 
+/// `OSLSR_EL1.OSLM` = `0b10`, in bits 3 and 0: there is an OS Lock.
+const OSLSR_EL1_OSLM: u64 = 1 << 3;
+/// `OSLSR_EL1.OSLK`: it is locked.
+const OSLSR_EL1_OSLK: u64 = 1 << 1;
+/// The architecture has the OS Lock locked after a cold reset, which a vCPU that `CPU_ON` brings back has had.
+pub(super) const OSLSR_EL1_RESET: u64 = OSLSR_EL1_OSLM | OSLSR_EL1_OSLK;
+
+/// `OSLSR_EL1` after a write of `val` to `OSLAR_EL1`, whose bit 0 is the lock.
+const fn oslsr_after_oslar(val: u64) -> u64 {
+    OSLSR_EL1_OSLM | if val & 1 != 0 { OSLSR_EL1_OSLK } else { 0 }
+}
+
+/// `ISS.FnV` of a data abort: `FAR` doesn't hold the address.
+const ISS_FNV: u32 = 1 << 10;
+
 struct HvfRegAdapter<'a> {
     vcpu: &'a mut Vcpu,
 }
@@ -180,9 +195,10 @@ pub(super) fn handle_vcpu_exception(
                 let isv = (iss & (1 << 24)) != 0;
                 let s1ptw = (iss & (1 << 7)) != 0;
                 let is_write = (iss & (1 << 6)) != 0;
+                let far_valid = !s1ptw && (iss & ISS_FNV) == 0;
 
                 if s1ptw {
-                    inject_data_abort(vcpu, exc.virtual_address, is_write, shadow)?;
+                    inject_data_abort(vcpu, exc.virtual_address, far_valid, is_write, shadow)?;
                 } else if isv {
                     shadow.exits.mmio_isv1 += 1;
                     let sas = (iss >> 22) & 0x3;
@@ -206,11 +222,21 @@ pub(super) fn handle_vcpu_exception(
                 } else {
                     shadow.exits.mmio_isv0 += 1;
                     // ISV=0: translate PC VA -> IPA, fetch instruction, and emulate.
-                    let handled = handle_isv0_data_abort(vcpu, exc, is_write, shadow.el2, phys, mmio)?;
-                    if handled {
-                        advance_pc = true;
-                    } else {
-                        inject_data_abort(vcpu, exc.virtual_address, is_write, shadow)?;
+                    match handle_isv0_data_abort(vcpu, exc, is_write, shadow.el2, phys, mmio)? {
+                        Isv0::Emulated => advance_pc = true,
+                        Isv0::Failed { pc, insn } => {
+                            shadow.isv0_failures += 1;
+                            if is_worth_saying(shadow.isv0_failures) {
+                                let insn = insn.map_or("unreadable".into(), |insn| format!("0x{insn:08x}"));
+                                eprintln!(
+                                    "guesthouse-vmm: vCPU {vcpu_idx} got an abort for a device access that \
+                                     can't be emulated ({} so far): insn={insn} pc=0x{pc:x} ipa=0x{:x} \
+                                     write={is_write}",
+                                    shadow.isv0_failures, exc.physical_address
+                                );
+                            }
+                            inject_data_abort(vcpu, exc.virtual_address, far_valid, is_write, shadow)?;
+                        }
                     }
                 }
             }
@@ -247,6 +273,21 @@ pub(crate) fn apply_isv1_extend(raw: u64, size: usize, sse: bool, sf: bool) -> u
     if sf { signed } else { signed & 0xFFFF_FFFF }
 }
 
+/// The first of its kind, and then ever fewer: a guest that does it in a loop must not fill the log.
+const fn is_worth_saying(count: u64) -> bool {
+    count.is_power_of_two()
+}
+
+/// What became of an access the hardware didn't decode.
+enum Isv0 {
+    Emulated,
+    /// The instruction, if it could be read at all.
+    Failed {
+        pc: u64,
+        insn: Option<u32>,
+    },
+}
+
 fn handle_isv0_data_abort(
     vcpu: &mut Vcpu,
     exc: VcpuExitException,
@@ -254,7 +295,7 @@ fn handle_isv0_data_abort(
     el2: bool,
     phys: &GuestPhysMap,
     mmio: &MmioRouter,
-) -> Result<bool, VmmError> {
+) -> Result<Isv0, VmmError> {
     let pc_va = vcpu.reg(sys::HV_REG_PC)?;
     let cpsr = vcpu.reg(sys::HV_REG_CPSR)?;
     let current_el = (cpsr >> 2) & 0x3;
@@ -271,27 +312,36 @@ fn handle_isv0_data_abort(
     };
 
     let Some(pc_ipa) = translate_va_to_ipa(&mmu, pc_va, phys) else {
-        return Ok(false);
+        return Ok(Isv0::Failed { pc: pc_va, insn: None });
     };
     let mut insn_bytes = [0u8; 4];
     if !phys.read_phys(pc_ipa, &mut insn_bytes) {
-        return Ok(false);
+        return Ok(Isv0::Failed { pc: pc_va, insn: None });
     }
     let insn = u32::from_le_bytes(insn_bytes);
 
     let fault = FaultContext { fault_va: exc.virtual_address, fault_ipa: exc.physical_address, is_write };
     let mut adapter = HvfRegAdapter { vcpu };
     match emulate_isv0(insn, fault, &mut adapter, mmio) {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(Isv0::Emulated),
         Err(crate::isv0::EmulError::Hv(e)) => Err(e),
-        Err(_) => Ok(false),
+        Err(_) => Ok(Isv0::Failed { pc: pc_va, insn: Some(insn) }),
     }
 }
 
-/// Inject a Synchronous External Abort (`DFSC = 0x10`, `FnV = 1`) into guest EL2 or EL1.
+/// `ESR_ELx` of a Synchronous External Abort on a data access (`DFSC = 0x10`). `FnV` says that `FAR_ELx` holds
+/// nothing, so it is only set where that is so: a guest reports the address otherwise, or acts on it.
+pub(super) const fn data_abort_esr(same_el: bool, far_valid: bool, is_write: bool) -> u64 {
+    let ec = if same_el { 0x25u64 } else { 0x24u64 };
+    let fnv = if far_valid { 0 } else { ISS_FNV as u64 };
+    (ec << 26) | (1u64 << 25) | fnv | ((is_write as u64) << 6) | 0x10
+}
+
+/// Inject a Synchronous External Abort into guest EL2 or EL1.
 fn inject_data_abort(
     vcpu: &mut Vcpu,
     fault_va: u64,
+    far_valid: bool,
     is_write: bool,
     shadow: &VcpuLocalShadow,
 ) -> Result<(), HvError> {
@@ -299,13 +349,18 @@ fn inject_data_abort(
     let current_el = (cpsr >> 2) & 0x3;
     if shadow.el2 && super::el2::routes_abort_to_el2(true, current_el, vcpu.sys_reg(sys::HV_SYS_REG_HCR_EL2)?)
     {
-        return super::el2::inject_data_abort_el2(vcpu, fault_va, is_write);
+        return super::el2::inject_data_abort_el2(vcpu, fault_va, far_valid, is_write);
     }
-    inject_data_abort_el1(vcpu, fault_va, is_write)
+    inject_data_abort_el1(vcpu, fault_va, far_valid, is_write)
 }
 
-/// Inject a Synchronous External Abort (`DFSC = 0x10`, `FnV = 1`) into guest EL1.
-fn inject_data_abort_el1(vcpu: &mut Vcpu, fault_va: u64, is_write: bool) -> Result<(), HvError> {
+/// Inject a Synchronous External Abort into guest EL1.
+fn inject_data_abort_el1(
+    vcpu: &mut Vcpu,
+    fault_va: u64,
+    far_valid: bool,
+    is_write: bool,
+) -> Result<(), HvError> {
     let pc = vcpu.reg(sys::HV_REG_PC)?;
     let cpsr = vcpu.reg(sys::HV_REG_CPSR)?;
     let vbar = vcpu.sys_reg(sys::HV_SYS_REG_VBAR_EL1)?;
@@ -321,8 +376,7 @@ fn inject_data_abort_el1(vcpu: &mut Vcpu, fault_va: u64, is_write: bool) -> Resu
         0x000u64
     };
 
-    let ec = if same_el { 0x25u64 } else { 0x24u64 };
-    let esr = (ec << 26) | (1u64 << 25) | (1u64 << 10) | (u64::from(is_write) << 6) | 0x10;
+    let esr = data_abort_esr(same_el, far_valid, is_write);
 
     vcpu.set_sys_reg(sys::HV_SYS_REG_ELR_EL1, pc)?;
     vcpu.set_sys_reg(sys::HV_SYS_REG_SPSR_EL1, cpsr)?;
@@ -385,7 +439,7 @@ fn handle_sysreg_trap(vcpu: &mut Vcpu, iss: u32, shadow: &mut VcpuLocalShadow) -
                 // When TSO is enabled, ignore guest writes so EnTSO stays set.
             }
             ESR_SYSREG_OSLAR_EL1 => {
-                shadow.oslsr_el1 = (val & 1) << 1;
+                shadow.oslsr_el1 = oslsr_after_oslar(val);
             }
             ESR_SYSREG_MDCCINT_EL1 => {
                 let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_MDCCINT_EL1, val);
@@ -431,4 +485,29 @@ fn handle_sysreg_trap(vcpu: &mut Vcpu, iss: u32, shadow: &mut VcpuLocalShadow) -
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_os_lock_is_there_and_locked_after_a_reset() {
+        assert_eq!(OSLSR_EL1_RESET, 0xa);
+        assert_eq!([0, 1, 2, 3, u64::MAX].map(oslsr_after_oslar), [0x8, 0xa, 0x8, 0xa, 0xa]);
+    }
+
+    #[test]
+    fn an_abort_says_whether_its_address_is_known() {
+        assert_eq!(data_abort_esr(true, true, false), 0x9600_0010);
+        assert_eq!(data_abort_esr(true, true, true), 0x9600_0050);
+        assert_eq!(data_abort_esr(false, true, false), 0x9200_0010);
+        assert_eq!(data_abort_esr(true, false, false), 0x9600_0410);
+    }
+
+    #[test]
+    fn a_failure_in_a_loop_is_said_ever_less_often() {
+        let said: Vec<u64> = (1..=100).filter(|&count| is_worth_saying(count)).collect();
+        assert_eq!(said, [1, 2, 4, 8, 16, 32, 64]);
+    }
 }

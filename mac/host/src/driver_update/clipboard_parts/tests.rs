@@ -155,9 +155,14 @@ fn the_install_script_opens_the_port_the_machine_has_to_the_people_signed_in_onl
     let helper = clipboard_helper_files()[0].1;
     let port = format!(r"\\.\Global\{}", crate::launch::CLIPBOARD_PORT);
     assert!(install.contains(&format!("$port = '{port}'")), "the port the helper opens");
-    assert!(install.contains(r"$kosmPort = '\\.\KosmClipboard'"), "the Kosm-Bus stream port");
-    assert!(helper.contains(&format!("PortPath = @\"{port}\"")), "the helper opens the same port");
-    assert!(helper.contains(r#"KosmPortPath = @"\\.\KosmClipboard""#), "the helper falls back to Kosm-Bus");
+    assert!(install.contains(r"$busPort = '\\.\GuesthouseClipboard'"));
+    assert!(install.contains(r"$legacyKosmPort = '\\.\KosmClipboard'"));
+    assert!(install.contains("foreach ($path in @($port, $busPort, $legacyKosmPort))"));
+    let paths = helper.split_once("string[] PortPaths =").unwrap().1.split_once("};").unwrap().0;
+    let ports: Vec<_> = paths.split(r#"@""#).skip(1).map(|p| p.split('"').next().unwrap()).collect();
+    assert_eq!(ports, [port.as_str(), r"\\.\GuesthouseClipboard", r"\\.\KosmClipboard"]);
+    assert!(helper.contains("foreach (string path in PortPaths)"));
+    assert!(helper.contains("Native.CreateFile(path,"));
     assert!(install.contains("$portSecurity = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)'"));
     assert!(install.contains("SetKernelObjectSecurity($handle"));
     assert!(install.contains("GetKernelObjectSecurity($handle"));

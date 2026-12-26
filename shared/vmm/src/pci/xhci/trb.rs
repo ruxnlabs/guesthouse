@@ -3,6 +3,10 @@
 
 use super::regs::*;
 use crate::mem::GuestMemory;
+use std::sync::atomic::{Ordering, fence};
+
+const TRB_HOST_CTRL_EVENT: u32 = 37;
+const CC_EVENT_RING_FULL_ERROR: u32 = 21;
 
 /// Decoded 16-byte xHCI Transfer Request Block.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -26,11 +30,18 @@ impl Trb {
 
     #[inline]
     pub(super) fn write(self, mem: &GuestMemory, gpa: u64) -> bool {
-        let mut raw = [0u8; 16];
+        if mem.checked_offset(gpa, 16).is_none() {
+            return false;
+        }
+        let mut raw = [0u8; 12];
         raw[0..8].copy_from_slice(&self.param.to_le_bytes());
         raw[8..12].copy_from_slice(&self.status.to_le_bytes());
-        raw[12..16].copy_from_slice(&self.control.to_le_bytes());
-        mem.write_bytes(gpa, &raw).is_some()
+        if mem.write_bytes(gpa, &raw).is_none() {
+            return false;
+        }
+        // The guest may poll the cycle bit in DW3 before it sees the interrupt.
+        fence(Ordering::Release);
+        mem.write_u32_le(gpa + 12, self.control).is_some()
     }
 
     #[inline]
@@ -175,15 +186,27 @@ impl RingCursor {
 }
 
 /// Tracks 32-bit split writes to the 64-bit `ERDP` register so both Linux
-/// (`ERDP_LO` then `ERDP_HI`) and `ERDP_HI`-then-`ERDP_LO` guests evaluate `EHB`
-/// against the completed 64-bit dequeue pointer.
+/// (`ERDP_LO` then `ERDP_HI`) and `ERDP_HI`-then-`ERDP_LO` guests release slots
+/// and evaluate `EHB` against the completed 64-bit dequeue pointer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ErdpSplit {
     #[default]
     Idle,
-    HiFirst,
+    HiFirst(u64),
     LoFirstDone,
-    LoFirstWaitHiForEhb,
+    LoFirst {
+        low: u64,
+        ehb: bool,
+    },
+}
+
+/// A place in the Event Ring, and the cycle bit that the producer writes there.
+#[derive(Clone, Copy)]
+struct EventSlot {
+    gpa: u64,
+    segment: u32,
+    index: u32,
+    cycle: bool,
 }
 
 /// xHCI Interrupter 0 Event Ring producer.
@@ -201,6 +224,7 @@ pub(super) struct EventRing {
     enqueue: u64,
     cycle: bool,
     configured: bool,
+    pub(super) full: bool,
 }
 
 impl EventRing {
@@ -212,7 +236,15 @@ impl EventRing {
     /// yet acknowledged via `ERDP`.
     #[inline]
     pub(super) fn has_pending_events(&self) -> bool {
-        self.configured && self.erdp != self.enqueue
+        self.configured && (self.full || self.erdp != self.enqueue)
+    }
+
+    pub(super) fn set_erdp(&mut self, addr: u64) {
+        let ptr = addr & ERDP_PTR_MASK;
+        if ptr != self.erdp {
+            self.full = false;
+        }
+        self.erdp = ptr;
     }
 
     pub(super) fn set_erstba(&mut self, mem: &GuestMemory, addr: u64) {
@@ -221,6 +253,7 @@ impl EventRing {
         self.seg_trb_idx = 0;
         self.cycle = true;
         self.configured = false;
+        self.full = false;
         self.erdp_split = ErdpSplit::Idle;
         self.has_high_segments = false;
         if self.erstba != 0
@@ -245,38 +278,64 @@ impl EventRing {
         }
     }
 
+    /// The slot after `slot`, across segment boundaries. Wrapping flips the producer cycle.
+    fn slot_after(&self, mem: &GuestMemory, slot: EventSlot) -> Option<EventSlot> {
+        let (_, size) = read_erst_entry(mem, self.erstba, slot.segment)?;
+        let index = slot.index.checked_add(1)?;
+        if index < size {
+            return Some(EventSlot { gpa: slot.gpa.checked_add(16)?, index, ..slot });
+        }
+        let wraps = slot.segment + 1 >= self.erstsz;
+        let segment = if wraps { 0 } else { slot.segment + 1 };
+        let (gpa, size) = read_erst_entry(mem, self.erstba, segment)?;
+        (size > 0).then_some(EventSlot { gpa, segment, index: 0, cycle: slot.cycle ^ wraps })
+    }
+
     /// Enqueue one Event TRB into guest RAM. Returns `true` when an interrupt should be raised.
+    ///
+    /// The slot before `ERDP` always stays empty (xHCI 1.1 §4.9.4): a producer that reached `ERDP`
+    /// would look like one with nothing to deliver. The last slot before it takes an Event Ring Full
+    /// Error in place of the event, and what follows is dropped until the guest moves `ERDP`.
     pub(super) fn push(&mut self, mem: &GuestMemory, mut trb: Trb) -> bool {
-        if !self.configured || self.erstba == 0 || self.erstsz == 0 {
+        if !self.configured || self.full || self.erstba == 0 || self.erstsz == 0 {
             return false;
         }
-        let Some((seg_base, seg_size)) = read_erst_entry(mem, self.erstba, self.seg_idx) else {
+        let Some((_, seg_size)) = read_erst_entry(mem, self.erstba, self.seg_idx) else {
             return false;
         };
-        if seg_size == 0 {
-            return false;
-        }
-        let gpa = self.enqueue;
-        trb.control = (trb.control & !1) | u32::from(self.cycle);
-        if !trb.write(mem, gpa) {
-            return false;
-        }
-        let _ = seg_base;
-        self.seg_trb_idx += 1;
         if self.seg_trb_idx >= seg_size {
-            self.seg_trb_idx = 0;
-            self.seg_idx += 1;
-            if self.seg_idx >= self.erstsz {
-                self.seg_idx = 0;
-                self.cycle = !self.cycle;
-            }
-            if let Some((next_base, _)) = read_erst_entry(mem, self.erstba, self.seg_idx) {
-                self.enqueue = next_base;
-            }
-        } else {
-            self.enqueue = self.enqueue.wrapping_add(16);
+            return false;
         }
-        if (self.enqueue >> 32) != 0 {
+        let slot = EventSlot {
+            gpa: self.enqueue,
+            segment: self.seg_idx,
+            index: self.seg_trb_idx,
+            cycle: self.cycle,
+        };
+        let Some(next) = self.slot_after(mem, slot) else { return false };
+        let Some(after_next) = self.slot_after(mem, next) else { return false };
+        let erdp = self.erdp & ERDP_PTR_MASK;
+        if next.gpa == erdp && next.gpa != slot.gpa {
+            // Only a guest that moved ERDP to an odd place gets here. No slot is left at all.
+            self.full = true;
+            return false;
+        }
+        // In a ring of one TRB, the next slot is this one.
+        let full = after_next.gpa == erdp || next.gpa == erdp;
+        if full {
+            trb =
+                Trb { param: 0, status: CC_EVENT_RING_FULL_ERROR << 24, control: TRB_HOST_CTRL_EVENT << 10 };
+        }
+        trb.control = (trb.control & !1) | u32::from(slot.cycle);
+        if !trb.write(mem, slot.gpa) {
+            return false;
+        }
+        self.enqueue = next.gpa;
+        self.seg_idx = next.segment;
+        self.seg_trb_idx = next.index;
+        self.cycle = next.cycle;
+        self.full = full;
+        if (next.gpa >> 32) != 0 {
             self.has_high_segments = true;
         }
         self.iman |= IMAN_IP;

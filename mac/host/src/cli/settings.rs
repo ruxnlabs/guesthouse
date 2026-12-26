@@ -5,7 +5,7 @@ use crate::cli::Problem;
 use crate::cli::args::{DiskAction, ForwardAction, NewOptions};
 use crate::clipboard::{self, Switch, ToGuest};
 use crate::launch::DiskFlush;
-use crate::network::{self, NetworkMode, NetworkSettings, PortForward};
+use crate::network::{self, NetworkMode, PortForward};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE, Machine};
 use crate::{auto_snapshot, create, extra_disks, guest_manage, security, sound, startup, throwaway};
@@ -68,11 +68,21 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
         )?;
     }
     writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
+    writeln!(out, "Local DNS:       {}", crate::local_dns::machine_hostname(&machine.name))?;
     if let Some(mac) = &machine.network.mac {
         writeln!(out, "MAC:             {mac}")?;
     }
     if let Some(iface) = &machine.network.bridge_interface {
         writeln!(out, "Bridge iface:    {iface}")?;
+    }
+    if let Some(iface) = &machine.network.only_through {
+        writeln!(out, "Only through:    {iface}")?;
+    }
+    if let Some(dns) = &machine.network.only_through_dns {
+        writeln!(out, "VPN DNS:         {dns}")?;
+    }
+    if machine.network.only_through.is_some() {
+        writeln!(out, "VPN IPv6:        {}", on_off(machine.network.only_through_ipv6))?;
     }
     for fwd in &machine.network.forwards {
         writeln!(out, "Forward:         {} 127.0.0.1:{} -> {}", fwd.protocol.name(), fwd.host, fwd.guest)?;
@@ -86,7 +96,14 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Start with Mac:  {}", on_off(machine.start_with_pc))?;
     writeln!(out, "On close:        {}", machine.on_close.name())?;
     writeln!(out, "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
+    writeln!(out, "Idle action:     {}", machine.idle_action.name())?;
+    writeln!(out, "Idle minutes:    {}", machine.idle_minutes)?;
+    writeln!(out, "Travel mode:     {}", on_off(machine.travel_mode))?;
+    if machine.travel_mode {
+        writeln!(out, "Travel idle min: {}", machine.travel_idle_minutes)?;
+    }
     writeln!(out, "Allow MCP:       {}", on_off(machine.allow_mcp))?;
+    writeln!(out, "Allow MCP exec:  {}", on_off(machine.allow_mcp_exec))?;
     writeln!(out, "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
     writeln!(out, "Throwaway:       {}", on_off(machine.throwaway))?;
     writeln!(out, "vTPM 2.0:        {}", on_off(machine.tpm))?;
@@ -108,6 +125,11 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     }
     if let Some(df) = &machine.disk_folder {
         writeln!(out, "Disk folder:     {df}")?;
+    }
+    let folder = Path::new(&machine.folder);
+    if let Some(chosen) = crate::recipes::read_chosen(folder) {
+        let outcome = crate::recipes::read_outcome(folder);
+        writeln!(out, "Recipe:          {}", crate::recipes::summary(&chosen, &outcome, machine.throwaway))?;
     }
     writeln!(out, "Extra disks:     {}", machine.extra_disks.len())?;
     Ok(())
@@ -190,6 +212,27 @@ pub fn set(
             next.mac = if value == "auto" || value == "none" { None } else { Some(value.to_owned()) };
             network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
         }
+        "only-through" => {
+            let mut next = machine.network.clone();
+            if value == "none" || value == "off" {
+                next.only_through = None;
+                next.only_through_ipv6 = false;
+            } else {
+                next.only_through = Some(value.to_owned());
+            }
+            network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
+        }
+        "only-through-dns" => {
+            let mut next = machine.network.clone();
+            next.only_through_dns =
+                if value == "none" || value == "off" { None } else { Some(value.to_owned()) };
+            network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
+        }
+        "only-through-ipv6" => {
+            let mut next = machine.network.clone();
+            next.only_through_ipv6 = parse_bool(value, key)?;
+            network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
+        }
         "sound" => sound::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "start-with-pc" => startup::set_start_with_pc(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "on-close" => {
@@ -200,7 +243,35 @@ pub fn set(
             store::set_on_close(machines, id, action).map_err(fail)?;
         }
         "pause-on-sleep" => store::set_pause_on_sleep(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "idle-action" => {
+            let action = store::IdleAction::parse(value).map_err(Problem::Usage)?;
+            store::set_idle_action(machines, id, action).map_err(fail)?;
+        }
+        "idle-minutes" => {
+            let minutes: u32 = value.parse().map_err(|_| {
+                Problem::Usage(format!(
+                    "idle-minutes expects a whole number from {} to {}.",
+                    store::MIN_IDLE_MINUTES,
+                    store::MAX_IDLE_MINUTES
+                ))
+            })?;
+            store::set_idle_minutes(machines, id, minutes).map_err(fail)?;
+        }
+        "travel-mode" | "battery-mode" => {
+            store::set_travel_mode(machines, id, parse_bool(value, key)?).map_err(fail)?;
+        }
+        "travel-idle-minutes" => {
+            let minutes: u32 = value.parse().map_err(|_| {
+                Problem::Usage(format!(
+                    "travel-idle-minutes expects a whole number from {} to {}.",
+                    store::MIN_IDLE_MINUTES,
+                    store::MAX_IDLE_MINUTES
+                ))
+            })?;
+            store::set_travel_idle_minutes(machines, id, minutes).map_err(fail)?;
+        }
         "allow-mcp" => store::set_allow_mcp(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "allow-mcp-exec" => store::set_allow_mcp_exec(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "auto-snapshot" => auto_snapshot::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "throwaway" => throwaway::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "share" => {
@@ -224,7 +295,7 @@ pub fn set(
         }
         "vmm" => {
             let pref = crate::vmm::VmmPreference::parse(value)
-                .ok_or_else(|| Problem::Usage("vmm expects auto, qemu, or guesthouse-vmm.".into()))?;
+                .ok_or_else(|| Problem::Usage("vmm expects auto or guesthouse-vmm.".into()))?;
             refuse_unless_stopped(machines, machine).map_err(fail)?;
             store::set_vmm(machines, id, pref).map_err(fail)?;
         }
@@ -278,31 +349,74 @@ pub fn set(
     Ok(())
 }
 
-/// Adds or removes a loopback port forward rule.
+/// Adds, removes, lists, or auto-syncs loopback port forward rules (live on running NAT VMs).
 pub fn forward(
     machines: &Path,
     machine: &Machine,
     action: &ForwardAction,
     out: &mut dyn Write,
 ) -> Result<(), Problem> {
-    let mut next: NetworkSettings = machine.network.clone();
+    let host_name = crate::local_dns::machine_hostname(&machine.name);
     match action {
+        ForwardAction::List => {
+            let auto = network::list_auto_forwards(machines, &machine.id);
+            if machine.network.forwards.is_empty() && auto.is_empty() {
+                writeln!(out, "No port forwards configured for {}.", machine.name)?;
+                return Ok(());
+            }
+            for fwd in &machine.network.forwards {
+                writeln!(
+                    out,
+                    "{} 127.0.0.1:{} ({}:{}) -> {}",
+                    fwd.protocol.name(),
+                    fwd.host,
+                    host_name,
+                    fwd.host,
+                    fwd.guest
+                )?;
+            }
+            for fwd in &auto {
+                writeln!(
+                    out,
+                    "{} 127.0.0.1:{} ({}:{}) -> {} [auto]",
+                    fwd.protocol.name(),
+                    fwd.host,
+                    host_name,
+                    fwd.host,
+                    fwd.guest
+                )?;
+            }
+        }
+        ForwardAction::Auto => {
+            let synced = network::sync_guest_auto_forwards(machines, &machine.id).map_err(fail)?;
+            if synced.is_empty() {
+                writeln!(out, "No additional listening guest ports found for {}.", machine.name)?;
+            } else {
+                for fwd in &synced {
+                    writeln!(
+                        out,
+                        "Auto-forwarded {} 127.0.0.1:{} ({}:{}) -> {}",
+                        fwd.protocol.name(),
+                        fwd.host,
+                        host_name,
+                        fwd.host,
+                        fwd.guest
+                    )?;
+                }
+            }
+        }
         ForwardAction::Add { protocol, host, guest } => {
             let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
-            if next.forwards.contains(&rule) {
-                return Err(fail("That port forward rule already exists."));
-            }
-            next.forwards.push(rule);
-            network::set_network(machines, &machine.id, next).map_err(|errs| fail(errs.join("\n")))?;
-            writeln!(out, "Added {} port forward {host} -> {guest}.", protocol.name())?;
+            network::add_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
+            writeln!(
+                out,
+                "Added {} port forward 127.0.0.1:{host} ({host_name}:{host}) -> {guest}.",
+                protocol.name()
+            )?;
         }
         ForwardAction::Remove { protocol, host, guest } => {
-            let before = next.forwards.len();
-            next.forwards.retain(|r| !(r.protocol == *protocol && r.host == *host && r.guest == *guest));
-            if next.forwards.len() == before {
-                return Err(fail("No matching port forward rule was found."));
-            }
-            network::set_network(machines, &machine.id, next).map_err(|errs| fail(errs.join("\n")))?;
+            let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
+            network::remove_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
             writeln!(out, "Removed {} port forward {host} -> {guest}.", protocol.name())?;
         }
     }
@@ -363,6 +477,47 @@ pub fn disk(
     Ok(())
 }
 
+/// Lists all shipped and user recipes (`guesthouse-vm recipes`).
+pub fn list_recipes(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+    let listing = crate::recipes::list_all(machines);
+    if listing.entries.is_empty() {
+        writeln!(out, "No recipes found.")?;
+    } else {
+        for entry in &listing.entries {
+            writeln!(
+                out,
+                "{:<24} {:<10} {:<16} {}",
+                entry.key,
+                entry.recipe.guest.name(),
+                entry.recipe.name,
+                entry.recipe.description
+            )?;
+        }
+    }
+    for problem in &listing.problems {
+        writeln!(out, "Skipped {problem}")?;
+    }
+    Ok(())
+}
+
+/// Runs a machine's chosen recipe on a running guest (`guesthouse-vm recipe MACHINE`).
+pub fn run_recipe(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+    let outcome = crate::recipes::run_for_machine(machines, machine).map_err(fail)?;
+    match outcome {
+        crate::recipes::Outcome::Done => {
+            writeln!(out, "Recipe finished for {}.", machine.name)?;
+            Ok(())
+        }
+        crate::recipes::Outcome::Pending => {
+            writeln!(out, "Recipe for {} is still pending.", machine.name)?;
+            Ok(())
+        }
+        crate::recipes::Outcome::Failed { step, why } => {
+            Err(fail(format!("Recipe failed at \"{step}\": {why}")))
+        }
+    }
+}
+
 /// Creates a machine from existing disk and UEFI firmware images (`guesthouse-vm new`).
 pub fn new_machine(
     machines: &Path,
@@ -392,10 +547,63 @@ pub fn new_machine(
         .ok_or_else(|| Problem::Usage("Missing --vars PATH (edk2-arm-vars.fd).".into()))?;
 
     let (host_cores, host_memory_mb) = host_cpu_and_memory_mb();
+    let kind = opts.kind.as_deref().unwrap_or("linux");
+    let recipe_entry = match opts.set_up_for.as_deref() {
+        Some(wanted) => {
+            let guest = crate::recipes::recipe_guest_for_kind(kind)
+                .ok_or_else(|| fail(format!("Recipes are not supported for kind `{kind}`.")))?;
+            let entry = crate::recipes::find_for_guest(machines, guest, wanted).map_err(fail)?;
+            if entry.source == crate::recipes::Source::Yours && !opts.yes {
+                writeln!(
+                    out,
+                    "{}",
+                    crate::recipes::what_it_will_run(
+                        &entry.recipe,
+                        entry.source,
+                        &entry.file.display().to_string()
+                    )
+                )?;
+                return Err(Problem::Usage(
+                    "Pass --yes to confirm creating a machine with your own recipe.".into(),
+                ));
+            }
+            Some(entry)
+        }
+        None => None,
+    };
+
+    let (default_cores, default_mem_mb) = if let Some(entry) = &recipe_entry {
+        let is_win = kind == crate::launch::WINDOWS;
+        let max_ram = ((host_memory_mb / 1024).saturating_sub(2) as u32).max(2);
+        let fitted = crate::recipes::fit(
+            &entry.recipe.settings,
+            crate::recipes::Usual {
+                cores: host_cores.clamp(1, 4),
+                ram_gib: if is_win { 8 } else { 4 },
+                disk_gib: if is_win { 64 } else { 32 },
+            },
+            crate::recipes::Limits {
+                least_cores: if is_win { 2 } else { 1 },
+                most_cores: host_cores.max(2),
+                least_ram_gib: if is_win { 4 } else { 2 },
+                most_ram_gib: max_ram,
+                least_disk_gib: if is_win { 64 } else { 16 },
+                most_disk_gib: 1024,
+                most_vram_gib: 0,
+            },
+        );
+        for note in &fitted.notes {
+            writeln!(out, "{note}")?;
+        }
+        (fitted.cores, u64::from(fitted.ram_gib) * 1024)
+    } else {
+        (host_cores.clamp(1, 4), 4096)
+    };
+
     let req = create::NewMachine {
         name: name.to_owned(),
-        cores: opts.cores.unwrap_or_else(|| host_cores.clamp(1, 4)),
-        memory_mb: opts.memory_mb.unwrap_or(4096),
+        cores: opts.cores.unwrap_or(default_cores),
+        memory_mb: opts.memory_mb.unwrap_or(default_mem_mb),
         disk,
         firmware_code: code,
         firmware_vars: vars,
@@ -415,11 +623,21 @@ pub fn new_machine(
     if opts.remote_desktop.is_some() || opts.ssh.is_some() {
         let _ = guest_manage::set_remote_access(machines, &id, opts.remote_desktop, opts.ssh);
     }
-    if opts.lean == Some(true) {
-        let folder = machines.join(&id);
+    let folder = machines.join(&id);
+    let lean_on = opts.lean.unwrap_or_else(|| recipe_entry.as_ref().is_some_and(|e| e.recipe.lean));
+    if lean_on {
         let _ = crate::lean::write_lean(&folder, true);
     }
-    let _ = fs::metadata(machines.join(&id).join(MACHINE_FILE));
+    if let Some(entry) = &recipe_entry {
+        crate::recipes::record_entry(&folder, entry).map_err(fail)?;
+        if opts.skip_scanning == Some(true)
+            && kind == crate::launch::WINDOWS
+            && !entry.recipe.scan_exclusions.is_empty()
+        {
+            let _ = crate::scan_exclusions::write_exclusions(&folder, &entry.recipe.scan_exclusions);
+        }
+    }
+    let _ = fs::metadata(folder.join(MACHINE_FILE));
     writeln!(out, "Created machine `{name}` (id: {id}).")?;
     writeln!(out, "Start it with: guesthouse-vm start {name}")?;
     Ok(())

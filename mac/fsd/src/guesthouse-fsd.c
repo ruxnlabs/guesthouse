@@ -51,7 +51,11 @@ typedef struct Node {
     ino_t ino;
     uint32_t next_free;
     int fd;
+    int link_parent_fd;
+    char *link_name;
     bool dir;
+    bool symlink;
+    bool link_parent_root;
     bool data_dirty;      /* Host edit observed via FSEvents; drop FOPEN_KEEP_CACHE on next OPEN */
     bool has_self_stat;   /* Last guest mutation stat for FSEvents self-echo suppression */
     uint64_t clean_epoch; /* global_dirty_epoch when node cache was last validated */
@@ -258,7 +262,7 @@ static void submit_pipe(const struct ghfs_request *r)
         return;
     }
     Job job = { .token = h->unique, .worker_idx = (uint8_t)(h->unique % GHFS_WORKERS) };
-    if (len < sizeof(job.in) || node->dir || !node->opens) {
+    if (len < sizeof(job.in) || node->dir || node->symlink || !node->opens) {
         respond_pipe(pipe_reply, h->unique, -22);
         return;
     }
@@ -372,7 +376,7 @@ static void submit_shm(const struct ghfs_doorbell *db)
         .token = db->token,
         .rep_base = rep_base,
     };
-    if (len < sizeof(job.in) || node->dir || !node->opens) {
+    if (len < sizeof(job.in) || node->dir || node->symlink || !node->opens) {
         respond_shm(rep_base, slot, db->token, -22, jumbo);
         return;
     }
@@ -604,7 +608,7 @@ int main(int argc, char **argv)
     if (dup2(devnull, STDERR_FILENO) < 0 || close(devnull)) {
         return 1;
     }
-    nodes[0] = (Node){ .id = FUSE_ROOT_ID, .ino = st.st_ino, .fd = fd, .dir = true };
+    nodes[0] = (Node){ .id = FUSE_ROOT_ID, .ino = st.st_ino, .fd = fd, .link_parent_fd = -1, .dir = true };
     device = st.st_dev;
     /* The helper never changes credentials. Compare each fresh stat
      * against the owner verified at startup. */

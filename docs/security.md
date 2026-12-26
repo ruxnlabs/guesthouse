@@ -54,7 +54,7 @@ The Mac app has none of the Linux Landlock/seccomp jails above. What's in place:
 
 - **Several Mac processes enter a macOS Seatbelt sandbox by themselves** once they have opened what they need, and can't leave it again.
   - `guesthouse-vmm` carries the `com.apple.security.hypervisor` entitlement and enters a Seatbelt sandbox by default.
-  - `guesthouse-kosm-helper` runs the split networking, audio, and VirtIO-FS supervision helpers in Seatbelt sandboxes with zero entitlements.
+  - `guesthouse-bus-helper` is signed as `com.ruxn.guesthouse.bus-helper` with zero entitlements. It runs the networking, audio, and VirtIO-FS supervision helpers in Seatbelt sandboxes.
   - `guesthouse-fsd` enters a Seatbelt sandbox restricted to the selected Linux shared folder before handling guest requests.
   - The keeper, which holds `guesthouse-vmm`'s connection and the guest's memory so that another graphics process can take over after a crash, can open no file, reach no network and no service of the system's, and start no program: all it may do is remove its own socket.
   - The video decoder of a Windows or Linux machine, `guesthouse-vdec`, reads nothing in your home folder, writes no file, reaches no network but the one socket `guesthouse-vmm` gives it, and starts no program. It can still read the rest of the disk and look up any of the system's services, since VideoToolbox's hardware decode runs in one of them.

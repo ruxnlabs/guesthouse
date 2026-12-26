@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Finding the programs and firmware the app runs, so a person never has to type a path:
-//! `guesthouse-vmm` and QEMU, which run the machines, `guesthouse-kosm-helper`, and `rmhost`,
+//! `guesthouse-vmm` and QEMU, which run the machines, `guesthouse-bus-helper`, and `rmhost`,
 //! which shares a machine's screen with other devices.
 //!
 //! The places, in the order they are tried:
@@ -21,12 +21,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Executable filename of the sandboxed Kosm-Bus helper process.
-pub const KOSM_HELPER_BINARY: &str = "guesthouse-kosm-helper";
-/// Environment variable specifying an explicit `guesthouse-kosm-helper` binary path.
-pub const KOSM_HELPER_ENV: &str = "GUESTHOUSE_KOSM_HELPER";
-/// Standard macOS app-bundle helper path for `guesthouse-kosm-helper`.
-const BUNDLED_KOSM_HELPER: &str = "/Applications/Guesthouse.app/Contents/Helpers/guesthouse-kosm-helper";
+/// Executable filename of the sandboxed Guesthouse-Bus helper process.
+pub const BUS_HELPER_BINARY: &str = "guesthouse-bus-helper";
+/// Environment variable specifying an explicit `guesthouse-bus-helper` binary path.
+pub const BUS_HELPER_ENV: &str = "GUESTHOUSE_BUS_HELPER";
+pub const LEGACY_KOSM_HELPER_ENV: &str = "GUESTHOUSE_KOSM_HELPER";
+/// Standard macOS app-bundle helper path for `guesthouse-bus-helper`.
+const BUNDLED_BUS_HELPER: &str = "/Applications/Guesthouse.app/Contents/Helpers/guesthouse-bus-helper";
 
 /// A program the app runs that is not part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +35,8 @@ pub enum Tool {
     Qemu,
     /// The native Apple Silicon virtual machine monitor.
     NativeVmm,
-    /// The sandboxed Kosm-Bus helper process.
-    KosmHelper,
+    /// The sandboxed Guesthouse-Bus helper process.
+    BusHelper,
     Rmhost,
     /// The graphics process, which runs each machine's graphics device.
     PvgHost,
@@ -53,7 +54,7 @@ impl Tool {
         match self {
             Tool::Qemu => "QEMU, the program that runs the machines",
             Tool::NativeVmm => "guesthouse-vmm, the native Apple Silicon virtual machine monitor",
-            Tool::KosmHelper => "guesthouse-kosm-helper, the sandboxed Kosm-Bus helper process",
+            Tool::BusHelper => "guesthouse-bus-helper, the sandboxed bus helper",
             Tool::Rmhost => "rmhost, the program that shares a machine's screen with other devices",
             Tool::PvgHost => "guesthouse-pvg-host, the graphics process",
             Tool::PvgQemu => "a QEMU with the graphics device's forwarding (pvg-fwd)",
@@ -67,7 +68,7 @@ impl Tool {
         match self {
             Tool::Qemu | Tool::PvgQemu => "qemu-system-aarch64",
             Tool::NativeVmm => crate::vmm::NATIVE_VMM_BINARY,
-            Tool::KosmHelper => KOSM_HELPER_BINARY,
+            Tool::BusHelper => BUS_HELPER_BINARY,
             Tool::Rmhost => "rmhost",
             Tool::PvgHost => "guesthouse-pvg-host",
             Tool::Share => guesthouse_share_core::SHARE_PROGRAM,
@@ -79,13 +80,22 @@ impl Tool {
         match self {
             Tool::Qemu => "GUESTHOUSE_QEMU",
             Tool::NativeVmm => crate::vmm::VMM_BIN_ENV,
-            Tool::KosmHelper => KOSM_HELPER_ENV,
+            Tool::BusHelper => BUS_HELPER_ENV,
             Tool::Rmhost => "GUESTHOUSE_RMHOST",
             Tool::PvgHost => "GUESTHOUSE_PVG_HOST",
             Tool::PvgQemu => "GUESTHOUSE_PVG_QEMU",
             Tool::Share => "GUESTHOUSE_SHARE",
             Tool::Vdec => "GUESTHOUSE_VDEC",
         }
+    }
+
+    fn environment_path(self, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+        let non_empty = |name| env(name).filter(|path| !path.is_empty());
+        let value = match self {
+            Tool::BusHelper => non_empty(BUS_HELPER_ENV).or_else(|| non_empty(LEGACY_KOSM_HELPER_ENV)),
+            _ => non_empty(self.environment()),
+        };
+        value.map(PathBuf::from)
     }
 }
 
@@ -151,9 +161,7 @@ impl Places {
         }
         Places {
             setting,
-            environment: crate::environment::development(tool.environment())
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from),
+            environment: tool.environment_path(crate::environment::development),
             bundled,
             lab: std::env::var_os("HOME")
                 .map(|home| crate::lab::builds(tool, Path::new(&home)))
@@ -238,7 +246,7 @@ pub fn find_firmware(dirs: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
 pub struct Programs {
     pub qemu: Option<PathBuf>,
     pub native_vmm: Option<PathBuf>,
-    pub kosm_helper: Option<PathBuf>,
+    pub bus_helper: Option<PathBuf>,
     pub rmhost: Option<PathBuf>,
     pub pvg_host: Option<PathBuf>,
     pub share: Option<PathBuf>,
@@ -261,7 +269,7 @@ impl Programs {
             return Programs {
                 qemu: bundled(Tool::Qemu),
                 native_vmm: bundled(Tool::NativeVmm),
-                kosm_helper: bundled(Tool::KosmHelper),
+                bus_helper: bundled(Tool::BusHelper),
                 rmhost: bundled(Tool::Rmhost),
                 pvg_host: bundled(Tool::PvgHost),
                 share: bundled(Tool::Share),
@@ -276,8 +284,9 @@ impl Programs {
         Programs {
             qemu: path(Tool::Qemu.environment()),
             native_vmm: path(Tool::NativeVmm.environment()).or_else(|| bundled_if_file(Tool::NativeVmm)),
-            kosm_helper: path(Tool::KosmHelper.environment()).or_else(|| bundled_if_file(Tool::KosmHelper)),
-            rmhost: path(Tool::Rmhost.environment()),
+            bus_helper: Tool::BusHelper.environment_path(&env).or_else(|| bundled_if_file(Tool::BusHelper)),
+            // An adopted CLI start has no app request naming its remote-view helper.
+            rmhost: path(Tool::Rmhost.environment()).or_else(|| bundled_if_file(Tool::Rmhost)),
             pvg_host: path(Tool::PvgHost.environment()),
             share: path(Tool::Share.environment()).or_else(|| bundled_if_file(Tool::Share)),
             vdec: path(Tool::Vdec.environment()).or_else(|| bundled_if_file(Tool::Vdec)),
@@ -317,7 +326,10 @@ pub fn locate(tool: Tool, places: &Places) -> Result<Found, String> {
     }
     let prefix = passed_over.unwrap_or_default();
 
-    let environment = format!("Set by {} in the environment.", tool.environment());
+    let environment = match tool {
+        Tool::BusHelper => format!("Set by {BUS_HELPER_ENV} or {LEGACY_KOSM_HELPER_ENV} in the environment."),
+        _ => format!("Set by {} in the environment.", tool.environment()),
+    };
     let candidates = [
         (&places.environment, Source::Environment, environment.as_str()),
         (&places.bundled, Source::Bundled, "The copy that comes inside Guesthouse."),
@@ -369,15 +381,15 @@ pub fn find_native_vmm(qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
     crate::vmm::find_native_vmm_binary_for(qemu, signed)
 }
 
-/// Pure testable lookup for the sandboxed `guesthouse-kosm-helper` binary.
+/// Pure testable lookup for the sandboxed `guesthouse-bus-helper` binary.
 ///
 /// Search order:
-/// 1. Explicit `env_bin` (`GUESTHOUSE_KOSM_HELPER`).
-/// 2. Sibling `guesthouse-kosm-helper` next to `vmm_or_qemu` (direct or canonical).
-/// 3. `Contents/Helpers/guesthouse-kosm-helper` in the app bundle `current_exe` belongs to.
-/// 4. `/Applications/Guesthouse.app/Contents/Helpers/guesthouse-kosm-helper` when `allow_app_bundle`
+/// 1. Explicit `env_bin` (`GUESTHOUSE_BUS_HELPER`, formerly `GUESTHOUSE_KOSM_HELPER`).
+/// 2. Sibling `guesthouse-bus-helper` next to `vmm_or_qemu` (direct or canonical).
+/// 3. `Contents/Helpers/guesthouse-bus-helper` in the app bundle `current_exe` belongs to.
+/// 4. `/Applications/Guesthouse.app/Contents/Helpers/guesthouse-bus-helper` when `allow_app_bundle`
 ///    is set.
-pub fn find_kosm_helper_in(
+pub fn find_bus_helper_in(
     env_bin: Option<&Path>,
     vmm_or_qemu: Option<&Path>,
     current_exe: Option<&Path>,
@@ -387,25 +399,25 @@ pub fn find_kosm_helper_in(
         return Some(path.to_path_buf());
     }
     if let Some(base) = vmm_or_qemu {
-        let direct = base.with_file_name(KOSM_HELPER_BINARY);
+        let direct = base.with_file_name(BUS_HELPER_BINARY);
         if is_executable_regular_file(&direct) {
             return Some(direct);
         }
         if let Ok(canon) = base.canonicalize() {
-            let sibling = canon.with_file_name(KOSM_HELPER_BINARY);
+            let sibling = canon.with_file_name(BUS_HELPER_BINARY);
             if is_executable_regular_file(&sibling) {
                 return Some(sibling);
             }
         }
     }
     if let Some(helpers) = current_exe.and_then(helpers_beside) {
-        let candidate = helpers.join(KOSM_HELPER_BINARY);
+        let candidate = helpers.join(BUS_HELPER_BINARY);
         if is_executable_regular_file(&candidate) {
             return Some(candidate);
         }
     }
     if allow_app_bundle {
-        let bundled = PathBuf::from(BUNDLED_KOSM_HELPER);
+        let bundled = PathBuf::from(BUNDLED_BUS_HELPER);
         if is_executable_regular_file(&bundled) {
             return Some(bundled);
         }
@@ -413,17 +425,16 @@ pub fn find_kosm_helper_in(
     None
 }
 
-/// Locates `guesthouse-kosm-helper` on this Mac. Signed builds ignore environment overrides and
+/// Locates `guesthouse-bus-helper` on this Mac. Signed builds ignore environment overrides and
 /// only accept a sibling inside their own app bundle.
-pub fn find_kosm_helper(vmm_or_qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
+pub fn find_bus_helper(vmm_or_qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     if signed {
-        return find_kosm_helper_in(None, vmm_or_qemu, exe.as_deref(), false);
+        return find_bus_helper_in(None, vmm_or_qemu, exe.as_deref(), false);
     }
-    let env_bin =
-        crate::environment::development(KOSM_HELPER_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env_bin = Tool::BusHelper.environment_path(crate::environment::development);
     let allow_app_bundle = vmm_or_qemu.is_none() && !crate::environment::isolated();
-    find_kosm_helper_in(env_bin.as_deref(), vmm_or_qemu, exe.as_deref(), allow_app_bundle)
+    find_bus_helper_in(env_bin.as_deref(), vmm_or_qemu, exe.as_deref(), allow_app_bundle)
 }
 
 /// `locate`, and then a look at what the program found can do: a QEMU with no `pvg-fwd` is
@@ -601,7 +612,7 @@ mod tests {
         let value = match name {
             "GUESTHOUSE_QEMU" => "/e/qemu",
             "GUESTHOUSE_VMM_BIN" => "/e/vmm",
-            "GUESTHOUSE_KOSM_HELPER" => "/e/kosm-helper",
+            "GUESTHOUSE_BUS_HELPER" => "/e/bus-helper",
             "GUESTHOUSE_RMHOST" => "/e/rmhost",
             "GUESTHOUSE_PVG_HOST" => "/e/pvg",
             "GUESTHOUSE_SHARE" => "/e/share",
@@ -615,6 +626,24 @@ mod tests {
     }
 
     #[test]
+    fn bus_helper_prefers_the_new_environment_name_and_ignores_both_when_signed() {
+        let choose = |signed, primary: Option<&str>, legacy: Option<&str>| {
+            Programs::choose(signed, None, |name| match name {
+                "GUESTHOUSE_BUS_HELPER" => primary.map(Into::into),
+                "GUESTHOUSE_KOSM_HELPER" => legacy.map(Into::into),
+                _ => None,
+            })
+            .bus_helper
+        };
+        assert_eq!(choose(false, Some("/new/helper"), Some("/legacy/helper")), Some("/new/helper".into()));
+        assert_eq!(choose(false, None, Some("/legacy/helper")), Some("/legacy/helper".into()));
+        assert_eq!(choose(false, Some(""), Some("/legacy/helper")), Some("/legacy/helper".into()));
+        assert_eq!(choose(false, Some(""), Some("")), None);
+        assert_eq!(choose(true, Some("/new/helper"), Some("/legacy/helper")), None);
+        assert_eq!(choose(true, None, Some("/legacy/helper")), None);
+    }
+
+    #[test]
     fn a_signed_agent_starts_with_its_bundle_s_programs_only() {
         let exe = Path::new("/Applications/Guesthouse.app/Contents/MacOS/guesthouse-agent");
         let chosen = Programs::choose(true, Some(exe), environment);
@@ -624,7 +653,7 @@ mod tests {
             Programs {
                 qemu: Some(helpers.join("qemu-system-aarch64")),
                 native_vmm: Some(helpers.join("guesthouse-vmm")),
-                kosm_helper: Some(helpers.join("guesthouse-kosm-helper")),
+                bus_helper: Some(helpers.join("guesthouse-bus-helper")),
                 rmhost: Some(helpers.join("rmhost")),
                 pvg_host: Some(helpers.join("guesthouse-pvg-host")),
                 share: Some(helpers.join("guesthouse-share")),
@@ -668,7 +697,7 @@ mod tests {
         let chosen = Programs::choose(false, None, environment);
         assert_eq!(chosen.qemu, Some(PathBuf::from("/e/qemu")));
         assert_eq!(chosen.native_vmm, Some(PathBuf::from("/e/vmm")));
-        assert_eq!(chosen.kosm_helper, Some(PathBuf::from("/e/kosm-helper")));
+        assert_eq!(chosen.bus_helper, Some(PathBuf::from("/e/bus-helper")));
         assert_eq!(chosen.rmhost, Some(PathBuf::from("/e/rmhost")));
         assert_eq!(chosen.pvg_host, Some(PathBuf::from("/e/pvg")));
         assert_eq!(chosen.share, Some(PathBuf::from("/e/share")));
@@ -679,16 +708,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_agent_can_resume_sharing_with_its_bundled_rmhost() {
+        let dir = Scratch::new("adopt-share");
+        let exe = dir.0.join("Contents/MacOS/guesthouse-agent");
+        let helpers = dir.0.join("Contents/Helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        let rmhost = dir.file("Contents/Helpers/rmhost");
+        assert_eq!(Programs::choose(false, Some(&exe), |_| None).rmhost, Some(rmhost));
+        assert_eq!(Programs::choose(false, Some(&exe), environment).rmhost, Some("/e/rmhost".into()));
+    }
+
+    #[test]
     fn a_request_names_a_program_only_to_a_build_that_is_not_signed() {
         assert_eq!(requested(false, Some("/q")), Some("/q"));
         assert_eq!(requested(true, Some("/q")), None);
     }
 
     #[test]
-    fn native_vmm_and_kosm_helper_tools_resolve_like_other_helpers() {
+    fn native_vmm_and_bus_helper_tools_resolve_like_other_helpers() {
         let dir = Scratch::new("native-tools");
-        for (tool, name) in
-            [(Tool::NativeVmm, "guesthouse-vmm"), (Tool::KosmHelper, "guesthouse-kosm-helper")]
+        for (tool, name) in [(Tool::NativeVmm, "guesthouse-vmm"), (Tool::BusHelper, "guesthouse-bus-helper")]
         {
             assert_eq!(tool.file_name(), name);
             let bundled = dir.file(name);
@@ -724,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn virtiofs_helper_and_kosm_helper_resolve_beside_native_vmm_without_qemu() {
+    fn virtiofs_helper_and_bus_helper_resolve_beside_native_vmm_without_qemu() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = Scratch::new("fsd-native");
@@ -736,32 +775,32 @@ mod tests {
         let vmm = helpers.join("guesthouse-vmm");
         let exe = macos.join("Guesthouse");
         let fsd = helpers.join("guesthouse-fsd");
-        let kosm = helpers.join(KOSM_HELPER_BINARY);
+        let bus = helpers.join(BUS_HELPER_BINARY);
         fs::write(&vmm, "").unwrap();
         fs::write(&exe, "").unwrap();
         assert!(!has_virtiofs_helper(&vmm));
         assert!(!has_virtiofs_helper_in_bundle(&exe));
         assert!(!has_virtiofs_helper_for(Some(&vmm), None, Some(&exe)));
-        assert_eq!(find_kosm_helper_in(None, Some(&vmm), Some(&exe), false), None);
+        assert_eq!(find_bus_helper_in(None, Some(&vmm), Some(&exe), false), None);
 
         // Non-executable files are ignored.
         fs::write(&fsd, "").unwrap();
-        fs::write(&kosm, "").unwrap();
+        fs::write(&bus, "").unwrap();
         assert!(!has_virtiofs_helper(&vmm));
-        assert_eq!(find_kosm_helper_in(None, Some(&vmm), Some(&exe), false), None);
+        assert_eq!(find_bus_helper_in(None, Some(&vmm), Some(&exe), false), None);
 
         // Executable helpers next to guesthouse-vmm / in Contents/Helpers are found without QEMU.
         fs::set_permissions(&fsd, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&kosm, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bus, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(has_virtiofs_helper(&vmm));
         assert!(has_virtiofs_helper_in_bundle(&exe));
         assert!(has_virtiofs_helper_for(Some(&vmm), None, None));
         assert!(has_virtiofs_helper_for(None, None, Some(&exe)));
-        assert_eq!(find_kosm_helper_in(None, Some(&vmm), None, false), Some(kosm.clone()));
-        assert_eq!(find_kosm_helper_in(None, None, Some(&exe), false), Some(kosm.clone()));
+        assert_eq!(find_bus_helper_in(None, Some(&vmm), None, false), Some(bus.clone()));
+        assert_eq!(find_bus_helper_in(None, None, Some(&exe), false), Some(bus.clone()));
 
-        let env_kosm = dir.file("custom-kosm-helper");
-        fs::set_permissions(&env_kosm, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(find_kosm_helper_in(Some(&env_kosm), Some(&vmm), Some(&exe), false), Some(env_kosm));
+        let env_bus = dir.file("custom-bus-helper");
+        fs::set_permissions(&env_bus, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_bus_helper_in(Some(&env_bus), Some(&vmm), Some(&exe), false), Some(env_bus));
     }
 }

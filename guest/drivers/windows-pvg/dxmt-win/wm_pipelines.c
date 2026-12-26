@@ -291,3 +291,35 @@ obj_handle_t RuxnNewCounterHeap(uint32_t count)
 	LeaveCriticalSection(&lock);
 	return h;
 }
+
+WINEMETAL_API bool RuxnKosmGetContextIdentity(uint32_t *ctx_index, uint32_t *open_serial,
+					      uint32_t *helper_epoch, uint32_t *features)
+{
+	return wm_kosm_context_identity(ctx_index, open_serial, helper_epoch, features);
+}
+
+WINEMETAL_API uint64_t RuxnKosmLastCommit(void)
+{
+	return wm_kosm_last_commit();
+}
+
+WINEMETAL_API bool RuxnKosmQueueWaitCtx(uint32_t producer_ctx, uint32_t producer_queue,
+					uint32_t producer_open_serial, uint64_t commit_no)
+{
+	bool ok;
+
+	EnterCriticalSection(&lock);
+	ok = wm_kosm_queue_wait_ctx(producer_ctx, producer_queue, producer_open_serial, commit_no);
+	LeaveCriticalSection(&lock);
+	return ok;
+}
+
+WINEMETAL_API bool RuxnKosmMarkSurfaceCommit(uint64_t surface_token, uint64_t commit_no)
+{
+	return wm_kosm_mark_surface_commit(surface_token, commit_no);
+}
+
+WINEMETAL_API void RuxnKosmSetSurfaceCommitNotify(wm_kosm_surface_commit_fn fn)
+{
+	wm_kosm_set_surface_commit_notify(fn);
+}

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lock-free shared-memory SPSC binary input ring writer for both:
-//! 1. **Kosm-Bus Direct BAR 4** (`<run_dir>/kosm-input.shm` + `<run_dir>/kosm-input.wake`, preferred):
-//!    512-byte `KosmRingHdr` (`"KRNG"`, `service_id = 2`, `desc_offset = 4096`, 64-bit `head`/`tail`,
+//! 1. **Guesthouse-Bus Direct BAR 4** (`<run_dir>/guesthouse-input.shm` + `<run_dir>/guesthouse-input.wake`, preferred):
+//!    512-byte `GhRingHdr` (`"KRNG"`, `service_id = 2`, `desc_offset = 4096`, 64-bit `head`/`tail`,
 //!    3-state `irq_state` `ALWAYS`/`ARMED`/`FIRED`, and `svc_state` capabilities at offset 384).
-//! 2. **Legacy QEMU `guesthouse-input-ring`** (`<run_dir>/input.ring` + `<run_dir>/input.wake`):
-//!    Matches `include/ui/kosm-input-ring.h` (qemu/mac/patches/0031-kosm-input.patch) with `"KINP"`.
+//! 2. **Legacy input ring** (`<run_dir>/input.ring` + `<run_dir>/input.wake`):
+//!    `"KINP"` format retained for backward compatibility with older callers and tests.
 //!
 //! Both formats carry identical 16-byte `RingEvent` entries at offset 4096.
 
@@ -29,7 +29,7 @@ const FLOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(10);
 const FLOCK_RETRY_SLEEP: Duration = Duration::from_micros(250);
 
 /// Advisory `flock(LOCK_EX | LOCK_NB)` RAII guard serializing concurrent host producers (e.g.
-/// `guesthouse-screen` and `guesthouse-vmm`) appending batches to `kosm-input.shm` with a bounded
+/// `guesthouse-screen` and `guesthouse-vmm`) appending batches to `guesthouse-input.shm` with a bounded
 /// retry so a stalled peer can never deadlock the caller.
 struct FlockGuard {
     fd: RawFd,
@@ -78,21 +78,19 @@ impl Drop for FlockGuard {
     }
 }
 
-/// Derives `<run_dir>/input.ring` from a standard `<run_dir>/input.sock` QMP path.
+/// Derives the shared-memory input ring path from a run-folder control or legacy input socket:
+/// - `<run_dir>/vmm.sock` -> `<run_dir>/guesthouse-input.shm`
+/// - `<run_dir>/input.sock` -> `<run_dir>/input.ring` (legacy compatibility; `InputRingWriter::open`
+///   still upgrades to `<run_dir>/guesthouse-input.shm` when present)
 pub fn ring_path_for_qmp(qmp_path: &Path) -> Option<PathBuf> {
-    if qmp_path.file_name().and_then(|n| n.to_str()) == Some(crate::launch::INPUT_SOCKET_FILE) {
-        Some(qmp_path.with_file_name(crate::launch::INPUT_RING_FILE))
-    } else {
-        None
-    }
-}
-
-/// Derives the sibling Kosm-Bus `<run_dir>/kosm-input.shm` path when given `<run_dir>/input.ring`.
-pub fn kosm_bus_shm_path_for(ring_path: &Path) -> Option<PathBuf> {
-    if ring_path.file_name().and_then(|n| n.to_str()) == Some(crate::launch::INPUT_RING_FILE) {
-        Some(ring_path.with_file_name(KOSM_BUS_INPUT_SHM_FILE))
-    } else {
-        None
+    match qmp_path.file_name().and_then(|n| n.to_str()) {
+        Some(name) if name == crate::vmm::NATIVE_CONTROL_SOCKET => {
+            Some(qmp_path.with_file_name(BUS_INPUT_SHM_FILE))
+        }
+        Some(name) if name == crate::launch::INPUT_SOCKET_FILE => {
+            Some(qmp_path.with_file_name(crate::launch::INPUT_RING_FILE))
+        }
+        _ => None,
     }
 }
 
@@ -115,11 +113,11 @@ fn c_path(path: &Path) -> io::Result<CString> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RingFormat {
     Legacy,
-    KosmBus,
+    GuesthouseBus,
 }
 
-/// Producer handle to either Kosm-Bus Direct BAR 4 (`kosm-input.shm`) or legacy QEMU
-/// `guesthouse-input-ring` (`input.ring`).
+/// Producer handle to either Guesthouse-Bus Direct BAR 4 (`guesthouse-input.shm`) or legacy (`input.ring`)
+/// shared-memory input rings.
 pub struct InputRingWriter {
     format: RingFormat,
     base: NonNull<u8>,
@@ -129,7 +127,7 @@ pub struct InputRingWriter {
     mask: u32,
     generation: u64,
     epoch: u32,
-    qemu_pid: u32,
+    peer_pid: u32,
     dev: u64,
     ino: u64,
     ring_path: PathBuf,
@@ -144,23 +142,29 @@ unsafe impl Send for InputRingWriter {}
 impl InputRingWriter {
     /// Opens an existing input ring at `ring_path` and its sibling wake FIFO.
     ///
-    /// When `ring_path` names `<run_dir>/input.ring`, prefers the Kosm-Bus Direct BAR 4 ring
-    /// `<run_dir>/kosm-input.shm` + `<run_dir>/kosm-input.wake` if present and valid, falling back
-    /// seamlessly to legacy `input.ring`.
+    /// Older VMMs publish the same bus ring under `kosm-input.shm`. Only callers asking
+    /// for `input.ring` can also fall back to the original QEMU ring.
     pub fn open(ring_path: &Path) -> io::Result<Self> {
-        if let Some(shm_path) = kosm_bus_shm_path_for(ring_path)
-            && let Ok(writer) = Self::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path))
-        {
-            return Ok(writer);
+        let open = |path: &Path| Self::open_with_wake(path, &wake_path_for_ring(path));
+        let legacy_bus = || open(&ring_path.with_file_name(LEGACY_BUS_INPUT_SHM_FILE));
+        match ring_path.file_name().and_then(|name| name.to_str()) {
+            Some(crate::launch::INPUT_RING_FILE) => open(&ring_path.with_file_name(BUS_INPUT_SHM_FILE))
+                .or_else(|_| legacy_bus())
+                .or_else(|_| open(ring_path)),
+            Some(BUS_INPUT_SHM_FILE) => match open(ring_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => legacy_bus(),
+                result => result,
+            },
+            _ => open(ring_path),
         }
-        Self::open_with_wake(ring_path, &wake_path_for_ring(ring_path))
     }
 
-    /// Opens the preferred input ring in the same run folder as `qmp_path` (`kosm-input.shm` first,
-    /// then legacy `input.ring`).
+    /// Opens the preferred input ring in the same run folder as `qmp_path` (`guesthouse-input.shm` for
+    /// `vmm.sock`, or `guesthouse-input.shm` with legacy `input.ring` fallback for `input.sock`).
     pub fn open_for_qmp(qmp_path: &Path) -> io::Result<Self> {
-        let ring_path = ring_path_for_qmp(qmp_path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an input QMP socket path"))?;
+        let ring_path = ring_path_for_qmp(qmp_path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "not a VMM control or input socket path")
+        })?;
         Self::open(&ring_path)
     }
 
@@ -183,7 +187,7 @@ impl InputRingWriter {
         }
         let file_len = usize::try_from(st.st_size)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative ring file size"))?;
-        if file_len < KOSM_INPUT_HEADER_SIZE {
+        if file_len < GH_INPUT_HEADER_SIZE {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "input ring shorter than header"));
         }
 
@@ -191,7 +195,7 @@ impl InputRingWriter {
         let hdr_ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                KOSM_INPUT_HEADER_SIZE,
+                GH_INPUT_HEADER_SIZE,
                 libc::PROT_READ,
                 libc::MAP_SHARED,
                 ring_fd.as_raw_fd(),
@@ -202,20 +206,20 @@ impl InputRingWriter {
             return Err(io::Error::last_os_error());
         }
         let probe_res = {
-            // SAFETY: `hdr_ptr` is page-aligned and mapped for KOSM_INPUT_HEADER_SIZE bytes.
+            // SAFETY: `hdr_ptr` is page-aligned and mapped for GH_INPUT_HEADER_SIZE bytes.
             let magic = unsafe { &*(hdr_ptr as *const AtomicU32) }.load(Ordering::Acquire);
-            if magic == KOSM_BUS_RING_MAGIC {
-                let hdr = unsafe { &*(hdr_ptr as *const KosmRingHdr) };
-                validate_kosm_bus_header(hdr, file_len)
-                    .map(|(cap, desc_offset)| (RingFormat::KosmBus, cap, desc_offset))
+            if magic == GH_BUS_RING_MAGIC {
+                let hdr = unsafe { &*(hdr_ptr as *const GhRingHdr) };
+                validate_bus_header(hdr, file_len)
+                    .map(|(cap, desc_offset)| (RingFormat::GuesthouseBus, cap, desc_offset))
             } else {
                 let hdr = unsafe { &*(hdr_ptr as *const RingHeader) };
-                validate_header(hdr, file_len).map(|cap| (RingFormat::Legacy, cap, KOSM_INPUT_HEADER_SIZE))
+                validate_header(hdr, file_len).map(|cap| (RingFormat::Legacy, cap, GH_INPUT_HEADER_SIZE))
             }
         };
-        unsafe { libc::munmap(hdr_ptr, KOSM_INPUT_HEADER_SIZE) };
+        unsafe { libc::munmap(hdr_ptr, GH_INPUT_HEADER_SIZE) };
         let (format, capacity, desc_offset) = probe_res?;
-        let map_size = desc_offset + (capacity as usize) * KOSM_INPUT_ENTRY_SIZE;
+        let map_size = desc_offset + (capacity as usize) * GH_INPUT_ENTRY_SIZE;
 
         let mapped = unsafe {
             libc::mmap(
@@ -232,7 +236,7 @@ impl InputRingWriter {
         }
         let base = NonNull::new(mapped.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
 
-        // Open wake FIFO non-blocking with F_SETNOSIGPIPE so a dead QEMU yields EPIPE instead of SIGPIPE.
+        // Open wake FIFO non-blocking with F_SETNOSIGPIPE so a dead VMM yields EPIPE instead of SIGPIPE.
         let c_wake = c_path(wake_path)?;
         let raw_wake = unsafe {
             libc::open(
@@ -250,8 +254,8 @@ impl InputRingWriter {
             libc::fcntl(wake_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1);
         }
 
-        // Re-validate after opening the wake FIFO (protects against racing QEMU shutdown/restart).
-        let (generation, epoch, qemu_pid) = match format {
+        // Re-validate after opening the wake FIFO (protects against racing VMM shutdown/restart).
+        let (generation, epoch, peer_pid) = match format {
             RingFormat::Legacy => {
                 // SAFETY: `base` is page-aligned and valid for `map_size` bytes.
                 let hdr = unsafe { &*(base.as_ptr() as *const RingHeader) };
@@ -262,14 +266,14 @@ impl InputRingWriter {
                 hdr.writer_epoch.fetch_add(1, Ordering::Relaxed);
                 (hdr.generation.load(Ordering::Relaxed), 0, hdr.qemu_pid.load(Ordering::Relaxed))
             }
-            RingFormat::KosmBus => {
+            RingFormat::GuesthouseBus => {
                 // SAFETY: `base` is page-aligned and valid for `map_size` bytes.
-                let hdr = unsafe { &*(base.as_ptr() as *const KosmRingHdr) };
-                if validate_kosm_bus_header(hdr, map_size).is_err() {
+                let hdr = unsafe { &*(base.as_ptr() as *const GhRingHdr) };
+                if validate_bus_header(hdr, map_size).is_err() {
                     unsafe { libc::munmap(base.as_ptr().cast(), map_size) };
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "kosm-bus input ring became invalid",
+                        "guesthouse-bus input ring became invalid",
                     ));
                 }
                 hdr.prod_epoch.fetch_add(1, Ordering::Relaxed);
@@ -286,7 +290,7 @@ impl InputRingWriter {
             mask: capacity - 1,
             generation,
             epoch,
-            qemu_pid,
+            peer_pid,
             dev: st.st_dev as u64,
             ino: st.st_ino,
             ring_path: ring_path.to_path_buf(),
@@ -296,25 +300,25 @@ impl InputRingWriter {
         })
     }
 
-    /// True when attached to a Kosm-Bus Direct BAR 4 `kosm-input.shm` ring.
-    pub fn is_kosm_bus(&self) -> bool {
-        self.format == RingFormat::KosmBus
+    /// True when attached to a Guesthouse-Bus Direct BAR 4 `guesthouse-input.shm` ring.
+    pub fn is_guesthouse_bus(&self) -> bool {
+        self.format == RingFormat::GuesthouseBus
     }
 
     /// Returns `true` once the consumer is ready to receive events in the ring.
     ///
-    /// For Kosm-Bus Direct BAR 4 (`kosm-input.shm`), the guest driver flips `irq_state` away
-    /// from `KOSM_IRQ_ALWAYS` once it has probed; while it remains `KOSM_IRQ_ALWAYS`, writing
+    /// For Guesthouse-Bus Direct BAR 4 (`guesthouse-input.shm`), the guest driver flips `irq_state` away
+    /// from `GH_IRQ_ALWAYS` once it has probed; while it remains `GH_IRQ_ALWAYS`, writing
     /// to the ring would leave stale pre-OS events queued for replay after driver probe.
-    /// Legacy QEMU `input.ring` has no `irq_state` gate and returns `true`.
+    /// Legacy `input.ring` has no `irq_state` gate and returns `true`.
     #[inline]
     pub fn guest_ready(&self) -> bool {
         match self.format {
             RingFormat::Legacy => true,
-            RingFormat::KosmBus => {
-                let hdr = self.kosm_header();
-                hdr.magic.load(Ordering::Acquire) == KOSM_BUS_RING_MAGIC
-                    && hdr.irq_state.load(Ordering::Acquire) != KOSM_IRQ_ALWAYS
+            RingFormat::GuesthouseBus => {
+                let hdr = self.bus_header();
+                hdr.magic.load(Ordering::Acquire) == GH_BUS_RING_MAGIC
+                    && hdr.irq_state.load(Ordering::Acquire) != GH_IRQ_ALWAYS
             }
         }
     }
@@ -322,15 +326,15 @@ impl InputRingWriter {
     #[inline]
     fn header(&self) -> &RingHeader {
         debug_assert_eq!(self.format, RingFormat::Legacy);
-        // SAFETY: `self.base` is page-aligned and mapped for at least KOSM_INPUT_HEADER_SIZE bytes.
+        // SAFETY: `self.base` is page-aligned and mapped for at least GH_INPUT_HEADER_SIZE bytes.
         unsafe { &*(self.base.as_ptr() as *const RingHeader) }
     }
 
     #[inline]
-    fn kosm_header(&self) -> &KosmRingHdr {
-        debug_assert_eq!(self.format, RingFormat::KosmBus);
+    fn bus_header(&self) -> &GhRingHdr {
+        debug_assert_eq!(self.format, RingFormat::GuesthouseBus);
         // SAFETY: `self.base` is page-aligned and mapped for at least 4096 bytes (>= 512 B).
-        unsafe { &*(self.base.as_ptr() as *const KosmRingHdr) }
+        unsafe { &*(self.base.as_ptr() as *const GhRingHdr) }
     }
 
     #[inline]
@@ -340,17 +344,22 @@ impl InputRingWriter {
         unsafe { self.base.as_ptr().add(self.desc_offset).cast::<RingEvent>().add(slot) }
     }
 
-    /// Live capability flags published by QEMU or the Kosm-Bus input service.
+    /// Live capability flags published by the VMM's Guesthouse-Bus or legacy input ring.
     pub fn capabilities(&self) -> u32 {
         match self.format {
             RingFormat::Legacy => self.header().flags.load(Ordering::Acquire),
-            RingFormat::KosmBus => self.kosm_header().caps.load(Ordering::Acquire),
+            RingFormat::GuesthouseBus => self.bus_header().caps.load(Ordering::Acquire),
         }
     }
 
-    /// True if QEMU advertises a relative mouse device alongside the tablet.
+    /// True if the VMM advertises a relative mouse device alongside the tablet.
     pub fn has_mouse(&self) -> bool {
-        (self.capabilities() & KOSM_INPUT_CAP_MOUSE) != 0
+        (self.capabilities() & GH_INPUT_CAP_MOUSE) != 0
+    }
+
+    /// True if the consumer advertises high-resolution (1/120th-notch) wheel support.
+    pub fn supports_hi_res_wheel(&self) -> bool {
+        (self.capabilities() & GH_INPUT_CAP_HI_RES_WHEEL) != 0
     }
 
     pub fn capacity(&self) -> u32 {
@@ -360,51 +369,51 @@ impl InputRingWriter {
     pub fn events_consumed(&self) -> u64 {
         match self.format {
             RingFormat::Legacy => self.header().events_consumed.load(Ordering::Acquire),
-            RingFormat::KosmBus => self.kosm_header().tail.load(Ordering::Acquire),
+            RingFormat::GuesthouseBus => self.bus_header().tail.load(Ordering::Acquire),
         }
     }
 
     pub fn batches_drained(&self) -> u64 {
         match self.format {
             RingFormat::Legacy => self.header().batches_drained.load(Ordering::Acquire),
-            RingFormat::KosmBus => self.kosm_header().cons_batches.load(Ordering::Acquire),
+            RingFormat::GuesthouseBus => self.bus_header().cons_batches.load(Ordering::Acquire),
         }
     }
 
     pub fn wakes_sent(&self) -> u64 {
         match self.format {
             RingFormat::Legacy => self.header().wakes_sent.load(Ordering::Relaxed),
-            RingFormat::KosmBus => self.kosm_header().prod_kicks.load(Ordering::Relaxed),
+            RingFormat::GuesthouseBus => self.bus_header().prod_kicks.load(Ordering::Relaxed),
         }
     }
 
     pub fn dropped_full(&self) -> u64 {
         match self.format {
             RingFormat::Legacy => self.header().dropped_full.load(Ordering::Relaxed),
-            RingFormat::KosmBus => self.kosm_header().prod_full.load(Ordering::Relaxed),
+            RingFormat::GuesthouseBus => self.bus_header().prod_full.load(Ordering::Relaxed),
         }
     }
 
-    /// Checks whether the mapped ring still belongs to the same live QEMU instance.
+    /// Checks whether the mapped ring still belongs to the same live VMM instance.
     pub fn is_alive(&self) -> bool {
         match self.format {
             RingFormat::Legacy => {
                 let hdr = self.header();
-                if hdr.magic.load(Ordering::Acquire) != KOSM_INPUT_MAGIC
+                if hdr.magic.load(Ordering::Acquire) != GH_INPUT_MAGIC
                     || hdr.generation.load(Ordering::Relaxed) != self.generation
                 {
                     return false;
                 }
-                if self.qemu_pid > 0 {
-                    let rc = unsafe { libc::kill(self.qemu_pid as libc::pid_t, 0) };
+                if self.peer_pid > 0 {
+                    let rc = unsafe { libc::kill(self.peer_pid as libc::pid_t, 0) };
                     if rc != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                         return false;
                     }
                 }
             }
-            RingFormat::KosmBus => {
-                let hdr = self.kosm_header();
-                if hdr.magic.load(Ordering::Acquire) != KOSM_BUS_RING_MAGIC
+            RingFormat::GuesthouseBus => {
+                let hdr = self.bus_header();
+                if hdr.magic.load(Ordering::Acquire) != GH_BUS_RING_MAGIC
                     || hdr.epoch.load(Ordering::Acquire) != self.epoch
                 {
                     return false;
@@ -436,14 +445,16 @@ impl InputRingWriter {
         }
         let _flock = FlockGuard::lock_exclusive(self.ring_fd.as_raw_fd())?;
         match self.format {
-            RingFormat::Legacy => self.push_batch_legacy(events),
-            RingFormat::KosmBus => self.push_batch_kosm_bus(events),
+            RingFormat::Legacy => self.push_batch_legacy(events, false),
+            RingFormat::GuesthouseBus => self.push_batch_bus(events, false),
         }
     }
 
     /// Like [`Self::push_batch`], but returns `Ok(None)` without acquiring `flock` or writing
-    /// when a Kosm-Bus ring is not yet guest-ready (`!self.guest_ready()`). Re-checks readiness
-    /// under `flock` to avoid racing with `InputService::reset()`.
+    /// when a Guesthouse-Bus ring is not yet guest-ready (`!self.guest_ready()`), and publishes the
+    /// batch atomically (all-or-nothing) so discrete pairs such as key tap press+release are never
+    /// split across a nearly-full ring. Re-checks readiness under `flock` to avoid racing with
+    /// `InputService::reset()`.
     pub fn try_push_batch_if_ready(&mut self, events: &[RingEvent]) -> io::Result<Option<usize>> {
         if events.is_empty() {
             return Ok(Some(0));
@@ -453,12 +464,12 @@ impl InputRingWriter {
         }
         let _flock = FlockGuard::lock_exclusive(self.ring_fd.as_raw_fd())?;
         match self.format {
-            RingFormat::Legacy => self.push_batch_legacy(events).map(Some),
-            RingFormat::KosmBus => {
+            RingFormat::Legacy => self.push_batch_legacy(events, true).map(Some),
+            RingFormat::GuesthouseBus => {
                 if !self.guest_ready() {
                     return Ok(None);
                 }
-                self.push_batch_kosm_bus(events).map(Some)
+                self.push_batch_bus(events, true).map(Some)
             }
         }
     }
@@ -469,10 +480,10 @@ impl InputRingWriter {
         self.push_batch(events)
     }
 
-    fn push_batch_legacy(&mut self, events: &[RingEvent]) -> io::Result<usize> {
+    fn push_batch_legacy(&mut self, events: &[RingEvent], atomic: bool) -> io::Result<usize> {
         let hdr = self.header();
-        if hdr.magic.load(Ordering::Acquire) != KOSM_INPUT_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input ring closed by QEMU"));
+        if hdr.magic.load(Ordering::Acquire) != GH_INPUT_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input ring closed by VMM"));
         }
 
         let head = hdr.head.load(Ordering::Acquire);
@@ -482,7 +493,7 @@ impl InputRingWriter {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt input ring indices"));
         }
         let free = (self.capacity - used) as usize;
-        let to_write = events.len().min(free);
+        let to_write = if atomic && free < events.len() { 0 } else { events.len().min(free) };
         if to_write < events.len() {
             hdr.dropped_full.fetch_add((events.len() - to_write) as u64, Ordering::Relaxed);
         }
@@ -509,7 +520,7 @@ impl InputRingWriter {
         }
 
         // Publish written entries, then Dekker SeqCst fence before checking reader_sleeping.
-        // Atomically claim the 1 -> 0 sleep transition so burst events arriving before QEMU
+        // Atomically claim the 1 -> 0 sleep transition so burst events arriving before the VMM
         // wakes up do not issue redundant wake syscalls.
         hdr.head.store(head.wrapping_add(to_write as u32), Ordering::Release);
         fence(Ordering::SeqCst);
@@ -522,26 +533,29 @@ impl InputRingWriter {
         Ok(to_write)
     }
 
-    fn push_batch_kosm_bus(&mut self, events: &[RingEvent]) -> io::Result<usize> {
-        let hdr = self.kosm_header();
-        if hdr.magic.load(Ordering::Acquire) != KOSM_BUS_RING_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "kosm-bus input ring closed"));
+    fn push_batch_bus(&mut self, events: &[RingEvent], atomic: bool) -> io::Result<usize> {
+        let hdr = self.bus_header();
+        if hdr.magic.load(Ordering::Acquire) != GH_BUS_RING_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "guesthouse-bus input ring closed"));
         }
 
         let head = hdr.head.load(Ordering::Acquire);
         let tail = hdr.tail.load(Ordering::Acquire);
         let used = head.wrapping_sub(tail);
         if used > u64::from(self.capacity) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt kosm-bus input ring indices"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt guesthouse-bus input ring indices",
+            ));
         }
         let free = (u64::from(self.capacity) - used) as usize;
-        let to_write = events.len().min(free);
+        let to_write = if atomic && free < events.len() { 0 } else { events.len().min(free) };
         if to_write < events.len() {
             hdr.prod_full.fetch_add((events.len() - to_write) as u64, Ordering::Relaxed);
         }
         if to_write == 0 {
             fence(Ordering::SeqCst);
-            self.maybe_wake_kosm_bus()?;
+            self.maybe_wake_bus()?;
             return Ok(0);
         }
 
@@ -561,18 +575,18 @@ impl InputRingWriter {
         hdr.head.store(head.wrapping_add(to_write as u64), Ordering::Release);
         fence(Ordering::SeqCst);
         self.seq = seq;
-        self.maybe_wake_kosm_bus()?;
+        self.maybe_wake_bus()?;
         Ok(to_write)
     }
 
-    fn maybe_wake_kosm_bus(&self) -> io::Result<()> {
-        let hdr = self.kosm_header();
+    fn maybe_wake_bus(&self) -> io::Result<()> {
+        let hdr = self.bus_header();
         let irq = hdr.irq_state.load(Ordering::Acquire);
-        let should_wake = if irq == KOSM_IRQ_ALWAYS {
+        let should_wake = if irq == GH_IRQ_ALWAYS {
             true
-        } else if irq == KOSM_IRQ_ARMED {
+        } else if irq == GH_IRQ_ARMED {
             hdr.irq_state
-                .compare_exchange(KOSM_IRQ_ARMED, KOSM_IRQ_FIRED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(GH_IRQ_ARMED, GH_IRQ_FIRED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         } else {
             false
@@ -592,15 +606,15 @@ impl InputRingWriter {
                 RingFormat::Legacy => {
                     self.header().wakes_sent.fetch_add(1, Ordering::Relaxed);
                 }
-                RingFormat::KosmBus => {
-                    self.kosm_header().prod_kicks.fetch_add(1, Ordering::Relaxed);
+                RingFormat::GuesthouseBus => {
+                    self.bus_header().prod_kicks.fetch_add(1, Ordering::Relaxed);
                 }
             }
             return Ok(());
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
-            // EAGAIN means the FIFO already has unread wake bytes queued for QEMU.
+            // EAGAIN means the FIFO already has unread wake bytes queued for the VMM.
             Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(()),
             _ => Err(err),
         }
@@ -618,25 +632,25 @@ impl Drop for InputRingWriter {
 
 #[cfg(test)]
 mod flock_tests {
-    use super::test_support::FakeKosmInputServer;
+    use super::test_support::FakeBusInputServer;
     use super::*;
     use std::thread;
     use std::time::{Duration, Instant};
 
     #[test]
-    fn concurrent_writers_on_kosm_input_shm_serialize_under_flock() {
+    fn concurrent_writers_on_bus_input_shm_serialize_under_flock() {
         let dir = tempfile::tempdir().unwrap();
-        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
-        let server = FakeKosmInputServer::create(
+        let shm_path = dir.path().join(BUS_INPUT_SHM_FILE);
+        let server = FakeBusInputServer::create(
             shm_path.clone(),
-            KOSM_BUS_INPUT_DEFAULT_CAPACITY,
-            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+            GH_BUS_INPUT_DEFAULT_CAPACITY,
+            GH_INPUT_CAP_MOUSE | GH_INPUT_CAP_TABLET | GH_INPUT_CAP_KBD,
         )
         .unwrap();
 
         let w1 = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
         let w2 = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
-        assert!(w1.is_kosm_bus() && w2.is_kosm_bus());
+        assert!(w1.is_guesthouse_bus() && w2.is_guesthouse_bus());
 
         const COUNT: i32 = 2_000;
         let consumer = thread::spawn(move || {
@@ -691,11 +705,11 @@ mod flock_tests {
     #[test]
     fn flock_guard_times_out_nonblocking_when_held_by_another_open_description() {
         let dir = tempfile::tempdir().unwrap();
-        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
-        let _server = FakeKosmInputServer::create(
+        let shm_path = dir.path().join(BUS_INPUT_SHM_FILE);
+        let _server = FakeBusInputServer::create(
             shm_path.clone(),
-            KOSM_BUS_INPUT_DEFAULT_CAPACITY,
-            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+            GH_BUS_INPUT_DEFAULT_CAPACITY,
+            GH_INPUT_CAP_MOUSE | GH_INPUT_CAP_TABLET | GH_INPUT_CAP_KBD,
         )
         .unwrap();
 

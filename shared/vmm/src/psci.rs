@@ -11,6 +11,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::arch::aarch64::kvm_layout::arm64_kvm_mpidr;
+
 // ---------------------------------------------------------------------------
 // SMCCC 1.1 & PSCI 0.2 / 1.0 / 1.1 Function Identifiers (DEN0022D / DEN0028E)
 // ---------------------------------------------------------------------------
@@ -52,9 +54,31 @@ pub const PSCI_RET_INTERNAL_FAILURE: i32 = -6;
 
 pub const PSCI_AFFINITY_ON: i32 = 0;
 pub const PSCI_AFFINITY_OFF: i32 = 1;
+pub const PSCI_AFFINITY_ON_PENDING: i32 = 2;
 
 /// Mask extracting `Aff3[39:32] | Aff2[23:16] | Aff1[15:8] | Aff0[7:0]` from `MPIDR_EL1`.
 pub const MPIDR_AFFINITY_MASK: u64 = 0x0000_00FF_00FF_FFFF;
+
+/// `MPIDR_EL1` affinity of vCPU `vcpu_idx`, the same on HVF as on KVM: 16 vCPUs per `Aff1` cluster, as
+/// the `TargetList` of `ICC_SGI1R_EL1` reaches no `Aff0` above 15.
+#[inline]
+pub const fn mpidr_for_vcpu(vcpu_idx: u32) -> u64 {
+    arm64_kvm_mpidr(vcpu_idx)
+}
+
+/// The vCPU whose affinity is that of `mpidr`, if there is one among `num_vcpus`. Bits that aren't
+/// affinity, such as RES1 bit 31, are ignored.
+#[inline]
+pub const fn vcpu_index_from_mpidr(mpidr: u64, num_vcpus: u32) -> Option<u32> {
+    let affinity = mpidr & MPIDR_AFFINITY_MASK;
+    let (aff1, aff0) = ((affinity >> 8) as u32, (affinity & 0xff) as u32);
+    // `aff1` still has Aff2 and Aff3 above it here.
+    if (affinity >> 16) != 0 || aff0 >= 16 {
+        return None;
+    }
+    let idx = (aff1 << 4) | aff0;
+    if idx < num_vcpus { Some(idx) } else { None }
+}
 
 /// Convert a signed 32-bit PSCI status code to an ARM64 `X0` return value (sign-extended).
 #[inline]
@@ -169,6 +193,34 @@ impl PsciCoordinator {
         self.slots.len() as u32
     }
 
+    /// The slot of the vCPU that a guest names by its `MPIDR_EL1` affinity.
+    fn slot_of(&self, mpidr: u64) -> Option<&VcpuSlot> {
+        self.slots.get(vcpu_index_from_mpidr(mpidr, self.num_vcpus())? as usize)
+    }
+
+    /// `AFFINITY_INFO` for all vCPUs that share `mpidr`'s affinity from `lowest_level` (`1..=3`) up.
+    fn group_affinity_info(&self, mpidr: u64, lowest_level: u32) -> i32 {
+        let group = match lowest_level {
+            1 => MPIDR_AFFINITY_MASK & !0xff,
+            2 => MPIDR_AFFINITY_MASK & !0xffff,
+            3 => MPIDR_AFFINITY_MASK & !0xff_ffff,
+            _ => return PSCI_RET_INVALID_PARAMS,
+        };
+        let mut info = PSCI_RET_INVALID_PARAMS;
+        for (idx, slot) in (0..).zip(&self.slots) {
+            if (mpidr_for_vcpu(idx) ^ mpidr) & group != 0 {
+                continue;
+            }
+            match *slot.state.lock().unwrap() {
+                VcpuPowerState::Running | VcpuPowerState::Paused => return PSCI_AFFINITY_ON,
+                VcpuPowerState::Starting { .. } => info = PSCI_AFFINITY_ON_PENDING,
+                VcpuPowerState::Off if info == PSCI_RET_INVALID_PARAMS => info = PSCI_AFFINITY_OFF,
+                VcpuPowerState::Off => {}
+            }
+        }
+        info
+    }
+
     /// Fast path for `PSCI CPU_SUSPEND` (32-bit and 64-bit).
     ///
     /// Always enabled even when `ACTLR_EL1.EnTSO` is active: reads only `fn_id` (`X0`) and
@@ -198,6 +250,13 @@ impl PsciCoordinator {
         }
 
         let fn_id = x0 as u32;
+        // The upper halves of an SMC32 call's arguments are undefined (SMCCC §3.1).
+        let (x1, x2, x3) = match fn_id {
+            PSCI_0_2_FN_CPU_ON | PSCI_0_2_FN_AFFINITY_INFO => {
+                (u64::from(x1 as u32), u64::from(x2 as u32), u64::from(x3 as u32))
+            }
+            _ => (x1, x2, x3),
+        };
         match fn_id {
             SMCCC_VERSION => PsciAction::Return(psci_status_u64(SMCCC_VERSION_1_1)),
             SMCCC_ARCH_FEATURES => PsciAction::Return(psci_status_u64(PSCI_RET_NOT_SUPPORTED)),
@@ -241,13 +300,9 @@ impl PsciCoordinator {
                 PsciAction::CpuOff
             }
             PSCI_0_2_FN_CPU_ON | PSCI_0_2_FN64_CPU_ON => {
-                let target_mpidr = x1 & MPIDR_AFFINITY_MASK;
                 let entry = x2;
                 let context_id = x3;
-                let Ok(idx) = usize::try_from(target_mpidr) else {
-                    return PsciAction::Return(psci_status_u64(PSCI_RET_INVALID_PARAMS));
-                };
-                let Some(slot) = self.slots.get(idx) else {
+                let Some(slot) = self.slot_of(x1) else {
                     return PsciAction::Return(psci_status_u64(PSCI_RET_INVALID_PARAMS));
                 };
                 let mut st = slot.state.lock().unwrap();
@@ -266,16 +321,11 @@ impl PsciCoordinator {
                 }
             }
             PSCI_0_2_FN_AFFINITY_INFO | PSCI_0_2_FN64_AFFINITY_INFO => {
-                let target_mpidr = x1 & MPIDR_AFFINITY_MASK;
                 let lowest_level = x2 as u32;
                 if lowest_level != 0 {
-                    // Clusters/sockets above affinity level 0 are always on.
-                    return PsciAction::Return(psci_status_u64(PSCI_AFFINITY_ON));
+                    return PsciAction::Return(psci_status_u64(self.group_affinity_info(x1, lowest_level)));
                 }
-                let Ok(idx) = usize::try_from(target_mpidr) else {
-                    return PsciAction::Return(psci_status_u64(PSCI_RET_INVALID_PARAMS));
-                };
-                let Some(slot) = self.slots.get(idx) else {
+                let Some(slot) = self.slot_of(x1) else {
                     return PsciAction::Return(psci_status_u64(PSCI_RET_INVALID_PARAMS));
                 };
                 let st = *slot.state.lock().unwrap();
@@ -548,6 +598,106 @@ mod tests {
         );
         worker.join().unwrap();
         assert_eq!(psci.online_count(), 2);
+    }
+
+    #[test]
+    fn vcpus_are_named_by_clusters_of_sixteen() {
+        let expected = (0u64..16).chain(0x100..0x110).chain(0x200..0x210).chain(0x300..0x310);
+        assert!((0..64).map(mpidr_for_vcpu).eq(expected));
+        for num_vcpus in [1, 15, 16, 17, 20, 32, 64] {
+            for idx in 0..64 {
+                let found = vcpu_index_from_mpidr(0x8000_0000 | mpidr_for_vcpu(idx), num_vcpus);
+                assert_eq!(found, (idx < num_vcpus).then_some(idx), "vCPU {idx} of {num_vcpus}");
+            }
+        }
+        // Aff0 above 15, a flat index, Aff2 and Aff3 name nobody.
+        for nobody in [0x10, 0x1f, 0x110, 0x1_0000, 0x1_0001, 1 << 32, (1 << 32) | 1] {
+            assert_eq!(vcpu_index_from_mpidr(nobody, 64), None, "{nobody:#x}");
+        }
+    }
+
+    #[test]
+    fn cpu_on_and_affinity_info_reach_vcpus_above_the_first_cluster() {
+        for num_vcpus in [20, 32] {
+            let (psci, _) = make_psci(num_vcpus);
+            let info = |mpidr| psci.handle_call(0, u64::from(PSCI_0_2_FN64_AFFINITY_INFO), mpidr, 0, 0);
+            let on = |mpidr, x3| psci.handle_call(0, u64::from(PSCI_0_2_FN64_CPU_ON), mpidr, 0x4008_0000, x3);
+            let invalid = PsciAction::Return(psci_status_u64(PSCI_RET_INVALID_PARAMS));
+            for idx in 1..num_vcpus {
+                let mpidr = mpidr_for_vcpu(idx);
+                assert_eq!(info(mpidr), PsciAction::Return(1));
+                assert_eq!(on(mpidr, u64::from(idx)), PsciAction::Return(0));
+                assert_eq!(info(mpidr), PsciAction::Return(0));
+                assert_eq!(psci.wait_for_cpu_on(idx), Some((0x4008_0000, u64::from(idx))));
+            }
+            assert_eq!(psci.online_count(), num_vcpus);
+            // vCPU 16 under its flat index, and the first one that isn't there.
+            for nobody in [16, mpidr_for_vcpu(num_vcpus)] {
+                assert_eq!(info(nobody), invalid);
+                assert_eq!(on(nobody, 0), invalid);
+            }
+        }
+    }
+
+    #[test]
+    fn smc32_calls_ignore_the_upper_halves_of_their_arguments() {
+        let (psci, _) = make_psci(20);
+        let junk = 0xdead_beef_u64 << 32;
+        let mpidr = mpidr_for_vcpu(17);
+        let info32 = |level: u64| {
+            psci.handle_call(0, u64::from(PSCI_0_2_FN_AFFINITY_INFO), junk | mpidr, junk | level, junk)
+        };
+        assert_eq!(info32(0), PsciAction::Return(1));
+        assert_eq!(info32(1), PsciAction::Return(1));
+        let cpu_on =
+            |fid: u32| psci.handle_call(0, u64::from(fid), junk | mpidr, junk | 0x4008_0000, junk | 0x1234);
+        // All 64 bits count in the SMC64 call, and Aff3 names nobody here.
+        assert_eq!(
+            cpu_on(PSCI_0_2_FN64_CPU_ON),
+            PsciAction::Return(psci_status_u64(PSCI_RET_INVALID_PARAMS))
+        );
+        assert_eq!(cpu_on(PSCI_0_2_FN_CPU_ON), PsciAction::Return(0));
+        assert_eq!(psci.wait_for_cpu_on(17), Some((0x4008_0000, 0x1234)));
+        assert_eq!(info32(0), PsciAction::Return(0));
+    }
+
+    #[test]
+    fn affinity_info_of_a_cluster_is_that_of_its_vcpus() {
+        let (psci, _) = make_psci(20);
+        let info = |mpidr, level| {
+            let PsciAction::Return(x0) =
+                psci.handle_call(0, u64::from(PSCI_0_2_FN64_AFFINITY_INFO), mpidr, level, 0)
+            else {
+                panic!("AFFINITY_INFO returns");
+            };
+            x0 as i32
+        };
+        // vCPU 0 is on. Aff0 and RES1 bit 31 don't matter at level 1.
+        assert_eq!(info(0, 1), PSCI_AFFINITY_ON);
+        assert_eq!(info(0x8000_00ff, 1), PSCI_AFFINITY_ON);
+        // vCPUs 16 to 19 are off, and nobody is in the third cluster.
+        assert_eq!(info(0x100, 1), PSCI_AFFINITY_OFF);
+        assert_eq!(info(0x200, 1), PSCI_RET_INVALID_PARAMS);
+        for level in [2, 3] {
+            assert_eq!(info(0x200, level), PSCI_AFFINITY_ON);
+            assert_eq!(info(1 << 32, level), PSCI_RET_INVALID_PARAMS);
+        }
+        assert_eq!(info(1 << 16, 2), PSCI_RET_INVALID_PARAMS);
+        assert_eq!(info(1 << 16, 3), PSCI_AFFINITY_ON);
+        for level in [4, 0xffff_ffff] {
+            assert_eq!(info(0, level), PSCI_RET_INVALID_PARAMS);
+        }
+
+        let on = psci.handle_call(0, u64::from(PSCI_0_2_FN64_CPU_ON), mpidr_for_vcpu(18), 0x4008_0000, 0);
+        assert_eq!(on, PsciAction::Return(0));
+        assert_eq!(info(0x100, 1), PSCI_AFFINITY_ON_PENDING);
+        assert!(psci.wait_for_cpu_on(18).is_some());
+        assert_eq!(info(0x100, 1), PSCI_AFFINITY_ON);
+        // A vCPU that the host holds is still on for the guest.
+        psci.mark_paused(18);
+        assert_eq!(info(0x100, 1), PSCI_AFFINITY_ON);
+        assert_eq!(psci.handle_call(18, u64::from(PSCI_0_2_FN_CPU_OFF), 0, 0, 0), PsciAction::CpuOff);
+        assert_eq!(info(0x100, 1), PSCI_AFFINITY_OFF);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 
 use super::*;
 
+use guesthouse_bus_host::{GH_BUS_HOST_SVC_INPUT, GH_BUS_HOST_SVC_STREAM};
+
 #[test]
 fn cli_parser_handles_all_required_flags_and_defaults() {
     let outcome = MachineConfig::parse_args([
@@ -42,7 +44,7 @@ fn cli_parser_handles_all_required_flags_and_defaults() {
         "opt/com.ruxn.guesthouse/graphics=kosm",
         "--tso",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ])
     .unwrap();
@@ -70,7 +72,7 @@ fn cli_parser_handles_all_required_flags_and_defaults() {
     assert_eq!(cfg.fw_cfg.len(), 2);
     assert!(cfg.tso);
     assert_eq!(cfg.balloon, !cfg!(windows));
-    assert_eq!(cfg.kosm_bus.as_deref(), Some("input+stream"));
+    assert_eq!(cfg.guesthouse_bus.as_deref(), Some("input+stream"));
     assert_eq!(cfg.resolved_vmm_sock(), Some(PathBuf::from("/tmp/test-run/vmm.sock")));
     assert_eq!(cfg.resolved_pid_file(), Some(PathBuf::from("/tmp/test-run/vmm.pid")));
     assert_eq!(cfg.resolved_console_log(), Some(PathBuf::from("/tmp/test-run/console.log")));
@@ -123,7 +125,7 @@ fn cli_parser_handles_a_full_set_of_flags() {
         "1024",
         "--pvg-kosm-only",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream+fs+net+audio",
         "--fs-path",
         "/Users/alex/Work",
@@ -168,8 +170,8 @@ fn cli_parser_handles_a_full_set_of_flags() {
     assert_eq!(cfg.pvg_rom, Some(PathBuf::from("/fw/kosmfb.rom")));
     assert_eq!(cfg.pvg_hostmem_mb, 1024);
     assert!(cfg.pvg_kosm_only);
-    assert_eq!(cfg.kosm_bus.as_deref(), Some("input+stream+fs+net+audio"));
-    assert!(cfg.kosm_net_active());
+    assert_eq!(cfg.guesthouse_bus.as_deref(), Some("input+stream+fs+net+audio"));
+    assert!(cfg.bus_net_active());
     assert_eq!(cfg.mtu, 32_768);
     assert_eq!(
         cfg.hostfwds,
@@ -206,7 +208,7 @@ fn cli_parser_handles_a_full_set_of_flags() {
 
 #[test]
 fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
-    // Without Kosm-Net: default MTU is 1500, default pvg_hostmem_mb is 0.
+    // Without Guesthouse-Net: default MTU is 1500, default pvg_hostmem_mb is 0.
     let CliParseOutcome::Run(virtio_net_cfg) = MachineConfig::parse_args([
         "--run-dir",
         "/tmp/r",
@@ -214,20 +216,20 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
         "/fw/code.fd",
         "--vars",
         "/fw/vars.fd",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ])
     .unwrap() else {
         panic!("expected Run");
     };
-    assert!(!virtio_net_cfg.kosm_net_active());
+    assert!(!virtio_net_cfg.bus_net_active());
     assert_eq!(virtio_net_cfg.mtu, 1500);
     assert_eq!(virtio_net_cfg.pvg_hostmem_mb, 0);
     assert_eq!(virtio_net_cfg.balloon, !cfg!(windows));
 
-    // With Kosm-Net + --pvg-socket (no explicit --mtu or --pvg-hostmem-mb):
+    // With Guesthouse-Net + --pvg-socket (no explicit --mtu or --pvg-hostmem-mb):
     // default MTU is 32768 and default pvg_hostmem_mb is 512.
-    let CliParseOutcome::Run(kosm_net_cfg) = MachineConfig::parse_args([
+    let CliParseOutcome::Run(bus_net_cfg) = MachineConfig::parse_args([
         "--run-dir",
         "/tmp/r",
         "--code",
@@ -236,7 +238,7 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
         "/fw/vars.fd",
         "--pvg-socket",
         "/tmp/r/host.sock",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream+net",
         "--balloon",
         "0",
@@ -246,11 +248,11 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
     .unwrap() else {
         panic!("expected Run");
     };
-    assert!(kosm_net_cfg.kosm_net_active());
-    assert_eq!(kosm_net_cfg.mtu, 32_768);
-    assert_eq!(kosm_net_cfg.pvg_hostmem_mb, 512);
-    assert!(!kosm_net_cfg.balloon);
-    assert_eq!(kosm_net_cfg.net_queues, 4); // clamped 1..=4
+    assert!(bus_net_cfg.bus_net_active());
+    assert_eq!(bus_net_cfg.mtu, 32_768);
+    assert_eq!(bus_net_cfg.pvg_hostmem_mb, 512);
+    assert!(!bus_net_cfg.balloon);
+    assert_eq!(bus_net_cfg.net_queues, 4); // clamped 1..=4
 
     // Explicit --mtu and --pvg-hostmem-mb 0 override defaults.
     let CliParseOutcome::Run(override_cfg) = MachineConfig::parse_args([
@@ -264,7 +266,7 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
         "/tmp/r/host.sock",
         "--pvg-hostmem-mb",
         "0",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "net",
         "--mtu",
         "9000",
@@ -288,7 +290,7 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
         "/fw/vars.fd",
         "--pvg-socket",
         "/tmp/r/host.sock",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ])
     .unwrap() else {
@@ -309,13 +311,62 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
         "/tmp/r/host.sock",
         "--pvg-hostmem-mb",
         "256",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ])
     .unwrap() else {
         panic!("expected Run");
     };
     assert_eq!(win_explicit_cfg.pvg_hostmem_mb, 256);
+}
+
+/// `--kosm-bus` is the earlier name of `--guesthouse-bus`, which launchers may still pass.
+#[test]
+fn cli_parser_takes_guesthouse_bus_and_its_earlier_name_alike() {
+    const BASE: [&str; 6] = ["--run-dir", "/tmp/r", "--code", "/fw/code.fd", "--vars", "/fw/vars.fd"];
+    let parse = |flag: &str, rest: &[&str]| {
+        MachineConfig::parse_args([&BASE[..], &[flag], rest].concat()).map(|outcome| match outcome {
+            CliParseOutcome::Run(cfg) => cfg,
+            _ => panic!("expected Run"),
+        })
+    };
+
+    for (services, mask, net, mtu) in [
+        (
+            "input+stream+net",
+            GH_BUS_HOST_SVC_INPUT | GH_BUS_HOST_SVC_STREAM | GH_BUS_HOST_SVC_NET,
+            true,
+            32_768,
+        ),
+        ("input+stream", GH_BUS_HOST_SVC_INPUT | GH_BUS_HOST_SVC_STREAM, false, 1500),
+    ] {
+        let configs = ["--guesthouse-bus", "--kosm-bus"].map(|flag| parse(flag, &[services]).unwrap());
+        for cfg in &configs {
+            assert_eq!(cfg.guesthouse_bus.as_deref(), Some(services));
+            assert_eq!(cfg.guesthouse_bus_service_mask(), mask);
+            assert_eq!(cfg.bus_net_active(), net);
+            assert_eq!(cfg.mtu, mtu);
+        }
+        assert_eq!(format!("{:?}", configs[0]), format!("{:?}", configs[1]));
+    }
+
+    // What either name refuses is the same too, whether it's parsing or validating that refuses it.
+    for (rest, why) in [
+        (&["input+net", "--no-net", "1"][..], "--no-net 1 conflicts with --guesthouse-bus containing 'net'"),
+        (&["fs"], "--guesthouse-bus includes 'fs' which requires --fs-path"),
+        (&["input+gpu"], "guesthouse-bus: unknown service 'gpu'"),
+    ] {
+        for flag in ["--guesthouse-bus", "--kosm-bus"] {
+            let refused = parse(flag, rest).unwrap_err();
+            assert!(refused.contains(why), "{flag}: {refused}");
+        }
+    }
+
+    // A missing value names the option that was given.
+    for flag in ["--guesthouse-bus", "--kosm-bus"] {
+        let refused = parse(flag, &[]).unwrap_err();
+        assert!(refused.contains(flag), "{refused}");
+    }
 }
 
 #[test]
@@ -542,7 +593,7 @@ fn cli_parser_accepts_exact_native_launch_windows11_and_linux_command_args() {
         "0",
         "--pvg-kosm-only",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ];
     let CliParseOutcome::Run(win_cfg) = MachineConfig::parse_args(win11_args).unwrap() else {
@@ -633,7 +684,7 @@ fn cli_parser_accepts_exact_native_launch_windows11_and_linux_command_args() {
         "1024",
         "--pvg-kosm-only",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream+net",
         "--net-queues",
         "2",
@@ -666,8 +717,17 @@ fn cli_parser_rejects_missing_required_or_invalid_flags() {
     assert!(MachineConfig::parse_args(["--code", "a", "--vars", "b", "--hostfwd", "icmp:1:2"]).is_err());
     assert!(MachineConfig::parse_args(["--code", "a", "--vars", "b", "--mac", "ff:ff:ff:ff:ff:ff"]).is_err());
     assert!(
-        MachineConfig::parse_args(["--run-dir", "/tmp/r", "--code", "a", "--vars", "b", "--kosm-bus", "fs",])
-            .is_err()
+        MachineConfig::parse_args([
+            "--run-dir",
+            "/tmp/r",
+            "--code",
+            "a",
+            "--vars",
+            "b",
+            "--guesthouse-bus",
+            "fs",
+        ])
+        .is_err()
     );
     assert!(MachineConfig::parse_args(["--code", "a", "--vars", "b", "--pvg-hostmem-mb", "300"]).is_err());
     assert!(
@@ -838,156 +898,5 @@ fn cli_parser_parses_usb_stick_and_activates_xhci() {
     assert!(err.contains("--xhci 0"), "unexpected error: {err}");
 }
 
-#[test]
-fn a_tpm_state_goes_with_the_built_in_tpm_and_is_made_by_a_command_of_its_own() {
-    // Every host's VMM takes these two, and the Mac's asks for them first.
-    let firmware = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
-    let parse = |args: &[&str]| MachineConfig::parse_args([&firmware, args].concat());
-    let with = ["--tpm-builtin", "1", "--tpm-state", "tpm.state"];
-    if cfg!(windows) {
-        let Ok(CliParseOutcome::Run(cfg)) = parse(&with) else { panic!("refused") };
-        assert_eq!(cfg.tpm_state, Some(PathBuf::from("tpm.state")));
-    } else {
-        assert!(parse(&with).unwrap_err().contains("only there on Windows"));
-    }
-    for without in [&["--tpm-state", "tpm.state"][..], &["--tpm-builtin", "0", "--tpm-state", "tpm.state"]] {
-        assert!(parse(without).unwrap_err().contains("needs --tpm-builtin 1"));
-    }
-    let Ok(CliParseOutcome::Run(cfg)) = parse(&["--tpm-builtin", "1"]) else { panic!("refused") };
-    assert_eq!(cfg.tpm_state, None);
-    let made = MachineConfig::parse_args(["--new-tpm-state", "tpm.state"]).unwrap();
-    assert!(matches!(made, CliParseOutcome::NewTpmState(path) if path == Path::new("tpm.state")));
-}
-
-#[test]
-fn the_full_tpm_is_a_program_with_a_state_and_no_other_tpm_beside_it() {
-    let firmware = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
-    let parse = |args: &[&str]| MachineConfig::parse_args([&firmware, args].concat());
-    let full = ["--tpm-program", "tpm.exe", "--tpm-state", "tpm.state"];
-    if cfg!(windows) {
-        let Ok(CliParseOutcome::Run(cfg)) = parse(&full) else { panic!("refused") };
-        assert_eq!(cfg.tpm_program, Some(PathBuf::from("tpm.exe")));
-        assert!(cfg.tpm_enabled() && !cfg.tpm_builtin);
-    } else {
-        assert!(parse(&full).unwrap_err().contains("only there on Windows"));
-    }
-    assert!(parse(&full[..2]).unwrap_err().contains("--new-full-tpm-state"));
-    for other in [["--tpm-builtin", "1"], ["--tpm-socket", "/tmp/tpm.sock"]] {
-        let both = [&full[..], &other].concat();
-        assert!(parse(&both).unwrap_err().contains("a TPM of its own"));
-    }
-    let contained = [&full[..], &["--require-sandbox", "1"]].concat();
-    assert!(parse(&contained).unwrap_err().contains("can start no other program"));
-    // One that runs already goes with a container, and with nothing else that says which TPM it is.
-    let handed = ["--tpm-handles", "requests=4", "--require-sandbox", "1"];
-    if cfg!(windows) {
-        let Ok(CliParseOutcome::Run(cfg)) = parse(&handed) else { panic!("refused") };
-        assert_eq!(cfg.tpm_handles.as_deref(), Some("requests=4"));
-        assert!(cfg.tpm_enabled() && cfg.tpm_state.is_none());
-        for other in [&full[..], &full[2..], &["--tpm-builtin", "1"], &["--tpm-socket", "/tmp/tpm.sock"]] {
-            let both = [&handed[..2], other].concat();
-            assert!(parse(&both).unwrap_err().contains("--tpm-handles conflicts with --tpm-"));
-        }
-    } else {
-        assert!(parse(&handed).unwrap_err().contains("only taken on Windows"));
-    }
-    let made = MachineConfig::parse_args(["--new-full-tpm-state", "tpm.state"]).unwrap();
-    assert!(matches!(made, CliParseOutcome::NewFullTpmState(path) if path == Path::new("tpm.state")));
-}
-
-#[test]
-fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
-    let base = ["--code", "/fw/code.fd", "--vars", "/fw/vars.fd"];
-    let CliParseOutcome::Run(c36) =
-        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "36"])).unwrap()
-    else {
-        panic!("expected Run");
-    };
-    assert_eq!(c36.ipa_bits, Some(36));
-
-    let CliParseOutcome::Run(c40) =
-        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "40"])).unwrap()
-    else {
-        panic!("expected Run");
-    };
-    assert_eq!(c40.ipa_bits, Some(40));
-
-    assert!(
-        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "32"]))
-            .unwrap_err()
-            .contains("must be 36 or 40")
-    );
-    assert!(
-        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "36", "--memory-mb", "60000"]))
-            .unwrap_err()
-            .contains("36-bit IPA RAM ceiling")
-    );
-}
-
-#[test]
-fn a_net_helper_that_runs_already_was_told_what_the_guest_may_reach() {
-    let parse = |more: &[&str]| {
-        let args = ["--net-helper-handles", "section=4"];
-        MachineConfig::parse_args(super::WITH_FIRMWARE.iter().chain(&args).chain(more).copied())
-    };
-    if !cfg!(windows) {
-        assert!(parse(&[]).err().unwrap().contains("only taken on Windows"));
-        return;
-    }
-    let CliParseOutcome::Run(cfg) = parse(&[]).unwrap() else { panic!("expected Run") };
-    assert_eq!(cfg.net_helper_handles.as_deref(), Some("section=4"));
-    for told in
-        [["--hostfwd", "tcp:0:22"], ["--net-restrict", "1"], ["--net-host-loopback", "1"], ["--no-net", "1"]]
-    {
-        let refused = parse(&told).err().unwrap();
-        let why = format!("--net-helper-handles conflicts with {}", told[0]);
-        assert!(refused.contains(&why), "{refused}");
-    }
-}
-
-#[test]
-fn memory_for_pictures_is_a_handle_s_number_beside_the_pipe_that_tells_of_them() {
-    let parse = |more: &[&str]| {
-        let args = super::WITH_FIRMWARE.iter().chain(&["--frame-memory"]);
-        MachineConfig::parse_args(args.chain(more).copied())
-    };
-    let sock = ["284", "--frame-sock", r"\\.\pipe\LOCAL\f"];
-    assert!(parse(&["memory"]).err().unwrap().contains("invalid --frame-memory 'memory'"));
-    if !cfg!(windows) {
-        assert!(parse(&sock).err().unwrap().contains("only taken on Windows"));
-        return;
-    }
-    let CliParseOutcome::Run(cfg) = parse(&sock).unwrap() else { panic!("expected Run") };
-    assert_eq!(cfg.frame_memory, Some(284));
-    assert!(parse(&["284"]).err().unwrap().contains("requires --frame-sock"));
-}
-
-#[test]
-#[cfg(target_arch = "x86_64")]
-fn the_console_log_leaves_out_a_text_of_one_line() {
-    let parse = |more: &[&str]| {
-        let args = ["--run-dir", "/tmp/r", "--kernel", "/vmlinuz", "--console-log-leave-out"];
-        MachineConfig::parse_args(args.iter().chain(more).copied())
-    };
-    let log = ["--console-log", "/tmp/r/log"];
-    let CliParseOutcome::Run(cfg) = parse(&["a: b ", log[0], log[1]]).unwrap() else {
-        panic!("expected Run")
-    };
-    assert_eq!(cfg.console_log_leave_out.as_deref(), Some("a: b "));
-    assert!(parse(&["a: b "]).err().unwrap().contains("requires --console-log"));
-    for text in ["", "a\nb", &"a".repeat(65)] {
-        assert!(parse(&[text, log[0], log[1]]).err().unwrap().contains("printable"), "{text:?}");
-    }
-}
-
-#[test]
-fn a_guest_is_kept_to_its_host_only_where_the_vmm_starts_the_network() {
-    let args = super::WITH_FIRMWARE.iter().chain(&["--net-restrict", "1"]);
-    let parsed = MachineConfig::parse_args(args.copied());
-    if cfg!(windows) {
-        let CliParseOutcome::Run(cfg) = parsed.unwrap() else { panic!("expected Run") };
-        assert!(cfg.net_restrict && !MachineConfig::default().net_restrict);
-    } else {
-        assert!(parsed.err().unwrap().contains("--net-restrict"));
-    }
-}
+#[path = "cli_extra.rs"]
+mod cli_extra;

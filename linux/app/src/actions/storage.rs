@@ -105,7 +105,7 @@ pub fn act(app: &mut App, action: StorageAction) {
             let open = &mut app.areas.storage.explained;
             *open = if open.as_deref() == Some(id.as_str()) { None } else { Some(id) };
         }
-        StorageAction::SetDiskController { .. } => {}
+        StorageAction::SetDiskController { .. } | StorageAction::ToggleExcludeFromBackup => {}
         StorageAction::AskGrowDisk => {
             let Some(Ok(size)) = read.and_then(|read| read.disk.clone()) else { return };
             if !off {

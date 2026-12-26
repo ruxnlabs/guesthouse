@@ -30,7 +30,7 @@
 #                                  as Contents/Resources/GuesthouseOsmose.exe at build time.
 #   GUESTHOUSE_HELPERS_DIR         (or --helpers) a folder of the programs the app runs, laid out as
 #                                  the app wants them: the programs (guesthouse-pvg-host,
-#                                  guesthouse-vmm, guesthouse-kosm-helper, swtpm, rmhost) go to
+#                                  guesthouse-vmm, guesthouse-bus-helper, swtpm, rmhost) go to
 #                                  Contents/Helpers, Resources/ (standalone ARM64 UEFI firmware and
 #                                  kosmfb.rom in Resources/firmware) to Contents/Resources, and
 #                                  Frameworks/ (libraries bundled helpers such as swtpm need) to
@@ -230,6 +230,21 @@ if [ -n "$helpers" ]; then
     fi
 fi
 
+# Ensure swtpm + its bundled dylibs are staged into the app bundle by default whenever swtpm
+# is installed on the build host and was not already provided via --helpers.
+if [ ! -f "$app/Contents/Helpers/swtpm" ] && [ -x "$here/build-swtpm.sh" ]; then
+    swtpm_stage=$work/swtpm-stage
+    mkdir -p "$swtpm_stage"
+    sh "$here/build-swtpm.sh" --helpers "$swtpm_stage" --optional
+    if [ -f "$swtpm_stage/swtpm" ]; then
+        mkdir -p "$app/Contents/Helpers"
+        ditto "$swtpm_stage/swtpm" "$app/Contents/Helpers/swtpm"
+        [ ! -d "$swtpm_stage/Frameworks" ] || ditto "$swtpm_stage/Frameworks" "$app/Contents/Frameworks"
+        [ ! -d "$swtpm_stage/Resources" ] || ditto "$swtpm_stage/Resources" "$app/Contents/Resources"
+        say "swtpm: staged automatically into Contents/Helpers/swtpm"
+    fi
+fi
+
 # --- The notice: what is in the app, under what licence, and where its source is ----------------
 # It is inside the app, so it is sealed by the signature, and the disk image carries it too.
 mkdir -p "$app/Contents/Resources/licences"
@@ -240,7 +255,7 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
     echo "Guesthouse nightly $version, built from commit $commit of https://github.com/ruxnlabs/guesthouse"
     echo
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-vmm,"
-    echo "guesthouse-kosm-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is"
+    echo "guesthouse-bus-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is"
     echo "licensed under the RUXN Personal Use License 1.1 (LicenseRef-RUXN-Personal-1.1). The"
     echo "licence is Contents/Resources/licences/Guesthouse-License.txt."
     if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
@@ -418,10 +433,10 @@ while IFS= read -r file; do
             [ -f "$ent" ] || ent=$here/../shared/vmm/entitlements.plist
             ident=com.ruxn.guesthouse.vmm
             ;;
-        guesthouse-kosm-helper)
-            # Zero entitlements: never grant hypervisor or restricted entitlements to the Kosm helper.
+        guesthouse-bus-helper)
+            # Zero entitlements: never grant hypervisor or restricted entitlements to the bus helper.
             ent=
-            ident=com.ruxn.guesthouse.kosm-helper
+            ident=com.ruxn.guesthouse.bus-helper
             ;;
         guesthouse-fsd)
             ident=com.ruxn.guesthouse.fsd

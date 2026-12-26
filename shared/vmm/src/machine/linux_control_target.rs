@@ -21,7 +21,7 @@ use crate::machine::disks::{pause::flush_disks, saves};
 use crate::machine::input::MachineInputRouter;
 use crate::machine::linux_x86_64::AssembledQ35Platform;
 use crate::os::{EventPoller, PollEvent, create_nonblocking_pipe};
-use crate::pci::{AhciPci, HdaPci, KosmBusPci, NvmePci, XhciPci};
+use crate::pci::{AhciPci, GuesthouseBusPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::last_saves::LastSaves;
@@ -57,10 +57,10 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) ahci: Option<Arc<AhciPci>>,
     pub(crate) xhci: Option<Arc<XhciPci>>,
     pub(crate) sound: Option<Arc<HdaPci>>,
-    pub(crate) usb_helper: Option<Arc<kosm_bus_host::UsbHelperClient>>,
-    pub(crate) kosm_bus: Option<Arc<KosmBusPci>>,
+    pub(crate) usb_helper: Option<Arc<guesthouse_bus_host::UsbHelperClient>>,
+    pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
-    pub(crate) link_bus: Option<Arc<KosmBusPci>>,
+    pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) ramfb: Option<Arc<RamFb>>,
     pub(crate) input: MachineInputRouter,
     pub(crate) mixer: Mutex<(u8, bool)>,
@@ -77,7 +77,7 @@ pub(crate) fn last_saves(
         &platform.sata_disks,
         platform.xhci.as_ref().and_then(|x| x.stick.as_ref()),
         nvram.cloned().map(|nvram| move || nvram.flush()),
-        platform.tpm_crb.as_ref(),
+        platform.tpm_crb.clone().map(|tpm| tpm as _),
     )
 }
 
@@ -123,8 +123,8 @@ impl VmControlTarget for LinuxControlTarget {
         {
             errors.push(format!("flush OVMF NVRAM failed: {err}"));
         }
-        // 3. Notify Kosm-Bus and park the `ramfb` publisher (0 idle wakeups while paused).
-        for kb in self.kosm_bus.iter().chain(&self.link_bus) {
+        // 3. Notify Guesthouse-Bus and park the `ramfb` publisher (0 idle wakeups while paused).
+        for kb in self.guesthouse_bus.iter().chain(&self.link_bus) {
             kb.vm_state_change(false);
         }
         if let Some(ref fb) = self.ramfb {
@@ -140,8 +140,8 @@ impl VmControlTarget for LinuxControlTarget {
         let was_paused = self.coord.status().paused;
         // 1. Restore `KvmVmClock` (`KVM_SET_CLOCK`) and resume all KVM vCPUs.
         self.coord.cont().map_err(|e| e.to_string())?;
-        // 2. Strictly AFTER `cont()` refreshes clock offset, notify Kosm-Bus and resume `ramfb`.
-        for kb in self.kosm_bus.iter().chain(&self.link_bus) {
+        // 2. Strictly AFTER `cont()` refreshes clock offset, notify Guesthouse-Bus and resume `ramfb`.
+        for kb in self.guesthouse_bus.iter().chain(&self.link_bus) {
             kb.vm_state_change(true);
         }
         if let Some(ref fb) = self.ramfb {
@@ -268,7 +268,7 @@ impl VmControlTarget for LinuxControlTarget {
     }
 
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-        if let Some(ref kb) = self.kosm_bus
+        if let Some(ref kb) = self.guesthouse_bus
             && let Some(state) = kb.audio_mixer(desired)
         {
             return Ok(state);
@@ -600,7 +600,7 @@ mod tests {
             xhci: Some(xhci),
             sound: None,
             usb_helper: None,
-            kosm_bus: None,
+            guesthouse_bus: None,
             timesync: None,
             link_bus: None,
             ramfb: Some(Arc::clone(&ramfb)),
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn linux_control_target_usb_passthrough_rpcs_attach_list_and_detach() {
-        use kosm_bus_host::{
+        use guesthouse_bus_host::{
             UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig, UsbHelperServer,
             UsbHostBackend, UsbTransferReply,
         };
@@ -801,7 +801,7 @@ mod tests {
             xhci: Some(Arc::clone(&xhci)),
             sound: None,
             usb_helper: Some(Arc::clone(&client)),
-            kosm_bus: None,
+            guesthouse_bus: None,
             timesync: None,
             link_bus: None,
             ramfb: None,

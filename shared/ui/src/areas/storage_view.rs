@@ -117,7 +117,22 @@ fn disk_section(disk: &DiskVm, asking: Option<&StorageAsk>, cx: &PageCx) -> Sect
         button(cx, "st-grow-disk", "Grow", BtnKind::Secondary, disk.can_grow, StorageAction::AskGrowDisk)
     });
     let words = with_why(&disk.subtitle, disk.why_not.as_deref());
-    let section = titled(cx, "", "").child(setting_row(&disk.title, &words, buttons(grow), cx.p));
+    let mut section = titled(cx, "", "").child(setting_row(&disk.title, &words, buttons(grow), cx.p));
+    if let Some(excluded) = disk.exclude_from_backup {
+        let toggle = toggle_switch(
+            "st-tm-exclude",
+            excluded,
+            true,
+            cx.p,
+            cx.on(act(StorageAction::ToggleExcludeFromBackup)),
+        );
+        section = section.child(setting_row(
+            "Exclude from Time Machine",
+            "Skip this machine's folder and disk images in Time Machine backups.",
+            toggle.into_any_element(),
+            cx.p,
+        ));
+    }
     match asking {
         Some(StorageAsk::Grow { path: None, smallest, size }) => {
             section.child(ask::grow(None, *smallest, size, cx))

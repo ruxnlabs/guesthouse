@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Guesthouse: this Windows machine's clipboard, shared with the Mac while the machine's window is open.
 //
-// The Mac app gives the machine a serial port of virtio's named com.ruxn.guesthouse.clipboard, which
-// virtio-win's serial driver (vioser) makes \\.\Global\<name>; this is its end in the guest, one in
-// each signed-in person's session, as the clipboard is the session's. Each way a line is one JSON
-// object. Old peers exchange text as before. After both advertise v2, bounded binary bodies
-// follow their JSON headers. See shared/clipboard/src/wire.rs and transfer.cs.
+// The clipboard port is available over virtio-serial or the Guesthouse-Bus stream driver.
+// Each signed-in person runs a copy in their own session, as the clipboard is the session's.
+// Each line carries one JSON object. Old peers exchange text as before. After both advertise
+// v2, bounded binary bodies follow their JSON headers. See shared/clipboard/src/wire.rs and transfer.cs.
 //
 // Changes are heard with AddClipboardFormatListener, never looked for. Without the port (a machine
 // started by an app from before it, or no serial driver) it waits quietly and tries again.
@@ -208,8 +207,11 @@ sealed class Frames
 // The port to the Mac, on a thread of its own. Text from the Mac goes to `fromMac`, on this thread.
 sealed class MacPort
 {
-    const string PortPath = @"\\.\Global\com.ruxn.guesthouse.clipboard";
-    const string KosmPortPath = @"\\.\KosmClipboard";
+    static readonly string[] PortPaths = {
+        @"\\.\Global\com.ruxn.guesthouse.clipboard",
+        @"\\.\GuesthouseClipboard",
+        @"\\.\KosmClipboard"
+    };
     // How long to wait for a port that is not there, as the Linux helper does.
     const int OpenRetryMs = 30000;
     // How often to try the hello while nobody is at the Mac's end.
@@ -223,9 +225,9 @@ sealed class MacPort
     const int WriteRetryMs = 100;
     // How long a full queue is waited on, as the Linux helper waits, before the Mac counts as gone.
     const int WritePatienceMs = 10000;
-    // What vioser's and kosmstream's refusals come to: a write while nobody is at the Mac's end or
-    // the queue is full (STATUS_CANT_WAIT), kosmstream's STATUS_PIPE_BROKEN (109, legacy) or
-    // STATUS_PIPE_DISCONNECTED (233) while no host viewer is connected.
+    // vioser and the bus stream drivers can refuse writes while the queue is full
+    // (STATUS_CANT_WAIT) or no viewer is connected (STATUS_PIPE_BROKEN on older
+    // drivers, STATUS_PIPE_DISCONNECTED otherwise).
     const int ErrorCantWait = 554;
     const int ErrorBrokenPipe = 109;
     const int ErrorPipeNotConnected = 233;
@@ -327,21 +329,25 @@ sealed class MacPort
         wake.Set();
     }
 
+    static SafeFileHandle OpenPort()
+    {
+        foreach (string path in PortPaths)
+        {
+            SafeFileHandle handle = Native.CreateFile(path, Native.GenericRead | Native.GenericWrite, 0,
+                IntPtr.Zero, Native.OpenExisting, Native.FileFlagOverlapped, IntPtr.Zero);
+            if (!handle.IsInvalid) return handle;
+            handle.Dispose();
+        }
+        return null;
+    }
+
     public void Run()
     {
         while (true)
         {
-            SafeFileHandle handle = Native.CreateFile(PortPath, Native.GenericRead | Native.GenericWrite, 0,
-                IntPtr.Zero, Native.OpenExisting, Native.FileFlagOverlapped, IntPtr.Zero);
-            if (handle.IsInvalid)
+            SafeFileHandle handle = OpenPort();
+            if (handle == null)
             {
-                handle.Dispose();
-                handle = Native.CreateFile(KosmPortPath, Native.GenericRead | Native.GenericWrite, 0,
-                    IntPtr.Zero, Native.OpenExisting, Native.FileFlagOverlapped, IntPtr.Zero);
-            }
-            if (handle.IsInvalid)
-            {
-                handle.Dispose();
                 Thread.Sleep(OpenRetryMs);
                 continue;
             }

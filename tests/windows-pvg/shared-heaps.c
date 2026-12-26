@@ -89,6 +89,9 @@ static bool wm_kosm_ring_write(const uint32_t *rec, size_t size)
 	destroyed[rec[1]] = true;
 	return true;
 }
+#define wm_obj_read_lock() ((void)0)
+#define wm_obj_read_unlock() ((void)0)
+#define InterlockedIncrement(p) (++(*(p)))
 #define wm_kosm_free_cb(...) abort()
 #define wm_kosm_free_enc(...) abort()
 #define wm_kosm_priv_free_deferred(...) abort()

@@ -69,10 +69,9 @@ const UNIFIED_LOG_WINDOW: &str = "2h";
 const MOST_CRASH_REPORTS: usize = 3;
 const CRASH_REPORT_DAYS: u64 = 14;
 const CRASH_REPORT_LINES: usize = 200;
-/// What a crash report's file name starts with: the process's own name. The app is `Guesthouse`;
-/// every helper of ours, the agent, the window and the graphics process among them, starts with
-/// `guesthouse-`; then QEMU and the remote view's host.
-const CRASH_NAMES: [&str; 4] = ["Guesthouse", "guesthouse-", "qemu", "rmhost"];
+/// Crash report prefixes for the app, its helpers (including the VMM and graphics process)
+/// and the remote view's host.
+const CRASH_NAMES: [&str; 3] = ["Guesthouse", "guesthouse-", "rmhost"];
 
 pub fn collect(request: &Request, places: &Places) -> Collection {
     let mut found = Collection::default();
@@ -218,10 +217,10 @@ where
         let count = sysctl(&format!("hw.perflevel{i}.physicalcpu"))
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&c| c > 0);
-        if let Some(count) = count {
-            if !name.is_empty() {
-                tiers.push(format!("{count} {name}"));
-            }
+        if let Some(count) = count
+            && !name.is_empty()
+        {
+            tiers.push(format!("{count} {name}"));
         }
     }
     (!tiers.is_empty()).then(|| tiers.join(", "))
@@ -272,8 +271,8 @@ fn unified_log(found: &mut Collection) {
     }
 }
 
-/// The newest few crash reports of the app, QEMU and the graphics process, from the last weeks,
-/// each cut to its first lines (the stack of the crashed thread is there).
+/// The newest crash reports for Guesthouse and its helpers from the past two weeks.
+/// Keep the first lines of each, which include the crashed thread's stack.
 fn crashes(found: &mut Collection, home: &Path) {
     let folder = home.join("Library/Logs/DiagnosticReports");
     let Ok(entries) = fs::read_dir(&folder) else {
@@ -291,7 +290,7 @@ fn crashes(found: &mut Collection, home: &Path) {
     if recent.is_empty() {
         found.add(
             "host/crashes.txt",
-            "No crash reports of Guesthouse, guesthouse-vmm, QEMU or the graphics process in the last two weeks.\n"
+            "No crash reports of Guesthouse, guesthouse-vmm, or the graphics process in the last two weeks.\n"
                 .to_owned(),
         );
         return;
@@ -347,7 +346,7 @@ pub const FIRST_PER_FILE: usize = FIRST_LIMIT;
 
 #[cfg(test)]
 mod crash_names {
-    use super::is_ours;
+    use super::{Collection, crashes, is_ours};
 
     #[test]
     fn every_process_of_ours_is_taken_and_no_other() {
@@ -355,10 +354,9 @@ mod crash_names {
             "Guesthouse-2026-12-12-101010.ips",
             "guesthouse-agent-2026-12-12-101010.ips",
             "guesthouse-vmm-2026-12-12-101010.ips",
-            "guesthouse-kosm-helper-2026-12-12-101010.ips",
+            "guesthouse-bus-helper-2026-12-12-101010.ips",
             "guesthouse-screen-2026-12-12-101010.ips",
             "guesthouse-pvg-host-2026-12-12-101010.ips",
-            "qemu-system-aarch64-2026-12-12-101010.ips",
             "rmhost-2026-12-12-101010.crash",
         ] {
             assert!(is_ours(name), "{name}");
@@ -395,5 +393,26 @@ mod crash_names {
         {
             assert!(out.contains("Core tiers:"), "expected Core tiers line in:\n{out}");
         }
+    }
+
+    #[test]
+    fn unrelated_crashes_leave_the_guesthouse_report_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("Library/Logs/DiagnosticReports");
+        std::fs::create_dir_all(&folder).unwrap();
+        let name = "qemu-system-aarch64-2026-12-12-101010.ips";
+        assert!(!is_ours(name));
+        std::fs::write(folder.join(name), "unrelated crash").unwrap();
+
+        let mut found = Collection::default();
+        crashes(&mut found, home.path());
+        assert_eq!(
+            found.items,
+            [(
+                "host/crashes.txt".to_owned(),
+                "No crash reports of Guesthouse, guesthouse-vmm, or the graphics process in the last two weeks.\n"
+                    .to_owned(),
+            )]
+        );
     }
 }

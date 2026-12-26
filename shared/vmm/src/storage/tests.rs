@@ -594,6 +594,92 @@ fn cow_concurrent_copy_up_read_write_and_discard() {
 }
 
 #[test]
+fn cow_punches_only_what_the_delta_has() {
+    let (dir, path) = disk(&vec![0x42; 3 * K + 71]);
+    let base = FileBlockBackend::open(&path, "disk".into(), BlockFlushMode::None, false, true).unwrap();
+    let delta = create_unlinked_delta(dir.path()).unwrap();
+    // What a file had before is not part of the disk, and takes up no room.
+    delta.write_all_at(&vec![0x77; 4 * K], 0).unwrap();
+    let seen = delta.try_clone().unwrap();
+    let b = CowOverlayBackend::new(Arc::new(base), delta, BlockFlushMode::None).unwrap();
+    let in_delta = |offset: usize| {
+        let mut byte = [0xcc];
+        seen.read_exact_at(&mut byte, offset as u64).unwrap();
+        byte[0]
+    };
+    assert_eq!(in_delta(0), 0);
+    assert_eq!(read(&b, 0, 1), [0x42]);
+
+    // A mark where the disk has nothing shows whether somebody was there.
+    seen.write_all_at(&[0x99], 0).unwrap();
+    b.discard(0, K as u64).unwrap();
+    assert_eq!((in_delta(0), read(&b, 0, 1)), (0x99, vec![0]));
+
+    write(&b, K, &vec![0x31; K]);
+    b.write_zeroes(K as u64, K as u64, false).unwrap();
+    assert_eq!((in_delta(K), read(&b, K, 1)), (0x31, vec![0]), "zeroed, and its room is kept");
+    let punched = crate::os::punch_hole_file(seen.as_raw_object(), 2 * K as u64, K as u64).unwrap();
+    b.discard(K as u64, K as u64).unwrap();
+    assert_eq!(in_delta(K), if punched { 0 } else { 0x31 }, "the room of a zero cluster is given back");
+
+    // The short cluster at the end, which macOS can't punch.
+    write(&b, 3 * K, &[0x55; 71]);
+    b.discard(3 * K as u64, 71).unwrap();
+    assert_eq!(read(&b, 3 * K, 71), [0; 71]);
+    assert_eq!((b.allocated_clusters(), b.zero_clusters()), (0, 3));
+}
+
+#[test]
+fn cow_goes_on_with_a_kept_delta_and_refuses_one_with_a_wrong_map() {
+    // A map with places for 512 clusters, of which the disk has 258.
+    const CLUSTERS: usize = 258;
+    let (dir, path) = disk(&[]);
+    File::options().write(true).open(&path).unwrap().set_len((CLUSTERS * K - 100) as u64).unwrap();
+    let delta = create_unlinked_delta(dir.path()).unwrap();
+    let open = || {
+        let base = FileBlockBackend::open(&path, "disk".into(), BlockFlushMode::None, false, true).unwrap();
+        CowOverlayBackend::kept(Arc::new(base), delta.try_clone().unwrap(), BlockFlushMode::None)
+    };
+    let first = open().unwrap();
+    write(&first, 5 * K + 7, &[0xa1; 9]);
+    write(&first, (CLUSTERS - 1) * K, &[0xa2; 100]);
+    first.discard(64 * K as u64, K as u64).unwrap();
+    drop(first);
+    let next = open().unwrap();
+    assert_eq!((next.allocated_clusters(), next.zero_clusters()), (2, 1));
+    assert_eq!(read(&next, 5 * K + 6, 11), [0, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0]);
+    assert_eq!(read(&next, (CLUSTERS - 1) * K, 100), [0xa2; 100]);
+    drop(next);
+
+    let map = (CLUSTERS * K) as u64;
+    assert_eq!(delta.metadata().unwrap().len(), map + 128);
+    // Stripe 0 has the clusters 0, 64, 128, 192 in its first byte and 256, 320 .. in its second. There is no 320,
+    // and no state 3.
+    for (at, wrong) in [(map + 1, 0b0100), (map + 1, 0b0011)] {
+        let mut was = [0];
+        delta.read_exact_at(&mut was, at).unwrap();
+        delta.write_all_at(&[wrong], at).unwrap();
+        assert_eq!(open().err().unwrap().kind(), io::ErrorKind::InvalidData, "{wrong:#b}");
+        delta.write_all_at(&was, at).unwrap();
+    }
+    open().unwrap();
+    delta.set_len(map).unwrap();
+    assert_eq!(open().err().unwrap().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn cow_flush_never_forgets_a_failure() {
+    let (_dir, path) = disk(&[1; 512]);
+    let b = overlay(&path);
+    write(&b, 0, &[2; 512]);
+    b.flush().unwrap();
+    assert!(b.flush_with_sync(|_| Err(io::Error::other("sync failed"))).is_err());
+    // As with a raw disk. See there for macOS.
+    assert_eq!(b.flush().is_err(), !cfg!(target_os = "macos"));
+    assert_eq!(read(&b, 0, 512), [2; 512]);
+}
+
+#[test]
 fn cow_rejects_writable_base_or_invalid_delta() {
     let (_dir, path) = disk(&[1; 512]);
     let base =
@@ -613,9 +699,12 @@ fn throwaway_backend_is_private_and_never_leaves_a_scratch_path() {
     let (dir, path) = disk(&original);
     let work_dir = tempfile::tempdir_in(dir.path()).unwrap();
     let scratch = || create_unlinked_delta(work_dir.path());
-    let (from, to) = (File::open(&path).unwrap(), scratch().unwrap());
-    let probe = crate::os::reflink_file(from.as_raw_object(), to.as_raw_object());
-    let shares_blocks = probe.unwrap();
+    let from = File::open(&path).unwrap();
+    #[cfg(target_os = "macos")]
+    let shares_blocks = crate::os::clone_unlinked(&from, dir.path()).unwrap().is_some();
+    #[cfg(not(target_os = "macos"))]
+    let shares_blocks =
+        crate::os::reflink_file(from.as_raw_object(), scratch().unwrap().as_raw_object()).unwrap();
 
     let open =
         |mode| open_throwaway_backend(&path, scratch, mode, "ephemeral".into(), BlockFlushMode::Full, true);
@@ -631,6 +720,7 @@ fn throwaway_backend_is_private_and_never_leaves_a_scratch_path() {
         assert_eq!(read(b.as_ref(), K - 2, 7), [0x52, 0xaa, 0xbb, 0, 0, 0, 0x52]);
         b.flush().unwrap();
         assert_eq!(fs::read_dir(work_dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "only the image and the other folder");
         drop(b);
         assert_eq!(fs::read(&path).unwrap(), original);
         let (next, _) = open(wanted).unwrap();

@@ -5,7 +5,7 @@
 use std::io;
 use std::sync::Arc;
 
-use kosm_bus_host::net::{NetHelperHandles, NetHelperSetup};
+use guesthouse_bus_host::net::{NetHelperHandles, NetHelperSetup};
 
 use super::vmbus::Vmbus;
 use crate::devices::vmbus::netvsp::HyperVNetCard;

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! A Linux machine with stand-ins: its QEMU line has the network and the scale the start asked
-//! for, and the size the app wants reaches the graphics process as its mode while the machine
-//! runs, through the C function the app calls. A stopped machine is told nothing, and a refusal is
-//! said.
+//! Check the network and scale in the VMM's launch arguments and the screen mode sent to
+//! the graphics process through the app's C interface. Also cover stopped machines and
+//! refused mode changes.
 #![cfg(target_os = "macos")]
 
 mod support;
@@ -106,7 +105,7 @@ fn wait_state(agent: &Agent, id: &str, state: &str) {
     }
 }
 
-/// The QEMU line's arguments, one a line, as the stand-in wrote them.
+/// Look for adjacent arguments in the stand-in's output, one argument per line.
 fn has_pair(args: &str, first: &str, second: &str) -> bool {
     let args: Vec<&str> = args.lines().collect();
     args.windows(2).any(|pair| pair == [first, second])

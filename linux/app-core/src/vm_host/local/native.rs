@@ -7,11 +7,11 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 
 impl LocalHost<'_> {
-    /// Terminates any managed `guesthouse-kosm-helper` (and noted native `swtpm`) processes still
-    /// running for this slot, escalating from `SIGTERM` to `SIGKILL` if any verified helper stays
-    /// alive past the graceful wait window.
-    pub(super) fn end_kosm_helpers(&self) {
-        let pids = kosm_helper_pids(self.context, None);
+    /// Terminates any managed `guesthouse-bus-helper` (including legacy `guesthouse-kosm-helper`)
+    /// and noted native `swtpm` processes still running for this slot, escalating from `SIGTERM` to
+    /// `SIGKILL` if any verified helper stays alive past the graceful wait window.
+    pub(super) fn end_bus_helpers(&self) {
+        let pids = bus_helper_pids(self.context, None);
         if pids.is_empty() {
             return;
         }
@@ -20,20 +20,20 @@ impl LocalHost<'_> {
         }
         let clock = &self.context.clock;
         let graceful_end = clock.now() + Duration::from_secs(AFTER_SIGTERM_SECONDS);
-        while !kosm_helper_pids(self.context, None).is_empty() && clock.now() < graceful_end {
+        while !bus_helper_pids(self.context, None).is_empty() && clock.now() < graceful_end {
             clock.sleep(POLL);
         }
-        let stubborn = kosm_helper_pids(self.context, None);
+        let stubborn = bus_helper_pids(self.context, None);
         if !stubborn.is_empty() {
             for pid in stubborn {
                 force_kill(Some(pid));
             }
             let kill_end = clock.now() + Duration::from_secs(AFTER_SIGKILL_SECONDS);
-            while !kosm_helper_pids(self.context, None).is_empty() && clock.now() < kill_end {
+            while !bus_helper_pids(self.context, None).is_empty() && clock.now() < kill_end {
                 clock.sleep(POLL);
             }
         }
-        if kosm_helper_pids(self.context, None).is_empty() {
+        if bus_helper_pids(self.context, None).is_empty() {
             self.clear_native_notes();
         }
     }
@@ -78,7 +78,7 @@ impl LocalHost<'_> {
         if jail_off {
             command.env("GUESTHOUSE_JAIL", "off");
         }
-        // A Kosm helper binds before it enters its jail. Give it a private way to report success
+        // A bus helper binds before it enters its jail. Give it a private way to report success
         // afterwards, separate from both log streams and from the VMM's one connection.
         let ready = if matches!(spec.kind, NativeHelperKind::Nvfwd | NativeHelperKind::Virgl) {
             command.stdin(Stdio::null());
@@ -187,7 +187,7 @@ impl LocalHost<'_> {
             }
             clock.sleep(POLL);
         }
-        let _ = self.note_native_pid(KOSM_SWTPM_PID_FILE, child.id())?;
+        let _ = self.note_native_pid(BUS_SWTPM_PID_FILE, child.id())?;
         Ok(child)
     }
 
@@ -235,7 +235,7 @@ impl LocalHost<'_> {
             self.keep_last_run();
             self.note_machine(machine)?;
             self.end_passt();
-            self.end_kosm_helpers();
+            self.end_bus_helpers();
             let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
             // Its last machine's guest said how its own GPU went there, which would be taken for this one's.
             let _ = fs::remove_file(self.run_file(GUEST_SERIAL));

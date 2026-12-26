@@ -388,7 +388,7 @@ fn the_real_player_takes_what_a_guest_plays() {
     use crate::windows::native_vmm::SOUND_HELPER;
     use crate::windows::native_vmm::tests::needs::{built, for_every_container, skipped};
     let Some(program) = built(SOUND_HELPER) else {
-        skipped("guesthouse-kosm-helper isn't built");
+        skipped("guesthouse-bus-helper isn't built");
         return;
     };
     if !matches!(DefaultSpeaker::new().and_then(|speaker| speaker.now()), Ok(Some(_))) {

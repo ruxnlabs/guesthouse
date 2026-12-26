@@ -74,6 +74,51 @@ pub fn set_system_disk_virtio(machines: &Path, id: &str, on: bool) -> Result<(),
     })
 }
 
+/// Returns true iff `rel` is a non-empty relative path inside the machine folder with only normal
+/// path components (no leading `/`, no `.`, and no `..` traversal).
+pub(super) fn is_machine_relative_path(rel: &str) -> bool {
+    use std::path::Component;
+    if rel.is_empty() || rel.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(rel).components().peekable();
+    comps.peek().is_some() && comps.all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Configures or clears persistent direct-kernel fast boot (`boot_kernel`, `boot_initrd`,
+/// `boot_command_line`) for a Linux machine. Only accepts relative paths inside the machine folder
+/// and only takes effect on starts where both files exist.
+pub fn set_direct_boot(
+    machines: &Path,
+    id: &str,
+    kernel: Option<&str>,
+    initrd: Option<&str>,
+    command_line: Option<&str>,
+) -> Result<(), String> {
+    if find(machines, id)?.kind != crate::launch::LINUX {
+        return Err("Only a Linux machine has this setting.".into());
+    }
+    if let (Some(k), Some(i)) = (kernel, initrd)
+        && (!is_machine_relative_path(k) || !is_machine_relative_path(i))
+    {
+        return Err("Direct-boot kernel and initrd must be relative paths inside the machine folder.".into());
+    }
+    update_settings_json(machines, id, |settings| {
+        if let (Some(k), Some(i)) = (kernel, initrd) {
+            settings["boot_kernel"] = k.into();
+            settings["boot_initrd"] = i.into();
+            if let Some(cmd) = command_line {
+                settings["boot_command_line"] = cmd.into();
+            }
+        } else if let Some(fields) = settings.as_object_mut() {
+            fields.remove("boot_kernel");
+            fields.remove("boot_initrd");
+            fields.remove("boot_command_line");
+        }
+        Ok(())
+    })
+}
+
 fn set_linux_switch(machines: &Path, id: &str, key: &str, on: Option<bool>) -> Result<(), String> {
     if find(machines, id)?.kind != crate::launch::LINUX {
         return Err("Only a Linux machine has this setting.".into());

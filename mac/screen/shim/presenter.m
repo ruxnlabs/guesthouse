@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #import "screen_objc.h"
+#import "metalfx.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -47,6 +48,13 @@ static NSString *const kSurfaceShaderSource =
     @"    float3 hi = pow(max((s + 0.055) / 1.055, float3(0.0)), float3(2.4));\n"
     @"    return select(hi, lo, s <= 0.04045);\n"
     @"}\n"
+    @"static float3 bt709ToBt2020(float3 c) {\n"
+    @"    return float3(\n"
+    @"        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,\n"
+    @"        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,\n"
+    @"        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b\n"
+    @"    );\n"
+    @"}\n"
     @"static float3 linearToPQ(float3 lin) {\n"
     @"    float3 y = clamp(lin * 0.0203, 0.0, 1.0);\n"
     @"    float3 ym = pow(y, float3(0.1593017578125));\n"
@@ -60,7 +68,7 @@ static NSString *const kSurfaceShaderSource =
     @"    if (colorMode != 0u && c.a > 1e-4) {\n"
     @"        float3 srgb = clamp(c.rgb / c.a, 0.0, 1.0);\n"
     @"        float3 lin = srgbToLinear(srgb);\n"
-    @"        float3 outRgb = (colorMode == 2u) ? linearToPQ(lin) : lin;\n"
+    @"        float3 outRgb = (colorMode == 2u) ? linearToPQ(bt709ToBt2020(lin)) : lin;\n"
     @"        c.rgb = outRgb * c.a;\n"
     @"    }\n"
     @"    return half4(c);\n"
@@ -68,8 +76,8 @@ static NSString *const kSurfaceShaderSource =
 
 uint32_t gh_screen_metal_drawable_count(void) {
     const char *env = getenv("GUESTHOUSE_SCREEN_DRAWABLES");
-    if (env && strcmp(env, "3") == 0) return 3;
-    return 2;
+    if (env && strcmp(env, "2") == 0) return 2;
+    return 3;
 }
 
 bool gh_screen_metal_vsync_enabled(void) {
@@ -96,6 +104,9 @@ bool gh_screen_metal_vsync_enabled(void) {
     os_unfair_lock _slotsLock;
     uint32_t _slotGeneration;
     NSMutableArray *_slotTextures;
+    GHMetalFXCache *_metalFXCache;
+    BOOL _metalFXEnabled;
+    BOOL _metalFXActive;
 
     os_unfair_lock _cursorLock;
     BOOL _cursorEnabled;
@@ -107,6 +118,9 @@ bool gh_screen_metal_vsync_enabled(void) {
     uint32_t _cursorHotX;
     uint32_t _cursorHotY;
     id<MTLTexture> _cursorTexture;
+
+    os_unfair_lock _vrrLock;
+    double _vrrMinDuration;
 }
 
 static MTLPixelFormat mtl_format_for(GHPixelFormat fmt) {
@@ -206,6 +220,8 @@ static id<MTLRenderPipelineState> make_pipeline(
     if (!self) return nil;
     _slotsLock = OS_UNFAIR_LOCK_INIT;
     _cursorLock = OS_UNFAIR_LOCK_INIT;
+    _vrrLock = OS_UNFAIR_LOCK_INIT;
+    _vrrMinDuration = 0.0;
     _slotTextures = [[NSMutableArray alloc] init];
     _currentFormat = GH_FMT_BGRA8;
 
@@ -252,6 +268,7 @@ static id<MTLRenderPipelineState> make_pipeline(
             _hdrPipeline = hdr;
             _cursorSdrPipeline = curSdr;
             _cursorHdrPipeline = curHdr;
+            _metalFXCache = [[GHMetalFXCache alloc] initWithDevice:dev];
 
             CAMetalLayer *ml = [CAMetalLayer layer];
             [GHMetalPresenter configureMetalLayer:ml device:dev format:GH_FMT_BGRA8];
@@ -302,10 +319,12 @@ static id<MTLRenderPipelineState> make_pipeline(
     if (fmtChanged && _metalLayer) {
         CAMetalLayer *ml = _metalLayer;
         void (^notify)(void) = self.onDisplayStateChanged;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        void (^apply)(void) = ^{
             [GHMetalPresenter applyColorFormat:fmt toMetalLayer:ml];
             if (notify) notify();
-        });
+        };
+        if ([NSThread isMainThread]) apply();
+        else dispatch_async(dispatch_get_main_queue(), apply);
     }
     return fmt;
 }
@@ -326,6 +345,33 @@ static id<MTLRenderPipelineState> make_pipeline(
     BOOL enabled = _cursorEnabled;
     os_unfair_lock_unlock(&_cursorLock);
     return enabled;
+}
+
+- (void)setMetalFXEnabled:(BOOL)enabled {
+    BOOL shouldReset = NO;
+    os_unfair_lock_lock(&_slotsLock);
+    BOOL next = enabled && (_metalFXCache != nil);
+    if (_metalFXEnabled && !next) {
+        shouldReset = YES;
+        _metalFXActive = NO;
+    }
+    _metalFXEnabled = next;
+    os_unfair_lock_unlock(&_slotsLock);
+    if (shouldReset) [_metalFXCache reset];
+}
+
+- (BOOL)metalFXEnabled {
+    os_unfair_lock_lock(&_slotsLock);
+    BOOL enabled = _metalFXEnabled;
+    os_unfair_lock_unlock(&_slotsLock);
+    return enabled;
+}
+
+- (BOOL)metalFXActive {
+    os_unfair_lock_lock(&_slotsLock);
+    BOOL active = _metalFXActive;
+    os_unfair_lock_unlock(&_slotsLock);
+    return active;
 }
 
 - (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t *)pixels bytes:(size_t)len {
@@ -379,6 +425,9 @@ static id<MTLRenderPipelineState> make_pipeline(
 }
 
 - (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt {
+    os_unfair_lock_lock(&_slotsLock);
+    _metalFXActive = NO;
+    os_unfair_lock_unlock(&_slotsLock);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.pictureLayer.preferredDynamicRange =
@@ -475,9 +524,22 @@ static id<MTLRenderPipelineState> make_pipeline(
             });
         }
 
+        os_unfair_lock_lock(&_slotsLock);
+        GHPixelFormat curFmt = _currentFormat;
+        BOOL fxWanted = _metalFXEnabled;
+        os_unfair_lock_unlock(&_slotsLock);
+
         id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+        if (!drawable) return NO;
+
+        // Match pipeline selection against the drawable's actual pixel format so an async
+        // main-queue SDR/HDR layer format switch can never mismatch the render pass attachment.
+        BOOL isHdrDrawable = (drawable.texture.pixelFormat == MTLPixelFormatRGBA16Float);
+        BOOL wantHdrDrawable = (curFmt == GH_FMT_PQ10 || curFmt == GH_FMT_RGHA16F);
+        if (isHdrDrawable != wantHdrDrawable) return NO;
+
         id<MTLCommandBuffer> cmd = [_queue commandBuffer];
-        if (!drawable || !cmd) return NO;
+        if (!cmd) return NO;
 
         if (event) {
             [cmd encodeWaitForEvent:event value:waitValue];
@@ -490,6 +552,54 @@ static id<MTLRenderPipelineState> make_pipeline(
         double vx = (dw - vw) * 0.5, vy = (dh - vh) * 0.5;
         BOOL exactFill = (vx < 0.5 && vy < 0.5 && fabs(vw - dw) < 0.5 && fabs(vh - dh) < 0.5);
 
+        id<MTLTexture> sampleTex = tex;
+        float sampleW = (float)pw;
+        float sampleH = (float)ph;
+        GHMetalFXCache *fxCache = _metalFXCache;
+        GHMetalFXLease *fxLease = nil;
+        if (fxWanted && fxCache) {
+            NSUInteger outW = MIN((NSUInteger)llround(vw), drawable.texture.width);
+            NSUInteger outH = MIN((NSUInteger)llround(vh), drawable.texture.height);
+            if ((outW > tex.width || outH > tex.height) && outW >= tex.width && outH >= tex.height) {
+                fxLease = [fxCache acquireForInputTexture:tex format:curFmt outputWidth:outW outputHeight:outH];
+                if (fxLease) {
+                    BOOL stageOk = YES;
+                    if (fxLease.needsStagingCopy) {
+                        MTLRenderPassDescriptor *stagePass = [MTLRenderPassDescriptor renderPassDescriptor];
+                        stagePass.colorAttachments[0].texture = fxLease.stagingInput;
+                        stagePass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        stagePass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> stEnc = [cmd renderCommandEncoderWithDescriptor:stagePass];
+                        if (stEnc) {
+                            id<MTLRenderPipelineState> stPipe =
+                                (fxLease.stagingPixelFormat == MTLPixelFormatRGBA16Float) ? _hdrPipeline : _sdrPipeline;
+                            float srcCrop[] = {0, 0, (float)pw, (float)ph};
+                            [stEnc setRenderPipelineState:stPipe];
+                            [stEnc setFragmentBytes:srcCrop length:sizeof srcCrop atIndex:0];
+                            [stEnc setFragmentTexture:tex atIndex:0];
+                            [stEnc setFragmentSamplerState:_sampler atIndex:0];
+                            [stEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                            [stEnc endEncoding];
+                        } else {
+                            stageOk = NO;
+                        }
+                    }
+                    if (stageOk) {
+                        [fxLease encodeUpscaleWithSource:tex commandBuffer:cmd];
+                        sampleTex = fxLease.output;
+                        sampleW = (float)fxLease.outputWidth;
+                        sampleH = (float)fxLease.outputHeight;
+                    } else {
+                        [fxCache releaseLease:fxLease];
+                        fxLease = nil;
+                    }
+                }
+            }
+        }
+        os_unfair_lock_lock(&_slotsLock);
+        _metalFXActive = (fxLease != nil);
+        os_unfair_lock_unlock(&_slotsLock);
+
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = exactFill ? MTLLoadActionDontCare : MTLLoadActionClear;
@@ -497,14 +607,16 @@ static id<MTLRenderPipelineState> make_pipeline(
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
-        if (!enc) return NO;
-        BOOL isHdrLayer = (_metalLayer.pixelFormat == MTLPixelFormatRGBA16Float);
-        id<MTLRenderPipelineState> pipe = isHdrLayer ? _hdrPipeline : _sdrPipeline;
+        if (!enc) {
+            if (fxLease) [fxCache releaseLease:fxLease];
+            return NO;
+        }
+        id<MTLRenderPipelineState> pipe = isHdrDrawable ? _hdrPipeline : _sdrPipeline;
         [enc setRenderPipelineState:pipe];
         [enc setViewport:(MTLViewport){ vx, vy, vw, vh, 0.0, 1.0 }];
-        float full[] = {0, 0, (float)pw, (float)ph};
+        float full[] = {0, 0, sampleW, sampleH};
         [enc setFragmentBytes:full length:sizeof full atIndex:0];
-        [enc setFragmentTexture:tex atIndex:0];
+        [enc setFragmentTexture:sampleTex atIndex:0];
         [enc setFragmentSamplerState:_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
@@ -525,20 +637,14 @@ static id<MTLRenderPipelineState> make_pipeline(
         curHy = _cursorHotY;
         curTex = _cursorTexture;
         os_unfair_lock_unlock(&_cursorLock);
-        id<MTLRenderPipelineState> curPipe = isHdrLayer ? _cursorHdrPipeline : _cursorSdrPipeline;
+        id<MTLRenderPipelineState> curPipe = isHdrDrawable ? _cursorHdrPipeline : _cursorSdrPipeline;
         if (curOn && curShown && curTex && curPipe && curW > 0 && curH > 0 && pw > 0.0 && ph > 0.0) {
             float x0 = 2.0f * (float)((double)(curX - (int32_t)curHx) / pw) - 1.0f;
             float x1 = 2.0f * (float)((double)(curX - (int32_t)curHx + (int32_t)curW) / pw) - 1.0f;
             float yTop = 1.0f - 2.0f * (float)((double)(curY - (int32_t)curHy) / ph);
             float yBot = 1.0f - 2.0f * (float)((double)(curY - (int32_t)curHy + (int32_t)curH) / ph);
             float rectNdc[4] = { x0, yTop, x1, yBot };
-            uint32_t colorMode = 0u;
-            if (isHdrLayer) {
-                os_unfair_lock_lock(&_slotsLock);
-                GHPixelFormat curFmt = _currentFormat;
-                os_unfair_lock_unlock(&_slotsLock);
-                colorMode = (curFmt == GH_FMT_PQ10) ? 2u : 1u;
-            }
+            uint32_t colorMode = isHdrDrawable ? ((curFmt == GH_FMT_PQ10) ? 2u : 1u) : 0u;
             [enc setRenderPipelineState:curPipe];
             [enc setVertexBytes:rectNdc length:sizeof(rectNdc) atIndex:0];
             [enc setFragmentTexture:curTex atIndex:0];
@@ -557,12 +663,32 @@ static id<MTLRenderPipelineState> make_pipeline(
         }
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
             (void)cb;
+            if (fxLease) [fxCache releaseLease:fxLease];
             if (onCompleted) onCompleted(cbCtx, gen, slot);
         }];
-        [cmd presentDrawable:drawable];
+        double minDur = [self vrrMinDuration];
+        if (minDur >= 0.0005 && minDur < 0.05) {
+            [cmd presentDrawable:drawable afterMinimumDuration:minDur];
+        } else {
+            [cmd presentDrawable:drawable];
+        }
         [cmd commit];
         return YES;
     }
+}
+
+- (void)setVrrMinDuration:(double)seconds {
+    double clamped = (isfinite(seconds) && seconds >= 0.0005 && seconds < 0.05) ? seconds : 0.0;
+    os_unfair_lock_lock(&_vrrLock);
+    _vrrMinDuration = clamped;
+    os_unfair_lock_unlock(&_vrrLock);
+}
+
+- (double)vrrMinDuration {
+    os_unfair_lock_lock(&_vrrLock);
+    double val = _vrrMinDuration;
+    os_unfair_lock_unlock(&_vrrLock);
+    return val;
 }
 
 - (void)clear {
@@ -602,6 +728,44 @@ int gh_screen_test_missing_event(void) {
         BOOL ok = [p presentMetalSlot:0 generation:1 waitValue:42 missingEvent:&missing
                              hostTime:0 onCompleted:NULL onPresented:NULL cbCtx:NULL];
         return !ok && missing ? 0 : -1;
+    }
+}
+
+int gh_screen_test_vrr_pacing(void) {
+    @autoreleasepool {
+        GHMetalPresenter *p = [[GHMetalPresenter alloc] initWithParentLayer:nil];
+        if (!p) return -1;
+        if ([p vrrMinDuration] != 0.0) return -2;
+
+        [p setVrrMinDuration:0.014];
+        if (fabs([p vrrMinDuration] - 0.014) > 1e-6) return -3;
+
+        [p setVrrMinDuration:-1.0];
+        if ([p vrrMinDuration] != 0.0) return -4;
+
+        [p setVrrMinDuration:0.10];
+        if ([p vrrMinDuration] != 0.0) return -5;
+
+        [p setVrrMinDuration:NAN];
+        if ([p vrrMinDuration] != 0.0) return -6;
+
+        CAFrameRateRange adaptive120 = gh_screen_vrr_frame_rate_range(120.0f, 48.0f, YES);
+        if (fabsf(adaptive120.minimum - 30.0f) > 0.01f ||
+            fabsf(adaptive120.maximum - 120.0f) > 0.01f ||
+            fabsf(adaptive120.preferred - 48.0f) > 0.01f) {
+            return -7;
+        }
+
+        CAFrameRateRange adaptiveClamp = gh_screen_vrr_frame_rate_range(120.0f, 240.0f, YES);
+        if (fabsf(adaptiveClamp.preferred - 120.0f) > 0.01f) return -8;
+
+        CAFrameRateRange fixed120 = gh_screen_vrr_frame_rate_range(120.0f, 48.0f, NO);
+        if (fabsf(fixed120.minimum - 120.0f) > 0.01f ||
+            fabsf(fixed120.maximum - 120.0f) > 0.01f ||
+            fabsf(fixed120.preferred - 120.0f) > 0.01f) {
+            return -9;
+        }
+        return 0;
     }
 }
 

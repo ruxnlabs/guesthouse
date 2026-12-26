@@ -88,11 +88,36 @@ NTSTATUS ruxnwddm_destroy_context(RUXNWDDM_CONTEXT *ctx)
 	return STATUS_SUCCESS;
 }
 
-// A process gets nothing of its own: what it holds hangs on its devices.
+// Track the owning PEPROCESS so DxgkDdiDestroyProcess can sweep any
+// Kosmodrom context left behind by a force-killed process.
+typedef struct _RUXNWDDM_PROCESS {
+	PEPROCESS eprocess;
+} RUXNWDDM_PROCESS;
+
 NTSTATUS ruxnwddm_create_process(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEPROCESS *args)
 {
-	args->hKmdProcess = args->hDxgkProcess;
+	RUXNWDDM_PROCESS *proc = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*proc), POOL_TAG);
+
+	if (!proc)
+		return STATUS_NO_MEMORY;
+	proc->eprocess = PsGetCurrentProcess();
+	ObReferenceObject(proc->eprocess);
+	args->hKmdProcess = proc;
 	InterlockedIncrement64(&a->counts.processes);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS ruxnwddm_destroy_process(RUXNWDDM_ADAPTER *a, HANDLE process)
+{
+	RUXNWDDM_PROCESS *proc = (RUXNWDDM_PROCESS *)process;
+
+	if (!proc)
+		return STATUS_SUCCESS;
+	if (a && proc->eprocess)
+		kosm_close_process_contexts(a, proc->eprocess);
+	if (proc->eprocess)
+		ObDereferenceObject(proc->eprocess);
+	ExFreePoolWithTag(proc, POOL_TAG);
 	return STATUS_SUCCESS;
 }
 
@@ -208,6 +233,7 @@ NTSTATUS ruxnwddm_query_engine_status(RUXNWDDM_ADAPTER *a, DXGKARG_QUERYENGINEST
 
 NTSTATUS ruxnwddm_reset_engine(RUXNWDDM_ADAPTER *a, DXGKARG_RESETENGINE *args)
 {
+	kosm_wake_stuck_contexts(a);
 	args->LastAbortedFenceId = a->fence.completed;
 	return STATUS_SUCCESS;
 }

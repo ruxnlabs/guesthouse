@@ -13,7 +13,7 @@ use super::*;
 use crate::layout::TPM_CRB_DATA_BUFFER_IPA;
 use crate::traits::MmioDevice;
 
-pub(super) fn build_tpm2_cmd(tag: u16, cc: u32, body: &[u8]) -> Vec<u8> {
+pub(in crate::devices) fn build_tpm2_cmd(tag: u16, cc: u32, body: &[u8]) -> Vec<u8> {
     let size = (TPM2_HEADER_SIZE + body.len()) as u32;
     let mut cmd = Vec::with_capacity(size as usize);
     cmd.extend_from_slice(&tag.to_be_bytes());
@@ -487,10 +487,10 @@ fn builtin_tpm2_rng_fails_closed_without_fallback_on_getentropy_error() {
 
 /// Answers when the test says so.
 #[derive(Default)]
-struct Held(Mutex<Option<(Vec<u8>, Answer)>>);
+pub(in crate::devices) struct Held(Mutex<Option<(Vec<u8>, Answer)>>);
 
 impl Held {
-    fn answer(&self, code: u32) -> Vec<u8> {
+    pub(in crate::devices) fn answer(&self, code: u32) -> Vec<u8> {
         let (command, answer) = self.0.lock().unwrap().take().unwrap();
         answer(tpm2_simple_response(code));
         command
@@ -551,4 +551,100 @@ fn a_late_answer_is_never_the_next_commands_and_leaves_that_one_whole() {
     crb.write(REG_CTRL_START, 4, 1);
     assert_eq!(held.answer(8), next);
     assert_eq!(parse_rsp_header(&crb_read_response(&crb)).2, 8);
+}
+
+#[test]
+fn a_narrow_register_write_leaves_the_bytes_beside_it_alone() {
+    let crb = TpmCrb::new(Arc::new(BuiltinTpm2Backend::new()));
+    for reg in [REG_CTRL_INT_ENABLE, REG_CTRL_EXT_LO, REG_CTRL_EXT_HI] {
+        crb.write(reg, 4, 0x4433_2211);
+        crb.write(reg + 1, 1, 0xaa);
+        assert_eq!(crb.read(reg, 4), 0x4433_aa11, "{reg:#x}");
+        crb.write(reg + 2, 2, 0xbbcc);
+        assert_eq!(crb.read(reg, 4), 0xbbcc_aa11, "{reg:#x}");
+    }
+    // Over the edge of two registers.
+    crb.write(REG_CTRL_EXT_LO + 2, 4, 0x0403_0201);
+    assert_eq!(crb.read(REG_CTRL_EXT_LO, 8), 0xbbcc_0403_0201_aa11);
+    // Bits that a 1 clears are not cleared by a write beside them.
+    crb.state.lock().unwrap().ctrl_int_sts = 0x0101;
+    crb.write(REG_CTRL_INT_STS + 1, 1, 1);
+    assert_eq!(crb.read(REG_CTRL_INT_STS, 4), 0x01);
+}
+
+#[test]
+fn a_write_beside_the_start_bit_starts_nothing_again() {
+    let crb = TpmCrb::new(Arc::new(BuiltinTpm2Backend::new()));
+    crb.state.lock().unwrap().ctrl_start = CRB_CTRL_START_INVOKE;
+    crb.write(REG_CTRL_START + 1, 1, 0);
+    let st = crb.state.lock().unwrap();
+    assert!(matches!(st.next, Next::Nothing));
+    assert_eq!((st.ctrl_start, st.command), (CRB_CTRL_START_INVOKE, 0));
+}
+
+#[test]
+fn a_write_over_the_end_of_the_registers_reaches_the_buffer() {
+    let crb = TpmCrb::new(Arc::new(BuiltinTpm2Backend::new()));
+    crb.write(REG_DATA_BUFFER, 8, 0x1111_1111_1111_1111);
+    crb.write(0x7c, 8, 0x4433_2211_ffff_ffff);
+    assert_eq!(crb.read(REG_DATA_BUFFER, 8), 0x1111_1111_4433_2211);
+    crb.write(0x7f, 2, 0x55ff);
+    assert_eq!(crb.read(REG_DATA_BUFFER, 4), 0x4433_2255);
+    crb.state.lock().unwrap().ctrl_start = CRB_CTRL_START_INVOKE;
+    crb.write(0x7c, 8, 0);
+    assert!(matches!(crb.state.lock().unwrap().next, Next::BeingWritten), "as with any write to it");
+}
+
+#[test]
+fn mixed_hmac_and_policy_sessions_paginate_cleanly_in_get_capability() {
+    let backend = BuiltinTpm2Backend::new();
+    let startup = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP, &TPM_SU_CLEAR.to_be_bytes());
+    assert_eq!(parse_rsp_header(&backend.execute(&startup)).2, TPM_RC_SUCCESS);
+
+    let start_session = |session_type: u8| -> u32 {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
+        payload.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
+        payload.extend_from_slice(&16u16.to_be_bytes());
+        payload.extend_from_slice(&[0x42u8; 16]);
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.push(session_type);
+        payload.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+        payload.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        let resp = backend.execute(&build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_START_AUTH_SESSION, &payload));
+        assert_eq!(parse_rsp_header(&resp).2, TPM_RC_SUCCESS);
+        u32::from_be_bytes(resp[10..14].try_into().unwrap())
+    };
+
+    let h_hmac = start_session(TPM_SE_HMAC);
+    let h_policy = start_session(TPM_SE_POLICY);
+    assert_ne!(
+        h_hmac & 0xFF_FFFF,
+        h_policy & 0xFF_FFFF,
+        "HMAC and policy sessions must not collide on low 24-bit slot index"
+    );
+
+    let query_loaded = |prop: u32| -> (u8, Vec<u32>) {
+        let mut p = Vec::new();
+        p.extend_from_slice(&TPM_CAP_HANDLES.to_be_bytes());
+        p.extend_from_slice(&prop.to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes());
+        let resp = backend.execute(&build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_GET_CAPABILITY, &p));
+        assert_eq!(parse_rsp_header(&resp).2, TPM_RC_SUCCESS);
+        let more = resp[10];
+        let count = u32::from_be_bytes(resp[15..19].try_into().unwrap()) as usize;
+        let handles = (0..count)
+            .map(|i| u32::from_be_bytes(resp[19 + i * 4..23 + i * 4].try_into().unwrap()))
+            .collect();
+        (more, handles)
+    };
+
+    let (more1, page1) = query_loaded(TPM_HT_HMAC_SESSION << 24);
+    assert_eq!(more1, 1);
+    assert_eq!(page1, vec![h_hmac]);
+
+    let next_prop = (TPM_HT_HMAC_SESSION << 24) | ((page1[0] & 0xFF_FFFF) + 1);
+    let (more2, page2) = query_loaded(next_prop);
+    assert_eq!(more2, 0);
+    assert_eq!(page2, vec![h_policy]);
 }

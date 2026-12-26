@@ -237,11 +237,11 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
     } else {
         None
     };
-    let vmm_backend = crate::vmm::detect_kind(&run).marker_name();
+    // The `qemu_` keys are what clients read; the numbers are `guesthouse-vmm`'s.
     Ok(serde_json::json!({
         "guest": guest, "metal_gpu_percent": metal_gpu_percent,
         "qemu_memory_bytes": vmm_memory, "qemu_cpu_cores": vmm_cpu_cores,
-        "vmm_backend": vmm_backend
+        "vmm_backend": crate::vmm::NATIVE_VMM_BINARY
     }))
 }
 

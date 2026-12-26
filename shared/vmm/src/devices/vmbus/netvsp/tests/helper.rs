@@ -5,9 +5,9 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::thread;
 
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper};
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::fd::RawFd;
+use guesthouse_bus_host::net::{NetHelperSetup, StartedNetHelper};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 

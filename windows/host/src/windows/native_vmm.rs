@@ -32,6 +32,7 @@ use calls::Calls;
 pub use calls::Helper;
 use camera::Films;
 use console::{Following, empty, lets_ask, read_guest};
+use guesthouse_bus_host::net::can_listen;
 use guesthouse_control::Forward;
 use guesthouse_hcs::control::VmmControl;
 #[cfg(test)]
@@ -44,7 +45,6 @@ use guesthouse_hcs::{host, serial, whp};
 use guesthouse_jail::windows::Jailed;
 use guesthouse_relay::Through;
 use keeper::{Beside, Child, Keeper};
-use kosm_bus_host::net::can_listen;
 use partitions::Partitions;
 use pause::Hold;
 use restarts::Restarts;
@@ -91,7 +91,7 @@ mod whole;
 /// The VMM, beside this program.
 const VMM: &str = "guesthouse-vmm.exe";
 /// What plays a guest's sound to whoever hears it, beside it too.
-const SOUND_HELPER: &str = "guesthouse-kosm-helper.exe";
+const SOUND_HELPER: &str = "guesthouse-bus-helper.exe";
 /// What has the PC's camera for a guest, beside it too.
 const CAMERA_HELPER: &str = "guesthouse-camera-helper.exe";
 /// The full TPM of a Windows guest, beside it too.

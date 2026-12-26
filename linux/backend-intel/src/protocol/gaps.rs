@@ -9,10 +9,10 @@ pub const RECORD: [&str; 13] = [
     "the kernel driver's interface version (the record's first dword)",
     "the PCH family and the chipset's LPC device, which the kernel driver reads from the chipset",
     "the platform word between the display and render IP versions",
-    "the core and bus frequencies, the power limit and the fill rate",
+    "the core and bus frequencies and the power limit",
     "the command buffer, patch list and allocation list sizes",
     "the kernel driver's capability bits, but the one that says it runs from the driver store",
-    "the cache sizes and bank count",
+    "the LLC and eDRAM cache sizes",
     "the slice array's slots past the ones seen: dual subslices past the sixth in a slice, and the \
      flag that says slices are populated dynamically",
     "the video and video-enhancement engines' SFC support bits, and the multi-tile block of the GPU's shape",

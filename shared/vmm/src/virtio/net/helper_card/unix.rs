@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 
-use kosm_bus_host::net::NetHelperFrameBridge;
+use guesthouse_bus_host::net::NetHelperFrameBridge;
 
 use crate::devices::vmbus::synic::new_eventfd;
 

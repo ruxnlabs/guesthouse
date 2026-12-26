@@ -180,8 +180,11 @@ pub(crate) fn pick_id(machines: &Path, name: &str) -> Result<String, String> {
 
 fn sockets_fit(machines: &Path, id: &str) -> bool {
     let run = store::run_folder(machines, id);
-    // The longest names of the sockets a machine is given.
-    socket_problem(&[&run.join("qmp.sock"), &run.join("input.sock"), &run.join("control.sock")]).is_none()
+    let mut paths: Vec<PathBuf> =
+        crate::launch::NATIVE_RUN_SOCKETS.iter().map(|name| run.join(name)).collect();
+    paths.push(run.join("control.sock"));
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    socket_problem(&refs).is_none()
 }
 
 /// Makes the machine and returns its id, or every problem found. Nothing is left behind when it
@@ -220,6 +223,7 @@ fn make_machine(machines: &Path, request: &NewMachine, iso: Option<LinuxIso>) ->
         let _ = fs::remove_dir_all(&folder);
         return Err(vec![problem]);
     }
+    crate::backup::exclude_machine_paths(&folder, custom_disk.as_deref());
     Ok(id)
 }
 
@@ -244,7 +248,12 @@ fn fill(
         "disk": disk_entry,
         "firmware_code": CODE_FILE,
         "firmware_vars": VARS_FILE,
+        "clipboard": true,
     });
+    if iso.is_none() && crate::security::swtpm_available(false) {
+        settings["tpm"] = true.into();
+        settings["secure_boot"] = false.into();
+    }
     if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();
@@ -313,7 +322,7 @@ pub fn rename(machines: &Path, id: &str, name: &str) -> Result<(), String> {
 }
 
 /// Gives a machine another processor count and memory size, checked as a new machine's are.
-/// The machine must not be running: its QEMU has them already, and the app only asks of a
+/// The machine must not be running: its VMM has them already, and the app only asks of a
 /// stopped one. Every other setting in `machine.json` stays as it is.
 pub fn set_hardware(
     machines: &Path,

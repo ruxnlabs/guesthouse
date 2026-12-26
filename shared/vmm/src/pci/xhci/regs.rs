@@ -37,10 +37,12 @@ pub(super) const MSIX_PBA_OFF: u32 = 0x3800;
 // xHCI Geometry & BAR 0 Section Offsets
 // ---------------------------------------------------------------------------
 
-pub(super) const MAX_SLOTS: usize = 16;
-/// Ports 1..=4 are USB 2.0 (HS); Ports 5..=9 are USB 3.0 (SS); Ports 10..=16 are USB 2.0 again.
+pub(super) const MAX_SLOTS: usize = 20;
+/// Ports 1..=4 are USB 2.0 (HS); Ports 5..=9 are USB 3.0 (SS); Ports 10..=20 are USB 2.0 again
+/// (10 = mouse, 11..=16 = Linux passthrough, 17..=20 = hot-plugged virtual HID gamepads).
 /// Room for each port. Not every controller has them all ([`port_count`]).
-pub(super) const MAX_PORTS: usize = 16;
+pub(super) const MAX_PORTS: usize = 20;
+pub(super) const BASE_USB2_PORTS_MAX: usize = 16;
 pub(super) const USB2_PORT_START: usize = 1; // 1-based
 pub(super) const USB2_PORT_COUNT: usize = 4;
 pub(super) const USB3_PORT_START: usize = 5; // 1-based
@@ -57,10 +59,13 @@ pub(super) const PORT_PASSTHROUGH_USB3_B: usize = 8; // USB 3.0 (SS passthrough)
 pub(super) const PORT_USB_STICK: usize = 9; // USB 3.0 (removable RW stick)
 /// USB 2.0, after the others, so that none of them changes its number.
 pub(super) const PORT_HID_MOUSE: usize = 10;
+/// USB 2.0 virtual HID gamepads (4 hot-plugged slots: ports 17..=20).
+pub(super) const GAMEPAD_COUNT: usize = 4;
+pub(super) const PORT_HID_GAMEPAD_FIRST: usize = 17;
 
-/// Whether the controller has the USB 2.0 ports after the relative mouse's, for devices of the PC. The Mac's
-/// guests keep the ports they know.
-pub(super) const MORE_USB2_PORTS: bool = cfg!(target_os = "linux");
+/// Whether the controller has the extra USB 2.0 ports (11..=16) after the relative mouse's, for
+/// host USB passthrough devices without shifting ports 1..=10.
+pub(super) const MORE_USB2_PORTS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 /// The ports a device of the PC can be on, and whether each is USB 3.0. With all of them and everything the
 /// VMM has of its own, each of the [`MAX_SLOTS`] is used.
 pub(super) const PASSTHROUGH_PORTS: [(usize, bool); 9] = [
@@ -77,12 +82,16 @@ pub(super) const PASSTHROUGH_PORTS: [(usize, bool); 9] = [
 
 pub(super) const fn port_count(has_mouse: bool, more_usb2: bool) -> usize {
     if more_usb2 {
-        MAX_PORTS
+        BASE_USB2_PORTS_MAX
     } else if has_mouse {
         PORT_HID_MOUSE
     } else {
         PORT_HID_MOUSE - 1
     }
+}
+
+pub(super) const fn port_count_with_gamepad(has_mouse: bool, more_usb2: bool, has_gamepad: bool) -> usize {
+    if has_gamepad { MAX_PORTS } else { port_count(has_mouse, more_usb2) }
 }
 
 pub(super) const CAPLENGTH: u64 = 0x40;
@@ -115,9 +124,8 @@ pub(super) const OP_CONFIG: u64 = OP_BASE + 0x38;
 
 pub(super) const PORT_REGS_BASE: u64 = OP_BASE + 0x400; // 0x440
 pub(super) const PORT_REGS_STRIDE: u64 = 0x10;
-/// Past the last port any controller of this host has.
-pub(super) const PORT_REGS_END: u64 =
-    PORT_REGS_BASE + (port_count(true, MORE_USB2_PORTS) as u64) * PORT_REGS_STRIDE;
+/// Past the last port any controller can expose.
+pub(super) const PORT_REGS_END: u64 = PORT_REGS_BASE + (MAX_PORTS as u64) * PORT_REGS_STRIDE;
 
 pub(super) const PORT_OFF_PORTSC: u64 = 0x00;
 pub(super) const PORT_OFF_PORTPMSC: u64 = 0x04;

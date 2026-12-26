@@ -40,7 +40,9 @@ char *gh_mac_screen_names(void);
 void gh_mac_show_in_finder(const char *path);
 bool gh_mac_move_to_trash(const char *path);
 void gh_mac_open_url(const char *url);
+bool gh_mac_copy_text(const char *text);
 void gh_mac_activate_app(void);
+void gh_mac_hide_app(void);
 void gh_mac_request_redraw(void);
 void gh_mac_set_window_blur(int blur_radius);
 void gh_mac_notify(const char *identifier, const char *title, const char *body);
@@ -65,6 +67,10 @@ int gh_mac_agent_checks_out(int32_t pid);
 /* SMAppService status: 0=ready, 1=needs_approval, 2=failed */
 int gh_mac_sm_register_agent(char *err_buf, int err_cap);
 bool gh_mac_sm_unregister_agent(char *err_buf, int err_cap);
+
+/* Main app login item (SMAppService.mainAppService): 0=disabled, 1=enabled, 2=needs_approval, -1=failed */
+int gh_mac_sm_login_item_status(void);
+int gh_mac_sm_set_login_item(bool enable, char *err_buf, int err_cap);
 
 void gh_mac_free(char *ptr);
 

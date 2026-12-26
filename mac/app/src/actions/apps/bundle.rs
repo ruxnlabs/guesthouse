@@ -36,24 +36,43 @@ pub(super) fn folder(id: &str) -> String {
 
 unsafe extern "C" {
     fn gh_osmose_register(path: *const libc::c_char) -> bool;
-    fn gh_osmose_png(source: *const u8, length: usize, out: *mut u8, capacity: usize) -> usize;
+    fn gh_osmose_png_sized(
+        source: *const u8,
+        length: usize,
+        side: usize,
+        out: *mut u8,
+        capacity: usize,
+    ) -> usize;
 }
 
-// icp6 is a 64-pixel PNG. ic12 is the same size for a 32-point Retina icon.
-fn icns(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut png = vec![0; 128 * 1024];
+pub(super) const ICON_VERSION: u8 = 2;
+
+fn encode_png(bytes: &[u8], side: usize) -> Option<Vec<u8>> {
+    let mut png = vec![0; 1024 * 1024];
     // SAFETY: the two disjoint buffers live for this call and carry their lengths.
-    let len = unsafe { gh_osmose_png(bytes.as_ptr(), bytes.len(), png.as_mut_ptr(), png.len()) };
+    let len = unsafe { gh_osmose_png_sized(bytes.as_ptr(), bytes.len(), side, png.as_mut_ptr(), png.len()) };
     if len == 0 || len > png.len() {
         return None;
     }
-    let size = (len + 8) as u32;
-    let mut file = b"icns".to_vec();
-    file.extend((8 + 2 * size).to_be_bytes());
-    for kind in [b"icp6", b"ic12"] {
+    png.truncate(len);
+    Some(png)
+}
+
+// Write Retina multi-resolution PNG chunks: 128 px (ic07), 256 px (ic08, ic13), 512 px (ic09, ic14).
+fn icns(bytes: &[u8]) -> Option<Vec<u8>> {
+    let p128 = encode_png(bytes, 128)?;
+    let p256 = encode_png(bytes, 256)?;
+    let p512 = encode_png(bytes, 512)?;
+    let chunks: [(&[u8; 4], &[u8]); 5] =
+        [(b"ic07", &p128), (b"ic08", &p256), (b"ic13", &p256), (b"ic09", &p512), (b"ic14", &p512)];
+    let total: usize = 8 + chunks.iter().map(|(_, data)| 8 + data.len()).sum::<usize>();
+    let mut file = Vec::with_capacity(total);
+    file.extend(b"icns");
+    file.extend((total as u32).to_be_bytes());
+    for (kind, data) in chunks {
         file.extend(kind);
-        file.extend(size.to_be_bytes());
-        file.extend(&png[..len]);
+        file.extend(((8 + data.len()) as u32).to_be_bytes());
+        file.extend(data);
     }
     Some(file)
 }
@@ -85,6 +104,11 @@ fn build(path: &Path, id: &str, key: &str, name: &str, icon: Option<&[u8]>) -> i
 <key>GHMachine</key><string>{machine}</string>
 <key>GHProgram</key><string>{program}</string>
 <key>CFBundleIconFile</key><string>Program.icns</string>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.data</string></array>
+</dict></array>
 </dict></plist>"#
     );
     fs::write(contents.join("Info.plist"), info)?;
@@ -153,6 +177,10 @@ pub(super) struct Receipt {
     number: u16,
     inode: u64,
     device: u64,
+    #[serde(default)]
+    pub has_icon: bool,
+    #[serde(default)]
+    pub icon_version: u8,
 }
 
 const STAGED: &str = "Osmose.app";
@@ -185,7 +213,14 @@ impl Receipt {
         let installed_icon = build(&path, machine, key, title, icon)?;
         let meta = path.metadata()?;
         let from = File::open(stage.path())?;
-        let mut receipt = Self { name: clean(title), number: 1, inode: meta.ino(), device: meta.dev() };
+        let mut receipt = Self {
+            name: clean(title),
+            number: 1,
+            inode: meta.ino(),
+            device: meta.dev(),
+            has_icon: installed_icon,
+            icon_version: ICON_VERSION,
+        };
         for number in 1..=256 {
             receipt.number = number;
             match exclusive(&from, STAGED, &dir, &receipt.file()) {
@@ -231,6 +266,57 @@ impl Receipt {
         }
         fs::remove_dir_all(path)
     }
+
+    /// Atomically replaces the shortcut bundle when a crisp Windows icon arrives (or on Retina upgrade).
+    pub fn refresh_icon(&mut self, root: &Path, machine: &str, key: &str, icon: &[u8]) -> io::Result<bool> {
+        let dir = directory(root, machine, false)?;
+        let file = self.file();
+        let name = CString::new(file.as_str()).unwrap();
+        // SAFETY: dir and name remain valid for openat. Refuse symlinks and ordinary files.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is newly owned.
+        let opened = unsafe { File::from_raw_fd(fd) };
+        let meta = opened.metadata()?;
+        if (meta.dev(), meta.ino()) != (self.device, self.inode) {
+            return Err(io::Error::other("Another item has replaced the shortcut."));
+        }
+        let stage = tempfile::tempdir()?;
+        let staged_path = stage.path().join(STAGED);
+        let installed_icon = build(&staged_path, machine, key, &self.name, Some(icon))?;
+        if !installed_icon {
+            return Ok(false);
+        }
+        let new_meta = staged_path.metadata()?;
+        let from = File::open(stage.path())?;
+        let source = CString::new(STAGED).unwrap();
+        // SAFETY: both directories and single-component names outlive renameatx_np.
+        let swapped = unsafe {
+            libc::renameatx_np(
+                from.as_raw_fd(),
+                source.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_SWAP,
+            )
+        };
+        if swapped != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.device = new_meta.dev();
+        self.inode = new_meta.ino();
+        self.has_icon = true;
+        self.icon_version = ICON_VERSION;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +352,7 @@ mod tests {
         let info = path.join("Contents/Info.plist");
         let text = fs::read_to_string(&info).unwrap();
         assert!(text.contains(&shortcut_id("win")) && text.contains(&shortcut_id("menu:Tools/Private")));
+        assert!(text.contains("CFBundleDocumentTypes") && text.contains("public.data"));
         assert!(!text.contains("Private") && !text.contains("menu:"));
         let resource = path.join("Contents/Resources/Program.icns");
         let probe = Command::new("/usr/bin/sips")
@@ -275,13 +362,16 @@ mod tests {
             .unwrap();
         let size = String::from_utf8_lossy(&probe.stdout);
         assert!(
-            probe.status.success() && size.contains("pixelWidth: 64") && size.contains("pixelHeight: 64"),
+            probe.status.success() && size.contains("pixelWidth: 512") && size.contains("pixelHeight: 512"),
             "{size}"
         );
         let icon = fs::read(resource).unwrap();
         assert_eq!(&icon[..4], b"icns");
         assert_eq!(&icon[4..8], &(icon.len() as u32).to_be_bytes());
-        assert_eq!(&icon[8..12], b"icp6");
+        assert_eq!(&icon[8..12], b"ic07");
+        assert!(icon.windows(4).any(|w| w == b"ic08"));
+        assert!(icon.windows(4).any(|w| w == b"ic09"));
+        assert!(icon.windows(4).any(|w| w == b"ic14"));
         let verify = || {
             Command::new("/usr/bin/codesign")
                 .args(["--verify", "--strict", "--verbose=2"])
@@ -290,6 +380,10 @@ mod tests {
                 .unwrap()
                 .success()
         };
+        assert!(verify());
+        let mut refreshed = receipt.clone();
+        assert!(refreshed.refresh_icon(&root, "win", "menu:Tools/Private", &png).unwrap());
+        assert!(refreshed.has_icon && refreshed.icon_version == ICON_VERSION);
         assert!(verify());
         fs::write(info, text.replace("Editor", "Changed")).unwrap();
         assert!(!verify());

@@ -58,9 +58,7 @@ static BOOL fits_surface(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE
 				       r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS)) ||
 		(!r->primary && (r->format == DXGI_FORMAT_R8G8B8A8_UNORM ||
 				 r->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-				 r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
-				 r->format == DXGI_FORMAT_R10G10B10A2_UNORM ||
-				 r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS)));
+				 r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS)));
 }
 
 static BOOL convertible_primary(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE *args)

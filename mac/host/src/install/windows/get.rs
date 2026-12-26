@@ -182,7 +182,7 @@ fn acquire(
             return Ok((file, sum));
         }
     }
-    let mut out = OpenOptions::new()
+    let out = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
@@ -190,9 +190,12 @@ fn acquire(
         .open(&part)
         .map_err(io_error)?;
     let meta = out.metadata().map_err(io_error)?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || out.try_lock().is_err() {
-        return Err("Cannot resume this download. Check for another Windows download in progress.".into());
+    let busy = "Cannot resume this download. Check for another Windows download in progress.";
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(busy.into());
     }
+    let held = crate::file_lock::FileLock::try_lock(out).map_err(|_| busy)?;
+    let mut out = held.file();
     let mut have = meta.len();
     if have >= total || !head.ranges {
         have = 0;

@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 // Include inside the local AppKit replay immediately before its final PASS.
 assert([b.title isEqual:@"Windows — Notepad"]);
-for (int side = 32; side <= 64; side *= 2) {
+for (int side = 32; side <= 512; side *= 2) {
     NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
         pixelsWide:side pixelsHigh:side bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
         isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
     NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-    assert(png.length && (windowIcon(png) != nil) == (side == 64));
+    assert(png.length && (windowIcon(png) != nil) == (side >= 64));
 }
 assert(!windowIcon([@"Not an icon" dataUsingEncoding:NSUTF8StringEncoding]));
-puts("Windows title and 64x64 Dock PNG OK");
+puts("Windows title and 64..512px Retina Dock PNG OK");
 // The fixture still claims key-window status and confirmed Windows focus.
 // Events queued before Show Screen must no longer reach the input callbacks.
 NSEvent *late = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
@@ -278,8 +278,18 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [v mouseUp:up2];
     assert(clicked == before + 2);
     assert(NSEqualPoints(w.frame.origin, origin));
+    // Borderless native chrome: no redundant Mac title bar, and Direct-to-Display Fullscreen allowed.
+    assert((w.styleMask & NSWindowStyleMaskFullSizeContentView) != 0);
+    assert(w.titlebarAppearsTransparent && w.titleVisibility == NSWindowTitleHidden);
+    assert([w standardWindowButton:NSWindowCloseButton].hidden);
+    assert(w.collectionBehavior == NSWindowCollectionBehaviorFullScreenPrimary);
+    NSMutableDictionary *dialog = [editor mutableCopy];
+    dialog[@"id"] = @"22";
+    dialog[@"owner"] = @"2";
+    layout(@[tabbed, dialog]);
+    assert(windows[@"22"].collectionBehavior == NSWindowCollectionBehaviorFullScreenAuxiliary);
     update(&ui, @{@"desktop":@YES});
-    puts("Osmose caption clicks, tab drags and double-clicks pass through OK");
+    puts("Osmose caption clicks, tab drags, borderless chrome and fullscreen behavior OK");
 }
 
 // Sheet/resign/app-deactivation release modifiers, schedule and cancel blur, and click-to-focus syncs modifiers.

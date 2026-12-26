@@ -3,8 +3,8 @@
 
 use std::io;
 
-use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperHandles, NetHelperProgram, NetHelperSetup};
+use guesthouse_bus_host::fd::RawFd;
+use guesthouse_bus_host::net::{NetHelperFrameBridge, NetHelperHandles, NetHelperProgram, NetHelperSetup};
 
 use super::HelperNetCard;
 use crate::os::{EventPoller, PollEvent, WakePipe};
@@ -64,7 +64,7 @@ pub const NET_HELPER: &str = "net-helper";
 
 impl HelperNetCard {
     /// Starts this program again as the net helper of this card, and waits until the network is there. The
-    /// program has to call [`run_net_helper`](kosm_bus_host::net::run_net_helper) when its first argument is
+    /// program has to call [`run_net_helper`](guesthouse_bus_host::net::run_net_helper) when its first argument is
     /// [`NET_HELPER`]. No thread runs here before [`Self::start_worker`].
     pub fn spawn(setup: &NetHelperSetup) -> io::Result<Self> {
         Self::spawn_as(&Self::this_program()?, setup)

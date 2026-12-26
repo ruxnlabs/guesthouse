@@ -302,7 +302,7 @@ fn qemu_socket_kinds() {
 fn times_of_a_share() {
     let file = fs::File::open(folder().join("mine/file")).unwrap();
     let theirs = CString::new(folder().join("theirs/file").into_os_string().into_vec()).unwrap();
-    seccomp::install(&filters::kosm_fs_supervisor(true), Threads::This).unwrap();
+    seccomp::install(&filters::bus_fs_supervisor(true), Threads::This).unwrap();
     let then = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
     file.set_modified(then).unwrap();
     assert_eq!(file.metadata().unwrap().modified().unwrap(), then);
@@ -312,7 +312,7 @@ fn times_of_a_share() {
 
 fn times_of_a_share_only_read() {
     let file = fs::File::open(folder().join("mine/file")).unwrap();
-    seccomp::install(&filters::kosm_fs_supervisor(false), Threads::This).unwrap();
+    seccomp::install(&filters::bus_fs_supervisor(false), Threads::This).unwrap();
     assert!(refused(file.set_modified(UNIX_EPOCH)));
 }
 

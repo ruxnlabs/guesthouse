@@ -337,6 +337,7 @@ impl<'a> Q35Builder<'a> {
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
                         relative_mouse: true,
+                        gamepad: false,
                     },
                     Arc::clone(&mem),
                     pci_irqs.for_device(xhci_bdf),

@@ -65,6 +65,12 @@ pub fn find_swtpm(exe: Option<&Path>, signed: bool) -> Option<PathBuf> {
     None
 }
 
+/// Returns whether a persistent vTPM 2.0 emulator (`swtpm`) is available for newly created VMs.
+pub fn swtpm_available(signed: bool) -> bool {
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    find_swtpm(exe.as_deref(), signed).is_some() || (!signed && crate::vmm::native::tpm_builtin_from_env())
+}
+
 /// Locates a Secure Boot-capable `edk2-aarch64-secure-code.fd` image for a machine.
 pub fn find_secure_boot_firmware(
     machine_folder: &Path,

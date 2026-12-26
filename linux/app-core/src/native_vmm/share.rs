@@ -35,7 +35,7 @@ impl NativeHelperSpec {
 pub(super) fn problem(plan: &VmPlan, reach: &GuestReach, has_helper: bool) -> Option<String> {
     plan.share.as_ref()?;
     let why = if !has_helper {
-        "guesthouse-kosm-helper was not found beside guesthouse-vmm"
+        "guesthouse-bus-helper was not found beside guesthouse-vmm"
     } else {
         match reach {
             GuestReach::HostOnly => "its network has no internet, which here leaves out the folder too",
@@ -52,7 +52,7 @@ pub(super) fn problem(plan: &VmPlan, reach: &GuestReach, has_helper: bool) -> Op
 /// The same for a machine that is to go to the native backend.
 pub(crate) fn share_problem(context: &Context, machine: &Machine) -> Option<String> {
     let plan = VmPlan::new(context, machine, Boot::Plain { iso: String::new() }, context.slot, 0);
-    let helper = find_native_vmm_binaries(&context.paths).is_some_and(|found| found.kosm_helper.is_some());
+    let helper = find_native_vmm_binaries(&context.paths).is_some_and(|found| found.bus_helper.is_some());
     problem(&plan, &GuestReach::of(&plan).ok()?, helper)
 }
 
@@ -105,7 +105,7 @@ mod tests {
                 let opens_first = helper.kind == NativeHelperKind::Net;
                 assert_eq!(helper.ready_within() > FOLDER_OPENS_WITHIN, opens_first, "{:?}", helper.kind);
             }
-            let helper = bins.kosm_helper.as_ref().unwrap().display().to_string();
+            let helper = bins.bus_helper.as_ref().unwrap().display().to_string();
             assert_eq!(net.args[..5], ["--channel", "10.0.2.4:80", "--", &helper, "net-helper"]);
             assert!(flag_value(&net.args, "--guestfwd").is_none());
             assert_eq!(flag_value(&net.args, "--require-sandbox"), Some("1"));

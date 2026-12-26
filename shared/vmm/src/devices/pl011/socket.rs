@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -84,6 +84,24 @@ impl SerialTxHub {
     }
 }
 
+/// The socket file this process bound, by more than its name: another VM may have put its own there since.
+struct OwnSocket {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl OwnSocket {
+    /// Removes it, unless it is another's by now or can't be looked at.
+    fn remove(&self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|found| (found.dev(), found.ino()) == (self.dev, self.ino))
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct SerialClient {
     stream: UnixStream,
     tx_buf: VecDeque<u8>,
@@ -97,7 +115,7 @@ struct SerialClient {
 pub struct Pl011SerialSocket {
     pl011: Arc<Pl011>,
     hub: Arc<SerialTxHub>,
-    socket_path: PathBuf,
+    socket: OwnSocket,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     stopped: bool,
@@ -106,7 +124,7 @@ pub struct Pl011SerialSocket {
 impl Pl011SerialSocket {
     /// Path of the bound Unix serial socket.
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        &self.socket.path
     }
 
     /// Number of currently connected serial clients.
@@ -126,14 +144,14 @@ impl Pl011SerialSocket {
             let _ = h.join();
         }
         self.pl011.detach_tx_hub(&self.hub);
-        let _ = fs::remove_file(&self.socket_path);
+        self.socket.remove();
     }
 }
 
 impl fmt::Debug for Pl011SerialSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pl011SerialSocket")
-            .field("socket_path", &self.socket_path)
+            .field("socket_path", &self.socket.path)
             .field("client_count", &self.client_count())
             .field("stopped", &self.stopped)
             .finish()
@@ -154,18 +172,18 @@ pub(super) fn attach_serial_socket(pl011: &Arc<Pl011>, socket_path: &Path) -> io
         ));
     }
 
-    let listener = bind_socket_0600(socket_path)?;
+    let (listener, socket) = bind_socket_0600(socket_path)?;
     let (poller, wake_read, wake_write) = match setup_event_fds(&listener) {
         Ok(fds) => fds,
         Err(err) => {
-            let _ = fs::remove_file(socket_path);
+            socket.remove();
             return Err(err);
         }
     };
 
     let hub = Arc::new(SerialTxHub::new(wake_write));
     if let Err(err) = pl011.install_tx_hub(Arc::clone(&hub)) {
-        let _ = fs::remove_file(socket_path);
+        socket.remove();
         return Err(err);
     }
 
@@ -180,7 +198,7 @@ pub(super) fn attach_serial_socket(pl011: &Arc<Pl011>, socket_path: &Path) -> io
         Ok(h) => h,
         Err(err) => {
             pl011.detach_tx_hub(&hub);
-            let _ = fs::remove_file(socket_path);
+            socket.remove();
             return Err(err);
         }
     };
@@ -188,14 +206,14 @@ pub(super) fn attach_serial_socket(pl011: &Arc<Pl011>, socket_path: &Path) -> io
     Ok(Pl011SerialSocket {
         pl011: Arc::clone(pl011),
         hub,
-        socket_path: socket_path.to_path_buf(),
+        socket,
         stop,
         thread: Some(handle),
         stopped: false,
     })
 }
 
-fn bind_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
+fn bind_socket_0600(socket_path: &Path) -> io::Result<(UnixListener, OwnSocket)> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -233,13 +251,23 @@ fn bind_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
     }
     let listener = UnixListener::bind(bind_target)?;
     configure_socket_fd(listener.as_raw_fd());
-    if let Err(err) = fs::set_permissions(bind_target, Permissions::from_mode(0o600))
-        .and_then(|()| sibling_tmp.as_ref().map_or(Ok(()), |tmp| fs::rename(tmp, socket_path)))
-    {
-        let _ = fs::remove_file(bind_target);
-        return Err(err);
+    let placed = fs::set_permissions(bind_target, Permissions::from_mode(0o600)).and_then(|()| {
+        // Before it has its name, under which another could take its place.
+        let made = fs::symlink_metadata(bind_target)?;
+        if let Some(tmp) = &sibling_tmp {
+            fs::rename(tmp, socket_path)?;
+        }
+        Ok(made)
+    });
+    match placed {
+        Ok(made) => {
+            Ok((listener, OwnSocket { path: socket_path.to_path_buf(), dev: made.dev(), ino: made.ino() }))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(bind_target);
+            Err(err)
+        }
     }
-    Ok(listener)
 }
 
 fn setup_event_fds(listener: &UnixListener) -> io::Result<(EventPoller, OwnedFd, OwnedFd)> {

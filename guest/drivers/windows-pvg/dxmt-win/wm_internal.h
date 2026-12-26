@@ -73,6 +73,7 @@ enum kind {
 	K_HEAP,
 	K_RESIDENCY_SET,
 	K_COUNTER_HEAP,
+	K_ACCEL_STRUCT,
 };
 
 struct object {
@@ -91,6 +92,7 @@ struct object {
 };
 
 extern CRITICAL_SECTION lock;
+extern SRWLOCK obj_lock;
 #ifdef WM_LOCK_TIMES
 // A diagnostic build: who held the lock for 2 ms or more (wm_gaps.c).
 void wm_lock_enter(CRITICAL_SECTION *l);
@@ -105,6 +107,9 @@ extern struct object objects[MOST_OBJECTS];
 extern unsigned object_count;
 obj_handle_t new_object(enum kind kind);
 struct object *get(obj_handle_t handle, enum kind kind);
+void wm_obj_read_lock(void);
+void wm_obj_read_unlock(void);
+struct object *wm_obj_pin(obj_handle_t handle, enum kind kind);
 obj_handle_t new_string(const char *text);
 void set_error(obj_handle_t *out, const char *text);
 void autorelease(obj_handle_t h);

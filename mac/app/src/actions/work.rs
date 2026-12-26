@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Core calls that can take long run on a thread of their own, never on the app's loop thread:
 //! a disk copied to another volume, a snapshot's or disk's blocks freed (about a second for a
-//! used disk), `system_profiler` and QMP for USB. While one runs, its machine (or the New Machine
+//! used disk), `system_profiler` and VMM control for USB. While one runs, its machine (or the New Machine
 //! sheet) is marked: the view shows what it is doing, and a second action on the same machine is
 //! refused until the result comes back as `AppMsg::Work`. The window does not close while work
 //! that writes is running.
@@ -73,7 +73,7 @@ impl Kind {
     }
 
     /// Work that writes holds the window open: cut short, it leaves half a copy behind. USB work
-    /// only asks QEMU and the Mac, and the checks before a start only read, so quitting may cut it.
+    /// only asks the VMM and the Mac, and the checks before a start only read, so quitting may cut it.
     fn holds_close(self) -> bool {
         !matches!(
             self,

@@ -25,8 +25,8 @@ impl App {
             let id = m.machine.id.clone();
             self.force_off_machine(&id);
         }
-        if let Some((machine, program)) = self.pending_osmose.take() {
-            actions::apps::shortcuts::launch(self, machine, program);
+        if let Some(open) = self.pending_osmose.take() {
+            actions::apps::shortcuts::launch_open(self, open);
         }
         if let Some(target) = self.pending_screen.take()
             && let Some(m) = self.entry(&target)
@@ -77,7 +77,9 @@ impl App {
     }
 
     pub(super) fn handle_second_launch(&mut self, ask: SecondLaunchAsk) {
-        self.shell.activate_app();
+        if !matches!(ask, SecondLaunchAsk::Osmose(..) | SecondLaunchAsk::OsmoseOpen(..)) {
+            self.shell.activate_app();
+        }
         match ask {
             SecondLaunchAsk::Focus => {}
             SecondLaunchAsk::Start(name) => {
@@ -102,6 +104,7 @@ impl App {
             SecondLaunchAsk::Osmose(machine, program) => {
                 actions::apps::shortcuts::launch(self, machine, program)
             }
+            SecondLaunchAsk::OsmoseOpen(open) => actions::apps::shortcuts::launch_open(self, open),
             SecondLaunchAsk::Screen(name) => {
                 if let Some(m) = self.entry(&name) {
                     let id = m.machine.id.clone();

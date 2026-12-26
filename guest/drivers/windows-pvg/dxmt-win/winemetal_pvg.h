@@ -39,7 +39,8 @@ uint32_t wm_stencil_format(uint32_t format);
 // driver.
 struct WMTTextureInfo;
 bool wm_surface_wanted(const struct WMTTextureInfo *info);
-bool wm_surface_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out);
+bool wm_surface_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out,
+			bool *imported_out);
 void wm_surface_release(ULONG handle);
 
 #endif

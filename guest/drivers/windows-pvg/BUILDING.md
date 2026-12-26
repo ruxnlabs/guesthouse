@@ -8,10 +8,10 @@ All of it goes in one folder, called `ROOT` below. None of it is in this repo.
 
 | Where in `ROOT` | What | From |
 |---|---|---|
-| `.tools/llvm-mingw` | llvm-mingw 20261117, the macOS universal build | [its releases](https://github.com/mstorsjo/llvm-mingw/releases) |
+| `.tools/llvm-mingw` | llvm-mingw 20261215, the macOS universal build | [its releases](https://github.com/mstorsjo/llvm-mingw/releases) |
 | `.tools/wdk/microsoft.windows.wdk.arm64` | Microsoft's driver kit for arm64, 10.0.28000 | the `Microsoft.Windows.WDK.ARM64` package on nuget.org, unzipped |
 | `.tools/wdk/microsoft.windows.sdk.cpp`, `.tools/wdk/microsoft.windows.sdk.cpp.arm64` | the Windows SDK's headers and arm64 libraries, 10.0.28000 | the `Microsoft.Windows.SDK.CPP` and `Microsoft.Windows.SDK.CPP.arm64` packages, unzipped |
-| `.tools/src/dxmt` | DXMT at commit `faa73e4a0686e432ce5d3bb99a02b5363d76885c` | `git clone https://github.com/3Shain/dxmt` |
+| `.tools/src/dxmt` | DXMT at commit `f9bff574266e135291e00099de2268738b1f72ce` | `git clone https://github.com/3Shain/dxmt` |
 | `.tools/src/mesa` | Mesa (`pvg-air`) at the source pin in `mac/build-kosm-host.sh` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
 | `.venv/bin/meson`, `.venv/bin/cmake` | meson, cmake, mako, pyyaml, packaging | `python3 -m venv ROOT/.venv && ROOT/.venv/bin/pip install meson cmake mako pyyaml packaging` |
 
@@ -49,6 +49,94 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
         sh gl-win/build.sh ROOT
 
 The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
+
+## Check the Vulkan ICDs
+
+The native tools build checks that all six acceleration structure kernels
+compile to AIR. Rebuild the tools when changing the Mesa checkout. The Vulkan
+build checks the mesh and acceleration structure implementations in each
+architecture before packaging the DLLs.
+
+On an Apple10 or newer host with mesh and RT v2 support, copy the contents of
+`ROOT/build/vk-win/stick` to a Windows ARM64 guest. Use a command prompt in
+the signed-in user's desktop session. Windows composition can be unavailable
+in a service session, causing physical device enumeration to fail even in a
+headless test.
+
+Wave 6 enables `VK_KHR_ray_tracing_pipeline` and `VK_KHR_pipeline_library`
+by default on Apple10+ hosts with RT v2. An empty or unrecognized
+`KK_KOSM_RT_PIPELINE` value uses that default. Leave the host mesh and ray
+query switches unset. The probe reads only the guest environment, so
+disabling capabilities on the host can cause a parity failure.
+
+Run the full matrix from `cmd.exe` in the directory with the copied DLLs
+and probes (the default build includes WoW64).
+
+    check-parity.cmd > "%TEMP%\vk-parity.log" 2>&1
+    echo %ERRORLEVEL%
+    type "%TEMP%\vk-parity.log"
+
+The script clears guest overrides for mesh, atomic64 and queue count locally
+and sets the two RT switches for each row below. Each row runs
+`vkprobe --direct --parity` on native ARM64, x64 through the ARM64EC half of
+the hybrid DLL, and x86 through the WoW64 DLL. Expect `12 runs, 0 failed`
+and exit code zero. Any failure gives a nonzero exit code.
+
+| `KK_KOSM_RT_PIPELINE` | `KK_KOSM_RAY_QUERY` | RT pipeline and pipeline library | Acceleration structures, ray query and position fetch | Mesh and task |
+|---|---|---|---|---|
+| unset (default) | unset | on | on | on |
+| `0` | unset | off | on | on |
+| `1` | unset | on | on | on |
+| unset | `0` | off | off | on |
+
+`KK_KOSM_RT_PIPELINE=0` disables just the two pipeline extensions.
+`KK_KOSM_RAY_QUERY=0` disables RT v2, including both pipeline extensions,
+even with `KK_KOSM_RT_PIPELINE=1`. The probe checks that disabled extensions
+are absent and their feature bits are clear. For a separate negative control,
+set `KK_KOSM_MESH=0` and run an individual probe. This disables
+`VK_EXT_mesh_shader` and should fail parity because mesh and task shading
+are required in every row.
+
+Every run checks Vulkan 1.4, both queue families, deferred host operations,
+buffer device address and triangle readback. With ray queries enabled, the
+probe also checks build sizes for a one-instance TLAS. With RT pipelines
+enabled, it requests ray tracing pipelines, indirect tracing and primitive
+culling at device creation and checks the pipeline creation, shader group
+handle, stack size and direct/indirect trace entry points. The handle size
+must be 32 bytes, base alignment at least 64 bytes and handle alignment at
+least 32 bytes. Minimum limits are 2 levels of recursion, 2^30 dispatch
+invocations, 32 hit attribute bytes and a 4096-byte shader group stride.
+
+Both the default and explicit-on runs print the device address of a 64 MiB
+storage buffer and read the triangle back from its last 256 KiB. Actual
+ray dispatch, mesh execution and ray queries in render stages need separate
+tests.
+
+To repeat just the default checks with other guest overrides unset, run
+
+    set KK_KOSM_RT_PIPELINE=
+    set KK_KOSM_RAY_QUERY=
+    vkprobe-arm64.exe --direct --parity
+    vkprobe-x64.exe --direct --parity
+    vkprobe-x86.exe --direct --parity
+
+Omit `--direct` to try the installed Vulkan loader first, or omit `--parity`
+for the basic triangle test.
+
+The Wave 3 guest still needs `set KK_KOSM_MESH=1` and
+`set KK_KOSM_RAY_QUERY=1`. To include the experimental atomic64 checks
+in an individual run, set both `KK_KOSM_ATOMIC64_LOCKS=1` and
+`KK_KOSM_R64_IMAGE=1`. The probe also requests atomic64 automatically
+when the device reports image atomics.
+
+## Check Direct3D 12 attachments
+
+Run `d3d12tri.exe dxmt attachments` beside the matching DXMT DLLs.
+The same pipeline draws the left half with a second, unwritten sRGB view
+of a typeless texture and the right half with a null descriptor instead.
+Both halves must contain triangle pixels and compute must report zero
+wrong words. After changing DXMT patches, start with a fresh build directory
+so the cached source matches the patch series.
 
 ## Check DXIL shader inputs
 

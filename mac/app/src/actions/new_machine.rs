@@ -8,8 +8,7 @@ use guesthouse_core::install::plan::Guest;
 use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::install::{machine, password, windows};
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
-use guesthouse_core::tools;
-use guesthouse_core::{carry, create, lab};
+use guesthouse_core::{carry, create, lab, recipes, scan_exclusions, tools};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
 
@@ -22,18 +21,21 @@ use crate::view_model::devices::host_limits;
 pub enum MacNewKind {
     Windows,
     Linux,
+    GamingLinux,
     LinuxIso,
     Disk,
     Import,
 }
 
 impl MacNewKind {
-    pub const ALL: [Self; 5] = [Self::Windows, Self::Linux, Self::LinuxIso, Self::Disk, Self::Import];
+    pub const ALL: [Self; 6] =
+        [Self::Windows, Self::Linux, Self::GamingLinux, Self::LinuxIso, Self::Disk, Self::Import];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Windows => "Install Windows",
             Self::Linux => "Express Linux Install",
+            Self::GamingLinux => "Gaming Linux",
             Self::LinuxIso => "Custom Linux ISO",
             Self::Disk => "Use an Existing Disk",
             Self::Import => "Import .guesthouse Machine",
@@ -44,6 +46,9 @@ impl MacNewKind {
         match self {
             Self::Windows => "Windows 11 ARM64 Express with Kosmodrom and Guesthouse Tools",
             Self::Linux => "Ubuntu, Debian or Fedora ARM64 with automatic setup and a graphics driver",
+            Self::GamingLinux => {
+                "Minimal Fedora ARM64 with Weston, gamescope, EnTSO, ram-swap, Kosmodrom Vulkan 1.4, VA-API, and FEX + DXVK/vkd3d-proton"
+            }
             Self::LinuxIso => {
                 "Use the installer on an ARM64 UEFI ISO. Driver support varies by distribution."
             }
@@ -71,6 +76,15 @@ impl Default for LinuxChoice {
 mod windows_iso;
 pub use windows_iso::WindowsDisc;
 
+/// A recipe's preview text, Lean Windows info, or scan exclusion details shown over the sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeViewer {
+    pub title: String,
+    pub text: String,
+    /// When true, asks for confirmation before creating a machine with a user-owned recipe.
+    pub yes: bool,
+}
+
 #[derive(Default)]
 pub struct NewMachineState {
     pub open: bool,
@@ -90,6 +104,14 @@ pub struct NewMachineState {
     pub remote_desktop: bool,
     pub ssh: bool,
     pub lean: bool,
+    pub lean_from_recipe: bool,
+    pub skip_scanning: bool,
+    pub recipes: Vec<recipes::Entry>,
+    pub recipe_unread: usize,
+    pub recipe: usize,
+    pub recipe_line: String,
+    pub recipe_sized: bool,
+    pub viewer: Option<RecipeViewer>,
     pub creating: bool,
 }
 
@@ -107,17 +129,32 @@ impl NewMachineState {
         self.microsoft = None;
         self.password = String::new();
         self.show_password = false;
+        self.viewer = None;
+        self.clear_recipes();
+    }
+
+    pub fn chosen_recipe(&self) -> Option<&recipes::Entry> {
+        self.recipe.checked_sub(1).and_then(|idx| self.recipes.get(idx))
+    }
+
+    fn clear_recipes(&mut self) {
+        self.recipes.clear();
+        self.recipe_unread = 0;
+        self.recipe = 0;
+        self.recipe_line.clear();
+        self.recipe_sized = false;
+        self.lean_from_recipe = false;
+        self.skip_scanning = false;
     }
 
     pub fn linux_account_problems(&self) -> (Option<String>, Option<String>) {
-        (
-            password::check_account(self.linux.guest, self.user.trim()).err(),
-            password::check(&self.password).err(),
-        )
+        let guest =
+            if self.kind == Some(MacNewKind::GamingLinux) { Guest::GamingLinux } else { self.linux.guest };
+        (password::check_account(guest, self.user.trim()).err(), password::check(&self.password).err())
     }
 
     pub fn linux_size_problem(&self, (cores, memory): (u32, u64)) -> Option<String> {
-        if !matches!(self.kind, Some(MacNewKind::Linux | MacNewKind::LinuxIso)) {
+        if !matches!(self.kind, Some(MacNewKind::Linux | MacNewKind::GamingLinux | MacNewKind::LinuxIso)) {
             return None;
         }
         create::hardware_problems(self.cores, u64::from(self.ram_gb) * 1024, cores, memory).into_iter().next()
@@ -176,6 +213,14 @@ pub fn open(app: &mut App) {
         remote_desktop: false,
         ssh: false,
         lean: false,
+        lean_from_recipe: false,
+        skip_scanning: false,
+        recipes: Vec::new(),
+        recipe_unread: 0,
+        recipe: 0,
+        recipe_line: String::new(),
+        recipe_sized: false,
+        viewer: None,
         creating: false,
     };
 }
@@ -208,13 +253,18 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 if matches!(kind, MacNewKind::Linux | MacNewKind::LinuxIso) {
                     (st.cores, st.ram_gb, st.disk_gb) = machine::linux_sizes(host_cores, host_mem_mb);
                 }
-                if kind == MacNewKind::Linux && st.user.is_empty() && st.password.is_empty() {
+                if kind == MacNewKind::GamingLinux {
+                    (st.cores, st.ram_gb, st.disk_gb) = machine::gaming_linux_sizes(host_cores, host_mem_mb);
+                }
+                if matches!(kind, MacNewKind::Linux | MacNewKind::GamingLinux)
+                    && st.user.is_empty()
+                    && st.password.is_empty()
+                {
+                    let guest =
+                        if kind == MacNewKind::GamingLinux { Guest::GamingLinux } else { st.linux.guest };
                     let name = windows::mac_user().to_ascii_lowercase();
-                    st.user = if password::check_account(st.linux.guest, &name).is_ok() {
-                        name
-                    } else {
-                        "user".into()
-                    };
+                    st.user =
+                        if password::check_account(guest, &name).is_ok() { name } else { "user".into() };
                     st.password = password::generate();
                 }
                 if kind == MacNewKind::Windows {
@@ -228,13 +278,19 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 app.areas.new_machine.name = match kind {
                     MacNewKind::Windows => "Windows 11".into(),
                     MacNewKind::Linux => app.areas.new_machine.linux.guest.title().into(),
+                    MacNewKind::GamingLinux => Guest::GamingLinux.title().into(),
                     MacNewKind::LinuxIso => "Linux".into(),
                     MacNewKind::Disk => "Custom VM".into(),
                     MacNewKind::Import => unreachable!(),
                 };
+                reload_recipes(app);
             }
         }
-        NewMachineAction::ChooseSystem(n) => choose_system(&mut app.areas.new_machine, n),
+        NewMachineAction::ChooseSystem(n) => {
+            if choose_system(&mut app.areas.new_machine, n) {
+                reload_recipes(app);
+            }
+        }
         NewMachineAction::ChooseDesktop(n) => {
             let st = &mut app.areas.new_machine;
             if st.kind == Some(MacNewKind::Linux)
@@ -245,7 +301,9 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             }
         }
         // Linux is downloaded when no file is chosen: Download goes back to that.
-        NewMachineAction::DownloadDisc if app.areas.new_machine.kind == Some(MacNewKind::Linux) => {
+        NewMachineAction::DownloadDisc
+            if matches!(app.areas.new_machine.kind, Some(MacNewKind::Linux | MacNewKind::GamingLinux)) =>
+        {
             app.areas.new_machine.source_path.clear();
         }
         NewMachineAction::DownloadDisc
@@ -263,6 +321,15 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             st.password = String::new();
             st.user.clear();
             st.show_password = false;
+            st.viewer = None;
+            st.clear_recipes();
+        }
+        NewMachineAction::ViewerClose => {
+            app.areas.new_machine.viewer = None;
+        }
+        NewMachineAction::ViewerYes => {
+            app.areas.new_machine.viewer = None;
+            submit_create_inner(app, true);
         }
         NewMachineAction::Cancel => app.areas.new_machine.close(),
         NewMachineAction::ChooseDisc => {
@@ -325,18 +392,127 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         }
         NewMachineAction::ToggleLean if windows => {
             app.areas.new_machine.lean = !app.areas.new_machine.lean;
+            app.areas.new_machine.lean_from_recipe = false;
         }
-        NewMachineAction::Create => submit_create(app),
+        NewMachineAction::ShowLean => {
+            app.areas.new_machine.viewer = Some(RecipeViewer {
+                title: "Lean Windows".into(),
+                text: recipes::lean::what_it_does(),
+                yes: false,
+            });
+        }
+        NewMachineAction::ToggleSkipScanning if windows => {
+            app.areas.new_machine.skip_scanning = !app.areas.new_machine.skip_scanning;
+        }
+        NewMachineAction::ShowSkipScanning if windows => {
+            if let Some(entry) = app.areas.new_machine.chosen_recipe()
+                && !entry.recipe.scan_exclusions.is_empty()
+            {
+                let text = scan_exclusions::what_it_does(&entry.recipe.scan_exclusions);
+                app.areas.new_machine.viewer = Some(RecipeViewer {
+                    title: "Leave Folders Out of Virus Scanning".into(),
+                    text,
+                    yes: false,
+                });
+            }
+        }
+        NewMachineAction::ChooseRecipe(n) => {
+            choose_recipe(&mut app.areas.new_machine, n, host_cores, host_mem_mb, max_ram);
+        }
+        NewMachineAction::ShowRecipe => {
+            if let Some(entry) = app.areas.new_machine.chosen_recipe() {
+                let file = entry.file.display().to_string();
+                let text = recipes::what_it_will_run(&entry.recipe, entry.source, &file);
+                app.areas.new_machine.viewer =
+                    Some(RecipeViewer { title: entry.recipe.name.clone(), text, yes: false });
+            }
+        }
+        NewMachineAction::Create => submit_create_inner(app, false),
         _ => {}
     }
 }
 
+fn reload_recipes(app: &mut App) {
+    let guest = match app.areas.new_machine.kind {
+        Some(MacNewKind::Windows) => Some(recipes::Guest::Windows),
+        Some(MacNewKind::Linux) if app.areas.new_machine.linux.guest == Guest::Ubuntu => {
+            Some(recipes::Guest::Ubuntu)
+        }
+        _ => None,
+    };
+    let machines = app.machines_dir();
+    let st = &mut app.areas.new_machine;
+    st.clear_recipes();
+    st.viewer = None;
+    if let Some(guest) = guest {
+        let listing = recipes::list_for_guest(&machines, guest);
+        st.recipes = listing.entries;
+        st.recipe_unread = listing.problems.len();
+    }
+}
+
+fn choose_recipe(st: &mut NewMachineState, n: usize, host_cores: u32, host_mem_mb: u64, max_ram: u32) {
+    if n > st.recipes.len() {
+        return;
+    }
+    let windows = st.kind == Some(MacNewKind::Windows);
+    st.recipe = n;
+    if std::mem::take(&mut st.lean_from_recipe) {
+        st.lean = false;
+    }
+    st.skip_scanning = false;
+    let Some(entry) = st.chosen_recipe().cloned() else {
+        st.recipe_line.clear();
+        if std::mem::take(&mut st.recipe_sized) {
+            let (cores, ram, disk) = if windows {
+                machine::windows_sizes(host_cores, host_mem_mb)
+            } else {
+                machine::linux_sizes(host_cores, host_mem_mb)
+            };
+            st.cores = cores;
+            st.ram_gb = ram;
+            st.disk_gb = disk;
+        }
+        return;
+    };
+    if windows && entry.recipe.lean && !st.lean {
+        st.lean = true;
+        st.lean_from_recipe = true;
+    }
+    let least_ram = if windows { 4 } else { 2 };
+    let fitted = recipes::fit(
+        &entry.recipe.settings,
+        recipes::Usual { cores: st.cores, ram_gib: st.ram_gb, disk_gib: st.disk_gb },
+        recipes::Limits {
+            least_cores: if windows { 2 } else { 1 },
+            most_cores: host_cores.max(2),
+            least_ram_gib: least_ram,
+            most_ram_gib: max_ram.max(least_ram),
+            least_disk_gib: if windows { 64 } else { 16 },
+            most_disk_gib: 1024,
+            most_vram_gib: 0,
+        },
+    );
+    st.cores = fitted.cores;
+    st.ram_gb = fitted.ram_gib;
+    st.disk_gb = fitted.disk_gib;
+    st.recipe_sized = true;
+    let mut line = entry.recipe.description.clone();
+    for note in fitted.notes {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&note);
+    }
+    st.recipe_line = line;
+}
+
 /// Install Linux's system: the name follows it until the person typed one of their own, a file
 /// chosen for another system is let go, and a desktop the new one does not take becomes its first.
-fn choose_system(st: &mut NewMachineState, n: usize) {
-    let Some(&guest) = Guest::LINUX.get(n) else { return };
+fn choose_system(st: &mut NewMachineState, n: usize) -> bool {
+    let Some(&guest) = Guest::LINUX.get(n) else { return false };
     if st.kind != Some(MacNewKind::Linux) || st.creating || guest == st.linux.guest {
-        return;
+        return false;
     }
     if st.name.trim() == st.linux.guest.title() {
         st.name = guest.title().into();
@@ -347,9 +523,10 @@ fn choose_system(st: &mut NewMachineState, n: usize) {
     if !desktops.contains(&st.linux.desktop) {
         st.linux.desktop = desktops[0];
     }
+    true
 }
 
-fn submit_create(app: &mut App) {
+fn submit_create_inner(app: &mut App, confirmed_user_recipe: bool) {
     let dir = app.machines_dir();
     let st = &app.areas.new_machine;
     let Some(kind) = st.kind else { return };
@@ -367,7 +544,7 @@ fn submit_create(app: &mut App) {
     }
 
     match kind {
-        MacNewKind::Windows | MacNewKind::Linux => {
+        MacNewKind::Windows | MacNewKind::Linux | MacNewKind::GamingLinux => {
             let express = kind == MacNewKind::Windows;
             if !express {
                 let (user, password) = st.linux_account_problems();
@@ -376,6 +553,20 @@ fn submit_create(app: &mut App) {
                     return;
                 }
             }
+            if !confirmed_user_recipe
+                && let Some(entry) = st.chosen_recipe()
+                && entry.source == recipes::Source::Yours
+            {
+                let file = entry.file.display().to_string();
+                let title = entry.recipe.name.clone();
+                let text = recipes::what_it_will_run(&entry.recipe, entry.source, &file);
+                app.areas.new_machine.viewer = Some(RecipeViewer { title, text, yes: true });
+                return;
+            }
+            let recipe = st.chosen_recipe().map(recipes::chosen_from_entry);
+            let skip_scanning = express
+                && st.skip_scanning
+                && st.chosen_recipe().is_some_and(|e| !e.recipe.scan_exclusions.is_empty());
             let keychain_id = if express {
                 None
             } else {
@@ -398,7 +589,16 @@ fn submit_create(app: &mut App) {
             };
             let file = (!st.source_path.is_empty()).then(|| st.source_path.clone());
             let disk_folder = (!st.place.is_empty()).then(|| st.place.clone());
-            let guest = if kind == MacNewKind::Windows { Guest::Windows } else { st.linux.guest };
+            let guest = match kind {
+                MacNewKind::Windows => Guest::Windows,
+                MacNewKind::GamingLinux => Guest::GamingLinux,
+                _ => st.linux.guest,
+            };
+            let desktop = match kind {
+                MacNewKind::Linux => Some(st.linux.desktop.word().into()),
+                MacNewKind::GamingLinux => Some(Desktop::Weston.word().into()),
+                _ => None,
+            };
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::Install {
                 name: st.name.trim().to_string(),
@@ -410,7 +610,7 @@ fn submit_create(app: &mut App) {
                 cores: Some(st.cores),
                 memory_mb: Some(u64::from(st.ram_gb) * 1024),
                 disk_gb: Some(u64::from(st.disk_gb)),
-                desktop: (kind == MacNewKind::Linux).then(|| st.linux.desktop.word().into()),
+                desktop,
                 windows_express: express,
                 keep_windows_auto_logon: false,
                 windows_sha256: st.windows_disc.approved(),
@@ -421,6 +621,8 @@ fn submit_create(app: &mut App) {
                 ssh: Some(express && st.ssh),
                 disk_folder,
                 lean: Some(express && st.lean),
+                recipe: recipe.map(Box::new),
+                skip_scanning,
             });
             app.areas.new_machine.close();
             app.set_toast("Starting installation…", false);

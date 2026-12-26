@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Pause and continue of a running machine. Pause is QMP `stop`: the guest's processors stand
-//! (no CPU on the Mac), QEMU drains and flushes the disks, the memory and the graphics process
-//! stay as they are. Continue is `cont`, and then the guest's clock is set (`clock`): its
-//! counter went on where it stood, so its wall clock is behind by the length of the hold.
+//! Pause sends `stop` to the VMM, which halts the guest's processors and flushes its disks.
+//! Memory and the graphics process stay in place. Continue sends `cont`, then adjusts the
+//! guest's clock (`clock`) to account for the time spent paused.
 //!
-//! The moves are in `state`; the rules here:
+//! The transitions are in `state`. The agent applies these rules.
 //! - A second pause, and a continue of a running machine, change nothing and send nothing.
 //! - A machine being installed is not paused: the install's steps watch for `running`.
 //! - Shut Down of a paused machine continues it first, so the guest hears the power button.
-//!   Force Off quits it as it stands; `quit` ends a held QEMU as well.
-//! - QEMU ending while the machine is paused ends it as if it ran (`state::next`).
-//! - A QEMU found again after the agent restarted is asked `query-status`, so a held one is
-//!   listed paused, not running.
+//!   Force Off sends `quit` even while paused.
+//! - A VMM exit has the same effect on paused and running machines (`state::next`).
+//! - After a restart the agent asks each adopted VMM for its `status` to detect paused guests.
 //!
-//! The state changes at once, as for a shutdown, and a thread then tells QEMU, so a request
-//! never waits on it. A refusal rolls the state back unless another request has superseded it.
-//! A lost stop reply is checked against QEMU before rolling back.
-//! The threads take turns per machine (`Slot::run_state`) and send only for the latest
-//! ask, so `stop` and `cont` reach QEMU in the order they were asked. QMP takes one client per
-//! socket, so each is one short conversation (`control`), as every other use of it.
+//! The state changes immediately. A worker sends the command to the VMM. If the VMM refuses,
+//! the worker restores the previous state unless a newer request has superseded it. If the
+//! `stop` reply is lost, the control client checks `status` before rolling back. Workers take
+//! turns per machine (`Slot::run_state`) and send only the latest request, keeping `stop` and
+//! `cont` in order.
 
 use super::shutdown::By;
 use super::{Agent, POLL, Status, lock};
@@ -157,12 +154,15 @@ impl Agent {
         }
         slot.ticket += 1;
         slot.resume_pending = event == Event::Continue;
+        if matches!(event, Event::Pause | Event::Continue) {
+            slot.idle_watch.record_held(std::time::Instant::now());
+        }
         self.set(id, slot, new);
         Ok(Some(slot.ticket))
     }
 
-    /// Keep the requested state until QEMU confirms it or refuses it. An unanswered
-    /// stop may have succeeded, so keep Continue available when even query-status failed.
+    /// Keep the requested state until the VMM confirms or refuses it. An unanswered
+    /// `stop` may have succeeded, so keep Continue available if `status` also fails.
     pub(super) fn tell(&self, id: &str, ticket: u64, command: &str) {
         let run_state = self.run_state(id);
         let _turn = lock(&run_state);
@@ -197,12 +197,16 @@ impl Agent {
                 self.set(id, slot, new);
             }
         } else if command == "cont" {
+            let adopted_run = slot.adopted.is_some().then_some(slot.run);
             drop(slots);
             self.sync_clock(Some(id));
+            if let Some(run) = adopted_run {
+                self.share_adopted(id, run);
+            }
         }
     }
 
-    /// Wait for any in-flight stop. A superseded Continue may never have reached QEMU.
+    /// Wait for any in-flight stop. A superseded Continue may never have reached the VMM.
     pub(super) fn prepare_shutdown(&self, id: &str, ticket: u64, needs_cont: bool) -> bool {
         let run_state = self.run_state(id);
         let _turn = lock(&run_state);
@@ -268,7 +272,7 @@ pub(super) fn found(id: &str, socket: &Path) -> Option<Status> {
     status
 }
 
-fn query_status(socket: &Path) -> Option<Status> {
+pub(super) fn query_status(socket: &Path) -> Option<Status> {
     let running = vmm::control_for_socket(socket).is_running().ok()??;
     Some(if running { Status::Running } else { Status::Paused })
 }
@@ -288,7 +292,7 @@ impl Agent {
                 } else {
                     Duration::from_secs(10)
                 });
-                // A snapshot can temporarily stop QEMU. Wait until it has let go.
+                // A snapshot can temporarily pause the guest. Wait until it finishes.
                 let _turn = lock(&run_state);
                 if !agent.is_latest(&id, ticket) {
                     return;
@@ -308,7 +312,15 @@ impl Agent {
             && slot.ticket == ticket
             && slot.status() == Status::Unresponsive
         {
+            if let (Some(found), Some(pid)) = (&mut slot.adopted, &slot.pid) {
+                found.observe_pid(&crate::store::run_folder(&self.shared.config.machines, id), pid);
+            }
+            let running = status == Status::Running;
             self.set(id, slot, status);
+            drop(slots);
+            if running {
+                self.share_adopted(id, run);
+            }
         }
     }
 }
@@ -330,7 +342,7 @@ pub(super) mod tests {
     const QUIET: Duration = Duration::from_millis(400);
 
     /// A native `vmm.sock` server for machine `id` that answers every 1-line JSON RPC request.
-    fn fake_qmp(machines: &Path, id: &str, status: &'static str, refuse: &'static str) -> Receiver<String> {
+    fn fake_vmm(machines: &Path, id: &str, status: &'static str, refuse: &'static str) -> Receiver<String> {
         let run = crate::store::run_folder(machines, id);
         std::fs::create_dir_all(&run).unwrap();
         let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
@@ -383,11 +395,11 @@ pub(super) mod tests {
         }
     }
 
-    /// An agent over an empty support folder, with machine `id` in `status` and its fake QMP.
+    /// An agent over an empty support folder with machine `m` in `status` and its fake VMM.
     fn agent_with(status: Status, refuse: &'static str) -> (tempfile::TempDir, Agent, Receiver<String>) {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
-        let heard = fake_qmp(&machines, "m", r#"{"running": true, "status": "running"}"#, refuse);
+        let heard = fake_vmm(&machines, "m", r#"{"running": true, "status": "running"}"#, refuse);
         let agent = Agent::new(config(machines));
         lock(&agent.shared.slots).entry("m".into()).or_default().status = Some(status);
         (dir, agent, heard)
@@ -418,7 +430,7 @@ pub(super) mod tests {
         let listed = agent.list().into_iter().find(|machine| machine.machine == "m").unwrap();
         assert_eq!(listed.state, "paused");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
-        // A held QEMU is there: the agent stays for it.
+        // The VMM is still alive while paused, so the agent stays.
         assert!(!agent.is_idle());
         assert_eq!(ask(&agent, "continue")["ok"], true);
         assert_eq!(state(&agent), "running");
@@ -464,7 +476,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn when_qemu_will_not_stop_the_machine_is_running_again() {
+    fn when_the_vmm_will_not_stop_the_machine_is_running_again() {
         let (_dir, agent, heard) = agent_with(Status::Running, "stop");
         assert_eq!(ask(&agent, "pause")["ok"], true);
         for _ in 0..TRIES {
@@ -494,7 +506,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn when_qemu_will_not_go_on_the_machine_stays_paused() {
+    fn when_the_vmm_will_not_go_on_the_machine_stays_paused() {
         let (_dir, agent, heard) = agent_with(Status::Paused, "cont");
         assert_eq!(ask(&agent, "continue")["ok"], true);
         for _ in 0..TRIES {
@@ -525,7 +537,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn shutdown_takes_over_a_continue_that_has_not_reached_qemu() {
+    fn shutdown_takes_over_a_continue_that_has_not_reached_the_vmm() {
         let (_dir, agent, heard) = agent_with(Status::Paused, "");
         let run_state = agent.run_state("m");
         let turn = lock(&run_state);
@@ -561,7 +573,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
         let held = r#"{"running":false,"status":"paused"}"#;
-        let heard = fake_qmp(&machines, "m", held, "lose-stop-reply");
+        let heard = fake_vmm(&machines, "m", held, "lose-stop-reply");
         let agent = Agent::new(config(machines));
         lock(&agent.shared.slots).entry("m".into()).or_default().status = Some(Status::Running);
         let ticket = agent.change("m", Event::Pause, None).unwrap().unwrap();
@@ -611,7 +623,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn qemu_ending_while_paused_ends_the_machine() {
+    fn vmm_ending_while_paused_ends_the_machine() {
         let (_dir, agent, _heard) = agent_with(Status::Paused, "");
         agent.apply("m", None, Event::Exited(state::Ending::new(true, "")));
         assert_eq!(state(&agent), "off");
@@ -647,7 +659,7 @@ pub(super) mod tests {
         }
         let (sender, events) = mpsc::channel();
         let _subscription = agent.subscribe(sender);
-        let heard = fake_qmp(&machines, "m", r#"{"running": false, "status": "paused"}"#, "");
+        let heard = fake_vmm(&machines, "m", r#"{"running": false, "status": "paused"}"#, "");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "status");
         assert!(events.recv_timeout(WAIT).unwrap().contains("paused"));
         assert_eq!(state(&agent), "paused");
@@ -656,15 +668,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_held_qemu_found_again_is_listed_paused() {
+    fn a_held_vmm_found_again_is_listed_paused() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
         let held = r#"{"running": false, "status": "paused"}"#;
-        let heard = fake_qmp(&machines, "held", held, "");
-        let _also = fake_qmp(&machines, "going", r#"{"running": true, "status": "running"}"#, "");
-        // A silent QMP keeps the machine busy, with Force Off available to old clients.
+        let heard = fake_vmm(&machines, "held", held, "");
+        let _also = fake_vmm(&machines, "going", r#"{"running": true, "status": "running"}"#, "");
+        // A silent VMM keeps the machine busy, with Force Off available to old clients.
         std::fs::create_dir_all(crate::store::run_folder(&machines, "deaf")).unwrap();
-        // This test's own process stands in for each QEMU: alive, with its start time.
+        // This test's own pid and start time stand in for each live VMM.
         let me = process::identify(std::process::id() as i32).unwrap();
         for id in ["held", "going", "deaf"] {
             let run = crate::store::run_folder(&machines, id);

@@ -4,8 +4,8 @@
 use crate::agent::{Agent, Config, InstallConfig, LOOK_AFTER, SECOND_PRESS_AFTER, ending::Found};
 use crate::cli::Problem;
 use crate::cli::args::UsbAction;
+use crate::cli::xpc::AgentLink;
 use crate::protocol::{MachineState, Response};
-use crate::server::Connection;
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, Machine};
 use crate::{
@@ -39,7 +39,7 @@ fn fail(msg: impl Into<String>) -> Problem {
     Problem::Failed(msg.into())
 }
 
-fn agent_socket(machines: &Path) -> Option<PathBuf> {
+pub(super) fn agent_socket(machines: &Path) -> Option<PathBuf> {
     store::support_folder().map(|s| s.join("agent.sock")).filter(|p| {
         let _ = machines;
         p.exists()
@@ -57,9 +57,6 @@ fn sibling_tool(name: &str) -> Option<PathBuf> {
 fn cli_agent_config(machines: &Path) -> Config {
     if let Some(mut cfg) = Config::from_env(false) {
         cfg.machines = machines.to_path_buf();
-        if cfg.qemu.is_none() {
-            cfg.qemu = sibling_tool("qemu-system-aarch64");
-        }
         if cfg.native_vmm.is_none() {
             cfg.native_vmm = sibling_tool(crate::vmm::NATIVE_VMM_BINARY);
         }
@@ -79,7 +76,7 @@ fn cli_agent_config(machines: &Path) -> Config {
     }
     Config {
         machines: machines.to_path_buf(),
-        qemu: sibling_tool("qemu-system-aarch64"),
+        qemu: None,
         native_vmm: sibling_tool(crate::vmm::NATIVE_VMM_BINARY),
         rmhost: sibling_tool("rmhost"),
         pvg_host: sibling_tool("guesthouse-pvg-host"),
@@ -93,87 +90,22 @@ fn cli_agent_config(machines: &Path) -> Config {
     }
 }
 
-fn send_via_connection(conn: &Connection, req: &Value, id: u64) -> Result<(), Problem> {
-    conn.send(&req.to_string()).map_err(|e| fail(format!("Failed sending to agent: {e}")))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let line = conn.receive(WAIT_POLL).map_err(|e| fail(format!("Agent connection closed: {e}")))?;
-        let Some(line) = line else { continue };
-        if let Ok(resp) = serde_json::from_str::<Response>(&line)
-            && resp.id == id
-        {
-            return if resp.ok {
-                Ok(())
-            } else {
-                Err(fail(resp.error.unwrap_or_else(|| "Agent refused request.".to_owned())))
-            };
-        }
-    }
-    Err(fail("Timed out waiting for agent response."))
-}
-
-fn wait_for_connection_state(
-    conn: &Connection,
-    machine_id: &str,
-    targets: &[&str],
-    limit: Duration,
-    out: &mut dyn Write,
-) -> Result<String, Problem> {
-    let mut held_up = false;
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        let Some(line) =
-            conn.receive(WAIT_POLL).map_err(|e| fail(format!("Lost connection to agent: {e}")))?
-        else {
-            continue;
-        };
-        if let Ok(val) = serde_json::from_str::<Value>(&line)
-            && val["event"] == "state"
-            && val["machine"] == machine_id
-        {
-            let state = val["state"].as_str().unwrap_or("");
-            if state == "failed" {
-                let reason = val["reason"].as_str().unwrap_or("unknown reason");
-                return Err(fail(format!("Machine failed: {reason}")));
-            }
-            if targets.contains(&state) {
-                return Ok(state.to_owned());
-            }
-            // Asked to stop. It may not go, which is told at once, and then it runs on: no use in waiting.
-            if let Some(reason) = val["reason"].as_str() {
-                if !std::mem::replace(&mut held_up, true) {
-                    writeln!(out, "{reason}")?;
-                }
-                if state == "running" {
-                    return Err(fail(RUNS_ON));
-                }
-            }
-        }
-    }
-    Err(fail("Timed out waiting for machine state transition."))
-}
-
-/// Starts `machine` via the running agent socket or an in-process detached launcher.
+/// Starts `machine` via the running agent (Unix socket or launchd XPC) or an in-process detached launcher.
 pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<(), Problem> {
     let id = &machine.id;
-    let is_default_store = store::default_folder().as_deref() == Some(machines);
     let req = json!({
         "v": 1,
         "id": 1,
         "op": "start",
         "machine": id,
-        "qemu": sibling_tool("qemu-system-aarch64").and_then(|p| p.to_str().map(str::to_owned)),
         "pvg_host": sibling_tool("guesthouse-pvg-host").and_then(|p| p.to_str().map(str::to_owned)),
         "share_program": sibling_tool(guesthouse_share_core::SHARE_PROGRAM).and_then(|p| p.to_str().map(str::to_owned)),
     });
 
-    if is_default_store
-        && let Some(sock) = agent_socket(machines)
-        && let Ok(conn) = Connection::open(&sock)
-    {
-        send_via_connection(&conn, &req, 1)?;
+    if let Some(link) = AgentLink::open(machines) {
+        link.send_request(&req, 1)?;
         if wait {
-            wait_for_connection_state(&conn, id, &["running"], START_WAIT, out)?;
+            link.wait_for_state(id, &["running"], START_WAIT, out)?;
             writeln!(out, "{} is running.", machine.name)?;
         } else {
             writeln!(out, "Starting {}.", machine.name)?;
@@ -231,16 +163,11 @@ fn has_its_helpers(run_dir: &Path) -> bool {
 /// Gracefully shuts down (`shutdown`) or cuts power (`force_off`) on `machine`.
 pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write) -> Result<(), Problem> {
     let id = &machine.id;
-    let is_default_store = store::default_folder().as_deref() == Some(machines);
-    if is_default_store
-        && let Some(sock) = agent_socket(machines)
-        && let Ok(conn) = Connection::open(&sock)
-    {
+    if let Some(link) = AgentLink::open(machines) {
         let op = if force { "force_off" } else { "shutdown" };
         let req = json!({ "v": 1, "id": 1, "op": op, "machine": id });
-        send_via_connection(&conn, &req, 1)?;
-        if wait_for_connection_state(&conn, id, &["off", "stopping_stalled"], AGENT_STOP_WAIT, out)? != "off"
-        {
+        link.send_request(&req, 1)?;
+        if link.wait_for_state(id, &["off", "stopping_stalled"], AGENT_STOP_WAIT, out)? != "off" {
             return Err(fail(still_runs(machine)));
         }
         writeln!(out, "{} stopped.", machine.name)?;
@@ -590,6 +517,73 @@ pub fn usb_cmd(machines: &Path, action: &UsbAction, out: &mut dyn Write) -> Resu
             let m = crate::cli::find_machine(machines, machine)?;
             usb::detach(machines, &m.id, device_id).map_err(fail)?;
             writeln!(out, "Detached USB device {device_id} from {}.", m.name)?;
+        }
+        UsbAction::RuleList { machine } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let rules = crate::usb_rules::list_rules(machines, &m.id).map_err(fail)?;
+            if rules.is_empty() {
+                writeln!(out, "No USB auto-connect rules for {}.", m.name)?;
+            } else {
+                for r in rules {
+                    let serial = r.serial.as_deref().unwrap_or("-");
+                    let label = r.label.as_deref().unwrap_or("");
+                    writeln!(out, "{:04x}:{:04x}  serial={serial}  {label}", r.vendor_id, r.product_id)?;
+                }
+            }
+        }
+        UsbAction::RuleAdd { machine, vid_pid, serial, label } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let (vendor_id, product_id) = crate::usb_rules::parse_vid_pid(vid_pid).map_err(fail)?;
+            crate::usb_rules::add_rule(
+                machines,
+                &m.id,
+                crate::usb_rules::UsbAutoRule {
+                    vendor_id,
+                    product_id,
+                    serial: serial.clone(),
+                    label: label.clone(),
+                    auto_connect: true,
+                },
+            )
+            .map_err(fail)?;
+            writeln!(
+                out,
+                "Added USB auto-connect rule {:04x}:{:04x} for {}.",
+                vendor_id, product_id, m.name
+            )?;
+        }
+        UsbAction::RuleRemove { machine, vid_pid, serial } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let (vendor_id, product_id) = crate::usb_rules::parse_vid_pid(vid_pid).map_err(fail)?;
+            crate::usb_rules::remove_rule(machines, &m.id, vendor_id, product_id, serial.as_deref())
+                .map_err(fail)?;
+            writeln!(
+                out,
+                "Removed USB auto-connect rule {:04x}:{:04x} from {}.",
+                vendor_id, product_id, m.name
+            )?;
+        }
+        UsbAction::Disks => {
+            let disks = crate::usb_disk::list_usb_block_disks().map_err(fail)?;
+            if disks.is_empty() {
+                writeln!(out, "No external USB block disks found.")?;
+            } else {
+                for d in disks {
+                    let state = if d.mounted_partitions.is_empty() {
+                        "unmounted".to_owned()
+                    } else {
+                        format!("mounted ({})", d.mounted_partitions.join(", "))
+                    };
+                    let gib = d.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    writeln!(out, "{:<12} {:>6.1} GiB  {:<24} {}", d.device_node, gib, d.media_name, state)?;
+                }
+            }
+        }
+        UsbAction::AttachDisk { machine, disk, unmount, read_only } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let entry = crate::usb_disk::attach_usb_disk(machines, &m.id, disk, *unmount, *read_only)
+                .map_err(fail)?;
+            writeln!(out, "Attached raw USB block disk {} to {}.", entry.path, m.name)?;
         }
     }
     Ok(())

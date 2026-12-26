@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Stream viewer capture media over private native Unix sockets (`mic.sock`, `camera.sock`).
 
-use crate::{into_c_string, machines_ffi::text, store};
+use crate::{file_lock::FileLock, into_c_string, machines_ffi::text, store};
 use std::ffi::c_char;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
@@ -37,8 +37,8 @@ const CAMERA_FRAME_BYTES: usize = 640 * 480 * 2;
 pub struct CaptureLink {
     stream: UnixStream,
     device: Device,
-    // Released by the kernel on exit.
-    _lock: File,
+    // Keep the device until the stream closes, including on setup errors.
+    _lock: FileLock,
 }
 
 fn io(why: io::Error) -> String {
@@ -58,7 +58,14 @@ const CS_ADHOC: u32 = 0x0000_0002;
 const CS_RUNTIME: u32 = 0x0001_0000;
 const CS_DEBUGGED: u32 = 0x1000_0000;
 
-const ALLOWED_CAPTURE_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
+const ALLOWED_CAPTURE_PEER_IDS: &[&str] = &[
+    "com.ruxn.guesthouse.bus-helper",
+    // Accept the previous helper signing ID for one release so a VM already running across an
+    // app update keeps microphone streaming (Team ID, CS_VALID, !CS_ADHOC, CS_RUNTIME, and
+    // !CS_DEBUGGED remain strictly enforced).
+    "com.ruxn.guesthouse.kosm-helper",
+    "com.ruxn.guesthouse.vmm",
+];
 
 /// Kernel `audit_token_t` layout returned by `LOCAL_PEERTOKEN`.
 #[repr(C)]
@@ -294,7 +301,7 @@ fn set_sock_nosigpipe(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn open_native_socket(sock_path: &Path, device: Device, lock: File) -> Result<CaptureLink, String> {
+fn open_native_socket(sock_path: &Path, device: Device, lock: FileLock) -> Result<CaptureLink, String> {
     let meta =
         std::fs::symlink_metadata(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
     if meta.file_type().is_symlink() {
@@ -332,10 +339,8 @@ impl CaptureLink {
             .mode(0o600)
             .open(run.join(device.lock_file))
             .map_err(io)?;
-        // SAFETY: lock owns this valid descriptor until the capture device is dropped.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(format!("Another viewer has the {} for this machine.", device.name));
-        }
+        let lock = FileLock::try_lock(lock)
+            .map_err(|_| format!("Another viewer has the {} for this machine.", device.name))?;
         open_native_socket(&run.join(device.native_socket), device, lock)
     }
 
@@ -467,7 +472,8 @@ mod tests {
     fn camera_pair() -> (CaptureLink, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
         stream.set_write_timeout(Some(CAMERA.write_timeout)).unwrap();
-        (CaptureLink { stream, device: CAMERA, _lock: tempfile::tempfile().unwrap() }, peer)
+        let lock = FileLock::try_lock(tempfile::tempfile().unwrap()).unwrap();
+        (CaptureLink { stream, device: CAMERA, _lock: lock }, peer)
     }
 
     #[test]
@@ -604,6 +610,8 @@ mod tests {
 
         let err = CaptureLink::open(&machines, "sym-vm", MICROPHONE).err().unwrap();
         assert!(err.contains("symlink"), "expected symlink rejection, got: {err}");
+        let lock = OpenOptions::new().write(true).open(run.join(MICROPHONE.lock_file)).unwrap();
+        let _next = FileLock::try_lock(lock).expect("a failed connection releases the microphone");
 
         // Direct unit check of `getpeereid` mismatch rejection.
         let (a, _b) = UnixStream::pair().unwrap();
@@ -658,7 +666,7 @@ mod tests {
         let no_runtime = CodeIdentity {
             cs_flags: CS_VALID,
             team_id: Some("TEAM123456".to_owned()),
-            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
         };
         let err = verify_peer_identity_policy(&team_self, &no_runtime).unwrap_err();
         assert!(err.contains("CS_RUNTIME"), "expected CS_RUNTIME rejection, got: {err}");
@@ -666,7 +674,7 @@ mod tests {
         let debugged = CodeIdentity {
             cs_flags: CS_VALID | CS_RUNTIME | CS_DEBUGGED,
             team_id: Some("TEAM123456".to_owned()),
-            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
         };
         let err = verify_peer_identity_policy(&team_self, &debugged).unwrap_err();
         assert!(err.contains("CS_DEBUGGED"), "expected CS_DEBUGGED rejection, got: {err}");
@@ -677,15 +685,20 @@ mod tests {
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME | CS_ADHOC,
                 team_id: Some("TEAM123456".to_owned()),
-                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
             },
             CodeIdentity {
                 cs_flags: 0,
                 team_id: Some("TEAM123456".to_owned()),
-                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
             },
             no_runtime,
             debugged,
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("EVIL999999".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
+            },
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: Some("EVIL999999".to_owned()),
@@ -694,7 +707,7 @@ mod tests {
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: None,
-                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
             },
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
@@ -728,11 +741,11 @@ mod tests {
 
         // Kernel csops blob framing parser validation.
         let mut blob = Vec::new();
-        let id = b"com.ruxn.guesthouse.kosm-helper\0";
+        let id = b"com.ruxn.guesthouse.bus-helper\0";
         blob.extend_from_slice(&0u32.to_be_bytes());
         blob.extend_from_slice(&((8 + id.len()) as u32).to_be_bytes());
         blob.extend_from_slice(id);
-        assert_eq!(parse_csops_blob(&blob).as_deref(), Some("com.ruxn.guesthouse.kosm-helper"));
+        assert_eq!(parse_csops_blob(&blob).as_deref(), Some("com.ruxn.guesthouse.bus-helper"));
         assert_eq!(parse_csops_blob(&blob[..7]), None);
         assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 0, 9, 0]), None);
         assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 1, 0, b'a', 0]), None);

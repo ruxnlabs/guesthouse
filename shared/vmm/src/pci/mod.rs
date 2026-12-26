@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! PCIe Root Complex, ECAM configuration space, lock-free MSI-X controller,
 //! dynamic BAR relocation with Stage-2 SHM mapping, Multi-Queue NVMe 1.4 controller,
-//! and native Kosm-Bus PCIe hub.
+//! and native Guesthouse-Bus PCIe hub.
 
 pub mod ahci;
 pub mod bus;
 pub mod ecam;
 pub mod gpupv;
+#[cfg_attr(windows, path = "guesthouse_bus_windows.rs")]
+pub mod guesthouse_bus;
+mod guesthouse_services;
 pub mod hda;
-#[cfg_attr(windows, path = "kosm_bus_windows.rs")]
-pub mod kosm_bus;
-mod kosm_services;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) mod irq;
 pub mod msi;
 pub mod msix;
 #[cfg(target_os = "linux")]
@@ -30,11 +32,11 @@ pub use gpupv::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
 };
-pub use hda::{HdaConfig, HdaPci, SoundEnd, SoundLink};
-pub use kosm_bus::KosmBusPci;
+pub use guesthouse_bus::GuesthouseBusPci;
 #[cfg(unix)]
-pub use kosm_bus::KosmBusPciConfig;
-pub use kosm_services::{parse_kosm_bus_services, parse_service_mask};
+pub use guesthouse_bus::GuesthouseBusPciConfig;
+pub use guesthouse_services::{parse_guesthouse_bus_services, parse_service_mask};
+pub use hda::{HdaConfig, HdaPci, SoundEnd, SoundLink};
 pub use msix::MsixState;
 #[cfg(target_os = "linux")]
 pub use nvfwd::{NvfwdProxyConfig, NvfwdProxyPci};

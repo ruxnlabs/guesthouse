@@ -32,7 +32,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
     };
     let (mode_short, mode_long) = match m.network.mode {
         NetworkMode::Nat => (
-            "Guest shares this Mac's internet connection via QEMU user-mode NAT.".into(),
+            "Guest shares this Mac's internet connection via Guesthouse's built-in NAT.".into(),
             "Inbound access from the Mac uses Port Forwards below.".into(),
         ),
         NetworkMode::None => ("No network interface attached to this machine.".into(), String::new()),
@@ -78,6 +78,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
         bridge,
     });
 
+    let local_host = guesthouse_core::local_dns::machine_hostname(&m.name);
     let fw_rows = m
         .network
         .forwards
@@ -89,10 +90,11 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
             };
             (
                 format!("{proto} {} → {}", fw.host, fw.guest),
-                format!("127.0.0.1:{} reaches guest port {}", fw.host, fw.guest),
+                format!("127.0.0.1:{} ({local_host}:{}) reaches guest port {}", fw.host, fw.host, fw.guest),
             )
         })
         .collect();
+    let can_edit_forwards = (off || running) && m.network.mode == NetworkMode::Nat;
     let adding = st.adding_forward.as_ref().filter(|(owner, _)| owner == &m.id).map(|(_, draft)| {
         let h_ok = draft.host.trim().parse::<u16>().is_ok_and(|p| p > 0);
         let g_ok = draft.guest.trim().parse::<u16>().is_ok_and(|p| p > 0);
@@ -109,7 +111,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
             can_add: h_ok && g_ok,
         }
     });
-    area.forwards = Some(ForwardsVm { rows: fw_rows, can_edit: off, adding });
+    area.forwards = Some(ForwardsVm { rows: fw_rows, can_edit: can_edit_forwards, adding });
 
     let saved_mac = m.network.mac.clone().unwrap_or_default();
     let typed_mac =

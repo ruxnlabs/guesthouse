@@ -33,10 +33,15 @@ BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a)
 	       kosm->dev->caps.linear_align_log2[KOSM_SURFACE_FORMAT_F16] < 32u;
 }
 
+// Bit 28 is advertised by hosts with fixed PQ10 scanout (Mesa HDR10_V2); keep
+// local until the pinned kosm_protocol.h advances.
+#define RUXN_KOSM_FEATURE_SURFACE_HDR10_V2 (1u << 28)
+
 BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a)
 {
 	return kosm_fp16_scanout(a) && a->kosm->helper_version >= ((1u << 16) | 12u) &&
-	       (a->kosm->dev->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+	       (a->kosm->dev->caps.features &
+		(KOSM_FEATURE_SURFACE_HDR10 | RUXN_KOSM_FEATURE_SURFACE_HDR10_V2));
 }
 
 ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a)

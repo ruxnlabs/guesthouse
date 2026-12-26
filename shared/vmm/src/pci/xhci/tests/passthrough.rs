@@ -3,7 +3,7 @@ use super::*;
 use crate::error::VmmError;
 use crate::gic::IrqEvent;
 use crate::traits::{IrqSink, MsiMessage};
-use kosm_bus_host::{
+use guesthouse_bus_host::{
     UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig, UsbHelperServer, UsbHostBackend,
     UsbTransferReply,
 };
@@ -351,6 +351,47 @@ fn nak_retries_and_drains_following_td_without_a_second_doorbell() {
     assert!(h.next_evt().is_none());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn idle_interrupt_in_backs_off_but_each_completed_report_starts_the_next_read_at_full_speed() {
+    let usb = Usb::new();
+    let mut h = usb.configured();
+    h.xhci.core.state.lock().unwrap().slots[0].eps[3].ep_type = 7; // Interrupt IN
+    for i in 1..=6 {
+        write_normal(&h, EP1_IN_RING + i * 16, DATA_BUF2);
+    }
+    for _ in 0..10 {
+        usb.reply(UsbTransferReply::Nak);
+    }
+    let start = std::time::Instant::now();
+    h.xhci.bar_write(0, DBOFF + 4, 4, 3);
+    for _ in 0..=10 {
+        usb.expect(Call::Transfer(42, 0x81));
+    }
+    // 10 consecutive NAKs back off 2 + 4 + 8 + 16 + 6 * 20 = 150 ms.
+    assert!(start.elapsed() >= Duration::from_millis(120));
+    assert!(h.next_evt().is_none());
+
+    // Let the same ring run without another doorbell. Six more reads each
+    // NAK once, so retaining the 20 ms idle delay would add >= 120 ms instead
+    // of ~12 ms (6 * 2 ms).
+    let burst = std::time::Instant::now();
+    usb.reply(UsbTransferReply::Data(vec![0; 4]));
+    for i in 1..=6 {
+        usb.reply(UsbTransferReply::Nak);
+        usb.reply(UsbTransferReply::Data(vec![i; 4]));
+    }
+    for _ in 0..12 {
+        usb.expect(Call::Transfer(42, 0x81));
+    }
+    for i in 0..=6 {
+        assert_eq!(h.wait_evt().param, EP1_IN_RING + i * 16);
+    }
+    assert!(burst.elapsed() < Duration::from_millis(100), "slow burst: {:?}", burst.elapsed());
+    assert_eq!(h.mem.read_u32_le(DATA_BUF2), Some(0x06060606));
+    assert!(usb.calls.recv_timeout(Duration::from_millis(75)).is_err());
+}
+
 #[test]
 fn blocked_in_retry_allows_bar_read_list_and_detach_and_discards_late_dma() {
     let usb = Usb::new();
@@ -416,11 +457,19 @@ fn detached_slot_cannot_reach_replacement_on_the_same_port() {
     {
         let st = h.xhci.core.state.lock().unwrap();
         assert_eq!(st.slots[0].port_id, 0);
+        assert!(st.slots[0].enabled);
     }
     assert!(h.next_evt().is_none());
+    // Re-enumeration can start before the guest tears down the old slot.
+    h.push_cmd(Trb { control: TRB_ENABLE_SLOT << 10, ..Default::default() });
+    let enabled = h.next_evt().unwrap();
+    assert_eq!((enabled.status >> 24, enabled.slot_id()), (CC_SUCCESS, 2));
     h.push_cmd(Trb { control: (TRB_DISABLE_SLOT << 10) | (1 << 24), ..Default::default() });
+    let disabled = h.next_evt().unwrap();
+    assert_eq!((disabled.status >> 24, disabled.slot_id()), (CC_SUCCESS, 1));
     // A new slot binding and a different endpoint provide a positive RPC barrier.
     let slot = h.setup_slot(port);
+    assert_eq!(slot, 1);
     usb.expect(Call::Reset(43));
     h.configure_eps(slot, 1 << 4, false, true);
     write_normal(&h, EP2_OUT_RING, DATA_BUF2);

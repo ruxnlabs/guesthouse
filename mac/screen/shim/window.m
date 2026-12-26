@@ -82,19 +82,28 @@ void GHSendClipboard(NSWindow *window, GHScreenCallbacks cb) {
 @property (nonatomic, strong, nullable) id hoverMonitor;
 @end
 
-// Require the same physical drag to leave the right edge, even if an offer arrived earlier.
-static uint64_t crossedRightEdge(uint64_t drag, NSPoint p, NSRect bounds) {
-    return p.x >= NSMaxX(bounds) && p.y >= NSMinY(bounds) && p.y < NSMaxY(bounds) ? drag : 0;
+// Require the same physical drag to leave any edge of the viewer, even if an offer arrived earlier.
+static uint64_t crossedAnyEdge(uint64_t drag, NSPoint p, NSRect bounds) {
+    if (!drag || NSIsEmptyRect(bounds)) return 0;
+    return !NSPointInRect(p, bounds) ? drag : 0;
 }
 
 #ifdef GH_TEST_FULL_DRAG
 bool gh_screen_test_drag_boundary(void) {
     NSRect bounds = NSMakeRect(0, 0, 800, 600);
-    return !crossedRightEdge(7, NSMakePoint(500, 300), bounds) &&
-           !crossedRightEdge(7, NSMakePoint(799, 300), bounds) &&
-           !crossedRightEdge(7, NSMakePoint(810, 601), bounds) &&
-           !crossedRightEdge(0, NSMakePoint(810, 300), bounds) &&
-           crossedRightEdge(7, NSMakePoint(810, 300), bounds) == 7;
+    return !crossedAnyEdge(7, NSMakePoint(500, 300), bounds) &&
+           !crossedAnyEdge(7, NSMakePoint(0, 0), bounds) &&
+           !crossedAnyEdge(7, NSMakePoint(799, 599), bounds) &&
+           !crossedAnyEdge(0, NSMakePoint(810, 300), bounds) &&
+           !crossedAnyEdge(7, NSMakePoint(10, 10), NSZeroRect) &&
+           crossedAnyEdge(7, NSMakePoint(800, 300), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(810, 300), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(-1, 300), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(400, 600), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(400, 610), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(400, -1), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(810, 601), bounds) == 7 &&
+           crossedAnyEdge(7, NSMakePoint(-5, -5), bounds) == 7;
 }
 #endif
 
@@ -510,11 +519,29 @@ bool gh_screen_test_drag_boundary(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf emitSizeSettled]; });
 }
 
+CAFrameRateRange gh_screen_vrr_frame_rate_range(float maxHz, float preferredHz, BOOL adaptive) {
+    float hi = (!isfinite(maxHz) || maxHz <= 0.0f) ? 60.0f : MIN(MAX(maxHz, 30.0f), 240.0f);
+    if (!adaptive) {
+        return CAFrameRateRangeMake(hi, hi, hi);
+    }
+    float lo = MIN(30.0f, hi);
+    float pref = (!isfinite(preferredHz) || preferredHz <= 0.0f) ? hi : MIN(MAX(preferredHz, lo), hi);
+    return CAFrameRateRangeMake(lo, hi, pref);
+}
+
+- (void)setVrrPreferredHz:(float)preferredHz adaptive:(BOOL)adaptive {
+    self.vrrPreferredHz = preferredHz;
+    self.vrrAdaptive = adaptive;
+    if (self.displayLink && self.window) {
+        [self refreshDisplayLinkRate:self.displayLink forWindow:self.window];
+    }
+}
+
 - (void)refreshDisplayLinkRate:(CADisplayLink *)link forWindow:(NSWindow *)win {
     NSInteger hz = win.screen ? win.screen.maximumFramesPerSecond : (NSScreen.mainScreen ? NSScreen.mainScreen.maximumFramesPerSecond : 60);
     if (hz <= 0) hz = 60;
     if (hz > 240) hz = 240;
-    link.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+    link.preferredFrameRateRange = gh_screen_vrr_frame_rate_range((float)hz, self.vrrPreferredHz, self.vrrAdaptive);
 }
 
 - (void)reportVisibility {
@@ -612,7 +639,7 @@ bool gh_screen_test_drag_boundary(void) {
     if (self.activeDrag) {
         _lastDrag = event;
         NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-        self.outsideDrag = crossedRightEdge(self.activeDrag, p, self.bounds);
+        self.outsideDrag = crossedAnyEdge(self.activeDrag, p, self.bounds);
     }
     [self emitMove:event];
 }
@@ -717,7 +744,7 @@ bool gh_screen_test_drag_boundary(void) {
         !(NSEvent.pressedMouseButtons & 1) || _pointerTaken) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (!focusedViewer(self.window) || !self.activeDrag || self.outsideDrag != self.activeDrag ||
-        !crossedRightEdge(self.activeDrag, p, self.bounds)) return;
+        !crossedAnyEdge(self.activeDrag, p, self.bounds)) return;
     NSMutableArray *items = [NSMutableArray array];
     for (NSURL *url in urls) {
         NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];

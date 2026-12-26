@@ -5,9 +5,9 @@
 
 use std::os::windows::io::AsRawHandle;
 
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
-use kosm_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use serde_json::{Value, json};
 
 use super::super::firmware::{PROGRAM, allow, boot_entry, built, changed, fat, hash};

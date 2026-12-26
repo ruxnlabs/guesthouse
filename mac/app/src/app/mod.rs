@@ -5,6 +5,7 @@ pub mod activity;
 pub mod crash;
 pub mod drivers;
 mod launch;
+mod menu_bar;
 pub mod message;
 pub mod palette;
 mod power;
@@ -38,7 +39,7 @@ use crate::actions::{self, AreaState};
 use crate::agent::{AgentClient, AgentEvent, AgentPacket};
 use crate::args::LaunchOptions;
 use crate::shell::prefs::{Prefs, QuitBehavior};
-use crate::shell::{MenuBarItem, MetalGpuInfo, QuitChoice, Shell};
+use crate::shell::{MetalGpuInfo, QuitChoice, Shell};
 use crate::view_model::library::SLOW_BOOT;
 
 #[derive(Debug, Clone)]
@@ -156,7 +157,7 @@ pub struct App {
     pub pending_shut_down: Option<String>,
     pub pending_force_off: Option<String>,
     pub pending_screen: Option<String>,
-    pub pending_osmose: Option<(String, String)>,
+    pub pending_osmose: Option<crate::args::OsmoseOpen>,
     pub pending_share: Option<String>,
     pub pending_pair: Option<String>,
     pub pending_accept: Option<String>,
@@ -254,7 +255,7 @@ impl App {
             pending_shut_down: opts.shut_down_machine.clone(),
             pending_force_off: opts.force_off_machine.clone(),
             pending_screen: opts.screen_machine.clone(),
-            pending_osmose: opts.osmose.clone(),
+            pending_osmose: opts.pending_osmose(),
             pending_share: opts.share_machine.clone(),
             pending_pair: opts.pair_machine.clone(),
             pending_accept: opts.accept_machine.clone(),
@@ -361,6 +362,7 @@ impl App {
         if let Some(sel) = self.selected.clone() {
             actions::storage::refresh_snapshots(self, &sel);
         }
+        actions::storage::refresh_backup_excluded(self);
         actions::network::refresh_interfaces(self);
         if self.print_states {
             self.dump_states();
@@ -509,33 +511,6 @@ impl App {
         }
     }
 
-    pub fn sync_menu_bar(&self) {
-        let items: Vec<MenuBarItem> = self
-            .machines
-            .iter()
-            .filter(|m| m.is_busy())
-            .map(|m| MenuBarItem {
-                kind: "machine".into(),
-                id: m.machine.id.clone(),
-                title: if m.state == "paused" {
-                    format!("{} · Paused", m.machine.name)
-                } else {
-                    m.machine.name.clone()
-                },
-                detail: String::new(),
-                enabled: true,
-            })
-            .collect();
-        let tx = self.tx.clone();
-        self.shell.set_menu_bar_items(
-            self.prefs.show_in_menu_bar,
-            &items,
-            Arc::new(move |kind, id| {
-                let _ = tx.send(AppMsg::MenuBar { kind: kind.to_string(), id: id.to_string() });
-            }),
-        );
-    }
-
     pub fn should_allow_close(&mut self) -> bool {
         use store::OnClose;
         if !self.quit_requests.is_empty() {
@@ -602,11 +577,7 @@ impl App {
             }
             AppMsg::Agent(ev) => self.handle_agent_event(ev),
             AppMsg::SecondLaunch(ask) => self.handle_second_launch(ask),
-            AppMsg::MenuBar { kind, id } => match kind.as_str() {
-                "screen" => self.open_screen(&id),
-                "stop" => self.shutdown_machine(&id),
-                _ => self.shell.activate_app(),
-            },
+            AppMsg::MenuBar { kind, id } => self.handle_menu_bar_action(&kind, id),
             AppMsg::WindowVisible(visible) => {
                 if self.print_states {
                     eprintln!(

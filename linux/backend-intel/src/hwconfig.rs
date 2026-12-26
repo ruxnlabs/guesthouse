@@ -33,15 +33,21 @@ pub const MAX_GS_URB_ENTRIES: u32 = 36;
 pub const MIN_DS_URB_ENTRIES: u32 = 37;
 pub const MAX_DS_URB_ENTRIES: u32 = 38;
 pub const MAX_URB_STARTING_ADDRESS: u32 = 47;
+pub const L3_BANK_SIZE_IN_KB: u32 = 64;
+pub const SLM_SIZE_PER_DSS: u32 = 65;
+pub const MAX_PIXEL_FILL_RATE_PER_SLICE: u32 = 66;
 pub const URB_SIZE_PER_SLICE_IN_KB: u32 = 68;
 pub const MIN_TASK_URB_ENTRIES: u32 = 77;
 pub const MAX_TASK_URB_ENTRIES: u32 = 78;
 pub const MIN_MESH_URB_ENTRIES: u32 = 79;
 pub const MAX_MESH_URB_ENTRIES: u32 = 80;
+pub const NUM_L3_BANKS_PER_GROUP: u32 = 84;
+pub const NUM_L3_BANK_GROUPS: u32 = 85;
 /// A card whose table has no dual subslice keys gives the same two numbers under these, as
 /// subslices. On Xe a subslice and a dual subslice are both the Xe core.
 pub const MAX_SUBSLICE: u32 = 70;
 pub const MAX_EU_PER_SUBSLICE: u32 = 71;
+pub const SLM_SIZE_PER_SS: u32 = 73;
 
 /// The names of the keys above, for the probe.
 const NAMES: [(u32, &str); 6] = [
@@ -103,6 +109,11 @@ impl Hwconfig {
     pub fn most_eus_per_core(&self) -> Option<u32> {
         self.value(MAX_NUM_EU_PER_DSS).or_else(|| self.value(MAX_EU_PER_SUBSLICE))
     }
+
+    /// Shared Local Memory per Xe core in KiB, under whichever key the table gives it.
+    pub fn slm_kb_per_core(&self) -> Option<u32> {
+        [self.value(SLM_SIZE_PER_SS), self.value(SLM_SIZE_PER_DSS)].into_iter().flatten().max()
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +153,14 @@ pub(crate) mod tests {
         let mut bytes = table(&[(MAX_SLICES_SUPPORTED, 1)]);
         bytes.extend([5u32, 3, 1].iter().flat_map(|word| word.to_le_bytes()));
         assert_eq!(Hwconfig::parse(&bytes).entries.len(), 1);
+    }
+
+    #[test]
+    fn slm_per_core_is_found_under_either_key() {
+        let ss = Hwconfig::parse(&table(&[(SLM_SIZE_PER_SS, 160)]));
+        assert_eq!(ss.slm_kb_per_core(), Some(160));
+        let dss = Hwconfig::parse(&table(&[(SLM_SIZE_PER_DSS, 128)]));
+        assert_eq!(dss.slm_kb_per_core(), Some(128));
+        assert_eq!(Hwconfig::default().slm_kb_per_core(), None);
     }
 }

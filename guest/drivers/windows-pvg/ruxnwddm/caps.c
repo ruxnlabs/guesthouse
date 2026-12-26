@@ -20,7 +20,11 @@
 #include "pvg_kosm.h"
 
 C_ASSERT(RUXNWDDM_UMD_KOSM_MESH == KOSM_FEATURE_MESH);
+C_ASSERT(RUXNWDDM_UMD_KOSM_RAY_QUERY == KOSM_FEATURE_RAY_QUERY);
+C_ASSERT(RUXNWDDM_UMD_KOSM_MESH_RANGE == KOSM_FEATURE_MESH_RANGE);
+C_ASSERT(RUXNWDDM_UMD_KOSM_VK_SPLIT == KOSM_FEATURE_VK_SPLIT);
 C_ASSERT(RUXNWDDM_UMD_KOSM_MESH_VERSION >> 16 == KOSM_VERSION_MAJOR);
+C_ASSERT(RUXNWDDM_UMD_KOSM_RT_VERSION >> 16 == KOSM_VERSION_MAJOR);
 
 // The GPU MMU's geometry: four levels of 4 KiB tables of 512 eight-byte
 // entries, 48-bit addresses. The common shape, and nothing reads it.
@@ -36,10 +40,11 @@ C_ASSERT(RUXNWDDM_UMD_KOSM_MESH_VERSION >> 16 == KOSM_VERSION_MAJOR);
 
 static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 {
+	UNREFERENCED_PARAMETER(a);
 	// The structure grows with the interface version, and Windows passes
 	// the one for the version this driver registered: zero what it gave.
 	RtlZeroMemory(caps, size);
-	caps->WDDMVersion = ruxnwddm_hdr_timings && kosm_hdr10_scanout(a) ? DXGKDDI_WDDMv2_5 : DXGKDDI_WDDMv2_2;
+	caps->WDDMVersion = ruxnwddm_hdr_timings ? DXGKDDI_WDDMv2_5 : DXGKDDI_WDDMv2_2;
 	caps->InterruptMessageNumber = RUXNWDDM_MSG_KOSM;
 	caps->HighestAcceptableAddress.QuadPart = -1;
 	caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -278,9 +283,7 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
 		// Windows uses exactly one desktop HDR scanout format. Independent
 		// FP16 primaries remain available through VidPn mode enumeration.
-		if (!ruxnwddm_hdr_timings && kosm_hdr10_scanout(a))
-			ext->Value = 0x04 | 0x08;
-		else if (kosm_hdr10_scanout(a))
+		if (kosm_hdr10_scanout(a))
 			ext->HdrARGB10ScanoutSupport = 1;
 		else if (kosm_fp16_scanout(a))
 			ext->HdrFP16ScanoutSupport = 1;

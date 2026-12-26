@@ -19,20 +19,21 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     use std::thread;
     use std::time::Duration;
 
-    use guesthouse_kosm_bus_proto::KOSM_BUS_MSIX_TABLE_OFFSET;
-    use kosm_bus_host::{AudioConfig, NetConfig};
+    use guesthouse_bus_host::{AudioConfig, NetConfig};
+    use guesthouse_bus_proto::GH_BUS_MSIX_TABLE_OFFSET;
 
     use crate::gic::{FakeIrqSink, IrqEvent};
     use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE, PCIE_MMIO32_BASE, RAM_BASE, host_page_size};
     use crate::mem::{FakeStage2Mapper, GuestMemory};
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus, PciHostBridge};
     use crate::pci::ecam::PciEcamDevice;
-    use crate::pci::kosm_bus::{KosmBusPci, KosmBusPciConfig};
+    use crate::pci::guesthouse_bus::{GuesthouseBusPci, GuesthouseBusPciConfig};
     use crate::pci::parse_service_mask;
     use crate::pci::pvg_fwd::{
-        PVG_FWD_CLOCK, PVG_FWD_DOORBELL, PVG_FWD_HELLO, PVG_FWD_KOSM_ONLY_BIT, PVG_FWD_KOSM_PAGE,
-        PVG_FWD_KOSM_READY_BIT, PVG_FWD_KOSM_SETUP, PVG_FWD_MESSAGE_BYTES, PVG_FWD_RANGE, PVG_FWD_READY,
-        PVG_FWD_SETUP_KOSM, PvgFwdConfig, PvgFwdMessage, PvgFwdPci,
+        PVG_FWD_CLOCK, PVG_FWD_DOORBELL, PVG_FWD_HELLO, PVG_FWD_KOSM_DEVPAGE, PVG_FWD_KOSM_KBLOCK,
+        PVG_FWD_KOSM_KBLOCK_SIZE, PVG_FWD_KOSM_ONLY_BIT, PVG_FWD_KOSM_PAGE, PVG_FWD_KOSM_READY_BIT,
+        PVG_FWD_KOSM_SETUP, PVG_FWD_MESSAGE_BYTES, PVG_FWD_RANGE, PVG_FWD_READY, PVG_FWD_SETUP_KOSM,
+        PvgFwdConfig, PvgFwdMessage, PvgFwdPci,
     };
     use crate::psci::PsciCoordinator;
     use crate::vcpu::{VmSyncState, host_counter_ticks};
@@ -106,8 +107,8 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
 
     let sync_kb = Arc::clone(&sync);
     let kb = Arc::new(
-        KosmBusPci::create_with_config(
-            KosmBusPciConfig {
+        GuesthouseBusPci::create_with_config(
+            GuesthouseBusPciConfig {
                 bdf: PciBdf::new(0, 0x10, 1),
                 run_dir: dir.path().to_path_buf(),
                 service_mask: parse_service_mask("input+stream+net+audio").unwrap(),
@@ -145,33 +146,36 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     let ecam = bus.ecam_device();
     let mmio32 = bus.mmio32_device();
 
-    // 00:01.0 omitted when Kosm-Net is active.
+    // 00:01.0 omitted when Guesthouse-Net is active.
     assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 1, 0), 0x00), 4), 0xffff_ffff);
     // 00:05.0 virtio-balloon-pci (1af4:1045).
     assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 5, 0), 0x00), 4), 0x1045_1af4);
     // 00:10.0 pvg-fwd (1af4:10f1) has multi-function bit (0x80) set due to 00:10.1.
     assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 0), 0x00), 4), 0x10f1_1af4);
     assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 0), 0x0e), 1), 0x80);
-    // 00:10.1 kosm-bus-pci (1af4:10f2).
+    // 00:10.1 guesthouse-bus-pci (1af4:10f2).
     assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 1), 0x00), 4), 0x10f2_1af4);
 
     // Enable MEMORY decoding on both 00:10.0 and 00:10.1.
     ecam.write(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 0), 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
     ecam.write(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 1), 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
 
-    // Trigger PVG_FWD_KOSM_SETUP on BAR 4 Page 1 so `vm_state_change(true)` resends CLOCK.
+    // Trigger PVG_FWD_KOSM_SETUP on BAR 4 Page 1 with valid guest RAM GPAs so `vm_state_change(true)` resends CLOCK.
     let pvg_bar4_rel = bus.mapped_bar_ipa(PciBdf::new(0, 0x10, 0), 4).unwrap() - PCIE_MMIO32_BASE;
+    mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK, 8, RAM_BASE);
+    mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK_SIZE, 8, PVG_FWD_KOSM_PAGE);
+    mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DEVPAGE, 8, RAM_BASE + PVG_FWD_KOSM_PAGE);
     mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_SETUP, 8, 1);
 
-    // Arm Kosm-Bus Admin MSI-X vector 0.
+    // Arm Guesthouse-Bus Admin MSI-X vector 0.
     let kb_bar0_rel = bus.mapped_bar_ipa(PciBdf::new(0, 0x10, 1), 0).unwrap() - PCIE_MMIO32_BASE;
-    let tbl = kb_bar0_rel + u64::from(KOSM_BUS_MSIX_TABLE_OFFSET);
+    let tbl = kb_bar0_rel + u64::from(GH_BUS_MSIX_TABLE_OFFSET);
     mmio32.write(tbl, 8, GICM_DOORBELL_IPA);
     mmio32.write(tbl + 8, 4, u64::from(MSI_INTID_BASE));
     mmio32.write(tbl + 12, 4, 0);
     ecam.write(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 1), 0x42), 2, 1 << 15);
 
-    // Pause -> sleep -> resume -> notify pvg-fwd & kosm-bus in strict post-cont order.
+    // Pause -> sleep -> resume -> notify pvg-fwd & guesthouse-bus in strict post-cont order.
     sync.stop(&psci).unwrap();
     kb.vm_state_change(false);
     pvg.vm_state_change(false);
@@ -538,7 +542,7 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
         "/pci@i0cf8/nvme@2/namespace@1"
     );
 
-    // 2. Direct Linux boot + interactive serial socket (omits default console.log) + supervisor-backed Kosm-FS.
+    // 2. Direct Linux boot + interactive serial socket (omits default console.log) + supervisor-backed Guesthouse-FS.
     let CliParseOutcome::Run(linux_cfg) = MachineConfig::parse_args([
         "--run-dir",
         "/tmp/run-w3b",
@@ -556,7 +560,7 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
         "/tmp/run-w3b/serial.sock",
         "--no-net",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+fs",
         "--fs-supervisor-sock",
         "/tmp/run-w3b/fsd-sup.sock",
@@ -581,7 +585,7 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
         "/fw/code.fd",
         "--vars",
         "/vm/vars.fd",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream+fs+net+audio",
         "--fs-supervisor-sock",
         "/tmp/run-w3c/fsd-sup.sock",
@@ -648,7 +652,7 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
         "/fw/code.fd",
         "--vars",
         "/vm/vars.fd",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
         "--net-helper-sock",
         "/tmp/run-w3d/net-sup.sock",
@@ -659,7 +663,7 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
         panic!("expected Run");
     };
     assert!(win_virtio_net.require_sandbox);
-    assert!(!win_virtio_net.no_net && !win_virtio_net.kosm_net_active());
+    assert!(!win_virtio_net.no_net && !win_virtio_net.bus_net_active());
     let helpers_ok = crate::sandbox::HelperIsolation {
         has_fs_supervisor: false,
         has_audio_helper: false,
@@ -673,7 +677,7 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
     #[cfg(target_os = "linux")]
     {
         // Linux `guesthouse-vmm` has no in-process `virtio-net` NAT, so `win_virtio_net` without
-        // `kosm-bus net` is eligible; enable `net` in `kosm_bus` to exercise deferred refusal.
+        // `guesthouse-bus net` is eligible; enable `net` in `guesthouse_bus` to exercise deferred refusal.
         assert_eq!(
             crate::sandbox::check_strict_eligibility_with_helpers(
                 &deferred_cfg,
@@ -681,7 +685,7 @@ fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal()
             ),
             Ok(())
         );
-        deferred_cfg.kosm_bus = Some("input+stream+net".to_string());
+        deferred_cfg.guesthouse_bus = Some("input+stream+net".to_string());
     }
     let err = crate::sandbox::enter_strict_if_eligible_with_helpers(
         &deferred_cfg,

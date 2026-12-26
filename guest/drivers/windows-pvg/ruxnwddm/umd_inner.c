@@ -128,6 +128,7 @@ static BOOL CALLBACK load(PINIT_ONCE once, PVOID param, PVOID *context)
 	work_lost = (WORK_LOST)(void *)GetProcAddress(winemetal, "RuxnWorkLost");
 	draws_left_out = (WORK_LOST)(void *)GetProcAddress(winemetal, "RuxnDrawsLeftOut");
 	surface_token = (SURFACE_TOKEN)(void *)GetProcAddress(winemetal, "RuxnSurfaceToken");
+	umd_surfsync_bind_winemetal(winemetal);
 	return TRUE;
 }
 

@@ -39,7 +39,7 @@ const SOUND_SLOT: u8 = 0x1b;
 
 impl PciSlotPlan {
     /// Compute deterministic non-overlapping bus 0 slots for `cfg`, reserving slot `0` for the
-    /// host bridge and `cfg.pvg_slot` exclusively for Profil B (`pvg-fwd` + `kosm-bus`).
+    /// host bridge and `cfg.pvg_slot` exclusively for Profil B (`pvg-fwd` + `guesthouse-bus`).
     pub(crate) fn from_config(cfg: &MachineConfig) -> Result<Self, String> {
         Self::from_config_with_reserved(cfg, 0)
     }
@@ -77,7 +77,7 @@ impl PciSlotPlan {
         };
 
         let on_pci = cfg.net_card == NetCard::Virtio;
-        let net_bdf = if !cfg.no_net && !cfg.kosm_net_active() && on_pci {
+        let net_bdf = if !cfg.no_net && !cfg.bus_net_active() && on_pci {
             Some(alloc_preferred(&mut used_mask, 1)?)
         } else {
             None
@@ -160,7 +160,7 @@ impl PciSlotPlan {
 }
 
 /// Assigns PCIe BDF for extra `--disk` index `extra_idx` (0-based, after primary `00:02.0`),
-/// starting at `00:06.0` and skipping `pvg_slot` reserved for `pvg-fwd` + `kosm-bus`.
+/// starting at `00:06.0` and skipping `pvg_slot` reserved for `pvg-fwd` + `guesthouse-bus`.
 #[cfg(test)]
 pub(crate) fn extra_disk_bdf(extra_idx: usize, pvg_slot: u8) -> Result<PciBdf, String> {
     let mut dev = 6usize + extra_idx;

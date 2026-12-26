@@ -41,12 +41,18 @@ pub fn fill(app: &App, entry: &MachineEntry, disk_bytes: Option<u64>, area: &mut
     } else {
         format!("{file_gb} GiB in {place}")
     };
+    let backup_excluded = st
+        .backup_excluded
+        .get(&m.id)
+        .copied()
+        .unwrap_or_else(|| guesthouse_core::backup::machine_excluded(m));
     area.disk = Some(DiskVm {
         title: "Main Disk".into(),
         subtitle,
         grow_shown: true,
         can_grow: off,
         why_not: why("Shut down the machine first to grow the disk."),
+        exclude_from_backup: Some(backup_excluded),
     });
 
     let choose_controller =

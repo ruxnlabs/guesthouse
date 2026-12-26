@@ -13,10 +13,9 @@ fn launch() -> Launch {
         memory_give_back: false,
         nested: false,
         host_swap_mb: 0,
-        kosm_input: false,
-        kosm_bus: false,
-        kosm_bus_services: KosmBusServices::default(),
-        kosm_fs_bin: None,
+        guesthouse_bus: false,
+        bus_services: BusServices::default(),
+        bus_fs_bin: None,
         kosm_rom: Some("/s/Run/win/kosmfb.rom".into()),
         hostmem_mb: 0,
         cores: 4,
@@ -37,8 +36,6 @@ fn launch() -> Launch {
         frame_name: "guesthouse.win".into(),
         run_dir: "/s/Run/win".into(),
         control_socket: "/s/Run/win/vmm.sock".into(),
-        input_socket: "/s/Run/win/input.sock".into(),
-        remote_socket: "/s/Run/win/remote.sock".into(),
         clipboard_socket: "/s/Run/win/clipboard.sock".into(),
         guest_agent_socket: "/s/Run/win/agent.sock".into(),
         app_windows_socket: None,
@@ -92,7 +89,7 @@ fn modes_at_refresh_updates_rate_and_clamps_bounds() {
 #[test]
 fn long_socket_paths_and_missing_files_are_reported_before_starting() {
     let mut long = launch();
-    long.input_socket = PathBuf::from("/x".repeat(60));
+    long.control_socket = PathBuf::from("/x".repeat(60));
     assert!(long.problem().unwrap().contains("too long"));
     // The files in the fixture do not exist.
     assert!(launch().problem().unwrap().contains("is not there"));
@@ -115,5 +112,86 @@ fn share_env_sets_access_and_quarantine_flags() {
     assert!(env.contains(&("SHARE_ACCESS", "read-only-quarantine".into())));
 }
 
+#[test]
+fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socket_path() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let disk = dir.path().join("disk.img");
+    let code = dir.path().join("code.fd");
+    let vars = dir.path().join("vars.fd");
+    std::fs::write(&disk, b"").unwrap();
+    std::fs::write(&code, b"").unwrap();
+    std::fs::write(&vars, b"").unwrap();
+
+    // Build a run_dir where shorter sockets (`control.sock` = 12 B, `clip.sock` = 9 B) fit within
+    // MAX_SOCKET_PATH (103), while `audio-sup.sock` (14 B) overflows by 1 byte (89 + 1 + 14 = 104).
+    let run_89 = PathBuf::from(format!("/{}", "a".repeat(88)));
+    assert_eq!(run_89.as_os_str().len(), 89);
+    let make_for_run_dir = |run_dir: &Path| Launch {
+        disk: disk.clone(),
+        firmware_code: code.clone(),
+        firmware_vars: vars.clone(),
+        run_dir: run_dir.to_path_buf(),
+        control_socket: run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
+        clipboard_socket: run_dir.join("clip.sock"),
+        guest_agent_socket: run_dir.join("agent.sock"),
+        host_socket: run_dir.join("host.sock"),
+        host_control: run_dir.join("control.sock"),
+        ..launch()
+    };
+
+    let problem = make_for_run_dir(&run_89).problem().expect("audio-sup.sock (104 B) must fail validation");
+    assert!(problem.contains("audio-sup.sock"), "{problem}");
+    assert!(problem.contains("too long"), "{problem}");
+
+    // 88 + 1 + 14 = 103 == MAX_SOCKET_PATH fits cleanly for every native socket name.
+    let run_88 = PathBuf::from(format!("/{}", "a".repeat(87)));
+    assert_eq!(run_88.as_os_str().len(), 88);
+    assert_eq!(make_for_run_dir(&run_88).problem(), None);
+
+    // Every required native socket name is present in the validated list.
+    for required in [
+        "audio-sup.sock",
+        "dns-watch.sock",
+        "fsd-sup.sock",
+        "net-sup.sock",
+        "net-ctl.sock",
+        "usb-sup.sock",
+        "camera.sock",
+        "vmm.sock",
+        "mic.sock",
+        "vdec.sock",
+        "share.sock",
+    ] {
+        assert!(
+            validate::NATIVE_RUN_SOCKETS.contains(&required),
+            "missing {required} from NATIVE_RUN_SOCKETS"
+        );
+    }
+}
+
 #[path = "kosm_tests.rs"]
 mod kosm_tests;
+
+#[test]
+fn bus_services_override_defaults_to_input_stream_and_parses_wave2_services() {
+    assert_eq!(
+        bus_services(None),
+        BusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+    assert_eq!(
+        bus_services(Some("")),
+        BusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+    assert_eq!(
+        bus_services(Some("input+stream+fs+net+audio")),
+        BusServices { input: true, stream: true, fs: true, net: true, audio: true }
+    );
+    assert_eq!(
+        bus_services(Some("fs:net|audio")),
+        BusServices { input: false, stream: false, fs: true, net: true, audio: true }
+    );
+    assert_eq!(
+        bus_services(Some("unknown")),
+        BusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+}

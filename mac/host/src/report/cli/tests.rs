@@ -43,7 +43,7 @@ fn world(name: &str) -> (PathBuf, Places, PathBuf) {
     fs::create_dir_all(support.join("Machines/demo")).unwrap();
     fs::create_dir_all(support.join("Run/demo")).unwrap();
     fs::write(support.join("Machines/demo/machine.json"), r#"{"name":"Demo","kind":"windows"}"#).unwrap();
-    fs::write(support.join("Run/demo/qemu.log"), "started\n").unwrap();
+    fs::write(support.join("Run/demo").join(crate::vmm::NATIVE_LOG_FILE), "started\n").unwrap();
     let out = root.join("out");
     fs::create_dir_all(&out).unwrap();
     (root.clone(), Places { support, home: root }, out)
@@ -110,6 +110,7 @@ fn it_shows_what_it_holds_before_asking_then_sends_on_yes_and_says_the_id() {
     let _ = run(options, &places, "0.1.0", &out, &mut term, &sender);
     let said = term.said();
     assert!(said.find("The report holds:").unwrap() < said.find("Sending gives this file").unwrap());
+    assert!(said.contains("machine/vmm.log ("), "{said}");
     assert_eq!(term.asked.borrow().len(), 2, "the description, then the yes");
     assert!(term.asked.borrow()[1].contains("Type yes to send"));
     assert_eq!(sent.borrow().as_slice(), ["gz true"]);

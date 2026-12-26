@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The sound card's way out: packets to `guesthouse-kosm-helper sound-helper`, which has the host's sound.
+//! The sound card's way out: packets to `guesthouse-bus-helper sound-helper`, which has the host's sound.
 //! The VMM connects before its jail and never waits for the other end.
 
 #[cfg(windows)]
@@ -9,7 +9,7 @@ mod windows;
 use super::SoundEnd;
 use super::codec::Format;
 #[cfg(windows)]
-use kosm_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io;

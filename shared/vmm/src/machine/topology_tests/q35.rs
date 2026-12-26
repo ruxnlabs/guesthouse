@@ -259,7 +259,7 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
 }
 
 #[test]
-fn q35_windows11_x64_topology_wires_smm_pflash_xhci_nvme_tpm_and_kosm_bus() {
+fn q35_windows11_x64_topology_wires_smm_pflash_xhci_nvme_tpm_and_guesthouse_bus() {
     use std::fs;
     use std::sync::{Arc, Mutex};
 
@@ -314,7 +314,7 @@ fn q35_windows11_x64_topology_wires_smm_pflash_xhci_nvme_tpm_and_kosm_bus() {
         "1",
         "--no-net",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ])
     .unwrap() else {
@@ -358,7 +358,7 @@ fn q35_windows11_x64_topology_wires_smm_pflash_xhci_nvme_tpm_and_kosm_bus() {
     .unwrap();
     assert!(platform.smm.is_some());
 
-    // Q35 Windows 11 PCIe layout: 00:00.0 MCH, 00:02.0 NVMe, 00:06.1 Kosm-Bus, xHCI 1.1, 00:1f.0 LPC.
+    // Q35 Windows 11 PCIe layout: 00:00.0 MCH, 00:02.0 NVMe, 00:06.1 Guesthouse-Bus, xHCI 1.1, 00:1f.0 LPC.
     let ecam_id =
         |bdf: PciBdf| platform.mmio.read(X86_PCIE_ECAM_BASE + PciEcamDevice::encode_offset(bdf, 0), 4);
     assert_eq!(ecam_id(PciBdf::new(0, 0, 0)), Some(0x29c0_8086));

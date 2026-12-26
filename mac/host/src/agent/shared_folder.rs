@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl Agent {
-    /// Populates `launch.shared_folder` for a native `guesthouse-vmm` run (VirtIO-FS via Kosm-Bus
+    /// Populates `launch.shared_folder` for a native `guesthouse-vmm` run (VirtIO-FS via Guesthouse-Bus
     /// for Linux, or WebDAV via `share.sock` + `--net-guestfwd` for Windows).
+    /// The legacy `qemu` path provides a fallback location for `guesthouse-fsd`.
     pub(super) fn resolve_shared_folder_native(
         &self,
         machine: &Machine,
@@ -34,7 +35,7 @@ impl Agent {
         &self,
         machine: &Machine,
         vmm_bin: &Path,
-        qemu: Option<&Path>,
+        legacy_bin: Option<&Path>,
         share_program: Option<&str>,
         home: Option<&Path>,
         launch: &mut Launch,
@@ -72,8 +73,11 @@ impl Agent {
                 if machine.shared_folder_virtiofs {
                     return Err("VirtIO-FS requires a Linux guest.".into());
                 }
-                if launch.network.mode != crate::network::NetworkMode::Nat {
-                    return Err("Windows shared folders require NAT networking.".into());
+                let has_bus_stream = launch.guesthouse_bus && launch.bus_services.stream;
+                if launch.network.mode != crate::network::NetworkMode::Nat && !has_bus_stream {
+                    return Err(
+                        "Windows shared folders require NAT networking or Guesthouse-Bus stream.".into()
+                    );
                 }
                 let program = match share_program.filter(|path| !path.is_empty()) {
                     Some(path) => PathBuf::from(path),
@@ -126,17 +130,22 @@ impl Agent {
             launch::LINUX => {
                 // Auto-promote legacy VirtIO-9p configurations to native VirtIO-FS.
                 let path = machine.virtiofs_path_or_resolve(folder)?;
-                let fsd = crate::vmm::find_fsd_binary(vmm_bin, qemu).ok_or_else(|| {
+                let fsd = crate::vmm::find_fsd_binary(vmm_bin, legacy_bin).ok_or_else(|| {
                     "VirtIO-FS needs guesthouse-fsd beside guesthouse-vmm to share a Linux folder natively."
                         .to_owned()
                 })?;
+                let cache_ms = if machine.shared_folder_virtiofs {
+                    machine.shared_folder_virtiofs_cache_ms
+                } else {
+                    crate::store::DEFAULT_VIRTIOFS_CACHE_MS
+                };
                 launch.shared_folder = Some(SharedFolder {
                     path,
                     read_only: machine.shared_folder_read_only,
                     quarantine: machine.share_quarantine,
                     way: ShareWay::VirtioFs {
                         project_files: machine.shared_folder_project_files,
-                        cache_ms: machine.shared_folder_virtiofs_cache_ms,
+                        cache_ms,
                         iothread: true,
                     },
                 });
@@ -330,7 +339,7 @@ mod tests {
             &mf_launch,
             &mf_launch.run_dir,
             None,
-            launch::KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false },
+            launch::BusServices { input: true, stream: true, fs: false, net: true, audio: false },
         );
         let expected_fwd = format!(
             "{}:80:{}",
@@ -352,7 +361,10 @@ mod tests {
         assert_eq!(resolved_fsd, Some(fake_fsd.clone()));
         assert!(matches!(
             lin_launch.shared_folder,
-            Some(SharedFolder { way: ShareWay::VirtioFs { iothread: true, .. }, .. })
+            Some(SharedFolder {
+                way: ShareWay::VirtioFs { cache_ms: store::DEFAULT_VIRTIOFS_CACHE_MS, iothread: true, .. },
+                ..
+            })
         ));
 
         let no_fsd_dir = scratch.0.join("NoFsd");
@@ -389,5 +401,42 @@ mod tests {
             lin_fs_launch.shared_folder,
             Some(SharedFolder { way: ShareWay::VirtioFs { iothread: true, .. }, .. })
         ));
+
+        // 4. Windows shared folders work in Bridged and Offline modes over Guesthouse-Bus stream
+        //    (without emitting NAT-only --net-guestfwd), and fail cleanly when Guesthouse-Bus stream is off.
+        for mode in [crate::network::NetworkMode::Bridged, crate::network::NetworkMode::None] {
+            let mut non_nat = win.launch.clone().unwrap();
+            non_nat.network.mode = mode;
+            if mode == crate::network::NetworkMode::Bridged {
+                non_nat.network.bridge_interface = Some("en0".into());
+            }
+            non_nat.guesthouse_bus = true;
+            non_nat.bus_services.stream = true;
+            agent
+                .resolve_shared_folder_native_with_home(
+                    &win,
+                    &fake_vmm,
+                    None,
+                    None,
+                    Some(&home),
+                    &mut non_nat,
+                )
+                .unwrap();
+            assert!(matches!(
+                non_nat.shared_folder,
+                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+            ));
+            let non_nat_args =
+                crate::vmm::native::NativeLaunch::new(&non_nat, &non_nat.run_dir, None, non_nat.bus_services)
+                    .command_args();
+            assert!(!non_nat_args.iter().any(|a| a == "--net-guestfwd"), "{non_nat_args:?}");
+        }
+        let mut no_stream = win.launch.clone().unwrap();
+        no_stream.network.mode = crate::network::NetworkMode::None;
+        no_stream.guesthouse_bus = false;
+        let err = agent
+            .resolve_shared_folder_native_with_home(&win, &fake_vmm, None, None, Some(&home), &mut no_stream)
+            .unwrap_err();
+        assert!(err.contains("Guesthouse-Bus stream"), "{err}");
     }
 }

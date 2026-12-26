@@ -18,7 +18,7 @@ while True:
     time.sleep(0.5)
 "#;
 
-const FAKE_KOSM_HELPER_SCRIPT: &str = r#"#!/usr/bin/python3
+const FAKE_BUS_HELPER_SCRIPT: &str = r#"#!/usr/bin/python3
 import os, signal, socket, sys, time
 args = sys.argv[1:]
 subcmd = args[0] if args else "unknown"
@@ -30,16 +30,12 @@ sockets = []
 for flag in ("--sock", "--mic-sock"):
     if flag in args:
         p = args[args.index(flag) + 1]
-        if subcmd == "swtpm-jail" and flag == "--sock":
-            if os.path.exists(p):
-                os.unlink(p)
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.bind(p)
-            s.listen(4)
-            sockets.append(s)
-        else:
-            with open(p, "w", encoding="utf-8") as f:
-                f.write("")
+        if os.path.exists(p):
+            os.unlink(p)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(p)
+        s.listen(4)
+        sockets.append(s)
         created.append(p)
 def cleanup(*_):
     for s in sockets:
@@ -142,12 +138,12 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn install_fake_native_bundle(helpers: &Path, with_kosm_helper: bool) {
+fn install_fake_native_bundle(helpers: &Path, with_bus_helper: bool) {
     fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
     write_exec(&helpers.join("guesthouse-pvg-host"), FAKE_SOCKET_DAEMON_SCRIPT);
     write_exec(&helpers.join("guesthouse-vmm"), FAKE_VMM_SCRIPT);
-    if with_kosm_helper {
-        write_exec(&helpers.join(crate::tools::KOSM_HELPER_BINARY), FAKE_KOSM_HELPER_SCRIPT);
+    if with_bus_helper {
+        write_exec(&helpers.join(crate::tools::BUS_HELPER_BINARY), FAKE_BUS_HELPER_SCRIPT);
     }
 }
 
@@ -250,7 +246,7 @@ fn agent_auto_routes_linux_to_native_guesthouse_vmm_and_runs_full_lifecycle() {
         ["--balloon", "1"],
         ["--pvg-slot", "0x10"],
         ["--pvg-kosm-only", "1"],
-        ["--kosm-bus", "input+stream+audio"],
+        ["--guesthouse-bus", "input+stream+audio"],
         ["--audio-rate", "48000"],
         ["--require-sandbox", "1"],
     ] {
@@ -294,7 +290,7 @@ fn agent_auto_routes_linux_to_native_guesthouse_vmm_and_runs_full_lifecycle() {
 }
 
 #[test]
-fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus() {
+fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_guesthouse_bus() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let machines = dir.path().join("Machines");
     let win_native = machines.join("win11");
@@ -352,7 +348,7 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
     let _sub = agent.subscribe(tx);
 
     // 1. Explicit native Windows 11 starts guesthouse-vmm with Profil B slot 0x06, ACPI,
-    //    SMBIOS, NVMe, pvg-host, kosm-bus, and default split net-helper (--queues 1 --mtu 1500).
+    //    SMBIOS, NVMe, pvg-host, guesthouse-bus, and default split net-helper (--queues 1 --mtu 1500).
     let start_reply: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win11"}"#)).unwrap();
     assert_eq!(start_reply["ok"], true, "{start_reply}");
@@ -369,9 +365,8 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
         ["--disk-controller", "nvme"],
         ["--disk-serial", "win0"],
         ["--pvg-slot", "0x06"],
-        ["--pvg-hostmem-mb", "0"],
         ["--pvg-kosm-only", "1"],
-        ["--kosm-bus", "input+stream+audio"],
+        ["--guesthouse-bus", "input+stream+audio"],
         ["--tso", "0"],
         ["--balloon", "0"],
         ["--require-sandbox", "1"],
@@ -379,6 +374,7 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
         assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
     }
     assert!(emitted.windows(2).any(|w| w[0] == "--pvg-socket" && w[1].ends_with("/host.sock")));
+    assert!(emitted.windows(2).any(|w| w == ["--pvg-hostmem-mb", "0"]));
     assert!(emitted.windows(2).any(|w| w[0] == "--net-helper-sock" && w[1].ends_with("/net-sup.sock")));
     assert!(emitted.windows(2).any(|w| w[0] == "--audio-helper-sock" && w[1].ends_with("/audio-sup.sock")));
     let win_net_args: Vec<String> = fs::read_to_string(run_dir.join("fake-net-helper.args"))
@@ -403,16 +399,13 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
     );
     wait_for_state(&rx, "win11-auto", "off");
 
-    // 3. Windows with vmm="guesthouse-vmm" and tpm=true is allowed natively (never rejected
-    //    with the legacy "Virtual TPM 2.0 requires QEMU." refusal).
+    // 3. Windows with vmm="guesthouse-vmm" and tpm=true is allowed natively; only a missing swtpm
+    //    may refuse it.
     let tpm_reply: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":4,"op":"start","machine":"win11-tpm"}"#)).unwrap();
     if tpm_reply["ok"] == false {
         let err = tpm_reply["error"].as_str().unwrap_or_default();
-        assert!(
-            err.contains("swtpm was not found"),
-            "expected missing swtpm error rather than QEMU-only refusal, got: {err}"
-        );
+        assert!(err.contains("swtpm was not found"), "expected missing swtpm error, got: {err}");
     } else {
         wait_for_state(&rx, "win11-tpm", "running");
         let tpm_run = store::run_folder(&machines, "win11-tpm");
@@ -438,7 +431,7 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
 }
 
 #[test]
-fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_qemu() {
+fn agent_existing_fedora_without_vmm_key_uses_native_and_is_refused_cleanly_without_it() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let machines = dir.path().join("Machines");
     let helpers_with_vmm = dir.path().join("HelpersWithVmm");
@@ -501,15 +494,11 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     write_exec(&helpers_with_vmm.join("guesthouse-fsd"), "#!/bin/sh\nexit 0\n");
     fs::write(helpers_no_vmm.join(launch::KOSM_DYLIB), b"dylib").unwrap();
     write_exec(&helpers_no_vmm.join("guesthouse-pvg-host"), FAKE_SOCKET_DAEMON_SCRIPT);
-    write_exec(
-        &helpers_no_vmm.join("qemu-system-aarch64"),
-        "#!/bin/sh\necho 'QEMU_FALLBACK_PROBE' >&2\nexit 99\n",
-    );
 
-    // A) Bundle WITH guesthouse-vmm + guesthouse-kosm-helper:
+    // A) Bundle WITH guesthouse-vmm + guesthouse-bus-helper:
     let agent_native = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers_with_vmm.join("qemu-system-aarch64")),
+        qemu: None,
         native_vmm: Some(helpers_with_vmm.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers_with_vmm.join("guesthouse-pvg-host")),
@@ -535,7 +524,7 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     let emitted: Vec<String> =
         fs::read_to_string(run_dir.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
     assert!(emitted.windows(2).any(|w| w == ["--disk-controller", "nvme"]), "{emitted:?}");
-    assert!(emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream+audio"]), "{emitted:?}");
+    assert!(emitted.windows(2).any(|w| w == ["--guesthouse-bus", "input+stream+audio"]), "{emitted:?}");
     assert!(emitted.windows(2).any(|w| w == ["--audio-rate", "48000"]), "{emitted:?}");
     assert!(
         agent_native
@@ -544,7 +533,7 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     );
     wait_for_state(&rx, "fed-legacy", "off");
 
-    // 1b. Fedora with sound=false omits Kosm-Audio.
+    // 1b. Fedora with sound=false omits Guesthouse-Audio.
     let r_muted: serde_json::Value =
         serde_json::from_str(&agent_native.handle(r#"{"v":1,"id":21,"op":"start","machine":"fed-muted"}"#))
             .unwrap();
@@ -553,7 +542,7 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     let muted_run = store::run_folder(&machines, "fed-muted");
     let muted_emitted: Vec<String> =
         fs::read_to_string(muted_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
-    assert!(muted_emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream"]), "{muted_emitted:?}");
+    assert!(muted_emitted.windows(2).any(|w| w == ["--guesthouse-bus", "input+stream"]), "{muted_emitted:?}");
     assert!(!muted_emitted.iter().any(|a| a == "--audio-rate"), "{muted_emitted:?}");
     assert!(
         agent_native
@@ -626,10 +615,11 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         wait_for_state(&rx, vm_id, "off");
     }
 
-    // B) Bundle WITHOUT guesthouse-vmm: implicit auto on fed-legacy cleanly falls back to QEMU.
-    let agent_fallback = Agent::new(Config {
+    // B) Bundle WITHOUT guesthouse-vmm: the start is refused. The hint keeps the lookup in that
+    //    bundle, whatever this Mac has in /Applications.
+    let agent_without_vmm = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers_no_vmm.join("qemu-system-aarch64")),
+        qemu: Some(helpers_no_vmm.join("guesthouse-pvg-host")),
         native_vmm: None,
         rmhost: None,
         pvg_host: Some(helpers_no_vmm.join("guesthouse-pvg-host")),
@@ -642,16 +632,17 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         start_timeout: Duration::from_secs(10),
     });
     let _ = fs::remove_file(run_dir.join("fake-vmm.args"));
-    let fb: serde_json::Value =
-        serde_json::from_str(&agent_fallback.handle(r#"{"v":1,"id":8,"op":"start","machine":"fed-legacy"}"#))
-            .unwrap();
-    assert_eq!(fb["ok"], false, "missing guesthouse-vmm must fail cleanly: {fb}");
-    assert!(fb["error"].as_str().unwrap_or_default().contains("not available"), "{fb}");
+    let refused: serde_json::Value = serde_json::from_str(
+        &agent_without_vmm.handle(r#"{"v":1,"id":8,"op":"start","machine":"fed-legacy"}"#),
+    )
+    .unwrap();
+    assert_eq!(refused["ok"], false, "missing guesthouse-vmm must fail cleanly: {refused}");
+    assert!(refused["error"].as_str().unwrap_or_default().contains("not available"), "{refused}");
     assert!(!run_dir.join("fake-vmm.args").exists());
 }
 
 #[test]
-fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_iso() {
+fn agent_auto_routes_windows_webdav_live_disc_and_manual_linux_iso() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let machines = dir.path().join("Support/Machines");
     let helpers = dir.path().join("Helpers");
@@ -673,7 +664,6 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
         fs::write(vm_dir.join("vars.fd"), b"uefi-vars").unwrap();
         fs::write(vm_dir.join("kosmfb.rom"), b"rom").unwrap();
     }
-    fs::write(win_dir.join(crate::vmm::VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER), "").unwrap();
     fs::write(
         win_dir.join(store::MACHINE_FILE),
         serde_json::json!({
@@ -713,7 +703,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers.join("qemu-system-aarch64")),
+        qemu: None,
         native_vmm: Some(helpers.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers.join("guesthouse-pvg-host")),
@@ -728,7 +718,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     let (tx, rx) = mpsc::channel();
     let _sub = agent.subscribe(tx);
 
-    // 1. Kosm-Bus-ready Windows 11 with WebDAV share auto-starts on guesthouse-vmm, emits
+    // 1. Windows 11 with WebDAV share auto-starts on guesthouse-vmm, emits
     //    --net-guestfwd + --net-helper-sock + --usb-stick, and handles live Op::Disc via SCM_RIGHTS.
     let r: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win-ready"}"#)).unwrap();
@@ -740,7 +730,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     let win_args: Vec<String> =
         fs::read_to_string(win_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
     let expected_fwd = format!("10.0.2.4:80:{}", win_run.join(launch::WEBDAV_SOCKET).display());
-    assert!(win_args.windows(2).any(|w| w == ["--kosm-bus", "input+stream+audio"]), "{win_args:?}");
+    assert!(win_args.windows(2).any(|w| w == ["--guesthouse-bus", "input+stream+audio"]), "{win_args:?}");
     assert!(win_args.windows(2).any(|w| w[0] == "--audio-helper-sock"), "{win_args:?}");
     assert!(
         win_args.windows(2).any(|w| w[0] == "--net-guestfwd" && w[1] == expected_fwd),
@@ -790,7 +780,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
 }
 
 #[test]
-fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs() {
+fn agent_refuses_native_start_when_bus_helper_missing_for_nat_sound_or_virtiofs() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let machines = dir.path().join("Support/Machines");
     let helpers = dir.path().join("Helpers");
@@ -799,7 +789,7 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
         fs::create_dir_all(d).unwrap();
     }
 
-    // Install fake guesthouse-vmm + guesthouse-fsd + pvg-host, intentionally WITHOUT guesthouse-kosm-helper.
+    // Install fake guesthouse-vmm + guesthouse-fsd + pvg-host, intentionally WITHOUT guesthouse-bus-helper.
     install_fake_native_bundle(&helpers, false);
     write_exec(&helpers.join("guesthouse-fsd"), "#!/bin/sh\nexit 0\n");
 
@@ -828,7 +818,7 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
         fs::write(vm.join(store::MACHINE_FILE), obj.to_string()).unwrap();
     };
 
-    // Each of NAT, sound, and VirtIO-FS individually requires guesthouse-kosm-helper (fail closed).
+    // Each of NAT, sound, and VirtIO-FS individually requires guesthouse-bus-helper (fail closed).
     make_vm("need-nat", serde_json::json!({ "sound": false }));
     make_vm("need-sound", serde_json::json!({ "sound": true, "network": { "mode": "none" } }));
     make_vm(
@@ -865,27 +855,27 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
             &agent.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
         )
         .unwrap();
-        assert_eq!(reply["ok"], false, "{vm_id} must refuse start without guesthouse-kosm-helper: {reply}");
+        assert_eq!(reply["ok"], false, "{vm_id} must refuse start without guesthouse-bus-helper: {reply}");
         let err = reply["error"].as_str().unwrap_or_default();
         assert!(
-            err.contains("guesthouse-kosm-helper was not found beside guesthouse-vmm"),
+            err.contains("guesthouse-bus-helper was not found beside guesthouse-vmm"),
             "{vm_id}: unexpected error '{err}'"
         );
         assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
     }
 
-    // Direct KosmHelperGuard::start also fails closed when helper is missing.
+    // Direct BusHelperGuard::start also fails closed when helper is missing.
     let nat_machine = store::find(&machines, "need-nat").unwrap();
     let nat_launch = nat_machine.launch.unwrap();
     let run_dir = store::run_folder(&machines, "need-nat");
     fs::create_dir_all(&run_dir).unwrap();
     let guard_err =
-        kosm_helpers::KosmHelperGuard::start(&helpers.join("guesthouse-vmm"), &nat_launch, &run_dir, false)
+        bus_helpers::BusHelperGuard::start(&helpers.join("guesthouse-vmm"), &nat_launch, &run_dir, false)
             .err()
-            .expect("KosmHelperGuard::start must fail closed when NAT needs net-helper");
-    assert!(guard_err.contains("guesthouse-kosm-helper was not found beside guesthouse-vmm"), "{guard_err}");
+            .expect("BusHelperGuard::start must fail closed when NAT needs net-helper");
+    assert!(guard_err.contains("guesthouse-bus-helper was not found beside guesthouse-vmm"), "{guard_err}");
 
-    // Offline VM without VirtIO-FS or Kosm-Audio starts cleanly without guesthouse-kosm-helper.
+    // Offline VM without VirtIO-FS or Guesthouse-Audio starts cleanly without guesthouse-bus-helper.
     let ok_reply: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":4,"op":"start","machine":"offline-clean"}"#))
             .unwrap();
@@ -904,95 +894,5 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
     wait_for_state(&rx, "offline-clean", "off");
 }
 
-#[test]
-fn agent_persists_windows_promotion_ratchet_and_enforces_require_confinement() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let machines = dir.path().join("Machines");
-    let helpers = dir.path().join("Helpers");
-    fs::create_dir_all(&helpers).unwrap();
-    install_fake_native_bundle(&helpers, true);
-
-    let make_win = |id: &str, vmm: &str, require_confinement: bool| {
-        let vm = machines.join(id);
-        fs::create_dir_all(&vm).unwrap();
-        for (f, b) in [
-            ("disk.img", vec![0x44u8; 65_536]),
-            ("code.fd", b"c".to_vec()),
-            ("vars.fd", b"v".to_vec()),
-            ("kosmfb.rom", b"r".to_vec()),
-        ] {
-            fs::write(vm.join(f), b).unwrap();
-        }
-        let json = serde_json::json!({"name": id, "kind": "windows", "cores": 4, "memory_mb": 4096, "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd", "vmm": vmm, "require_confinement": require_confinement});
-        fs::write(vm.join(store::MACHINE_FILE), json.to_string()).unwrap();
-        vm
-    };
-
-    let ratchet_vm = make_win("win-ratchet", "guesthouse-vmm", false);
-    let _confined_auto = make_win("win-confined-auto", "auto", true);
-    let _confined_qemu = make_win("win-confined-qemu", "qemu", true);
-
-    let agent = Agent::new(Config {
-        machines: machines.clone(),
-        qemu: None,
-        native_vmm: Some(helpers.join("guesthouse-vmm")),
-        rmhost: None,
-        pvg_host: Some(helpers.join("guesthouse-pvg-host")),
-        share: None,
-        vdec: None,
-        install: InstallConfig::default(),
-        signed: false,
-        shutdown_timeout: Duration::from_secs(5),
-        second_press_after: Duration::from_secs(2),
-        start_timeout: Duration::from_secs(10),
-    });
-    let (tx, rx) = mpsc::channel();
-    let _sub = agent.subscribe(tx);
-
-    // 1. Starting Windows on guesthouse-vmm persists kosm-bus-ready (0600) monotonically.
-    let marker = ratchet_vm.join(crate::vmm::VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER);
-    assert!(!marker.exists());
-    let r1: serde_json::Value =
-        serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win-ratchet"}"#))
-            .unwrap();
-    assert_eq!(r1["ok"], true, "{r1}");
-    wait_for_state(&rx, "win-ratchet", "running");
-    assert_eq!(fs::symlink_metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
-    assert!(
-        agent.handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"win-ratchet"}"#).contains(r#""ok":true"#)
-    );
-    wait_for_state(&rx, "win-ratchet", "off");
-
-    // 2. Switching to vmm=auto and reporting an older driver (0.3.1) still launches guesthouse-vmm.
-    store::set_vmm(&machines, "win-ratchet", crate::vmm::VmmPreference::Auto).unwrap();
-    crate::driver_version::record_reported(&ratchet_vm, "0.3.1").unwrap();
-    let r2: serde_json::Value =
-        serde_json::from_str(&agent.handle(r#"{"v":1,"id":3,"op":"start","machine":"win-ratchet"}"#))
-            .unwrap();
-    assert_eq!(r2["ok"], true, "{r2}");
-    wait_for_state(&rx, "win-ratchet", "running");
-    assert_eq!(
-        crate::vmm::detect_kind(&store::run_folder(&machines, "win-ratchet")),
-        crate::vmm::VmmKind::GuesthouseVmm
-    );
-    assert!(
-        agent.handle(r#"{"v":1,"id":4,"op":"shutdown","machine":"win-ratchet"}"#).contains(r#""ok":true"#)
-    );
-    wait_for_state(&rx, "win-ratchet", "off");
-
-    // 3. Even legacy vmm="qemu" or auto without drivers routes natively under require_confinement=true.
-    for (req_id, stop_id, vm_id) in [(5, 50, "win-confined-auto"), (6, 60, "win-confined-qemu")] {
-        let reply: serde_json::Value = serde_json::from_str(
-            &agent.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
-        )
-        .unwrap();
-        assert_eq!(reply["ok"], true, "{vm_id} must start on native guesthouse-vmm: {reply}");
-        wait_for_state(&rx, vm_id, "running");
-        assert!(
-            agent
-                .handle(&format!(r#"{{"v":1,"id":{stop_id},"op":"shutdown","machine":"{vm_id}"}}"#))
-                .contains(r#""ok":true"#)
-        );
-        wait_for_state(&rx, vm_id, "off");
-    }
-}
+#[path = "native_vmm_tests_extra.rs"]
+mod extra;

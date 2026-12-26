@@ -14,10 +14,10 @@ members = [
     "windows/setup",
     "windows/tpm",
     "mac/app",
+    "mac/guesthouse-bus-host",
     "mac/helper",
     "mac/host",
     "mac/hvf-sys",
-    "mac/kosm-bus-host",
     "mac/pvg-host",
     "mac/screen",
     "mac/vdec",
@@ -65,8 +65,8 @@ default-members = [
     "windows/hcs",
     "shared/iscsi-target",
     "shared/idle",
-    "shared/kosm-bus-proto",
-    "mac/kosm-bus-host",
+    "shared/guesthouse-bus-proto",
+    "mac/guesthouse-bus-host",
     "windows/host",
     "shared/install-steps",
     "windows/setup",
@@ -106,7 +106,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false

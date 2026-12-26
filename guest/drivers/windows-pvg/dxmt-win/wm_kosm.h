@@ -44,6 +44,7 @@ enum wm_kosm_subkind {
 	WK_EVENT,
 	WK_FENCE,
 	WK_COUNTER_HEAP,
+	WK_ACCEL_STRUCT,
 };
 
 struct wm_kosm_slab;
@@ -81,6 +82,7 @@ struct wm_kosm_obj {
 	bool is_view;
 	bool is_surface;
 	ULONG surf_handle;		// the driver's handle of its surface (released on destroy)
+	uint64_t surface_token;		// cross-process display surface token (inherited by views)
 
 	// Libraries, functions, pipelines
 	bool placeholder;
@@ -95,6 +97,10 @@ struct wm_kosm_obj {
 	// Events
 	uint32_t event_slot;
 	uint64_t event_value;
+
+	// Acceleration structures (KOSM_FEATURE_RAY_QUERY)
+	uint64_t as_token;
+	uint8_t as_kind;
 };
 
 struct wm_kosm_cb;
@@ -122,10 +128,37 @@ const struct kosm_device_page *wm_kosm_device_page(void);
 uint32_t wm_kosm_version(void);
 bool wm_kosm_has_logic_op(void);
 bool wm_kosm_has_mesh(void);
+bool wm_kosm_any_mesh_used(void);
+void wm_kosm_note_mesh_used(void);
+bool wm_kosm_has_ray_query(void);
+bool wm_kosm_has_mesh_range(void);
+bool wm_kosm_has_vk_split(void);
 uint32_t wm_kosm_multi_draw(void);
 bool wm_kosm_has_timestamps(void);
 uint64_t wm_kosm_timestamp_frequency(void);
 bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);
+bool wm_kosm_context_identity(uint32_t *ctx_out, uint32_t *serial_out,
+			      uint32_t *epoch_out, uint32_t *features_out);
+bool wm_kosm_queue_wait_ctx(uint32_t producer_ctx, uint32_t producer_queue,
+			    uint32_t producer_open_serial, uint64_t commit_no);
+struct wm_kosm_wait_ctx_entry;
+unsigned wm_kosm_drain_wait_ctx(struct wm_kosm_wait_ctx_entry *out, unsigned max);
+bool wm_kosm_mark_surface_commit(uint64_t surface_token, uint64_t commit_no);
+typedef void (WINAPI *wm_kosm_surface_commit_fn)(uint64_t surface_token, int is_write,
+						 uint32_t ctx_index, uint32_t open_serial,
+						 uint32_t helper_epoch, uint32_t features,
+						 uint64_t commit_no);
+void wm_kosm_set_surface_commit_notify(wm_kosm_surface_commit_fn fn);
+void wm_kosm_notify_surface_commit(uint64_t surface_token, bool is_write, uint64_t commit_no);
+bool wm_kosm_query_as_sizes(uint32_t shape, uint32_t count,
+			    uint64_t *result_bytes, uint64_t *scratch_bytes);
+obj_handle_t wm_kosm_new_as(uint32_t bytes, uint64_t *gpu_resource_id_out, uint64_t *token_out);
+bool wm_kosm_cb_build_as(obj_handle_t cmdbuf, obj_handle_t as_h,
+			 uint32_t shape, uint32_t count, uint32_t opaque,
+			 uint64_t input_gpu, uint64_t scratch_gpu, uint32_t scratch_bytes);
+bool wm_kosm_enc_bind_as(obj_handle_t enc_h, uint32_t slot, obj_handle_t as_h);
+bool wm_kosm_cb_mesh_range_begin(obj_handle_t cmdbuf, uint64_t count_gpu_addr);
+bool wm_kosm_cb_mesh_range_next(obj_handle_t cmdbuf);
 
 void wm_kosm_ids_init(uint32_t value_slots);
 uint32_t wm_kosm_alloc_id(bool need_value_slot);
@@ -140,12 +173,16 @@ bool wm_kosm_wait_queue(uint64_t commit_no, uint64_t timeout_ns);
 bool wm_kosm_wait_event(uint32_t slot, uint64_t value, uint64_t timeout_ms);
 bool wm_kosm_bind_event(uint32_t slot, uint64_t value, HANDLE win32_event);
 uint64_t wm_kosm_read_event(uint32_t slot);
+uint32_t wm_kosm_timeout_ms(void);
 bool wm_kosm_has_error(char *why, size_t size);
 
 // Guest region and slab allocation helpers.
 bool wm_kosm_region_alloc_guest(uint64_t size, bool wc, bool streams,
 				uint32_t *region_out, uint32_t *serial_out,
 				uint64_t *gpu_base_out, void **va_out);
+bool wm_kosm_region_own_surface(ULONG surface_handle, uint32_t pixel_format,
+				uint32_t *region_out, uint32_t *serial_out,
+				uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out);
 bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
 				   uint32_t *region_out, uint32_t *serial_out,
 				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out);

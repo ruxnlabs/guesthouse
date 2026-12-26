@@ -40,7 +40,7 @@ pub use control::ControlServer;
 pub use devices::SwtpmBackend;
 pub use devices::{
     ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, TpmBackend, TpmCrb,
-    make_full_tpm_state,
+    TpmDevice, TpmTis, make_full_tpm_state,
 };
 pub use dtb::{DtbConfig, FdtBuilder, build_guest_dtb};
 pub use error::VmmError;
@@ -68,11 +68,11 @@ pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader, GuestRamSpan};
 pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
 pub use pci::{
-    BarDef, BarKind, KosmBusPci, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDevice, PciDummyFunc0,
-    PciHostBridge, parse_kosm_bus_services, parse_service_mask,
+    BarDef, BarKind, GuesthouseBusPci, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDevice,
+    PciDummyFunc0, PciHostBridge, parse_guesthouse_bus_services, parse_service_mask,
 };
 #[cfg(unix)]
-pub use pci::{KosmBusPciConfig, PvgFwdConfig, PvgFwdPci};
+pub use pci::{GuesthouseBusPciConfig, PvgFwdConfig, PvgFwdPci};
 pub use pio::{PioDevice, PioRegion, PioRouter, PioRouterBuilder, PioRouterError};
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
 pub use smbios::{PcProcessor, SmbiosBlobs, SmbiosConfig, SmbiosPlatform};

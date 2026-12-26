@@ -5,8 +5,11 @@
 //! owner-only Unix domain socket inside the machine's run folder. Each request is one JSON object
 //! line and returns one JSON object line. A helper can advertise a multi-request file transfer.
 
+pub mod exec;
 pub mod health;
 pub mod scripts;
+
+pub use exec::{DEFAULT_EXEC_TIMEOUT, ExecRequest, ExecResult, MAX_EXEC_TIMEOUT, exec, listening_ports};
 
 use crate::{driver_version, store};
 use guesthouse_basics::capped_line::read_capped_line;
@@ -21,19 +24,25 @@ const TOTAL_LOG_CAP: usize = 256 * 1024;
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Linux helper 6 adds memory-pressure cache trimming (`trim_caches`) and binary streaming file
-/// drops (`drop_bin: 1`) on top of helper 5's `power`. 7 finds its port on Kosm-Bus by itself and
-/// refuses `power` while a program holds shutdowns back. A driver package brings only a newer one.
-pub const HELPER_VERSION: u64 = 7;
-/// Windows helper 4 reports tools health, renews per-port access and checks the Lean directory.
-pub const WINDOWS_HELPER_VERSION: u64 = 4;
+/// drops (`drop_bin: 1`) on top of helper 5's `power`. 7 finds its port on Guesthouse-Bus by itself and
+/// refuses `power` while a program holds shutdowns back. 8 adds `exec` and `listening_ports`.
+/// A driver package brings only a newer one.
+pub const HELPER_VERSION: u64 = 8;
+/// Windows helper 5 writes dropped files to the signed-in user's Desktop under that user's token
+/// with CREATE_NEW and adds memory-pressure cache/working-set trimming (`trim_caches`). 6 adds
+/// `exec` and `listening_ports`.
+pub const WINDOWS_HELPER_VERSION: u64 = 6;
 /// The first Linux helper that takes `power`.
 pub const LINUX_POWER_HELPER: u64 = 5;
 /// The first Windows helper that will take `power`.
-pub const WINDOWS_POWER_HELPER: u64 = 5;
+pub const WINDOWS_POWER_HELPER: u64 = 7;
 /// The first Linux helper that takes `trim_caches`.
 pub const LINUX_TRIM_CACHES_HELPER: u64 = 6;
+/// The first Windows helper that takes `trim_caches`.
+pub const WINDOWS_TRIM_CACHES_HELPER: u64 = 5;
 // Until a Windows helper takes `power`, one that said so would be asked and never do it.
 const _: () = assert!(WINDOWS_POWER_HELPER > WINDOWS_HELPER_VERSION);
+const _: () = assert!(WINDOWS_TRIM_CACHES_HELPER <= WINDOWS_HELPER_VERSION);
 const _: () = assert!(LINUX_POWER_HELPER <= HELPER_VERSION && LINUX_TRIM_CACHES_HELPER <= HELPER_VERSION);
 /// One deadline covers detection, scheduling and confirmation after resume.
 pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -321,7 +330,7 @@ pub enum TrimAsk {
 pub fn takes_trim_caches(guest: &str, version: u64) -> bool {
     match guest {
         "linux" => version >= LINUX_TRIM_CACHES_HELPER,
-        "windows" => false,
+        "windows" => version >= WINDOWS_TRIM_CACHES_HELPER,
         _ => true,
     }
 }
@@ -902,7 +911,10 @@ mod tests {
             takes_trim_caches("linux", LINUX_TRIM_CACHES_HELPER)
                 && !takes_trim_caches("linux", LINUX_TRIM_CACHES_HELPER - 1)
         );
-        assert!(!takes_trim_caches("windows", 99));
+        assert!(
+            takes_trim_caches("windows", WINDOWS_TRIM_CACHES_HELPER)
+                && !takes_trim_caches("windows", WINDOWS_TRIM_CACHES_HELPER - 1)
+        );
         assert!(LINUX_AGENT_SCRIPT.contains(&format!("HELPER_VERSION = {HELPER_VERSION}")));
         assert!(LINUX_AGENT_SCRIPT.contains("if op == \"power\":"));
         assert!(LINUX_AGENT_SCRIPT.contains("if op == \"trim_caches\":"));

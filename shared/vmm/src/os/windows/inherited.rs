@@ -7,10 +7,10 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use guesthouse_bus_host::net::NetHelperHandles;
 use guesthouse_folders::windows::{Ends, take_ends};
 use guesthouse_gpupv::starter::VmmsStarter;
 use guesthouse_tpm::windows::TpmHandles;
-use kosm_bus_host::net::NetHelperHandles;
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 
 use crate::devices::ramfb::FrameMemory;

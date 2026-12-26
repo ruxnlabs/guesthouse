@@ -137,14 +137,9 @@ pub unsafe extern "C" fn cb_on_slots(
         _ => SurfaceFormat::SdrBgra8,
     };
 
-    {
-        let mut m = s.metal.0.lock().unwrap();
-        m.active_generation = generation;
-        let _ = m.mailbox.clear_pending();
-        m.gpu_slots.reset_for_new_generation();
-    }
-
     let mut f = s.frames.lock().unwrap();
+    let format_changed = f.format != fmt;
+    s.metal.0.lock().unwrap().begin_generation(generation, format_changed);
     for old in f.slots.drain(..) {
         if !old.is_null() {
             unsafe { CFRelease(old) };
@@ -206,12 +201,13 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
             select_present_route_for_mode(
                 frame.signal_value,
                 fmt,
-                s.fullscreen.load(Ordering::Acquire),
+                s.fullscreen.load(Ordering::Acquire) || s.metalfx.load(Ordering::Acquire),
                 s.route_override,
             )
         };
 
         if route == PresentRoute::MetalLayer {
+            s.vrr.on_frame(s.ui, frame.host_time, f.timebase);
             s.detach_layer(&mut f);
             let (superseded, start_drain, m_held) = {
                 let mut m = s.metal.0.lock().unwrap();
@@ -375,6 +371,7 @@ fn apply_wanted_result(last: &mut Option<WantedScreen>, w: &WantedScreen, fail: 
 }
 
 fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
+    s.vrr.on_display_hz(s.ui, hz);
     if s.apps.load(Ordering::Acquire) {
         return;
     }
@@ -418,10 +415,7 @@ fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64)
             return;
         }
         drop(last);
-        let arc_s = unsafe { Arc::from_raw(s as *const ScreenSession) };
-        let cloned = Arc::clone(&arc_s);
-        std::mem::forget(arc_s);
-        cloned.send_wanted_screen(wanted);
+        clone_session(s).send_wanted_screen(wanted);
     }
 }
 
@@ -449,6 +443,7 @@ fn clear_to_waiting(s: &ScreenSession) {
     for r in extra {
         s.release_slot(r.generation, r.slot);
     }
+    s.vrr.reset(s.ui);
     unsafe {
         gh_screen_presenter_clear_slots(s.ui);
         gh_screen_presenter_clear(s.ui);
@@ -458,19 +453,21 @@ fn clear_to_waiting(s: &ScreenSession) {
     s.refresh_ui();
 }
 
+fn clone_session(s: &ScreenSession) -> Arc<ScreenSession> {
+    let a = unsafe { Arc::from_raw(s as *const ScreenSession) };
+    let c = Arc::clone(&a);
+    std::mem::forget(a);
+    c
+}
+
 pub unsafe extern "C" fn cb_on_gone(ctx: *mut c_void) {
     let Some(s) = (unsafe { ref_session(ctx) }) else { return };
     if s.stopping.load(Ordering::Acquire) {
         return;
     }
     clear_to_waiting(s);
-    let me = unsafe {
-        let a = Arc::from_raw(s as *const ScreenSession);
-        let c = Arc::clone(&a);
-        std::mem::forget(a);
-        c
-    };
-    unsafe { gh_screen_dispatch_after_secs(1.0, Some(cb_retry_attach), Arc::into_raw(me) as *mut c_void) };
+    let ptr = Arc::into_raw(clone_session(s)) as *mut c_void;
+    unsafe { gh_screen_dispatch_after_secs(1.0, Some(cb_retry_attach), ptr) };
 }
 
 pub unsafe extern "C" fn cb_on_refused(ctx: *mut c_void, reason: *const c_char) {
@@ -487,13 +484,8 @@ pub unsafe extern "C" fn cb_on_refused(ctx: *mut c_void, reason: *const c_char) 
     };
     *s.refused_reason.lock().unwrap() = Some(msg);
     clear_to_waiting(s);
-    let me = unsafe {
-        let a = Arc::from_raw(s as *const ScreenSession);
-        let c = Arc::clone(&a);
-        std::mem::forget(a);
-        c
-    };
-    unsafe { gh_screen_dispatch_after_secs(5.0, Some(cb_retry_attach), Arc::into_raw(me) as *mut c_void) };
+    let ptr = Arc::into_raw(clone_session(s)) as *mut c_void;
+    unsafe { gh_screen_dispatch_after_secs(5.0, Some(cb_retry_attach), ptr) };
 }
 
 pub unsafe extern "C" fn cb_on_cursor_glyph(

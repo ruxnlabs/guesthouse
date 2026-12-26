@@ -56,12 +56,18 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
                    cbCtx:(void * _Nullable)cbCtx;
 - (void)setMetalCursorEnabled:(BOOL)enabled;
 - (BOOL)metalCursorEnabled;
+- (void)setMetalFXEnabled:(BOOL)enabled;
+- (BOOL)metalFXEnabled;
+- (BOOL)metalFXActive;
 - (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t * _Nullable)pixels bytes:(size_t)len;
 - (void)updateCursorPositionX:(int32_t)x y:(int32_t)y shown:(BOOL)shown;
+- (void)setVrrMinDuration:(double)seconds;
+- (double)vrrMinDuration;
 - (void)clear;
 @end
 
 void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
+CAFrameRateRange gh_screen_vrr_frame_rate_range(float maxHz, float preferredHz, BOOL adaptive);
 
 @interface GHResourceCard : NSGlassEffectView
 @property (nonatomic) CGFloat topInset;
@@ -118,6 +124,8 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @property (nonatomic, assign) BOOL captured;
 @property (nonatomic, assign) BOOL pointerTaken;
 @property (nonatomic, assign) BOOL isFullscreen;
+@property (nonatomic, assign) BOOL vrrAdaptive;
+@property (nonatomic, assign) float vrrPreferredHz;
 @property (nonatomic, assign) int cursorAppearance;
 @property (nonatomic, strong, nullable) NSCursor *cachedGuestCursor;
 @property (nonatomic, strong) NSCursor *hiddenCursor;
@@ -136,6 +144,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @property (nonatomic, strong) NSTextField *viewerLabel;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
 - (void)refreshDirectDisplaySnapshot;
+- (void)setVrrPreferredHz:(float)preferredHz adaptive:(BOOL)adaptive;
 - (void)invalidateWindowResources;
 - (void)readDirectDisplayStateForPictureWidth:(uint32_t)picW height:(uint32_t)picH outState:(GHDirectDisplayState *)outState;
 @end

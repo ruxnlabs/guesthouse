@@ -396,14 +396,25 @@ pvg_export_register_direct(void *opaque, void *opaque_surface, uint32_t mapping_
    } else {
       bool found = false;
       for (uint32_t i = 0; i < export->direct_count; ++i) {
-         if (export->direct_forgotten[i]) {
+         if (export->direct_forgotten[i] && !rmf_pub_slot_in_use(export->publisher, (int)i)) {
             idx = i;
             found = true;
             break;
          }
       }
+      if (!found) {
+         for (uint32_t i = 0; i < export->direct_count; ++i) {
+            uint32_t cand = (export->direct_evict_cursor + i) % MAX_DIRECT_SLOTS;
+            if (!rmf_pub_slot_in_use(export->publisher, (int)cand)) {
+               idx = cand;
+               export->direct_evict_cursor = cand + 1;
+               found = true;
+               break;
+            }
+         }
+      }
       if (!found)
-         idx = export->direct_evict_cursor++ % MAX_DIRECT_SLOTS;
+         return DIRECT_INCOMPATIBLE;
       if (export->direct_surfaces[idx])
          CFRelease(export->direct_surfaces[idx]);
    }
@@ -443,6 +454,32 @@ pvg_export_acquire_direct(void *opaque, int32_t slot, uint32_t *generation)
    if (!export->surfaces[slot])
       return false;
    return rmf_pub_acquire_slot(export->publisher, slot, generation) == slot;
+}
+
+uint32_t
+pvg_export_direct_count(void *opaque)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   return export ? export->direct_count : 0;
+}
+
+bool
+pvg_export_slot_in_use_gen(void *opaque, uint32_t generation, int32_t slot)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (!export || !export->publisher)
+      return false;
+   return rmf_pub_slot_in_use_gen(export->publisher, generation, (int)slot);
+}
+
+void
+pvg_export_set_release_callback(void *opaque, void (*fn)(void *ctx, uint32_t gen, int32_t slot),
+                                void *ctx)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (!export || !export->publisher)
+      return;
+   rmf_pub_set_release_callback(export->publisher, (rmf_pub_release_fn)fn, ctx);
 }
 
 // A fallback blit slot no reader holds, now the caller's to draw into: its texture, its number and

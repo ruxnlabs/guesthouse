@@ -104,6 +104,8 @@ pub struct Ged {
     press_in_flight: Arc<AtomicBool>,
     shutdown_sync: Arc<(Mutex<bool>, Condvar)>,
     release_thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    no_more_threads: AtomicBool,
 }
 
 impl Ged {
@@ -114,6 +116,8 @@ impl Ged {
             press_in_flight: Arc::new(AtomicBool::new(false)),
             shutdown_sync: Arc::new((Mutex::new(false), Condvar::new())),
             release_thread: Mutex::new(None),
+            #[cfg(test)]
+            no_more_threads: AtomicBool::new(false),
         }
     }
 
@@ -144,7 +148,7 @@ impl Ged {
         if let Some(prev) = slot.take() {
             let _ = prev.join();
         }
-        match std::thread::Builder::new().name("ged-power-release".into()).spawn(move || {
+        match self.spawn(move || {
             let (mu, cv) = &*shutdown_sync;
             let guard = mu.lock().unwrap();
             let (guard, _) = cv.wait_timeout_while(guard, Duration::from_millis(100), |s| !*s).unwrap();
@@ -156,10 +160,21 @@ impl Ged {
             in_flight.store(false, Ordering::Release);
         }) {
             Ok(h) => *slot = Some(h),
-            Err(_) => {
+            Err(err) => {
+                eprintln!("guesthouse-vmm: no thread to let go of the power button: {err}");
+                // Now, or the button would stay down and no later press would be seen.
+                self.set_pin(POWER_BUTTON_PIN, false);
                 self.press_in_flight.store(false, Ordering::Release);
             }
         }
+    }
+
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+        #[cfg(test)]
+        if self.no_more_threads.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        std::thread::Builder::new().name("ged-power-release".into()).spawn(work)
     }
 
     /// Cancel any pending power-button release thread before VM/GIC teardown.
@@ -233,6 +248,14 @@ impl MmioDevice for Ged {
         st.update_level_irqs_and_sink(self.irq_sink.as_ref());
     }
 
+    /// The pins are what the host makes them, so a button that is down stays so until it is let go.
+    fn reset(&self) {
+        let mut st = self.state.lock().unwrap();
+        let (data_in, irq_level) = (st.data_in, st.irq_level);
+        *st = Pl061State { data_in, irq_level, ..Pl061State::new() };
+        st.update_level_irqs_and_sink(self.irq_sink.as_ref());
+    }
+
     fn name(&self) -> &'static str {
         "pl061-ged"
     }
@@ -276,6 +299,41 @@ mod tests {
         ged.set_pin(POWER_BUTTON_PIN, false);
         assert_eq!(ged.read(bit3 << 2, 4), 0);
         assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: INTID_GED, level: true }]);
+    }
+
+    #[test]
+    fn a_button_that_no_thread_lets_go_of_can_be_pressed_again() {
+        let irq = Arc::new(FakeIrqSink::new());
+        let ged = Ged::new(irq.clone());
+        let bit3 = u64::from(1u8 << POWER_BUTTON_PIN);
+        ged.write(GPIOIEV, 4, bit3);
+        ged.write(GPIOIE, 4, bit3);
+        ged.no_more_threads.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            ged.trigger_powerdown();
+            assert_eq!(irq.take_events(), [IrqEvent::Spi { intid: INTID_GED, level: true }]);
+            assert_eq!(ged.read(bit3 << 2, 4), 0, "it is up again");
+            ged.write(GPIOIC, 4, bit3);
+            irq.take_events();
+        }
+    }
+
+    #[test]
+    fn a_reset_takes_back_the_interrupt_and_the_guests_settings_but_not_the_button() {
+        let irq = Arc::new(FakeIrqSink::new());
+        let ged = Ged::new(irq.clone());
+        let bit3 = u64::from(1u8 << POWER_BUTTON_PIN);
+        for reg in [GPIOIBE, GPIOIEV, GPIOIE, GPIOAFSEL] {
+            ged.write(reg, 4, bit3);
+        }
+        ged.set_pin(POWER_BUTTON_PIN, true);
+        irq.take_events();
+        ged.reset();
+        assert_eq!(irq.take_events(), [IrqEvent::Spi { intid: INTID_GED, level: false }]);
+        for reg in [GPIODIR, GPIOIS, GPIOIBE, GPIOIEV, GPIOIE, GPIORIS, GPIOAFSEL] {
+            assert_eq!(ged.read(reg, 4), 0, "{reg:#x}");
+        }
+        assert_eq!(ged.read(bit3 << 2, 4), bit3);
     }
 
     #[test]

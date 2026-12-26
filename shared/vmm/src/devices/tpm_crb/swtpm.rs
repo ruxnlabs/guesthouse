@@ -93,7 +93,8 @@ const PTM_CAP_SET_BUFFERSIZE: u32 = 1 << 13;
 pub(super) const SWTPM_REQUIRED_CAPS: u32 =
     PTM_CAP_INIT | PTM_CAP_SHUTDOWN | PTM_CAP_SET_LOCALITY | PTM_CAP_SET_DATAFD | PTM_CAP_SET_BUFFERSIZE;
 
-pub(super) const SWTPM_REQUESTED_BUFFER_SIZE: u32 = 4096;
+#[cfg(test)]
+pub(super) const SWTPM_REQUESTED_BUFFER_SIZE: u32 = TPM_CRB_DATA_BUFFER_SIZE as u32;
 
 /// One of the two sockets. `swtpm` answers everything on it, in order.
 struct Line {
@@ -333,6 +334,7 @@ impl Order {
 pub struct SwtpmBackend {
     desk: Arc<Desk>,
     limits: Limits,
+    max_buffer_size: usize,
     locality: AtomicU8,
     /// Started with the first command, as the jail is made for a process with one thread. `None` inside if it couldn't.
     waiter: OnceLock<Option<mpsc::Sender<Order>>>,
@@ -419,17 +421,34 @@ pub(super) fn swtpm_read_u32_be(stream: &mut UnixStream) -> io::Result<u32> {
 impl SwtpmBackend {
     /// Connect to a running `swtpm` Unix control socket and perform
     /// peer-UID verification + the full control channel handshake (`CMD_GET_CAPABILITY`,
-    /// `CMD_SET_DATAFD`, `CMD_SET_BUFFERSIZE`, `CMD_INIT`).
+    /// `CMD_SET_DATAFD`, `CMD_SET_BUFFERSIZE`, `CMD_INIT`), negotiating CRB buffer capacity.
     pub fn connect(ctrl_socket: &Path) -> io::Result<Self> {
-        Self::connect_within(ctrl_socket, LIMITS)
+        Self::connect_with_buffer_size(ctrl_socket, TPM_CRB_DATA_BUFFER_SIZE)
+    }
+
+    /// Connect to `swtpm` negotiating `requested_buffer_size` bytes (e.g. `TPM_TIS_BUFFER_SIZE`
+    /// for FIFO/TIS or `TPM_CRB_DATA_BUFFER_SIZE` for CRB) so guest capacity, backend, and
+    /// register interface agree on one maximum transfer size.
+    pub fn connect_with_buffer_size(ctrl_socket: &Path, requested_buffer_size: usize) -> io::Result<Self> {
+        Self::connect_within_sized(ctrl_socket, LIMITS, requested_buffer_size)
     }
 
     fn over(conn: SwtpmConn, limits: Limits) -> Self {
+        let max_buffer_size = conn.max_buffer_size;
         let desk = Arc::new(Desk::new(conn));
-        Self { desk, limits, locality: AtomicU8::new(0), waiter: OnceLock::new() }
+        Self { desk, limits, max_buffer_size, locality: AtomicU8::new(0), waiter: OnceLock::new() }
     }
 
+    #[cfg(test)]
     fn connect_within(ctrl_socket: &Path, limits: Limits) -> io::Result<Self> {
+        Self::connect_within_sized(ctrl_socket, limits, TPM_CRB_DATA_BUFFER_SIZE)
+    }
+
+    fn connect_within_sized(
+        ctrl_socket: &Path,
+        limits: Limits,
+        requested_buffer_size: usize,
+    ) -> io::Result<Self> {
         let io_timeout = limits.start;
         let mut ctrl = UnixStream::connect(ctrl_socket)?;
         disable_sigpipe(ctrl.as_raw_fd());
@@ -467,9 +486,10 @@ impl SwtpmBackend {
             )));
         }
 
-        // 3. CMD_SET_BUFFERSIZE -> request 4096 bytes, read 16-byte response, and strictly clamp
-        // the peer-negotiated size to `[TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE]`.
-        swtpm_ctrl_write(&mut ctrl, CMD_SET_BUFFERSIZE, &SWTPM_REQUESTED_BUFFER_SIZE.to_be_bytes())?;
+        // 3. CMD_SET_BUFFERSIZE -> request the interface's exact capacity, read 16-byte response,
+        // and strictly clamp the peer-negotiated size to `[TPM2_HEADER_SIZE, requested_buffer_size]`.
+        let requested_u32 = u32::try_from(requested_buffer_size).unwrap_or(u32::MAX);
+        swtpm_ctrl_write(&mut ctrl, CMD_SET_BUFFERSIZE, &requested_u32.to_be_bytes())?;
         let buf_res = swtpm_read_u32_be(&mut ctrl)?;
         if buf_res != 0 {
             return Err(io::Error::other(format!(
@@ -479,7 +499,7 @@ impl SwtpmBackend {
         let negotiated = swtpm_read_u32_be(&mut ctrl)?;
         let _minsize = swtpm_read_u32_be(&mut ctrl)?;
         let _maxsize = swtpm_read_u32_be(&mut ctrl)?;
-        let max_buffer_size = (negotiated as usize).clamp(TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE);
+        let max_buffer_size = (negotiated as usize).clamp(TPM2_HEADER_SIZE, requested_buffer_size);
 
         // 4. CMD_INIT -> initialize emulator with `init_flags = 0`.
         let mut conn = SwtpmConn {
@@ -580,6 +600,10 @@ impl TpmBackend for SwtpmBackend {
     /// `swtpm` keeps the state itself, and only its answer to the shutdown says that it's written.
     fn saved(&self) -> bool {
         self.desk.state().conn.as_ref().is_some_and(|conn| conn.shutdown_ok == Some(true))
+    }
+
+    fn max_buffer_size(&self) -> usize {
+        self.max_buffer_size
     }
 
     fn backend_name(&self) -> &'static str {

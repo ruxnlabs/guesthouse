@@ -8,6 +8,21 @@ pub type IOSurfaceRef = *mut c_void;
 pub type RmfSubPtr = *mut c_void;
 pub type DispatchQueueT = *mut c_void;
 pub type GHScreenUIPtr = *mut c_void;
+pub type GHGamepadBridgeHandle = c_void;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GHGamepadState {
+    pub pad: u8,
+    pub connected: bool,
+    pub buttons: u16,
+    pub lt: u8,
+    pub rt: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
 
 pub const RMF_HELLO_GPU_SYNC: u32 = 1 << 0;
 
@@ -223,6 +238,7 @@ unsafe extern "C" {
         sound: bool,
     );
     pub fn gh_screen_ui_set_send_keys(ui: GHScreenUIPtr, titles_tsv: *const c_char);
+    pub fn gh_screen_ui_set_vrr_rate(ui: GHScreenUIPtr, preferred_hz: f32, adaptive: bool);
     pub fn gh_screen_ui_query_view_metrics(
         ui: GHScreenUIPtr,
         width: *mut c_double,
@@ -252,6 +268,9 @@ unsafe extern "C" {
         out: *mut GHDirectDisplayState,
     );
     pub fn gh_screen_presenter_set_metal_cursor(ui: GHScreenUIPtr, enabled: bool);
+    pub fn gh_screen_presenter_set_metalfx(ui: GHScreenUIPtr, enabled: bool);
+    pub fn gh_screen_presenter_metalfx_active(ui: GHScreenUIPtr) -> bool;
+    pub fn gh_screen_metalfx_supported() -> bool;
     pub fn gh_screen_presenter_set_cursor_glyph(
         ui: GHScreenUIPtr,
         width: u32,
@@ -262,6 +281,7 @@ unsafe extern "C" {
         len: usize,
     );
     pub fn gh_screen_presenter_set_cursor_state(ui: GHScreenUIPtr, x: i32, y: i32, shown: bool);
+    pub fn gh_screen_presenter_set_vrr_min_duration(ui: GHScreenUIPtr, min_duration_secs: c_double);
 
     pub fn gh_screen_detect_surface_format(surface: IOSurfaceRef) -> c_int;
     pub fn gh_screen_presenter_set_shared_event(
@@ -343,6 +363,16 @@ unsafe extern "C" {
     pub fn gh_screen_test_pasteboard() -> c_int;
     #[cfg(test)]
     pub fn gh_screen_test_fast_input() -> c_int;
+    pub fn gh_screen_gamepad_start(
+        cb: Option<unsafe extern "C" fn(*mut c_void, *const GHGamepadState)>,
+        ctx: *mut c_void,
+    ) -> *mut GHGamepadBridgeHandle;
+    pub fn gh_screen_gamepad_set_active(handle: *mut GHGamepadBridgeHandle, active: bool);
+    pub fn gh_screen_gamepad_stop(handle: *mut GHGamepadBridgeHandle);
+    #[cfg(test)]
+    pub fn gh_screen_test_gamepad() -> c_int;
+    #[cfg(test)]
+    pub fn gh_screen_test_metalfx() -> c_int;
     pub fn gh_screen_pasteboard_set_string(text: *const c_char) -> bool;
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;

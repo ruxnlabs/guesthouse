@@ -14,12 +14,10 @@ mod tests;
 
 pub use args::{
     LINUX_PVG_SLOT, NativeHelperSockets, NativeLaunch, VMM_ACPI_ENV, VMM_NESTED_ENV, VMM_TPM_BUILTIN_ENV,
-    WINDOWS_PVG_SLOT, command_args, command_args_with_helpers, kosm_bus_for, tpm_builtin_from_env,
+    WINDOWS_PVG_SLOT, command_args, command_args_with_helpers, guesthouse_bus_for, tpm_builtin_from_env,
 };
 #[cfg(test)]
-pub(crate) use args::{
-    NativeArgsEnv, command_args_with_env, command_args_with_host_ram, kosm_bus_for_with_override,
-};
+pub(crate) use args::{NativeArgsEnv, command_args_with_env, command_args_with_host_ram};
 
 use super::{FoundProcess, VmmBackend, VmmControl, VmmKind};
 use crate::control::{DISC_LOCKED, Stop};
@@ -95,7 +93,7 @@ impl NativeControl {
         let request = json!({"op": "stop"});
         stream.write_all(format!("{request}\n").as_bytes())?;
         match read_reply(&stream) {
-            Ok(reply) => parse_ok(reply).map(|_| Stop::Held),
+            Ok(reply) => parse_stop_reply(reply),
             Err(error) => Ok(Stop::Unconfirmed(error)),
         }
     }
@@ -205,6 +203,16 @@ fn parse_ok(reply: Value) -> io::Result<Value> {
     Err(io::Error::other(reason))
 }
 
+fn parse_stop_reply(reply: Value) -> io::Result<Stop> {
+    let held = reply["paused"].as_bool() == Some(true);
+    match parse_ok(reply) {
+        Ok(_) => Ok(Stop::Held),
+        // Disk/NVRAM flush failure returns ok:false while leaving the guest paused.
+        Err(error) if held => Ok(Stop::Unconfirmed(error)),
+        Err(error) => Err(error),
+    }
+}
+
 fn map_disc_reply(reply: Value) -> Result<(), String> {
     if reply["ok"].as_bool() == Some(true) {
         return Ok(());
@@ -238,11 +246,11 @@ impl VmmControl for NativeControl {
         let request = json!({"op": "stop"});
         stream.write_all(format!("{request}\n").as_bytes())?;
         match read_reply(&stream) {
-            Ok(reply) => parse_ok(reply).map(|_| Stop::Held),
+            Ok(reply) => parse_stop_reply(reply),
             Err(error) => match self.is_running().ok().flatten() {
-                Some(false) => Ok(Stop::Held),
                 Some(true) => Err(error),
-                None => Ok(Stop::Unconfirmed(error)),
+                // A failed disk or NVRAM flush also leaves the machine paused.
+                Some(false) | None => Ok(Stop::Unconfirmed(error)),
             },
         }
     }
@@ -373,4 +381,47 @@ impl VmmBackend for NativeBackend {
     fn diagnose_found_exit(&self, found: &FoundProcess, run_dir: &Path) -> Ending {
         crate::agent::ending::diagnose_found_exit(found, run_dir)
     }
+}
+
+/// Returns whether this Mac's Hypervisor.framework supports ARM64 EL2 nested virtualization
+/// (Apple M3 or later on macOS 15+).
+///
+/// Resolved dynamically from `Hypervisor.framework` so `guesthouse-core` and the UI binary need
+/// no extra framework link flags and degrade cleanly to `false` on older macOS releases.
+pub fn el2_supported() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(probe_el2_supported)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn probe_el2_supported() -> bool {
+    type FnGetEl2Supported = unsafe extern "C" fn(*mut bool) -> i32;
+    let path = c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
+    // SAFETY: `path` is a static NUL-terminated path to the system Hypervisor framework.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        return false;
+    }
+    let sym_name = c"hv_vm_config_get_el2_supported";
+    // SAFETY: `handle` is a valid non-null dlopen handle and `sym_name` is NUL-terminated.
+    let ptr = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+    let supported = if ptr.is_null() {
+        false
+    } else {
+        // SAFETY: `hv_vm_config_get_el2_supported` has C signature `hv_return_t (bool *)`.
+        let f: FnGetEl2Supported = unsafe { std::mem::transmute(ptr) };
+        let mut out = false;
+        // SAFETY: `out` is a valid writable `bool` local.
+        unsafe { f(&mut out) == 0 && out }
+    };
+    // SAFETY: `handle` came from `dlopen` above and is closed once here.
+    unsafe {
+        libc::dlclose(handle);
+    }
+    supported
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn probe_el2_supported() -> bool {
+    false
 }

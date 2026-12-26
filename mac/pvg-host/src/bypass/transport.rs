@@ -8,6 +8,7 @@
 //!   addresses into BAR 4 and asked for it. It is not answered.
 //! - CLOCK precedes each SETUP (and may arrive again afterwards): the Mac's counter less the
 //!   guest's virtual counter (hvf's vtimer offset), for the device page's clock line.
+//!   If negotiated in READY, a live CLOCK may ask for REPLY after publication.
 //! - Vector 2 is raised with `wire`'s INTERRUPT, as the device's vectors are.
 
 use crate::wire::MESSAGE_BYTES;
@@ -26,6 +27,8 @@ const READY_KOSM: u64 = 1;
 const READY_ONLY: u64 = 2;
 /// READY's third number: this process takes BAR 2 shared hostmem (QEMU's patch 0029).
 const READY_HOSTMEM: u64 = 4;
+const READY_CLOCK_ACK: u64 = 8;
+const CLOCK_FLAG_ACK: u32 = 1;
 /// Kosmodrom's MSI vector.
 pub const VECTOR: u32 = 2;
 
@@ -46,11 +49,12 @@ fn word64(message: &[u8; MESSAGE_BYTES], at: usize) -> u64 {
 }
 
 /// READY: no register bytes, and in their place the size of the picture the firmware may show (0 by 0 for none).
-pub fn ready_alone(width: u32, height: u32) -> [u8; MESSAGE_BYTES] {
+pub fn ready_alone(width: u32, height: u32, clock_ack: bool) -> [u8; MESSAGE_BYTES] {
     let mut bytes = [0; MESSAGE_BYTES];
     bytes[0..4].copy_from_slice(&READY.to_le_bytes());
     bytes[8..16].copy_from_slice(&(u64::from(width) | u64::from(height) << 32).to_le_bytes());
-    bytes[24..32].copy_from_slice(&(READY_KOSM | READY_ONLY | READY_HOSTMEM).to_le_bytes());
+    let flags = READY_KOSM | READY_ONLY | READY_HOSTMEM | if clock_ack { READY_CLOCK_ACK } else { 0 };
+    bytes[24..32].copy_from_slice(&flags.to_le_bytes());
     bytes
 }
 
@@ -96,6 +100,10 @@ pub fn clock(message: &[u8; MESSAGE_BYTES]) -> Option<u64> {
     (word32(message, 0) == CLOCK).then(|| word64(message, 8))
 }
 
+pub fn wants_clock_ack(message: &[u8; MESSAGE_BYTES]) -> bool {
+    word32(message, 0) == CLOCK && word32(message, 4) & CLOCK_FLAG_ACK != 0
+}
+
 /// BAR 2 hostmem byte size from `HOSTMEM` (its shm fd comes as ancillary data), or `None`.
 pub fn hostmem(message: &[u8; MESSAGE_BYTES]) -> Option<u64> {
     (word32(message, 0) == HOSTMEM).then(|| word64(message, 8))
@@ -134,8 +142,9 @@ mod tests {
             })
         );
         assert!(!is_doorbell(&message));
-        let alone = ready_alone(1280, 800);
+        let alone = ready_alone(1280, 800, false);
         assert_eq!((word64(&alone, 8), word64(&alone, 16), word64(&alone, 24)), (800 << 32 | 1280, 0, 7));
+        assert_eq!(word64(&ready_alone(1280, 800, true), 24), 15);
         message[0..4].copy_from_slice(&EARLY_FB.to_le_bytes());
         message[16..24].copy_from_slice(&(800u64 << 32 | 1280).to_le_bytes());
         let shown = EarlyFb { address: 0x1_2345_c000, width: 1280, height: 800, bytes: 0x8000 };

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Strict Linux seccomp-BPF allow-list filters for `guesthouse-vmm` and `guesthouse-kosm-helper`.
+//! Strict Linux seccomp-BPF allow-list filters for `guesthouse-vmm` and `guesthouse-bus-helper`.
 //!
 //! Unlike QEMU's deny-list filter in [`super::qemu`], `guesthouse-vmm` and its out-of-process
 //! helpers are controlled binaries with narrow, well-defined syscall surfaces. Once startup
@@ -18,14 +18,14 @@ mod tests;
 mod usbfs;
 mod virgl;
 
-pub use fs_supervisor::kosm_fs_supervisor;
+pub use fs_supervisor::bus_fs_supervisor;
 pub use net_audio::{
-    kosm_audio_helper, kosm_net_helper, kosm_net_helper_bridged, kosm_net_helper_only_through,
-    kosm_net_helper_with_guestfwd,
+    bus_audio_helper, bus_net_helper, bus_net_helper_bridged, bus_net_helper_only_through,
+    bus_net_helper_with_guestfwd,
 };
 pub use nvfwd::{nvfwd_sensord, nvfwd_worker};
-pub use swtpm::kosm_swtpm;
-pub use usbfs::kosm_usb_helper;
+pub use swtpm::bus_swtpm;
+pub use usbfs::bus_usb_helper;
 pub use virgl::{virgl_worker, virgl_worker_software};
 
 use super::all;
@@ -125,7 +125,7 @@ const EVENTS_TIMERS: &[c_long] = &[
 const MEMORY_BASE: &[c_long] = &[SYS_munmap, SYS_mremap, SYS_madvise, SYS_brk, SYS_membarrier];
 
 /// Unconditional `mmap` / `mprotect` reserved exclusively for filters that `execve` binaries
-/// (`kosm_fs_supervisor`, `kosm_swtpm`) whose dynamic linker maps shared libraries `PROT_EXEC`.
+/// (`bus_fs_supervisor`, `bus_swtpm`) whose dynamic linker maps shared libraries `PROT_EXEC`.
 const MEMORY_EXEC: &[c_long] = &[SYS_mmap, SYS_mprotect];
 
 /// IPC on pre-opened Unix sockets only — explicitly NO `socket`, `socketpair`, `connect`, `bind`,

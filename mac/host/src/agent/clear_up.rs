@@ -6,11 +6,32 @@
 //! start was faster the folder is that run's already: then only the processes this run is known to
 //! have are ended, and no file is touched.
 
-use super::{Agent, PID_FILE, kosm_helpers, lock, webdav};
+use super::{Agent, PID_FILE, bus_helpers, lock, webdav};
 use crate::state::{Ending, Event, Stage, Status};
 use crate::{guest_files, input_ring, launch, snapshots, store, throwaway};
 use std::fs;
 use std::path::Path;
+
+/// Called under the machine lock both before a start and after a stop. A VMM from
+/// an earlier release may have left any of these in the same run folder.
+pub(super) fn remove_bus_files(run_dir: &Path) {
+    let files = [
+        input_ring::BUS_INPUT_SHM_FILE,
+        input_ring::BUS_INPUT_WAKE_FILE,
+        input_ring::LEGACY_BUS_INPUT_SHM_FILE,
+        input_ring::LEGACY_BUS_INPUT_WAKE_FILE,
+        launch::INPUT_RING_FILE,
+        launch::INPUT_WAKE_FILE,
+        launch::INPUT_SOCKET_FILE,
+        "qmp.sock",
+        "remote.sock",
+    ];
+    for name in
+        files.into_iter().chain(guest_files::BUS_STREAM_FILES).chain(guest_files::LEGACY_BUS_STREAM_FILES)
+    {
+        let _ = fs::remove_file(run_dir.join(name));
+    }
+}
 
 impl Agent {
     /// Clears up after `run` and says how it ended. What a throwaway machine wrote goes with the
@@ -71,23 +92,23 @@ impl Agent {
             self.end_tracked(id, run, run_dir);
             return;
         };
+        remove_bus_files(run_dir);
         for file in [
             PID_FILE,
-            launch::INPUT_RING_FILE,
-            launch::INPUT_WAKE_FILE,
-            input_ring::KOSM_BUS_INPUT_SHM_FILE,
-            input_ring::KOSM_BUS_INPUT_WAKE_FILE,
-            guest_files::KOSM_STREAM_SHM_FILE,
-            guest_files::KOSM_STREAM_WAKE_FILE,
-            guest_files::KOSM_DROP_SPACE_WAKE_FILE,
+            "camera.sock",
+            crate::vmm::NATIVE_CONTROL_SOCKET,
+            crate::vmm::NATIVE_PID_FILE,
+            crate::vmm::BACKEND_MARKER_FILE,
+            "serial.sock",
             // The next run begins with its own size.
             crate::screen_size::LEFT_FILE,
         ] {
             let _ = fs::remove_file(run_dir.join(file));
         }
         self.share_stop(id);
+        let _ = fs::remove_file(run_dir.join(super::share::RMHOST_LOCK_FILE));
         self.stop_vdec(id, run_dir);
-        kosm_helpers::stop_leftovers(run_dir);
+        bus_helpers::stop_leftovers(run_dir);
         webdav::stop_leftover(run_dir);
         self.stop_host(id);
         self.stop_tpm(run_dir);
@@ -105,5 +126,64 @@ impl Agent {
             self.end_vdec(id, run_dir);
             self.stop_host(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::pause;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn clear_up_removes_native_and_legacy_run_files_but_keeps_the_vmm_log() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let folder = machines.join("m");
+        let run_dir = store::run_folder(&machines, "m");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let agent = Agent::new(pause::tests::config(machines));
+
+        let removed = [
+            PID_FILE,
+            "camera.sock",
+            crate::vmm::NATIVE_CONTROL_SOCKET,
+            crate::vmm::NATIVE_PID_FILE,
+            crate::vmm::BACKEND_MARKER_FILE,
+            "serial.sock",
+            "guesthouse-input.shm",
+            "guesthouse-input.wake",
+            "guesthouse-stream.shm",
+            "guesthouse-stream.wake",
+            "guesthouse-drop-space.wake",
+            "kosm-input.shm",
+            "kosm-input.wake",
+            "kosm-stream.shm",
+            "kosm-stream.wake",
+            "kosm-drop-space.wake",
+            crate::screen_size::LEFT_FILE,
+            "qmp.sock",
+            "input.sock",
+            "remote.sock",
+            "input.ring",
+            "input.wake",
+        ];
+        for name in removed {
+            if name.ends_with(".sock") {
+                drop(UnixListener::bind(run_dir.join(name)).unwrap());
+            } else {
+                fs::write(run_dir.join(name), b"leftover").unwrap();
+            }
+        }
+        let log = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
+        fs::write(&log, b"guesthouse-vmm: exited\n").unwrap();
+
+        agent.clear_up("m", 1, &run_dir, false, || {});
+
+        for name in removed {
+            assert!(!run_dir.join(name).exists(), "{name} should be removed by clear_up");
+        }
+        assert_eq!(fs::read(&log).unwrap(), b"guesthouse-vmm: exited\n");
     }
 }

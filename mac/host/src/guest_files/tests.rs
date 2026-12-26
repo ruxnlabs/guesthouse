@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for drag-and-drop guest file transfers across legacy RPC, base64 streaming,
-//! binary framing, and Kosm-Bus BAR 4 shared-memory ring transports.
+//! binary framing, and Guesthouse-Bus BAR 4 shared-memory ring transports.
 
 use super::shm::{
-    DROP_CHANNEL_WAKE_BYTE, DROP_RX_DATA_MASK, DROP_RX_DATA_OFFSET, DROP_RX_DATA_SIZE, DROP_RX_HDR_OFFSET,
-    KOSM_STREAM_SHM_SIZE, c_path,
+    BUS_STREAM_SHM_SIZE, DROP_CHANNEL_WAKE_BYTE, DROP_RX_DATA_MASK, DROP_RX_DATA_OFFSET, DROP_RX_DATA_SIZE,
+    DROP_RX_HDR_OFFSET,
 };
 use super::*;
-use crate::input_ring::{KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_IRQ_ARMED, KosmRingHdr};
+use crate::input_ring::{GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION, GH_IRQ_ARMED, GhRingHdr};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::symlink;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::fence;
 use std::thread;
@@ -316,22 +317,29 @@ fn binary_drop_sends_zero_sentinel_when_cancelled_mid_file() {
     helper.join().unwrap();
 }
 
+pub(super) fn fifo(path: &Path) -> File {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a NUL-terminated path in the test's private directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap()
+}
+
 #[test]
-fn streams_files_over_kosm_bus_shm_with_wrap_around_and_backpressure() {
+fn streams_files_over_guesthouse_bus_shm_with_wrap_around_and_backpressure() {
     let dir = scratch();
     let sock = dir.0.join("agent.sock");
-    let shm_path = dir.0.join(KOSM_STREAM_SHM_FILE);
-    let wake_path = dir.0.join(KOSM_STREAM_WAKE_FILE);
-    let space_path = dir.0.join(KOSM_DROP_SPACE_WAKE_FILE);
+    let shm_path = dir.0.join(BUS_STREAM_SHM_FILE);
+    let wake_path = dir.0.join(BUS_STREAM_WAKE_FILE);
+    let space_path = dir.0.join(BUS_DROP_SPACE_WAKE_FILE);
 
-    // Create 12 MiB kosm-stream.shm and initialize Ch 2 RX ring header at +0x35_4000.
+    // Create 12 MiB guesthouse-stream.shm and initialize Ch 2 RX ring header at +0x35_4000.
     let shm_file =
         fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&shm_path).unwrap();
-    shm_file.set_len(KOSM_STREAM_SHM_SIZE as u64).unwrap();
+    shm_file.set_len(BUS_STREAM_SHM_SIZE as u64).unwrap();
     let mapped = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            KOSM_STREAM_SHM_SIZE,
+            BUS_STREAM_SHM_SIZE,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             shm_file.as_raw_fd(),
@@ -340,27 +348,17 @@ fn streams_files_over_kosm_bus_shm_with_wrap_around_and_backpressure() {
     };
     assert_ne!(mapped, libc::MAP_FAILED);
     let base_addr = mapped as usize;
-    let hdr = unsafe { &*((base_addr + DROP_RX_HDR_OFFSET) as *const KosmRingHdr) };
-    hdr.version.store(KOSM_BUS_RING_VERSION, Ordering::Relaxed);
+    let hdr = unsafe { &*((base_addr + DROP_RX_HDR_OFFSET) as *const GhRingHdr) };
+    hdr.version.store(GH_BUS_RING_VERSION, Ordering::Relaxed);
     hdr.service_id.store(4, Ordering::Relaxed);
     hdr.data_offset.store((DROP_RX_DATA_OFFSET - DROP_RX_HDR_OFFSET) as u32, Ordering::Relaxed);
     hdr.data_size.store(DROP_RX_DATA_SIZE as u32, Ordering::Relaxed);
-    hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Relaxed);
-    hdr.magic.store(KOSM_BUS_RING_MAGIC, Ordering::Release);
+    hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Relaxed);
+    hdr.magic.store(GH_BUS_RING_MAGIC, Ordering::Release);
 
     // Create wake FIFOs (open O_RDWR so neither end blocks on open).
-    let c_wake = c_path(&wake_path).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(c_wake.as_ptr(), 0o600) }, 0);
-    let raw_wake = unsafe { libc::open(c_wake.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-    assert!(raw_wake >= 0);
-    let wake_rx = unsafe { OwnedFd::from_raw_fd(raw_wake) };
-
-    let c_space = c_path(&space_path).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(c_space.as_ptr(), 0o600) }, 0);
-    let raw_space =
-        unsafe { libc::open(c_space.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-    assert!(raw_space >= 0);
-    let space_tx = unsafe { OwnedFd::from_raw_fd(raw_space) };
+    let wake_rx = fifo(&wake_path);
+    let space_tx = fifo(&space_path);
 
     // 5.2 MiB file (> 4 MiB ring -> exercises wrap-around + full-ring backpressure) + 0-byte file.
     let big_len = DROP_RX_DATA_SIZE + 1_234_567;
@@ -384,7 +382,7 @@ fn streams_files_over_kosm_bus_shm_with_wrap_around_and_backpressure() {
         )
         .unwrap();
 
-        let hdr = unsafe { &*((base_addr + DROP_RX_HDR_OFFSET) as *const KosmRingHdr) };
+        let hdr = unsafe { &*((base_addr + DROP_RX_HDR_OFFSET) as *const GhRingHdr) };
         let ring_data = (base_addr + DROP_RX_DATA_OFFSET) as *const u8;
         let mut saw_ch2_wake = false;
 
@@ -405,7 +403,7 @@ fn streams_files_over_kosm_bus_shm_with_wrap_around_and_backpressure() {
                 let head = hdr.head.load(Ordering::Acquire);
                 let tail = hdr.tail.load(Ordering::Relaxed);
                 if head == tail {
-                    hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+                    hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Release);
                     fence(Ordering::SeqCst);
                     if hdr.head.load(Ordering::Acquire) == tail {
                         unsafe { libc::poll(&mut pfd, 1, 50) };
@@ -461,7 +459,7 @@ fn streams_files_over_kosm_bus_shm_with_wrap_around_and_backpressure() {
             assert_eq!(req["sha256"], digest);
             writeln!(stream, "{}", json!({"ok":true,"name":name})).unwrap();
         }
-        assert!(saw_ch2_wake, "must receive channel-2 wake byte on kosm-stream.wake");
+        assert!(saw_ch2_wake, "must receive channel-2 wake byte on guesthouse-stream.wake");
         assert!(reader.fill_buf().unwrap().is_empty());
     });
 
@@ -469,11 +467,11 @@ fn streams_files_over_kosm_bus_shm_with_wrap_around_and_backpressure() {
     assert_eq!(report.sent, ["big.bin", "empty.bin"]);
     assert_eq!(report.bytes, big_len as u64);
     helper.join().unwrap();
-    unsafe { libc::munmap(mapped, KOSM_STREAM_SHM_SIZE) };
+    unsafe { libc::munmap(mapped, BUS_STREAM_SHM_SIZE) };
 }
 
 #[test]
-fn falls_back_to_drop_bin_when_kosm_stream_shm_is_absent() {
+fn falls_back_to_drop_bin_when_bus_stream_shm_is_absent() {
     let dir = scratch();
     let sock = dir.0.join("agent.sock");
     let path = dir.0.join("fallback.bin");

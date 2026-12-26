@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 #[cfg(windows)]
 mod camera_link;
-#[cfg(target_os = "linux")]
+mod rings;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod usb_devices;
 
 pub(super) const CMD_RING: u64 = RAM_BASE + 0x10000;
@@ -66,6 +67,7 @@ impl Harness {
             answer_disc: None,
             usb_stick: None,
             relative_mouse,
+            gamepad: false,
         };
         let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq.clone()).unwrap();
         (Self::on(xhci.into(), mem, irq), tmp)
@@ -702,6 +704,7 @@ fn a_viewer_on_the_camera_socket_plugs_the_camera_in_and_out() {
                 answer_disc: None,
                 usb_stick: None,
                 relative_mouse: false,
+                gamepad: false,
             },
             Arc::clone(&mem),
             irq.clone(),
@@ -863,7 +866,7 @@ fn mfindex_advances_wraps_freezes_and_resets() {
     use super::{MFINDEX_MASK, XhciState};
     use std::time::{Duration, Instant};
 
-    let mut st = XhciState::new(None, None, None, false);
+    let mut st = XhciState::new(None, None, None, false, false);
     let t0 = Instant::now();
     assert_eq!(st.mfindex_at(t0), 0);
     assert_eq!(st.mfindex_at(t0 + Duration::from_micros(500)), 0);

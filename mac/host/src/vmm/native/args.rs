@@ -2,7 +2,7 @@
 //! Native `guesthouse-vmm` CLI argument builder and guest policy helpers.
 
 use crate::extra_disks::DiskController;
-use crate::launch::{self, DiskFlush, KosmBusServices, Launch, ShareWay, SharedFolder};
+use crate::launch::{self, BusServices, DiskFlush, Launch, ShareWay, SharedFolder};
 use crate::vmm::{NATIVE_CONTROL_SOCKET, NATIVE_PID_FILE};
 use serde::Serialize;
 use std::ffi::OsStr;
@@ -24,6 +24,9 @@ pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
 pub const VMM_TPM_BUILTIN_ENV: &str = "GUESTHOUSE_VMM_TPM_BUILTIN";
 /// Environment variable enabling nested virtualization on native `guesthouse-vmm` (`1` enables).
 pub const VMM_NESTED_ENV: &str = "GUESTHOUSE_VMM_NESTED";
+/// Development-only override for Apple Silicon `ACTLR_EL1.EnTSO` (`1` enables, `0` disables) so
+/// `--throwaway` Linux/Windows clones can benchmark `--tso=1` without editing `machine.json`.
+pub const VMM_TSO_ENV: &str = "GUESTHOUSE_TSO";
 /// Debug-only environment variable controlling Seatbelt confinement (`off` disables in debug builds).
 const JAIL_ENV: &str = "GUESTHOUSE_JAIL";
 /// Profil B PCI slot (`00:06.0`/`00:06.1`) used by Windows (`ruxnwddm`) on native `guesthouse-vmm`.
@@ -41,19 +44,23 @@ fn env_flag_enabled(raw: Option<&str>) -> bool {
     matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
 }
 
+fn env_flag_override(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Returns whether `GUESTHOUSE_VMM_TPM_BUILTIN` explicitly requests built-in TPM 2.0 emulation.
 pub fn tpm_builtin_from_env() -> bool {
     env_flag_enabled(dev_env(VMM_TPM_BUILTIN_ENV).as_deref())
 }
 
-/// Returns whether native `guesthouse-vmm` should attach the Kosm-Bus Profil B PCIe hub
+/// Returns whether native `guesthouse-vmm` should attach the Guesthouse-Bus PCIe hub
 /// (`00:10.1` on Linux, `00:06.1` on Windows). Enabled by default for Linux and Windows;
-/// opt-out via `GUESTHOUSE_KOSM_BUS=0` in debug builds.
-pub fn kosm_bus_for(kind: &str) -> bool {
-    kosm_bus_for_with_override(kind, dev_env(launch::KOSM_BUS_ENV).as_deref())
-}
-
-pub(crate) fn kosm_bus_for_with_override(kind: &str, env_override: Option<&str>) -> bool {
+/// opt-out via `GUESTHOUSE_BUS=0` in debug builds.
+pub fn guesthouse_bus_for(kind: &str, env_override: Option<&str>) -> bool {
     if kind != launch::LINUX && kind != launch::WINDOWS {
         return false;
     }
@@ -69,7 +76,7 @@ pub struct NativeLaunch<'a> {
     pub launch: &'a Launch,
     pub run_dir: &'a Path,
     pub fsd_bin: Option<&'a Path>,
-    pub kosm_services: KosmBusServices,
+    pub bus_services: BusServices,
 }
 
 impl<'a> NativeLaunch<'a> {
@@ -77,14 +84,32 @@ impl<'a> NativeLaunch<'a> {
         launch: &'a Launch,
         run_dir: &'a Path,
         fsd_bin: Option<&'a Path>,
-        kosm_services: KosmBusServices,
+        bus_services: BusServices,
     ) -> Self {
-        Self { launch, run_dir, fsd_bin, kosm_services }
+        Self { launch, run_dir, fsd_bin, bus_services }
     }
 
     /// Produces the CLI arguments for `guesthouse-vmm`.
     pub fn build_args(&self) -> Vec<String> {
-        command_args(self.launch, self.run_dir, self.fsd_bin, self.kosm_services)
+        command_args(self.launch, self.run_dir, self.fsd_bin, self.bus_services)
+    }
+
+    /// Produces the CLI arguments for `guesthouse-vmm` with out-of-process helper sockets and an
+    /// explicit `tpm_enabled` intent (independent of whether `launch.tpm_socket` was cleared to
+    /// suppress `swtpm` when using the built-in TPM backend).
+    pub(crate) fn build_args_with_helpers(
+        &self,
+        helpers: NativeHelperSockets<'_>,
+        tpm_enabled: bool,
+    ) -> Vec<String> {
+        command_args_with_helpers_and_tpm(
+            self.launch,
+            self.run_dir,
+            self.fsd_bin,
+            self.bus_services,
+            helpers,
+            Some(tpm_enabled),
+        )
     }
 
     /// Alias for [`Self::build_args`].
@@ -93,7 +118,7 @@ impl<'a> NativeLaunch<'a> {
     }
 }
 
-/// Optional out-of-process `guesthouse-kosm-helper` socket paths enabling strict
+/// Optional out-of-process `guesthouse-bus-helper` socket paths enabling strict
 /// `(deny default)` Seatbelt confinement for `guesthouse-vmm`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeHelperSockets<'a> {
@@ -111,6 +136,9 @@ pub(crate) struct NativeArgsEnv<'a> {
     pub acpi_env: Option<&'a str>,
     pub tpm_builtin_env: Option<&'a str>,
     pub nested_env: Option<&'a str>,
+    pub tso_env: Option<&'a str>,
+    /// Explicit VM TPM-enabled intent, overriding `launch.tpm_socket.is_some() || launch.tpm_state.is_some()`.
+    pub tpm_enabled: Option<bool>,
     pub jail_env: Option<&'a str>,
     pub helpers: NativeHelperSockets<'a>,
 }
@@ -120,9 +148,9 @@ pub fn command_args(
     launch: &Launch,
     run_dir: &Path,
     fsd_bin: Option<&Path>,
-    kosm_services: KosmBusServices,
+    bus_services: BusServices,
 ) -> Vec<String> {
-    command_args_with_helpers(launch, run_dir, fsd_bin, kosm_services, NativeHelperSockets::default())
+    command_args_with_helpers(launch, run_dir, fsd_bin, bus_services, NativeHelperSockets::default())
 }
 
 /// Builds CLI arguments for launching native `guesthouse-vmm`, wiring out-of-process helper sockets
@@ -131,26 +159,40 @@ pub fn command_args_with_helpers(
     launch: &Launch,
     run_dir: &Path,
     fsd_bin: Option<&Path>,
-    kosm_services: KosmBusServices,
+    bus_services: BusServices,
     helpers: NativeHelperSockets<'_>,
+) -> Vec<String> {
+    command_args_with_helpers_and_tpm(launch, run_dir, fsd_bin, bus_services, helpers, None)
+}
+
+fn command_args_with_helpers_and_tpm(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    bus_services: BusServices,
+    helpers: NativeHelperSockets<'_>,
+    tpm_enabled: Option<bool>,
 ) -> Vec<String> {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
     let hostmem_env = dev_env(launch::HOSTMEM_ENV);
     let acpi_env = dev_env(VMM_ACPI_ENV);
     let tpm_builtin_env = dev_env(VMM_TPM_BUILTIN_ENV);
     let nested_env = dev_env(VMM_NESTED_ENV);
+    let tso_env = dev_env(VMM_TSO_ENV);
     let jail_env = dev_env(JAIL_ENV);
     command_args_with_env(
         launch,
         run_dir,
         fsd_bin,
-        kosm_services,
+        bus_services,
         NativeArgsEnv {
             host_ram_mb,
             hostmem_env: hostmem_env.as_deref(),
             acpi_env: acpi_env.as_deref(),
             tpm_builtin_env: tpm_builtin_env.as_deref(),
             nested_env: nested_env.as_deref(),
+            tso_env: tso_env.as_deref(),
+            tpm_enabled,
             jail_env: jail_env.as_deref(),
             helpers,
         },
@@ -162,7 +204,7 @@ pub(crate) fn command_args_with_host_ram(
     launch: &Launch,
     run_dir: &Path,
     fsd_bin: Option<&Path>,
-    kosm_services: KosmBusServices,
+    bus_services: BusServices,
     host_ram_mb: u64,
     hostmem_env: Option<&str>,
 ) -> Vec<String> {
@@ -170,13 +212,15 @@ pub(crate) fn command_args_with_host_ram(
         launch,
         run_dir,
         fsd_bin,
-        kosm_services,
+        bus_services,
         NativeArgsEnv {
             host_ram_mb,
             hostmem_env,
             acpi_env: None,
             tpm_builtin_env: None,
             nested_env: None,
+            tso_env: None,
+            tpm_enabled: None,
             jail_env: None,
             helpers: NativeHelperSockets::default(),
         },
@@ -187,7 +231,7 @@ pub(crate) fn command_args_with_env(
     launch: &Launch,
     run_dir: &Path,
     fsd_bin: Option<&Path>,
-    kosm_services: KosmBusServices,
+    bus_services: BusServices,
     env: NativeArgsEnv<'_>,
 ) -> Vec<String> {
     let mut args = Vec::new();
@@ -201,7 +245,7 @@ pub(crate) fn command_args_with_env(
     let windows = launch.kind == launch::WINDOWS;
     let graphics_enabled = !launch.host_socket.as_os_str().is_empty();
 
-    let fs_share = if linux && kosm_services.fs {
+    let fs_share = if linux && bus_services.fs {
         match &launch.shared_folder {
             Some(share @ SharedFolder { way: ShareWay::VirtioFs { .. }, .. }) => Some(share),
             _ => None,
@@ -209,11 +253,14 @@ pub(crate) fn command_args_with_env(
     } else {
         None
     };
-    let kosm_fs_active = fs_share.is_some();
-    let kosm_net_active = kosm_services.net && launch.network.mode == crate::network::NetworkMode::Nat;
-    let kosm_audio_active = kosm_services.audio && launch.sound;
+    let bus_fs_active = fs_share.is_some();
+    let bus_net_active = bus_services.net && launch.network.mode == crate::network::NetworkMode::Nat;
+    let bus_audio_active = bus_services.audio && launch.sound;
 
     push("--guest", if windows { "windows" } else { "linux" }.to_owned());
+    // Windows uses ACPI (`MSFT0101` + `TPM2` CRB). Linux ARM64 uses DTB TPM TIS (`--acpi 0`)
+    // unless `GUESTHOUSE_VMM_ACPI=1` explicitly opts into ACPI testing.
+    let tpm_enabled = env.tpm_enabled.unwrap_or(launch.tpm_socket.is_some() || launch.tpm_state.is_some());
     let acpi = windows || env_flag_enabled(env.acpi_env);
     push("--acpi", bool01(acpi));
     push("--smbios", "1".to_owned());
@@ -258,7 +305,11 @@ pub(crate) fn command_args_with_env(
     let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
     push("--disk-controller", disk_controller.to_owned());
     push("--disk-serial", "win0".to_owned());
-    push("--disk-queues", launch.cores.clamp(1, 4).to_string());
+    // EDK2 NvmExpressDxe creates 2 I/O queue pairs before the guest OS negotiates NumberOfQueues.
+    let has_nvme = disk_controller == "nvme"
+        || launch.extra_disks.iter().any(|disk| disk.controller == DiskController::Nvme);
+    let min_queues = if has_nvme { 2 } else { 1 };
+    push("--disk-queues", launch.cores.clamp(min_queues, 4).to_string());
     let flush = match launch.disk_flush {
         DiskFlush::Fsync => "barrier",
         DiskFlush::Full => "full",
@@ -291,7 +342,7 @@ pub(crate) fn command_args_with_env(
     }
     if windows
         || linux
-        || !kosm_services.input
+        || !bus_services.input
         || launch.installer.is_some()
         || launch.disc.is_some()
         || launch.answer_disc.is_some()
@@ -337,9 +388,9 @@ pub(crate) fn command_args_with_env(
                 );
             }
         }
-        let mtu = if kosm_net_active && !bridged { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
+        let mtu = if bus_net_active && !bridged { launch::BUS_DEFAULT_NET_MTU } else { 1500 };
         push("--mtu", mtu.to_string());
-        // Split helper applies to NAT (Kosm-Net and virtio-net-pci) and vmnet-bridged modes.
+        // Split helper applies to NAT (Guesthouse-Net and virtio-net-pci) and vmnet-bridged modes.
         if matches!(
             launch.network.mode,
             crate::network::NetworkMode::Nat | crate::network::NetworkMode::Bridged
@@ -349,12 +400,14 @@ pub(crate) fn command_args_with_env(
         }
     }
 
+    let tso_enabled = (linux || windows) && env_flag_override(env.tso_env).unwrap_or(launch.tso);
+
     if linux {
         push("--fw-cfg", format!("{}={}", launch::SCALE_FILE, launch.scale));
         if let Some(keyboard) = launch.keyboard.as_deref().filter(|k| !k.is_empty()) {
             push("--fw-cfg", format!("{}={keyboard}", launch::KEYBOARD_FILE));
         }
-        if launch.tso {
+        if tso_enabled {
             push("--fw-cfg", format!("{}=1", launch::TSO_FILE));
         }
         if graphics_enabled {
@@ -366,7 +419,7 @@ pub(crate) fn command_args_with_env(
         }
     }
 
-    push("--tso", bool01((linux || windows) && launch.tso));
+    push("--tso", bool01(tso_enabled));
     push("--balloon", bool01(linux && launch.memory_give_back));
     if (linux && launch.nested) || env_flag_enabled(env.nested_env) {
         push("--nested", "1".to_owned());
@@ -379,9 +432,9 @@ pub(crate) fn command_args_with_env(
     push("--vmm-sock", run_dir.join(NATIVE_CONTROL_SOCKET).display().to_string());
     push("--pid-file", run_dir.join(NATIVE_PID_FILE).display().to_string());
 
-    if env_flag_enabled(env.tpm_builtin_env) {
+    if tpm_enabled && env_flag_enabled(env.tpm_builtin_env) {
         push("--tpm-builtin", "1".to_owned());
-    } else if let Some(tpm_socket) = &launch.tpm_socket {
+    } else if tpm_enabled && let Some(tpm_socket) = &launch.tpm_socket {
         let sock = if tpm_socket.parent() == Some(launch.run_dir.as_path()) {
             run_dir.join(tpm_socket.file_name().unwrap_or_else(|| OsStr::new(crate::security::TPM_SOCKET)))
         } else {
@@ -417,24 +470,24 @@ pub(crate) fn command_args_with_env(
     }
 
     let mut active_services: Vec<&'static str> = Vec::with_capacity(5);
-    if kosm_services.input {
+    if bus_services.input {
         active_services.push("input");
     }
-    if kosm_services.stream {
+    if bus_services.stream {
         active_services.push("stream");
     }
-    if kosm_fs_active {
+    if bus_fs_active {
         active_services.push("fs");
     }
-    if kosm_net_active {
+    if bus_net_active {
         active_services.push("net");
     }
-    if kosm_audio_active {
+    if bus_audio_active {
         active_services.push("audio");
     }
 
     if !active_services.is_empty() {
-        push("--kosm-bus", active_services.join("+"));
+        push("--guesthouse-bus", active_services.join("+"));
         if let Some(SharedFolder {
             path,
             read_only,
@@ -446,7 +499,7 @@ pub(crate) fn command_args_with_env(
                 push("--fs-supervisor-sock", sup_sock.display().to_string());
             } else {
                 push("--fs-path", path.display().to_string());
-                if let Some(bin) = fsd_bin.or(launch.kosm_fs_bin.as_deref()) {
+                if let Some(bin) = fsd_bin.or(launch.bus_fs_bin.as_deref()) {
                     push("--fs-bin", bin.display().to_string());
                 }
             }
@@ -457,16 +510,16 @@ pub(crate) fn command_args_with_env(
             push("--fs-quarantine", bool01(*quarantine && !*read_only));
             push("--fs-cache-ms", cache_ms.to_string());
         }
-        if kosm_net_active {
-            push("--net-queues", launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string());
+        if bus_net_active {
+            push("--net-queues", launch::BUS_DEFAULT_NET_QUEUES.to_string());
             push("--net-host-loopback", "0".to_owned());
         }
-        if kosm_audio_active {
-            push("--audio-rate", launch::KOSM_BUS_DEFAULT_AUDIO_RATE.to_string());
-            push("--audio-channels", launch::KOSM_BUS_DEFAULT_AUDIO_CHANNELS.to_string());
-            push("--audio-volume", launch::KOSM_BUS_DEFAULT_AUDIO_VOLUME.to_string());
+        if bus_audio_active {
+            push("--audio-rate", launch::BUS_DEFAULT_AUDIO_RATE.to_string());
+            push("--audio-channels", launch::BUS_DEFAULT_AUDIO_CHANNELS.to_string());
+            push("--audio-volume", launch::BUS_DEFAULT_AUDIO_VOLUME.to_string());
             push("--audio-muted", "0".to_owned());
-            // Gate microphone capture strictly on Kosm-Audio being enabled (`launch.sound`).
+            // Gate microphone capture strictly on Guesthouse-Audio being enabled (`launch.sound`).
             push("--audio-capture", "1".to_owned());
             if let Some(audio_sock) = env.helpers.audio {
                 push("--audio-helper-sock", audio_sock.display().to_string());
@@ -477,7 +530,7 @@ pub(crate) fn command_args_with_env(
     let helpers_cover_all = (launch.network.mode == crate::network::NetworkMode::None
         || env.helpers.net.is_some())
         && (fs_share.is_none() || env.helpers.fs.is_some())
-        && (!kosm_audio_active || env.helpers.audio.is_some());
+        && (!bus_audio_active || env.helpers.audio.is_some());
     let jail_off = env.jail_env.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
     if helpers_cover_all && !jail_off {
         push("--require-sandbox", "1".to_owned());

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* What the file service asks of its host beyond POSIX: macOS, or Linux under guesthouse-kosm-helper. */
+/* What the file service asks of its host beyond POSIX: macOS, or Linux under guesthouse-bus-helper. */
 #pragma once
 
 #include <dirent.h>
@@ -21,6 +21,8 @@
 
 #include <dispatch/dispatch.h>
 #include <libproc.h>
+
+#define GHFS_O_SYMLINK (O_SYMLINK | O_CLOEXEC)
 
 /* Where the kernel says this descriptor's file is now. */
 static bool fd_path(int fd, char path[PATH_MAX])
@@ -92,6 +94,7 @@ static bool service_pipes(bool expect_shm)
 #define st_mtimespec st_mtim
 #define st_ctimespec st_ctim
 #define O_EVTONLY O_PATH
+#define GHFS_O_SYMLINK (O_PATH | O_NOFOLLOW | O_CLOEXEC)
 #define MOST_ASKED 65536
 #define RENAME_EXCL RENAME_NOREPLACE
 #define renameatx_np renameat2

@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use kosm_bus_host::net::{FramePush, NetHelperFrameBridge};
+use guesthouse_bus_host::net::{FramePush, NetHelperFrameBridge};
 #[cfg(windows)]
-use kosm_bus_host::net::{NetHelperHandles, NetHelperProgram, NetHelperSetup};
+use guesthouse_bus_host::net::{NetHelperHandles, NetHelperProgram, NetHelperSetup};
 
 use super::session::{Card, Delivery, Remark, Session};
 use super::{Broken, offer};

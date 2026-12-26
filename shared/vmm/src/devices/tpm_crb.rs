@@ -10,7 +10,7 @@ mod nv;
 mod p256;
 #[cfg(windows)]
 mod process;
-mod proto;
+pub(super) mod proto;
 mod sessions;
 mod state_file;
 mod storage;
@@ -113,7 +113,7 @@ const CRB_CTRL_START_INVOKE: u32 = 1 << 0;
 /// Takes the raw response to a command.
 pub type Answer = Box<dyn FnOnce(Vec<u8>) + Send>;
 
-/// Pluggable TPM 2.0 execution backend used by [`TpmCrb`].
+/// Pluggable TPM 2.0 execution backend used by [`TpmCrb`] and [`TpmTis`](super::TpmTis).
 pub trait TpmBackend: Send + Sync {
     /// Execute one raw TPM 2.0 command buffer and return the raw TPM 2.0 response buffer.
     fn execute(&self, cmd: &[u8]) -> Vec<u8>;
@@ -137,8 +137,43 @@ pub trait TpmBackend: Send + Sync {
     fn reset(&self) -> std::io::Result<()> {
         Ok(())
     }
+    /// Maximum command/response buffer size negotiated with or supported by this backend.
+    fn max_buffer_size(&self) -> usize {
+        TPM_CRB_DATA_BUFFER_SIZE
+    }
     /// Short backend name for logs and diagnostics.
     fn backend_name(&self) -> &'static str;
+}
+
+/// A TPM as a guest has it, whichever of the two register interfaces it is behind.
+pub trait TpmDevice: MmioDevice {
+    /// Shuts down the TPM behind the registers, and says whether everything the guest changed is saved.
+    fn shutdown(&self) -> bool;
+    /// Sends `TPM2_Startup(TPM_SU_CLEAR)` when firmware does not initialize the TPM.
+    fn start_up(&self);
+}
+
+/// Sends `TPM2_Startup(TPM_SU_CLEAR)` directly to `backend`, logging on failure.
+pub(super) fn start_up_backend(backend: &dyn TpmBackend) {
+    let answer = backend.execute(&STARTUP_CLEAR);
+    // Only the code, as an answer can be long.
+    let code = answer.get(6..10);
+    if code != Some(&proto::TPM_RC_SUCCESS.to_be_bytes()[..]) {
+        eprintln!("guesthouse-vmm: {} didn't start: its answer is {code:02x?}", backend.backend_name());
+    }
+}
+
+pub(super) fn shut_down(backend: &dyn TpmBackend) -> bool {
+    backend.shutdown();
+    backend.saved()
+}
+
+/// For a reset of the machine.
+pub(super) fn restart(backend: &dyn TpmBackend) {
+    if let Err(err) = backend.reset() {
+        // The guest can boot without it: its commands fail, at least until the next reset.
+        eprintln!("guesthouse-vmm: {} reset failed: {err}", backend.backend_name());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +273,26 @@ impl CrbState {
         self.ctrl_start = 0;
     }
 
+    /// What the bytes of a register keep that a narrow write leaves out. Only what holds a value keeps any. The
+    /// others are commands, or bits that a 1 clears, and there the rest of the register must do nothing.
+    fn kept_by_narrow_write(&self, aligned_offset: u64) -> u32 {
+        match aligned_offset {
+            REG_CTRL_EXT_LO => self.ctrl_ext as u32,
+            REG_CTRL_EXT_HI => (self.ctrl_ext >> 32) as u32,
+            REG_CTRL_CANCEL => self.ctrl_cancel,
+            REG_CTRL_INT_ENABLE => self.ctrl_int_enable,
+            _ => 0,
+        }
+    }
+
+    fn write_data(&mut self, start: usize, bytes: &[u8]) {
+        if self.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
+            self.next = Next::BeingWritten;
+        }
+        let n = TPM_CRB_DATA_BUFFER_SIZE.saturating_sub(start).min(bytes.len());
+        self.data_buffer[start..start + n].copy_from_slice(&bytes[..n]);
+    }
+
     fn read_reg32(&self, aligned_offset: u64, data_buffer_ipa: u64) -> u32 {
         match aligned_offset {
             REG_LOC_STATE => self.loc_state_reg(),
@@ -307,22 +362,13 @@ impl TpmCrb {
 
     /// Gracefully shut down the attached TPM backend, and say whether everything the guest changed is saved.
     pub fn shutdown(&self) -> bool {
-        self.backend.shutdown();
-        self.backend.saved()
+        shut_down(self.backend.as_ref())
     }
 
     /// Starts the TPM as firmware does, for a machine that has none, and returns when it has. The guest must not run
     /// yet. If this fails, the guest can still try it by itself.
     pub fn start_up(&self) {
-        let answer = self.backend.execute(&STARTUP_CLEAR);
-        // Only the code, as an answer can be long.
-        let code = answer.get(6..10);
-        if code != Some(&proto::TPM_RC_SUCCESS.to_be_bytes()[..]) {
-            eprintln!(
-                "guesthouse-vmm: {} didn't start: its answer is {code:02x?}",
-                self.backend.backend_name()
-            );
-        }
+        start_up_backend(self.backend.as_ref());
     }
 
     /// Short name of the active TPM backend (`"swtpm"`, `"builtin-tpm2"` or `"TPM"`).
@@ -458,34 +504,34 @@ impl MmioDevice for TpmCrb {
             return;
         }
 
+        let bytes = value.to_le_bytes();
+        let bytes = &bytes[..n];
+
         // Fast path for data buffer (`0x080..0x1000`).
         if offset >= REG_DATA_BUFFER {
-            let mut st = self.state.lock().unwrap();
-            if st.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
-                st.next = Next::BeingWritten;
-            }
-            let start = (offset - REG_DATA_BUFFER) as usize;
-            let avail = TPM_CRB_DATA_BUFFER_SIZE.saturating_sub(start).min(n);
-            for i in 0..avail {
-                st.data_buffer[start + i] = ((value >> (i * 8)) & 0xFF) as u8;
-            }
+            self.state.lock().unwrap().write_data((offset - REG_DATA_BUFFER) as usize, bytes);
             return;
         }
 
-        // Control register writes (`0x000..0x080`): handle 1/2/4-byte and split 8-byte writes.
+        // Control register writes (`0x000..0x080`) of any width, register by register. What reaches beyond
+        // them is the start of the data buffer.
         let mut actions = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
-            if n == 8 && offset.is_multiple_of(4) {
-                actions.push(self.apply_reg32_write(&mut st, offset, value as u32));
-                if offset + 4 < REG_DATA_BUFFER {
-                    actions.push(self.apply_reg32_write(&mut st, offset + 4, (value >> 32) as u32));
+            let end = offset + n as u64;
+            let mut reg = offset & !3;
+            while reg < end.min(REG_DATA_BUFFER) {
+                let mut new = st.kept_by_narrow_write(reg).to_le_bytes();
+                for (at, byte) in (reg..).zip(&mut new) {
+                    if (offset..end).contains(&at) {
+                        *byte = bytes[(at - offset) as usize];
+                    }
                 }
-            } else {
-                let shift = ((offset & 3) * 8) as u32;
-                let mask = if n >= 4 { u32::MAX } else { (1u32 << (n * 8)) - 1 };
-                let val32 = ((value as u32) & mask).wrapping_shl(shift);
-                actions.push(self.apply_reg32_write(&mut st, offset & !3, val32));
+                actions.push(self.apply_reg32_write(&mut st, reg, u32::from_le_bytes(new)));
+                reg += 4;
+            }
+            if end > REG_DATA_BUFFER {
+                st.write_data(0, &bytes[(REG_DATA_BUFFER - offset) as usize..]);
             }
         }
         for action in actions {
@@ -498,10 +544,7 @@ impl MmioDevice for TpmCrb {
         let mut state = locked(&self.state);
         *state = CrbState::new(state.command + 1);
         drop(state);
-        if let Err(err) = self.backend.reset() {
-            // The guest can boot without it: its commands fail, at least until the next reset.
-            eprintln!("guesthouse-vmm: {} reset failed: {err}", self.backend.backend_name());
-        }
+        restart(self.backend.as_ref());
     }
 
     fn name(&self) -> &'static str {
@@ -509,8 +552,18 @@ impl MmioDevice for TpmCrb {
     }
 }
 
+impl TpmDevice for TpmCrb {
+    fn shutdown(&self) -> bool {
+        shut_down(self.backend.as_ref())
+    }
+
+    fn start_up(&self) {
+        TpmCrb::start_up(self);
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 mod tests_builtin;
 #[cfg(test)]

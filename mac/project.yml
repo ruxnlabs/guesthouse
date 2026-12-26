@@ -8,7 +8,7 @@ name: Guesthouse
 options:
   bundleIdPrefix: com.ruxn.guesthouse
   deploymentTarget:
-    macOS: "27.0"
+    macOS: "26.0"
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -85,21 +85,21 @@ targets:
           - $(SRCROOT)/build/guesthouse-vmm
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vmm
-      - name: Copy guesthouse-kosm-helper helper
+      - name: Copy guesthouse-bus-helper
         script: |
           set -eu
-          src="$SRCROOT/build/guesthouse-kosm-helper"
+          src="$SRCROOT/build/guesthouse-bus-helper"
           if [ ! -f "$src" ]; then
             echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
             exit 1
           fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$src" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-kosm-helper"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-kosm-helper"
+          cp "$src" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-bus-helper"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-bus-helper"
         inputFiles:
-          - $(SRCROOT)/build/guesthouse-kosm-helper
+          - $(SRCROOT)/build/guesthouse-bus-helper
         outputFiles:
-          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-kosm-helper
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-bus-helper
       - name: Copy guesthouse-fsd helper
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"

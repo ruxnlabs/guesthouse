@@ -250,6 +250,12 @@ void gh_screen_ui_wake_display_link(GHScreenUI *ui) {
     dispatch_async(dispatch_get_main_queue(), ^{ v.displayLink.paused = NO; });
 }
 
+void gh_screen_ui_set_vrr_rate(GHScreenUI *ui, float preferred_hz, bool adaptive) {
+    if (!ui) return;
+    GHScreenView *v = ui->view;
+    dispatch_async(dispatch_get_main_queue(), ^{ [v setVrrPreferredHz:preferred_hz adaptive:adaptive]; });
+}
+
 void gh_screen_ui_query_view_metrics(GHScreenUI *ui, double *width, double *height, int *refresh_hz, double *scale) {
     if (!ui) return;
     NSSize b = ui->view.bounds.size;
@@ -390,6 +396,14 @@ void gh_screen_presenter_set_metal_cursor(GHScreenUI *ui, bool enabled) {
     if (ui && ui->presenter) [ui->presenter setMetalCursorEnabled:enabled];
 }
 
+void gh_screen_presenter_set_metalfx(GHScreenUI *ui, bool enabled) {
+    if (ui && ui->presenter) [ui->presenter setMetalFXEnabled:enabled];
+}
+
+bool gh_screen_presenter_metalfx_active(GHScreenUI *ui) {
+    return (ui && ui->presenter) ? ([ui->presenter metalFXActive] ? true : false) : false;
+}
+
 void gh_screen_presenter_set_cursor_glyph(
     GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
     const uint8_t *bgra, size_t len)
@@ -402,6 +416,12 @@ void gh_screen_presenter_set_cursor_glyph(
 void gh_screen_presenter_set_cursor_state(GHScreenUI *ui, int32_t x, int32_t y, bool shown) {
     if (ui && ui->presenter) {
         [ui->presenter updateCursorPositionX:x y:y shown:shown];
+    }
+}
+
+void gh_screen_presenter_set_vrr_min_duration(GHScreenUI *ui, double min_duration_secs) {
+    if (ui && ui->presenter) {
+        [ui->presenter setVrrMinDuration:min_duration_secs];
     }
 }
 

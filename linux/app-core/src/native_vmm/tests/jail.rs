@@ -21,7 +21,7 @@ fn without_signal_scoping_the_optional_fs_service_does_not_cost_the_guest_its_ja
         assert_eq!(native.helpers.iter().any(|h| h.kind == NativeHelperKind::Fs), abi >= 6);
         assert_eq!(flag_value(&native.args, "--fs-supervisor-sock").is_some(), abi >= 6);
         assert_eq!(flag_value(&native.args, "--fs-path"), None);
-        let services = flag_value(&native.args, "--kosm-bus").unwrap();
+        let services = flag_value(&native.args, "--guesthouse-bus").unwrap();
         assert_eq!(services.split('+').any(|s| s == "fs"), abi >= 6);
     }
 }

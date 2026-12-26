@@ -140,7 +140,7 @@ pub(super) fn build_bridge_helper(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{fake_binaries, flag_value, flag_values};
-    use super::super::{KOSM_NET_PID_FILE, NativeVmmLaunchPlan};
+    use super::super::{BUS_NET_PID_FILE, NativeVmmLaunchPlan};
     use super::*;
     use crate::machine::{Kind, Machine};
     use crate::network::{Forward, GUEST_AGENT_PORT, Protocol};
@@ -201,7 +201,7 @@ mod tests {
 
         // The app knows the process that has the agent's port by this socket and note.
         assert_eq!(link.socket, plan.run_folder.join(NET_HELPER_SOCKET));
-        assert_eq!(link.kind.pid_file_name(), KOSM_NET_PID_FILE);
+        assert_eq!(link.kind.pid_file_name(), BUS_NET_PID_FILE);
         assert_ne!(bridge.socket, link.socket);
         assert_ne!(bridge.log_file, link.log_file);
         assert_ne!(bridge.kind.pid_file_name(), link.kind.pid_file_name());

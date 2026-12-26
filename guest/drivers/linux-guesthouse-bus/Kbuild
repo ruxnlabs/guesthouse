@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+
+obj-m := guesthouse_bus.o guesthouse_stream.o guesthouse_audio.o guesthouse_fs.o
+# The guest's package builds the four above (linux-pvg/package/dkms/dkms.conf). With guesthouse_input
+# loaded the Mac sends keys and the pointer over the bus and no longer over USB.
+ifneq ($(GUESTHOUSE_BUS_PACKAGED),1)
+ifneq ($(KOSM_BUS_PACKAGED),1)
+obj-m += guesthouse_input.o guesthouse_net.o
+endif
+endif
+
+guesthouse_bus-y := guesthouse_bus_core.o
+
+ccflags-y += -I$(src) -Wall -Wextra -Wno-unused-parameter

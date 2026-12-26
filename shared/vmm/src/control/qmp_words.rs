@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::held::{Held, InputTarget};
 use super::input::{
-    KOSM_BTN_EXTRA, KOSM_BTN_LEFT, KOSM_BTN_MIDDLE, KOSM_BTN_RIGHT, KOSM_BTN_SIDE, MAX_EVDEV_KEY,
+    GH_BTN_EXTRA, GH_BTN_LEFT, GH_BTN_MIDDLE, GH_BTN_RIGHT, GH_BTN_SIDE, MAX_EVDEV_KEY,
     MAX_INPUT_EVENTS_PER_RPC, qcode_to_evdev,
 };
 use crate::traits::VmmInputEvent;
@@ -365,11 +365,11 @@ fn event_of(event: &Value) -> Result<Option<VmmInputEvent>, &'static str> {
             let down = down()?;
             let turned = |axis, value| down.then_some(VmmInputEvent::Wheel { axis, value });
             let code = match data["button"].as_str() {
-                Some("left") => KOSM_BTN_LEFT,
-                Some("middle") => KOSM_BTN_MIDDLE,
-                Some("right") => KOSM_BTN_RIGHT,
-                Some("side") => KOSM_BTN_SIDE,
-                Some("extra") => KOSM_BTN_EXTRA,
+                Some("left") => GH_BTN_LEFT,
+                Some("middle") => GH_BTN_MIDDLE,
+                Some("right") => GH_BTN_RIGHT,
+                Some("side") => GH_BTN_SIDE,
+                Some("extra") => GH_BTN_EXTRA,
                 Some("wheel-up") => return Ok(turned(0, 1)),
                 Some("wheel-down") => return Ok(turned(0, -1)),
                 Some("wheel-right") => return Ok(turned(1, 1)),

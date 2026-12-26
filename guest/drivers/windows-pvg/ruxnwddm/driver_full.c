@@ -80,9 +80,7 @@ static NTSTATUS create_process(PVOID adapter, DXGKARG_CREATEPROCESS *args)
 
 static NTSTATUS destroy_process(PVOID adapter, HANDLE process)
 {
-	UNREFERENCED_PARAMETER(adapter);
-	UNREFERENCED_PARAMETER(process);
-	return STATUS_SUCCESS;
+	return ruxnwddm_destroy_process(adapter, process);
 }
 
 // The page tables are bookkeeping (caps.c): a context's root is noted by
@@ -194,11 +192,11 @@ static NTSTATUS query_current_fence(const HANDLE adapter, DXGKARG_QUERYCURRENTFE
 	return ruxnwddm_query_current_fence(adapter, args);
 }
 
-// Nothing is ever stuck, so recovery has nothing to reset.
+// Wake any Kosmodrom waiters and schedule reap on TDR timeout recovery.
 static NTSTATUS reset_from_timeout(const HANDLE adapter)
 {
 	ruxnwddm_record_count(L"ResetFromTimeout");
-	UNREFERENCED_PARAMETER(adapter);
+	kosm_wake_stuck_contexts(adapter);
 	return STATUS_SUCCESS;
 }
 
@@ -363,21 +361,103 @@ static NTSTATUS set_target_analog_copy_protection(const HANDLE adapter,
 	return STATUS_SUCCESS;
 }
 
+// WDK exposes DXGK_CONNECTION_STATUS / DXGK_DISPLAYDETECTCONTROLTYPE names only to C++.
+#define RUXN_CONN_MONITOR_DISCONNECTED	8u
+#define RUXN_CONN_MONITOR_CONNECTED	10u
+#define RUXN_DDCT_POLLONE		1u
+#define RUXN_DDCT_POLLALL		2u
+#define RUXN_DDCT_ENABLEHPD		3u
+#define RUXN_DDCT_DISABLEHPD		4u
+
+void ruxnwddm_queue_connection_change(RUXNWDDM_ADAPTER *a, UCHAR status, BOOLEAN indicate)
+{
+	KIRQL irql;
+	BOOLEAN queued = FALSE;
+
+	KeAcquireSpinLock(&a->mode_lock, &irql);
+	if ((UCHAR)(a->conn_tail - a->conn_head) < RTL_NUMBER_OF(a->conn_queue)) {
+		a->conn_queue[a->conn_tail & (RTL_NUMBER_OF(a->conn_queue) - 1u)] = status;
+		a->conn_tail++;
+		a->conn_reported = status;
+		queued = TRUE;
+	}
+	KeReleaseSpinLock(&a->mode_lock, irql);
+	if (queued && indicate && a->dxgk.DxgkCbIndicateConnectorChange)
+		a->dxgk.DxgkCbIndicateConnectorChange(a->dxgk.DeviceHandle);
+}
+
 static NTSTATUS display_detect_control(const HANDLE adapter,
 					  const DXGKARG_DISPLAYDETECTCONTROL *args)
 {
-	UNREFERENCED_PARAMETER(adapter);
-	UNREFERENCED_PARAMETER(args);
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)adapter;
+	UCHAR cur;
+	KIRQL irql;
+	BOOLEAN need_queue = FALSE;
+
 	ruxnwddm_record_count(L"DisplayDetectControl");
-	return STATUS_SUCCESS;
+	if (!args)
+		return STATUS_INVALID_PARAMETER;
+	switch (args->Type) {
+	case RUXN_DDCT_POLLONE:
+		if (args->TargetId != RUXNWDDM_TARGET_ID)
+			return STATUS_INVALID_PARAMETER;
+		/* fall through */
+	case RUXN_DDCT_POLLALL:
+		cur = (a->started && InterlockedCompareExchange(&a->hotplug_connected, 0, 0) != 0)
+			? (UCHAR)RUXN_CONN_MONITOR_CONNECTED
+			: (UCHAR)RUXN_CONN_MONITOR_DISCONNECTED;
+		KeAcquireSpinLock(&a->mode_lock, &irql);
+		need_queue = (a->conn_reported != cur);
+		KeReleaseSpinLock(&a->mode_lock, irql);
+		if (need_queue)
+			ruxnwddm_queue_connection_change(a, cur, TRUE);
+		return STATUS_SUCCESS;
+	case RUXN_DDCT_ENABLEHPD:
+		a->hpd_enabled = TRUE;
+		cur = (a->started && InterlockedCompareExchange(&a->hotplug_connected, 0, 0) != 0)
+			? (UCHAR)RUXN_CONN_MONITOR_CONNECTED
+			: (UCHAR)RUXN_CONN_MONITOR_DISCONNECTED;
+		KeAcquireSpinLock(&a->mode_lock, &irql);
+		need_queue = (a->conn_reported != cur);
+		KeReleaseSpinLock(&a->mode_lock, irql);
+		if (need_queue)
+			ruxnwddm_queue_connection_change(a, cur, TRUE);
+		return STATUS_SUCCESS;
+	case RUXN_DDCT_DISABLEHPD:
+		a->hpd_enabled = FALSE;
+		return STATUS_SUCCESS;
+	default:
+		return STATUS_INVALID_PARAMETER;
+	}
 }
 
 static NTSTATUS query_connection_change(const HANDLE adapter,
 					   DXGKARG_QUERYCONNECTIONCHANGE *args)
 {
-	UNREFERENCED_PARAMETER(adapter);
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)adapter;
+	UCHAR status = 0;
+	ULONGLONG change_id = 0;
+	KIRQL irql;
+
 	ruxnwddm_record_count(L"QueryConnectionChange");
+	if (!args)
+		return STATUS_INVALID_PARAMETER;
 	RtlZeroMemory(&args->ConnectionChange, sizeof(args->ConnectionChange));
+	KeAcquireSpinLock(&a->mode_lock, &irql);
+	if (a->conn_head != a->conn_tail) {
+		status = a->conn_queue[a->conn_head & (RTL_NUMBER_OF(a->conn_queue) - 1u)];
+		a->conn_head++;
+		change_id = ++a->link_change_id;
+	}
+	KeReleaseSpinLock(&a->mode_lock, irql);
+	if (!status)
+		return STATUS_SUCCESS;
+	args->ConnectionChange.ConnectionChangeId = change_id;
+	args->ConnectionChange.TargetId = RUXNWDDM_TARGET_ID;
+	args->ConnectionChange.ConnectionStatus = status;
+	if (status == RUXN_CONN_MONITOR_CONNECTED)
+		args->ConnectionChange.MonitorConnect.LinkTargetType = D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+	ruxnwddm_record_ulong(L"LastConnStatus", status);
 	return STATUS_SUCCESS;
 }
 
@@ -446,19 +526,55 @@ static NTSTATUS primary_plane_caps(const HANDLE adapter, DXGKARG_GETMULTIPLANEOV
 	return STATUS_SUCCESS;
 }
 
+// Mandatory companion to MPO3 caps: report 1:1 unscaled post-composition.
+static NTSTATUS post_composition_caps(const HANDLE adapter, DXGKARG_GETPOSTCOMPOSITIONCAPS *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID)
+		return STATUS_INVALID_PARAMETER;
+	args->MaxStretchFactor = 1.0f;
+	args->MaxShrinkFactor = 1.0f;
+	return STATUS_SUCCESS;
+}
+
+// WDDM 2.4+ diagnostic reporting DDIs: advertise no custom diagnostic types.
+static NTSTATUS query_diagnostic_types(IN_CONST_PVOID context,
+				       INOUT_PDXGKARG_QUERYDIAGNOSTICTYPESSUPPORT args)
+{
+	UNREFERENCED_PARAMETER(context);
+	if (!args)
+		return STATUS_INVALID_PARAMETER;
+	args->NoninvasiveTypes.Value = 0;
+	args->InvasiveTypes.Value = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS control_diagnostic_reporting(IN_CONST_PVOID context,
+					     IN_PDXGKARG_CONTROLDIAGNOSTICREPORTING args)
+{
+	UNREFERENCED_PARAMETER(context);
+	UNREFERENCED_PARAMETER(args);
+	return STATUS_SUCCESS;
+}
+
 BOOLEAN ruxnwddm_hdr_timings;
 
 void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 {
-	ruxnwddm_hdr_timings = ruxnwddm_record_read(L"KosmHdrTimings") == 1;
+	ruxnwddm_hdr_timings = ruxnwddm_record_read_default(L"KosmHdrTimings", 1) != 0;
 	init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_2;
 	if (ruxnwddm_hdr_timings) {
 		init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_5;
 		init->DxgkDdiSetTargetAdjustedColorimetry2 = set_target_adjusted_colorimetry2;
 		init->DxgkDdiGetMultiPlaneOverlayCaps = primary_plane_caps;
+		init->DxgkDdiGetPostCompositionCaps = post_composition_caps;
 		init->DxgkDdiCheckMultiPlaneOverlaySupport3 = ruxnwddm_check_primary_plane;
 		init->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = ruxnwddm_set_mpo_primary;
 		init->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = disable_overlay_planes;
+		init->DxgkDdiQueryDiagnosticTypesSupport = query_diagnostic_types;
+		init->DxgkDdiControlDiagnosticReporting = control_diagnostic_reporting;
+	} else {
+		init->DxgkDdiSetTargetAdjustedColorimetry = set_target_adjusted_colorimetry;
 	}
 	init->DxgkDdiCreateDevice = create_device;
 	init->DxgkDdiDestroyDevice = destroy_device;
@@ -502,9 +618,6 @@ void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 	init->DxgkDdiSetTargetGamma = set_target_gamma;
 	init->DxgkDdiSetTargetContentType = set_target_content_type;
 	init->DxgkDdiSetTargetAnalogCopyProtection = set_target_analog_copy_protection;
-	init->DxgkDdiSetTargetAdjustedColorimetry = set_target_adjusted_colorimetry;
-	if (!ruxnwddm_hdr_timings) {
-		init->DxgkDdiDisplayDetectControl = display_detect_control;
-		init->DxgkDdiQueryConnectionChange = query_connection_change;
-	}
+	init->DxgkDdiDisplayDetectControl = display_detect_control;
+	init->DxgkDdiQueryConnectionChange = query_connection_change;
 }

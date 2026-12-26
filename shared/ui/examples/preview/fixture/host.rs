@@ -33,7 +33,7 @@ fn mac(model: &mut AppModel) {
         machines_folder: "~/Library/Application Support/Guesthouse/Machines".to_owned(),
         vmm_status: "ready".to_owned(),
         agent_route: "running".to_owned(),
-        guesthouse_vm_path: Some("/Applications/Guesthouse.app/Contents/MacOS/guesthouse-vm".to_owned()),
+        guesthouse_vm_path: Some("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vm".to_owned()),
         ..MacSettingsVm::default()
     });
 }

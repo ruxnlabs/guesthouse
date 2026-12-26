@@ -3,12 +3,12 @@
 
 use super::{
     BOOTSTRAP_NOT_PRIVILEGED, Outside, assert_posix_spawn_eperm, denied, folder, look_up, look_up_status,
-    refused,
+    read_all, receive_files, refused, send_files,
 };
 use guesthouse_jail::macos::plans;
 use guesthouse_jail::macos::{self, Otherwise, resolve};
 use std::env;
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
@@ -20,11 +20,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) const SWTPM_STAGE_VAR: &str = "JAIL_TEST_SWTPM_STAGE";
+pub(super) const FS_SUP_STAGE_VAR: &str = "JAIL_TEST_FS_SUP_STAGE";
+const FS_SUP_TOUCH_VAR: &str = "JAIL_TEST_FS_SUP_TOUCH";
 const SWTPM_BIN_VAR: &str = "JAIL_TEST_SWTPM_BIN";
 const SWTPM_STATE_VAR: &str = "JAIL_TEST_SWTPM_STATE";
 const SWTPM_SOCK_VAR: &str = "JAIL_TEST_SWTPM_SOCK";
@@ -146,6 +149,21 @@ fn raw_sendto_v4(fd: &OwnedFd, payload: &[u8], addr: SocketAddrV4) -> io::Result
     if rc >= 0 { Ok(rc as usize) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Returns the Darwin kernel major version (e.g. `24` on macOS 15, `25` on macOS 26, `27` on macOS 27).
+fn darwin_major() -> u32 {
+    // SAFETY: `utsname` is a plain C struct initialized by `uname(3)`.
+    let mut uts: libc::utsname = unsafe { mem::zeroed() };
+    if unsafe { libc::uname(&raw mut uts) } != 0 {
+        return 0;
+    }
+    let bytes: Vec<u8> = uts.release.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
 /// The out-of-process NAT helper plan (strict default: `allow_loopback = false`,
 /// `allow_loopback_dns = false`): allows `/etc/resolv.conf`, pre-bound `hostfwd` `accept()` /
 /// `recvfrom()`, outbound non-local datagram `connect()`, `getifaddrs()`, explicitly listed
@@ -184,6 +202,7 @@ pub(super) fn net_helper_boundaries() {
     let udp_lo_target = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     let udp_any_target = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
 
+    let darwin_major = darwin_major();
     let plan = plans::net_helper_with_policy(&[own_sock.as_path()], &[guestfwd_sock.as_path()], false, false)
         .unwrap();
     let applied = macos::apply(&plan).unwrap();
@@ -219,8 +238,16 @@ pub(super) fn net_helper_boundaries() {
     raw_connect_v4(&dgram_v4, SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 53))
         .expect("outbound UDP connect to 192.0.2.1:53 must succeed inside net_helper Seatbelt");
     let dgram_v6 = raw_socket(libc::AF_INET6, libc::SOCK_DGRAM).expect("socket AF_INET6 SOCK_DGRAM");
-    raw_connect_v6(&dgram_v6, SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 53, 0, 0))
-        .expect("outbound UDP connect to [2001:db8::1]:53 must succeed inside net_helper Seatbelt");
+    match raw_connect_v6(
+        &dgram_v6,
+        SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 53, 0, 0),
+    ) {
+        Ok(()) => {}
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EHOSTUNREACH | libc::ENETUNREACH)) => {}
+        Err(err) => {
+            panic!("outbound UDP connect to [2001:db8::1]:53 must pass net_helper Seatbelt: {err:?}");
+        }
+    }
 
     // Negative probes: binding new TCP/UDP sockets.
     assert!(refused(TcpListener::bind(("127.0.0.1", 0))), "binding new TCP 127.0.0.1:0");
@@ -247,13 +274,19 @@ pub(super) fn net_helper_boundaries() {
         ))),
         "connecting to [::]:<port>"
     );
-    let mapped_lo =
-        SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), lo_v4.local_addr().unwrap().port(), 0, 0);
-    let mapped_sock = raw_socket(libc::AF_INET6, libc::SOCK_STREAM).expect("socket AF_INET6 SOCK_STREAM");
-    assert!(
-        refused(raw_connect_v6(&mapped_sock, mapped_lo)),
-        "connecting to [::ffff:127.0.0.1]:<port> must fail with EPERM"
-    );
+    // macOS 15 (Darwin 24) Sandbox.kext does not classify IPv4-mapped IPv6
+    // `[::ffff:127.0.0.1]` as `(remote ip6 "localhost:*")` (enforced in macOS 26+/Darwin 25+;
+    // `egress.rs` also blocks `to_canonical().is_loopback()` in userspace on all versions).
+    if darwin_major >= 25 {
+        let mapped_lo =
+            SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), lo_v4.local_addr().unwrap().port(), 0, 0);
+        let mapped_sock = raw_socket(libc::AF_INET6, libc::SOCK_STREAM).expect("socket AF_INET6 SOCK_STREAM");
+        let mapped_res = raw_connect_v6(&mapped_sock, mapped_lo);
+        assert!(
+            matches!(&mapped_res, Err(err) if err.kind() == ErrorKind::PermissionDenied),
+            "connecting to [::ffff:127.0.0.1]:<port> must fail with EPERM, got {mapped_res:?}"
+        );
+    }
     if let Some(ref listener) = live_v4_listener {
         let addr = listener.local_addr().unwrap();
         assert!(
@@ -791,3 +824,26 @@ pub(super) fn swtpm_boundaries() {
         assert!(st.success(), "jailed real swtpm exited with {st}");
     }
 }
+
+#[repr(C)]
+struct MsghdrX {
+    msg_name: *mut c_void,
+    msg_namelen: libc::socklen_t,
+    msg_iov: *mut libc::iovec,
+    msg_iovlen: libc::c_int,
+    msg_control: *mut c_void,
+    msg_controllen: libc::socklen_t,
+    msg_flags: libc::c_int,
+    msg_datalen: usize,
+}
+
+unsafe extern "C" {
+    fn sendmsg_x(s: libc::c_int, msgp: *const MsghdrX, cnt: libc::c_uint, flags: libc::c_int) -> isize;
+    fn recvmsg_x(s: libc::c_int, msgp: *mut MsghdrX, cnt: libc::c_uint, flags: libc::c_int) -> isize;
+}
+
+#[path = "macos_helpers_extra.rs"]
+mod extra;
+pub(super) use extra::{
+    fs_supervisor_boundaries, net_helper_bridged_boundaries, run_fs_sup_stage, usb_helper_boundaries,
+};

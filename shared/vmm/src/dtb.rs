@@ -9,8 +9,10 @@ use crate::layout::{
     GICM_SIZE, GICR_BASE, GICR_SIZE, INTID_GED, INTID_GIC_MAINT, INTID_PCIE_INTA, INTID_PL011, INTID_PL031,
     INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, IpaLayout, MSI_INTID_BASE,
     MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
-    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
+    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, TPM_TIS_BASE, TPM_TIS_SIZE,
+    intid_to_dt_ppi, intid_to_dt_spi,
 };
+use crate::psci::mpidr_for_vcpu;
 
 /// Standard FDT magic number (`0xd00dfeed`).
 pub const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -55,6 +57,12 @@ pub struct DtbConfig {
     pub ipa_layout: IpaLayout,
     /// Whether guest vCPUs boot at EL2 (nested virtualization): uses SMC PSCI and advertises GIC maintenance PPI.
     pub el2: bool,
+    /// Optional host-reported GICv3 maintenance PPI INTID (defaults to [`INTID_GIC_MAINT`]).
+    pub gic_maint_intid: Option<u32>,
+    /// Optional host-reported Non-Secure EL2 physical timer PPI INTID (defaults to [`INTID_TIMER_NS_EL2`]).
+    pub el2_timer_intid: Option<u32>,
+    /// Whether there is a TPM 2.0 TIS at [`TPM_TIS_BASE`]. Linux knows no CRB from a device tree.
+    pub tpm_enabled: bool,
 }
 
 /// Low-level FDT v17 binary encoder.
@@ -267,11 +275,12 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_u32("#address-cells", 1);
     fdt.prop_u32("#size-cells", 0);
     for i in 0..cfg.num_vcpus {
-        fdt.begin_node(&format!("cpu@{i}"));
+        let mpidr = mpidr_for_vcpu(i);
+        fdt.begin_node(&format!("cpu@{mpidr:x}"));
         fdt.prop_string("device_type", "cpu");
         fdt.prop_string("compatible", "arm,arm-v8");
         fdt.prop_string("enable-method", "psci");
-        fdt.prop_u32("reg", i);
+        fdt.prop_u32("reg", mpidr as u32);
         fdt.end_node();
     }
     fdt.end_node();
@@ -302,9 +311,10 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_empty("interrupt-controller");
     fdt.prop_reg_pairs(&[(GICD_BASE, GICD_SIZE), (GICR_BASE, GICR_SIZE)]);
     if cfg.el2 {
+        let maint_intid = cfg.gic_maint_intid.filter(|&id| (16..32).contains(&id)).unwrap_or(INTID_GIC_MAINT);
         fdt.prop_cells(
             "interrupts",
-            &[GIC_FDT_IRQ_TYPE_PPI, intid_to_dt_ppi(INTID_GIC_MAINT), GIC_FDT_IRQ_FLAGS_LEVEL_HI],
+            &[GIC_FDT_IRQ_TYPE_PPI, intid_to_dt_ppi(maint_intid), GIC_FDT_IRQ_FLAGS_LEVEL_HI],
         );
     }
     fdt.prop_u32("phandle", PHANDLE_GIC);
@@ -324,6 +334,8 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.begin_node("timer");
     fdt.prop_string("compatible", "arm,armv8-timer");
     fdt.prop_empty("always-on");
+    let el2_timer_intid =
+        cfg.el2_timer_intid.filter(|&id| (16..32).contains(&id)).unwrap_or(INTID_TIMER_NS_EL2);
     fdt.prop_cells(
         "interrupts",
         &[
@@ -337,7 +349,7 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
             intid_to_dt_ppi(INTID_TIMER_VIRT),
             GIC_FDT_IRQ_FLAGS_LEVEL_HI,
             GIC_FDT_IRQ_TYPE_PPI,
-            intid_to_dt_ppi(INTID_TIMER_NS_EL2),
+            intid_to_dt_ppi(el2_timer_intid),
             GIC_FDT_IRQ_FLAGS_LEVEL_HI,
         ],
     );
@@ -407,6 +419,14 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_u32("bank-width", 4);
     fdt.prop_reg_pairs(&[(PFLASH0_BASE, PFLASH0_SIZE), (PFLASH1_BASE, PFLASH1_SIZE)]);
     fdt.end_node();
+
+    // `/tpm@90a0000`, without an interrupt: the guest polls.
+    if cfg.tpm_enabled {
+        fdt.begin_node(&format!("tpm@{TPM_TIS_BASE:x}"));
+        fdt.prop_string("compatible", "tcg,tpm-tis-mmio");
+        fdt.prop_reg_pairs(&[(TPM_TIS_BASE, TPM_TIS_SIZE)]);
+        fdt.end_node();
+    }
 
     let ecam_base = cfg.ipa_layout.pcie_ecam_base;
     let ecam_size = cfg.ipa_layout.pcie_ecam_size;
@@ -590,6 +610,9 @@ mod tests {
             kaslr_seed: Some(0x0123_4567_89ab_cdef),
             ipa_layout: IpaLayout::IPA40,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
 
@@ -660,6 +683,57 @@ mod tests {
     }
 
     #[test]
+    fn cpu_nodes_are_named_in_hex_after_their_clustered_mpidr() {
+        for num_vcpus in [12, 20, 32] {
+            let blob = build_guest_dtb(&DtbConfig {
+                num_vcpus,
+                ram_size: 4 * 1024 * 1024 * 1024,
+                bootargs: None,
+                kaslr_seed: None,
+                ipa_layout: IpaLayout::IPA40,
+                el2: false,
+                gic_maint_intid: None,
+                el2_timer_intid: None,
+                tpm_enabled: false,
+            })
+            .unwrap();
+            let fdt = ParsedFdt::parse(&blob);
+            let expected = (0u32..16).chain(0x100..0x110).take(num_vcpus as usize);
+            for mpidr in expected {
+                assert_eq!(fdt.prop_u32(&format!("/cpus/cpu@{mpidr:x}"), "reg"), mpidr);
+            }
+            let nodes = fdt.nodes.keys().filter(|path| path.starts_with("/cpus/cpu@")).count();
+            assert_eq!(nodes, num_vcpus as usize);
+            assert!(fdt.nodes.contains_key("/cpus/cpu@a") && !fdt.nodes.contains_key("/cpus/cpu@10"));
+        }
+    }
+
+    #[test]
+    fn a_tpm_is_in_the_tree_only_if_the_machine_has_one() {
+        for tpm_enabled in [false, true] {
+            let blob = build_guest_dtb(&DtbConfig {
+                num_vcpus: 1,
+                ram_size: 1024 * 1024 * 1024,
+                bootargs: None,
+                kaslr_seed: None,
+                ipa_layout: IpaLayout::IPA40,
+                el2: false,
+                gic_maint_intid: None,
+                el2_timer_intid: None,
+                tpm_enabled,
+            })
+            .unwrap();
+            let fdt = ParsedFdt::parse(&blob);
+            assert_eq!(fdt.nodes.contains_key("/tpm@90a0000"), tpm_enabled);
+            if tpm_enabled {
+                assert_eq!(fdt.prop_str("/tpm@90a0000", "compatible"), "tcg,tpm-tis-mmio");
+                assert_eq!(fdt.prop_cells("/tpm@90a0000", "reg"), [0, 0x090a_0000, 0, 0x5000]);
+                assert!(!fdt.nodes["/tpm@90a0000"].contains_key("interrupts"));
+            }
+        }
+    }
+
+    #[test]
     fn guest_dtb_encodes_36bit_pcie_windows() {
         let blob = build_guest_dtb(&DtbConfig {
             num_vcpus: 4,
@@ -668,6 +742,9 @@ mod tests {
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA36,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
         let fdt = ParsedFdt::parse(&blob);
@@ -685,6 +762,9 @@ mod tests {
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA40,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
         let el1_fdt = ParsedFdt::parse(&el1_blob);
@@ -698,11 +778,52 @@ mod tests {
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA40,
             el2: true,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
         let el2_fdt = ParsedFdt::parse(&el2_blob);
         assert_eq!(el2_fdt.prop_str("/psci", "method"), "smc");
         assert_eq!(el2_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 9, 4]);
         assert_eq!(el2_fdt.prop_cells("/timer", "interrupts"), vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
+
+        let custom_blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 2,
+            ram_size: 2 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA40,
+            el2: true,
+            gic_maint_intid: Some(24),
+            el2_timer_intid: Some(28),
+            tpm_enabled: false,
+        })
+        .unwrap();
+        let custom_fdt = ParsedFdt::parse(&custom_blob);
+        assert_eq!(custom_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 8, 4]);
+        assert_eq!(
+            custom_fdt.prop_cells("/timer", "interrupts"),
+            vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 12, 4]
+        );
+
+        let fallback_blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 2,
+            ram_size: 2 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA40,
+            el2: true,
+            gic_maint_intid: Some(5),
+            el2_timer_intid: Some(99),
+            tpm_enabled: false,
+        })
+        .unwrap();
+        let fallback_fdt = ParsedFdt::parse(&fallback_blob);
+        assert_eq!(fallback_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 9, 4]);
+        assert_eq!(
+            fallback_fdt.prop_cells("/timer", "interrupts"),
+            vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]
+        );
     }
 }

@@ -14,6 +14,7 @@ pub mod agent_left;
 pub mod agent_log;
 pub mod app_windows;
 pub mod auto_snapshot;
+pub mod backup;
 pub mod carry;
 pub mod cli;
 pub mod clipboard;
@@ -24,12 +25,15 @@ pub mod driver_update_ffi;
 pub mod driver_version;
 pub mod duplicate;
 pub mod extra_disks;
+mod file_lock;
+pub mod gamepad;
 pub mod guest_channel;
 pub mod guest_files;
 pub mod guest_manage;
 pub mod idle;
 pub mod input;
 pub mod input_ring;
+pub mod input_settings;
 pub mod install;
 pub mod keyboard_layout;
 pub mod keys;
@@ -37,6 +41,7 @@ pub mod lab;
 pub mod launch;
 pub mod lean;
 pub mod link;
+pub mod local_dns;
 pub mod machines_ffi;
 pub mod network;
 pub mod phase3_ffi;
@@ -47,6 +52,7 @@ pub mod playback;
 pub mod probe;
 pub mod process;
 pub mod protocol;
+pub mod recipes;
 pub mod remote;
 pub mod report;
 pub mod report_ffi;
@@ -72,6 +78,8 @@ pub mod tools;
 pub mod updates;
 pub mod usb;
 mod usb_capture;
+pub mod usb_disk;
+pub mod usb_rules;
 pub mod vmm;
 mod watch;
 
@@ -138,16 +146,16 @@ pub unsafe extern "C" fn guesthouse_string_free(text: *mut c_char) {
     }
 }
 
-/// A machine's input: what the guest has been told is held, and the binary ring / QMP socket it
-/// goes to. Opaque to C. Each call sends at most one command and never waits on QEMU.
+/// A machine's input: what the guest has been told is held, and the binary ring / VMM control
+/// socket it goes to. Opaque to C. Each call sends at most one batch and never waits on the VMM.
 pub struct GuesthouseInput {
     input: Input,
     link: Link,
 }
 
-/// Starts sending input to the QMP socket at `path` (or sibling `input.ring` when available).
-/// Returns null when `path` is null or not UTF-8. The socket need not exist yet: it is tried every
-/// second.
+/// Starts sending input to the VMM control socket at `path` (preferring sibling `guesthouse-input.shm`
+/// when armed). Returns null when `path` is null or not UTF-8. The socket need not exist yet: it
+/// is retried in the background.
 ///
 /// # Safety
 /// `path` is null or points to a nul-terminated string.

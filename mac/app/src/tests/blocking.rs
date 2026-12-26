@@ -287,7 +287,7 @@ fn a_snapshot_and_an_export_mark_the_machine_until_they_are_done() {
     assert!(bundle.exists() && rig.toast().0.starts_with("Exported to"), "{:?}", rig.toast());
 }
 
-// USB: `system_profiler` and QMP.
+// USB: `system_profiler` and VMM control.
 
 fn devices(rig: &Rig) -> guesthouse_ui::areas::devices::DevicesArea {
     let model = rig.app.build_model();
@@ -347,7 +347,7 @@ fn stand_in_vmm(support: &Path, calls: usize) -> (Arc<Mutex<Vec<String>>>, std::
 }
 
 #[test]
-fn usb_attach_and_detach_ask_qemu_off_the_loop() {
+fn usb_attach_and_detach_ask_vmm_off_the_loop() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "vm", "Work", "windows");
     let mut rig = Rig::new(tmp.path());
@@ -428,8 +428,8 @@ fn use_an_existing_disk_creates_off_the_loop_and_the_sheet_waits() {
 
     rig.finish();
     assert!(!rig.app.areas.new_machine.creating);
-    // The sheet takes the firmware the app's QEMU has, Homebrew's last; without any, the error
-    // shows as the toast it did before.
+    // The sheet takes the firmware beside the VMM or in the app bundle, Homebrew's last; without
+    // any, the error shows as the toast it did before.
     let dirs = crate::actions::new_machine::firmware_dirs_for(&rig.app);
     let firmware = crate::actions::new_machine::find_firmware_files(&dirs).is_ok();
     if firmware {
@@ -714,7 +714,7 @@ fn pause_on_sleep_is_saved_in_the_background_for_running_windows_and_linux_machi
         write_test_machine(tmp.path(), "vm", "Work", kind);
         let mut rig = Rig::new(tmp.path());
         rig.app.selected = Some("vm".into());
-        assert!(!row(&rig).on);
+        assert!(row(&rig).on);
         rig.app.machines[0].state = "installing".into();
         assert!(!row(&rig).can_edit);
         rig.act(toggle.clone());
@@ -726,11 +726,11 @@ fn pause_on_sleep_is_saved_in_the_background_for_running_windows_and_linux_machi
         assert!(!row(&rig).can_edit);
         rig.act(toggle.clone());
         rig.finish();
-        assert!(row(&rig).on && row(&rig).can_edit);
-        assert!(Rig::new(tmp.path()).app.machines[0].machine.pause_on_sleep);
+        assert!(!row(&rig).on && row(&rig).can_edit);
+        assert!(!Rig::new(tmp.path()).app.machines[0].machine.pause_on_sleep);
         rig.act(toggle.clone());
         rig.finish();
-        assert!(!row(&rig).on);
+        assert!(row(&rig).on);
     }
 }
 

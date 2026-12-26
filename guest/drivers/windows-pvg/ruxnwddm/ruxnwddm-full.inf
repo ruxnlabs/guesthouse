@@ -11,7 +11,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 12/20/2026,0.4.0.0
+DriverVer = 12/25/2026,0.4.6.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -40,9 +40,9 @@ ruxnvk32_icd.json = 1
 ruxngl32.dll     = 1
 
 [Manufacturer]
-%ruxn% = ruxn, NTarm64
+%ruxn% = ruxn, NTarm64.10.0...16299
 
-[ruxn.NTarm64]
+[ruxn.NTarm64.10.0...16299]
 %KosmDesc%   = ruxnwddm_Install, PCI\VEN_1AF4&DEV_10F1
 
 ; Display drivers must name a feature score, by which Windows ranks them (a

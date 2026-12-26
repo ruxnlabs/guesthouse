@@ -168,8 +168,8 @@ impl<'a> AmlCursor<'a> {
                 self.take(); // LNot
                 self.parse_term_arg();
             }
-            0x93 => {
-                self.take(); // LEqual
+            0x93 | 0x94 => {
+                self.take(); // LEqual / LGreater
                 self.parse_term_arg();
                 self.parse_term_arg();
             }

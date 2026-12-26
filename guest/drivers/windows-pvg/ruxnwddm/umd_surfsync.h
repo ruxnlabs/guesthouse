@@ -23,10 +23,15 @@
 
 #define UMD_SURFSYNC_FRAME_MAX	32
 
+void umd_surfsync_bind_winemetal(HMODULE winemetal);
+BOOL umd_surfsync_gpu_enabled(void);
 void umd_surfsync_read_begin(ULONG64 token);
 void umd_surfsync_read_end(ULONG64 token);
 void umd_surfsync_write_begin(ULONG64 token);
+BOOL umd_surfsync_write_rearm(ULONG64 token);
 void umd_surfsync_write_end(ULONG64 token);
+void umd_surfsync_publish_read(ULONG64 token);
+void umd_surfsync_publish_write(ULONG64 token);
 void umd_surfsync_log_stats(const char *who);
 
 #endif

@@ -6,7 +6,7 @@
 #   sh mac/Nightly/check-bundle.sh APP_OR_DMG [--lookup]
 #
 # It checks that
-#   - Contents/Helpers has guesthouse-vmm, guesthouse-kosm-helper, guesthouse-fsd,
+#   - Contents/Helpers has guesthouse-vmm, guesthouse-bus-helper, guesthouse-fsd,
 #     guesthouse-pvg-host with libkosm_host.dylib beside it, rmhost, guesthouse-screen,
 #     guesthouse-vdec and guesthouse-share (and no qemu-system-aarch64), and
 #     Contents/Resources/firmware has the EDK2 firmware and
@@ -15,8 +15,8 @@
 #     the identity the app has (the Team ID, or ad hoc together), so library validation lets helpers
 #     load their bundled libraries;
 #   - guesthouse-vmm has the hypervisor entitlement and nothing else, carries identifier
-#     com.ruxn.guesthouse.vmm, guesthouse-kosm-helper carries identifier
-#     com.ruxn.guesthouse.kosm-helper with hardened runtime and zero entitlements, and the graphics
+#     com.ruxn.guesthouse.vmm, guesthouse-bus-helper carries identifier
+#     com.ruxn.guesthouse.bus-helper with hardened runtime and zero entitlements, and the graphics
 #     process, guesthouse-fsd, rmhost, guesthouse-vdec and guesthouse-share have no entitlements;
 #   - guesthouse-vmm prints its version, and the graphics process says --frames and carries its own
 #     identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
@@ -65,11 +65,11 @@ if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
     check "Osmose matches the Windows build" cmp "$GUESTHOUSE_WINDOWS_APP_HELPER" "$osmose"
 fi
 
-for program in guesthouse-vmm guesthouse-kosm-helper guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
+for program in guesthouse-vmm guesthouse-bus-helper guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"
 done
 check "qemu-system-aarch64 is not bundled in Contents/Helpers" test ! -e "$helpers/qemu-system-aarch64"
-for program in guesthouse-vmm guesthouse-kosm-helper guesthouse-fsd guesthouse-vdec guesthouse-share; do
+for program in guesthouse-vmm guesthouse-bus-helper guesthouse-fsd guesthouse-vdec guesthouse-share; do
     check "$program is an arm64 Mach-O" sh -c 'file -b "$1" | grep -q "Mach-O.*arm64"' sh "$helpers/$program"
 done
 # The graphics process loads Kosmodrom from beside itself and serves no machine without it.
@@ -108,24 +108,24 @@ esac
 vmm_other=$(entitlements_of "$vmm" | grep -o '<key>[^<]*</key>' | grep -vc 'com.apple.security.hypervisor' || true)
 [ "$vmm_other" = 0 ] && echo "ok: guesthouse-vmm has no other entitlement" || { echo "FAIL: guesthouse-vmm has $vmm_other other entitlements"; failed=1; }
 check "guesthouse-vmm has its own identity" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.vmm$"' sh "$vmm"
-kosm_helper=$helpers/guesthouse-kosm-helper
-if [ -e "$kosm_helper" ]; then
-    check "guesthouse-kosm-helper is an executable arm64 Mach-O" \
-        sh -c 'test -x "$1" && file -b "$1" | grep -q "Mach-O.*arm64"' sh "$kosm_helper"
-    check "guesthouse-kosm-helper signature is valid with hardened runtime" sh -c '
+bus_helper=$helpers/guesthouse-bus-helper
+if [ -e "$bus_helper" ]; then
+    check "guesthouse-bus-helper is an executable arm64 Mach-O" \
+        sh -c 'test -x "$1" && file -b "$1" | grep -q "Mach-O.*arm64"' sh "$bus_helper"
+    check "guesthouse-bus-helper signature is valid with hardened runtime" sh -c '
         codesign --verify --strict "$1" \
             && codesign -dv "$1" 2>&1 | sed -n "s/^CodeDirectory.*flags=0x[0-9a-f]*(\(.*\)).*/\1/p" | grep -q "runtime"
-    ' sh "$kosm_helper"
-    check "guesthouse-kosm-helper has its own identity" \
-        sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.kosm-helper$"' sh "$kosm_helper"
-    kosm_ent=$(entitlements_of "$kosm_helper" | grep -o '<key>[^<]*</key>' || true)
-    if [ -z "$kosm_ent" ]; then
-        echo "ok: guesthouse-kosm-helper has zero entitlements"
+    ' sh "$bus_helper"
+    check "guesthouse-bus-helper has its own identity" \
+        sh -c 'codesign -dv "$1" 2>&1 | grep -Fqx "Identifier=com.ruxn.guesthouse.bus-helper"' sh "$bus_helper"
+    bus_ent=$(entitlements_of "$bus_helper" | grep -o '<key>[^<]*</key>' || true)
+    if [ -z "$bus_ent" ]; then
+        echo "ok: guesthouse-bus-helper has zero entitlements"
     else
-        echo "FAIL: guesthouse-kosm-helper has entitlements ($kosm_ent)"; failed=1
+        echo "FAIL: guesthouse-bus-helper has entitlements ($bus_ent)"; failed=1
     fi
 else
-    echo "FAIL: guesthouse-kosm-helper is missing from Contents/Helpers"; failed=1
+    echo "FAIL: guesthouse-bus-helper is missing from Contents/Helpers"; failed=1
 fi
 # Only guesthouse-vmm may carry com.apple.security.hypervisor.
 for helper in "$helpers"/*; do
@@ -255,6 +255,20 @@ if [ -e "$helpers/swtpm" ]; then
             ;;
     esac
     check "swtpm prints its version" sh -c '"$1" --version | grep -qi "TPM emulator"' sh "$helpers/swtpm"
+    check "swtpm bundled dylibs resolve inside Contents/Frameworks" sh -c '
+        app_fw="$2"
+        missing=0
+        for ref in $(otool -L "$1" | tail -n +2 | awk "{print \$1}"); do
+            case "$ref" in
+                @rpath/*)
+                    lib="${ref#@rpath/}"
+                    [ -f "$app_fw/$lib" ] || { echo "missing $app_fw/$lib" >&2; missing=1; }
+                    ;;
+            esac
+        done
+        exit "$missing"
+    ' sh "$helpers/swtpm" "$app/Contents/Frameworks"
+    check "guesthouse-bus-helper exposes swtpm-jail" sh -c '"$1" --help 2>&1 | grep -q "swtpm-jail"' sh "$helpers/guesthouse-bus-helper"
 fi
 if [ -e "$helpers/ruxn-mcp" ]; then
     if [ -z "$(entitlements_of "$helpers/ruxn-mcp" | grep -o '<key>[^<]*</key>' || true)" ]; then

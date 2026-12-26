@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The virtio network card (`1af4:1041`) of a Linux or Windows host, for guests that have no Kosm driver.
+//! The virtio network card (`1af4:1041`) of a Linux or Windows host, for guests that have no Guesthouse-Bus driver.
 //!
-//! Its frames go to the net helper and nowhere else, over the same rings Kosm-Net uses. The helper has the
+//! Its frames go to the net helper and nowhere else, over the same rings Guesthouse-Net uses. The helper has the
 //! NAT, the bridge, the forwards and every rule about what a guest may reach, so this card has none of its
 //! own and opens no socket: a frame the helper doesn't take is not sent.
 //!
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use kosm_bus_host::net::{FramePush, NetHelperFrameBridge};
+use guesthouse_bus_host::net::{FramePush, NetHelperFrameBridge};
 
 use super::{PCI_CLASS_NET_ETHERNET, VIRTIO_ID_NET, VIRTIO_NET_F_MAC, VIRTIO_NET_F_MTU, VIRTIO_NET_F_STATUS};
 use super::{VIRTIO_NET_HDR_LEN, VIRTIO_NET_S_LINK_UP, read_tx_chain};

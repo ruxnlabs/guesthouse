@@ -24,7 +24,7 @@ pub(crate) fn assemble_q35_platform(
     if cfg.ipa_bits.is_some() {
         return Err(crate::machine::IPA_BITS_ON_KVM.to_string());
     }
-    if cfg.kosm_bus.is_some() && cfg.pvg_slot == 31 {
+    if cfg.guesthouse_bus.is_some() && cfg.pvg_slot == 31 {
         return Err("--pvg-slot 31 (0x1f) is reserved for Q35 ICH9 LPC bridge".to_string());
     }
     if smm_enabled && (cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some()) {
@@ -73,20 +73,20 @@ pub(crate) fn assemble_q35_platform(
         _ => None,
     };
 
-    // 6. Optional Kosm-Bus PCIe hub (`00:<pvg_slot>.1`) with KVM `ioeventfd` doorbell binding.
-    let kosm_svc_mask = match cfg.kosm_bus.as_deref() {
-        Some(spec) => parse_kosm_bus_services(spec)?,
+    // 6. Optional Guesthouse-Bus PCIe hub (`00:<pvg_slot>.1`) with KVM `ioeventfd` doorbell binding.
+    let bus_svc_mask = match cfg.guesthouse_bus.as_deref() {
+        Some(spec) => parse_guesthouse_bus_services(spec)?,
         None => 0,
     };
-    let kosm_bus = if cfg.kosm_bus.is_some() {
+    let guesthouse_bus = if cfg.guesthouse_bus.is_some() {
         pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, slot_plan.pvg_slot)))?;
-        let fs_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 {
+        let fs_cfg = if (bus_svc_mask & GH_BUS_HOST_SVC_FS) != 0 {
             let share_path = match (&cfg.fs_path, &cfg.fs_supervisor_sock) {
                 (Some(p), _) => p.clone(),
                 (None, Some(_)) => PathBuf::new(),
                 (None, None) => {
                     return Err(
-                        "--kosm-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
+                        "--guesthouse-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
                             .to_string(),
                     );
                 }
@@ -105,7 +105,7 @@ pub(crate) fn assemble_q35_platform(
         } else {
             None
         };
-        let net_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_NET) != 0 {
+        let net_cfg = if (bus_svc_mask & GH_BUS_HOST_SVC_NET) != 0 {
             Some(NetConfig {
                 mac: cfg.mac,
                 num_queues: cfg.net_queues.clamp(1, 4),
@@ -117,7 +117,7 @@ pub(crate) fn assemble_q35_platform(
         } else {
             None
         };
-        let audio_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_AUDIO) != 0 {
+        let audio_cfg = if (bus_svc_mask & GH_BUS_HOST_SVC_AUDIO) != 0 {
             Some(AudioConfig {
                 sample_rate: cfg.audio_rate,
                 channels: cfg.audio_channels,
@@ -129,11 +129,11 @@ pub(crate) fn assemble_q35_platform(
             None
         };
         let kb = Arc::new(
-            KosmBusPci::create_deferred_with_helpers(
-                KosmBusPciConfig {
+            GuesthouseBusPci::create_deferred_with_helpers(
+                GuesthouseBusPciConfig {
                     bdf: PciBdf::new(0, slot_plan.pvg_slot, 1),
                     run_dir: cfg.run_dir.clone(),
-                    service_mask: kosm_svc_mask,
+                    service_mask: bus_svc_mask,
                     fs: fs_cfg,
                     net: net_cfg,
                     audio: audio_cfg,
@@ -144,7 +144,7 @@ pub(crate) fn assemble_q35_platform(
                 Arc::clone(&irq),
                 Arc::clone(&stage2),
             )
-            .map_err(|e| format!("create kosm-bus-pci: {e}"))?
+            .map_err(|e| format!("create guesthouse-bus-pci: {e}"))?
             .with_ioevent(Arc::clone(&ioevent)),
         );
         pci_bus.add_device(kb.clone())?;
@@ -157,7 +157,7 @@ pub(crate) fn assemble_q35_platform(
     let net_cards = net_cards::add_virtio(cfg, slot_plan, &pci_bus, &mem, |bdf| pci_irqs.for_device(bdf))?;
     let link_irq = |_| Arc::clone(&irq);
     let link_bus =
-        net_cards::add_kosm_link(cfg, slot_plan, &pci_bus, clock_offset, link_irq, &stage2, &ioevent)?;
+        net_cards::add_bus_link(cfg, slot_plan, &pci_bus, clock_offset, link_irq, &stage2, &ioevent)?;
 
     // 6b. Optional Hyper-V VMBus bridge, `HvTimeSync`, GPU-PV IOMEM window, GPU-PV VMBus channels,
     //     and `gpupv-render` synthetic PCIe device — ALL deferred with zero worker threads pre-jail!
@@ -313,7 +313,7 @@ pub(crate) fn assemble_q35_platform(
     Ok(AssembledQ35Platform {
         board,
         sound,
-        kosm_bus,
+        guesthouse_bus,
         net_cards,
         link_bus,
         vmbus,

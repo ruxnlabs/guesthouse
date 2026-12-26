@@ -17,16 +17,16 @@ use crate::devices::fw_cfg::{
     MAX_CMDLINE_BYTES, MAX_INITRD_BYTES, MAX_KERNEL_BYTES, ofw_pci_nvme_path, ofw_pci_sata_path,
     ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
 };
+use crate::devices::log_writer::LogWriter;
 use crate::devices::pl011::DEFAULT_CONSOLE_LOG_MAX_BYTES;
 use crate::devices::ramfb::{RamFb, RamFbFrameSink};
-use crate::devices::{
-    AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
-};
+use crate::devices::{AcpiGed, FwCfg, Ged, Pl011, Pl031, TpmDevice};
 use crate::dtb::{DtbConfig, FdtBuilder, PHANDLE_APB_PCLK, PHANDLE_GIC, PHANDLE_GPIO};
 use crate::error::VmmError;
 use crate::firmware::{PFlashNvram, PFlashRom};
 use crate::hypervisor::kvm::aarch64::{Arm64KvmCoordinator, Arm64VcpuInitPlan, arm64_cpu_affinity};
 use crate::layout::*;
+use crate::machine::arm_tpm::ArmTpm;
 use crate::machine::disks::pause::flush_disks;
 #[cfg(any(test, target_arch = "aarch64"))]
 use crate::machine::disks::saves::last_saves;
@@ -36,8 +36,9 @@ use crate::machine::{
 };
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
+use crate::pci::irq::PciIrqs;
 use crate::pci::{
-    AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, NvmePci,
+    AhciConfig, AhciPci, GuesthouseBusPci, GuesthouseBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, NvmePci,
     NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, PciHostBridge, XhciConfig, XhciPci,
 };
 use crate::psci::ExitReason;
@@ -48,16 +49,16 @@ use crate::storage::last_saves::LastSaves;
 use crate::storage::open_machine_disk;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{
-    AccelStats, BlockStats, DiscError, IoeventRegistry, IrqChip, MmioDevice, MsiMessage, Stage2Mapper,
-    VmControlTarget, VmStatus, VmmInputEvent,
+    AccelStats, BlockStats, DiscError, IoeventRegistry, IrqChip, MmioDevice, Stage2Mapper, VmControlTarget,
+    VmStatus, VmmInputEvent,
 };
 use crate::virtio::{
     HelperNetCard, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioGpuConfig, VirtioGpuDevice,
     VirtioPciDevice, VirtioRngDevice, VirtioSerialDevice, serial,
 };
 pub use control::Arm64LinuxControlTarget;
-use kosm_bus_host::{
-    AudioConfig, FsConfig, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetConfig,
+use guesthouse_bus_host::{
+    AudioConfig, FsConfig, GH_BUS_HOST_SVC_AUDIO, GH_BUS_HOST_SVC_FS, GH_BUS_HOST_SVC_NET, NetConfig,
     UsbHelperClient,
 };
 pub use plan::{Arm64BootInfo, Arm64KvmPlatformPlan, load_arm64_linux_image, plan_arm64_kvm_platform};
@@ -68,60 +69,24 @@ pub use sockets::{ArmPlatformWorker, BoundArmSocket};
 use sockets::{InteractiveUart, SerialTx, StreamDevice};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// KVM has one level per shared PCI pin. Track all functions driving that level.
-struct PciIrqs {
-    sink: Arc<dyn IrqChip>,
-    lines: [Mutex<Vec<PciBdf>>; 4],
-}
+/// The PL011's end of the console log. A vCPU writes to it with the UART's lock held, so it never waits for the disk.
+struct ConsoleLog(Arc<LogWriter<CappedLog>>);
 
-impl PciIrqs {
-    fn for_device(self: &Arc<Self>, bdf: PciBdf) -> Arc<dyn IrqChip> {
-        Arc::new(FunctionIrq { bus: self.clone(), bdf })
+impl Write for ConsoleLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        bytes.iter().for_each(|&byte| self.0.say(byte));
+        Ok(bytes.len())
     }
-}
 
-struct FunctionIrq {
-    bus: Arc<PciIrqs>,
-    bdf: PciBdf,
-}
-
-impl IrqChip for FunctionIrq {
-    fn set_irq_line(&self, intid: u32, level: bool) -> Result<(), VmmError> {
-        if !(INTID_PCIE_INTA..=INTID_PCIE_INTD).contains(&intid) {
-            return self.bus.sink.set_irq_line(intid, level);
-        }
-        let mut sources = self.bus.lines[(intid - INTID_PCIE_INTA) as usize].lock().unwrap();
-        match (level, sources.iter().position(|&bdf| bdf == self.bdf)) {
-            (true, None) => {
-                if sources.is_empty() {
-                    self.bus.sink.set_irq_line(intid, true)?;
-                }
-                sources.push(self.bdf);
-            }
-            (false, Some(index)) => {
-                if sources.len() == 1 {
-                    self.bus.sink.set_irq_line(intid, false)?;
-                }
-                sources.swap_remove(index);
-            }
-            _ => {}
-        }
+    /// Asked for after each line. [`Arm64KvmAssembledTopology::flush_console`] is what waits.
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-    fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
-        self.bus.sink.send_msi_message(MsiMessage { devid: self.bdf.requester_id(), ..msg })
-    }
-    fn register_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), VmmError> {
-        self.bus.sink.register_irqfd(fd, gsi)
-    }
-    fn unregister_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), VmmError> {
-        self.bus.sink.unregister_irqfd(fd, gsi)
     }
 }
 
@@ -144,19 +109,21 @@ pub struct Arm64KvmAssembledTopology {
     pub fw_cfg: Arc<FwCfg>,
     pub ramfb: Option<Arc<RamFb>>,
     pub pl011: Arc<Pl011>,
+    /// What `pl011` says, on its way to the disk.
+    console_log: Option<Arc<LogWriter<CappedLog>>>,
     pub pl031: Arc<Pl031>,
     pub ged: Arc<Ged>,
     pub acpi_ged: Option<Arc<AcpiGed>>,
-    pub tpm_crb: Option<Arc<TpmCrb>>,
+    pub tpm: Option<Arc<dyn TpmDevice>>,
     pub nvme: Vec<Arc<NvmePci>>,
     pub blk_devices: Vec<Arc<VirtioBlkDevice>>,
     /// Each SATA disk's controller.
     pub sata_disks: Vec<Arc<AhciPci>>,
     pub xhci: Option<Arc<XhciPci>>,
     pub ahci: Option<Arc<AhciPci>>,
-    pub kosm_bus: Option<Arc<KosmBusPci>>,
+    pub guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     net_cards: Vec<Arc<HelperNetCard>>,
-    pub link_bus: Option<Arc<KosmBusPci>>,
+    pub link_bus: Option<Arc<GuesthouseBusPci>>,
     pub nvfwd: Option<Arc<NvfwdProxyPci>>,
     pub virtio_gpu: Option<Arc<VirtioGpuDevice>>,
     pub virtio_serial: Option<Arc<VirtioSerialDevice>>,
@@ -167,7 +134,11 @@ pub struct Arm64KvmAssembledTopology {
 }
 
 impl Arm64KvmAssembledTopology {
+    /// Not before the process has locked itself in, as the threads must be confined as well.
     pub fn start_workers(&self) -> Result<(), String> {
+        if let Some(log) = &self.console_log {
+            log.start().map_err(|e| format!("console log: {e}"))?;
+        }
         if let Some(dev) = &self.nvfwd {
             dev.start_worker().map_err(|e| format!("nvfwd: {e}"))?;
         }
@@ -177,10 +148,18 @@ impl Arm64KvmAssembledTopology {
         if let Some(dev) = &self.virtio_serial {
             dev.start_worker().map_err(|e| format!("virtio-serial: {e}"))?;
         }
-        for dev in self.kosm_bus.iter().chain(&self.link_bus) {
-            dev.start_workers().map_err(|e| format!("Kosm-Bus: {e}"))?;
+        for dev in self.guesthouse_bus.iter().chain(&self.link_bus) {
+            dev.start_workers().map_err(|e| format!("Guesthouse-Bus: {e}"))?;
         }
         net_cards::start(&self.net_cards).map_err(|e| format!("virtio-net: {e}"))
+    }
+
+    /// Has the log take all that the guest has said, also a line that isn't whole. Waits for the disk, but not for ever.
+    fn flush_console(&self) {
+        self.pl011.flush();
+        if self.console_log.as_ref().is_some_and(|log| !log.flush()) {
+            eprintln!("guesthouse-vmm: the end of the console log could not be written");
+        }
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -192,7 +171,7 @@ impl Arm64KvmAssembledTopology {
         {
             errors.push(format!("NVRAM: {e}"));
         }
-        self.pl011.flush();
+        self.flush_console();
         if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
     }
 
@@ -200,7 +179,7 @@ impl Arm64KvmAssembledTopology {
     fn last_saves(&self) -> Result<Arc<LastSaves>, String> {
         let nvram = self.pflash1.clone().map(|vars| move || vars.sync());
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        last_saves(self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick, nvram, self.tpm_crb.as_ref())
+        last_saves(self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick, nvram, self.tpm.clone())
     }
 }
 
@@ -212,7 +191,7 @@ impl Drop for Arm64KvmAssembledTopology {
         self.nvfwd.iter().for_each(|device| device.shutdown());
         self.virtio_gpu.iter().for_each(|device| device.shutdown());
         self.virtio_serial.iter().for_each(|device| device.shutdown());
-        self.pl011.flush();
+        self.flush_console();
         if let Some(rom) = &self.pflash0
             && let Err(e) = self.stage2.unmap(PFLASH0_BASE, rom.size())
         {
@@ -272,14 +251,14 @@ fn install_fw_cfg(cfg: &MachineConfig, plan: &Arm64KvmPlatformPlan, fw: &FwCfg) 
     Ok(())
 }
 
-fn create_kosm_bus(
+fn create_guesthouse_bus(
     cfg: &MachineConfig,
     bdf: PciBdf,
     deps: &Arm64KvmPlatformDeps,
     irq: Arc<dyn IrqChip>,
-) -> Result<Arc<KosmBusPci>, String> {
-    let mask = cfg.kosm_bus_service_mask();
-    let fs = (mask & KOSM_BUS_HOST_SVC_FS != 0).then(|| FsConfig {
+) -> Result<Arc<GuesthouseBusPci>, String> {
+    let mask = cfg.guesthouse_bus_service_mask();
+    let fs = (mask & GH_BUS_HOST_SVC_FS != 0).then(|| FsConfig {
         share_path: cfg.fs_path.clone().unwrap_or_default(),
         fsd_bin: cfg.fs_bin.clone(),
         tag: cfg.fs_tag.clone(),
@@ -290,7 +269,7 @@ fn create_kosm_bus(
         quarantine: cfg.fs_quarantine,
         fs_supervisor_socket: cfg.fs_supervisor_sock.clone(),
     });
-    let net = (mask & KOSM_BUS_HOST_SVC_NET != 0).then(|| NetConfig {
+    let net = (mask & GH_BUS_HOST_SVC_NET != 0).then(|| NetConfig {
         mac: cfg.mac,
         num_queues: cfg.net_queues,
         mtu: u32::from(cfg.mtu),
@@ -298,15 +277,15 @@ fn create_kosm_bus(
         host_fwds: cfg.hostfwds.clone(),
         guest_fwds: cfg.net_guestfwds.clone(),
     });
-    let audio = (mask & KOSM_BUS_HOST_SVC_AUDIO != 0).then_some(AudioConfig {
+    let audio = (mask & GH_BUS_HOST_SVC_AUDIO != 0).then_some(AudioConfig {
         sample_rate: cfg.audio_rate,
         channels: cfg.audio_channels,
         initial_volume: cfg.audio_volume,
         initial_muted: cfg.audio_muted,
         enable_capture: cfg.audio_capture,
     });
-    let bus = KosmBusPci::create_deferred_with_helpers(
-        KosmBusPciConfig {
+    let bus = GuesthouseBusPci::create_deferred_with_helpers(
+        GuesthouseBusPciConfig {
             bdf,
             run_dir: cfg.run_dir.clone(),
             service_mask: mask,
@@ -320,7 +299,7 @@ fn create_kosm_bus(
         irq,
         deps.stage2.clone(),
     )
-    .map_err(|e| format!("create Kosm-Bus: {e}"))?;
+    .map_err(|e| format!("create Guesthouse-Bus: {e}"))?;
     Ok(Arc::new(bus.with_ioevent(deps.ioevent.clone())))
 }
 
@@ -366,7 +345,7 @@ pub fn assemble_arm64_kvm_platform(
         crate::os::get_random_bytes(&mut random).map_err(|e| format!("ARM64 KASLR seed: {e}"))?;
         plan.dtb.kaslr_seed = Some(u64::from_ne_bytes(random));
     }
-    let dtb = build_arm64_kvm_dtb(&plan, boot, cfg.tpm_enabled())?;
+    let dtb = build_arm64_kvm_dtb(&plan, boot)?;
     mem.write_bytes(boot.dtb_gpa, &dtb).ok_or("write ARM64 DTB")?;
     let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, mem.clone()));
     install_fw_cfg(cfg, &plan, &fw_cfg)?;
@@ -376,22 +355,16 @@ pub fn assemble_arm64_kvm_platform(
         .map(|path| CappedLog::start(&path, DEFAULT_CONSOLE_LOG_MAX_BYTES))
         .transpose()
         .map_err(|e| format!("PL011 console: {e}"))?
-        .map(|log| Box::new(log) as Box<dyn Write + Send>);
+        .map(|log| Arc::new(LogWriter::new(log)));
+    let uart_log = console_log.clone().map(|log| Box::new(ConsoleLog(log)) as Box<dyn Write + Send>);
     // The file holds itself to its size.
-    let pl011 = Arc::new(Pl011::with_writer_and_cap(deps.irq.clone(), console_log, u64::MAX));
+    let pl011 = Arc::new(Pl011::with_writer_and_cap(deps.irq.clone(), uart_log, u64::MAX));
     let serial_tx = cfg.serial_sock.as_ref().map(|_| Arc::new(SerialTx::default()));
     // UTC for Windows guests as well. See the RTC of the x86_64 machine for the reason.
     let pl031 = Arc::new(Pl031::new(deps.irq.clone(), 0));
     let ged = Arc::new(Ged::new(deps.irq.clone()));
     let acpi_ged = plan.acpi.as_ref().map(|_| Arc::new(AcpiGed::new(deps.irq.clone())));
-    let tpm: Option<Arc<dyn TpmBackend>> = if let Some(sock) = &cfg.tpm_socket {
-        Some(Arc::new(SwtpmBackend::connect(sock).map_err(|e| format!("connect swtpm: {e}"))?))
-    } else if cfg.tpm_builtin {
-        Some(Arc::new(BuiltinTpm2Backend::try_new().map_err(|e| format!("init TPM2: {e}"))?))
-    } else {
-        None
-    };
-    let tpm_crb = tpm.map(|backend| Arc::new(TpmCrb::new(backend)));
+    let tpm = ArmTpm::from_config(cfg)?;
 
     let pci_bus = Arc::new(PciBus::new_with_windows(
         PCIE_MMIO32_BASE,
@@ -400,7 +373,7 @@ pub fn assemble_arm64_kvm_platform(
         plan.ipa.mmio64_size,
     ));
     pci_bus.add_device(Arc::new(PciHostBridge::new()))?;
-    let irqs = Arc::new(PciIrqs { sink: deps.irq.clone(), lines: Default::default() });
+    let irqs = PciIrqs::new(deps.irq.clone());
     let intx = |bdf: PciBdf| INTID_PCIE_INTA + u32::from(bdf.dev) % 4;
     let add_virtio = |bdf, device: Arc<dyn crate::virtio::VirtioDevice>| {
         pci_bus.add_device(Arc::new(VirtioPciDevice::new(bdf, device, mem.clone(), irqs.for_device(bdf))))
@@ -458,6 +431,7 @@ pub fn assemble_arm64_kvm_platform(
                     answer_disc: cfg.answer_disc.clone(),
                     usb_stick: cfg.usb_stick.clone(),
                     relative_mouse: true,
+                    gamepad: false,
                 },
                 mem.clone(),
                 irqs.for_device(bdf),
@@ -483,9 +457,9 @@ pub fn assemble_arm64_kvm_platform(
     } else {
         None
     };
-    let kosm_bus = if let Some(bdf) = plan.kosm_bdf {
+    let guesthouse_bus = if let Some(bdf) = plan.bus_bdf {
         pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, bdf.dev)))?;
-        let bus = create_kosm_bus(cfg, bdf, &deps, irqs.for_device(bdf))?;
+        let bus = create_guesthouse_bus(cfg, bdf, &deps, irqs.for_device(bdf))?;
         pci_bus.add_device(bus.clone())?;
         Some(bus)
     } else {
@@ -494,8 +468,7 @@ pub fn assemble_arm64_kvm_platform(
     let irq_of = |bdf| irqs.for_device(bdf);
     let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of)?;
     let clock = deps.clock_offset.clone();
-    let link_bus =
-        net_cards::add_kosm_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
+    let link_bus = net_cards::add_bus_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
     if cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some() {
         mem.mark_shared_with_external_worker().map_err(|e| format!("share GPU RAM: {e}"))?;
     }
@@ -540,8 +513,8 @@ pub fn assemble_arm64_kvm_platform(
     if let Some(dev) = &acpi_ged {
         router.register(ACPI_GED_BASE, ACPI_GED_SIZE, dev.clone());
     }
-    if let Some(dev) = &tpm_crb {
-        router.register(TPM_CRB_BASE, TPM_CRB_SIZE, dev.clone());
+    if let Some(tpm) = &tpm {
+        tpm.register(&mut router);
     }
     if let (Some(code), Some(vars)) = (&pflash0, &pflash1) {
         router.register(PFLASH0_BASE, PFLASH0_SIZE, code.clone()).register(
@@ -567,16 +540,17 @@ pub fn assemble_arm64_kvm_platform(
         fw_cfg,
         ramfb,
         pl011,
+        console_log,
         pl031,
         ged,
         acpi_ged,
-        tpm_crb,
+        tpm: tpm.map(|tpm| tpm.device),
         nvme,
         blk_devices,
         sata_disks,
         xhci,
         ahci,
-        kosm_bus,
+        guesthouse_bus,
         net_cards,
         link_bus,
         nvfwd,
@@ -638,7 +612,7 @@ impl Machine {
         use crate::hypervisor::kvm::{KvmCaps, KvmVm, KvmVmConfig};
         use crate::sandbox::{self, HelperIsolation, NamespaceIsolation, SandboxStatus};
         use crate::traits::VmClock;
-        use std::os::fd::{FromRawFd, IntoRawFd};
+        use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
         use std::sync::OnceLock;
 
         cfg.validate()?;
@@ -859,7 +833,7 @@ impl Machine {
         let phys = crate::vcpu::GuestPhysMap::new(mem.clone(), platform.pflash0.clone());
         let result = manager
             .run(&phys, &platform.mmio, &platform.plan.cpu_affinity)
-            .inspect(|reason| eprintln!("{}", reason.last_line()))
+            .inspect(|reason| crate::os::write_stderr_line(&reason.last_line()))
             .map_err(|e| format!("run ARM64 vCPUs: {e}"));
         // In this order. Nothing before the wait may wait for a disk.
         last_saves.vcpus_have_ended();
@@ -867,7 +841,7 @@ impl Machine {
         last_saves.wait();
         drop((watcher, platform));
         if let Err(e) = stage2.unmap_guest_memory(&mem) {
-            eprintln!("guesthouse-vmm: unregister ARM64 RAM: {e}");
+            crate::os::write_stderr_line(&format!("guesthouse-vmm: unregister ARM64 RAM: {e}"));
         }
         result
     }

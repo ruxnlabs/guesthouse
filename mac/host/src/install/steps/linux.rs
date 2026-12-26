@@ -10,7 +10,7 @@ use super::{
 use crate::install::driver::{self, LINUX, LINUX_DEBIAN, LINUX_FEDORA, Package};
 use crate::install::plan::Guest;
 use crate::install::runner::{Ended, Progress, Report, StepError};
-use crate::install::{debian, fedora, ubuntu, ubuntu::marker};
+use crate::install::{debian, fedora, gaming_linux, ubuntu, ubuntu::marker};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -26,7 +26,7 @@ pub(super) fn package_of(guest: Guest) -> Option<&'static Package> {
     match guest {
         Guest::Ubuntu => Some(&LINUX),
         Guest::Debian => Some(&LINUX_DEBIAN),
-        Guest::Fedora => Some(&LINUX_FEDORA),
+        Guest::Fedora | Guest::GamingLinux => Some(&LINUX_FEDORA),
         Guest::Windows => None,
     }
 }
@@ -80,9 +80,10 @@ impl RealSteps<'_> {
         let attempt = self.control.now_ms();
         let (user_data, setup): (fn(_, _, _, _, _, _) -> String, String) = match self.setup.guest {
             Guest::Fedora => (fedora::user_data_with_ssh, fedora::setup_script()),
+            Guest::GamingLinux => (gaming_linux::user_data_with_ssh, gaming_linux::setup_script()),
             _ => (debian::user_data_with_ssh, debian::setup_script()),
         };
-        let files = [
+        let mut files = vec![
             (
                 "user-data",
                 user_data(
@@ -105,6 +106,16 @@ impl RealSteps<'_> {
             (ubuntu::AGENT_SERVICE_FILE, crate::guest_channel::scripts::LINUX_SERVICE.to_string()),
             (ubuntu::AGENT_RUNNER_FILE, crate::guest_channel::scripts::LINUX_AGENT_SCRIPT.to_string()),
         ];
+        if self.setup.guest == Guest::GamingLinux {
+            files.extend([
+                (gaming_linux::PROFILE_ENV_FILE, gaming_linux::PROFILE_ENV.to_string()),
+                (gaming_linux::RAM_SWAP_FILE, gaming_linux::RAM_SWAP_SCRIPT.to_string()),
+                (gaming_linux::RAM_SWAP_SERVICE_FILE, gaming_linux::RAM_SWAP_SERVICE.to_string()),
+                (gaming_linux::BOOTSTRAP_FILE, gaming_linux::BOOTSTRAP_SCRIPT.to_string()),
+                (gaming_linux::BOOTSTRAP_SERVICE_FILE, gaming_linux::BOOTSTRAP_SERVICE.to_string()),
+                (gaming_linux::RUN_FILE, gaming_linux::RUN_SCRIPT.to_string()),
+            ]);
+        }
         for (name, text) in files {
             fs::write(answers.join(name), text).map_err(|e| StepError::new(e.to_string()))?;
         }
@@ -125,7 +136,7 @@ impl RealSteps<'_> {
         let part = disk.with_file_name(part_name);
         let _ = fs::remove_file(&part);
         let made = match self.setup.guest {
-            Guest::Fedora => self.control.convert_disk(&image, &part),
+            Guest::Fedora | Guest::GamingLinux => self.control.convert_disk(&image, &part),
             _ => self.control.unpack_disk(&image, debian::DISK_IN_IMAGE, &part),
         };
         made.map_err(|m| StepError::coded("bad_installer", m))?;
@@ -189,6 +200,7 @@ impl RealSteps<'_> {
             let message = match self.setup.guest {
                 Guest::Debian => debian::driver_download_failed(&e.message),
                 Guest::Fedora => fedora::driver_download_failed(&e.message),
+                Guest::GamingLinux => gaming_linux::driver_download_failed(&e.message),
                 _ => ubuntu::driver_download_failed(&e.message),
             };
             StepError::coded(e.code.as_deref().unwrap_or("driver_download"), message)
@@ -219,7 +231,7 @@ impl RealSteps<'_> {
             self.control.start(&id).map_err(StepError::new)?;
         }
         let usual = match guest {
-            Guest::Debian | Guest::Fedora => DEBIAN_DRIVER_USUAL_MS,
+            Guest::Debian | Guest::Fedora | Guest::GamingLinux => DEBIAN_DRIVER_USUAL_MS,
             _ => UBUNTU_DRIVER_USUAL_MS,
         };
         let heard = self.wait_for(DRIVER_MAX_MS, usual, 0, progress, |text| {

@@ -139,6 +139,7 @@ fn reset_machine(folder: &Path, guest: Guest, cores: u32, memory_mb: u64) -> Res
     object.insert("disk".into(), "disk.img".into());
     object.insert("firmware_code".into(), "code.fd".into());
     object.insert("firmware_vars".into(), "vars.fd".into());
+    crate::install::machine::apply_guest_defaults(&mut settings, guest);
     // Prepare the replacement before deleting a disk. Even a small edit can push
     // a hand-written file over the limit when it is formatted for saving.
     let staged = tempfile::tempdir_in(folder).map_err(|e| format!("Cannot prepare {MACHINE_FILE}: {e}"))?;
@@ -240,5 +241,17 @@ mod tests {
         lock(&agent.shared.slots).entry(id.clone()).or_default().status = Some(crate::state::Status::Running);
         assert!(agent.start_over(&id, Some("ubuntu"), None, Tools::default()).unwrap_err().contains("Shut"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_machine_applies_gaming_linux_appliance_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = dir.path().join("Machines");
+        fs::create_dir_all(&machines).unwrap();
+        let id = create_machine(&machines, "Box", Guest::Ubuntu, 4, 4096).unwrap();
+        reset_machine(&machines.join(&id), Guest::GamingLinux, 8, 8192).unwrap();
+        let m = store::find(&machines, &id).unwrap();
+        assert!(m.tso && m.memory_give_back && m.system_disk_virtio);
+        assert_eq!(m.host_swap_mb, Some(crate::install::gaming_linux::DEFAULT_HOST_SWAP_MB));
     }
 }

@@ -50,12 +50,11 @@ impl IrqChip for RecordingIrqChip {
 /// address and a helper of its own. Every other device stays where it is without one.
 #[test]
 fn the_private_link_is_a_hub_of_its_own_with_only_a_network_card() {
-    use guesthouse_kosm_bus_proto::{
-        KOSM_BUS_BAR4_NET_OFFSET, KOSM_BUS_F_SVC_AUDIO, KOSM_BUS_F_SVC_FS, KOSM_BUS_F_SVC_INPUT,
-        KOSM_BUS_F_SVC_NET, KOSM_BUS_F_SVC_STREAM, KOSM_BUS_MAGIC, KOSM_BUS_REG_FEATURES_LO,
-        KOSM_BUS_REG_MAGIC,
+    use guesthouse_bus_host::{NetHelperConfig, NetHelperServer};
+    use guesthouse_bus_proto::{
+        GH_BUS_BAR4_NET_OFFSET, GH_BUS_F_SVC_AUDIO, GH_BUS_F_SVC_FS, GH_BUS_F_SVC_INPUT, GH_BUS_F_SVC_NET,
+        GH_BUS_F_SVC_STREAM, GH_BUS_MAGIC, GH_BUS_REG_FEATURES_LO, GH_BUS_REG_MAGIC,
     };
-    use kosm_bus_host::{NetHelperConfig, NetHelperServer};
 
     const LINK_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x67, 0x68, 0x01];
     let dir = tempfile::tempdir().unwrap();
@@ -75,7 +74,7 @@ fn the_private_link_is_a_hub_of_its_own_with_only_a_network_card() {
         run_dir: dir.path().to_path_buf(),
         memory_mb: 64,
         code_path: PathBuf::from("/fw/OVMF_CODE.fd"),
-        kosm_bus: Some("net".to_string()),
+        guesthouse_bus: Some("net".to_string()),
         net_helper_sock: Some(bridge_sock.clone()),
         ..MachineConfig::default()
     };
@@ -113,13 +112,13 @@ fn the_private_link_is_a_hub_of_its_own_with_only_a_network_card() {
     assert_eq!(bdf, PciBdf::new(0, 0x1e, 0));
     assert_eq!(platform.pci_bus.config_read(bdf, 0, 4), 0x10f2_1af4);
     let link = platform.link_bus.as_ref().unwrap();
-    assert_eq!(link.host().mmio_read(u64::from(KOSM_BUS_REG_MAGIC), 4), u64::from(KOSM_BUS_MAGIC));
-    let features = link.host().mmio_read(u64::from(KOSM_BUS_REG_FEATURES_LO), 4);
-    assert_ne!(features & KOSM_BUS_F_SVC_NET, 0);
-    let others = KOSM_BUS_F_SVC_INPUT | KOSM_BUS_F_SVC_FS | KOSM_BUS_F_SVC_STREAM | KOSM_BUS_F_SVC_AUDIO;
+    assert_eq!(link.host().mmio_read(u64::from(GH_BUS_REG_MAGIC), 4), u64::from(GH_BUS_MAGIC));
+    let features = link.host().mmio_read(u64::from(GH_BUS_REG_FEATURES_LO), 4);
+    assert_ne!(features & GH_BUS_F_SVC_NET, 0);
+    let others = GH_BUS_F_SVC_INPUT | GH_BUS_F_SVC_FS | GH_BUS_F_SVC_STREAM | GH_BUS_F_SVC_AUDIO;
     assert_eq!(features & others, 0, "nothing the first hub has comes twice");
-    assert!(link.host().slices().iter().any(|slice| slice.bar4_offset == KOSM_BUS_BAR4_NET_OFFSET));
-    assert!(platform.kosm_bus.is_some());
+    assert!(link.host().slices().iter().any(|slice| slice.bar4_offset == GH_BUS_BAR4_NET_OFFSET));
+    assert!(platform.guesthouse_bus.is_some());
 
     let alone = PciSlotPlan::from_config_with_reserved(&without, Q35_RESERVED_PCI_SLOTS).unwrap();
     assert_eq!(PciSlotPlan { link_net_bdf: None, ..platform.slot_plan.clone() }, alone);
@@ -184,7 +183,7 @@ fn namespaces_require_an_enabled_and_eligible_jail() {
     assert_eq!(namespaces_disabled_reason(&cfg, local, true), None);
     assert_eq!(namespaces_disabled_reason(&cfg, isolated, false), Some("sandbox disabled"));
     for bus in ["input+net", "audio", "fs"] {
-        cfg.kosm_bus = Some(bus.into());
+        cfg.guesthouse_bus = Some(bus.into());
         assert_eq!(namespaces_disabled_reason(&cfg, local, true), Some("strict sandbox deferred"));
         assert_eq!(namespaces_disabled_reason(&cfg, isolated, true), None);
     }

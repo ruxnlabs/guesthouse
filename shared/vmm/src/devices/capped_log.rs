@@ -7,7 +7,7 @@
 //! launcher keeps QEMU's.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::os::{keep_private, make_private, open_nofollow};
@@ -24,24 +24,61 @@ pub struct CappedLog {
 }
 
 impl CappedLog {
-    /// Starts the log at `path` anew, as what is there is from an earlier run and maybe another guest's.
-    pub fn start(path: &Path, most: u64) -> io::Result<Self> {
+    /// Opens `path` once without following symlinks and verifies it is a private regular file with
+    /// no extra hard links (preventing log truncation from corrupting a linked disk or NVRAM image).
+    fn open_verified(path: &Path, read: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
         make_private(options.create(true));
-        // A file that Windows opens to append to can't be made shorter.
-        if cfg!(windows) {
-            options.write(true).truncate(false)
+        if read {
+            options.read(true).write(true).truncate(false);
+        } else if cfg!(windows) {
+            // A file that Windows opens to append to can't be made shorter.
+            options.write(true).truncate(false);
         } else {
-            options.append(true)
-        };
+            options.append(true);
+        }
         let file = open_nofollow(&mut options, path)?;
-        // Only truncate a verified regular file.
-        if !file.metadata()?.is_file() {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "console log must be a regular file"));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "console log must not have multiple hard links",
+                ));
+            }
+        }
         keep_private(&file)?;
+        Ok(file)
+    }
+
+    /// Starts the log at `path` anew, as what is there is from an earlier run and maybe another guest's.
+    pub fn start(path: &Path, most: u64) -> io::Result<Self> {
+        let file = Self::open_verified(path, false)?;
         file.set_len(0)?;
         Ok(Self { file, size: 0, most })
+    }
+
+    /// Opens or creates the log at `path` through one verified descriptor, keeping existing output
+    /// from earlier in the same run up to `most` bytes without double-opening the path.
+    pub fn resume(path: &Path, most: u64) -> io::Result<Self> {
+        let mut file = Self::open_verified(path, true)?;
+        let len = file.metadata()?.len();
+        if len <= most {
+            file.seek(SeekFrom::End(0))?;
+            return Ok(Self { file, size: len, most });
+        }
+        let mut kept = Vec::new();
+        io::Read::by_ref(&mut file).take(most).read_to_end(&mut kept)?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut log = Self { file, size: 0, most };
+        log.write_all(&kept)?;
+        Ok(log)
     }
 
     fn leave_out_the_middle(&mut self) -> io::Result<()> {
@@ -108,5 +145,38 @@ mod tests {
             CappedLog::start(&path, most).unwrap().write_all(&[b'y'; 9000]).unwrap();
             assert!(fs::metadata(&path).unwrap().len() <= most);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_console_log_is_rejected_without_truncating_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = dir.path().join("vars.fd");
+        let linked = dir.path().join("console.log");
+        fs::write(&vars, b"precious-nvram-contents").unwrap();
+        fs::hard_link(&vars, &linked).unwrap();
+        assert!(CappedLog::start(&linked, 4096).is_err());
+        assert!(CappedLog::resume(&linked, 4096).is_err());
+        assert_eq!(fs::read(&vars).unwrap(), b"precious-nvram-contents");
+    }
+
+    #[test]
+    fn resume_keeps_existing_output_and_caps_oversized_file_via_single_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("console.log");
+        fs::write(&path, b"first boot\n").unwrap();
+        let mut log = CappedLog::resume(&path, 128).unwrap();
+        log.write_all(b"second boot\n").unwrap();
+        drop(log);
+        assert_eq!(fs::read(&path).unwrap(), b"first boot\nsecond boot\n");
+
+        let oversized = dir.path().join("big.log");
+        fs::write(&oversized, vec![b'z'; 512]).unwrap();
+        let mut log = CappedLog::resume(&oversized, 128).unwrap();
+        log.write_all(b"tail\n").unwrap();
+        drop(log);
+        let bytes = fs::read(&oversized).unwrap();
+        assert!(bytes.len() <= 128);
+        assert!(bytes.ends_with(b"tail\n"));
     }
 }

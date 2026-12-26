@@ -175,18 +175,14 @@ impl BuiltinTpm2State {
             } else if let Some(sess) = self.sessions.remove(&save_handle) {
                 // Active sessions are unloaded from volatile RAM upon `ContextSave`.
                 self.context_counter = self.context_counter.wrapping_add(1);
-                if self.keeper.is_some() {
-                    self.saved_sessions.insert(save_handle, self.context_counter);
-                }
+                self.saved_sessions.insert(save_handle, self.context_counter);
                 (self.context_counter, save_handle, TPM_RH_NULL, sess.encode_context_body())
             } else {
                 return Err(TPM_RC_HANDLE);
             };
         // The guest keeps this, and there are private keys in it, which with a file last as long as the TPM.
-        if self.keeper.is_some() {
-            aes128_cfb_encrypt(&self.context_cipher_key(hierarchy), iv, &mut inner_body);
-            inner_body.splice(..0, iv);
-        }
+        aes128_cfb_encrypt(&self.context_cipher_key(hierarchy), iv, &mut inner_body);
+        inner_body.splice(..0, iv);
 
         let mac_key = self.context_mac_key(hierarchy);
         let mac = hmac_sha256_parts(
@@ -226,12 +222,9 @@ impl BuiltinTpm2State {
             return Err(TPM_RC_INTEGRITY);
         }
         let mut inner_body = inner_body.to_vec();
-        if self.keeper.is_some() {
-            let iv =
-                inner_body.get(..CONTEXT_IV).and_then(|iv| iv.try_into().ok()).ok_or(TPM_RC_INTEGRITY)?;
-            inner_body.drain(..CONTEXT_IV);
-            aes128_cfb_decrypt(&self.context_cipher_key(hierarchy), iv, &mut inner_body);
-        }
+        let iv = inner_body.get(..CONTEXT_IV).and_then(|iv| iv.try_into().ok()).ok_or(TPM_RC_INTEGRITY)?;
+        inner_body.drain(..CONTEXT_IV);
+        aes128_cfb_decrypt(&self.context_cipher_key(hierarchy), iv, &mut inner_body);
 
         match *inner_body.first().ok_or(TPM_RC_INTEGRITY)? {
             CONTEXT_KIND_OBJECT => {
@@ -244,7 +237,7 @@ impl BuiltinTpm2State {
                 let sess = AuthSession::decode_context_body(&inner_body)?;
                 // Only the last context of a session that isn't loaded. An older one has the nonce of then, and
                 // with that every command somebody has seen could be sent again.
-                if self.keeper.is_some() && self.saved_sessions.get(&saved_handle) != Some(&sequence) {
+                if self.saved_sessions.get(&saved_handle) != Some(&sequence) {
                     return Err(TPM_RC_HANDLE | TPM_RC_P | 1 << 8);
                 }
                 if !self.sessions.contains_key(&saved_handle)

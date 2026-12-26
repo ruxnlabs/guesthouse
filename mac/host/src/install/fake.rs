@@ -291,7 +291,10 @@ impl FakeGuest {
                 (85_000, "guesthouse: start task 1\nguesthouse: update task ready\nguesthouse: agent installed ok\nguesthouse: network ready\nguesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper ok ready\nguesthouse: graphics-driver version 0.3.240".into()),
                 (90_000, marker::FIRST_START.to_string()),
             ],
-            super::plan::Guest::Ubuntu | super::plan::Guest::Debian | super::plan::Guest::Fedora => {
+            super::plan::Guest::Ubuntu
+            | super::plan::Guest::Debian
+            | super::plan::Guest::Fedora
+            | super::plan::Guest::GamingLinux => {
                 vec![(30_000, ubuntu::FINISHED.to_string())]
             }
         };

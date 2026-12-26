@@ -46,7 +46,9 @@ pub const ENV_STATS_MS: &str = "GUESTHOUSE_KOSM_STATS_MS";
 
 const ABI: u32 = 2;
 const KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16: u64 = 1 << 0;
+const KOSM_HOST_OWNED_SCANOUT_HDR10: u64 = 1 << 1;
 const KOSM_HOST_OWNED_SCANOUT_ZERO_COPY: u64 = 1 << 2;
+const KOSM_HOST_OWNED_SCANOUT_HDR10_V2: u64 = 1 << 3;
 const HOST_PAGE: u64 = 16384;
 const REGION_GUEST: u32 = 1;
 const REGION_WINDOW: u32 = 2;
@@ -407,6 +409,22 @@ unsafe extern "C" fn raise_irq(user: *mut c_void) {
     (shared.raise)();
 }
 
+/// Computes the HDR10 bits for `owned_scanout_flags` from `GUESTHOUSE_KOSM_HDR10`:
+/// - unset/other: `HDR10_V2` (default-on for 0.4.6.0+, safe SDR for 0.4.5.0 and older)
+/// - `1`/`true`/`on`: `HDR10 | HDR10_V2` (explicit legacy bit 17 opt-in)
+/// - `0`/`false`/`off`: `0` (explicit kill-switch)
+fn hdr10_flags() -> u64 {
+    hdr10_flags_from_env(guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref())
+}
+
+fn hdr10_flags_from_env(val: Option<&str>) -> u64 {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "off") => 0,
+        Some("1" | "true" | "on") => KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2,
+        _ => KOSM_HOST_OWNED_SCANOUT_HDR10_V2,
+    }
+}
+
 /// Maps a known Metal format to its matching export slot. RGhA carries linear scRGB.
 fn show_format(mtl_format: u32) -> Option<u32> {
     const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80;
@@ -590,39 +608,133 @@ fn bundled() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Resolves and creates the per-VM pipeline archive directory before sandboxing, caching the
-/// archive path passed to `libkosm_host` so `start` never probes the filesystem outside the
-/// sandbox.
-pub fn prepare_archive(path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let (archive_path, dir) = resolve_archive(path);
-    if let Some(ref folder) = dir
+/// Resolves symlinks in the deepest existing ancestor of `path`, preserving any trailing
+/// components that have not been created yet so runtime paths match canonicalized Seatbelt rules.
+fn canonicalize_best_effort(path: PathBuf) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(&path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path.as_path();
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path;
+        };
+        if parent.as_os_str().is_empty() {
+            return path;
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in missing.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path
+}
+
+fn canonicalize_env_archive(raw: Option<OsString>) -> Option<OsString> {
+    raw.map(|value| {
+        if value.is_empty() { value } else { canonicalize_best_effort(PathBuf::from(value)).into_os_string() }
+    })
+}
+
+/// Resolves the per-VM pipeline archive root directory strictly before Metal device initialization.
+pub fn prepare_archive_root(_path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let env_archive = canonicalize_env_archive(guesthouse_helper_mac::environment::development(ENV_ARCHIVE));
+    let support = default_support_dir();
+    let vm_id = crate::sandbox::active_vm_id();
+    resolve_archive_root_with(env_archive.as_deref(), support.as_deref(), &vm_id)
+}
+
+/// Finalizes the GPU-family-keyed pipeline archive path before sandboxing, prunes stale OS/GPU
+/// keys inside the VM's folder, seeds from the shared cache if cold, and caches the path for
+/// `libkosm_host` so `start` never probes outside the sandbox.
+pub fn finalize_archive(_path: &std::ffi::OsStr, gpu_key: &str) -> Option<PathBuf> {
+    let env_archive = canonicalize_env_archive(guesthouse_helper_mac::environment::development(ENV_ARCHIVE));
+    let support = default_support_dir();
+    let vm_id = crate::sandbox::active_vm_id();
+    let (archive_path, dir) =
+        resolve_archive_with_key(env_archive.as_deref(), support.as_deref(), &vm_id, gpu_key);
+    if env_archive.is_none()
+        && let Some(ref support_dir) = support
+    {
+        let vm_root = crate::sandbox::archive_dir_for_vm(support_dir, &vm_id);
+        if let Some(keyed_dir) = crate::sandbox::cache_key::vm_keyed_archive_dir(support_dir, &vm_id, gpu_key)
+            && let Err(why) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&keyed_dir)
+        {
+            eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", keyed_dir.display());
+        }
+        let pruned = crate::sandbox::cache_key::prune_stale_cache_keys(&vm_root, gpu_key);
+        if pruned > 0 {
+            eprintln!("pvg-host: kosm: pruned {pruned} stale GPU/OS pipeline cache folder(s)");
+        }
+        match crate::sandbox::cache_key::seed_vm_archive_from_shared(support_dir, &vm_id, gpu_key) {
+            crate::sandbox::cache_key::SeedOutcome::Seeded { bytes } => {
+                eprintln!("pvg-host: kosm: seeded {bytes}-byte pipeline archive for {gpu_key}");
+            }
+            crate::sandbox::cache_key::SeedOutcome::Refused(why) => {
+                eprintln!("pvg-host: kosm: shared pipeline archive seed skipped: {why}");
+            }
+            crate::sandbox::cache_key::SeedOutcome::AlreadyWarm
+            | crate::sandbox::cache_key::SeedOutcome::NoSharedSeed => {}
+        }
+    } else if let Some(ref folder) = dir
         && let Err(why) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)
     {
         eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
     }
-    let _ = ARCHIVE_CACHED.set(archive_path);
-    dir
+    let canon_archive = archive_path.map(|cpath| {
+        if cpath.as_bytes().is_empty() {
+            return cpath;
+        }
+        let resolved = canonicalize_best_effort(PathBuf::from(std::ffi::OsStr::from_bytes(cpath.as_bytes())));
+        CString::new(resolved.as_os_str().as_bytes()).unwrap_or(cpath)
+    });
+    let _ = ARCHIVE_CACHED.set(canon_archive);
+    dir.map(canonicalize_best_effort)
 }
 
 static ARCHIVE_CACHED: OnceLock<Option<CString>> = OnceLock::new();
 
-fn resolve_archive(_path: &std::ffi::OsStr) -> (Option<CString>, Option<PathBuf>) {
-    let env_archive = guesthouse_helper_mac::environment::development(ENV_ARCHIVE);
-    let support = guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
+fn default_support_dir() -> Option<PathBuf> {
+    guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .map(|home| PathBuf::from(home).join("Library/Application Support/Guesthouse"))
-        });
-    let vm_id = crate::sandbox::active_vm_id();
-    resolve_archive_with(env_archive.as_deref(), support.as_deref(), &vm_id)
+        })
+        .map(canonicalize_best_effort)
 }
 
-fn resolve_archive_with(
+fn resolve_archive(_path: &std::ffi::OsStr) -> (Option<CString>, Option<PathBuf>) {
+    let env_archive = guesthouse_helper_mac::environment::development(ENV_ARCHIVE);
+    let support = default_support_dir();
+    let vm_id = crate::sandbox::active_vm_id();
+    let key = crate::sandbox::cache_key::current_cache_key();
+    resolve_archive_with_key(env_archive.as_deref(), support.as_deref(), &vm_id, &key)
+}
+
+fn resolve_archive_root_with(
     env_archive: Option<&std::ffi::OsStr>,
     support_dir: Option<&Path>,
     vm_id: &str,
+) -> Option<PathBuf> {
+    if let Some(value) = env_archive {
+        return (!value.is_empty()).then(|| Path::new(value).parent().map(Path::to_path_buf)).flatten();
+    }
+    let support = support_dir?;
+    Some(crate::sandbox::archive_dir_for_vm(support, vm_id))
+}
+
+fn resolve_archive_with_key(
+    env_archive: Option<&std::ffi::OsStr>,
+    support_dir: Option<&Path>,
+    vm_id: &str,
+    gpu_key: &str,
 ) -> (Option<CString>, Option<PathBuf>) {
     if let Some(value) = env_archive {
         let dir = (!value.is_empty()).then(|| Path::new(value).parent().map(Path::to_path_buf)).flatten();
@@ -631,9 +743,11 @@ fn resolve_archive_with(
     let Some(support) = support_dir else {
         return (None, None);
     };
-    let folder = crate::sandbox::archive_dir_for_vm(support, vm_id);
-    let cpath = CString::new(folder.join("kosm-pipelines.mtl4archive").as_os_str().as_bytes()).ok();
-    (cpath, Some(folder))
+    let vm_root = crate::sandbox::archive_dir_for_vm(support, vm_id);
+    let archive_path = crate::sandbox::cache_key::vm_keyed_archive_path(support, vm_id, gpu_key)
+        .unwrap_or_else(|| vm_root.join(crate::sandbox::cache_key::ARCHIVE_FILENAME));
+    let cpath = CString::new(archive_path.as_os_str().as_bytes()).ok();
+    (cpath, Some(vm_root))
 }
 
 fn archive(path: &std::ffi::OsStr) -> Option<CString> {
@@ -641,10 +755,15 @@ fn archive(path: &std::ffi::OsStr) -> Option<CString> {
         return cached.clone();
     }
     let (cpath, dir) = resolve_archive(path);
-    if let Some(folder) = dir
-        && let Err(why) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)
-    {
-        eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
+    if let Some(folder) = dir {
+        let target = cpath
+            .as_ref()
+            .and_then(|c| c.to_str().ok())
+            .and_then(|s| Path::new(s).parent().map(Path::to_path_buf))
+            .unwrap_or(folder);
+        if let Err(why) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&target) {
+            eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", target.display());
+        }
     }
     cpath
 }
@@ -725,6 +844,11 @@ pub fn check(path: &std::ffi::OsStr) -> Result<(), String> {
     load(path).map(|_| ())
 }
 
+/// Older dylibs can take a clock at SETUP but cannot publish a live update.
+pub fn has_set_clock(path: &std::ffi::OsStr) -> bool {
+    load(path).is_ok_and(|symbols| symbols.set_clock.is_some())
+}
+
 /// Loads the dylib at `path` and starts it on the guest's kosm memory from SETUP. With
 /// `export`, the frame export's thread, and a dylib that has it, the guest is offered Kosmodrom's
 /// display.
@@ -788,11 +912,10 @@ pub fn start(
         display: modes.map(|_| display as DisplayFn),
         // The exporter owns its slots.
         owned_scanout_flags: if shows && own_texture.is_some() {
-            let hdr10 =
-                guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref() == Some("1");
+            let hdr10 = hdr10_flags();
             let zero_copy = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
             KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
-                | (u64::from(hdr10) << 1)
+                | hdr10
                 | if zero_copy { KOSM_HOST_OWNED_SCANOUT_ZERO_COPY } else { 0 }
         } else {
             0

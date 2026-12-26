@@ -169,3 +169,142 @@ fn the_newest_snapshot_is_the_first_row() {
     let names: Vec<&str> = snaps.iter().map(|snap| snap.name.as_str()).collect();
     assert_eq!(names, ["Third", "Second", "First"]);
 }
+
+#[test]
+fn menu_bar_items_carry_name_state_and_pause_continue_actions() {
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::MachineState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win-box", "Windows 11", "windows");
+    write_test_machine(tmp.path(), "off-box", "Off Linux", "linux");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    app.agent_connected = true;
+
+    let tell = |app: &mut App, id: &str, state: &str| {
+        let line = MachineState { machine: id.into(), state: state.into(), ..Default::default() };
+        app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::State(line)))));
+    };
+
+    tell(&mut app, "win-box", "running");
+    let (show, items) = shell.menu_items.lock().unwrap().clone().expect("menu synced");
+    assert!(show);
+    assert_eq!(items.len(), 1, "stopped machines are omitted from menu bar");
+    assert_eq!(items[0].id, "win-box");
+    assert_eq!(items[0].name, "Windows 11");
+    assert_eq!(items[0].state, "Running");
+    assert!(items[0].can_open && items[0].can_pause && !items[0].can_continue && items[0].can_stop);
+
+    // JSON schema matches what mac_bridge.m reads (`id`, `name`, `state`, `can_*`).
+    let json: serde_json::Value = serde_json::to_value(&items[0]).unwrap();
+    assert_eq!(json["id"], "win-box");
+    assert_eq!(json["name"], "Windows 11");
+    assert_eq!(json["state"], "Running");
+    assert_eq!(json["can_pause"], true);
+    assert_eq!(json["can_continue"], false);
+
+    app.handle_message(AppMsg::MenuBar { kind: "pause".into(), id: "win-box".into() });
+    tell(&mut app, "win-box", "paused");
+    let (_, items) = shell.menu_items.lock().unwrap().clone().expect("menu synced");
+    assert_eq!(items[0].state, "Paused");
+    assert!(items[0].can_open && !items[0].can_pause && items[0].can_continue && items[0].can_stop);
+
+    app.handle_message(AppMsg::MenuBar { kind: "continue".into(), id: "win-box".into() });
+    app.handle_message(AppMsg::MenuBar { kind: "stop".into(), id: "win-box".into() });
+
+    let sent = app.agent.sent.lock().unwrap();
+    let ops: Vec<serde_json::Value> = sent.iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let names: Vec<&str> = ops.iter().filter_map(|v| v["op"].as_str()).collect();
+    assert_eq!(names, ["pause", "continue", "shutdown"]);
+}
+
+#[test]
+fn mac_settings_login_item_notifications_cli_copy_and_nat_copy() {
+    use crate::actions::dialogs::install_cli_symlink;
+    use crate::shell::LoginItemStatus;
+    use guesthouse_ui::areas::dialogs::MacUiAction;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+
+    // Start Guesthouse at Login toggles through SMAppService seam.
+    let settings = app.build_model().areas.dialogs.mac_settings.unwrap();
+    assert!(!settings.start_at_login);
+    assert_eq!(
+        settings.guesthouse_vm_path.as_deref(),
+        Some("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vm")
+    );
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::ToggleStartAtLogin)));
+    assert_eq!(*shell.login_item_state.lock().unwrap(), LoginItemStatus::Enabled);
+    assert!(app.build_model().areas.dialogs.mac_settings.unwrap().start_at_login);
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::ToggleStartAtLogin)));
+    assert_eq!(*shell.login_item_state.lock().unwrap(), LoginItemStatus::Disabled);
+
+    // Notifications opens macOS System Settings Notifications pane.
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::ToggleNotifications)));
+    assert_eq!(
+        *shell.urls.lock().unwrap(),
+        ["x-apple.systempreferences:com.apple.Notifications-Settings.extension"]
+    );
+
+    // CopyCliPath copies Contents/Helpers/guesthouse-vm to pasteboard.
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::CopyCliPath)));
+    assert_eq!(
+        *shell.copied_text.lock().unwrap(),
+        ["/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vm"]
+    );
+
+    // CLI symlink helper links cleanly, updates an existing symlink, and refuses to overwrite a regular file.
+    let bin_dir = tmp.path().join("local-bin");
+    let fake_cli = tmp.path().join("guesthouse-vm");
+    assert!(install_cli_symlink(&fake_cli, &bin_dir).is_err(), "missing binary fails");
+    std::fs::write(&fake_cli, b"#!/bin/sh\n").unwrap();
+    let link = install_cli_symlink(&fake_cli, &bin_dir).unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), fake_cli);
+    let fake_cli2 = tmp.path().join("guesthouse-vm-2");
+    std::fs::write(&fake_cli2, b"#!/bin/sh\n").unwrap();
+    let link2 = install_cli_symlink(&fake_cli2, &bin_dir).unwrap();
+    assert_eq!(std::fs::read_link(&link2).unwrap(), fake_cli2);
+    std::fs::remove_file(&link2).unwrap();
+    std::fs::write(&link2, b"user binary").unwrap();
+    assert!(install_cli_symlink(&fake_cli, &bin_dir).is_err(), "must not clobber regular file");
+
+    // NAT copy no longer mentions QEMU user-mode NAT.
+    let net = app.build_model().machines[0].areas.network.network.clone().unwrap();
+    assert!(!net.mode_short.contains("QEMU"), "stale copy: {}", net.mode_short);
+    assert!(net.mode_short.contains("built-in NAT"), "unexpected copy: {}", net.mode_short);
+}
+
+#[test]
+fn storage_time_machine_exclusion_toggle_updates_filesystem_attribute() {
+    use guesthouse_core::backup;
+    use guesthouse_ui::areas::storage::StorageAction;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let vm_dir = tmp.path().join("Machines/win11");
+    backup::set_excluded_from_backup(&vm_dir, true).unwrap();
+
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    assert_eq!(
+        app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup,
+        Some(true)
+    );
+
+    send(&mut app, UiAction::Storage(StorageAction::ToggleExcludeFromBackup));
+    assert!(!backup::is_excluded_from_backup(&vm_dir).unwrap());
+    assert_eq!(
+        app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup,
+        Some(false)
+    );
+
+    send(&mut app, UiAction::Storage(StorageAction::ToggleExcludeFromBackup));
+    assert!(backup::is_excluded_from_backup(&vm_dir).unwrap());
+    assert_eq!(
+        app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup,
+        Some(true)
+    );
+}

@@ -305,12 +305,19 @@ fn read_catalog(run: &Path) -> Result<Vec<Program>, String> {
 pub fn found(app: &mut App, id: String, result: Result<Vec<Program>, String>) {
     let Some(page) = app.areas.apps.pages.get_mut(&id) else { return };
     page.looking = false;
-    match result {
+    let ok = match result {
         Ok(programs) => {
             page.programs = programs;
             page.error = None;
+            true
         }
-        Err(e) => page.error = Some(e),
+        Err(e) => {
+            page.error = Some(e);
+            false
+        }
+    };
+    if ok {
+        shortcuts::sync_icons(app, &id);
     }
     resume(app, &id);
 }
@@ -371,7 +378,7 @@ pub fn open(app: &mut App, entry: &MachineEntry, key: String) {
         }
         return;
     }
-    if !viewer::program_key(&key) {
+    if viewer::parse_launch_command(&key).is_none() {
         return;
     }
     if !entry.is_busy() {

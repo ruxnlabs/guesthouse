@@ -4,7 +4,7 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::devices::TpmCrb;
+use crate::devices::TpmDevice;
 use crate::pci::xhci::StickImage;
 use crate::pci::{AhciPci, NvmePci};
 use crate::storage::last_saves::{LastSaves, Save};
@@ -16,7 +16,7 @@ pub(in crate::machine) fn last_saves<'a>(
     sata: &[Arc<AhciPci>],
     stick: Option<&Arc<StickImage>>,
     nvram: Option<impl FnOnce() -> io::Result<()> + Send + 'static>,
-    tpm: Option<&Arc<TpmCrb>>,
+    tpm: Option<Arc<dyn TpmDevice>>,
 ) -> Result<Arc<LastSaves>, String> {
     let mut saves: Vec<Save> = Vec::new();
     for (index, nvme) in nvme.enumerate() {
@@ -44,7 +44,7 @@ pub(in crate::machine) fn last_saves<'a>(
         };
         saves.push(("OVMF NVRAM".into(), Box::new(flush)));
     }
-    if let Some(tpm) = tpm.cloned() {
+    if let Some(tpm) = tpm {
         saves.push(("TPM".into(), Box::new(move || tpm.shutdown())));
     }
     LastSaves::new(saves).map_err(|e| format!("start the watch over the last flushes: {e}"))

@@ -9,7 +9,7 @@
 //! watcher can enter strict confinement directly via [`enter_strict`].
 
 use crate::machine::MachineConfig;
-use kosm_bus_host::{KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS};
+use guesthouse_bus_host::{GH_BUS_HOST_SVC_AUDIO, GH_BUS_HOST_SVC_FS};
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
@@ -102,24 +102,24 @@ pub fn check_strict_eligibility_with_helpers(
     helpers: HelperIsolation,
 ) -> Result<(), Vec<&'static str>> {
     let mut reasons = Vec::new();
-    let svc_mask = cfg.kosm_bus_service_mask();
+    let svc_mask = cfg.guesthouse_bus_service_mask();
 
     // On Linux, `guesthouse-vmm` never instantiates an in-process `virtio-net` NAT device
-    // (networking is exclusively via Kosm-Net or `--net-helper-sock`), so default `no_net: false`
-    // without `--kosm-bus net` must NOT defer strict Landlock + seccomp confinement.
+    // (networking is exclusively via Guesthouse-Net or `--net-helper-sock`), so default `no_net: false`
+    // without `--guesthouse-bus net` must NOT defer strict Landlock + seccomp confinement.
     #[cfg(not(target_os = "linux"))]
-    let in_process_virtio_net = !cfg.no_net && !cfg.kosm_net_active() && !helpers.has_net_helper;
+    let in_process_virtio_net = !cfg.no_net && !cfg.bus_net_active() && !helpers.has_net_helper;
     #[cfg(target_os = "linux")]
     let in_process_virtio_net = false;
 
-    let in_process_kosm_net = cfg.kosm_net_active() && !helpers.has_net_helper;
-    if in_process_virtio_net || in_process_kosm_net {
+    let in_process_bus_net = cfg.bus_net_active() && !helpers.has_net_helper;
+    if in_process_virtio_net || in_process_bus_net {
         reasons.push("in-process network NAT");
     }
-    if (svc_mask & KOSM_BUS_HOST_SVC_AUDIO) != 0 && !helpers.has_audio_helper {
+    if (svc_mask & GH_BUS_HOST_SVC_AUDIO) != 0 && !helpers.has_audio_helper {
         reasons.push("in-process CoreAudio");
     }
-    if (svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 && !helpers.has_fs_supervisor {
+    if (svc_mask & GH_BUS_HOST_SVC_FS) != 0 && !helpers.has_fs_supervisor {
         reasons.push("in-process fsd spawner/FSEvents");
     }
 
@@ -188,7 +188,7 @@ fn preresolve_hvf_symbols() {
 fn preresolve_hvf_symbols() {}
 
 /// Enters the strict `guesthouse-vmm` Seatbelt profile (`Plan::nothing()` plus exact
-/// `file-write-unlink` rules for `unlink_paths`).
+/// metadata and `file-write-unlink` rules for `unlink_paths`).
 ///
 /// Fails closed: any path resolution or `sandbox_init_with_parameters` error returns `Err(...)`.
 /// Only debug builds may opt out via `GUESTHOUSE_JAIL=off`.
@@ -209,10 +209,11 @@ pub fn enter_strict(unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
     let abs_refs: Vec<&Path> = abs_paths.iter().map(PathBuf::as_path).collect();
     let plan = guesthouse_jail::macos::plans::vmm_strict(&abs_refs)
         .map_err(|err| format!("build strict VMM Seatbelt plan: {err}"))?;
-    let applied = guesthouse_jail::macos::apply(&plan)
-        .map_err(|err| format!("apply strict VMM Seatbelt plan: {err}"))?;
+    let unlink_rules =
+        plan.rules.iter().filter(|rule| rule.access == guesthouse_jail::macos::Access::Unlink).count();
+    guesthouse_jail::macos::apply(&plan).map_err(|err| format!("apply strict VMM Seatbelt plan: {err}"))?;
 
-    Ok(SandboxStatus::Applied { unlink_rules: applied.rules })
+    Ok(SandboxStatus::Applied { unlink_rules })
 }
 
 #[cfg(target_os = "linux")]

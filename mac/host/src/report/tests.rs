@@ -2,6 +2,7 @@
 use super::*;
 use crate::report::bundle::prepare;
 use crate::report::collect::{Collection, Places};
+use crate::vmm::NATIVE_LOG_FILE;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -34,7 +35,7 @@ fn world(name: &str) -> (PathBuf, Places) {
     .unwrap();
     fs::write(machine.join("remote-view/identity.key"), "PRIVATE KEY MATERIAL").unwrap();
     fs::write(machine.join("answers.iso"), "k7mn-p3xq-ab9d-w4ht").unwrap();
-    fs::write(run.join("qemu.log"), format!("started {}/Library/x password=hunter2\n", root.display()))
+    fs::write(run.join(NATIVE_LOG_FILE), format!("started {}/Library/x password=hunter2\n", root.display()))
         .unwrap();
     fs::write(run.join("serial.log"), "guesthouse: system installed\n").unwrap();
     fs::write(run.join("rmhost.log"), format!("rmhost: paired {} Phone\n", "9f2c41ab".repeat(8))).unwrap();
@@ -63,7 +64,7 @@ fn collection_for(request: &Request, places: &Places) -> Collection {
     let mut found = Collection::default();
     let run = places.support.join("Run/windows-11");
     for (name, file) in [
-        ("machine/qemu.log", "qemu.log"),
+        ("machine/vmm.log", NATIVE_LOG_FILE),
         ("machine/serial.log", "serial.log"),
         ("machine/rmhost.log", "rmhost.log"),
     ] {
@@ -96,7 +97,7 @@ fn the_report_holds_the_parts_with_the_macs_names_and_secrets_taken_out() {
     if user.len() >= 3 {
         assert!(!all.contains(&user) || user == "root");
     }
-    assert!(read("machine/qemu.log").contains("password=<hidden>"));
+    assert!(read("machine/vmm.log").contains("password=<hidden>"));
     assert!(read("machine/rmhost.log").contains("<fingerprint> Phone"));
     assert!(read("machine/machine.json").contains("<hidden>"), "the private field is not left in");
     // The manifest says who reads it and for how long, and what is not in it.
@@ -120,7 +121,7 @@ fn the_archive_is_a_tar_gz_of_the_same_files() {
     let prepared = prepare(&request(), &found, &places).unwrap();
     let listing = Command::new("tar").arg("-tzf").arg(&prepared.archive).output().unwrap();
     let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
-    for wanted in ["machine/qemu.log", "description.txt", "summary.json", "manifest.txt"] {
+    for wanted in ["machine/vmm.log", "description.txt", "summary.json", "manifest.txt"] {
         assert!(listing.lines().any(|line| line.ends_with(wanted)), "{wanted} not in {listing}");
     }
     // What is never gathered is not in it, so cannot be: the keys, the answer disc.
@@ -223,10 +224,10 @@ fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined
 fn native_vmm_log_is_collected_and_redacted_in_the_report_bundle() {
     let (root, places) = world("vmm-log");
     let run = places.support.join("Run/windows-11");
-    fs::remove_file(run.join("qemu.log")).unwrap();
+    fs::write(run.join("host.out"), "graphics ready\n").unwrap();
     fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
     fs::write(
-        run.join(crate::vmm::NATIVE_LOG_FILE),
+        run.join(NATIVE_LOG_FILE),
         format!(
             "guesthouse-vmm: started {}/Library/x for Quill's Windows password=hunter2 code=k7mn-p3xq-ab9d-w4ht fp={}\n",
             root.display(),
@@ -235,12 +236,12 @@ fn native_vmm_log_is_collected_and_redacted_in_the_report_bundle() {
     )
     .unwrap();
 
-    // Native-only run collects machine/vmm.log without reporting machine/qemu.log as missing.
+    // A complete native run should have no missing machine logs.
     let req = request();
     let found = collect::collect(&req, &places);
     assert!(found.has_run_logs);
     assert!(found.items.iter().any(|(name, _)| name == "machine/vmm.log"));
-    assert!(!found.missing.iter().any(|(name, _)| name == "machine/qemu.log"));
+    assert!(!found.missing.iter().any(|(name, _)| name.starts_with("machine/")), "{:?}", found.missing);
 
     let prepared = prepare(&req, &found, &places).unwrap();
     let vmm_log = fs::read_to_string(prepared.folder.join("machine/vmm.log")).unwrap();

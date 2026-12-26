@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 pub mod metal;
 pub mod pacing;
+pub mod vrr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct FrameSlotToken {
@@ -68,8 +69,8 @@ impl MetalPresentConfig {
     pub fn from_env_values(drawables: Option<&str>, vsync: Option<&str>, metal_cursor: Option<&str>) -> Self {
         Self {
             drawables: match drawables {
-                Some("3") => 3,
-                _ => 2,
+                Some("2") => 2,
+                _ => 3,
             },
             vsync: matches!(vsync.map(str::to_ascii_lowercase).as_deref(), Some("1" | "true" | "on")),
             metal_cursor: !matches!(metal_cursor, Some("0")),
@@ -656,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_uses_metal_for_direct_to_display_and_config_defaults_to_two_drawables() {
+    fn fullscreen_uses_metal_for_direct_to_display_and_config_defaults_to_three_drawables() {
         assert_eq!(
             select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::Auto),
             PresentRoute::MetalLayer
@@ -678,9 +679,9 @@ mod tests {
             PresentRoute::MetalLayer
         );
         let default_cfg = MetalPresentConfig::from_env_values(None, None, None);
-        assert_eq!(default_cfg, MetalPresentConfig { drawables: 2, vsync: false, metal_cursor: true });
-        let custom_cfg = MetalPresentConfig::from_env_values(Some("3"), Some("1"), Some("0"));
-        assert_eq!(custom_cfg, MetalPresentConfig { drawables: 3, vsync: true, metal_cursor: false });
+        assert_eq!(default_cfg, MetalPresentConfig { drawables: 3, vsync: false, metal_cursor: true });
+        let custom_cfg = MetalPresentConfig::from_env_values(Some("2"), Some("1"), Some("0"));
+        assert_eq!(custom_cfg, MetalPresentConfig { drawables: 2, vsync: true, metal_cursor: false });
     }
 
     #[test]
@@ -923,5 +924,23 @@ mod tests {
             fn gh_screen_test_rgha_edr_and_metal() -> libc::c_int;
         }
         assert_eq!(unsafe { gh_screen_test_rgha_edr_and_metal() }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_metalfx_spatial_upscaler_passes() {
+        assert_eq!(unsafe { crate::ffi::gh_screen_test_metalfx() }, 0);
+    }
+
+    #[test]
+    fn metalfx_prefers_metal_route_in_auto_mode_and_respects_force_layer() {
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::Auto),
+            PresentRoute::MetalLayer
+        );
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::ForceLayer),
+            PresentRoute::ZeroBlitLayer
+        );
     }
 }

@@ -862,17 +862,8 @@ static HRESULT APIENTRY create_queryheap12(D3D12DDI_HDEVICE h,
 
 static void APIENTRY destroy_queryheap12(D3D12DDI_HDEVICE h, D3D12DDI_HQUERYHEAP hqh)
 {
-	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
-
 	UNREFERENCED_PARAMETER(h);
-	if (qh && qh->stamps) {
-		umd_free(qh->stamps);
-		qh->stamps = NULL;
-	}
-	if (qh && qh->inner) {
-		ID3D12QueryHeap_Release(qh->inner);
-		qh->inner = NULL;
-	}
+	umd12_query_heap_destroy(hqh.pDrvPrivate);
 }
 
 static SIZE_T APIENTRY calc_cmdsig_size12(D3D12DDI_HDEVICE h,

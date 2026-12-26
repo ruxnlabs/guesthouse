@@ -1,7 +1,7 @@
 //! The virtio-serial controller of a native machine and the ports on it, for the same uses as QEMU's:
 //!
 //! - Windows has the controller from its install on. The guest's service runs the agent only while it sees
-//!   one, or the Kosm-Bus hub, which every native machine has: either does, and so do both.
+//!   one, or the Guesthouse-Bus hub, which every native machine has: either does, and so do both.
 //! - A Linux or plain guest has the clipboard's port (`vm_args/clipboard_port.rs`).
 //! - The plugins have theirs (`vm_args/plugin_ports.rs`).
 //!
