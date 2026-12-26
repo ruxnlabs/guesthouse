@@ -154,6 +154,7 @@ fn a_look_brings_the_memory_card_its_figures() {
     std::fs::create_dir_all(&process).unwrap();
     let words = [
         context.paths.qemu.display().to_string(),
+        "-qmp".to_owned(),
         format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display()),
         format!("file={},format=qcow2", machine.disk),
     ];

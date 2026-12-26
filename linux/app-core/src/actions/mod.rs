@@ -40,9 +40,11 @@ mod pause;
 mod plugin_firewall;
 mod recipe;
 mod remote_access;
+mod room;
 pub mod running_tools;
 mod scan_exclusions;
 mod sign_in;
+mod slot_cleanup;
 mod ubuntu;
 mod virtio_disk;
 mod virtio_net;
@@ -57,8 +59,7 @@ use crate::disk_image::{NOT_LARGER, backing::check_before_use, disk_size_gib, le
 use crate::failure::{Failure, Result};
 use crate::gpu_identity::{PciIdentity, read_state};
 use crate::gpu_maker::GpuMaker;
-use crate::guest_memory::is_no_room;
-use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
+use crate::host::{GIB, cpu_list, fits_now, smaller_start};
 use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
@@ -102,6 +103,8 @@ use intel_files::complete_intel_driver;
 pub(crate) use nvme_move::{pending as nvme_pending, state_files as nvme_state_files};
 use plugin_firewall::apply_plugin_firewall;
 use remote_access::apply_remote_access;
+pub use room::smaller_start_note;
+use room::{start_if_there_is_room, wait_for_memory};
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::fs::File;
@@ -116,7 +119,6 @@ pub(crate) use virtio_disk::{
 pub(crate) use virtio_net::state_files as virtio_net_state_files;
 use window_speed::apply_window_speed;
 
-const MEMORY_WAIT: Duration = Duration::from_secs(20);
 const LOCK_FILE: &str = "guesthouse.lock";
 const STOP_WAIT_SECONDS: u64 = 100;
 
@@ -147,6 +149,10 @@ pub const CONTINUE_TASK: &str = "continue";
 /// whole: what the machine was started for stays noted (`app_windows::rest`).
 pub const KEEP_WORD: &str = "keep";
 
+/// Said with [`PAUSE_TASK`] as the PC goes to sleep, and with [`CONTINUE_TASK`] as it wakes, which then
+/// continues no machine the user paused.
+pub const SLEEP_WORD: &str = "sleep";
+
 /// What a task can still do to a machine paused on purpose: pause and continue it, and shut it down,
 /// which continues it first, restart it the same way, or cut its power.
 const WHILE_PAUSED: [&str; 6] = [PAUSE_TASK, CONTINUE_TASK, "stop", "restart", "force", "clean_up"];
@@ -164,6 +170,8 @@ pub struct Task<'a> {
     watch_after_start: bool,
     /// Windows is up with nobody signed in, so its desktop is set up once someone signs in.
     desktop_owed: bool,
+    /// What it was asked to do did not happen.
+    failed: bool,
     /// What a start's snapshot before it has to finish, and tell.
     pub(crate) auto: AutoStart,
     /// Set when guest tools could not be updated to match this host build.
@@ -186,6 +194,7 @@ impl<'a> Task<'a> {
             ram_this_run: None,
             watch_after_start: false,
             desktop_owed: false,
+            failed: false,
             auto: AutoStart::default(),
             tools_behind: false,
             tools_newer: None,
@@ -209,6 +218,7 @@ impl<'a> Task<'a> {
             started: start_of(self.context, pid),
             step: step.to_owned(),
             error: self.error.clone(),
+            failed: self.failed,
         }
     }
 
@@ -279,18 +289,15 @@ fn pin(context: &Context, machine: &Machine, plan: &mut VmPlan) {
     }
 }
 
-/// A VM's memory comes back a few seconds after it stops, once the daemon has really gone. If it's
-/// still short after that, the start says so.
-fn wait_for_memory(task: &Task) {
-    let end = task.now() + MEMORY_WAIT;
-    let ram = u64::from(task.machine_this_run().ram_gib) * GIB;
-    while fits_now(task.context, ram).is_some() && task.now() < end {
-        task.sleep(KEY_POLL);
-    }
+pub fn start(task: &mut Task) -> Result<()> {
+    slot_cleanup::prepare_start(task)?;
+    let tight = room::check_without_gpu(task)?;
+    start_checked(task)?;
+    task.error = [task.error.as_str(), &tight.unwrap_or_default()].join(" ").trim().to_owned();
+    Ok(())
 }
 
-pub fn start(task: &mut Task) -> Result<()> {
-    clear_interrupted_setup(task.context, &task.machine)?;
+fn start_checked(task: &mut Task) -> Result<()> {
     if task.machine.kind == Kind::Linux {
         return ubuntu::start(task);
     }
@@ -341,14 +348,6 @@ pub fn start(task: &mut Task) -> Result<()> {
         task.error = [note.as_str(), &task.error].join(" ").trim().to_owned();
     }
     Ok(())
-}
-
-/// What a machine that started with less RAM than its own is told.
-pub fn smaller_start_note(gib: u32, own: u32) -> String {
-    format!(
-        "Only room for {gib} GiB of RAM, so Windows has {gib} GiB this time, not {own}. Close some programs \
-         before the next start to give it all {own}."
-    )
 }
 
 /// Starts a GPU machine. One that fails leaves nothing running, and says why.
@@ -440,10 +439,13 @@ fn start_gpu_vm_once(task: &mut Task) -> Result<PciIdentity> {
         plan.live_ram = crate::live_ram::Layout::new(machine.ram_gib, budget.ceiling_gib);
     }
     plan.driver_disc = nv_store::driver_disc_for_start(task);
-    let started = task.host.start(&plan, &machine);
-    if started.is_err() && task.pid().is_none() {
-        // The daemon and shared memory are still there.
-        task.host.release()?;
+    let mut started = task.host.start(&plan, &machine);
+    if let Err(why) = &started
+        && task.pid().is_none()
+    {
+        // The daemon and shared memory are still there. One that stays doesn't hide why the start failed.
+        let released = task.host.release().or_else(|again| if again == *why { Ok(()) } else { Err(again) });
+        started = crate::stopped::with_cleanup(started, released);
     }
     started.map(|()| plan.render_identity)
 }
@@ -673,21 +675,6 @@ fn turn_off_after_failed_start(task: &mut Task) {
     }
 }
 
-/// Starts what has just been installed, if it fits. An install that worked is good news, and a full
-/// PC doesn't change that: the machine stays Off with Start ready.
-pub(super) fn start_if_there_is_room(task: &mut Task, what: &str) -> Result<()> {
-    let too_large = !task.machine.uses_startup_ram()
-        && u64::from(task.machine.ram_gib) > ram_limit_for(task.context, &task.machine)?;
-    let started = if too_large { Err(Failure::new("")) } else { start(task) };
-    match started {
-        Err(failure) if too_large || is_no_room(&failure) => {
-            task.error = format!("{what} is installed. There isn't room to start it right now.");
-            Ok(())
-        }
-        other => other,
-    }
-}
-
 fn after_reboot(task: &mut Task) -> Result<()> {
     // Before the wait, so this doesn't start again while it runs.
     note_boot(task)?;
@@ -731,17 +718,21 @@ fn restart(task: &mut Task) -> Result<()> {
     start(task).map(|()| recipe::after_start(task))
 }
 
+/// Why the VM did not do as asked, as the end of a sentence of ours.
+fn reason(error: &std::io::Error) -> String {
+    error.to_string().trim_end_matches('.').to_owned()
+}
+
 /// For a guest left paused.
 fn resume(task: &mut Task) -> Result<()> {
     task.step("Resuming the VM");
     let vm = vm_in_slot(task.context, None);
-    let _ = vm.cont();
-    task.error = if matches!(vm.is_running(), Ok(Some(true))) {
-        "The VM had been left paused. It is running again."
-    } else {
-        "The VM is paused and would not resume."
-    }
-    .to_owned();
+    let asked = vm.cont();
+    task.error = match (vm.is_running(), asked) {
+        (Ok(Some(true)), _) => "The VM had been left paused. It is running again.".to_owned(),
+        (_, Ok(())) => "The VM is paused and would not resume.".to_owned(),
+        (_, Err(why)) => format!("The VM is paused and would not resume: {}.", reason(&why)),
+    };
     Ok(())
 }
 
@@ -802,7 +793,9 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         finish_all_cut_short(task)?;
     }
     match task.action.as_str() {
+        PAUSE_TASK if first == Some(SLEEP_WORD) => pause::pause_for_sleep(task),
         PAUSE_TASK => pause::pause(task),
+        CONTINUE_TASK if first == Some(SLEEP_WORD) => pause::go_on_after_sleep(task),
         CONTINUE_TASK => {
             // Continued by the user, it is theirs to pause again.
             if first != Some(KEEP_WORD) {
@@ -902,6 +895,7 @@ pub fn run_task(
                 started: None,
                 step: String::new(),
                 error: error.0.clone(),
+                failed: true,
             };
             let _ = write_task(context, None, &record);
             return Err(error);
@@ -912,6 +906,7 @@ pub fn run_task(
     let result = lock.and_then(|_lock| run_action(&mut task, arguments));
     if let Err(error) = &result {
         task.error = error.0.clone();
+        task.failed = true;
     }
     #[cfg(feature = "live-ram-preview")]
     let watched = if result.is_ok() && action == "start" && task.machine.uses_startup_ram() {

@@ -182,3 +182,37 @@ fn start_without_a_jail_keeps_helpers_jailed_when_kernel_supports_it() {
     assert!(!recorded.contains("JAIL=off"), "helpers must stay jailed on ABI >= 4 + seccomp: {recorded}");
     assert!(recorded.contains("--require-sandbox 0"), "{recorded}");
 }
+
+#[cfg(feature = "live-ram-preview")]
+#[test]
+fn native_start_never_reserves_a_live_ram_ceiling_memfd() {
+    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
+    fn record_reserve(
+        _: &Context,
+        _: guesthouse_daemon::slot::Slot,
+        bytes: u64,
+    ) -> crate::Result<crate::guest_memory::GuestMemory> {
+        RESERVED_BYTES.store(bytes, Ordering::SeqCst);
+        Err(crate::Failure::new("stop after reserve check"))
+    }
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.reserve_memory = record_reserve;
+    let machine = Machine { vmm_backend: VmmBackend::Native, ram_gib: 8, ..gpu_machine() };
+    let mut plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
+    plan.live_ram = crate::live_ram::Layout::new(8, 24);
+    assert!(plan.live_ram.is_some());
+    let bins = NativeVmmBinaries {
+        vmm: scratch.program("bin/guesthouse-vmm", "#!/bin/sh\nexit 0\n"),
+        bus_helper: Some(scratch.program("bin/guesthouse-bus-helper", "#!/bin/sh\nexit 0\n")),
+        nvfwd_worker: None,
+        virgl_worker: None,
+    };
+    let err = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins)).unwrap_err();
+    assert_eq!(err.0, "stop after reserve check");
+    assert_eq!(RESERVED_BYTES.load(Ordering::SeqCst), 8 * crate::host::GIB);
+}

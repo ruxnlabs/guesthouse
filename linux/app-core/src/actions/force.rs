@@ -3,19 +3,17 @@
 
 use super::*;
 
-/// Immediate hard reset via QMP `system_reset`, without waiting on guest ACPI (#1003).
+/// Immediate hard reset by whatever runs the VM, without waiting on guest ACPI (#1003).
 pub(super) fn force_restart(task: &mut Task) -> Result<()> {
     #[cfg(feature = "live-ram-preview")]
     if live_ram::started(task).is_some() {
         return Err(Failure::new("Shut this VM down and start it again so its memory can be checked."));
     }
     task.step("Force restarting the VM");
-    let _ = write_log(task.context, "force_restart: sending QMP system_reset");
-    let reset = vm_in_slot(task.context, None).reset();
-    if reset.is_err_and(|error| error.kind() == std::io::ErrorKind::NotConnected) {
-        return Err(Failure::new("Could not reach QEMU to force restart the machine."));
-    }
-    Ok(())
+    let _ = write_log(task.context, "force_restart: asking the VM to reset");
+    vm_in_slot(task.context, None)
+        .reset()
+        .map_err(|error| Failure(format!("The machine was not restarted: {}.", reason(&error))))
 }
 
 fn signal(pid: u32, sent: Signal) {
@@ -53,7 +51,10 @@ pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
         }
     }
     if task.pid().is_some() {
-        return Err(Failure::new("QEMU will not stop, even when killed."));
+        return Err(Failure::new("The VM will not stop, even when killed."));
+    }
+    if !crate::processes::wait_slot_clear(task.context, None, crate::processes::SLOT_CLEAR_WAIT) {
+        return Err(Failure::new("The VM is still ending and will not stop, even when killed."));
     }
     if was_up && let Err(failure) = crate::stopped::saved(task.context, &task.machine) {
         task.error = failure.0;
@@ -62,14 +63,20 @@ pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
     crate::remote_view::sweep_clocks(task.context, &task.machine);
     crate::plugins::end(task.context, None);
     // Helpers live in their own process groups and survive killing the start task; end them for
-    // every machine kind, not only Windows GPU machines that go on to `release()`.
+    // every machine kind, not only Windows GPU machines that go on to `release()`, unless another
+    // live VM still uses this slot.
     crate::vm_host::end_helpers(task.context);
-    if task.machine.has_gpu() { task.host.release() } else { Ok(()) }
+    crate::vm_host::clean_recorded_native_files(task.context);
+    let release = if task.machine.has_gpu() { task.host.release() } else { Ok(()) };
+    if release.is_err() && !task.error.is_empty() {
+        return crate::stopped::with_cleanup(Err(Failure(task.error.clone())), release);
+    }
+    release
 }
 
 pub(super) fn clean_up(task: &mut Task) -> Result<()> {
     task.step("Cleaning up after the VM");
-    if task.pid().is_none() {
+    if !crate::processes::any_vm_in_slot(task.context, None) {
         crate::remote_view::end(task.context, None);
         crate::remote_view::sweep_clocks(task.context, &task.machine);
         crate::plugins::end(task.context, None);

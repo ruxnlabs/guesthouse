@@ -6,34 +6,34 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 
+fn helper_last_words(log_file: &Path) -> Option<String> {
+    capped_log::settled(log_file);
+    let bytes = fs::read(log_file).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    let cut = line.char_indices().rev().nth(LAST_WORDS_BYTES - 1).map_or(0, |(at, _)| at);
+    let clean: String = line[cut..].chars().filter(|ch| !ch.is_control()).collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
 impl LocalHost<'_> {
-    /// Terminates any managed `guesthouse-bus-helper` (including legacy `guesthouse-kosm-helper`)
-    /// and noted native `swtpm` processes still running for this slot, escalating from `SIGTERM` to
-    /// `SIGKILL` if any verified helper stays alive past the graceful wait window.
+    /// Terminates any managed `guesthouse-bus-helper` (including legacy `guesthouse-kosm-helper`), GPU
+    /// worker, or native `swtpm` processes still running for this slot using verified
+    /// `(pid, start_time)` pidfds, signalling a process group only when the helper is proven to lead
+    /// it, and escalating from `SIGTERM` to `SIGKILL`.
     pub(super) fn end_bus_helpers(&self) {
-        let pids = bus_helper_pids(self.context, None);
-        if pids.is_empty() {
+        let helpers = bus_helper_processes(self.context, None);
+        if helpers.is_empty() {
             return;
         }
-        for pid in pids {
-            terminate(Some(pid));
-        }
-        let clock = &self.context.clock;
-        let graceful_end = clock.now() + Duration::from_secs(AFTER_SIGTERM_SECONDS);
-        while !bus_helper_pids(self.context, None).is_empty() && clock.now() < graceful_end {
-            clock.sleep(POLL);
-        }
-        let stubborn = bus_helper_pids(self.context, None);
-        if !stubborn.is_empty() {
-            for pid in stubborn {
-                force_kill(Some(pid));
-            }
-            let kill_end = clock.now() + Duration::from_secs(AFTER_SIGKILL_SECONDS);
-            while !bus_helper_pids(self.context, None).is_empty() && clock.now() < kill_end {
-                clock.sleep(POLL);
-            }
-        }
-        if bus_helper_pids(self.context, None).is_empty() {
+        let stopped = stop_verified_processes(
+            self.context,
+            &helpers,
+            Duration::from_secs(AFTER_SIGTERM_SECONDS),
+            Duration::from_secs(AFTER_SIGKILL_SECONDS),
+            POLL,
+        );
+        if stopped && bus_helper_processes(self.context, None).is_empty() {
             self.clear_native_notes();
         }
     }
@@ -78,9 +78,9 @@ impl LocalHost<'_> {
         if jail_off {
             command.env("GUESTHOUSE_JAIL", "off");
         }
-        // A bus helper binds before it enters its jail. Give it a private way to report success
-        // afterwards, separate from both log streams and from the VMM's one connection.
-        let ready = if matches!(spec.kind, NativeHelperKind::Nvfwd | NativeHelperKind::Virgl) {
+        // Helpers and `virgl-worker` bind sockets before entering their jail and initializing.
+        // Give them a private readiness channel on stdin separate from logs and the VMM socket.
+        let ready = if spec.kind == NativeHelperKind::Nvfwd {
             command.stdin(Stdio::null());
             None
         } else {
@@ -136,20 +136,57 @@ impl LocalHost<'_> {
         let end = clock.now() + spec.ready_within();
         if let Some(mut ready) = ready {
             let mut byte = [0];
-            if ready.read_exact(&mut byte).is_err() || byte != *b"\n" {
+            let got = ready.read_exact(&mut byte);
+            if !matches!(&got, Ok(()) if byte == *b"\n") {
+                if matches!(&got, Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof) {
+                    // Let a failing helper finish exiting without reaping its zombie before
+                    // `end_qemu` cleans up any child process group it may have spawned.
+                    let settle_end = std::time::Instant::now() + Duration::from_millis(500);
+                    while std::time::Instant::now() < settle_end {
+                        let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).ok();
+                        if crate::process_stat::has_ended(stat.as_deref()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 self.end_qemu(&mut child);
-                return Err(Failure(format!(
-                    "The VM did not start: {} exited early or did not report readiness in time.",
-                    spec.kind.display_name()
-                )));
+                let timed_out = matches!(
+                    &got,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        )
+                );
+                let message = match helper_last_words(&spec.log_file) {
+                    Some(reason) if timed_out => format!(
+                        "The VM did not start: {} did not report readiness in time: {reason}",
+                        spec.kind.display_name()
+                    ),
+                    Some(reason) => {
+                        format!("The VM did not start: {} exited early: {reason}", spec.kind.display_name())
+                    }
+                    None => format!(
+                        "The VM did not start: {} exited early or did not report readiness in time.",
+                        spec.kind.display_name()
+                    ),
+                };
+                return Err(Failure(message));
             }
         }
         loop {
             if let Some(status) = child.try_wait()? {
-                return Err(Failure(format!(
-                    "The VM did not start: {} exited early ({status}).",
-                    spec.kind.display_name()
-                )));
+                let message = match helper_last_words(&spec.log_file) {
+                    Some(reason) => format!(
+                        "The VM did not start: {} exited early ({status}): {reason}",
+                        spec.kind.display_name()
+                    ),
+                    None => {
+                        format!("The VM did not start: {} exited early ({status}).", spec.kind.display_name())
+                    }
+                };
+                return Err(Failure(message));
             }
             if spec.socket.exists() {
                 break;
@@ -171,8 +208,6 @@ impl LocalHost<'_> {
     /// `guesthouse-jail --tpm` when sandboxing is required, returning a tracked `Child` so early
     /// helper or VMM failures cleanly terminate it.
     fn spawn_native_tpm(&self, spec: &NativeTpmSpec, jail_off: bool) -> Result<Child> {
-        let pattern = swtpm_pattern(&spec.socket);
-        let _ = Command::new("pkill").args(["-f", &pattern]).status();
         if let Some(sock_dir) = spec.socket.parent() {
             ensure_private_dir(sock_dir)?;
         }
@@ -269,16 +304,18 @@ impl LocalHost<'_> {
             let _ = fs::remove_file(self.run_file(BOOTS_FILE));
             self.keep_last_run();
             self.note_machine(machine)?;
-            self.end_passt();
-            self.end_bus_helpers();
+            self.end_helpers();
             let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
             // Its last machine's guest said how its own GPU went there, which would be taken for this one's.
             let _ = fs::remove_file(self.run_file(GUEST_SERIAL));
         }
 
+        let run_owner = run_files::capture_run_owner(self.context);
+
         remove_native_files(plan);
         remove_stale_path(&self.run_file(TPM_SUBDIR));
         self.clear_native_notes();
+        run_files::clear_manifest(self.context);
 
         let native_plan = match run {
             Some(run) => NativeVmmLaunchPlan::build_with_namespaces(
@@ -289,6 +326,7 @@ impl LocalHost<'_> {
             )?,
             None => initial_plan,
         };
+        let run_baseline = run_files::snapshot_baseline(plan, &native_plan);
         jailing::write_note(&plan.run_folder, &native_plan.jail_note)?;
 
         let (memory, mut daemon) = if plan.is_gpu() {
@@ -322,16 +360,34 @@ impl LocalHost<'_> {
             (None, None)
         };
 
+        let cleanup_failed = |helpers: &mut Vec<Child>,
+                              daemon: Option<Child>,
+                              vmm_note: Option<(u32, u64)>,
+                              manifest_id: Option<(u64, u64)>| {
+            self.end_children(helpers);
+            if let Some(mut daemon) = daemon {
+                self.end_qemu(&mut daemon);
+            }
+            if run_files::clean_failed_start(
+                self.context,
+                plan,
+                &native_plan,
+                &run_baseline,
+                run_owner,
+                vmm_note,
+                manifest_id,
+            ) {
+                self.clear_native_notes();
+            }
+        };
+
         let mut helpers =
             Vec::with_capacity(native_plan.helpers.len() + usize::from(native_plan.tpm.is_some()));
         if let Some(ref tpm_spec) = native_plan.tpm {
             match self.spawn_native_tpm(tpm_spec, native_plan.jail_off) {
                 Ok(child) => helpers.push(child),
                 Err(err) => {
-                    if let Some(mut daemon) = daemon {
-                        self.end_qemu(&mut daemon);
-                    }
-                    self.clear_native_notes();
+                    cleanup_failed(&mut helpers, daemon, None, None);
                     return Err(err);
                 }
             }
@@ -349,11 +405,7 @@ impl LocalHost<'_> {
                     helpers.push(child);
                 }
                 Err(err) => {
-                    self.end_children(&mut helpers);
-                    if let Some(mut daemon) = daemon {
-                        self.end_qemu(&mut daemon);
-                    }
-                    self.clear_native_notes();
+                    cleanup_failed(&mut helpers, daemon, None, None);
                     return Err(err);
                 }
             }
@@ -368,11 +420,7 @@ impl LocalHost<'_> {
             let encoded = serde_json::to_vec(&forwards_note)
                 .map_err(|err| Failure(format!("Could not encode {NATIVE_FORWARDS_FILE}: {err}")))?;
             if let Err(err) = write_private_file(&self.run_file(NATIVE_FORWARDS_FILE), &encoded) {
-                self.end_children(&mut helpers);
-                if let Some(mut daemon) = daemon {
-                    self.end_qemu(&mut daemon);
-                }
-                self.clear_native_notes();
+                cleanup_failed(&mut helpers, daemon, None, None);
                 return Err(err.into());
             }
         }
@@ -382,24 +430,14 @@ impl LocalHost<'_> {
             {
                 Ok(output) => output,
                 Err(err) => {
-                    self.end_children(&mut helpers);
-                    if let Some(mut daemon) = daemon {
-                        self.end_qemu(&mut daemon);
-                    }
-                    let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
-                    self.clear_native_notes();
+                    cleanup_failed(&mut helpers, daemon, None, None);
                     return Err(err);
                 }
             };
         let stdout_log = match output.try_clone() {
             Ok(file) => file,
             Err(err) => {
-                self.end_children(&mut helpers);
-                if let Some(mut daemon) = daemon {
-                    self.end_qemu(&mut daemon);
-                }
-                let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
-                self.clear_native_notes();
+                cleanup_failed(&mut helpers, daemon, None, None);
                 return Err(err.into());
             }
         };
@@ -424,30 +462,39 @@ impl LocalHost<'_> {
         {
             Ok(child) => child,
             Err(error) => {
-                self.end_children(&mut helpers);
-                if let Some(mut daemon) = daemon {
-                    self.end_qemu(&mut daemon);
-                }
-                let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
-                self.clear_native_notes();
+                cleanup_failed(&mut helpers, daemon, None, None);
                 return Err(not_run(&native_plan.program.display().to_string(), &error));
             }
         };
-        let _ = self.note_native_pid(VMM_NOTE_FILE, vmm.id());
+        let vmm_started = self.note_native_pid(VMM_NOTE_FILE, vmm.id()).ok().flatten();
+        let vmm_note = vmm_started.map(|started| (vmm.id(), started));
+        let manifest_id = run_files::record_manifest(
+            self.context,
+            plan,
+            &native_plan,
+            &run_baseline,
+            Some(vmm.id()),
+            vmm_started,
+        );
 
         let answered = if let Some(ref mut daemon) = daemon {
             self.wait_for_agent(machine, &mut vmm, daemon)
         } else {
-            self.wait_for_monitor(&mut vmm)
+            let wait = if native_plan.tpm.is_some() { NATIVE_TPM_MONITOR_WAIT } else { MONITOR_WAIT };
+            self.wait_for_monitor_within(&mut vmm, wait, "guesthouse-vmm")
         };
-        if answered.is_err() {
+        if answered.is_ok() {
+            let _ = run_files::record_manifest(
+                self.context,
+                plan,
+                &native_plan,
+                &run_baseline,
+                Some(vmm.id()),
+                vmm_started,
+            );
+        } else {
             self.end_qemu(&mut vmm);
-            self.end_children(&mut helpers);
-            if let Some(mut daemon) = daemon {
-                self.end_qemu(&mut daemon);
-            }
-            let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
-            self.clear_native_notes();
+            cleanup_failed(&mut helpers, daemon, vmm_note, manifest_id);
         }
         answered
     }

@@ -155,6 +155,25 @@ mod tests {
         assert!(!task.desktop_owed);
     }
 
+    #[test]
+    fn a_start_whose_vm_goes_off_ends_at_once_and_says_so() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        let agent = Arc::new(ScriptedAgent::answering(&[NO_DESKTOP; 60]));
+        context.agent = agent.clone();
+        fs::create_dir_all(context.run_folder(None)).unwrap();
+        let vm = machine(&context);
+        crate::agent::make_token(&context, &vm).unwrap();
+        let output = context.run_folder(None).join(crate::vm_args::OUTPUT_FILE);
+        fs::write(output, format!("{}\n", crate::stopped::tests::GAVE_UP)).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "start", vm);
+        let said = boot(&mut task).unwrap_err().0;
+        assert!(said.contains("turned off before its Windows desktop"), "{said}");
+        assert!(said.contains("may be missing"), "what the VM said as it went is told too: {said}");
+        assert!(asked(&agent).is_empty(), "a VM that is gone is not asked");
+    }
+
     /// Windows restarted into its recovery screen and was turned off there (issue 844): the VM is
     /// gone, so the wait ends at once and the machine is only off, with nothing to say.
     #[test]

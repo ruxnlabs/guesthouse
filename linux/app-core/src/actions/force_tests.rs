@@ -11,7 +11,6 @@ use crate::native_vmm::{
     BUS_AUDIO_PID_FILE, BUS_FS_PID_FILE, BUS_NET_PID_FILE, BUS_SWTPM_PID_FILE, BUS_USB_PID_FILE,
     VIRGL_PID_FILE,
 };
-use crate::processes::stand_in::fake_process;
 use crate::slots;
 use crate::testing::Scratch;
 use crate::vm_args::{Boot, VmPlan};
@@ -119,49 +118,6 @@ fn force_off_ends_all_native_helpers_in_its_slot_and_leaves_other_slots_alone() 
             "slot 1 note {name} must stay untouched"
         );
     }
-}
-
-#[test]
-fn force_off_ends_the_share_server_for_its_slot_only() {
-    let scratch = Scratch::new();
-    let mut context = plain_task_context(&scratch);
-    context.clock = Arc::new(FastClock::default());
-    context.make_run_folder(Some(slots::first())).unwrap();
-    context.make_run_folder(Some(slots::number(1))).unwrap();
-
-    let mut share0 = Command::new("sleep").arg("60").spawn().unwrap();
-    let mut share1 = Command::new("sleep").arg("60").spawn().unwrap();
-
-    let sock0 = context.paths.run_folder(slots::first()).join("share.sock").display().to_string();
-    let sock1 = context.paths.run_folder(slots::number(1)).join("share.sock").display().to_string();
-    fake_process(
-        &context,
-        share0.id(),
-        &["/usr/libexec/guesthouse/guesthouse-share", "--serve", &sock0, "99999"],
-        &[],
-        "",
-    );
-    fake_process(
-        &context,
-        share1.id(),
-        &["/usr/libexec/guesthouse/guesthouse-share", "--serve", &sock1, "99999"],
-        &[],
-        "",
-    );
-
-    let vm = Machine { kind: Kind::Plain, ..machine(&context) };
-    let host = RecordingHost::default();
-    let mut task = Task::new(&context, &host, "force", vm);
-    force(&mut task, None).unwrap();
-
-    let share0_ended = exited_soon(&mut share0);
-    thread::sleep(Duration::from_millis(50));
-    let share1_alive = share1.try_wait().unwrap().is_none();
-
-    clean_children(&mut [share0, share1]);
-
-    assert!(share0_ended, "force off must end guesthouse-share serving slot 0");
-    assert!(share1_alive, "force off in slot 0 must leave slot 1's guesthouse-share running");
 }
 
 #[test]

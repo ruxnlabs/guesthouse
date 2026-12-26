@@ -557,5 +557,139 @@ fn a_vm_is_only_the_machines_whose_disk_it_starts_from() {
         assert_eq!(crate::backend_switch::check_off(&context, &lent).unwrap_err().0, DISK_IN_USE);
         let problems = crate::start_checks::start_problems(&context, &lent).unwrap();
         assert!(problems.iter().any(|problem| problem.contains("This machine is running.")), "{problems:?}");
+
+#[test]
+fn leftovers_detects_lingering_native_helpers_for_all_machine_kinds() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let slot0 = slots::first();
+    let slot1 = slots::number(1);
+    let run0 = context.paths.run_folder(slot0);
+    let run1 = context.paths.run_folder(slot1);
+    let notes0 = context.paths.notes_folder(slot0);
+    fs::create_dir_all(&notes0).unwrap();
+
+    // No GPU-PV daemon, no /dev/shm files, no VMM: empty slot has no leftovers.
+    assert_eq!(leftovers(&context, Some(slot0)), None);
+    assert!(all_leftovers(&context).is_empty());
+
+    // A lingering native net helper (e.g. start task killed mid-start) is reported as a leftover.
+    let net0 = run0.join("bus-net.sock").display().to_string();
+    fake_process(
+        &context,
+        601,
+        &["/usr/libexec/guesthouse/guesthouse-bus-helper", "net-helper", "--socket", &net0],
+        &[],
+        "",
+    );
+    fs::write(notes0.join(BUS_NET_PID_FILE), "601 601\n").unwrap();
+
+    let first_token = leftovers(&context, Some(slot0)).expect("lingering helper must be a leftover");
+    assert_eq!(all_leftovers(&context), BTreeMap::from([(0, first_token)]));
+    assert_eq!(leftovers(&context, Some(slot1)), None, "slot 0 helper must not affect slot 1");
+
+    // Replacing the helper with a new process (different pid/start_time) changes the leftover token.
+    fs::remove_dir_all(context.processes.join("601")).unwrap();
+    let virgl0 = run0.join("virgl.sock").display().to_string();
+    fake_process(
+        &context,
+        602,
+        &["/usr/libexec/guesthouse/guesthouse-virgl-worker", "--sock", &virgl0],
+        &[],
+        "",
+    );
+    fs::write(notes0.join(VIRGL_PID_FILE), "602 602\n").unwrap();
+    let second_token = leftovers(&context, Some(slot0)).expect("virgl-worker must be a leftover");
+    assert_ne!(first_token, second_token);
+
+    // While a VMM runs in slot 0, helpers in slot 0 are NOT leftovers.
+    let vmm_sock0 = run0.join(VMM_CONTROL_SOCKET).display().to_string();
+    fake_process(
+        &context,
+        603,
+        &[
+            "/usr/libexec/guesthouse/guesthouse-vmm",
+            "--run-dir",
+            run0.to_str().unwrap(),
+            "--vmm-sock",
+            &vmm_sock0,
+        ],
+        &[],
+        "",
+    );
+    assert_eq!(leftovers(&context, Some(slot0)), None);
+    assert!(all_leftovers(&context).is_empty());
+    fs::remove_dir_all(context.processes.join("603")).unwrap();
+
+    // Unnoted swtpm serving slot 1's run folder is detected only in slot 1 (never slot 0).
+    let swtpm_ctrl1 = format!("type=unixio,path={}/tpm/tpm.sock", run1.display());
+    fake_process(&context, 604, &["/usr/bin/swtpm", "socket", "--tpm2", "--ctrl", &swtpm_ctrl1], &[], "");
+    assert_eq!(bus_helper_pids(&context, Some(slot1)), vec![604]);
+    assert!(leftovers(&context, Some(slot1)).is_some());
+    assert!(!bus_helper_pids(&context, Some(slot0)).contains(&604));
+}
+
+#[test]
+fn leftover_helpers_do_not_exhaust_free_slots_without_open_app() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+
+    for n in 0..4u8 {
+        let run = context.run_folder(Some(slots::number(n)));
+        fake_process(
+            &context,
+            700 + u32::from(n),
+            &["/x/guesthouse-bus-helper", "net-helper", "--socket", &format!("{}/net.sock", run.display())],
+            &[],
+            "",
+        );
+        assert_eq!(
+            crate::tasks::free_slot(&context),
+            Some(slots::first()),
+            "cut-start helpers in slot {n} must not block free_slot"
+        );
+    }
+
+    context.slot = slots::number(2);
+    assert_eq!(
+        crate::tasks::free_slot(&context),
+        Some(slots::number(2)),
+        "fixed slot with leftover helper must remain reusable by the next start"
+    );
+}
+
+#[test]
+fn reading_a_slot_pid_or_socket_file_does_not_count_as_a_running_vm() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let slot = slots::first();
+    context.make_run_folder(Some(slot)).unwrap();
+    let run = context.run_folder(Some(slot));
+
+    let vmm_pid = run.join(crate::native_vmm::VMM_PID_FILE).display().to_string();
+    let qemu_pid_file = run.join(crate::vm_args::PID_FILE).display().to_string();
+    let vmm_sock = run.join(VMM_CONTROL_SOCKET).display().to_string();
+    let qmp_unix = format!("unix:{}/qmp.sock,server=on,wait=off", run.display());
+
+    // Inspection tools mentioning slot runtime paths without VM flags must never look like a VM.
+    fake_process(&context, 801, &["/usr/bin/tail", "-f", &vmm_pid], &[], "");
+    fake_process(&context, 802, &["/usr/bin/less", &qemu_pid_file], &[], "");
+    fake_process(&context, 803, &["/usr/bin/stat", &vmm_sock], &[], "");
+    assert!(!any_vm_in_slot(&context, Some(slot)), "readers of pid/socket paths must not count as a VM");
+    assert_eq!(crate::tasks::free_slot(&context), Some(slot));
+
+    // Real VM CLI flag pairs must still be detected regardless of executable path.
+    let real_cases: [&[&str]; 5] = [
+        &["/other/qemu", "-qmp", &qmp_unix],
+        &["/other/qemu", "-pidfile", &qemu_pid_file],
+        &["/other/vmm", "--vmm-sock", &vmm_sock],
+        &["/other/vmm", "--pid-file", &vmm_pid],
+        &["/other/vmm", "--run-dir", run.to_str().unwrap()],
+    ];
+    for (idx, words) in real_cases.into_iter().enumerate() {
+        let pid = 810 + idx as u32;
+        fake_process(&context, pid, words, &[], "");
+        assert!(any_vm_in_slot(&context, Some(slot)), "paired VM flag should match: {words:?}");
+        fs::remove_dir_all(context.processes.join(pid.to_string())).unwrap();
     }
 }

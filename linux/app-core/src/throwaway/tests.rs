@@ -433,6 +433,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
         started: None,
         step: String::new(),
         error: String::new(),
+        ..Default::default()
     };
     crate::tasks::write_task(&context, Some(slots::first()), &record).unwrap();
     delete_finished(&context, true);

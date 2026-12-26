@@ -19,6 +19,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod failed_start;
 mod share;
 
 /// Time that only moves when something sleeps.
@@ -279,6 +280,7 @@ fn guest_saying(context: &mut Context, gpu: &'static str) -> Machine {
     let vm = machine(context);
     crate::agent::make_token(context, &vm).unwrap();
     fs::create_dir_all(context.run_folder(None)).unwrap();
+    with_vm_running(context);
     vm
 }
 
@@ -394,33 +396,6 @@ fn a_gpu_that_is_a_moment_late_is_waited_for() {
     let host = RecordingHost::default();
     let task = Task::new(&context, &host, "start", vm);
     assert!(gpu_found(&task));
-}
-
-#[test]
-fn a_gpu_start_that_fails_after_the_vm_is_up_turns_it_off() {
-    let scratch = Scratch::new();
-    let mut context = plain_task_context(&scratch);
-    context.clock = Arc::new(FakeClock::default());
-    let vm = machine(&context);
-    let host = RecordingHost::default();
-    let mut task = Task::new(&context, &host, "start", vm);
-    let booted = boot(&mut task);
-    assert!(booted.unwrap_err().0.contains("desktop never came up"));
-    assert_eq!(host.said(), ["start gpu", "stop 30"]);
-}
-
-#[test]
-fn a_vm_that_will_not_stop_after_a_failed_start_is_forced_and_keeps_the_first_reason() {
-    let scratch = Scratch::new();
-    let mut context = plain_task_context(&scratch);
-    context.clock = Arc::new(FakeClock::default());
-    let vm = machine(&context);
-    let host = RecordingHost::default();
-    *host.stop_answer.lock().unwrap() = Some(Err(Failure::new("it would not go")));
-    let mut task = Task::new(&context, &host, "start", vm);
-    let booted = boot(&mut task);
-    assert!(booted.unwrap_err().0.contains("desktop never came up"));
-    assert_eq!(host.said(), ["start gpu", "stop 30", "release"]);
 }
 
 #[test]

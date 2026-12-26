@@ -67,6 +67,7 @@ pub fn install(task: &mut Task) -> Result<()> {
         return Err(Failure::new(NOT_IN_FOLDER));
     }
     crate::native_limits::check_install(context, &task.machine)?;
+    super::slot_cleanup::clear_leftover_helpers(context);
     let mut found = start_problems(context, &task.machine)?;
     found.retain(|problem| !problem.contains("is missing"));
     if !Path::new(&task.machine.iso).exists() {
@@ -75,6 +76,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     if let Some(problem) = found.into_iter().next() {
         return Err(Failure(problem));
     }
+    super::room::check_without_gpu(task)?;
     task.step(steps::PREPARING);
     super::recipe::reset(task);
     // A new install is a new guest, with host keys of its own.

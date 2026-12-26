@@ -6,8 +6,7 @@
 //! install that's run again goes on where it stopped, and the machine stays the Mac it was first
 //! made as: a second boot image would be another Mac to Apple.
 
-use super::Task;
-use super::macos::start;
+use super::{Task, start};
 use crate::failure::{Failure, Result};
 use crate::macos_part::{self, KEXT_SET, KEXTS_FOLDER, REIMS_UTIL};
 use crate::macos_setup::{FIRMWARE_CODE_FILE, FIRMWARE_VARS_FILE, MACOS_VERSION};

@@ -25,8 +25,10 @@ use std::fs;
 use std::path::PathBuf;
 
 /// The note that a machine was paused on purpose, in its slot's notes folder. It holds the
-/// machine's id, as a slot is any machine's.
+/// machine's id, as a slot is any machine's, and then [`FOR_SLEEP`] on a line of its own if the PC's
+/// sleep paused it and not the user.
 pub const NOTE_FILE: &str = "guesthouse-paused";
+const FOR_SLEEP: &str = "sleep";
 /// What anything that needs the guest says of a paused machine, rather than waiting on it.
 pub const PAUSED: &str = "The machine is paused. Continue it first.";
 /// The makers whose cards a GPU machine has been paused and continued on. One is added here once
@@ -44,13 +46,27 @@ fn note_file(context: &Context, slot: Option<Slot>) -> PathBuf {
 
 /// Whether this machine was paused on purpose in this slot, or in this process's own.
 pub fn on_purpose(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
-    fs::read_to_string(note_file(context, slot)).is_ok_and(|noted| noted.trim() == machine.id)
+    let noted = fs::read_to_string(note_file(context, slot)).unwrap_or_default();
+    noted.lines().next().is_some_and(|id| id.trim() == machine.id)
+}
+
+/// Whether that was for the PC's sleep, so that its wake may continue it. A pause of the user's never is,
+/// whenever it came.
+pub fn for_sleep(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
+    let noted = fs::read_to_string(note_file(context, slot)).unwrap_or_default();
+    on_purpose(context, machine, slot) && noted.lines().nth(1) == Some(FOR_SLEEP)
 }
 
 /// Notes that the machine in this process's slot is being paused on purpose.
 pub fn write_note(context: &Context, machine: &Machine) -> std::io::Result<()> {
     crate::context::make_private_folder(&context.notes_folder(None))?;
     fs::write(note_file(context, None), &machine.id)
+}
+
+/// The same for the PC's sleep.
+pub fn write_sleep_note(context: &Context, machine: &Machine) -> std::io::Result<()> {
+    crate::context::make_private_folder(&context.notes_folder(None))?;
+    fs::write(note_file(context, None), format!("{}\n{FOR_SLEEP}\n", machine.id))
 }
 
 /// Takes the note away from this process's slot, if there is one.

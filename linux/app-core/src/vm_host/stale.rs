@@ -1,5 +1,6 @@
 //! What an earlier run leaves in the run folder and the notes folder that a start clears first.
 
+use super::run_files::{GH_BUS_FILES, HV_SOCKETS};
 use crate::input::INPUT_SOCKET;
 use crate::monitor::{MAIN_SOCKET, WATCH_SOCKET};
 use crate::native_vmm::serial_ports;
@@ -121,11 +122,8 @@ pub(super) const STALE_NATIVE_NOTES: [&str; 16] = [
     guesthouse_jail::launch::CUT_FILE,
 ];
 
-/// Hyper-V sockets created by `guesthouse-vmm` when Hyper-V is active; only unlinked if socket.
-const HV_SOCKETS: [&str; 4] = ["hv-agent.sock", "hv-clipboard.sock", "hv-session.sock", "hv-share.sock"];
-
-/// Clears the run folder of the plan's machine of [`STALE_NATIVE_FILES`] and of what is
-/// in the place of its serial ports' sockets, before `guesthouse-vmm` starts there.
+/// Clears the run folder of the plan's machine of [`STALE_NATIVE_FILES`], Guesthouse-Bus runtime files,
+/// and of what is in the place of its serial ports' sockets, before `guesthouse-vmm` starts there.
 pub(super) fn remove_native_files(plan: &VmPlan) {
     remove_native_files_in(&plan.run_folder, serial_ports::sockets(plan));
     // A previous VMM may have run with Hyper-V sockets and no unlink
@@ -139,7 +137,7 @@ pub(super) fn remove_native_files(plan: &VmPlan) {
 }
 
 fn remove_native_files_in(run_folder: &std::path::Path, extra: impl IntoIterator<Item = String>) {
-    for name in STALE_NATIVE_FILES.into_iter().map(str::to_owned).chain(extra) {
+    for name in STALE_NATIVE_FILES.into_iter().chain(GH_BUS_FILES).map(str::to_owned).chain(extra) {
         let _ = std::fs::remove_file(run_folder.join(name));
     }
 }

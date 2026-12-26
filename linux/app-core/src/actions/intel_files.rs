@@ -150,6 +150,7 @@ mod tests {
         fs::create_dir_all(&run).unwrap();
         let serial = run.join(SERIAL_FILE);
         fs::write(&serial, BOOT_LINE).unwrap();
+        crate::actions::tests::with_vm_running(&context);
         let mut listing = String::new();
         for entry in fs::read_dir(&folder).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();

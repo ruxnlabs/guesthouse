@@ -54,7 +54,7 @@ use crate::network;
 use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
-use crate::tasks::{State, Status, launch_if, status, still_working};
+use crate::tasks::{State, Status, launch_if, status, status_after, still_working};
 use args::{Command, Parsed, parse};
 use json_out::{Output, non_empty};
 use pick::find;
@@ -647,18 +647,17 @@ fn show_status(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Re
 /// between two looks is in the log, so it is said all the same.
 fn follow(
     context: &Context,
-    machine: &Machine,
     steps: &mut Steps,
     out: &mut dyn Write,
     mut ended: impl FnMut() -> bool,
-) -> Result<Status> {
+) -> Result<()> {
     loop {
         let done = ended();
         for step in steps.new_steps() {
             writeln!(out, "{step}")?;
         }
         if done {
-            return Ok(status(context, machine));
+            return Ok(());
         }
         context.clock.sleep(POLL);
     }
@@ -698,7 +697,7 @@ fn run_task_if(
     still: impl Fn() -> bool,
 ) -> Result<Option<Status>> {
     let mut steps = Steps::from_end(context, action);
-    let mut task = launch_if(context, action, machine, arguments, None, still)?;
+    let (slot, mut task) = launch_if(context, action, machine, arguments, None, still)?;
     if !wait {
         return Ok(None);
     }
@@ -706,7 +705,8 @@ fn run_task_if(
     let pid = task.id();
     let ended = || !matches!(task.try_wait(), Ok(None)) || !still_working(context, pid);
     let mut progress = out.progress();
-    follow(context, machine, &mut steps, &mut progress, ended).map(Some)
+    follow(context, machine, &mut steps, &mut progress, ended)?;
+    Ok(Some(status_after(context, machine, slot)))
 }
 
 /// What a task that ended without a word of its own still owes the person who waited for it.
@@ -809,6 +809,15 @@ fn stop_with(
     let name = &machine.name;
     let forced = action == "force";
     let before = status(context, machine);
+    // What the stop before this one left still holds its slot and the VM's memory.
+    if before.state == State::Off
+        && let Some(slot) = crate::vm_host::slot_of_gpu_daemon(context, machine)
+    {
+        let last = status_after(context, machine, slot);
+        if last.failed {
+            return Err(follow_up(&last, format!("The GPU daemon of {name} has not ended.")));
+        }
+    }
     match (before.state, action) {
         (State::Off, _) => {
             if out.is_json() {
@@ -833,6 +842,9 @@ fn stop_with(
     let found = run_task_if(context, machine, action, arguments, true, out, still)?.unwrap_or_default();
     if found.state != State::Off {
         return Err(follow_up(&found, format!("{name} is still running.")));
+    }
+    if found.failed {
+        return Err(follow_up(&found, format!("{name} is off, but something went wrong. log has more.")));
     }
     if !found.error.is_empty() {
         writeln!(out.progress(), "Note: {}", found.error)?;

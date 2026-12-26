@@ -280,12 +280,12 @@ fn status_shows_native_network_mode_and_only_through_cut() {
 fn every_step_is_said_even_one_that_comes_and_goes_between_two_looks() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    let machine = make(&context, "work", "Office PC", Kind::Plain);
+    make(&context, "work", "Office PC", Kind::Plain);
     write_log(&context, "start from an earlier task").unwrap();
     let mut steps = Steps::from_end(&context, "start");
     let mut looks = 0;
     let mut out = Vec::new();
-    follow(&context, &machine, &mut steps, &mut out, || {
+    follow(&context, &mut steps, &mut out, || {
         let lines: &[&str] = match looks {
             0 => &["start Checking the machine"],
             // Two steps and the end of a task, all in the time between two looks.
@@ -386,6 +386,95 @@ fn a_task_that_fails_ends_the_command_with_its_error() {
     let (out, result) = said(&context, "start work");
     assert_eq!(result, Err(Problem::Failed(Failure::new("It broke."))));
     assert_eq!(out, "Starting the VM\n");
+}
+
+#[test]
+fn turning_a_machine_off_fails_if_its_gpu_daemon_stays_and_a_mere_note_is_no_failure() {
+    const STAYS: &str = "The daemon has not ended.";
+    for failed in [true, false] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = make(&context, "work", "Office PC", Kind::Windows);
+        context.make_run_folder(None).unwrap();
+        running(&context, &machine, 40);
+        let daemon = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+        let runtime = context.paths.runtime.display().to_string();
+        fake_process(&context, 50, &[&daemon, &runtime], &["GUESTHOUSE_SLOT=0"], "");
+        let record = TaskRecord {
+            action: "force".into(),
+            machine: "work".into(),
+            error: STAYS.into(),
+            failed,
+            ..Default::default()
+        };
+        let ended = scratch.write("record.json", serde_json::to_string(&record).unwrap());
+        let script = format!(
+            "#!/bin/sh\nrm -r '{}'\ncat '{}' > '{}'\n",
+            context.processes.join("40").display(),
+            ended.display(),
+            crate::tasks::task_path(&context, None).display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+        let refused = || Err(Problem::Failed(Failure::new(STAYS)));
+        if !failed {
+            let (out, result) = said(&context, "off work");
+            assert_eq!(
+                (out.as_str(), result),
+                ("Note: The daemon has not ended.\nOffice PC is off.\n", Ok(()))
+            );
+            // A guest that shut down by itself leaves its daemon too, until somebody looks.
+            assert_eq!(said(&context, "off work").1, Ok(()));
+            continue;
+        }
+        assert_eq!(said(&context, "off work").1, refused());
+        assert_eq!(said(&context, "off work").1, refused(), "it is still there");
+        fs::remove_dir_all(context.processes.join("50")).unwrap();
+        assert_eq!(said(&context, "off work"), ("Office PC is already off.\n".to_owned(), Ok(())));
+    }
+}
+
+/// An older task of the machine left its words in a lower slot, where all went well.
+#[test]
+fn how_a_task_ended_is_told_by_its_own_slot() {
+    const STAYS: &str = "The daemon has not ended.";
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = make(&context, "work", "Office PC", Kind::Windows);
+    let second = crate::slots::number(1);
+    context.make_run_folder(None).unwrap();
+    context.make_run_folder(Some(second)).unwrap();
+    let old = TaskRecord { action: "stop".into(), machine: "work".into(), ..Default::default() };
+    write_task(&context, None, &old).unwrap();
+    let qemu = context.paths.qemu.display().to_string();
+    let monitor = format!("unix:{}/qmp.sock,server=on", context.run_folder(Some(second)).display());
+    let disk = format!("file={},format=qcow2", machine.disk);
+    fake_process(&context, 40, &[&qemu, "-qmp", &monitor, &disk], &[], "");
+    let daemon = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+    let runtime = context.paths.runtime.display().to_string();
+    fake_process(&context, 50, &[&daemon, &runtime], &["GUESTHOUSE_SLOT=1"], "");
+    let record = TaskRecord { error: STAYS.into(), failed: true, ..old };
+    let ended = scratch.write("record.json", serde_json::to_string(&record).unwrap());
+    let file = crate::tasks::task_path(&context, Some(second));
+    let script = format!(
+        "#!/bin/sh\nrm -r '{}'\nflock '{}' cat '{}' > '{}.end' && mv '{}.end' '{}'\n",
+        context.processes.join("40").display(),
+        runtime,
+        ended.display(),
+        file.display(),
+        file.display(),
+        file.display()
+    );
+    scratch.program("program/guesthouse-task", &script);
+    let refused = || Err(Problem::Failed(Failure::new(STAYS)));
+    assert_eq!(said(&context, "off work").1, refused());
+    assert_eq!(said(&context, "off work").1, refused(), "it is still there");
+    // A task at work counts before any words left in a lower slot.
+    fs::remove_dir_all(context.processes.join("50")).unwrap();
+    fake_process(&context, 60, &["guesthouse-task"], &[], "");
+    let started = crate::tasks::start_of(&context, 60);
+    let at_work = TaskRecord { action: "start".into(), pid: 60, started, failed: false, ..record };
+    write_task(&context, Some(second), &at_work).unwrap();
+    assert!(crate::tasks::status(&context, &machine).busy);
 }
 
 #[test]

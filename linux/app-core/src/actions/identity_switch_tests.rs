@@ -97,7 +97,7 @@ struct Rig {
 }
 
 impl Rig {
-    /// A guest on a QEMU that can set the identity, with the identity script in the program folder.
+    /// A guest that comes up and stays, on a QEMU that can set the identity, with the identity script in the program folder.
     fn new(scratch: &Scratch, answers: &[&str]) -> Self {
         let mut context = plain_task_context(scratch);
         scratch.write("program/guest/gpu-identity.ps1", "make the package");
@@ -107,17 +107,12 @@ impl Rig {
         fs::create_dir_all(&folder).unwrap();
         let serial = folder.join(SERIAL_FILE);
         fs::write(&serial, BOOT_LINE).unwrap();
+        crate::actions::tests::with_vm_running(&context);
         let guest = Arc::new(Guest { scripted: ScriptedAgent::answering(answers), serial });
         context.agent = guest.clone();
         let machine = machine(&context);
         crate::agent::make_token(&context, &machine).unwrap();
         Self { context, guest, machine }
-    }
-
-    /// A VM that comes up and stays, as one whose start gets as far as its desktop does.
-    fn keeps_running(self) -> Self {
-        crate::actions::tests::with_vm_running(&self.context);
-        self
     }
 
     fn boot(&self, host: &RecordingHost) -> (Result<()>, String) {
@@ -143,8 +138,7 @@ fn identities(host: &RecordingHost) -> Vec<PciIdentity> {
 fn the_start_that_stages_the_package_ends_on_nvidias_number_after_one_new_vm() {
     let scratch = Scratch::new();
     let rig =
-        Rig::new(&scratch, &[DESKTOP_UP, GPU_UP, STAGED, DESKTOP_UP, GPU_UP, RESTARTED, DESKTOP_UP, GPU_UP])
-            .keeps_running();
+        Rig::new(&scratch, &[DESKTOP_UP, GPU_UP, STAGED, DESKTOP_UP, GPU_UP, RESTARTED, DESKTOP_UP, GPU_UP]);
     let host = RecordingHost::default();
     let (result, error) = rig.boot(&host);
     assert_eq!(result, Ok(()));
@@ -168,7 +162,7 @@ fn the_start_that_stages_the_package_ends_on_nvidias_number_after_one_new_vm() {
 #[test]
 fn a_start_already_due_its_windows_restart_needs_no_new_vm() {
     let scratch = Scratch::new();
-    let rig = Rig::new(&scratch, &[DESKTOP_UP, GPU_UP, RESTARTED, DESKTOP_UP, GPU_UP]).keeps_running();
+    let rig = Rig::new(&scratch, &[DESKTOP_UP, GPU_UP, RESTARTED, DESKTOP_UP, GPU_UP]);
     write_state(&rig.context, &rig.machine, &staged()).unwrap();
     let host = RecordingHost::default();
     assert_eq!(rig.boot(&host), (Ok(()), String::new()));
@@ -211,7 +205,7 @@ fn a_new_vm_that_will_not_start_leaves_nothing_running() {
     let rig = Rig::new(&scratch, &[DESKTOP_UP, GPU_UP, STAGED]);
     let host = RecordingHost::default();
     let mut task = Task::new(&rig.context, &host, "start", rig.machine.clone());
-    let stand_in = StartsOnce { host: &host, started: Default::default() };
+    let stand_in = StartsOnce { host: &host, context: &rig.context, started: Default::default() };
     task.host = &stand_in;
     let result = boot(&mut task);
     assert_eq!(result, Err(Failure::new("no room")));
@@ -222,6 +216,7 @@ fn a_new_vm_that_will_not_start_leaves_nothing_running() {
 /// A host whose second start fails.
 struct StartsOnce<'a> {
     host: &'a RecordingHost,
+    context: &'a Context,
     started: AtomicBool,
 }
 
@@ -235,6 +230,7 @@ impl VmHost for StartsOnce<'_> {
     }
 
     fn stop(&self, machine: &Machine, seconds: u64) -> Result<Stopped> {
+        let _ = fs::remove_dir_all(&self.context.processes);
         self.host.stop(machine, seconds)
     }
 
@@ -274,7 +270,7 @@ fn a_gpu_missing_once_after_windows_restart_is_tried_again_at_the_next_start_and
     let state = rig.state();
     assert_eq!((state.shown, state.failed_checks, state.failed_script.as_str()), (Shown::Microsoft, 1, ""));
 
-    let rig = rig.keeps_running();
+    let rig = rig;
     answer(&rig, &SWITCH_THAT_WORKS);
     let host = RecordingHost::default();
     assert_eq!(rig.boot(&host), (Ok(()), String::new()));
@@ -296,7 +292,7 @@ fn a_guest_with_no_gpu_on_nvidias_number_fails_two_starts_and_then_starts_on_mic
     let stuck = rig.state();
     assert!(stuck.out_of_tries() && stuck.fell_back() && !stuck.failed_script.is_empty());
 
-    let rig = rig.keeps_running();
+    let rig = rig;
     for _ in 0..3 {
         let before = rig.asked().len();
         // Were the package staged again, this guest would take it and the start would move.

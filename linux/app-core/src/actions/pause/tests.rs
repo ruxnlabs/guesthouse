@@ -5,6 +5,7 @@ use super::super::tests::{machine, plain_task_context};
 use super::super::{CONTINUE_TASK, PAUSE_TASK};
 use super::*;
 use crate::agent::stand_in::ScriptedAgent;
+use crate::clock::Clock;
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::guest_shell::stand_in::ScriptedShell;
@@ -612,4 +613,117 @@ fn a_native_vm_that_stays_paused_after_a_flush_error_warns_and_can_still_continu
     stop_server.store(true, Ordering::SeqCst);
     let _ = std::os::unix::net::UnixStream::connect(&sock);
     server.join().unwrap();
+}
+
+#[test]
+fn only_a_pause_of_the_pcs_sleep_is_undone_by_its_wake() {
+    let scratch = Scratch::new();
+    let (context, vm, monitor) = running(&scratch, plain, "running", "");
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, PAUSE_TASK, vm.clone());
+    pause_for_sleep(&mut task).unwrap();
+    assert!(pause::for_sleep(&context, &vm, None) && status(&context, &vm).state == State::Paused);
+    go_on_after_sleep(&mut task).unwrap();
+    assert_eq!(status(&context, &vm).state, State::Running);
+    // The user's own, also one that came upon the sleep's, or before it.
+    for sleep_first in [true, false] {
+        let [first, second] = if sleep_first { [pause_for_sleep, pause] } else { [pause, pause_for_sleep] };
+        first(&mut task).unwrap();
+        second(&mut task).unwrap();
+        monitor.heard();
+        go_on_after_sleep(&mut task).unwrap();
+        assert_eq!(monitor.names(), [""; 0], "the wake let the user's machine go");
+        assert_eq!(status(&context, &vm).state, State::Paused);
+        go_on(&mut task).unwrap();
+    }
+    assert_eq!(status(&context, &vm).state, State::Running);
+}
+
+/// As a VMM does while the guest restarts: `cont` is refused so many times.
+struct Restarting {
+    qemu: Arc<Qemu>,
+    refusals: std::sync::atomic::AtomicU32,
+}
+
+impl Monitor for Restarting {
+    fn ask(&self, socket: &Path, command: &Command) -> Option<Value> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let refuses = || self.refusals.try_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok();
+        if command.name == "cont" && refuses() {
+            return Some(json!({"error": {"class": "GenericError", "desc": "Busy"}}));
+        }
+        Monitor::ask(&*self.qemu, socket, command)
+    }
+
+    fn ask_handing(&self, _socket: &Path, _file: BorrowedFd<'_>, _commands: &[Command]) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_guest_that_restarts_as_its_pause_fails_is_let_go_or_stays_paused_and_says_so() {
+    for (refusals, goes_on) in [(3, true), (u32::MAX, false)] {
+        let scratch = Scratch::new();
+        let (mut context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "park");
+        context.monitor = Arc::new(Restarting { qemu, refusals: refusals.into() });
+        let host = RecordingHost::default();
+        let failed = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err().0;
+        assert_eq!(paused_on_purpose(&context, &vm), !goes_on);
+        if goes_on {
+            assert_eq!(failed, PARK_FAILED);
+            assert_eq!(status(&context, &vm).state, State::Running);
+        } else {
+            assert_eq!(failed, format!("{STILL_HELD} Busy."));
+            assert_eq!(status(&context, &vm).state, State::Paused);
+        }
+    }
+}
+
+/// While something waits, the VM's process ends, which takes a while with its memory, and another VM gets its
+/// slot and a note of its own.
+struct Ending {
+    context: Context,
+    disk: String,
+    time: crate::clock::stand_in::Ticking,
+}
+
+impl Clock for Ending {
+    fn now(&self) -> Duration {
+        self.time.now()
+    }
+
+    fn sleep(&self, time: Duration) {
+        self.time.sleep(time);
+        if self.context.processes.join("42").exists() {
+            return;
+        }
+        fs::write(self.context.processes.join("40/cmdline"), "").unwrap();
+        let qemu = self.context.paths.qemu.display().to_string();
+        let socket = format!("unix:{}/qmp.sock,server=on", self.context.run_folder(None).display());
+        fake_process(&self.context, 42, &[&qemu, "-qmp", &socket, &self.disk], &[], "");
+        fs::write(self.context.notes_folder(None).join(crate::pause::NOTE_FILE), "another VM's").unwrap();
+    }
+}
+
+#[test]
+fn a_failed_pause_lets_no_other_vm_go_than_the_one_it_held() {
+    let scratch = Scratch::new();
+    let (mut context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "park");
+    let refusing = Arc::new(Qemu {
+        note: qemu.note.clone(),
+        state: Mutex::new("running"),
+        refuse: "cont",
+        heard: Mutex::default(),
+    });
+    context.monitor = refusing.clone();
+    context.clock = Arc::new(Ending {
+        context: context.clone(),
+        disk: "file=/another.qcow2,format=qcow2".into(),
+        time: Default::default(),
+    });
+    let host = RecordingHost::default();
+    assert_eq!(pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err().0, PARK_FAILED);
+    let asked = refusing.names();
+    assert_eq!(asked.iter().filter(|name| *name == "cont").count(), 1, "{asked:?}");
+    assert_eq!(fs::read_to_string(&qemu.note).unwrap(), "another VM's");
 }

@@ -28,8 +28,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 type Words = Vec<Vec<u8>>;
+
+/// The kernel frees a large guest's RAM after its VMM has ended, up to a few seconds for every 64 GiB.
+pub(crate) const SLOT_CLEAR_WAIT: Duration = Duration::from_secs(60);
+const SLOT_CLEAR_FAST_WINDOW: Duration = Duration::from_secs(1);
+const SLOT_CLEAR_FAST_POLL: Duration = Duration::from_millis(50);
+const SLOT_CLEAR_POLL: Duration = Duration::from_millis(200);
 
 /// The RAM's file in shared memory, for a version before the memfds.
 const OLD_RAM_FILE: &str = "ram";
@@ -39,6 +46,7 @@ const BUS_HELPER_TRUNCATED_COMM: &str = "guesthouse-bus-";
 const LEGACY_KOSM_HELPER_TRUNCATED_COMM: &str = "guesthouse-kosm";
 /// Maximum bytes read from a single `(pid, start_time)` note file.
 const MAX_PID_NOTE_BYTES: u64 = 128;
+const SWTPM_BINARY: &str = "swtpm";
 
 /// All app-owned `(pid, start_time)` companion helper and GPU worker note filenames kept inside `<notes>`,
 /// including legacy `kosm-*.pid` notes so upgrades cleanly reap helpers started by earlier versions.
@@ -93,14 +101,43 @@ pub(crate) fn parse_pid_note(text: &str) -> Option<(u32, u64)> {
 
 /// Reads an app-owned `(pid, start_time)` note without following symlinks and verifies that the
 /// process in `processes_dir` is still live (not ended/zombie) with the exact recorded start time.
-pub(crate) fn verified_noted_pid(processes_dir: &Path, note_path: &Path) -> Option<u32> {
+pub(crate) fn verified_noted_seen(processes_dir: &Path, note_path: &Path) -> Option<Seen> {
     let noted = read_pid_note_nofollow(note_path)?;
     let (pid, expected_started) = parse_pid_note(&noted)?;
     let stat = fs::read_to_string(processes_dir.join(pid.to_string()).join("stat")).ok()?;
     if has_ended(Some(&stat)) {
         return None;
     }
-    (start_time(&stat) == Some(expected_started)).then_some(pid)
+    (start_time(&stat) == Some(expected_started)).then_some(Seen { started: expected_started, pid })
+}
+
+/// Verified live PID from an app-owned `(pid, start_time)` note.
+pub(crate) fn verified_noted_pid(processes_dir: &Path, note_path: &Path) -> Option<u32> {
+    verified_noted_seen(processes_dir, note_path).map(|seen| seen.pid)
+}
+
+/// Process group ID from `/proc/<pid>/stat` (field 5, index 2 after the command name).
+pub(crate) fn pgrp_of(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Live processes in `processes_dir` belonging to process group `pgid` that started at or after
+/// `min_started`.
+pub(crate) fn group_members(processes_dir: &Path, pgid: u32, min_started: u64) -> Vec<Seen> {
+    let mut members = Vec::new();
+    for name in sorted_names(processes_dir) {
+        let Ok(pid) = name.parse::<u32>() else { continue };
+        let Ok(stat) = fs::read_to_string(processes_dir.join(name).join("stat")) else { continue };
+        if has_ended(Some(&stat)) || pgrp_of(&stat) != Some(pgid) {
+            continue;
+        }
+        if let Some(started) = start_time(&stat)
+            && started >= min_started
+        {
+            members.push(Seen { started, pid });
+        }
+    }
+    members
 }
 
 fn program_basename(arg0: &[u8]) -> Option<&str> {
@@ -300,69 +337,228 @@ fn leave_out_wrappers(found: &mut Vec<Qemu>) {
     });
 }
 
-fn monitor_word(context: &Context, slot: Slot) -> Vec<u8> {
-    let folder = context.paths.run_folder(slot);
-    format!("unix:{}/{MAIN_SOCKET},", folder.display()).into_bytes()
+struct SlotPatterns {
+    slot: Slot,
+    qmp_unix: Vec<u8>,
+    qmp_unix_comma: Vec<u8>,
+    pid_file: Vec<u8>,
+    vmm_sock: Vec<u8>,
+    vmm_pid: Vec<u8>,
+    run_prefix: Vec<u8>,
+    run_dir: Vec<u8>,
+}
+
+impl SlotPatterns {
+    fn new(context: &Context, slot: Slot) -> Self {
+        let folder = context.paths.run_folder(slot);
+        let qmp_path = folder.join(MAIN_SOCKET);
+        let pid_file = folder.join(crate::vm_args::PID_FILE).into_os_string().into_encoded_bytes();
+        let vmm_sock = folder.join(VMM_CONTROL_SOCKET).into_os_string().into_encoded_bytes();
+        let vmm_pid = folder.join(VMM_PID_FILE).into_os_string().into_encoded_bytes();
+        let run_prefix = format!("{}/", folder.display()).into_bytes();
+        Self {
+            slot,
+            qmp_unix: format!("unix:{}", qmp_path.display()).into_bytes(),
+            qmp_unix_comma: format!("unix:{},", qmp_path.display()).into_bytes(),
+            pid_file,
+            vmm_sock,
+            vmm_pid,
+            run_prefix,
+            run_dir: folder.into_os_string().into_encoded_bytes(),
+        }
+    }
+
+    fn matches_vm(&self, words: &Words) -> bool {
+        words.windows(2).any(|pair| {
+            (pair[0] == b"-qmp" && (pair[1].starts_with(&self.qmp_unix_comma) || pair[1] == self.qmp_unix))
+                || (pair[0] == b"-pidfile" && pair[1] == self.pid_file)
+                || (pair[0] == b"--vmm-sock" && pair[1] == self.vmm_sock)
+                || (pair[0] == b"--pid-file" && pair[1] == self.vmm_pid)
+                || (pair[0] == b"--run-dir" && pair[1] == self.run_dir)
+        })
+    }
+
+    fn matches_swtpm_args(&self, words: &Words) -> bool {
+        words.windows(2).any(|pair| {
+            pair[0] == b"--ctrl"
+                && pair[1].split(|&byte| byte == b',').any(|field| {
+                    field.strip_prefix(b"path=").is_some_and(|p| p.starts_with(&self.run_prefix))
+                })
+        })
+    }
+
+    fn matches_helper_args(&self, words: &Words) -> bool {
+        words.windows(2).any(|pair| {
+            (pair[0] == b"--socket" || pair[0] == b"--sock") && pair[1].starts_with(&self.run_prefix)
+        })
+    }
 }
 
 fn names_slot(context: &Context, words: &Words, slot: Slot) -> bool {
-    let folder = context.paths.run_folder(slot);
-    let wanted = monitor_word(context, slot);
-    let pid_file = folder.join(crate::vm_args::PID_FILE);
-    let pid_file = pid_file.as_os_str().as_encoded_bytes();
-    let run_dir = folder.as_os_str().as_encoded_bytes();
-    let vmm_sock = folder.join(VMM_CONTROL_SOCKET);
-    let vmm_sock = vmm_sock.as_os_str().as_encoded_bytes();
-    let vmm_pid = folder.join(VMM_PID_FILE);
-    let vmm_pid = vmm_pid.as_os_str().as_encoded_bytes();
-    words
-        .iter()
-        .any(|word| word.starts_with(&wanted) || word == pid_file || word == vmm_sock || word == vmm_pid)
-        || words.windows(2).any(|pair| pair[0] == b"--run-dir" && pair[1] == run_dir)
+    SlotPatterns::new(context, slot).matches_vm(words)
+}
+
+struct SlotScan {
+    vm_slots: BTreeSet<u8>,
+    helpers: BTreeMap<u8, BTreeMap<u32, u64>>,
+}
+
+/// Scans `/proc` once across `target_slots` to find (a) any slot used by any live VM process
+/// regardless of executable path or install, and (b) optionally any live managed helpers/`swtpm`
+/// serving those slots. Only processes whose cmdline matches a slot's VM or helper arguments incur
+/// `stat` or `readlink(exe)` lookups.
+fn scan_slots(context: &Context, target_slots: &[Slot], include_helpers: bool) -> SlotScan {
+    let mut vm_slots = BTreeSet::new();
+    let mut helpers: BTreeMap<u8, BTreeMap<u32, u64>> = BTreeMap::new();
+    if target_slots.is_empty() {
+        return SlotScan { vm_slots, helpers };
+    }
+
+    for &slot in target_slots {
+        let notes = context.paths.notes_folder(slot);
+        if verified_noted_pid(&context.processes, &notes.join(VMM_NOTE_FILE)).is_some() {
+            vm_slots.insert(slot.number());
+        }
+        if include_helpers {
+            let entry = helpers.entry(slot.number()).or_default();
+            for note_name in HELPER_PID_NOTES {
+                if let Some(seen) = verified_noted_seen(&context.processes, &notes.join(note_name)) {
+                    entry.insert(seen.pid, seen.started);
+                }
+            }
+        }
+    }
+    if !include_helpers && vm_slots.len() == target_slots.len() {
+        return SlotScan { vm_slots, helpers };
+    }
+
+    let patterns: Vec<SlotPatterns> =
+        target_slots.iter().map(|&slot| SlotPatterns::new(context, slot)).collect();
+    for pid in pids(context) {
+        let Some(words) = process_words(context, pid) else { continue };
+        if words.first().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let mut seen_cache: Option<Option<Seen>> = None;
+        let mut live_seen = || *seen_cache.get_or_insert_with(|| Seen::now(context, pid));
+        for pat in &patterns {
+            let num = pat.slot.number();
+            if !vm_slots.contains(&num) && pat.matches_vm(&words) && live_seen().is_some() {
+                vm_slots.insert(num);
+                if !include_helpers && vm_slots.len() == target_slots.len() {
+                    return SlotScan { vm_slots, helpers };
+                }
+            }
+            if include_helpers {
+                let already_noted = helpers.get(&num).is_some_and(|map| map.contains_key(&pid));
+                if !already_noted {
+                    let maybe_swtpm = pat.matches_swtpm_args(&words);
+                    let maybe_helper = !maybe_swtpm && pat.matches_helper_args(&words);
+                    if (maybe_swtpm || maybe_helper)
+                        && let Some(seen) = live_seen()
+                    {
+                        let exe = process_exe_basename(&context.processes, pid);
+                        let ok = if maybe_swtpm {
+                            match exe.as_deref() {
+                                Some(name) => name == SWTPM_BINARY,
+                                None => words.first().and_then(|w| program_basename(w)) == Some(SWTPM_BINARY),
+                            }
+                        } else {
+                            match exe.as_deref() {
+                                Some(name) => is_managed_helper_binary(name),
+                                None => {
+                                    is_bus_helper_words(&words)
+                                        || is_gpu_worker_words(&words)
+                                        || is_share_program_words(&words)
+                                }
+                            }
+                        };
+                        if ok {
+                            helpers.entry(num).or_default().insert(seen.pid, seen.started);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SlotScan { vm_slots, helpers }
+}
+
+/// Whether any live process on this PC — regardless of program path or installation — uses `slot`'s
+/// run folder as a VM (`qmp.sock`, `qemu.pid`, `vmm.sock`, `vmm.pid`, `--run-dir`, or live
+/// `vmm.note`).
+pub(crate) fn any_vm_in_slot(context: &Context, slot: Option<Slot>) -> bool {
+    let slot = slot.unwrap_or(context.slot);
+    scan_slots(context, &[slot], false).vm_slots.contains(&slot.number())
+}
+
+/// Slot numbers currently used by any live VM process on this PC, scanned in one `/proc` pass.
+pub(crate) fn any_vm_slots(context: &Context, target_slots: &[Slot]) -> BTreeSet<u8> {
+    scan_slots(context, target_slots, false).vm_slots
+}
+
+/// Waits up to `within` until no live VM process (of any install, including a dying wrapper or an
+/// exiting VMM still pinned by `vmm.note`) uses `slot`. Checks immediately first so an already
+/// clear slot adds no sleep to normal shutdown, then polls rapidly during the first second for
+/// short wrapper teardown before falling back to the regular poll interval.
+pub(crate) fn wait_slot_clear(context: &Context, slot: Option<Slot>, within: Duration) -> bool {
+    if !any_vm_in_slot(context, slot) {
+        return true;
+    }
+    let clock = &context.clock;
+    let start = clock.now();
+    let end = start + within;
+    while clock.now() < end {
+        let elapsed = clock.now().saturating_sub(start);
+        let step = if elapsed < SLOT_CLEAR_FAST_WINDOW { SLOT_CLEAR_FAST_POLL } else { SLOT_CLEAR_POLL };
+        let remaining = end.saturating_sub(clock.now());
+        if remaining.is_zero() {
+            break;
+        }
+        clock.sleep(step.min(remaining));
+        if !any_vm_in_slot(context, slot) {
+            return true;
+        }
+    }
+    !any_vm_in_slot(context, slot)
+}
+
+/// Whether `slot` has any live verified companion helper (`bus-helper`, GPU worker, `swtpm`,
+/// `guesthouse-share`, or `passt`) while no live VM process (of any install) uses its run folder.
+pub(crate) fn has_leftover_helpers(context: &Context, slot: Option<Slot>) -> bool {
+    let slot = slot.unwrap_or(context.slot);
+    let scan = scan_slots(context, &[slot], true);
+    if scan.vm_slots.contains(&slot.number()) {
+        return false;
+    }
+    let has_scanned = scan.helpers.get(&slot.number()).is_some_and(|map| !map.is_empty());
+    has_scanned || passt_seen(context, Some(slot)).is_some()
 }
 
 /// Finds all live managed `guesthouse-bus-helper` (and legacy `guesthouse-kosm-helper`),
-/// `guesthouse-nvfwd-worker`, `guesthouse-virgl-worker`, and noted native `swtpm` processes for
-/// `slot`.
+/// `guesthouse-nvfwd-worker`, `guesthouse-virgl-worker`, `guesthouse-share`, and `swtpm` processes
+/// for `slot`, returning each process's verified `(pid, start_time)`.
 ///
 /// Prefers app-owned `(pid, start_time)` notes in `<notes>` and kernel-verified `/proc/<pid>/exe`
 /// basename matching one of the managed worker binaries (falling back to cmdline argv[0] only when
 /// `/proc/<pid>/exe` is unavailable in unit-test fake `/proc` trees, never trusting bare `comm`
 /// alone).
-pub fn bus_helper_pids(context: &Context, slot: Option<Slot>) -> Vec<u32> {
+pub(crate) fn bus_helper_processes(context: &Context, slot: Option<Slot>) -> Vec<Seen> {
     let slot = slot.unwrap_or(context.slot);
-    let mut found = BTreeSet::new();
+    let mut scan = scan_slots(context, &[slot], true);
+    scan.helpers
+        .remove(&slot.number())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pid, started)| Seen { started, pid })
+        .collect()
+}
 
-    // 1. Verified `(pid, start_time)` notes in the app-owned `<notes>` folder.
-    let notes = context.paths.notes_folder(slot);
-    for note_name in HELPER_PID_NOTES {
-        if let Some(pid) = verified_noted_pid(&context.processes, &notes.join(note_name)) {
-            found.insert(pid);
-        }
-    }
-
-    // 2. Fallback scan of `/proc` for live managed helpers & GPU workers serving sockets in `<run>/`.
-    let prefix = format!("{}/", context.paths.run_folder(slot).display()).into_bytes();
-    for pid in pids(context) {
-        if found.contains(&pid) || Seen::now(context, pid).is_none() {
-            continue;
-        }
-        let Some(words) = process_words(context, pid) else { continue };
-        let is_helper = match process_exe_basename(&context.processes, pid) {
-            Some(exe) => is_managed_helper_binary(&exe),
-            None => {
-                is_bus_helper_words(&words) || is_gpu_worker_words(&words) || is_share_program_words(&words)
-            }
-        };
-        let serves_slot = words.windows(2).any(|pair| {
-            (pair[0] == b"--socket" || pair[0] == b"--sock" || pair[0] == b"--serve")
-                && pair[1].starts_with(&prefix)
-        });
-        if is_helper && serves_slot {
-            found.insert(pid);
-        }
-    }
-    found.into_iter().collect()
+/// Finds all live managed `guesthouse-bus-helper`, `guesthouse-nvfwd-worker`,
+/// `guesthouse-virgl-worker`, and `swtpm` PIDs for `slot`.
+pub fn bus_helper_pids(context: &Context, slot: Option<Slot>) -> Vec<u32> {
+    bus_helper_processes(context, slot).into_iter().map(|seen| seen.pid).collect()
 }
 
 /// Finds a VM by its program and run folder.
@@ -371,16 +567,17 @@ pub fn qemu_pid(context: &Context, slot: Option<Slot>) -> Option<u32> {
     qemu_processes(context).into_iter().find(|qemu| qemu.names_slot(context, slot)).map(|qemu| qemu.seen.pid)
 }
 
+/// The passt a jailed QEMU of this slot was started with, verified by PID, start time, and
+/// non-ended state without following symlinks.
+pub(crate) fn passt_seen(context: &Context, slot: Option<Slot>) -> Option<Seen> {
+    let pid_file = context.notes_folder(slot).join(crate::vm_args::PASST_PID_FILE);
+    verified_noted_seen(&context.processes, &pid_file)
+}
+
 /// The passt a jailed QEMU of this slot was started with, by the pid and start time the launcher
 /// noted, so a pid the system has given to something else since isn't taken for it.
 pub fn passt_pid(context: &Context, slot: Option<Slot>) -> Option<u32> {
-    let pid_file = context.notes_folder(slot).join(crate::vm_args::PASST_PID_FILE);
-    let noted = fs::read_to_string(&pid_file).ok()?;
-    let (pid, started) = noted.trim().split_once(' ')?;
-    let pid: u32 = pid.parse().ok()?;
-    let stat = fs::read_to_string(context.processes.join(pid.to_string()).join("stat")).ok()?;
-    let same = start_time(&stat).is_some_and(|time| time.to_string() == started);
-    same.then_some(pid)
+    passt_seen(context, slot).map(|seen| seen.pid)
 }
 
 /// Each running VM, by slot number.
@@ -534,30 +731,97 @@ pub fn memory_taken(context: &Context, slot: Option<Slot>) -> bool {
     holders(context, slot).iter().any(|(pid, _)| !is_own_daemon(context, &pid.to_string(), slot))
 }
 
-/// Identifies what a VM left behind if the guest shut it down, as nothing cleaned up then: the
-/// memory our daemon for the slot still holds, all pinned, or a file a version before the memfds
-/// left in shared memory. Without QEMU either is stale unless a stop is just getting to it, so the
-/// caller waits to see the same one again.
-pub fn leftovers(context: &Context, slot: Option<Slot>) -> Option<u64> {
-    let slot = slot.unwrap_or(context.slot);
-    if context.second_instance()
-        || qemu_pid(context, Some(slot)).is_some()
-        || memory_taken(context, Some(slot))
-    {
+/// Whether `slot`'s shared guest memory or legacy `/dev/shm` RAM file is still held (by another VM
+/// or by our own daemon), checked in a single `holders` scan for `free_slot`.
+pub(crate) fn slot_memory_occupied(context: &Context, slot: Slot) -> bool {
+    let found = holders(context, slot);
+    if found.iter().any(|(pid, _)| !is_own_daemon(context, &pid.to_string(), slot)) {
+        return true;
+    }
+    if context.second_instance() {
+        return false;
+    }
+    !found.is_empty() || fs::metadata(context.paths.shared_file(OLD_RAM_FILE, slot)).is_ok()
+}
+
+fn helper_leftovers_token(helpers: &[Seen]) -> Option<u64> {
+    if helpers.is_empty() {
+        return None;
+    }
+    // FNV-1a 64-bit over each verified (pid, start_time) so two polls only agree on the exact same set.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for seen in helpers {
+        for byte in seen.pid.to_le_bytes().into_iter().chain(seen.started.to_le_bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(hash)
+}
+
+fn slot_leftover_from_scan(context: &Context, slot: Slot, scan: &SlotScan) -> Option<u64> {
+    if scan.vm_slots.contains(&slot.number()) {
+        return None;
+    }
+    let held = holders(context, slot);
+    if held.iter().any(|(pid, _)| !is_own_daemon(context, &pid.to_string(), slot)) {
         return None;
     }
     let old_file = fs::metadata(context.paths.shared_file(OLD_RAM_FILE, slot)).ok().map(|found| found.ino());
-    old_file.or_else(|| holders(context, slot).first().map(|(_, inode)| *inode))
+    old_file.or_else(|| held.first().map(|(_, inode)| *inode)).or_else(|| {
+        let mut found = scan.helpers.get(&slot.number()).cloned().unwrap_or_default();
+        if let Some(passt) = passt_seen(context, Some(slot)) {
+            found.insert(passt.pid, passt.started);
+        }
+        let list: Vec<Seen> = found.into_iter().map(|(pid, started)| Seen { started, pid }).collect();
+        helper_leftovers_token(&list)
+    })
+}
+
+fn slot_used_by_us(context: &Context, slot: Slot) -> bool {
+    let notes = context.paths.notes_folder(slot);
+    if !notes.exists() {
+        return false;
+    }
+    task_path(context, Some(slot)).exists()
+        || HELPER_PID_NOTES.iter().any(|name| notes.join(name).exists())
+        || notes.join(crate::vm_args::PASST_PID_FILE).exists()
+}
+
+/// Identifies what a VM left behind if the guest shut it down or a start was cut short, as nothing
+/// cleaned up then: the memory our daemon for the slot still holds, a file a version before the
+/// memfds left in shared memory, or any verified companion helper (`bus-helper`, `swtpm`,
+/// `virgl-worker`, `nvfwd-worker`, `passt`) still running for this slot while no process (of any
+/// install) uses the run folder as a VM.
+pub fn leftovers(context: &Context, slot: Option<Slot>) -> Option<u64> {
+    let slot = slot.unwrap_or(context.slot);
+    if context.second_instance() {
+        return None;
+    }
+    let scan = scan_slots(context, &[slot], true);
+    slot_leftover_from_scan(context, slot, &scan)
 }
 
 /// Each slot's leftovers, by slot number, for this install to clear up. Another install's VM can be in
-/// a slot too, so only the slots this one has run something in count. A task that's still going may
-/// have just reserved the memory for a VM that's on its way.
+/// a slot too, so only the slots this one has run something in count, and no slot is reported while
+/// any live process uses its run folder as a VM.
 pub fn all_leftovers(context: &Context) -> BTreeMap<u8, u64> {
-    let ours = slots::all().filter(|slot| {
-        task_path(context, Some(*slot)).exists() && !task_alive(context, &read_task(context, Some(*slot)))
-    });
-    ours.filter_map(|slot| Some((slot.number(), leftovers(context, Some(slot))?))).collect()
+    if context.second_instance() {
+        return BTreeMap::new();
+    }
+    let candidates: Vec<Slot> = slots::all()
+        .filter(|slot| {
+            slot_used_by_us(context, *slot) && !task_alive(context, &read_task(context, Some(*slot)))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeMap::new();
+    }
+    let scan = scan_slots(context, &candidates, true);
+    candidates
+        .into_iter()
+        .filter_map(|slot| Some((slot.number(), slot_leftover_from_scan(context, slot, &scan)?)))
+        .collect()
 }
 
 #[cfg(test)]

@@ -12,6 +12,15 @@ use crate::tasks::{TaskRecord, read_task, write_task};
 use crate::vm_args::OUTPUT_FILE;
 use std::fs;
 
+/// A disk failure must neither skip the remaining helpers nor hide an earlier shutdown error.
+pub(crate) fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (result, cleanup) {
+        (Err(first), Err(second)) => Err(Failure(format!("{first} {second}"))),
+        (result, Ok(())) => result,
+        (_, Err(why)) => Err(why),
+    }
+}
+
 /// What this app does to stop a VM on purpose.
 const STOPPING_ACTIONS: [&str; 3] = ["stop", "force", "install"];
 const LAST_WORDS_LINES: usize = 3;

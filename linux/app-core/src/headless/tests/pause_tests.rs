@@ -112,3 +112,66 @@ fn what_pauses_a_machine_by_itself_is_refused_where_it_would_do_nothing() {
         assert_eq!(said(&context, &format!("set lab {setting}")).1, Ok(()), "{setting}");
     }
 }
+
+/// A pretend task program that writes down what it was asked and leaves this record behind.
+fn task_ending_with(scratch: &Scratch, context: &Context, record: &TaskRecord) -> std::path::PathBuf {
+    let asked = scratch.path("asked");
+    let ended = scratch.write("record.json", serde_json::to_string(record).unwrap());
+    let record = crate::tasks::task_path(context, None);
+    // Whoever launched it writes a record too, and holds the launch until then.
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\nflock '{}' cat '{}' > '{}.end' && mv '{}.end' '{}'\n",
+        asked.display(),
+        context.paths.runtime.display(),
+        ended.display(),
+        record.display(),
+        record.display(),
+        record.display()
+    );
+    scratch.program("program/guesthouse-task", &script);
+    asked
+}
+
+#[test]
+fn a_pause_by_hand_takes_over_one_of_the_pcs_sleep() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let lab = make(&context, "lab", "Lab", Kind::Plain);
+    context.make_run_folder(None).unwrap();
+    running(&context, &lab, 40);
+    let done = TaskRecord { action: "pause".into(), machine: "lab".into(), ..TaskRecord::default() };
+    let asked = task_ending_with(&scratch, &context, &done);
+    crate::pause::write_sleep_note(&context, &lab).unwrap();
+    assert_eq!(said(&context, "pause lab").1, Ok(()));
+    assert_eq!(fs::read_to_string(&asked).unwrap(), "pause lab\n", "the task makes it the user's");
+    crate::pause::write_note(&context, &lab).unwrap();
+    assert_eq!(said(&context, "pause lab"), ("Lab is already paused.\n".to_owned(), Ok(())));
+    assert_eq!(fs::read_to_string(asked).unwrap(), "pause lab\n", "that needs no task");
+}
+
+#[test]
+fn a_pause_that_failed_is_a_failure_even_if_the_machine_stays_held() {
+    for failed in [true, false] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let lab = make(&context, "lab", "Lab", Kind::Plain);
+        context.make_run_folder(None).unwrap();
+        running(&context, &lab, 40);
+        let ended = TaskRecord {
+            action: "pause".into(),
+            machine: "lab".into(),
+            error: "It is held.".into(),
+            failed,
+            ..TaskRecord::default()
+        };
+        task_ending_with(&scratch, &context, &ended);
+        crate::pause::write_sleep_note(&context, &lab).unwrap();
+        let (out, result) = said(&context, "pause lab");
+        if failed {
+            assert_eq!(result, Err(Problem::Failed(Failure::new("It is held."))));
+        } else {
+            assert_eq!(result, Ok(()));
+            assert!(out.starts_with("Note: It is held.\nLab is paused."), "{out}");
+        }
+    }
+}

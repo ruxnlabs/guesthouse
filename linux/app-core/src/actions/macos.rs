@@ -184,4 +184,27 @@ mod tests {
         let said = boot_of(&context, &machine, MacosCard::default()).unwrap_err().to_string();
         assert!(said.ends_with("OVMF_CODE.fd is missing."), "{said}");
     }
+
+    /// The room was looked at when it was made, and Apple's installer took a while to come.
+    #[test]
+    fn the_first_start_into_the_installer_is_refused_without_room_like_any_other() {
+        let scratch = Scratch::new();
+        let mut context = crate::actions::tests::plain_task_context(&scratch);
+        context.ram_limit = None;
+        let little = "MemTotal: 67108864 kB\nMemAvailable: 1048576 kB\nSwapFree: 0 kB\n";
+        context.meminfo = scratch.write("meminfo", little);
+        with_macos_part(&context);
+        let kexts = macos_part::file(&context.paths, macos_part::KEXTS_FOLDER);
+        fs::create_dir_all(&kexts).unwrap();
+        fs::write(kexts.join(macos_part::KEXT_SET), "").unwrap();
+        fs::write(macos_part::file(&context.paths, macos_part::REIMS_UTIL), "").unwrap();
+        let iso = scratch.write("mac/installer.img", "installer").display().to_string();
+        let machine = Machine { installing: true, ram_gib: 8, iso, ..mac(&context) };
+        machine.save(&context).unwrap();
+        let host = crate::vm_host::stand_in::RecordingHost::default();
+        let mut task = Task::new(&context, &host, "install", machine);
+        let refused = crate::actions::macos_install::install(&mut task).unwrap_err();
+        assert!(crate::guest_memory::is_no_room(&refused), "{refused}");
+        assert!(!task.machine.installing, "it starts once there is room");
+    }
 }

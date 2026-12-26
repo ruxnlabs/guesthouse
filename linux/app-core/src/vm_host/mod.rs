@@ -6,7 +6,9 @@ mod android_stop;
 mod local;
 mod macos_stop;
 mod private_files;
+mod process_stop;
 mod qemu_probe;
+mod run_files;
 mod stale;
 
 pub use local::{LocalHost, MACHINE_NOTE, last_words, sound_on_this_host};
@@ -16,6 +18,7 @@ use crate::failure::Result;
 use crate::machine::Machine;
 use crate::vm_args::VmPlan;
 use crate::vm_control::vm_in_slot;
+use guesthouse_daemon::slot::Slot;
 
 /// How a VM stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,21 @@ pub fn send_key(context: &Context, key: &str) {
 /// Ends any passt or native companion helpers left running in this process's slot.
 pub(crate) fn end_helpers(context: &Context) {
     LocalHost::new(context).end_helpers();
+}
+
+/// Removes recorded native runtime files (`vmm.pid`, `frames.sock`, etc.) whose `(dev, ino)` still
+/// match, once no VM or companion helper is running in this process's slot.
+pub(crate) fn clean_recorded_native_files(context: &Context) {
+    run_files::clean_recorded_files(context, None);
+}
+
+/// The slot in which the GPU daemon of a VM this machine had is still there.
+pub(crate) fn slot_of_gpu_daemon(context: &Context, machine: &Machine) -> Option<Slot> {
+    let pids = crate::machine::sorted_names(&context.processes);
+    crate::slots::all().find(|slot| {
+        crate::tasks::read_task(context, Some(*slot)).machine == machine.id
+            && pids.iter().any(|pid| crate::daemon::is_own_daemon(context, pid, *slot))
+    })
 }
 
 #[cfg(test)]
@@ -101,9 +119,13 @@ pub mod stand_in {
 #[cfg(test)]
 mod drive_tests;
 #[cfg(test)]
+mod helper_cleanup_tests;
+#[cfg(test)]
 mod native_throwaway_tests;
 #[cfg(test)]
 mod power_button_tests;
+#[cfg(test)]
+mod run_files_tests;
 #[cfg(test)]
 mod stale_tests;
 #[cfg(test)]

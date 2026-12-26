@@ -66,6 +66,9 @@ pub struct TaskRecord {
     pub step: String,
     #[serde(default)]
     pub error: String,
+    /// The task ended without doing what it was for, and `error` says why. Otherwise that is only a note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Where a machine stands. Every host's states are in `guesthouse_state_core`.
@@ -78,6 +81,8 @@ pub struct Status {
     pub step: String,
     /// What went wrong last.
     pub error: String,
+    /// The machine's last task failed, for what `error` says.
+    pub failed: bool,
     /// A task for this machine is running.
     pub busy: bool,
     /// The running task's action, such as `start`, while there is one.
@@ -165,6 +170,7 @@ pub fn slot_of(context: &Context, machine: &Machine) -> Option<Slot> {
     })
 }
 
+
 /// What a guest on an AMD card said of its GPU, which is also kept for its next start: see
 /// [`amd_says::learn`]. Before it says anything, a machine on Venus says why it is.
 fn amd_guest_gpu(context: &Context, machine: &Machine, run_folder: Option<&Path>, learn: bool) -> String {
@@ -202,7 +208,23 @@ pub fn status_looking(
     before: Option<(u8, Seen)>,
     learn: bool,
 ) -> Status {
-    let mut found = what_is_running(context, machine, before);
+    status_with(context, machine, before, learn, None)
+}
+
+/// [`status`] for whoever knows which slot the machine's last task ran in: how it ended is told by that one,
+/// as an older task of the machine can have left its words in another.
+pub(crate) fn status_after(context: &Context, machine: &Machine, slot: Slot) -> Status {
+    status_with(context, machine, None, true, Some(slot))
+}
+
+fn status_with(
+    context: &Context,
+    machine: &Machine,
+    before: Option<(u8, Seen)>,
+    learn: bool,
+    last: Option<Slot>,
+) -> Status {
+    let mut found = what_is_running(context, machine, before, last);
     if learn
         && found.state == State::Off
         && !found.busy
@@ -273,7 +295,12 @@ fn task_died(context: &Context, number: u8, read: &TaskRecord) -> bool {
 }
 
 /// Looks at what is really running, so a VM started some other way counts like any other.
-fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, Seen)>) -> Status {
+fn what_is_running(
+    context: &Context,
+    machine: &Machine,
+    before: Option<(u8, Seen)>,
+    last: Option<Slot>,
+) -> Status {
     let found = running_machine(context, machine).map(|(number, qemu)| (number, qemu.seen));
     let running = found.or_else(|| before.filter(|(_, qemu)| still_running(context, *qemu)));
     let (slot, qemu) = running.unzip();
@@ -288,6 +315,7 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
     let number = slot
         .filter(|running| mine.contains(running))
         .or_else(|| mine.iter().copied().find(|number| task_alive(context, &tasks[number])))
+        .or_else(|| last.map(Slot::number).filter(|last| mine.contains(last)))
         .unwrap_or(*first);
     let task = &tasks[&number];
     if !task_alive(context, task) {
@@ -301,7 +329,8 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
         } else {
             task.error.clone()
         };
-        return Status { state, error, slot, qemu, ..Status::default() };
+        let failed = task.failed || !died.is_empty();
+        return Status { state, error, failed, slot, qemu, ..Status::default() };
     }
     let state = match task.action.as_str() {
         "start" | "restart" | "force_restart" => State::Starting,
@@ -324,6 +353,8 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
         ..Status::default()
     }
 }
+
+const TOO_LATE: &str = "It was no longer wanted once it could start.";
 
 /// Held from the look for a free slot until the task's record says that it is taken. Two commands at the
 /// same moment would find the same slot free, and the second's record would be written over the first's.
@@ -350,10 +381,11 @@ pub fn launch(
     arguments: &[String],
     slot: Option<Slot>,
 ) -> Result<Child> {
-    launch_if(context, action, machine, arguments, slot, || true)
+    launch_if(context, action, machine, arguments, slot, || true).map(|(_, task)| task)
 }
 
-/// The same, if `still` says so once no other task can begin before this one.
+/// The same, and says the slot. `still` is asked once no other launch is under way, as waiting for that can
+/// take longer than what the task is for lasts.
 pub(crate) fn launch_if(
     context: &Context,
     action: &str,
@@ -361,7 +393,7 @@ pub(crate) fn launch_if(
     arguments: &[String],
     slot: Option<Slot>,
     still: impl Fn() -> bool,
-) -> Result<Child> {
+) -> Result<(Slot, Child)> {
     let waits = slot.is_none() && !context.second_instance() && waits_for_clearing_slot(action);
     let deadline = context.clock.now() + SLOT_CLEAR_WAIT;
     let (_alone, slot) = loop {
@@ -434,9 +466,10 @@ pub(crate) fn launch_if(
         started: start_of(context, process.id()),
         step: "Getting ready".to_owned(),
         error: String::new(),
+        failed: false,
     };
     write_task(context, Some(slot), &record)?;
-    Ok(process)
+    Ok((slot, process))
 }
 
 #[cfg(test)]
@@ -577,6 +610,7 @@ mod tests {
             started: None,
             step: "x".into(),
             error: error.into(),
+            failed: false,
         }
     }
 
