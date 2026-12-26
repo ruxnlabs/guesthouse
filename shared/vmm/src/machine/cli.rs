@@ -695,8 +695,10 @@ Options:
                                   EL2 hosts only, default: 0). On Windows it can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
-  --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
-  --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
+  --code <path>                   Read-only UEFI code flash image (OVMF_CODE.fd on x86_64, edk2-aarch64-code.fd on
+                                  ARM64)
+  --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd), one that belongs to --code. x86_64
+                                  firmware built for SMM doesn't start without it, and other forgets its settings
   --uefi-vars <path>              Such a file kept outside of the guest, for firmware built with QEMU_PV_VARS
                                   (Windows hosts only, instead of --vars)
   --secure-boot <0|1>             With --uefi-vars: whether Secure Boot is on, once there is a platform key. The
@@ -714,14 +716,17 @@ Options:
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
   --xhci <0|1>                    Attach xHCI 1.1 controller with USB HID + CD-ROM (default: 1 Windows/CD-ROM/USB)
+  --camera-sock <path>            Attach a USB camera on xHCI, whose pictures come over this Unix socket, on Windows
+                                  over a pipe from its helper
   --usb-helper-sock <path>        Out-of-process UsbHelper Unix socket for sandboxed host USB passthrough
   --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
-  --kernel <path>                 Direct-boot ARM64 Linux kernel image via fw_cfg
-  --initrd <path>                 Initrd image paired with --kernel via fw_cfg
-  --append <cmdline>              Kernel command line paired with --kernel via fw_cfg
+  --kernel <path>                 Linux kernel to start: a bzImage on x86_64, an Image on ARM64
+  --initrd <path>                 Initrd image paired with --kernel
+  --append <cmdline>              Kernel command line paired with --kernel
   --disk-controller <virtio|nvme> Primary boot disk controller, on Linux also sata (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
-  --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
+  --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4). UEFI firmware needs 2 to start
+                                  from an NVMe disk
   --on-disk-full <action>         Linux: report (default) or pause on a full host disk
                                   Continue retries held writes, zeroes and discards.
                                   If space runs out only on flush, even with qcow2,
@@ -759,8 +764,8 @@ Options:
                                   alone. Only the system, administrators and its owner may open it
   --new-full-tpm-state <path>     The same for --tpm-program. Neither TPM can read the other's file
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
-  --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
-  --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd
+  --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock (Mac hosts only)
+  --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd (Mac hosts only)
   --pvg-hostmem-mb <MiB>          pvg-fwd BAR 2 hostmem in MiB (default: 512 Linux, 0 Windows; 0 disables)
   --pvg-kosm-only <0|1>           Expose Kosmodrom-only 1af4:10f1 identity (default: 1)
   --guesthouse-bus <services>     Attach guesthouse-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
@@ -768,6 +773,9 @@ Options:
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
   --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Guesthouse-FS
   --audio-helper-sock <path>      Out-of-process AudioHelper Unix socket for sandboxed CoreAudio
+  --sound-sock <path>             Attach an HD Audio card, played by the sound helper that serves this Unix socket, on
+                                  Windows this pipe (x86_64 Linux and Windows hosts)
+  --sound-microphone <0|1>        Give that card a microphone too (default: 0)
   --net-helper-sock <path>        NetHelper Unix socket the guest's network goes through, Guesthouse-Net's or virtio-net's
   --link-net-helper-sock <path>   NetHelper Unix socket of a second card, the private link to the host (Linux)
   --link-net-mac <mac>            MAC address of the private link's card

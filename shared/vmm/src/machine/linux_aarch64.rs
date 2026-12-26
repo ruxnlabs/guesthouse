@@ -630,6 +630,7 @@ impl Machine {
         use std::sync::OnceLock;
 
         cfg.validate()?;
+        super::linux_checks::check(&cfg)?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
             has_audio_helper: cfg.audio_helper_sock.is_some(),

@@ -932,3 +932,11 @@ fn close_adopted_raw_fds_closes_raw_source_while_preserving_cloexec_duplicates()
         assert_eq!(got, b"x");
     }
 }
+
+#[test]
+fn strict_unlink_paths_include_camera_sock() {
+    let camera = PathBuf::from("/tmp/gh-test/camera.sock");
+    let cfg = MachineConfig { camera_sock: Some(camera.clone()), ..MachineConfig::default() };
+    let paths = collect_strict_unlink_paths(&cfg, 0, None, None);
+    assert!(paths.contains(&camera), "missing camera_sock in {paths:?}");
+}

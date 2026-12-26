@@ -5,6 +5,8 @@
 
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
 mod arm_tpm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod camera_sock;
 mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
@@ -22,6 +24,8 @@ mod hvsock;
 mod input;
 #[cfg(target_os = "linux")]
 pub mod linux_aarch64;
+#[cfg(target_os = "linux")]
+mod linux_checks;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_control_target;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

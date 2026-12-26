@@ -26,6 +26,7 @@ use crate::hypervisor::kvm::{
     CpuAffinity, KvmSynicBackend, KvmVcpuConfig, KvmVcpuInit, KvmVcpuManager, KvmVm, KvmVmConfig,
     KvmVmCoordinator,
 };
+use crate::machine::camera_sock::BoundCameraSocket;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::linux_control_target::{LinuxControlTarget, LinuxSignalWatcher, last_saves};
 use crate::machine::q35::boot::{DirectLinuxBoot, X86Boot};
@@ -337,6 +338,7 @@ impl Machine {
         // Declared first so even implicit device drops share the shutdown time limit.
         let _teardown;
         cfg.validate()?;
+        let settings_missing = super::linux_checks::check(&cfg)?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
             has_audio_helper: cfg.audio_helper_sock.is_some(),
@@ -361,6 +363,7 @@ impl Machine {
             cfg.serial_sock = Some(canonicalize_parent_for_unlink(sock));
         }
         cfg.input_sock = cfg.input_sock.take().map(canonicalize_parent_for_unlink);
+        cfg.camera_sock = cfg.camera_sock.take().map(canonicalize_parent_for_unlink);
         if let Some(sock) = cfg.frame_sock.take() {
             cfg.frame_sock = Some(canonicalize_parent_for_unlink(sock));
         }
@@ -631,6 +634,13 @@ impl Machine {
             ),
             None => None,
         };
+        let bound_camera = match (platform.xhci.as_ref(), cfg.camera_sock.as_deref()) {
+            (Some(xhci), Some(path)) => Some(
+                BoundCameraSocket::bind(path, Arc::clone(xhci))
+                    .map_err(|e| format!("bind --camera-sock {}: {e}", path.display()))?,
+            ),
+            _ => None,
+        };
 
         // 7. Write PID file before entering strict jail.
         let pid_file = cfg.resolved_pid_file().map(canonicalize_parent_for_unlink);
@@ -783,12 +793,27 @@ impl Machine {
             },
             None => None,
         };
+        let camera_sock_guard = match bound_camera {
+            Some(bound) => match bound.start() {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    drop(start_guard);
+                    let _ = vcpus.wait();
+                    drop(serial_sock_guard);
+                    platform.shutdown_gpu_devices();
+                    platform.shutdown_hyperv_devices();
+                    return Err(format!("start camera socket thread: {e}"));
+                }
+            },
+            None => None,
+        };
         let mut ramfb_publisher =
             match platform.ramfb.as_ref().map(|fb| fb.try_start_publisher(RAMFB_REFRESH_HZ)).transpose() {
                 Ok(publisher) => publisher,
                 Err(e) => {
                     drop(start_guard);
                     let _ = vcpus.wait();
+                    drop(camera_sock_guard);
                     drop(serial_sock_guard);
                     platform.shutdown_gpu_devices();
                     platform.shutdown_hyperv_devices();
@@ -887,6 +912,7 @@ impl Machine {
             pub_handle.stop();
         }
         drop(ramfb_publisher);
+        drop(camera_sock_guard);
         drop(serial_sock_guard);
         last_saves.wait();
 
@@ -909,7 +935,7 @@ impl Machine {
             eprintln!("guesthouse-vmm: unmap guest memory: {err}");
         }
 
-        Ok(exit_reason)
+        Ok(super::linux_checks::explained(exit_reason, settings_missing))
     }
 }
 
@@ -945,7 +971,7 @@ fn collect_strict_unlink_paths(
     if let Some(ref p) = cfg.serial_sock {
         paths.push(p.clone());
     }
-    paths.extend(cfg.input_sock.iter().chain(&cfg.frame_sock).cloned());
+    paths.extend(cfg.input_sock.iter().chain(&cfg.frame_sock).chain(&cfg.camera_sock).cloned());
     paths.extend(cfg.virtio_serial.socket_paths().map(Path::to_path_buf));
     if cfg.hvsock {
         paths.extend(hvsock::paths(&cfg.run_dir));

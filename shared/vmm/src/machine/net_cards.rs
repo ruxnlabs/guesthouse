@@ -13,6 +13,41 @@ use crate::pci::{GuesthouseBusPci, PciBdf, PciBus};
 use crate::traits::{IoeventRegistry, IrqChip, Stage2Mapper};
 use crate::virtio::{HelperNetCard, VirtioPciDevice};
 
+/// Rejects `--hostfwd` / `--net-guestfwd` when Linux has no in-process network that would apply them.
+/// When an external net helper is used, the helper owns all forwards; without a helper, only in-process
+/// Guesthouse-Net (`--guesthouse-bus ...+net`) binds them.
+fn check_unused_forwards(cfg: &MachineConfig) -> Result<(), String> {
+    if cfg.hostfwds.is_empty() && cfg.net_guestfwds.is_empty() {
+        return Ok(());
+    }
+    if cfg.bus_net_active() && cfg.net_helper_sock.is_none() {
+        return Ok(());
+    }
+    let (vmm_flag, helper_flag) =
+        if !cfg.hostfwds.is_empty() { ("--hostfwd", "--hostfwd") } else { ("--net-guestfwd", "--guestfwd") };
+    if cfg.no_net {
+        return Err(format!("{vmm_flag} conflicts with --no-net 1"));
+    }
+    if let Some(helper_sock_flag) = cfg
+        .net_helper_sock
+        .as_ref()
+        .map(|_| "--net-helper-sock")
+        .or_else(|| cfg.link_net_helper_sock.as_ref().map(|_| "--link-net-helper-sock"))
+    {
+        return Err(format!(
+            "{vmm_flag} is ignored with {helper_sock_flag}; pass {helper_flag} to guesthouse-bus-helper net-helper instead"
+        ));
+    }
+    if cfg.require_sandbox {
+        return Err(format!(
+            "{vmm_flag} has no network to attach to: pass {helper_flag} to guesthouse-bus-helper net-helper and connect it with --net-helper-sock"
+        ));
+    }
+    Err(format!(
+        "{vmm_flag} has no network to attach to: pass {helper_flag} to guesthouse-bus-helper net-helper (with --net-helper-sock), or enable in-process Guesthouse-Net (--guesthouse-bus net --run-dir <dir> without --net-helper-sock), which runs the VMM without its sandbox"
+    ))
+}
+
 /// Puts the virtio cards the machine is to have on the bus, each connected to its own net helper. Their
 /// threads are started with [`start`].
 pub(super) fn add_virtio(
@@ -23,6 +58,7 @@ pub(super) fn add_virtio(
     irq_of: impl Fn(PciBdf) -> Arc<dyn IrqChip>,
     ioevent: &Arc<dyn IoeventRegistry>,
 ) -> Result<Vec<Arc<HelperNetCard>>, String> {
+    check_unused_forwards(cfg)?;
     if cfg.bus_net_active() || cfg.net_card == crate::machine::NetCard::HyperV {
         return Ok(Vec::new());
     }
@@ -212,5 +248,99 @@ mod tests {
         assert_ne!(id(0), id(1));
         platform.start_hyperv_workers().unwrap();
         platform.shutdown_hyperv_devices();
+    }
+
+    #[test]
+    fn unused_forwards_are_refused_and_in_process_bus_net_keeps_them() {
+        use guesthouse_bus_host::{NetGuestFwd, NetHostFwd};
+        use std::net::Ipv4Addr;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (_first, first) = helper(folder.path(), "first.sock");
+        let (_link, link) = helper(folder.path(), "link.sock");
+        let hostfwd = vec![NetHostFwd { host_port: 2222, guest_port: 22, udp: false }];
+        let guestfwd = vec![NetGuestFwd {
+            guest_ipv4: Ipv4Addr::new(10, 0, 2, 4).to_bits(),
+            guest_port: 80,
+            unix_path: folder.path().join("share.sock"),
+        }];
+        let base = MachineConfig { run_dir: folder.path().to_path_buf(), ..MachineConfig::default() };
+
+        let try_add = |cfg: &MachineConfig| -> Result<usize, String> {
+            let slots = PciSlotPlan::from_config(cfg).unwrap();
+            let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, host_page_size()).unwrap());
+            let ioevent: Arc<dyn IoeventRegistry> = Arc::new(crate::traits::FakeIoeventRegistry::new());
+            add_virtio(cfg, &slots, &PciBus::new(), &mem, |_| Arc::new(FakeIrqSink::new()), &ioevent)
+                .map(|cards| cards.len())
+        };
+
+        // 1. Standalone with neither helper nor in-process bus-net -> rejected for both flags.
+        let err = try_add(&MachineConfig { hostfwds: hostfwd.clone(), ..base.clone() }).unwrap_err();
+        assert!(err.contains("--hostfwd") && err.contains("guesthouse-bus-helper net-helper"), "{err}");
+        let err = try_add(&MachineConfig { net_guestfwds: guestfwd.clone(), ..base.clone() }).unwrap_err();
+        assert!(err.contains("--net-guestfwd") && err.contains("--guestfwd"), "{err}");
+
+        // 2. With --require-sandbox 1 and no network, do not suggest in-process Guesthouse-Net.
+        let err =
+            try_add(&MachineConfig { hostfwds: hostfwd.clone(), require_sandbox: true, ..base.clone() })
+                .unwrap_err();
+        assert!(err.contains("--net-helper-sock") && !err.contains("in-process"), "{err}");
+
+        // 3. With --no-net 1 -> rejected as conflicting with --no-net 1.
+        let err =
+            try_add(&MachineConfig { no_net: true, hostfwds: hostfwd.clone(), ..base.clone() }).unwrap_err();
+        assert!(err.contains("--no-net 1"), "{err}");
+        let err = try_add(&MachineConfig { no_net: true, net_guestfwds: guestfwd.clone(), ..base.clone() })
+            .unwrap_err();
+        assert!(err.contains("--no-net 1"), "{err}");
+
+        // 4. With an external net helper -> rejected for VirtIO, Guesthouse-Net, and Hyper-V cards.
+        for cfg in [
+            MachineConfig { net_helper_sock: Some(first.clone()), hostfwds: hostfwd.clone(), ..base.clone() },
+            MachineConfig {
+                net_helper_sock: Some(first.clone()),
+                guesthouse_bus: Some("input+stream+net".into()),
+                hostfwds: hostfwd.clone(),
+                ..base.clone()
+            },
+            MachineConfig {
+                net_helper_sock: Some(first.clone()),
+                net_card: crate::machine::NetCard::HyperV,
+                hostfwds: hostfwd.clone(),
+                ..base.clone()
+            },
+        ] {
+            let err = try_add(&cfg).unwrap_err();
+            assert!(
+                err.contains("--hostfwd") && err.contains("--net-helper-sock") && err.contains("net-helper"),
+                "{err}"
+            );
+        }
+        let err = try_add(&MachineConfig {
+            net_helper_sock: Some(first.clone()),
+            net_guestfwds: guestfwd.clone(),
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(err.contains("--net-guestfwd") && err.contains("--guestfwd"), "{err}");
+
+        // 5. Link helper without primary helper or in-process bus-net -> rejected naming --link-net-helper-sock.
+        let err = try_add(&MachineConfig {
+            link_net_helper_sock: Some(link),
+            link_net_mac: Some(LINK_MAC),
+            hostfwds: hostfwd.clone(),
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(err.contains("--link-net-helper-sock"), "{err}");
+
+        // 6. In-process Guesthouse-Net without an external helper genuinely uses both flags.
+        let in_process = MachineConfig {
+            guesthouse_bus: Some("input+stream+net".into()),
+            hostfwds: hostfwd,
+            net_guestfwds: guestfwd,
+            ..base
+        };
+        assert_eq!(try_add(&in_process).unwrap(), 0);
     }
 }
