@@ -245,6 +245,10 @@ pub(super) fn run_positive_memfd_probe(memfd: &OwnedFd, mem_size: usize) {
             io::Error::last_os_error()
         );
 
+        // Too small for a huge page, and an old kernel can't. But the jail must not be what refuses it.
+        let gathered = libc::madvise(mapped, mem_size, libc::MADV_COLLAPSE);
+        assert!(gathered == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM));
+
         discard_guest_ram(ptr, mem_size, memfd.as_raw_fd(), 0);
         let zeroed = std::slice::from_raw_parts(ptr, mem_size);
         assert!(zeroed.iter().all(|&b| b == 0), "discarded memfd pages must read back as zero");
@@ -255,6 +259,29 @@ pub(super) fn run_positive_memfd_probe(memfd: &OwnedFd, mem_size: usize) {
             "munmap(memfd) inside jail failed: {}",
             io::Error::last_os_error()
         );
+    }
+}
+
+/// Guest RAM of the VMM's own is asked for empty ranges, one huge page long.
+pub(super) fn run_mincore_probe() {
+    const HUGE_PAGE: usize = 2 << 20;
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    let own = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    let mut pages = vec![1u8; HUGE_PAGE / host_page_size()];
+    // SAFETY: a new mapping of our own, unmapped at the end, and a byte for each of its pages.
+    unsafe {
+        let at = libc::mmap(std::ptr::null_mut(), HUGE_PAGE, access, own, -1, 0);
+        assert_ne!(at, libc::MAP_FAILED);
+        assert_eq!(
+            libc::mincore(at, HUGE_PAGE, pages.as_mut_ptr().cast()),
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        assert!(pages.iter().all(|page| page & 1 == 0));
+        assert_eq!(libc::mincore(at, host_page_size(), pages.as_mut_ptr().cast()), -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+        libc::munmap(at, HUGE_PAGE);
     }
 }
 

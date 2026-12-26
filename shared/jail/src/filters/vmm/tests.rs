@@ -262,6 +262,18 @@ fn eval_filter(filter: &Filter, call: c_long, args: [u64; 6]) -> Action {
 }
 
 #[test]
+fn the_vmm_asks_which_pages_are_in_ram_of_one_huge_page_at_a_time() {
+    for filter in [vmm_strict(), vmm_strict_with_drives()] {
+        let on = |len| eval_filter(&filter, SYS_mincore, [0x7f00_0000_0000, len, 0, 0, 0, 0]);
+        assert_eq!(on(2 << 20), Action::Allow);
+        assert_eq!(on(4096), Action::Fail(EPERM));
+        assert_eq!(on(4 << 20), Action::Fail(EPERM));
+        assert_eq!(on((1 << 32) + (2 << 20)), Action::Fail(EPERM));
+    }
+    assert_eq!(eval_filter(&bus_net_helper(), SYS_mincore, [0, 2 << 20, 0, 0, 0, 0]), Action::Fail(EPERM));
+}
+
+#[test]
 fn only_the_graphics_driver_places_threads_by_their_number() {
     let on = |filter: &Filter, thread| eval_filter(filter, SYS_sched_setaffinity, [thread, 128, 0, 0, 0, 0]);
     for filter in [vmm_strict(), vmm_strict_with_drives()] {

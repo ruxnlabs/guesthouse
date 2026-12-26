@@ -400,6 +400,15 @@ impl MachineConfig {
                     cfg.halt_poll_ns =
                         Some(v.parse::<u32>().map_err(|_| format!("invalid --halt-poll-ns '{v}'"))?);
                 }
+                "--huge-pages" => {
+                    cfg.huge_pages = match next_val("--huge-pages", &mut iter)?.as_str() {
+                        "auto" => true,
+                        "off" => false,
+                        other => {
+                            return Err(format!("invalid --huge-pages '{other}' (expected auto or off)"));
+                        }
+                    };
+                }
                 "--disk-cow" => {
                     let v = next_val("--disk-cow", &mut iter)?;
                     cfg.disk_cow = DiskCowMode::parse(&v)?;
@@ -802,6 +811,7 @@ Options:
                                   on Windows it also has to be started in a container of its own
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
+  --huge-pages <auto|off>         Let guest RAM have huge pages where the host has them to give (default: auto; Linux KVM)
   --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).
                                   Writes go to a nameless file beside the image, or to a disk spec's \"scratch_fd\"
   --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid); on Windows

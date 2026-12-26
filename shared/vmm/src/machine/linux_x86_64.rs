@@ -35,7 +35,7 @@ use crate::machine::run_dir::RuntimePath;
 use crate::machine::{
     MachineConfig, NetCard, hvsock, net_cards, resolve_smm_enabled, validate_or_create_run_dir,
 };
-use crate::mem::GuestMemory;
+use crate::mem::{Gatherer, GuestMemory, Prepared};
 use crate::pci::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
@@ -426,8 +426,9 @@ impl Machine {
             query_reset_msrs(vm.kvm(), hyperv_enabled).map_err(|e| format!("KVM_GET_MSR_INDEX_LIST: {e}"))?;
         let chips = KvmChipState::capture(vm.vm_fd()).map_err(|e| format!("read KVM irqchip state: {e}"))?;
 
-        // 2. Adopt pre-opened sealed RAM memfd (`--ram-fd`) or allocate split x86_64 guest RAM
-        //    (2-MiB aligned sealed memfd + MADV_HUGEPAGE) and map into KVM memory slots.
+        // 2. Adopt pre-opened sealed RAM memfd (`--ram-fd`) or allocate split x86_64 guest RAM, on a
+        //    2-MiB boundary, as a sealed memfd only for a machine that shares it, and map into KVM
+        //    memory slots.
         let ram_size = usize::try_from(cfg.memory_mb * 1024 * 1024)
             .map_err(|_| "RAM size overflows usize".to_string())?;
         let mem = Arc::new(match adopted_ram_fd {
@@ -439,14 +440,16 @@ impl Machine {
                 owned_ram_fd,
             )
             .map_err(|e| format!("GuestMemory::from_sealed_memfd_split ({} MiB): {e}", cfg.memory_mb))?,
-            None => GuestMemory::new_split(
-                X86_LOW_RAM_BASE,
-                X86_LOW_RAM_MAX as usize,
-                X86_HIGH_RAM_BASE,
-                ram_size,
-            )
+            None => {
+                let shared = cfg.shares_guest_ram() || !cfg.huge_pages;
+                let new = if shared { GuestMemory::new_split } else { GuestMemory::new_split_own };
+                new(X86_LOW_RAM_BASE, X86_LOW_RAM_MAX as usize, X86_HIGH_RAM_BASE, ram_size)
+            }
             .map_err(|e| format!("GuestMemory::new_split ({} MiB): {e}", cfg.memory_mb))?,
         });
+        // RAM that was handed over is filled already, with huge pages where there were any.
+        let gathers = cfg.huge_pages && cfg.ram_fd.is_none();
+        let gatherer = gathers.then(|| Gatherer::prepare(&mem)).flatten();
         let stage2 = Arc::new(vm.stage2_mapper());
         let irq_chip: Arc<dyn IrqChip> = Arc::new(vm.irq_chip());
         let ioevent: Arc<dyn IoeventRegistry> = Arc::new(vm.ioevent_registry());
@@ -793,6 +796,9 @@ impl Machine {
                 }
             };
 
+        let huge_pages = gatherer.and_then(Prepared::start);
+        let parking = huge_pages.as_ref().map(Gatherer::parking);
+
         let control_target: Arc<dyn VmControlTarget> = Arc::new(LinuxControlTarget {
             coord: Arc::clone(vcpus.coordinator()),
             acpi_ged: Arc::clone(&platform.acpi_ged),
@@ -823,6 +829,7 @@ impl Machine {
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             sandbox_report,
             gpupv_error: Arc::clone(&platform.gpupv_error),
+            huge_pages: parking.clone(),
         });
         let mut input_socket = None;
         let started = bound_control
@@ -859,12 +866,14 @@ impl Machine {
         // 12. Release vCPUs (with routing, resamplers, and workers live) and block until exit,
         //     carrying out resets on this thread in between.
         start_guard.release();
-        let exit_reason = WarmReset { platform: &platform, chips: &chips, vm: &vm, boot: &boot, mem: &mem }
-            .run_until_exit(&vcpus, || {
-                if let Some(input) = &input_socket {
-                    input.guest_reset();
-                }
-            });
+        let huge_pages = parking.as_ref();
+        let reset =
+            WarmReset { platform: &platform, chips: &chips, vm: &vm, boot: &boot, mem: &mem, huge_pages };
+        let exit_reason = reset.run_until_exit(&vcpus, || {
+            if let Some(input) = &input_socket {
+                input.guest_reset();
+            }
+        });
         log_exit(&exit_reason);
 
         // 13. Deterministic teardown order. Nothing here may wait for a disk that `last_saves` still waits for.

@@ -22,6 +22,12 @@ pub const WINDOW_VARIABLE: &str = "GUESTHOUSE_WINDOW_FILE";
 const OWNER_ONLY: u32 = 0o600;
 const GROUP_AND_OTHERS: u32 = 0o077;
 const GIB: u64 = 1 << 30;
+/// A huge page of x86-64 and ARM64, where the small ones have [`SMALL_PAGE`].
+const HUGE_PAGE: usize = 2 << 20;
+const SMALL_PAGE: usize = 4096;
+/// Once the kernel had no huge page for so many ranges, and for one in so many of all, the rest is filled
+/// with small ones.
+const REFUSALS_MEANT: usize = 16;
 const NOT_A_FILE: &str = "it is not a regular file.";
 
 /// Where the guest's two parts are, if the environment says.
@@ -117,31 +123,102 @@ fn size(file: &File, path: &Path, bytes: u64, claim: bool) -> io::Result<()> {
     }
 }
 
-/// Fills a shared memory file with pages, huge ones where the host has them to give: it writes
-/// through a mapping that asks for them. QEMU asks too, on its own mapping, but a page that already
-/// exists stays the size it was made, and `fallocate` makes them all small. A host that can't do
-/// this (a kernel before 5.14, no room) says so, and the caller's plain claim covers the rest.
+/// Fills a shared memory file with pages, huge ones where the host has them to give. QEMU asks for them on
+/// its own mapping, but a page that already exists stays the size it was made, and `fallocate` makes them
+/// all small. A host that can't do this (a kernel before 5.14, no room) says so, and the caller's plain
+/// claim covers the rest.
 pub fn fill_huge(file: BorrowedFd<'_>, bytes: u64) -> io::Result<()> {
     let length = usize::try_from(bytes).map_err(io::Error::other)?;
-    // SAFETY: a new shared mapping at an address the kernel picks. Nothing reads or writes through
-    // it here, and it is unmapped before this returns.
+    let map = OnBoundary::new(file, length)?;
+    // SAFETY: the mapping is ours, and nothing reads or writes through it.
     unsafe {
-        let at = libc::mmap(
-            std::ptr::null_mut(),
-            length,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            0,
-        );
-        if at == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        if libc::madvise(map.at, length, libc::MADV_HUGEPAGE) == 0 {
+            if map.is_on_boundary() {
+                make_huge(map.at, length);
+            }
+            if libc::madvise(map.at, length, libc::MADV_POPULATE_WRITE) == 0 {
+                return Ok(());
+            }
         }
-        let filled = libc::madvise(at, length, libc::MADV_HUGEPAGE) == 0
-            && libc::madvise(at, length, libc::MADV_POPULATE_WRITE) == 0;
-        let error = io::Error::last_os_error();
-        libc::munmap(at, length);
-        if filled { Ok(()) } else { Err(error) }
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// A shared mapping of a file from its start, at a huge page's boundary if it can be had.
+struct OnBoundary {
+    at: *mut libc::c_void,
+    length: usize,
+}
+
+impl OnBoundary {
+    fn new(file: BorrowedFd<'_>, length: usize) -> io::Result<Self> {
+        // SAFETY: asks for nothing but a number.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).map_err(io::Error::other)?;
+        let length = length.checked_next_multiple_of(page).ok_or(io::ErrorKind::InvalidInput)?;
+        let looked_for = length.checked_add(HUGE_PAGE).ok_or(io::ErrorKind::InvalidInput)?;
+        let holds = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        // SAFETY: a new mapping at an address the kernel picks, which only shows where there is room, and is
+        // gone again before the file is mapped. The kernel is asked for the boundary in it, but takes another
+        // place if somebody was faster, so nobody else's memory is ever replaced.
+        unsafe {
+            let place = libc::mmap(std::ptr::null_mut(), looked_for, libc::PROT_NONE, holds, -1, 0);
+            if place == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            libc::munmap(place, looked_for);
+            let wanted = place.wrapping_byte_add(place.align_offset(HUGE_PAGE));
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let at = libc::mmap(wanted, length, access, libc::MAP_SHARED, file.as_raw_fd(), 0);
+            if at == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Self { at, length }) }
+        }
+    }
+
+    fn is_on_boundary(&self) -> bool {
+        self.at.addr().is_multiple_of(HUGE_PAGE)
+    }
+}
+
+impl Drop for OnBoundary {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `new`, which nothing uses any more.
+        unsafe { libc::munmap(self.at, self.length) };
+    }
+}
+
+/// Most distributions don't give shared memory huge pages however it asks (`shmem_enabled` at `never`). But
+/// the kernel puts a range that has a page into one huge page when it is told to, since Linux 6.1, and
+/// fills up what was missing. That is also faster than making all the small ones.
+///
+/// # Safety
+/// `[at, at + length)` must be a writable mapping of a shared memory file, and `at` on a huge page's boundary.
+unsafe fn make_huge(at: *mut libc::c_void, length: usize) {
+    // SAFETY: asks for nothing but a number.
+    if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != SMALL_PAGE as libc::c_long {
+        return;
+    }
+    let mut refused = 0;
+    for n in 0..length / HUGE_PAGE {
+        // SAFETY: a whole huge page's range inside the caller's mapping, and what is in it stays. Filling the
+        // first page by `madvise` reports a PC that is out of memory, where writing to it would end the
+        // process.
+        unsafe {
+            let part = at.byte_add(n * HUGE_PAGE);
+            if libc::madvise(part, SMALL_PAGE, libc::MADV_POPULATE_WRITE) != 0 {
+                return;
+            }
+            if libc::madvise(part, HUGE_PAGE, libc::MADV_COLLAPSE) == 0 {
+                continue;
+            }
+        }
+        // The kernel is too old, or was built without them.
+        if io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            return;
+        }
+        // It looks for room each time, a millisecond or more on a PC with little of it in one piece.
+        refused += 1;
+        if refused >= REFUSALS_MEANT.max(n / REFUSALS_MEANT) {
+            return;
+        }
     }
 }
 
@@ -182,7 +259,8 @@ fn check(path: &Path, bytes: u64, mine: u32) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::{FileExt, symlink};
     use std::process;
 
     const MIB: u64 = 1 << 20;
@@ -240,6 +318,101 @@ mod tests {
         assert_eq!((found.len(), found.permissions().mode() & 0o777), (4 * MIB, OWNER_ONLY));
         assert!(found.blocks() * 512 >= 4 * MIB, "it must take up its room now, and not later");
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn memfd(length: usize) -> File {
+        // SAFETY: the name ends in a zero, and the new descriptor is nobody else's.
+        let file = unsafe {
+            let made = libc::memfd_create(c"fill".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(made >= 0);
+            File::from_raw_fd(made)
+        };
+        file.set_len(length as u64).unwrap();
+        file
+    }
+
+    #[test]
+    fn shared_memory_is_claimed_to_its_last_page_and_what_was_in_it_stays() {
+        let length = 4 * HUGE_PAGE + SMALL_PAGE;
+        let file = memfd(length);
+        for at in [100, 3 * HUGE_PAGE - 4, length - 4] {
+            file.write_all_at(b"kept", at as u64).unwrap();
+        }
+        // On a kernel that can't fill it, this is where the plain claim comes in.
+        size(&file, Path::new("ram"), length as u64, true).unwrap();
+        // SAFETY: asks for nothing but a number.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        assert_eq!(file.metadata().unwrap().blocks() * 512, (length as u64).next_multiple_of(page));
+        let mut all = vec![0; length];
+        file.read_exact_at(&mut all, 0).unwrap();
+        for at in [100, 3 * HUGE_PAGE - 4, length - 4] {
+            assert_eq!(&all[at..at + 4], b"kept");
+        }
+        assert_eq!(all.iter().filter(|byte| **byte != 0).count(), 12);
+    }
+
+    /// How much of a mapping is on huge pages, once every page of it was read.
+    fn on_huge_pages(map: &OnBoundary) -> usize {
+        for at in (0..map.length).step_by(SMALL_PAGE) {
+            // SAFETY: inside the mapping, which is there until `map` goes.
+            unsafe { map.at.byte_add(at).cast::<u8>().read_volatile() };
+        }
+        let maps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let ours = format!("{:x}-", map.at as usize);
+        let lines = maps.lines().skip_while(|line| !line.starts_with(&ours));
+        let kib = lines.filter_map(|line| line.strip_prefix("ShmemPmdMapped:")).next();
+        kib.map_or(0, |kib| kib.trim_end_matches("kB").trim().parse::<usize>().unwrap() << 10)
+    }
+
+    /// Whether the kernel makes a huge page of shared memory right now, asked without the code under test.
+    fn kernel_makes_huge_pages() -> io::Result<()> {
+        let one = memfd(HUGE_PAGE);
+        one.write_all_at(&[1], 0).unwrap();
+        let map = OnBoundary::new(one.as_fd(), HUGE_PAGE).unwrap();
+        // SAFETY: our own mapping of a whole huge page's size.
+        match unsafe { libc::madvise(map.at, HUGE_PAGE, libc::MADV_COLLAPSE) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    #[test]
+    fn claimed_memory_is_on_huge_pages_where_the_kernel_makes_them() {
+        let mut asked = Ok(());
+        let mut counts = false;
+        for _ in 0..20 {
+            asked = kernel_makes_huge_pages();
+            if asked.is_ok() {
+                counts = true;
+                let file = memfd(4 * HUGE_PAGE);
+                fill_huge(file.as_fd(), 4 * HUGE_PAGE as u64).unwrap();
+                let second = OnBoundary::new(file.as_fd(), 4 * HUGE_PAGE).unwrap();
+                if on_huge_pages(&second) == 4 * HUGE_PAGE {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!counts, "the kernel makes huge pages when it is asked for one, and none came of the claim");
+        eprintln!("skipped: the kernel makes no huge page of shared memory: {asked:?}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_mapped_takes_no_addresses() {
+        let addresses = || {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let size = status.lines().find_map(|line| line.strip_prefix("VmSize:")).unwrap();
+            size.split_whitespace().next().unwrap().parse::<u64>().unwrap() << 10
+        };
+        // Sparse, and large enough that no other test's memory makes a difference.
+        let file = memfd(4 * GIB as usize);
+        let read_only = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let before = addresses();
+        for _ in 0..3 {
+            let refused = fill_huge(read_only.as_fd(), 4 * GIB).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(libc::EACCES));
+        }
+        assert!(addresses() < before + 4 * GIB);
     }
 
     #[test]

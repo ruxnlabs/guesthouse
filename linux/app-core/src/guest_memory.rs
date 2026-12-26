@@ -6,10 +6,10 @@
 //! All of it is claimed now instead, which takes about a second for 16 GiB, and a VM either has it or
 //! doesn't start. The window is only sized: it fills as far as the guest's locked allocations go.
 //!
-//! The claim goes through a mapping that asks for huge pages, where the host gives them to shared
-//! memory on request (`transparent_hugepage/shmem_enabled` at `advise` or wider). QEMU asks for them
-//! on its own mapping, but a page that already exists stays the size it was made, and a claim by
-//! `fallocate` makes them all small. A guest on small pages pays for it in every memory-heavy
+//! The claim has the kernel make huge pages, which it does since Linux 6.1 whatever the host's setting
+//! for shared memory is, and before that only with `transparent_hugepage/shmem_enabled` at `advise` or
+//! wider. QEMU asks for them on its own mapping, but a page that already exists stays the size it was
+//! made, and a claim by `fallocate` makes them all small. A guest on small pages pays for it in every memory-heavy
 //! thread: each miss of the CPU's address cache walks two page tables.
 
 use crate::context::Context;

@@ -69,6 +69,7 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) mixer: Mutex<(u8, bool)>,
     pub(crate) sandbox_report: Arc<OnceLock<SandboxReport>>,
     pub(crate) gpupv_error: Arc<OnceLock<String>>,
+    pub(crate) huge_pages: Option<crate::mem::Parking>,
 }
 
 pub(crate) fn last_saves(
@@ -134,6 +135,9 @@ impl VmControlTarget for LinuxControlTarget {
         if let Some(hub) = &self.hvsock {
             hub.set_paused(true);
         }
+        if let Some(huge_pages) = &self.huge_pages {
+            huge_pages.set_paused(true);
+        }
         // 2. Flush all block devices and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
@@ -174,6 +178,9 @@ impl VmControlTarget for LinuxControlTarget {
         self.pause_network(false);
         if let Some(hub) = &self.hvsock {
             hub.set_paused(false);
+        }
+        if let Some(huge_pages) = &self.huge_pages {
+            huge_pages.set_paused(false);
         }
         // 3. The guest's wall clock is behind now. A `cont` on a running VM must not touch it.
         if was_paused && let Some(ref timesync) = self.timesync {
@@ -686,6 +693,7 @@ mod tests {
             mixer: Mutex::new((204, false)),
             sandbox_report,
             gpupv_error: Arc::new(OnceLock::new()),
+            huge_pages: None,
         };
 
         // 1. Status & sandbox RPC check.
@@ -884,6 +892,7 @@ mod tests {
         );
         let nvram = Arc::new(X86PFlash::from_bytes_nvram(vec![0xffu8; 4096], true));
 
+        let parking = crate::mem::Parking::default();
         let target = LinuxControlTarget {
             coord,
             acpi_ged,
@@ -910,6 +919,7 @@ mod tests {
             mixer: Mutex::new((204, false)),
             sandbox_report: Arc::new(OnceLock::new()),
             gpupv_error: Arc::new(OnceLock::new()),
+            huge_pages: Some(parking.clone()),
         };
 
         // Initially empty.
@@ -961,9 +971,11 @@ mod tests {
             dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), target.as_ref());
         assert_eq!(detach_err["ok"], false);
 
-        // stop() flushes X86PFlash cleanly.
+        // stop() flushes X86PFlash cleanly, and no thread takes memory for the guest until cont().
         target.stop().unwrap();
+        assert!(parking.is_parked());
         target.cont().unwrap();
+        assert!(!parking.is_parked());
 
         drop(target);
         drop(client);
