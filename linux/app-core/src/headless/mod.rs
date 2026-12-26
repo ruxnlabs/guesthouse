@@ -296,6 +296,16 @@ impl From<io::Error> for Problem {
     }
 }
 
+/// Help text adjusted for active environment opt-ins, shared across `help`, empty calls and usage
+/// mistakes so every path reports the same options and requirements.
+pub(super) fn usage() -> String {
+    if crate::qcow2::enabled() {
+        USAGE.replace("Required for qcow2 to native.", "Native qcow2 needs an isolated qemu-storage-daemon.")
+    } else {
+        USAGE.to_owned()
+    }
+}
+
 /// Runs the full CLI entry point for `guesthouse-vm`, including signal setup, process context
 /// loading, and bounded sanitized stderr diagnostics for `cp`.
 pub fn run_cli(arguments: &[String]) -> u8 {
@@ -427,7 +437,7 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::Exec(_) | Command::Cp(_) | Command::McpAgent(_) | Command::McpFolder { .. } => {
             unreachable!("handled in run_io")
         }
-        Command::Help => writeln!(out.plain(), "{USAGE}")?,
+        Command::Help => writeln!(out.plain(), "{}", usage())?,
         Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List => list(context, out)?,
         Command::Share => share::run(context, out)?,
@@ -867,6 +877,25 @@ fn stop_with(
     }
     match (before.state, action) {
         (State::Off, _) => {
+            let note = if action == "force" {
+                crate::qcow2::force_close_leftovers(context, machine)?
+            } else {
+                crate::qcow2::close_leftovers(context, machine)?;
+                None
+            };
+            if let Some(note) = &note {
+                writeln!(out.progress(), "Note: {note}")?;
+            }
+            // A different instance has its own notes. Do not promise that its VM is off.
+            if crate::qcow2::uses_helper(machine) {
+                let disk = std::path::Path::new(&machine.disk);
+                crate::disk_image::hold::hold_within(disk, Duration::ZERO).map_err(|why| {
+                    why.failure(
+                        disk,
+                        "Another instance or program still has this disk open. Stop it there first.",
+                    )
+                })?;
+            }
             if out.is_json() {
                 return out.write_json(&json!({
                     "id": machine.id,
@@ -874,7 +903,7 @@ fn stop_with(
                     "state": State::Off,
                     "forced": forced,
                     "already_off": true,
-                    "note": Value::Null,
+                    "note": note,
                 }));
             }
             return Ok(writeln!(out.plain(), "{name} is already off.")?);

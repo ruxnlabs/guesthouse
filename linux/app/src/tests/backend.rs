@@ -177,3 +177,28 @@ fn the_normal_switch_on_raw_keeps_the_disk_and_ignores_a_stale_copy_estimate() {
     storage(&mut app, StorageAction::Confirm);
     assert!(app.jobs.whats().contains(&"switch_backend w11".to_owned()));
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn opting_in_offers_a_direct_qcow2_switch_but_still_checks_the_jail_before_asking() {
+    const FLAG: &str = "GUESTHOUSE_VMM_QCOW2";
+    if std::env::var(FLAG).as_deref() != Ok("1") {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut app = on_the_card(&scratch, true);
+    assert!(!card(&app).copy_only);
+    let model = storage(&mut app, StorageAction::AskSwitchBackend);
+    assert_eq!(asking(&model), Some(StorageAsk::SwitchBackend { native: true, keep_old: false, cost: None }));
+    run_jobs(&mut app);
+    // The test install has no jail launcher. No confirmation may switch the machine.
+    storage(&mut app, StorageAction::Confirm);
+    assert!(!app.jobs.whats().contains(&"switch_backend w11".to_owned()));
+    assert_eq!(load(&app.context, "w11").unwrap().vmm_backend, VmmBackend::Qemu);
+}

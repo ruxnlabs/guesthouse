@@ -118,7 +118,12 @@ fn a_qcow2_needs_an_explicit_copy_before_it_can_go_native() {
     let before = on_qemu(&scratch, &context);
     let files = sorted_names(&before.folder(&context));
     let refused = switch(&mut task(&context, SWITCH_TASK), VmmBackend::Native).unwrap_err();
-    assert!(refused.0.contains("--keep-old"));
+    assert_eq!(
+        refused.0,
+        "The native backend cannot open this qcow2 disk directly. To make a raw copy and keep \
+         the current disk, run guesthouse-vm backend win native --keep-old."
+    );
+    assert!(!crate::headless::USAGE.contains("GUESTHOUSE_VMM_QCOW2"));
     assert_eq!(files, sorted_names(&before.folder(&context)));
     assert_eq!(load(&context, "win").unwrap(), before);
 }
@@ -301,4 +306,62 @@ fn a_raw_machine_on_qemu_opens_even_qcow2_looking_firmware_settings_as_raw() {
         crate::vm_args::VmPlan::new(&context, &machine, crate::vm_args::Boot::Gpu, crate::slots::first(), 0);
     let args = plan.qemu_arguments();
     assert!(args.contains(&format!("if=pflash,format=raw,unit=1,file={}", machine.vars)));
+}
+
+#[test]
+fn a_qemu_snapshot_restores_its_firmware_as_raw_on_the_native_backend() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let saved = on_qemu(&scratch, &context);
+    let before = identity(&saved);
+    let tag =
+        crate::snapshots::make_snapshot(&mut task(&context, "take_snapshot"), "On QEMU", false).unwrap();
+    let native = Machine { vmm_backend: VmmBackend::Native, disk_format: Some(DiskFormat::Qcow2), ..saved };
+    native.save_whole(&context).unwrap();
+    fs::write(&native.vars, [6; 512]).unwrap();
+    fs::write(native.tpm_folder(&context).join("state"), "later").unwrap();
+    crate::snapshots::go_back(&mut task(&context, "go_back"), &tag).unwrap();
+    assert_eq!(fs::read(&native.vars).unwrap(), settings());
+    assert_eq!(fs::read(native.tpm_folder(&context).join("state")).unwrap(), b"tpm then");
+    assert_eq!(identity(&native), before);
+    let mut leaving = task(&context, SWITCH_TASK);
+    switch(&mut leaving, VmmBackend::Qemu).unwrap();
+    assert_eq!(leaving.machine.disk_format, Some(DiskFormat::Qcow2));
+    assert_eq!(identity(&leaving.machine), before);
+    let snapshots = crate::snapshots::list_snapshots(&context, &leaving.machine);
+    assert_eq!(snapshots[0].tag, tag);
+    crate::snapshots::go_back(&mut task(&context, "go_back"), &tag).unwrap();
+    assert!(looks_like_qcow2(Path::new(&native.vars)));
+}
+
+/// The images are looked at and synced before the settings are held.
+#[test]
+fn a_throwaway_made_during_a_direct_switch_stops_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = on_qemu(&scratch, &context);
+    crate::throwaway::set_throwaway(&context, &mut machine.clone(), true).unwrap();
+    let setup =
+        Setup { backend: VmmBackend::Native, disk_format: Some(DiskFormat::Qcow2), ..Setup::of(&machine) };
+    assert!(put_on(&context, &machine, &setup).unwrap_err().0.contains("Throwaway changed"));
+    assert_eq!(load(&context, "win").unwrap().vmm_backend, machine.vmm_backend);
+}
+
+#[test]
+fn returning_to_qemu_can_also_keep_a_separate_native_qcow2() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let native = Machine {
+        vmm_backend: VmmBackend::Native,
+        disk_format: Some(DiskFormat::Qcow2),
+        ..on_qemu(&scratch, &context)
+    };
+    native_settings(&context, &native, Path::new(&native.vars)).unwrap();
+    native.save_whole(&context).unwrap();
+    assert!(!crate::backend_offer::copy_only(&native));
+    let copied = switched(&context, VmmBackend::Qemu).unwrap();
+    assert_ne!(identity(&copied), identity(&native));
+    assert_eq!(contents(&copied.disk, DiskFormat::Qcow2), guest_sees(1));
+    gone_back(&context).unwrap();
+    assert_eq!(load(&context, "win").unwrap(), native);
 }

@@ -7,6 +7,7 @@ use super::*;
 mod direct_tests;
 use crate::actions::run_task;
 use crate::cut::run_cut_at;
+use crate::disk_image::convert::convert;
 use crate::disk_image::hold::tests::RawDiskUser;
 use crate::disk_image::qemu_img;
 use crate::disk_image::whole::taken_bytes;
@@ -59,14 +60,14 @@ fn guest_sees(byte: u8) -> Vec<u8> {
 }
 
 /// Raw firmware settings, which begin as a firmware volume does.
-fn settings() -> Vec<u8> {
+pub(super) fn settings() -> Vec<u8> {
     let mut all = vec![9; 1 << 16];
     all[40..44].copy_from_slice(b"_FVH");
     all
 }
 
 /// A Windows machine on QEMU with firmware settings that are a qcow2, as Fedora's are.
-fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
+pub(super) fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
     with_native_backend(scratch, context);
     let folder = context.paths.machines.join("win");
     fs::create_dir_all(folder.join("tpm")).unwrap();
@@ -86,7 +87,7 @@ fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
     machine.with_its_folder(context)
 }
 
-fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
+pub(super) fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
     Task::new(context, &*HOST, action, load(context, "win").unwrap())
 }
 
@@ -343,7 +344,7 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
         qemu_img(&["snapshot", word, "by-hand"], &[machine.disk.as_ref()]).unwrap();
     };
     snapshot("-c");
-    refused("has 1 snapshot, which would be lost. Delete it first");
+    refused("1 internal qcow2 snapshot (1 not listed by Guesthouse)");
     snapshot("-d");
     for due in ["nvme-trial", "virtio-disk-trial", "virtio-scratch.img"] {
         fs::write(folder.join(due), "").unwrap();

@@ -71,15 +71,49 @@ pub(crate) fn read_snapshots(context: &Context, machine: &Machine) -> Result<Vec
     }
     let mut snapshots = Vec::new();
     for (tag, taken) in tags_of(context, machine)? {
-        let Some(saved) = read_note_of(context, machine, &tag)? else { continue };
-        let Some(Note { name, automatic }) = read_note(&saved) else { continue };
-        // Ubuntu boots with no firmware file of its own.
-        if machine.vars.is_empty() || snapshot_file(context, machine, &tag, ".fd").try_exists()? {
+        if let Some(Note { name, automatic }) = listed_note(context, machine, &tag)? {
             snapshots.push(Snapshot { tag, name, taken, automatic });
         }
     }
     snapshots.sort_by_key(|snapshot| snapshot.taken);
     Ok(snapshots)
+}
+
+fn listed_note(context: &Context, machine: &Machine, tag: &str) -> Result<Option<Note>> {
+    // An internal snapshot name need not be ours. It must still be a single file name.
+    if tag.contains('/') {
+        return Ok(None);
+    }
+    let Some(saved) = read_note_of(context, machine, tag)? else { return Ok(None) };
+    let Some(note) = read_note(&saved) else { return Ok(None) };
+    // Ubuntu boots with no firmware file of its own.
+    if !machine.vars.is_empty() && !snapshot_file(context, machine, tag, ".fd").try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(note))
+}
+
+/// A conversion leaves behind even unnamed snapshots. Only the main disk can have
+/// matching notes, even if an extra disk is an exact copy of it.
+pub(crate) fn internal_counts(
+    context: &Context,
+    machine: &Machine,
+    disk: &str,
+    main: bool,
+) -> Result<(usize, usize)> {
+    let info = disk_info(disk, DiskFormat::Qcow2)?;
+    let Some(entries) = info["snapshots"].as_array() else { return Ok((0, 0)) };
+    let mut unlisted = entries.len();
+    if main {
+        for entry in entries {
+            if let Some(tag) = entry["name"].as_str()
+                && listed_note(context, machine, tag)?.is_some()
+            {
+                unlisted -= 1;
+            }
+        }
+    }
+    Ok((entries.len(), unlisted))
 }
 
 /// The tags of the snapshots there are of the machine's disk, each with when it was taken.
@@ -386,9 +420,16 @@ pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
         return going_back::go_back(task, &snapshot);
     }
     prepare_snapshot_firmware(context, &machine, tag)?;
+    // A QEMU snapshot may have kept qcow2 VARS. Convert the staged settings before
+    // touching the disk, so a failed conversion leaves the current disk, VARS and TPM together.
     let restore = || -> Result<()> {
         if let Some(problem) = snapshot_problem(context, &machine) {
             return Err(problem);
+        }
+        if crate::qcow2::uses_helper(&machine) && !machine.vars.is_empty() {
+            let staged = with_suffix(Path::new(&machine.vars), ".new");
+            crate::backend_switch::native_settings(context, &machine, &staged)?;
+            crate::native_vmm::resolve_native_firmware_path(&staged, "UEFI NVRAM vars", false)?;
         }
         change_snapshots(context, &machine, &["-a", tag])
     };
@@ -746,6 +787,31 @@ mod tests {
         let tags: Vec<String> =
             list_snapshots(&context, &machine).into_iter().map(|found| found.tag).collect();
         assert_eq!(tags, [tag]);
+    }
+
+    #[test]
+    fn a_copy_switch_names_every_disk_with_internal_snapshots_including_unlisted_ones() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut machine = make(&context, &scratch);
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
+        take_snapshot(&mut task, "listed").unwrap();
+        let listed = crate::backend_switch::check_no_snapshots(&context, &machine).unwrap_err().0;
+        assert!(listed.contains("Delete") && listed.contains("in Guesthouse"), "{listed}");
+        assert!(!listed.contains("snapshot -d"), "{listed}");
+        let extra = scratch.path("data.qcow2").display().to_string();
+        fs::copy(&machine.disk, &extra).unwrap();
+        machine.extra_disks.push(crate::machine::ExtraDisk::attached(extra.clone()));
+        qemu_img(&["snapshot", "-c", "by-hand"], &[machine.disk.as_ref()]).unwrap();
+        let why = crate::backend_switch::check_no_snapshots(&context, &machine).unwrap_err().0;
+        assert!(why.contains(&machine.disk) && why.contains(&extra), "{why}");
+        assert!(why.contains("2 internal qcow2 snapshots (1 not listed by Guesthouse)"), "{why}");
+        assert!(why.contains("1 internal qcow2 snapshot (1 not listed by Guesthouse)"), "{why}");
+        assert!(why.contains("current state") && why.contains("qemu-img snapshot -d"), "{why}");
+        assert!(why.find("Delete").unwrap() < why.find("qemu-img").unwrap(), "{why}");
+        assert!(!why.contains("switch a copy"), "{why}");
+        assert_eq!(list_snapshots(&context, &machine).len(), 1);
     }
 
     #[test]

@@ -58,8 +58,10 @@ fn what_is_in_the_way_is_said_before_the_switch_is_asked_for() {
     let no_card = Machine { virtio_net: false, ..machine.clone() };
     assert!(refusal(&context, &no_card).contains("no driver for a network card"));
     qemu_img(&["snapshot", "-c", "mine"], &[machine.disk.as_ref()]).unwrap();
-    assert!(refusal(&context, &machine).starts_with("Its disk has 1 snapshot, which would be lost."));
-    assert!(plan(&context, &machine, true).unwrap_err().0.starts_with("Its disk has 1 snapshot"));
+    let why = refusal(&context, &machine);
+    assert!(why.contains("1 internal qcow2 snapshot (1 not listed by Guesthouse)"), "{why}");
+    assert!(why.contains("qemu-img snapshot -d") && !why.contains("Delete"), "{why}");
+    assert_eq!(plan(&context, &machine, true).unwrap_err().0, why);
 }
 
 #[test]

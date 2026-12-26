@@ -9,6 +9,15 @@ use std::process::ExitCode;
 
 pub fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
+    if arguments.first().is_some_and(|word| word == guesthouse_app_core::qcow2::RUN) {
+        return match guesthouse_app_core::qcow2::run(&arguments[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [word, file, most] = &arguments[..]
         && word == capped_log::KEEP_LOG
     {

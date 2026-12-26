@@ -192,3 +192,130 @@ fn force_off_during_native_start_ends_helpers_still_waiting_for_their_socket() {
     assert!(started.is_err());
     assert!(ended, "force off must end a helper even before it creates its socket");
 }
+
+/// The last VMM save and QSD's close together may take longer than the ordinary TERM wait.
+/// A real child lets the test catch an unwanted signal, a fake clock makes the slow close cheap.
+fn closing_supervisor(force_off: bool) {
+    use crate::processes::stand_in::fake_process;
+    use crate::vm_host::VmHost;
+
+    struct Closing {
+        at: AtomicU64,
+        process: std::path::PathBuf,
+    }
+    impl Clock for Closing {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.at.load(Ordering::Relaxed))
+        }
+        fn sleep(&self, time: Duration) {
+            self.at.fetch_add(time.as_millis() as u64, Ordering::Relaxed);
+            if self.now() >= Duration::from_secs(22) {
+                let _ = fs::remove_dir_all(&self.process);
+            }
+        }
+    }
+
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    context.make_run_folder(None).unwrap();
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    let run = context.run_folder(None);
+    let words = ["guesthouse-task", crate::qcow2::RUN, "--run-dir", run.to_str().unwrap()];
+    fake_process(&context, pid, &words, &[], "");
+    let note = context.notes_folder(None).join(crate::native_vmm::VMM_NOTE_FILE);
+    fs::write(note, format!("{pid} {pid}")).unwrap();
+    context.clock =
+        Arc::new(Closing { at: AtomicU64::default(), process: context.processes.join(pid.to_string()) });
+    let machine = Machine { kind: Kind::Plain, ..machine(&context) };
+    let host = LocalHost::new(&context);
+    let result = if force_off {
+        force(&mut Task::new(&context, &host, "force", machine), None)
+    } else {
+        host.stop(&machine, 0).map(|_| ())
+    };
+    thread::sleep(Duration::from_millis(30));
+    let alive = child.try_wait().unwrap().is_none();
+    clean_children(std::slice::from_mut(&mut child));
+    result.unwrap();
+    assert!(alive, "a supervisor that was closing the disks received a signal");
+    assert!(context.clock.now() >= Duration::from_secs(22));
+}
+
+#[test]
+fn force_off_waits_for_the_supervisor_to_close_the_images_without_signalling_it() {
+    closing_supervisor(true);
+}
+
+#[test]
+fn stop_waits_for_the_supervisor_to_close_the_images_without_signalling_it() {
+    closing_supervisor(false);
+}
+
+#[test]
+fn force_off_waits_for_wordless_vmm_and_fails_clearly_if_it_hangs() {
+    use crate::processes::{any_vm_in_slot, qemu_pid, stand_in::fake_process};
+
+    // Part 1: wordless VMM pinned by `vmm.note` never exits -> Force Off must report an error
+    // instead of succeeding silently, for both plain and GPU machines.
+    for kind in [Kind::Plain, Kind::Windows] {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.clock = Arc::new(FastClock::default());
+        context.make_run_folder(None).unwrap();
+        let pid = 4_100_000u32;
+        fake_process(&context, pid, &[""], &[], "");
+        fs::write(context.processes.join(format!("{pid}/cmdline")), "").unwrap();
+        fs::write(
+            context.notes_folder(None).join(crate::native_vmm::VMM_NOTE_FILE),
+            format!("{pid} {pid}\n"),
+        )
+        .unwrap();
+
+        assert_eq!(qemu_pid(&context, None), None);
+        assert!(any_vm_in_slot(&context, None));
+
+        let vm = Machine { kind, ..machine(&context) };
+        let host = LocalHost::new(&context);
+        let err = force(&mut Task::new(&context, &host, "force", vm), None)
+            .expect_err("force off must not report Ok while a wordless VMM stays alive");
+        assert!(
+            err.0.contains("still ending") || err.0.contains("will not stop"),
+            "expected clear error for hanging wordless VMM, got: {err}"
+        );
+    }
+
+    // Part 2: wordless VMM finishes exiting after 300 ms -> Force Off waits and succeeds cleanly.
+    struct ExitsSoon {
+        at: AtomicU64,
+        process: std::path::PathBuf,
+    }
+    impl Clock for ExitsSoon {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.at.load(Ordering::Relaxed))
+        }
+        fn sleep(&self, time: Duration) {
+            self.at.fetch_add(time.as_millis() as u64, Ordering::Relaxed);
+            if self.now() >= Duration::from_millis(300) {
+                let _ = fs::remove_dir_all(&self.process);
+            }
+        }
+    }
+
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    context.make_run_folder(None).unwrap();
+    let pid = 4_100_001u32;
+    fake_process(&context, pid, &[""], &[], "");
+    fs::write(context.processes.join(format!("{pid}/cmdline")), "").unwrap();
+    fs::write(context.notes_folder(None).join(crate::native_vmm::VMM_NOTE_FILE), format!("{pid} {pid}\n"))
+        .unwrap();
+    context.clock =
+        Arc::new(ExitsSoon { at: AtomicU64::default(), process: context.processes.join(pid.to_string()) });
+
+    let vm = Machine { kind: Kind::Plain, ..machine(&context) };
+    let host = LocalHost::new(&context);
+    force(&mut Task::new(&context, &host, "force", vm), None).unwrap();
+    assert!(context.clock.now() >= Duration::from_millis(300));
+    assert!(!any_vm_in_slot(&context, None));
+}

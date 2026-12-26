@@ -788,6 +788,12 @@ fn set_elsewhere(
             }
             let on = on_or_off(key, value)?;
             let says = if on {
+                if crate::qcow2::uses_helper(&machine) {
+                    return Err(Failure::new(
+                        "Windows on native qcow2 stays on NVMe so it can switch back to QEMU if the \
+                         qcow2 helper is unavailable. Switch to raw disks or QEMU to use virtio.",
+                    ));
+                }
                 crate::actions::allow_virtio(context, &machine)?;
                 "A start moves its disk to virtio once Windows is ready for it."
             } else {

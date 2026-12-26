@@ -83,7 +83,7 @@ fn the_words_typed_are_checked_before_anything_is_touched() {
 fn help_is_not_a_mistake() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    let expected = format!("{USAGE}\n");
+    let expected = format!("{}\n", usage());
     for word in ["--help", "-h", "help"] {
         let (out, result) = said(&context, word);
         assert_eq!((out, result), (expected.clone(), Ok(())));
@@ -119,6 +119,31 @@ fn usage_does_not_recommend_ubuntu_desktop_iso_as_plain_vm() {
     assert!(USAGE.contains("doesn't run Ubuntu's guided server install yet; use QEMU for it"));
     let lower = USAGE.to_lowercase();
     assert!(!lower.contains("desktop iso") && !lower.contains("as a plain vm"), "{USAGE}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn usage_reflects_qcow2_opt_in_for_help_empty_args_and_mistakes() {
+    const OPT_IN: &str = "Native qcow2 needs an isolated qemu-storage-daemon.";
+    const DEFAULT_LINE: &str = "Required for qcow2 to native.";
+    if std::env::var("GUESTHOUSE_VMM_QCOW2").as_deref() == Ok("1") {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let (help_out, help_res) = said(&context, "help");
+        assert_eq!(help_res, Ok(()));
+        for text in [help_out, usage_of(""), usage_of("frobnicate")] {
+            assert!(text.contains(OPT_IN) && !text.contains(DEFAULT_LINE), "{text}");
+        }
+        return;
+    }
+    assert!(USAGE.contains(DEFAULT_LINE) && !USAGE.contains(OPT_IN));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("GUESTHOUSE_VMM_QCOW2", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
 }
 
 #[test]

@@ -84,6 +84,23 @@ fn native_plain_virtio_net_explains_the_actual_native_card() {
 }
 
 #[test]
+fn native_qcow2_refuses_virtio_disk_on_with_clear_reason() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut win = make(&context, "win", "Win", Kind::Windows);
+    win.vmm_backend = VmmBackend::Native;
+    win.disk_format = Some(DiskFormat::Qcow2);
+    win.nvme = true;
+    win.save(&context).unwrap();
+
+    let why = refused(&context, "set win virtio-disk on");
+    assert!(
+        why.contains("native qcow2 stays on NVMe") && why.contains("Switch to raw disks or QEMU"),
+        "{why}"
+    );
+}
+
+#[test]
 fn backing_files_refusal_on_raw_disk_names_raw_disks_not_native_backend() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

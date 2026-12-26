@@ -272,13 +272,32 @@ guesthouse-vm backend work native
 
 Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. Unset `GUESTHOUSE_VMM_BACKEND` if it disagrees with the saved backend.
 
-A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. The native backend cannot open qcow2 directly. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
+A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
 
-To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This is the way to move from qcow2 to native. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
+To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This works without the experimental qcow2 helper. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
 
 For Windows on virtio, first run `guesthouse-vm set NAME virtio-disk off`, start Windows once on its current backend and shut it down. The next switch uses NVMe. If a Windows snapshot boots from virtio, restore it on the backend that created it. A machine on the native backend does not go back to a snapshot whose Windows has no driver yet for a network card there. Switch it to QEMU first. Guesthouse treats older raw snapshots as native and older qcow2 snapshots as QEMU.
 
 Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Extra disks are separate. On ext4, each copy needs about as much space as the main disk currently uses. The app and `take-snapshot` show the estimate before copying. A direct switch keeps existing snapshots. When `--keep-old` leaves two raw disk sets, subsequent snapshots belong to the active one. Save any you need in an export and remove them before going back to the other set.
+
+### Reusing qcow2 disks on the native backend
+
+On x86-64 Linux, you can opt in to an experimental storage helper for existing qcow2 disks. Back up important data first. Shut down the machine and use the following commands. For the desktop app, set the same variable when starting Guesthouse.
+
+```sh
+GUESTHOUSE_VMM_QCOW2=1 guesthouse-vm backend work native
+GUESTHOUSE_VMM_QCOW2=1 guesthouse-vm start work
+guesthouse-vm stop work
+guesthouse-vm backend work qemu
+```
+
+The option is off by default. Each native start with these disks needs the option, working isolation, `qemu-storage-daemon`, `bwrap` and an `env` that supports `--block-signal`, `--ignore-signal` and `--default-signal`. Guesthouse looks in `/usr/bin`, `/bin` and `/run/current-system/sw/bin`, then in absolute system directories on `PATH`. It checks that root owns the programs and their directories and that other users cannot replace them. A package can supply the tools from `/nix/store`, which Guesthouse mounts read-only in the storage sandbox when the daemon or its jail launcher runs from there.
+
+Guesthouse checks the actual disks in a read-only sandbox before switching. If the check fails, keep using QEMU or choose a separate raw copy. You can switch back to QEMU with the option off or the storage helper uninstalled.
+
+One isolated daemon opens each disk. Its single client is the native VMM. Backing files must be listed in the machine's settings and stay read-only. External qcow2 data files are unsupported. The switch preserves internal snapshots. Restore a snapshot on the backend that created it, especially for Windows on virtio. Allow the VM and its storage helpers to stop before using the images elsewhere. If Guesthouse reports that a save failed, check the disk before starting the machine again.
+
+With [Throwaway](copies.md) on, the helper opens the main disk read-only. The native VMM keeps changes in a temporary file on the same drive until the run ends. The main disk can be up to 16 TiB. Extra disks keep their changes.
 
 ## Settings
 

@@ -85,10 +85,14 @@ impl GuestMemory {
         Ok(())
     }
 
+    pub(crate) fn descriptors(&self) -> [(&OwnedFd, RawFd); 2] {
+        [(&self.window, Part::Window.descriptor()), (&self.ram, Part::Ram.descriptor())]
+    }
+
     /// Leaves both open in what this command starts, at their numbers. Everything else the app
     /// opens closes on exec as before.
     pub fn hand_to(&self, command: &mut Command) {
-        handover::leave_open(command, [(&self.window, Part::Window), (&self.ram, Part::Ram)]);
+        handover::leave_open_at(command, &self.descriptors());
     }
 }
 

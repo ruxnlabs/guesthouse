@@ -177,6 +177,9 @@ pub(crate) fn disk_problem_on(machine: &Machine, native: bool) -> Option<String>
              switch the machine while it is shut down."
         ));
     }
+    if native && crate::qcow2::uses_helper(machine) {
+        return crate::qcow2::problem(machine);
+    }
     let extra = machine.extra_disks.iter().map(|disk| disk.path.as_str());
     let main = (!machine.starts_from_drive()).then_some(machine.disk.as_str());
     for disk in main.into_iter().chain(extra).filter(|disk| !disk.is_empty()) {

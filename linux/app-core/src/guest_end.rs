@@ -62,6 +62,12 @@ impl GuestEnd {
         Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT)
     }
 
+    /// The pid of the slot's QEMU or native VMM running this machine's disk.
+    #[cfg(test)]
+    fn vm_pid(&self) -> io::Result<u32> {
+        self.ask_qemu(&Command::bare("query-chardev")).map(|(pid, _)| pid)
+    }
+
     /// A connection to the port, once the socket that took it is known to be the machine's QEMU's.
     /// Nothing has been written to it.
     pub fn connect(&self, patience: Duration) -> io::Result<TcpStream> {
@@ -85,7 +91,7 @@ impl GuestEnd {
         };
         let started_with = fs::read(self.processes.join(format!("{}/cmdline", answered.0)))?;
         let words: Vec<&[u8]> = started_with.split(|byte| *byte == 0).collect();
-        if crate::processes::words_run_machine(&words, &self.machine) {
+        if crate::processes::words_run_machine_in_folder(&words, self.run_folder(), &self.machine) {
             Ok(answered)
         } else {
             Err(refused("the slot's QEMU runs another machine"))
@@ -778,6 +784,163 @@ mod tests {
             let said = String::from_utf8(helper.wait_with_output().unwrap().stdout).unwrap();
             assert!(said.contains(if reached { "heard 9\n" } else { "heard 0\n" }), "{word}: {said}");
         }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&vmm_sock);
+        let _ = vmm_server.join();
+    }
+
+    #[test]
+    fn native_qcow2_nbd_vmm_is_recognized_only_by_its_own_slots_machine_note() {
+        use crate::disk_image::format::DiskFormat;
+        use crate::native_vmm::{NATIVE_FORWARDS_FILE, NativeForward, NativeForwardsNote};
+        use crate::network::Protocol;
+        use crate::qcow2::FIRST_FD;
+        use crate::vm_host::MACHINE_NOTE;
+        use crate::vmm_backend::VmmBackend;
+        use crate::vmm_control::VMM_CONTROL_SOCKET;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        context.make_run_folder(None).unwrap();
+        let vm = Machine {
+            vmm_backend: VmmBackend::Native,
+            disk_format: Some(DiskFormat::Qcow2),
+            ..Machine::new("qcow-vm", "Qcow VM", "/disks/qcow.qcow2", "/v")
+        };
+        vm.save(&context).unwrap();
+
+        let run = context.run_folder(None);
+        let notes = context.notes_folder(None);
+        let vmm_sock = run.join(VMM_CONTROL_SOCKET);
+        let listener = UnixListener::bind(&vmm_sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let vmm_server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let _ = writer.write_all(
+                        b"{\"ok\":true,\"running\":true,\"paused\":false,\"online_vcpus\":2,\"total_vcpus\":2}\n",
+                    );
+                }
+            }
+        });
+
+        let _ = symlink("/proc/net", context.processes.join("net"));
+        let vmm_pid = std::process::id();
+        let vmm_proc = context.processes.join(vmm_pid.to_string());
+        fs::create_dir_all(vmm_proc.join("fd")).unwrap();
+        let write_vmm_cmdline = |run_arg: &Path, disk_flag: &str, disk_arg: &str| {
+            fs::write(
+                vmm_proc.join("cmdline"),
+                format!(
+                    "/usr/libexec/guesthouse/guesthouse-vmm\0--run-dir\0{}\0{disk_flag}\0{disk_arg}\0",
+                    run_arg.display()
+                ),
+            )
+            .unwrap();
+        };
+        let nbd_spec = format!(r#"{{"controller":"virtio","fd":{FIRST_FD},"kind":"nbd-image"}}"#);
+        write_vmm_cmdline(&run, "--disk-spec", &nbd_spec);
+
+        let setup_helper = |helper_pid: u32, port: u16| {
+            let real_stat = fs::read_to_string(format!("/proc/{helper_pid}/stat")).unwrap();
+            let started = guesthouse_jail::launch::start_time(&real_stat).unwrap();
+            let dir = context.processes.join(helper_pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("stat"), &real_stat).unwrap();
+            fs::write(
+                dir.join("cmdline"),
+                format!(
+                    "/usr/libexec/guesthouse/guesthouse-bus-helper\0net-helper\0--detached\0--socket\0{}\0",
+                    run.join(NET_HELPER_SOCKET).display()
+                ),
+            )
+            .unwrap();
+            let _ = fs::remove_file(dir.join("fd"));
+            let _ = symlink(format!("/proc/{helper_pid}/fd"), dir.join("fd"));
+            let note = NativeForwardsNote {
+                net_helper_pid: Some(helper_pid),
+                net_helper_start_time: Some(started),
+                forwards: vec![NativeForward { protocol: Protocol::Tcp, host_port: port, guest_port: AGENT }],
+            };
+            fs::write(run.join(NATIVE_FORWARDS_FILE), serde_json::to_vec(&note).unwrap()).unwrap();
+            fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper_pid} {started}\n")).unwrap();
+        };
+
+        // 1. Happy path: native qcow2 VMM has no disk path in cmdline, identified by app-owned note.
+        let (helper, port) = other_listener();
+        setup_helper(helper.id(), port);
+        fs::write(notes.join(MACHINE_NOTE), &vm.id).unwrap();
+        let end = GuestEnd::agent(&context, &vm, None);
+        assert_eq!(end.vm_pid().unwrap(), vmm_pid);
+        let mut stream = end.connect(Duration::from_secs(2)).unwrap();
+        stream.write_all(b"qcow2-ok!").unwrap();
+        drop(stream);
+        let said = String::from_utf8(helper.wait_with_output().unwrap().stdout).unwrap();
+        assert!(said.contains("heard 9\n"), "qcow2 VMM should connect cleanly: {said}");
+
+        // A machine of the same name whose own disk is raw is not this one.
+        let raw =
+            Machine { disk_format: Some(DiskFormat::Raw), disk: "/disks/qcow.raw".into(), ..vm.clone() };
+        assert!(GuestEnd::agent(&context, &raw, None).vm_pid().is_err());
+
+        // 2. Another machine running in the same slot must be refused before any TCP connection is made.
+        let other_port_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        other_port_listener.set_nonblocking(true).unwrap();
+        let other_port = other_port_listener.local_addr().unwrap().port();
+        let note = NativeForwardsNote {
+            net_helper_pid: Some(vmm_pid),
+            net_helper_start_time: None,
+            forwards: vec![NativeForward {
+                protocol: Protocol::Tcp,
+                host_port: other_port,
+                guest_port: AGENT,
+            }],
+        };
+        fs::write(run.join(NATIVE_FORWARDS_FILE), serde_json::to_vec(&note).unwrap()).unwrap();
+        fs::write(notes.join(MACHINE_NOTE), "other-vm").unwrap();
+        assert!(end.vm_pid().is_err());
+        assert!(end.connect(Duration::from_secs(2)).is_err());
+        assert!(other_port_listener.accept().is_err(), "no connection should be made to another machine");
+
+        // 3. A note planted inside the writable run folder is never trusted.
+        let _ = fs::remove_file(notes.join(MACHINE_NOTE));
+        fs::write(run.join(MACHINE_NOTE), &vm.id).unwrap();
+        assert!(end.vm_pid().is_err());
+        let _ = fs::remove_file(run.join(MACHINE_NOTE));
+
+        // 4. A symlinked note in the notes folder is refused (O_NOFOLLOW).
+        let target = scratch.write("outside-note", &vm.id);
+        symlink(&target, notes.join(MACHINE_NOTE)).unwrap();
+        assert!(end.vm_pid().is_err());
+        let _ = fs::remove_file(notes.join(MACHINE_NOTE));
+
+        // 5. VMM cmdline naming a different slot's run folder is refused even if this slot's note matches.
+        fs::write(notes.join(MACHINE_NOTE), &vm.id).unwrap();
+        let other_run = scratch.path("other-run");
+        write_vmm_cmdline(&other_run, "--disk-spec", &nbd_spec);
+        assert!(end.vm_pid().is_err());
+
+        // 6. Non-nbd-image VMM for another disk is refused even if the slot's note still names `vm`.
+        write_vmm_cmdline(&run, "--disk", "/disks/other.raw");
+        assert!(end.vm_pid().is_err());
+
+        // 7. Extra-disk NBD fd (not FIRST_FD) does not authorize the main disk.
+        let extra_spec = format!(r#"{{"controller":"virtio","fd":{},"kind":"nbd-image"}}"#, FIRST_FD + 1);
+        write_vmm_cmdline(&run, "--disk-spec", &extra_spec);
+        assert!(end.vm_pid().is_err());
 
         stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&vmm_sock);

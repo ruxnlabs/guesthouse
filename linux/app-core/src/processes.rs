@@ -46,6 +46,8 @@ const BUS_HELPER_TRUNCATED_COMM: &str = "guesthouse-bus-";
 const LEGACY_KOSM_HELPER_TRUNCATED_COMM: &str = "guesthouse-kosm";
 /// Maximum bytes read from a single `(pid, start_time)` note file.
 const MAX_PID_NOTE_BYTES: u64 = 128;
+/// A machine ID can take up the whole name of a directory entry.
+const MAX_MACHINE_NOTE_BYTES: u64 = 255;
 const SWTPM_BINARY: &str = "swtpm";
 
 /// All app-owned `(pid, start_time)` companion helper and GPU worker note filenames kept inside `<notes>`,
@@ -79,16 +81,16 @@ fn process_exe_basename(processes_dir: &Path, pid: u32) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
-fn read_pid_note_nofollow(note_path: &Path) -> Option<String> {
+fn read_note_nofollow(note_path: &Path, limit: u64) -> Option<String> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(note_path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_PID_NOTE_BYTES {
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
     let mut text = String::new();
-    file.take(MAX_PID_NOTE_BYTES + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= MAX_PID_NOTE_BYTES).then_some(text)
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= limit).then_some(text)
 }
 
 /// Parses an app-owned `"<pid> <start_time>"` note file.
@@ -102,7 +104,7 @@ pub(crate) fn parse_pid_note(text: &str) -> Option<(u32, u64)> {
 /// Reads an app-owned `(pid, start_time)` note without following symlinks and verifies that the
 /// process in `processes_dir` is still live (not ended/zombie) with the exact recorded start time.
 pub(crate) fn verified_noted_seen(processes_dir: &Path, note_path: &Path) -> Option<Seen> {
-    let noted = read_pid_note_nofollow(note_path)?;
+    let noted = read_note_nofollow(note_path, MAX_PID_NOTE_BYTES)?;
     let (pid, expected_started) = parse_pid_note(&noted)?;
     let stat = fs::read_to_string(processes_dir.join(pid.to_string()).join("stat")).ok()?;
     if has_ended(Some(&stat)) {
@@ -222,9 +224,63 @@ fn pids(context: &Context) -> Vec<u32> {
 pub struct Qemu {
     pub seen: Seen,
     pub words: Words,
+    image_owner: Option<String>,
+}
+
+/// Whether `words` open the machine's main disk via the native qcow2 NBD helper (which passes an
+/// inherited descriptor instead of a file path).
+fn has_nbd_main_disk<W: AsRef<[u8]>>(words: &[W]) -> bool {
+    words.windows(2).any(|pair| {
+        pair[0].as_ref() == b"--disk-spec"
+            && serde_json::from_slice::<serde_json::Value>(pair[1].as_ref())
+                .is_ok_and(|spec| spec["kind"] == "nbd-image" && spec["fd"] == crate::qcow2::FIRST_FD)
+    })
+}
+
+/// If `words` belong to a VM that opened its main disk as an NBD image in one of `run_folders`,
+/// returns the machine ID recorded in that slot's app-owned machine note (outside the writable
+/// run folder).
+fn nbd_owner_in<W: AsRef<[u8]>>(
+    words: &[W],
+    mut run_folders: impl Iterator<Item = std::path::PathBuf>,
+) -> Option<String> {
+    if !has_nbd_main_disk(words) {
+        return None;
+    }
+    let folder = run_folders.find(|folder| RunPatterns::new(folder).matches_vm(words))?;
+    read_note_nofollow(
+        &crate::paths::notes_beside(&folder).join(crate::vm_host::MACHINE_NOTE),
+        MAX_MACHINE_NOTE_BYTES,
+    )
+}
+
+/// Only a machine whose disk its VMM gets as an image can be one that the note names: another installation's
+/// machine in the slot may have the same name.
+fn words_match_machine<W: AsRef<[u8]>>(words: &[W], image_owner: Option<&str>, machine: &Machine) -> bool {
+    (image_owner == Some(machine.id.as_str()) && crate::qcow2::uses_helper(machine))
+        || words.iter().any(|word| opens_disk(word.as_ref(), machine))
+}
+
+/// Whether a VM process in `run_folder` with command-line `words` runs `machine`: either its
+/// arguments open the disk directly, or it opened the main disk as an NBD image in `run_folder`
+/// whose app-owned machine note names `machine`.
+pub(crate) fn words_run_machine_in_folder<W: AsRef<[u8]>>(
+    words: &[W],
+    run_folder: &Path,
+    machine: &Machine,
+) -> bool {
+    let owner = nbd_owner_in(words, std::iter::once(run_folder.to_path_buf()));
+    words_match_machine(words, owner.as_deref(), machine)
 }
 
 impl Qemu {
+    fn identified(context: &Context, seen: Seen, words: Words) -> Self {
+        // An NBD image has no path in the VMM. Its verified process and control socket identify
+        // the slot, whose machine note is outside the jailed programs' writable run folder.
+        let image_owner = nbd_owner_in(&words, slots::all().map(|slot| context.paths.run_folder(slot)));
+        Self { seen, words, image_owner }
+    }
+
     fn names_slot(&self, context: &Context, slot: Slot) -> bool {
         names_slot(context, &self.words, slot)
     }
@@ -243,7 +299,7 @@ impl Qemu {
 
     /// Read the current arguments of a previously identified VM without scanning all of /proc again.
     pub(crate) fn in_slot(context: &Context, seen: Seen, machine: &Machine) -> Option<Self> {
-        let qemu = Self { seen, words: process_words(context, seen.pid)? };
+        let qemu = Self::identified(context, seen, process_words(context, seen.pid)?);
         (seen.is_alive(context) && qemu.names_slot(context, context.slot) && qemu.runs(machine))
             .then_some(qemu)
     }
@@ -286,7 +342,7 @@ impl Qemu {
 
     /// Whether this is the VM of `machine`.
     pub fn runs(&self, machine: &Machine) -> bool {
-        words_run_machine(&self.words, machine)
+        words_match_machine(&self.words, self.image_owner.as_deref(), machine)
     }
 }
 
@@ -317,7 +373,7 @@ pub fn qemu_processes(context: &Context) -> Vec<Qemu> {
         if !is_ours(pid, &words) {
             return None;
         }
-        Some(Qemu { seen: Seen::now(context, pid)?, words })
+        Some(Qemu::identified(context, Seen::now(context, pid)?, words))
     };
     let mut found: Vec<Qemu> = pids(context).into_iter().filter_map(of_pid).collect();
     found.sort_by_key(|qemu| qemu.seen);
@@ -337,8 +393,7 @@ fn leave_out_wrappers(found: &mut Vec<Qemu>) {
     });
 }
 
-struct SlotPatterns {
-    slot: Slot,
+struct RunPatterns {
     qmp_unix: Vec<u8>,
     qmp_unix_comma: Vec<u8>,
     pid_file: Vec<u8>,
@@ -348,33 +403,32 @@ struct SlotPatterns {
     run_dir: Vec<u8>,
 }
 
-impl SlotPatterns {
-    fn new(context: &Context, slot: Slot) -> Self {
-        let folder = context.paths.run_folder(slot);
+impl RunPatterns {
+    fn new(folder: &Path) -> Self {
         let qmp_path = folder.join(MAIN_SOCKET);
         let pid_file = folder.join(crate::vm_args::PID_FILE).into_os_string().into_encoded_bytes();
         let vmm_sock = folder.join(VMM_CONTROL_SOCKET).into_os_string().into_encoded_bytes();
         let vmm_pid = folder.join(VMM_PID_FILE).into_os_string().into_encoded_bytes();
         let run_prefix = format!("{}/", folder.display()).into_bytes();
         Self {
-            slot,
             qmp_unix: format!("unix:{}", qmp_path.display()).into_bytes(),
             qmp_unix_comma: format!("unix:{},", qmp_path.display()).into_bytes(),
             pid_file,
             vmm_sock,
             vmm_pid,
             run_prefix,
-            run_dir: folder.into_os_string().into_encoded_bytes(),
+            run_dir: folder.as_os_str().as_encoded_bytes().to_vec(),
         }
     }
 
-    fn matches_vm(&self, words: &Words) -> bool {
+    fn matches_vm<W: AsRef<[u8]>>(&self, words: &[W]) -> bool {
         words.windows(2).any(|pair| {
-            (pair[0] == b"-qmp" && (pair[1].starts_with(&self.qmp_unix_comma) || pair[1] == self.qmp_unix))
-                || (pair[0] == b"-pidfile" && pair[1] == self.pid_file)
-                || (pair[0] == b"--vmm-sock" && pair[1] == self.vmm_sock)
-                || (pair[0] == b"--pid-file" && pair[1] == self.vmm_pid)
-                || (pair[0] == b"--run-dir" && pair[1] == self.run_dir)
+            let (flag, value) = (pair[0].as_ref(), pair[1].as_ref());
+            (flag == b"-qmp" && (value.starts_with(&self.qmp_unix_comma) || value == self.qmp_unix))
+                || (flag == b"-pidfile" && value == self.pid_file)
+                || (flag == b"--vmm-sock" && value == self.vmm_sock)
+                || (flag == b"--pid-file" && value == self.vmm_pid)
+                || (flag == b"--run-dir" && value == self.run_dir)
         })
     }
 
@@ -394,8 +448,31 @@ impl SlotPatterns {
     }
 }
 
+struct SlotPatterns {
+    slot: Slot,
+    patterns: RunPatterns,
+}
+
+impl SlotPatterns {
+    fn new(context: &Context, slot: Slot) -> Self {
+        Self { slot, patterns: RunPatterns::new(&context.paths.run_folder(slot)) }
+    }
+
+    fn matches_vm(&self, words: &Words) -> bool {
+        self.patterns.matches_vm(words)
+    }
+
+    fn matches_swtpm_args(&self, words: &Words) -> bool {
+        self.patterns.matches_swtpm_args(words)
+    }
+
+    fn matches_helper_args(&self, words: &Words) -> bool {
+        self.patterns.matches_helper_args(words)
+    }
+}
+
 fn names_slot(context: &Context, words: &Words, slot: Slot) -> bool {
-    SlotPatterns::new(context, slot).matches_vm(words)
+    RunPatterns::new(&context.paths.run_folder(slot)).matches_vm(words)
 }
 
 struct SlotScan {
@@ -559,6 +636,15 @@ pub(crate) fn bus_helper_processes(context: &Context, slot: Option<Slot>) -> Vec
 /// `guesthouse-virgl-worker`, and `swtpm` PIDs for `slot`.
 pub fn bus_helper_pids(context: &Context, slot: Option<Slot>) -> Vec<u32> {
     bus_helper_processes(context, slot).into_iter().map(|seen| seen.pid).collect()
+}
+
+/// This launcher briefly owns the slot alone while opening or closing the images. Killing
+/// it then would abandon a writable QSD. A cancelled start closes the control channel instead.
+pub(crate) fn closing_images(context: &Context, pid: u32) -> bool {
+    process_words(context, pid).is_some_and(|words| {
+        words.first().and_then(|word| program_basename(word)) == Some(crate::tasks::TASK_PROGRAM)
+            && words.get(1).is_some_and(|word| word == crate::qcow2::RUN.as_bytes())
+    })
 }
 
 /// Finds a VM by its program and run folder.

@@ -16,6 +16,7 @@ const START_SLOT_CLEAR_WAIT: Duration = Duration::from_secs(2);
 /// and start checks run.
 pub(super) fn prepare_start(task: &Task) -> Result<()> {
     let _ = crate::processes::wait_slot_clear(task.context, None, START_SLOT_CLEAR_WAIT);
+    crate::qcow2::close_leftovers(task.context, &task.machine)?;
     super::clear_interrupted_setup(task.context, &task.machine)?;
     clear_leftover_helpers(task.context);
     Ok(())

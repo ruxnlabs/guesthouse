@@ -542,16 +542,16 @@ fn a_command_sets_all_it_says_whatever_the_machine_was_when_it_was_read() {
 
 #[test]
 fn what_a_machine_must_be_for_a_setting_is_asked_of_the_file_and_not_of_the_copy() {
-    use crate::disk_image::format::DiskFormat;
-    use crate::vmm_backend::VmmBackend;
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let read = make(&context, "win", "Win", Kind::Windows);
-    let to_native = |machine: &mut Machine| {
-        (machine.vmm_backend, machine.disk_format) = (VmmBackend::Native, Some(DiskFormat::Qcow2));
+    crate::machine_save::change_saved(&context, &read.which(), |machine| {
+        machine.installing = true;
         Ok(())
-    };
-    crate::machine_save::change_saved(&context, &read.which(), to_native).unwrap();
+    })
+    .unwrap();
+    let refused = crate::throwaway::set_throwaway(&context, &mut read.clone(), true).unwrap_err();
+    assert!(refused.0.contains("not finished installing"), "{refused}");
     let set = |key: &str, value: &str| {
         super::super::change::set(
             &context,
@@ -564,7 +564,9 @@ fn what_a_machine_must_be_for_a_setting_is_asked_of_the_file_and_not_of_the_copy
         .unwrap_err()
         .0
     };
+    assert_eq!(set("throwaway", "on"), refused.0);
     crate::machine_save::change_saved(&context, &read.which(), |machine| {
+        machine.installing = false;
         machine.kind = Kind::Plain;
         Ok(())
     })

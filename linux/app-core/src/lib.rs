@@ -113,6 +113,7 @@ pub mod printers;
 pub mod process_stat;
 pub mod processes;
 pub mod profile;
+pub mod qcow2;
 pub mod random;
 pub mod recipe;
 pub mod remote_access;

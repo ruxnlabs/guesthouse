@@ -44,10 +44,9 @@ fn validate_raw_disk(path: &Path, role: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates that every primary, extra, throwaway, scratch, and Linux GPU driver/setup disk in
-/// `plan` is raw (never `.qcow2` by extension or `QFI\xfb` magic, and never a backing chain).
-pub(crate) fn validate_raw_disks(plan: &VmPlan) -> Result<()> {
-    if !plan.backing_files.is_empty() {
+/// Only the machine's own image files can use NBD. Everything opened by path must still be raw.
+pub(crate) fn validate_raw_disks(plan: &VmPlan, nbd: bool) -> Result<()> {
+    if !nbd && !plan.backing_files.is_empty() {
         return Err(Failure::new(
             "Native guesthouse-vmm requires standalone raw disk images and does not support .qcow2 backing chains. \
              Use the QEMU backend for this machine: a disk converted to raw by hand loses every snapshot in it.",
@@ -56,11 +55,11 @@ pub(crate) fn validate_raw_disks(plan: &VmPlan) -> Result<()> {
     if let Some(ref throwaway) = plan.throwaway {
         validate_raw_disk(Path::new(throwaway), "throwaway disk")?;
     }
-    if !plan.disk.is_empty() {
+    if !nbd {
         validate_raw_disk(Path::new(&plan.disk), "primary disk")?;
-    }
-    for extra in &plan.extra_disks {
-        validate_raw_disk(Path::new(&extra.path), "extra disk")?;
+        for extra in &plan.extra_disks {
+            validate_raw_disk(Path::new(&extra.path), "extra disk")?;
+        }
     }
     if let Some(ref scratch) = plan.scratch_disk {
         validate_raw_disk(Path::new(scratch), "scratch disk")?;
@@ -151,6 +150,7 @@ fn controller(plan: &VmPlan) -> &'static str {
 pub(super) fn disk_arguments(
     plan: &VmPlan,
     is_throwaway: bool,
+    nbd: bool,
     others: &[(PathBuf, &'static str, bool)],
 ) -> Vec<(&'static str, String)> {
     let controller = controller(plan);
@@ -159,7 +159,20 @@ pub(super) fn disk_arguments(
         words.push(("--on-disk-full", "pause".to_owned()));
     }
     let own_disk = plan.throwaway.as_deref().unwrap_or(&plan.disk);
-    if !own_disk.is_empty() {
+    if nbd {
+        // Keep the controller and let the existing --disk-serial policy name the disks by order.
+        for at in 0..=plan.extra_disks.len() {
+            let mut spec = serde_json::json!({
+                "kind": "nbd-image", "fd": crate::qcow2::FIRST_FD + at as i32, "controller": controller,
+            });
+            if at == 0 && is_throwaway {
+                spec["cow"] = "overlay".into();
+                spec["scratch_fd"] = SCRATCH_FD.into();
+                spec["flush"] = "none".into();
+            }
+            words.push(("--disk-spec", spec.to_string()));
+        }
+    } else if !own_disk.is_empty() {
         // Said of this disk alone: what a guest writes to its extra disks and drives stays, as with QEMU.
         words.push(if is_throwaway {
             ("--disk-spec", throwaway_disk_spec(own_disk, controller))
@@ -167,7 +180,9 @@ pub(super) fn disk_arguments(
             ("--disk", own_disk.to_owned())
         });
     }
-    words.extend(plan.extra_disks.iter().map(|extra| ("--disk", extra.path.clone())));
+    if !nbd {
+        words.extend(plan.extra_disks.iter().map(|extra| ("--disk", extra.path.clone())));
+    }
     let own = others.iter().map(|(path, serial, read_only)| virtio_disk_spec(path, serial, *read_only));
     words.extend(own.map(|spec| ("--disk-spec", spec)));
     // The host's drives come after everything the guest had before, so none of that changes its place.
@@ -181,7 +196,7 @@ pub(super) fn disk_arguments(
         ("--disk-controller", controller.to_owned()),
         ("--disk-serial", "win0".to_owned()),
         ("--disk-queues", plan.cores.clamp(minimum, 4).to_string()),
-        ("--disk-flush", if installs { "none" } else { "barrier" }.to_owned()),
+        ("--disk-flush", if installs && !nbd { "none" } else { "barrier" }.to_owned()),
     ]);
     words
 }
@@ -207,6 +222,74 @@ mod tests {
     use crate::machine::{ExtraDisk, Kind, Machine};
     use crate::slots;
     use crate::testing::{Scratch, scratch_context};
+
+    #[test]
+    fn each_qcow2_keeps_its_controller_and_has_its_own_socket_in_disk_order() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        for (nvme, virtio_disk, expected) in
+            [(true, false, "nvme"), (false, false, "sata"), (true, true, "virtio")]
+        {
+            let machine = Machine {
+                kind: Kind::Windows,
+                nvme,
+                virtio_disk,
+                disk_format: Some(crate::disk_image::format::DiskFormat::Qcow2),
+                vmm_backend: crate::vmm_backend::VmmBackend::Native,
+                extra_disks: vec![ExtraDisk::attached("/vm/more.qcow2".into())],
+                ..Machine::new("m", "M", "/vm/disk.qcow2", "/vm/vars.fd")
+            };
+            let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
+            let args = disk_arguments(&plan, false, true, &[]);
+            assert!(!args.iter().any(|(key, value)| *key == "--disk" || value.contains(".qcow2")));
+            let specs: Vec<serde_json::Value> = args
+                .iter()
+                .filter(|(key, _)| *key == "--disk-spec")
+                .map(|(_, value)| serde_json::from_str(value).unwrap())
+                .collect();
+            assert_eq!(specs.len(), 2);
+            for (index, spec) in specs.iter().enumerate() {
+                assert_eq!(spec["kind"], "nbd-image");
+                assert_eq!(spec["fd"], crate::qcow2::FIRST_FD + index as i32);
+                assert_eq!(spec["controller"], expected);
+            }
+            assert!(args.contains(&("--disk-flush", "barrier".to_owned())));
+            assert_eq!(
+                args.contains(&("--on-disk-full", "pause".to_owned())),
+                std::env::var("GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK").as_deref() == Ok("1")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_throwaways_first_nbd_image_gets_the_writable_delta() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = Machine {
+            kind: Kind::Plain,
+            throwaway: true,
+            nvme: true,
+            disk_format: Some(crate::disk_image::format::DiskFormat::Qcow2),
+            vmm_backend: crate::vmm_backend::VmmBackend::Native,
+            extra_disks: vec![ExtraDisk::attached("/vm/more.qcow2".into())],
+            ..Machine::new("m", "M", "/vm/disk.qcow2", "/vm/vars.fd")
+        };
+        let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+        let args = disk_arguments(&plan, true, true, &[]);
+        let disks: Vec<serde_json::Value> = args
+            .iter()
+            .filter(|(flag, _)| *flag == "--disk-spec")
+            .map(|(_, spec)| serde_json::from_str(spec).unwrap())
+            .collect();
+        assert_eq!(
+            disks,
+            [
+                serde_json::json!({"kind":"nbd-image","fd":52,"controller":"nvme","cow":"overlay","scratch_fd":50,"flush":"none"}),
+                serde_json::json!({"kind":"nbd-image","fd":53,"controller":"nvme"}),
+            ]
+        );
+        assert!(args.contains(&("--disk-flush", "barrier".to_owned())));
+    }
 
     #[test]
     fn one_cpu_still_leaves_room_for_both_nvme_queues_that_ovmf_creates() {

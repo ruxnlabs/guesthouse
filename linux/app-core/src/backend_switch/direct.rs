@@ -6,17 +6,12 @@ use crate::disk_image::whole::sync_folder;
 use crate::native_limits::check_raw;
 use std::io::Read;
 
-/// A future native qcow2 reader would have to be available for this machine before any change.
-pub(crate) fn check_images(machine: &Machine, to: VmmBackend) -> Result<()> {
+/// A machine can always leave the experimental helper, even if it is no longer installed.
+pub(crate) fn check_images(context: &Context, machine: &Machine, to: VmmBackend) -> Result<()> {
     if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
         if to == VmmBackend::Native {
-            return Err(Failure(format!(
-                "The native backend cannot open this qcow2 disk directly. To make a raw copy and keep \
-                 the current disk, run guesthouse-vm backend {} native --keep-old.",
-                machine.id
-            )));
+            crate::qcow2::check(context, machine)?;
         }
-        // Pinning a legacy `auto` machine to QEMU.
         return Ok(());
     }
     // QEMU already uses raw VARS with a raw disk. A header the guest wrote must never
@@ -49,22 +44,41 @@ pub(crate) fn check_images(machine: &Machine, to: VmmBackend) -> Result<()> {
 
 pub(super) fn switch(task: &mut Task, to: VmmBackend) -> Result<()> {
     let (context, machine) = (task.context, &task.machine);
+    // A read-only probe must release QSD's shared locks before the exclusive holds below.
+    if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
+        check_images(context, machine, to)?;
+    }
+    after_probe(task, to)
+}
+
+fn after_probe(task: &mut Task, to: VmmBackend) -> Result<()> {
+    let (context, machine) = (task.context, &task.machine);
     let mut setup = Setup::of(machine);
     let format = DiskFormat::of_main(machine);
     setup.backend = to;
     setup.disk_format = Some(format);
     let mut held = Vec::new();
-    if format == DiskFormat::Raw {
-        for disk in setup.disks() {
-            let path = Path::new(disk);
+    for disk in setup.disks() {
+        let path = Path::new(disk);
+        if format == DiskFormat::Raw {
             check_raw(path, &machine.backing_files)?;
-            let locked = hold(path).map_err(|why| why.failure(path, DISK_IN_USE))?;
-            cut::io()?;
-            locked.open(path)?.sync_all()?;
-            held.push(locked);
+        } else if !path.is_file() {
+            return Err(Failure(format!("{disk} is not a regular disk file.")));
         }
+        let locked = hold(path).map_err(|why| why.failure(path, DISK_IN_USE))?;
+        cut::io()?;
+        locked
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|why| Failure(format!("{}: {why}", path.display())))?;
+        held.push(locked);
     }
-    check_images(machine, to)?;
+    if format == DiskFormat::Raw {
+        check_images(context, machine, to)?;
+    } else if to == VmmBackend::Native && !machine.vars.is_empty() {
+        settings_to_raw(context, machine)?;
+        crate::native_vmm::resolve_native_firmware_path(Path::new(&machine.vars), "UEFI NVRAM vars", false)?;
+    }
     cut::io()?;
     sync_machine_files(context, machine)?;
     cut::io()?;
@@ -77,4 +91,24 @@ pub(super) fn switch(task: &mut Task, to: VmmBackend) -> Result<()> {
     cut::io()?;
     sync_folder(&task.machine.folder(context))?;
     Ok(write_log(context, &format!("{} now uses {} with the same disks", task.machine.id, to.as_str()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend_switch::tests::{on_qemu, settings, task};
+    use crate::testing::{Scratch, scratch_context};
+
+    #[test]
+    fn the_direct_switch_converts_qcow2_firmware_variables_before_publishing() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let before = on_qemu(&scratch, &context);
+        assert!(looks_like_qcow2(Path::new(&before.vars)));
+        let mut switching = task(&context, SWITCH_TASK);
+        after_probe(&mut switching, VmmBackend::Native).unwrap();
+        assert_eq!(fs::read(&before.vars).unwrap(), settings());
+        assert_eq!(switching.machine.vmm_backend, VmmBackend::Native);
+        assert_eq!(switching.machine.disk, before.disk);
+    }
 }

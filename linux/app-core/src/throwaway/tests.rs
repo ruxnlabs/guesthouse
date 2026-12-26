@@ -48,6 +48,49 @@ fn by_descriptor(fd: &OwnedFd) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn native_qcow2_can_be_copied_or_switched_to_throwaway_and_only_the_run_gets_scratch() {
+    if !crate::qcow2::enabled() {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("GUESTHOUSE_VMM_QCOW2", "1")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = Machine {
+        disk_format: Some(DiskFormat::Qcow2),
+        vmm_backend: VmmBackend::Native,
+        ..plain(&scratch, &context)
+    };
+    machine.save_whole(&context).unwrap();
+    let copy = crate::duplicate::plan_duplicate(&context, &machine, "Copy", true).unwrap().copy;
+    assert!(copy.throwaway && crate::qcow2::uses_helper(&copy));
+    set_throwaway(&context, &mut machine, true).unwrap();
+    let mut kept = None;
+    let start = |kept: &mut Option<ThrowawayRun>, machine: &Machine| {
+        ThrowawayRun::kept_or_new(kept, &context, machine, VmmBackend::Native).unwrap().map(|run| {
+            let (file, number) = run.native_scratch().unwrap();
+            assert_eq!(number, THROWAWAY_FDS[0]);
+            let file = File::from(file.try_clone().unwrap());
+            assert_eq!(file.metadata().unwrap().nlink(), 0);
+            file
+        })
+    };
+    let install = Machine { installing: true, ..machine.clone() };
+    assert!(start(&mut kept, &install).is_none());
+    let file = start(&mut kept, &machine).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    file.set_len(512).unwrap();
+    assert_eq!(start(&mut kept, &machine).unwrap().metadata().unwrap().len(), 512);
+    drop(kept);
+    assert_eq!(start(&mut None, &machine).unwrap().metadata().unwrap().len(), 0);
+}
+
 #[test]
 fn the_setting_keeps_the_clean_state_and_an_older_app_cannot_read_it() {
     let scratch = Scratch::new();

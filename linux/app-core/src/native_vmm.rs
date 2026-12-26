@@ -450,8 +450,22 @@ impl NativeVmmLaunchPlan {
         crate::native_limits::check_vcpus(plan.cores)?;
         let guest_reach = GuestReach::of(plan)?;
 
-        // Fail closed on any `.qcow2` disk or firmware image before allocating ports or planning helpers.
-        validate_raw_disks(plan)?;
+        let nbd = crate::qcow2::uses_helper(machine);
+        if nbd {
+            if let Some(why) = crate::qcow2::problem(machine) {
+                return Err(Failure(why));
+            }
+            // A QEMU overlay is never a native scratch file.
+            if plan.throwaway.is_some()
+                || plan.disk != machine.disk
+                || plan.extra_disks != machine.extra_disks
+                || plan.backing_files != machine.backing_files
+                || plan.disk_format != crate::disk_image::format::DiskFormat::Qcow2
+            {
+                return Err(Failure::new("The disks changed while the machine was starting."));
+            }
+        }
+        validate_raw_disks(plan, nbd)?;
         let resolved_firmware = validate_and_resolve_firmware(plan)?;
 
         let run_dir = &plan.run_folder;
@@ -655,7 +669,7 @@ impl NativeVmmLaunchPlan {
             }
         }
 
-        let disks = disk_arguments(plan, is_throwaway, &extra_disk_specs);
+        let disks = disk_arguments(plan, is_throwaway, nbd, &extra_disk_specs);
         for (flag, value) in disks.into_iter().chain(serial_ports::arguments(plan)) {
             push(flag, value);
         }

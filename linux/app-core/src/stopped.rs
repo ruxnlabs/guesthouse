@@ -59,7 +59,7 @@ enum NativeEnd {
 fn native_end(output: &str) -> Option<NativeEnd> {
     let [before, after] = NATIVE_GAVE_UP;
     let gave_up = |line: &str| line.starts_with(before) && line.trim_end().ends_with(after);
-    if output.lines().any(gave_up) {
+    if output.lines().any(|line| gave_up(line) || line.starts_with(crate::qcow2::LOST)) {
         return Some(NativeEnd::NotSaved);
     }
     output.lines().rev().find_map(|line| match line.trim_end() {
