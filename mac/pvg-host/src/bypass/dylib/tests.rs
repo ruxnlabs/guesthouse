@@ -17,6 +17,16 @@ fn a_dylib_that_does_not_load_is_not_offered() {
 }
 
 #[test]
+fn hdr10_defaults_enabled_and_honors_opt_out() {
+    assert!(hdr10_from_env(None));
+    assert!(hdr10_from_env(Some("1")));
+    assert!(hdr10_from_env(Some("true")));
+    assert!(!hdr10_from_env(Some("0")));
+    assert!(!hdr10_from_env(Some("false")));
+    assert!(!hdr10_from_env(Some(" OFF ")));
+}
+
+#[test]
 fn k_show_routes_storage_and_transfer_to_matching_slots() {
     assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
     assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));

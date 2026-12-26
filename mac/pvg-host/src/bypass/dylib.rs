@@ -407,6 +407,17 @@ unsafe extern "C" fn raise_irq(user: *mut c_void) {
     (shared.raise)();
 }
 
+/// Whether packed 10-bit HDR10 (`KOSM_FEATURE_SURFACE_HDR10`) is advertised to the guest.
+///
+/// Enabled by default; set `GUESTHOUSE_KOSM_HDR10=0` (or `false`/`off`) to disable.
+fn hdr10_enabled() -> bool {
+    hdr10_from_env(guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref())
+}
+
+fn hdr10_from_env(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "false" | "off"))
+}
+
 /// Maps a known Metal format to its matching export slot. RGhA carries linear scRGB.
 fn show_format(mtl_format: u32) -> Option<u32> {
     const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80;
@@ -894,8 +905,7 @@ pub fn start(
         display: modes.map(|_| display as DisplayFn),
         // The exporter owns its slots.
         owned_scanout_flags: if shows && own_texture.is_some() {
-            let hdr10 =
-                guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref() == Some("1");
+            let hdr10 = hdr10_enabled();
             let zero_copy = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
             KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
                 | (u64::from(hdr10) << 1)

@@ -365,9 +365,19 @@ impl ScreenSession {
             }
             {
                 let mut m = lock.lock().unwrap();
-                let kept = !ok && !replay && m.keep_undrawn(step, self.covered());
+                if ok {
+                    m.format_retries = 0;
+                }
+                let kept_covered = !ok && !replay && m.keep_undrawn(step, self.covered());
+                let kept_fmt = !ok && !replay && !kept_covered && m.keep_format_transition(step);
                 let done = m.gpu_slots.finish_presenting(step.token, ok);
-                if kept {
+                if kept_covered {
+                    continue;
+                }
+                if kept_fmt {
+                    if !m.stop {
+                        drop(cv.wait_timeout(m, Duration::from_millis(8)).unwrap());
+                    }
                     continue;
                 }
                 for r in done {

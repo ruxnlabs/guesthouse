@@ -22,8 +22,11 @@ const WARMUP_SAMPLES: usize = 3;
 /// Sliding window size for median interval filtering.
 const WINDOW_LEN: usize = 12;
 /// Headroom multiplier on the smoothed interval for `afterMinimumDuration:` so VRR smooths
-/// steady sub-refresh rates (40/48/60/72/90 Hz on 120 Hz) without stalling ramp-ups.
+/// steady sub-refresh rates (30/40/48/60/72 Hz on 120 Hz) without stalling ramp-ups.
 const MIN_DURATION_HEADROOM: f64 = 0.85;
+/// High-FPS streams (>= 90 Hz) present immediately with zero artificial hold-back floor so
+/// uncapped or high-refresh gaming never suffers amplified jitter from `afterMinimumDuration:`.
+const HIGH_RATE_NO_FLOOR_HZ: f32 = 90.0;
 /// Near full display refresh (within 4%), present immediately with zero floor.
 const FULL_RATE_THRESHOLD: f32 = 0.96;
 /// Minimum change in `min_duration_secs` before updating the ObjC presenter.
@@ -220,11 +223,12 @@ impl AdaptivePacer {
         let clamped_hz = raw_hz.clamp(MIN_VRR_HZ.min(self.display_max_hz), self.display_max_hz);
         let preferred_hz = snap_refresh_hz(clamped_hz, self.display_max_hz);
 
-        let min_duration_secs = if raw_hz >= self.display_max_hz * FULL_RATE_THRESHOLD {
-            0.0
-        } else {
-            (interval * MIN_DURATION_HEADROOM).clamp(0.0, 1.0 / f64::from(MIN_VRR_HZ))
-        };
+        let min_duration_secs =
+            if raw_hz >= HIGH_RATE_NO_FLOOR_HZ || raw_hz >= self.display_max_hz * FULL_RATE_THRESHOLD {
+                0.0
+            } else {
+                (interval * MIN_DURATION_HEADROOM).clamp(0.0, 1.0 / f64::from(MIN_VRR_HZ))
+            };
 
         VrrTarget { active: true, min_duration_secs, preferred_hz, display_max_hz: self.display_max_hz }
     }
@@ -344,13 +348,12 @@ mod tests {
     #[test]
     fn steady_sub_refresh_streams_pace_smoothly_on_120hz_and_240hz() {
         for &(max_hz, fps, expected_hz) in &[
-            (120.0f32, 40.0f64, 40.0f32),
+            (120.0f32, 30.0f64, 30.0f32),
+            (120.0, 40.0, 40.0),
             (120.0, 48.0, 48.0),
             (120.0, 60.0, 60.0),
             (120.0, 72.0, 72.0),
-            (120.0, 90.0, 90.0),
-            (240.0, 120.0, 120.0),
-            (240.0, 144.0, 144.0),
+            (240.0, 60.0, 60.0),
         ] {
             let mut pacer = AdaptivePacer::new(VrrMode::Auto, true, max_hz);
             let (_, upd) = feed_stream(&mut pacer, 10.0, fps, 24);
@@ -366,17 +369,34 @@ mod tests {
     }
 
     #[test]
-    fn full_display_refresh_drops_min_duration_to_zero() {
-        let mut pacer = AdaptivePacer::new(VrrMode::Auto, true, 120.0);
-        let (_, upd) = feed_stream(&mut pacer, 1.0, 120.0, 20);
-        assert!(upd.target.active);
-        assert_eq!(upd.target.preferred_hz, 120.0);
-        assert_eq!(upd.target.min_duration_secs, 0.0);
+    fn high_fps_streams_drop_min_duration_to_zero_while_tracking_rate() {
+        for &(max_hz, fps, expected_hz) in &[
+            (120.0f32, 90.0f64, 90.0f32),
+            (120.0, 99.0, 99.0),
+            (120.0, 120.0, 120.0),
+            (240.0, 90.0, 90.0),
+            (240.0, 120.0, 120.0),
+            (240.0, 144.0, 144.0),
+            (240.0, 240.0, 240.0),
+        ] {
+            let mut pacer = AdaptivePacer::new(VrrMode::Auto, true, max_hz);
+            let (_, upd) = feed_stream(&mut pacer, 1.0, fps, 24);
+            assert!(upd.target.active, "fps={fps}");
+            assert_eq!(upd.target.preferred_hz, expected_hz, "fps={fps} max={max_hz}");
+            assert_eq!(
+                upd.target.min_duration_secs, 0.0,
+                "high-FPS stream ({fps} Hz on {max_hz} Hz) must not hold back presentation"
+            );
+        }
 
-        let mut pacer240 = AdaptivePacer::new(VrrMode::Auto, true, 240.0);
-        let (_, upd240) = feed_stream(&mut pacer240, 1.0, 240.0, 20);
-        assert_eq!(upd240.target.preferred_hz, 240.0);
-        assert_eq!(upd240.target.min_duration_secs, 0.0);
+        // Transitioning 60 Hz -> 99 Hz -> 60 Hz relaxes floor at 99 Hz and restores it at 60 Hz.
+        let mut pacer = AdaptivePacer::new(VrrMode::Auto, true, 120.0);
+        let (t, upd60) = feed_stream(&mut pacer, 1.0, 60.0, 20);
+        assert!(upd60.target.min_duration_secs > 0.01);
+        let (t, upd99) = feed_stream(&mut pacer, t + (1.0 / 99.0), 99.0, 20);
+        assert_eq!(upd99.target.min_duration_secs, 0.0);
+        let (_, back60) = feed_stream(&mut pacer, t + (1.0 / 60.0), 60.0, 24);
+        assert!(back60.target.min_duration_secs > 0.01);
     }
 
     #[test]
