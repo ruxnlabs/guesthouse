@@ -185,6 +185,7 @@ fn a_drive_a_machine_starts_from_cannot_be_given_beside_a_disk() {
     let win = Machine { name: "Win".into(), system_drive: chosen(), ..machine("win") };
     win.save(&context).unwrap();
     let mut other = Machine { kind: Kind::Plain, ..machine("other") };
+    other.save(&context).unwrap();
     for id in [DRIVE, "nvme-eui.0025385b21404f1a"] {
         let said = add_drive(&context, &mut other, Drive::new(id)).unwrap_err().0;
         assert!(said.contains("Win starts from the drive"), "{said}");

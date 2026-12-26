@@ -197,7 +197,7 @@ fn a_saved_setting_keeps_a_windows_machines_card_and_a_plain_machines_is_the_use
     let rig = rig(NEEDS, "staged\r\n", UP_THERE);
     let windows = machine(&rig.context);
     let moved = Machine { virtio_net: true, ..windows.clone() };
-    moved.save_disk_place(&rig.context).unwrap();
+    moved.save_whole(&rig.context).unwrap();
     Machine { cores: windows.cores + 1, ..windows.clone() }.save(&rig.context).unwrap();
     assert!(load(&rig.context, &windows.id).unwrap().virtio_net);
     let plain = Machine { kind: Kind::Plain, virtio_net: true, ..windows.clone() };
@@ -211,7 +211,7 @@ fn a_saved_setting_keeps_a_windows_machines_card_and_a_plain_machines_is_the_use
 fn going_back_to_a_snapshot_puts_the_card_back_with_the_disk() {
     let rig = rig(NEEDS, "staged\r\n", UP_THERE);
     let mut moved = Machine { virtio_net: true, ..machine(&rig.context) };
-    moved.save_disk_place(&rig.context).unwrap();
+    moved.save_whole(&rig.context).unwrap();
     let before = rig.context.paths.program.join("before.json");
     fs::write(&before, r#"{"name": "x", "nvme": false}"#).unwrap();
     crate::snapshot_state::restore_disk_place(&rig.context, &mut moved, before).unwrap();

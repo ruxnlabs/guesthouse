@@ -1,20 +1,24 @@
 //! The small JSON files: what setup left behind, and what the app remembers between runs.
 
 use crate::context::Context;
-use crate::failure::Result;
+use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
+use crate::locked_file;
 use crate::machine::Machine;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Where the driver's files go until setup has found them.
 const DRIVER_FOLDER: &str = "setup/driver";
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
-/// Beside the preferences, the file a process locks while it writes them.
-const PREFS_LOCK_EXTENSION: &str = "json.lock";
+/// Beside the preferences, the file that versions up to 0.24.0 lock while they write them.
+const OLD_PREFS_LOCK_EXTENSION: &str = "json.lock";
+/// What a file ends in that made no sense, as it was before it was written anew.
+const DAMAGED_SUFFIX: &str = ".damaged";
 /// The card's memory in MiB, in `setup.json`.
 pub const CARD_MEMORY_FIELD: &str = "card_memory_mib";
 /// Every NVIDIA card's memory in MiB, by its address, in `setup.json`. A setup from before machines
@@ -43,8 +47,11 @@ pub fn write_json<T: Serialize + std::any::Any>(path: &Path, fields: &T) -> Resu
 
 /// A file of fields, which is empty when missing or bad. None of what these hold can stop the app.
 fn read_fields(path: &Path) -> Fields {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    match serde_json::from_str(&text) {
+    fields_in(fs::read_to_string(path))
+}
+
+fn fields_in(text: std::io::Result<String>) -> Fields {
+    match serde_json::from_str(&text.unwrap_or_default()) {
         Ok(Value::Object(fields)) => fields,
         _ => Fields::new(),
     }
@@ -56,31 +63,44 @@ pub fn read_setup(context: &Context) -> Fields {
 }
 
 pub fn write_setup(context: &Context, changes: Fields) -> Result<()> {
-    let mut fields = read_setup(context);
-    fields.insert("version".into(), 1.into());
-    fields.extend(changes);
-    write_json(&context.paths.setup_file(), &fields)
+    change_setup(context, |fields| fields.extend(changes))
+}
+
+/// The same for a change that goes by what setup found so far.
+pub fn change_setup(context: &Context, change: impl FnOnce(&mut Fields)) -> Result<()> {
+    change_fields(context, &context.paths.setup_file(), |fields| {
+        fields.insert("version".into(), 1.into());
+        change(fields);
+    })
+}
+
+/// Changes a file of fields as it is then, with its lock held, so a change another process makes at the same
+/// moment stays too: the app, each machine's screen and `guesthouse-vm` are processes of their own. One that
+/// can't be read is left as it is, and one that makes no sense is kept beside the new one.
+fn change_fields(context: &Context, path: &Path, change: impl FnOnce(&mut Fields)) -> Result<()> {
+    let locked = locked_file::lock_or_first(context, path)?;
+    let text = match locked_file::read(locked.as_ref(), path) {
+        Err(why) if why.kind() == ErrorKind::NotFound => String::new(),
+        text => text.map_err(|why| Failure(format!("{} can't be read: {why}.", path.display())))?,
+    };
+    if !text.trim().is_empty() && !matches!(serde_json::from_str(&text), Ok(Value::Object(_))) {
+        fs::copy(path, with_suffix(path, DAMAGED_SUFFIX))?;
+    }
+    let mut fields = fields_in(Ok(text));
+    change(&mut fields);
+    write_json(path, &fields)
 }
 
 pub fn read_prefs(context: &Context) -> Fields {
     read_fields(&context.paths.prefs_file())
 }
 
-/// The lock on the preferences while one process reads and writes them. The app and each machine's
-/// screen are processes of their own, and each writes here, so a change one makes between another's
-/// read and write would be lost. `None` if there is no lock to take, as before the first write.
-fn hold_prefs(context: &Context) -> Option<fs::File> {
-    let file = context.paths.prefs_file().with_extension(PREFS_LOCK_EXTENSION);
-    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(file).ok()?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
-    Some(file)
-}
-
 pub fn write_prefs(context: &Context, changes: Fields) -> Result<()> {
-    let _held = hold_prefs(context);
-    let mut fields = read_prefs(context);
-    fields.extend(changes);
-    write_json(&context.paths.prefs_file(), &fields)
+    // An app or a screen from before the file itself was locked has this one, and can still be open after an
+    // update.
+    let path = context.paths.prefs_file().with_extension(OLD_PREFS_LOCK_EXTENSION);
+    let _old = locked_file::lock_beside(context, &path)?;
+    change_fields(context, &context.paths.prefs_file(), |fields| fields.extend(changes))
 }
 
 /// The Windows driver's files, which setup took from the installer.
@@ -167,6 +187,69 @@ mod tests {
             fs::write(context.paths.prefs_file(), bad).unwrap();
             assert!(read_prefs(&context).is_empty());
         }
+    }
+
+    /// As the app, a machine's screen and `guesthouse-vm` do, from the first write on.
+    #[test]
+    fn what_several_programs_write_at_the_same_time_all_stays() {
+        const EACH: usize = 25;
+        type Write = fn(&Context, Fields) -> Result<()>;
+        type Read = fn(&Context) -> Fields;
+        for (write, read) in [(write_setup as Write, read_setup as Read), (write_prefs, read_prefs)] {
+            let scratch = Scratch::new();
+            let context = scratch_context(&scratch);
+            std::thread::scope(|scope| {
+                for writer in 0..4 {
+                    let context = &context;
+                    scope.spawn(move || {
+                        for number in 0..EACH {
+                            write(context, fields(json!({format!("{writer}-{number}"): true}))).unwrap();
+                        }
+                    });
+                }
+            });
+            let found = read(&context).into_iter().filter(|(_, value)| value == &json!(true)).count();
+            assert_eq!(found, 4 * EACH);
+        }
+    }
+
+    /// A screen from before an update stays open, and writes the size of its window when it is closed.
+    #[test]
+    fn the_preferences_wait_for_a_program_of_the_version_before() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        write_prefs(&context, Fields::new()).unwrap();
+        let path = context.paths.prefs_file();
+        let old = fs::File::options().write(true).open(path.with_extension("json.lock")).unwrap();
+        old.lock().unwrap();
+        let mut before = read_prefs(&context);
+        std::thread::scope(|scope| {
+            let new = scope.spawn(|| write_prefs(&context, fields(json!({"from_new": true}))));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!new.is_finished());
+            before.insert("from_old".into(), true.into());
+            write_json(&path, &before).unwrap();
+            drop(old);
+            new.join().unwrap().unwrap();
+        });
+        assert_eq!(Value::Object(read_prefs(&context)), json!({"from_old": true, "from_new": true}));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over_and_one_that_makes_no_sense_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        write_setup(&context, fields(json!({CARD_MEMORY_FIELD: 16 * 1024}))).unwrap();
+        let path = context.paths.setup_file();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        write_setup(&context, fields(json!({"other": 1}))).unwrap_err();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(max_vram_gib(&context), 14);
+        fs::write(&path, "{\"card\": ").unwrap();
+        write_setup(&context, fields(json!({"other": 1}))).unwrap();
+        assert!(read_setup(&context).contains_key("other"));
+        assert_eq!(fs::read_to_string(with_suffix(&path, ".damaged")).unwrap(), "{\"card\": ");
     }
 
     #[test]

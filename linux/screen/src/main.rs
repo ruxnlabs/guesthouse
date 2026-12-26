@@ -120,6 +120,7 @@ fn run_main_screen(machine_id: &str, showing: Showing) -> ExitCode {
         files_tx,
     );
     sess.showing = showing;
+    let saves = sess.saves.clone();
 
     let prefer_x11 = env::var("GUESTHOUSE_BACKEND").ok().as_deref() == Some("x11")
         || env::var("GDK_BACKEND").ok().as_deref() == Some("x11")
@@ -134,6 +135,7 @@ fn run_main_screen(machine_id: &str, showing: Showing) -> ExitCode {
         x11::X11Screen::run(sess, signals, activate_rx, clip_rx, files_rx)
     };
 
+    saves.finish();
     if let Err(err) = result {
         eprintln!("{err}");
         let _ = write_log(&context, &format!("screen: {err}"));

@@ -5,6 +5,7 @@ pub mod capture_state;
 pub mod clipboard_worker;
 pub mod files_worker;
 mod picture;
+pub mod saves;
 pub mod window_size;
 
 use crate::bar_state::BarState;
@@ -41,6 +42,7 @@ use guesthouse_basics::theme::ThemePalette;
 use guesthouse_basics::window_state::SavedWindow;
 use guesthouse_frame_socket::Format;
 use guesthouse_remote_view_core::wording::only_notice;
+use saves::Saves;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -123,8 +125,9 @@ pub fn wheel_steps(rest: &mut f64, turned: f64, in_pixels: bool) -> i32 {
 
 pub struct ScreenSession {
     pub context: Arc<Context>,
+    /// What this window has of it, which follows the file where [`Self::check_machine_running`] acts on it.
     pub machine: Machine,
-    pub known: Machine,
+    pub saves: Arc<Saves>,
     pub opened: SavedWindow,
     /// How this start was asked to show the machine, beyond what the machine's settings say.
     pub showing: Showing,
@@ -234,11 +237,10 @@ impl ScreenSession {
         } else {
             None
         };
-        let known = machine.clone();
         Self {
+            saves: Saves::new(context.clone(), machine.which()),
             context,
             machine,
-            known,
             opened,
             showing: Showing::default(),
             _open_mark: open_mark,
@@ -302,19 +304,6 @@ impl ScreenSession {
     pub fn remember_pref(&self, fields: Value) {
         if let Value::Object(map) = fields {
             let _ = write_prefs(&self.context, map);
-        }
-    }
-
-    pub fn save_machine(&mut self) {
-        match self.machine.save_changes(&self.context, &self.known) {
-            Ok(saved) => {
-                self.known = saved.clone();
-                self.machine = saved;
-            }
-            Err(err) => {
-                self.log(&format!("screen: {}", err.0));
-                self.bar.show_toast(err.0, true, Instant::now());
-            }
         }
     }
 
@@ -429,12 +418,15 @@ impl ScreenSession {
     /// Polls machine status; returns `false` if the VM has stopped and the screen should close.
     pub fn check_machine_running(&mut self) -> bool {
         let status = vm_status(&self.context, &self.machine);
+        // The window goes on as it is, and says so.
+        for problem in self.saves.problems() {
+            self.bar.show_toast(problem, true, Instant::now());
+        }
         if self.settings_checked.elapsed() >= Duration::from_secs(1) {
             self.settings_checked = Instant::now();
             if let Ok(fresh) = load_machine(&self.context, &self.machine.id) {
                 if fresh.window_size_off != self.machine.window_size_off {
                     self.machine.window_size_off = fresh.window_size_off;
-                    self.known.window_size_off = fresh.window_size_off;
                     if self.machine.sizes_to_window() {
                         if self.window_size.is_none() {
                             let slot = slot_of(&self.context, &self.machine);
@@ -447,7 +439,6 @@ impl ScreenSession {
                 }
                 if fresh.clipboard != self.machine.clipboard {
                     self.machine.clipboard = fresh.clipboard;
-                    self.known.clipboard = fresh.clipboard;
                     let slot = slot_of(&self.context, &self.machine);
                     self.clipboard = start_clipboard(
                         &self.context,
@@ -710,7 +701,8 @@ impl ScreenSession {
             self.overlay_publisher = None;
             self.bar.overlay_text.clear();
         }
-        self.save_machine();
+        let on = self.machine.overlay;
+        self.saves.save(move |machine| machine.overlay = on);
     }
 
     pub fn update_overlay_text(&mut self) {
@@ -732,7 +724,8 @@ impl ScreenSession {
     pub fn toggle_bar_hides(&mut self) {
         self.machine.bar_stays = !self.machine.bar_stays;
         self.bar.kept = !self.machine.bar_hides();
-        self.save_machine();
+        let stays = self.machine.bar_stays;
+        self.saves.save(move |machine| machine.bar_stays = stays);
     }
 
     pub fn ask_app(&mut self, req: &AppRequest, token: Option<&str>) {

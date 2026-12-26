@@ -80,6 +80,21 @@ fn a_mac_keeps_its_display_mode_on_import() {
 }
 
 #[test]
+fn what_is_no_token_in_a_snapshot_is_left_out_and_said() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let files = [
+        ("disk.qcow2", qcow2(&scratch, "disk", &[])),
+        ("vars.fd", b"firmware".to_vec()),
+        ("snapshots/guesthouse-0a1b2c3d.state/guest.token", b"'; a word of my own".to_vec()),
+    ];
+    let made = imported(&context, &crafted(&scratch, &plain_settings(), &files), None).unwrap();
+    let state = made.machine.folder(&context).join("snapshots/guesthouse-0a1b2c3d.state");
+    assert!(!state.join("guest.token").exists());
+    assert!(made.notes.iter().any(|note| note.contains("snapshot's token")), "{:?}", made.notes);
+}
+
+#[test]
 fn a_native_machines_import_says_it_runs_on_qemu_here() {
     let scratch = Scratch::new();
     let context = roomy_pc(&scratch);
@@ -100,6 +115,8 @@ fn a_machine_exported_on_one_pc_is_whole_on_another() {
     here.write(&format!("{}/guesthouse-0a1b2c3d.state/display.json", kept.display()), &display);
     here.write(&format!("{}/guesthouse-0a1b2c3d.state/nvme-trial", kept.display()), "");
     here.write(&format!("{}/guesthouse-0a1b2c3d.state/recipe-result.json", kept.display()), "{}");
+    let first = "0123456789abcdef0123456789abcdef";
+    here.write(&format!("{}/guesthouse-0a1b2c3d.state/guest.token", kept.display()), first);
     let before = r#"{"name": "Before", "auto": true, "nvme": true}"#;
     here.write(&format!("{}/guesthouse-0a1b2c3d.json", kept.display()), before);
     for stays in ["recipe.json", "recipe-result.json", "auto-snapshot.json"] {
@@ -132,6 +149,7 @@ fn a_machine_exported_on_one_pc_is_whole_on_another() {
     assert!(saved.contains(r#""nvme":true"#), "going back puts its disk where it boots: {saved}");
     let state = folder.join("snapshots/guesthouse-0a1b2c3d.state");
     assert!(state.join("display.json").is_file() && state.join("nvme-trial").is_file());
+    assert_eq!(fs::read_to_string(state.join("guest.token")).unwrap(), first, "that disk's Windows has it");
     for stays in ["recipe.json", "recipe-result.json", "auto-snapshot.json"] {
         assert!(!folder.join(stays).exists(), "{stays}");
     }
@@ -566,7 +584,7 @@ fn a_windows_machine_comes_across_with_its_disk_and_card_where_they_were() {
         ram_gib: 4,
         ..exportable(&here, &from)
     };
-    machine.save_disk_place(&from).unwrap();
+    machine.save_whole(&from).unwrap();
     let (folder, kept) = (machine.folder(&from), machine.folder(&from).join("snapshots"));
     let marks = ["virtio-disk-trial", "virtio-disk-refused", "virtio-net-trial", "virtio-net-refused"];
     for mark in marks {

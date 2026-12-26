@@ -5,7 +5,7 @@ use super::args::Forwarding;
 use super::json_out::{Output, non_empty};
 use super::{backend, drive, run_task};
 use crate::context::Context;
-use crate::disk_image::backing::chain_to_record;
+use crate::disk_image::backing::{BackingFile, chain_to_record};
 use crate::disk_image::format::DiskFormat;
 use crate::display::{forget_note, read_state};
 use crate::failure::{Failure, Result};
@@ -18,6 +18,7 @@ use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
 };
+use crate::own_files::Stamp;
 use crate::profile::{self, Profile};
 use crate::remote_access::{APPLY_TASK, Reaches, Service, choose, when_it_reaches};
 use crate::settings::max_vram_gib_for;
@@ -26,7 +27,7 @@ use crate::tasks::{State, status};
 use crate::vm_args::passt_installed;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
@@ -62,7 +63,7 @@ const SETTINGS: [&str; 41] = [
     START_SNAPSHOTS,
     "throwaway",
     "vendor-id",
-    "backing-files",
+    BACKING_FILES,
     drive::SETTING,
     "allow-mcp",
     ALLOW_MCP_EXEC,
@@ -77,6 +78,7 @@ const SETTINGS: [&str; 41] = [
 pub(super) use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 pub(super) const VIRTIO_NET: &str = "virtio-net";
 pub(super) const VIRTIO_DISK: &str = "virtio-disk";
+const BACKING_FILES: &str = "backing-files";
 pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
 pub(super) const PROFILE: &str = "profile";
 pub(super) const ALLOW_MCP_EXEC: &str = "allow-mcp-exec";
@@ -309,31 +311,31 @@ pub(super) fn set(
     drive::refuse_setting(&machine, key)?;
     match key {
         "cores" => {
-            cores_are_its_own(&machine)?;
-            must_be_off(context, &machine)?;
-            let (least, most) = cores_range(context, &machine);
+            cores_are_its_own(machine)?;
+            must_be_off(context, machine)?;
+            let (least, most) = cores_range(context, machine);
             let cores = whole_number(key, value)?;
             in_range("Cores", cores, least.into(), most.into())?;
             machine.cores = cores;
         }
         "ram" if value == "auto" => {
-            must_be_off(context, &machine)?;
+            must_be_off(context, machine)?;
             if !machine.offers_startup_ram() {
                 return Err(Failure::new("Automatic RAM is available for installed Windows VMs."));
             }
             machine.automatic_ram = true;
         }
         "ram" => {
-            must_be_off(context, &machine)?;
-            let field = ram_field(context, &machine);
+            must_be_off(context, machine)?;
+            let field = ram_field(context, machine);
             let ram = whole_number(key, value)?;
             in_range("RAM in GiB", ram, field.lower, field.upper.max(machine.ram_gib.into()))?;
             machine.automatic_ram = false;
             machine.ram_gib = ram;
         }
         PROFILE => {
-            cores_are_its_own(&machine)?;
-            must_be_off(context, &machine)?;
+            cores_are_its_own(machine)?;
+            must_be_off(context, machine)?;
             let Some(which) = Profile::named(value) else {
                 let names = profile::ALL.map(|each| each.name().to_lowercase()).join(", ");
                 return Err(Failure(format!("{key} is one of {names}.")));
@@ -360,32 +362,32 @@ pub(super) fn set(
             return Ok(writeln!(out.plain(), "{key} is now {profile_name}: {detail}.")?);
         }
         "vram" => {
-            only_for_windows(&machine, key)?;
-            must_be_off(context, &machine)?;
+            only_for_windows(machine, key)?;
+            must_be_off(context, machine)?;
             let cap = whole_number(key, value)?;
-            in_range("The video memory cap in GiB", cap, 0, max_vram_gib_for(context, &machine).into())?;
+            in_range("The video memory cap in GiB", cap, 0, max_vram_gib_for(context, machine).into())?;
             machine.vram_gib = cap;
         }
         "sound" => {
-            only_for_windows(&machine, key)?;
-            must_be_off(context, &machine)?;
+            only_for_windows(machine, key)?;
+            must_be_off(context, machine)?;
             machine.sound = on_or_off(key, value)?;
         }
         "microphone" => {
-            only_for_windows(&machine, key)?;
-            must_be_off(context, &machine)?;
+            only_for_windows(machine, key)?;
+            must_be_off(context, machine)?;
             machine.microphone = on_or_off(key, value)?;
         }
         "window-speed" => {
-            only_for_windows(&machine, key)?;
+            only_for_windows(machine, key)?;
             machine.window_speed_off = !on_or_off(key, value)?;
         }
         "dlss" => {
-            only_for_nvidia(&machine, key)?;
+            only_for_nvidia(machine, key)?;
             machine.nvapi_wrapper_off = !on_or_off(key, value)?;
         }
         STREAM_CLOCKS => {
-            only_for_nvidia(&machine, key)?;
+            only_for_nvidia(machine, key)?;
             machine.stream_clocks_off = !on_or_off(key, value)?;
             machine.save(context)?;
             // As the switch in the app: a running machine's remote view holds or lets go at once.
@@ -393,7 +395,7 @@ pub(super) fn set(
             return said(out, &machine, key, switch(machine.stream_clocks()));
         }
         "auto-snapshot" => {
-            only_for_windows(&machine, key)?;
+            only_for_windows(machine, key)?;
             machine.auto_snapshot = Some(on_or_off(key, value)?);
         }
         START_SNAPSHOTS => {
@@ -403,7 +405,7 @@ pub(super) fn set(
             machine.start_snapshots = start_snapshots(value)?;
         }
         "start-unjailed" => {
-            must_be_off(context, &machine)?;
+            must_be_off(context, machine)?;
             machine.start_without_jail = on_or_off(key, value)?;
         }
         "allow-mcp" => {
@@ -534,7 +536,7 @@ pub(super) fn set(
             return Ok(());
         }
         "screen" => {
-            check_display(context, &machine, key)?;
+            check_display(context, machine, key)?;
             if !SCREENS.contains(&value) {
                 return Err(Failure(format!("The screen size must be one of {}.", SCREENS.join(", "))));
             }
@@ -545,7 +547,7 @@ pub(super) fn set(
             }
         }
         "refresh" => {
-            check_display(context, &machine, key)?;
+            check_display(context, machine, key)?;
             let hz = read_refresh(value)?;
             if machine.macos() {
                 if !macos_rates(&machine.screen).contains(&hz) {
@@ -579,8 +581,8 @@ pub(super) fn set(
             return Ok(writeln!(out.plain(), "{key} is now {}.", mode.name())?);
         }
         "passt" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
             if machine.network_mode != Mode::Nat {
                 return Err(Failure::new("passt is for the NAT network."));
             }
@@ -591,12 +593,131 @@ pub(super) fn set(
             machine.passt = wanted;
         }
         VIRTIO_NET => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
             if machine.kind != Kind::Plain {
                 return Err(Failure::new(VIRTIO_NET_IS_PLAIN));
             }
             machine.virtio_net = on_or_off(key, value)?;
+        }
+        "bridge" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            set_bridge(machine, value)?;
+        }
+        "only-through" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            if machine.network_mode != Mode::Nat {
+                return Err(Failure::new("only-through is for the NAT network."));
+            }
+            let name = if value.eq_ignore_ascii_case("off") { "" } else { value };
+            set_only_through(machine, name)?;
+        }
+        "dns" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            let address = if value.eq_ignore_ascii_case("auto") { "" } else { value };
+            set_dns(machine, address)?;
+        }
+        "share" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            let folder = if value.eq_ignore_ascii_case("none") { "" } else { value };
+            if let Some(problem) = share_problem(context, folder) {
+                return Err(Failure(problem));
+            }
+            folder.clone_into(&mut machine.share);
+        }
+        "share-read-only" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            machine.share_read_only = on_or_off(key, value)?;
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(value.to_owned()))
+}
+
+/// The settings that a file of their own has, or that need more than a look and a change.
+fn set_elsewhere(
+    context: &Context,
+    mut machine: Machine,
+    key: &str,
+    value: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    match key {
+        "on-close" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.on_close = crate::pause::OnClose::parse(value)?;
+            must_be_pausable(context, &machine, settings.on_close == crate::pause::OnClose::Pause)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            Ok(writeln!(out, "{}: on-close set to {}.", machine.name, settings.on_close.name())?)
+        }
+        "pause-on-sleep" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.pause_on_sleep = on_or_off(key, value)?;
+            must_be_pausable(context, &machine, settings.pause_on_sleep)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            Ok(writeln!(out, "{}: pause-on-sleep set to {}.", machine.name, switch(settings.pause_on_sleep))?)
+        }
+        "idle-action" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.idle_action = crate::pause::IdleAction::parse(value)?;
+            if settings.idle_action != crate::pause::IdleAction::Off && machine.kind != Kind::Windows {
+                return Err(Failure(format!(
+                    "{key} is only for a Windows machine, as no other guest says when it was last used."
+                )));
+            }
+            must_be_pausable(context, &machine, settings.idle_action == crate::pause::IdleAction::Pause)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            if let Some(slot) = status(context, &machine).slot {
+                crate::idle::ensure_watcher(context, &machine, crate::slots::number(slot));
+            }
+            Ok(writeln!(out, "{}: idle-action set to {}.", machine.name, settings.idle_action.name())?)
+        }
+        "idle-minutes" => {
+            let minutes = whole_number(key, value)?;
+            if !(crate::pause::MIN_IDLE_MINUTES..=crate::pause::MAX_IDLE_MINUTES).contains(&minutes) {
+                return Err(Failure(format!(
+                    "{key} must be between {} and {}.",
+                    crate::pause::MIN_IDLE_MINUTES,
+                    crate::pause::MAX_IDLE_MINUTES
+                )));
+            }
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.idle_minutes = minutes;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            Ok(writeln!(out, "{}: idle-minutes set to {minutes}.", machine.name)?)
+        }
+        "remote-desktop" | "ssh" => {
+            let service = if key == "ssh" { Service::Ssh } else { Service::RemoteDesktop };
+            let on = on_or_off(key, value)?;
+            choose(context, &machine, service, on)?;
+            said(out, key, switch(on))?;
+            take_to_windows(context, &machine, out)
+        }
+        crate::app_windows::SETTING => {
+            only_for_windows(&machine, key)?;
+            let on = on_or_off(key, value)?;
+            crate::app_windows::set_on(context, &machine, on)?;
+            said(out, key, switch(on))?;
+            if status(context, &machine).state == State::Running {
+                writeln!(out, "A running machine gets the way in that it needs at its next start.")?;
+            }
+            Ok(())
+        }
+        crate::remote_view::SETTING => {
+            only_for_windows(&machine, key)?;
+            let on = on_or_off(key, value)?;
+            // As the switch in the app: a running machine is shared or stops being shared at once.
+            let shown = crate::remote_view::share(context, &machine, on, false, None)?;
+            said(out, key, switch(on))?;
+            if let (true, Some(port)) = (on, shown.port) {
+                writeln!(out, "Its port on this PC's network is {port}.")?;
+            }
+            Ok(())
         }
         VIRTIO_DISK => {
             only_for_windows(&machine, key)?;
@@ -650,6 +771,7 @@ pub(super) fn set(
         backend::SETTING => {
             return backend::set(context, &machine, value, false, out);
         }
+        backend::SETTING => backend::set(context, &machine, value, false, out),
         "vendor-id" => {
             only_for_windows(&machine, key)?;
             crate::lease::end_for_choice(context, &machine)?;
@@ -675,20 +797,7 @@ pub(super) fn set(
         }
         drive::SETTING => {
             only_for_windows(&machine, key)?;
-            return drive::set(context, &mut machine, value, out);
-        }
-        "backing-files" => {
-            must_be_off(context, &machine)?;
-            if DiskFormat::of_main(&machine) == DiskFormat::Raw {
-                return Err(Failure::new(
-                    "A machine on the native backend has raw disks, which are built on no file.",
-                ));
-            }
-            let files: Vec<PathBuf> = match value {
-                "none" => Vec::new(),
-                named => std::env::split_paths(named).map(std::path::absolute).collect::<io::Result<_>>()?,
-            };
-            machine.backing_files = chain_to_record(Path::new(&machine.disk), &files)?;
+            drive::set(context, &mut machine, value, out)
         }
         "iso" => {
             if value.eq_ignore_ascii_case("none") {
@@ -700,7 +809,7 @@ pub(super) fn set(
         }
         other => {
             let known = SETTINGS.join(", ");
-            return Err(Failure(format!("There is no setting called {other}. They are {known}.")));
+            Err(Failure(format!("There is no setting called {other}. They are {known}.")))
         }
     }
     if let Some(mut held) = held.take() {
@@ -737,8 +846,10 @@ pub(super) fn forward(
     change: &Forwarding,
     out: &mut Output<'_>,
 ) -> Result<()> {
-    not_for_ubuntu(&machine)?;
-    must_be_off(context, &machine)?;
+    let may_change = |machine: &Machine| {
+        not_for_ubuntu(machine)?;
+        must_be_off(context, machine)
+    };
     match change {
         Forwarding::Add { protocol, host, guest } => {
             let item = read_forward(context, &machine, protocol_of(protocol)?, host, guest)?;

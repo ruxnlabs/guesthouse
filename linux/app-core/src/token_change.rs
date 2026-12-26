@@ -18,6 +18,8 @@
 //! change clears that for its write and sets it again after. The attribute guards against nothing,
 //! as SYSTEM can clear it, but the change leaves the file as it found it.
 
+pub(crate) mod kept;
+
 use crate::context::Context;
 use crate::failure::Result;
 use crate::guest_end::GuestEnd;

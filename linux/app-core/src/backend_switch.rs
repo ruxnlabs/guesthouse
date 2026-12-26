@@ -26,6 +26,7 @@ use crate::firmware::{settings_as_raw, settings_format};
 use crate::host::GIB;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine, load};
+use crate::machine_save::Held;
 use crate::made_for_native::is_made_for_native;
 use crate::native_limits::{check_native, disk_ending};
 use crate::native_vmm::{card_problem, share::share_problem};
@@ -78,7 +79,7 @@ pub(crate) fn check_off(context: &Context, machine: &Machine) -> Result<()> {
 /// How many snapshots the machine's disks have: those of a raw one, and all that a qcow2 has inside, whoever
 /// made them. An unreadable disk is no disk without any.
 fn snapshots_of(context: &Context, machine: &Machine) -> Result<usize> {
-    let mut found = snapshot_disks(context, machine).len();
+    let mut found = snapshot_disks(context, machine)?.len();
     for disk in Setup::of(machine).disks() {
         if DiskFormat::of(machine, disk) == DiskFormat::Qcow2 {
             let info = disk_info(disk, DiskFormat::Qcow2)?;
@@ -109,7 +110,7 @@ pub(crate) fn check_no_raw_snapshots(context: &Context, machine: &Machine) -> Re
         disk,
         ..machine.clone()
     };
-    match &snapshot_disks(context, &raw)[..] {
+    match &snapshot_disks(context, &raw)?[..] {
         [] => Ok(()),
         found => Err(Failure(format!(
             "These are snapshots of a disk the machine had on the native backend before: {}. Move them away, or \
@@ -343,9 +344,9 @@ fn copy_disks(task: &mut Task, machine: &Machine, next: &mut Machine, rewrites: 
     next.check_to_save(context)?;
     let mut made = Vec::new();
     let done = write_all(task, rewrites, bytes, setup.clone(), &mut made).and_then(|()| {
-        *next = as_saved(context, machine, &setup)?;
         // The one step that switches it. Anything before this left the machine as it was.
-        next.save_disks(context)
+        *next = put_on(context, machine, &setup)?;
+        Ok(())
     });
     // The settings on the drive say whether it was switched, whatever failed after. If they can't be read,
     // nobody knows, and the new disks stay.
@@ -371,11 +372,13 @@ fn publish(task: &mut Task, saved: Result<()>) -> Result<()> {
     saved
 }
 
-/// The machine as it is saved now, on `setup`. Its other settings may have been changed while the disks were
-/// written, which can take long.
-fn as_saved(context: &Context, before: &Machine, setup: &Setup) -> Result<Machine> {
-    let mut saved = load(context, &before.id)?;
-    if Setup::of(&saved) != Setup::of(before)
+/// Puts the machine on `setup`, whose disks were made or looked at as `before` had them. That can take long,
+/// so all else goes by the settings as they are now: what they have for the other backend is asked again, and
+/// the disks and the rest that was copied must be the same ones still.
+fn put_on(context: &Context, before: &Machine, setup: &Setup) -> Result<Machine> {
+    let mut held = Held::of(context, &before.which())?;
+    let saved = &held.machine;
+    if Setup::of(saved) != Setup::of(before)
         || saved.vars != before.vars
         || saved.tpm != before.tpm
         || saved.virtio_disk != before.virtio_disk
@@ -389,8 +392,12 @@ fn as_saved(context: &Context, before: &Machine, setup: &Setup) -> Result<Machin
             "The machine's disks or firmware changed during the switch, so it was not switched.",
         ));
     }
-    setup.give_to(&mut saved);
-    Ok(saved)
+    if setup.backend == VmmBackend::Native && before.vmm_backend != VmmBackend::Native {
+        check_to_native(context, saved)?;
+    }
+    setup.give_to(&mut held.machine);
+    held.save_disks()?;
+    Ok(held.release())
 }
 
 /// Writes the disks and the firmware settings, and the folder that keeps what there was. `made` gets the file

@@ -162,8 +162,10 @@ pub fn install(task: &mut Task) -> Result<()> {
     make_boot_image(task, &folder)?;
     make_installer(task)?;
     // From here it starts like any Mac, into its installer until that's taken out in its settings.
-    task.machine.installing = false;
-    task.machine.save(task.context)?;
+    task.machine.change(task.context, |machine| {
+        machine.installing = false;
+        Ok(())
+    })?;
     crate::throwaway::installed(task.context, &task.machine)?;
     start(task)
 }

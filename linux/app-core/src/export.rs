@@ -179,7 +179,7 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     skipped.extend(kept.iter().map(PathBuf::as_path));
     // They go packed below.
     let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
-    let snapshots = snapshot_disks(context, machine);
+    let snapshots = snapshot_disks(context, machine)?;
     skipped.extend(snapshots.iter().map(Path::new));
     let mut found = Vec::new();
     if !machine.vars.is_empty() {

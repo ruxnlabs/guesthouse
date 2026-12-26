@@ -3,7 +3,7 @@
 //! in doubt only costs the GPU. Inside, setup-own.sh from the image does the rest.
 
 use super::ubuntu::{gpu_boot, jailed};
-use super::{Task, plan_for};
+use super::{Task, plan_for, start_plan};
 use crate::failure::{Failure, Result};
 use crate::start_checks::start_problems;
 use crate::vm_args::Boot;
@@ -15,8 +15,7 @@ pub fn start(task: &mut Task) -> Result<()> {
     let gpu = gpu_boot(task)?;
     let boot = Boot::OwnLinux { iso: task.machine.iso.clone(), gpu };
     let plan = jailed(task, plan_for(task.context, &task.machine, boot))?;
-    task.step("Starting the VM");
-    task.host.start(&plan, &task.machine)
+    start_plan(task, &plan)
 }
 
 #[cfg(test)]
@@ -66,6 +65,21 @@ mod tests {
             panic!("it should have started with no GPU: {:?}", plans[0].boot)
         };
         assert!(fs::read_to_string(reason_file).unwrap().contains("no nvfwd device"));
+        assert!(task.error.starts_with("Starting without the GPU: "), "{}", task.error);
+    }
+
+    #[test]
+    fn it_takes_the_snapshot_it_is_set_to_take_before_every_start() {
+        let scratch = Scratch::new();
+        let context = roomy(&scratch);
+        let host = RecordingHost::default();
+        let machine = Machine { start_snapshots: 1, ..fedora(&context) };
+        let words = ["create", "-q", "-f", "qcow2", &machine.disk, "1G"];
+        assert!(std::process::Command::new("qemu-img").args(words).status().unwrap().success());
+        let mut task = Task::new(&context, &host, "start", machine.clone());
+        start(&mut task).unwrap();
+        assert_eq!(crate::snapshots::list_snapshots(&context, &machine).len(), 1);
+        assert_eq!(host.said(), ["start plain"]);
         assert!(task.error.starts_with("Starting without the GPU: "), "{}", task.error);
     }
 

@@ -244,8 +244,9 @@ fn what_is_saved_loads_the_same() {
     machine.vcache_pin = true;
     machine.forwards = vec![Forward::new(Protocol::Tcp, 2222, 22)];
     machine.save(&context).unwrap();
+    machine = machine.with_its_folder(&context);
     assert_eq!(load(&context, "sample").unwrap(), machine);
-    assert!(!machine.folder(&context).join("machine.json.new").exists());
+    assert_eq!(sorted_names(&machine.folder(&context)), ["machine.json"]);
 }
 
 #[test]
@@ -298,7 +299,7 @@ fn bad_settings_are_refused_and_change_nothing() {
         let error = bad.save(&context).unwrap_err();
         assert!(error.0.contains(text), "{error}");
     }
-    assert_eq!(load(&context, "sample").unwrap(), good);
+    assert_eq!(load(&context, "sample").unwrap(), good.with_its_folder(&context));
 }
 
 #[test]
@@ -331,7 +332,7 @@ fn a_broken_file_is_reported_and_not_fatal() {
         assert!(machines.is_empty() && errors.len() == 1);
     }
     fs::write(&path, text).unwrap();
-    assert_eq!(load_all(&context), (vec![good], vec![]));
+    assert_eq!(load_all(&context), (vec![good.with_its_folder(&context)], vec![]));
 }
 
 #[test]

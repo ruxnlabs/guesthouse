@@ -108,6 +108,7 @@ fn rig(native_fails: bool, change: impl Fn(&mut Machine)) -> Rig {
     with_vm_running(&context);
     let host =
         Host { inner: RecordingHost::default(), context: context.clone(), native_fails, block_return: false };
+    let machine = machine.with_its_folder(&context);
     Rig { _scratch: scratch, context, host, machine }
 }
 

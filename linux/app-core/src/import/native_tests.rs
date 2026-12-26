@@ -247,7 +247,7 @@ fn imported_native_windows_can_boot_and_switch_back_even_from_before_the_hyper_v
         assert!(switch(&mut task, VmmBackend::Qemu).unwrap_err().0.contains("virtio-disk off"));
         crate::actions::leave_virtio(&to, &task.machine).unwrap();
         task.machine.virtio_disk = false;
-        task.machine.save_disk_place(&to).unwrap();
+        task.machine.save_whole(&to).unwrap();
         crate::actions::leave_virtio(&to, &task.machine).unwrap();
         switch(&mut task, VmmBackend::Qemu).unwrap();
         assert_eq!(task.machine.vmm_backend, VmmBackend::Qemu);

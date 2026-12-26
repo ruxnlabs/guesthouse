@@ -215,7 +215,7 @@ pub fn pause_for_sleep(context: &Context, deadline: Instant) {
         }
         // Another launch can take its time, and by then the PC may be awake again or have another VM there.
         let still = || Instant::now() < deadline && found.qemu.is_some_and(|vm| still_running(context, vm));
-        match launch_if(context, PAUSE_TASK, &machine, &[SLEEP_WORD.to_owned()], None, still) {
+        match launch_if(context, PAUSE_TASK, &machine, &[SLEEP_WORD.to_owned()], None, found.qemu, still) {
             Ok((_, child)) => {
                 line("pausing before this PC sleeps");
                 children.push((machine, child));
@@ -267,12 +267,13 @@ fn is_settled(context: &Context, machine: &Machine, wanted: &impl Fn() -> bool) 
             && found.qemu.is_some_and(|vm| still_running(context, vm))
             && for_sleep(context, machine, slot)
     };
-    let said = match launch_if(context, CONTINUE_TASK, machine, &[SLEEP_WORD.to_owned()], slot, still) {
-        Ok(_) => "continuing after this PC woke".to_owned(),
-        // Another task came first, and is waited for.
-        Err(_) if status(context, machine).busy => return false,
-        Err(error) => format!("could not continue after wake: {error}"),
-    };
+    let said =
+        match launch_if(context, CONTINUE_TASK, machine, &[SLEEP_WORD.to_owned()], slot, found.qemu, still) {
+            Ok(_) => "continuing after this PC woke".to_owned(),
+            // Another task came first, and is waited for.
+            Err(_) if status(context, machine).busy => return false,
+            Err(error) => format!("could not continue after wake: {error}"),
+        };
     let _ = crate::log::write_log(context, &format!("{}: {said}", machine.name));
     true
 }

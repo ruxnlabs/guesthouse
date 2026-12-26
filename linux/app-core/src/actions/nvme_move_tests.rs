@@ -139,7 +139,7 @@ fn a_first_start_on_nvme_left_over_from_a_stopped_app_is_still_a_trial() {
     *rig.host.nvme_failure.lock().unwrap() = Some(Failure::new("the agent never answered"));
     let mut task = rig.task();
     task.machine.nvme = true;
-    task.machine.save_disk_place(&rig.context).unwrap();
+    task.machine.save_whole(&rig.context).unwrap();
     fs::write(trial_file(&rig.context, &task.machine), "").unwrap();
     boot(&mut task).unwrap();
     assert_eq!(rig.disks_started_on(), [true, false]);
@@ -187,7 +187,7 @@ fn a_failed_start_on_nvme_that_is_no_trial_stays_a_failure() {
 fn leaving(rig: &Rig) -> Task<'_> {
     let mut task = rig.task();
     (task.machine.nvme, task.machine.virtio_disk) = (true, true);
-    task.machine.save_disk_place(&rig.context).unwrap();
+    task.machine.save_whole(&rig.context).unwrap();
     virtio_disk::leave_virtio(&rig.context, &task.machine).unwrap();
     task
 }
@@ -255,13 +255,14 @@ fn a_move_off_virtio_that_ends_before_the_settings_have_it_is_still_to_be_made()
     let rig = rig("ready\r\n");
     let mut task = rig.task();
     (task.machine.nvme, task.machine.virtio_disk) = (true, true);
-    task.machine.save_disk_place(&rig.context).unwrap();
+    task.machine.save_whole(&rig.context).unwrap();
     virtio_disk::leave_virtio(&rig.context, &task.machine).unwrap();
-    // The name new settings are written under is taken by a folder.
-    let in_the_way = task.machine.folder(&rig.context).join("machine.json.new");
-    fs::create_dir(&in_the_way).unwrap();
-    ready_windows(&mut task).unwrap_err();
-    fs::remove_dir(in_the_way).unwrap();
+    // The settings can't be read just then, so nothing goes onto them.
+    let file = task.machine.folder(&rig.context).join("machine.json");
+    let aside = rig.context.paths.machines.join("aside");
+    fs::rename(&file, &aside).unwrap();
+    assert!(ready_windows(&mut task).unwrap_err().0.contains("Could not read"));
+    fs::rename(aside, file).unwrap();
     let saved = rig.saved(&task);
     assert!(saved.virtio_disk && virtio_disk::is_leaving(&rig.context, &saved));
 }

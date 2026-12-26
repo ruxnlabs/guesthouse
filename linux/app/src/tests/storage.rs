@@ -545,3 +545,71 @@ fn partitions_of_a_drive_are_added_one_at_a_time_shown_under_it_and_taken_out_al
     run_jobs(&mut app);
     assert!(load(&app.context, "w11").unwrap().drives.is_empty(), "never the whole drive");
 }
+
+/// What `qemu-io` wrote is on the disk that its user never chose to delete.
+fn yes_to_a_disk_that_another_has_by_now(another_machine: bool) {
+    use guesthouse_app_core::extra_disks::{add_virtual_disk, remove_virtual_disk};
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    let context = app.context.clone();
+    let mut first = load(&context, "w11").unwrap();
+    let path = add_virtual_disk(&context, &mut first, 1, None).unwrap().path;
+    app.entry_mut("w11").unwrap().machine = first.clone();
+    keep_up(&mut app);
+    run_jobs(&mut app);
+    act(&mut app, storage(StorageAction::AskRemoveDisk(path.clone())));
+    let yes = storage(StorageAction::RemoveDisk { delete: true });
+    if another_machine {
+        act(&mut app, yes.clone());
+        assert_eq!(app.jobs.whats(), ["remove disk w11"]);
+        std::fs::rename(first.folder(&context), scratch.path("deleted")).unwrap();
+        machines(&scratch).remove(0).save(&context).unwrap();
+    } else {
+        remove_virtual_disk(&context, &mut first, &path, true).unwrap();
+    }
+    let mut next = load(&context, "w11").unwrap();
+    assert_eq!(add_virtual_disk(&context, &mut next, 1, None).unwrap().path, path);
+    if !another_machine {
+        act(&mut app, yes);
+    }
+    run_jobs(&mut app);
+    assert!(std::path::Path::new(&path).is_file());
+    assert_eq!(load(&context, "w11").unwrap().extra_disks.len(), 1);
+    assert!(app.toast.is_some(), "and it says why");
+}
+
+#[test]
+fn a_yes_to_deleting_a_disk_is_for_the_file_the_page_showed() {
+    yes_to_a_disk_that_another_has_by_now(false);
+}
+
+#[test]
+fn a_yes_to_deleting_a_disk_is_for_the_machine_the_page_showed() {
+    yes_to_a_disk_that_another_has_by_now(true);
+}
+
+/// The machine was deleted elsewhere and another made with its name, while a question and a chooser were open.
+#[test]
+fn what_was_asked_about_a_machine_is_not_asked_about_the_next_of_its_name() {
+    use guesthouse_app_core::extra_disks::add_virtual_disk;
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    let context = app.context.clone();
+    let mut first = load(&context, "w11").unwrap();
+    let path = add_virtual_disk(&context, &mut first, 1, None).unwrap().path;
+    app.entry_mut("w11").unwrap().machine = first.clone();
+    act(&mut app, storage(StorageAction::AskRemoveDisk(path)));
+    app.ask(crate::app::Question::ForceOff("w11".into()));
+    act(&mut app, storage(StorageAction::ChooseIso));
+    let chooser = app.areas.path.as_ref().unwrap().0.id;
+    std::fs::rename(first.folder(&context), scratch.path("deleted")).unwrap();
+    machines(&scratch).remove(0).save(&context).unwrap();
+    app.look();
+    run_jobs(&mut app);
+    assert_eq!(app.entry("w11").unwrap().machine, load(&context, "w11").unwrap());
+    assert!(app.areas.storage.asking.is_none() && app.question.is_none());
+    let disc = scratch.write("other.iso", "disc");
+    act(&mut app, UiAction::PathsChosen { id: chooser, paths: vec![disc] });
+    run_jobs(&mut app);
+    assert_eq!(load(&context, "w11").unwrap().iso, "");
+}

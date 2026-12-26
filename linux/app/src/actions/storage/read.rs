@@ -11,6 +11,7 @@ use guesthouse_app_core::backend_offer::{Offer, offer};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::disk_image::disk_size_gib;
 use guesthouse_app_core::disk_image::format::DiskFormat;
+use guesthouse_app_core::extra_disks::ChosenDisk;
 use guesthouse_app_core::guest_driver_store::clean_state_behind;
 use guesthouse_app_core::host_drives::system_drive::{Standing, standing};
 use guesthouse_app_core::host_drives::{HostDrive, OtherMachines, can_open, drive_note, host_drives};
@@ -65,6 +66,8 @@ pub struct Read {
     pub raw_snapshot_cost: Option<String>,
     /// Each extra disk's size, by its path; none where it is missing.
     pub extra: BTreeMap<String, Option<f64>>,
+    /// Which file each of them was then, for what its user chooses for it.
+    pub chosen: BTreeMap<String, ChosenDisk>,
     /// Oldest first, each with when it was taken in words.
     pub snapshots: Vec<(Snapshot, String)>,
     pub can_hold: bool,
@@ -132,6 +135,9 @@ pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> 
     let disk = Some(size_of(size_file(machine)).map_err(|failure| failure.0));
     let extra =
         machine.extra_disks.iter().map(|disk| (disk.path.clone(), size_of(&disk.path).ok())).collect();
+    let chosen =
+        machine.extra_disks.iter().map(|disk| (disk.path.clone(), ChosenDisk::of(machine, &disk.path)));
+    let chosen = chosen.collect();
     let snapshots = list_snapshots(context, machine)
         .into_iter()
         .map(|snapshot| {
@@ -160,6 +166,7 @@ pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> 
         disk,
         raw_snapshot_cost: guesthouse_app_core::snapshots::raw_cost(machine),
         extra,
+        chosen,
         snapshots,
         can_hold: disk_can_hold(machine),
         listed,

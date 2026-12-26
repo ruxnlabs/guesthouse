@@ -599,7 +599,7 @@ fn remove(
         destructive: true,
     });
     let mut rows = vec![DevicesRow::Note(row)];
-    if let Some(Asked::Remove { owned }) = asked {
+    if let Some(Asked::Remove { owned, .. }) = asked {
         let (title, mut body, label) = if *owned {
             (
                 format!("Delete {}?", machine.name),

@@ -3,7 +3,7 @@
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::machine::{Kind, Machine, load};
+use guesthouse_app_core::machine::{Kind, Machine, load_known};
 use guesthouse_app_core::remote_view as rv;
 use guesthouse_remote_view_core::share::{PAIRING_SECONDS, ShareInfo};
 use guesthouse_ui::areas::network::RemoteViewAction;
@@ -52,10 +52,10 @@ pub fn look(app: &mut App) {
         return;
     }
     state.looking = true;
-    let (id, epoch) = (machine.id, state.epoch);
+    let (which, id, epoch) = (machine.which(), machine.id, state.epoch);
     app.jobs.spawn(format!("remote view {id}"), move |context| {
-        let looked =
-            load(context, &id).map(|machine| (rv::allowed(context, &machine), rv::info(context, &machine)));
+        let looked = load_known(context, &which)
+            .map(|machine| (rv::allowed(context, &machine), rv::info(context, &machine)));
         let (allowed, result) = match looked {
             Ok((allowed, info)) => (Some(allowed), Ok(info)),
             Err(failure) => (None, Err(failure.0)),
@@ -80,9 +80,11 @@ fn ask(
     let state = app.areas.network.views.entry(id.to_owned()).or_default();
     state.epoch += 1;
     let (id, epoch) = (id.to_owned(), state.epoch);
+    let which = app.which(&id);
     app.jobs.spawn(format!("remote view ask {id}"), move |context| {
-        let result =
-            load(context, &id).and_then(|machine| call(context, &machine)).map_err(|failure| failure.0);
+        let result = load_known(context, &which)
+            .and_then(|machine| call(context, &machine))
+            .map_err(|failure| failure.0);
         Message::Network(NetworkMsg::Viewed(Box::new(Viewed {
             id,
             epoch,

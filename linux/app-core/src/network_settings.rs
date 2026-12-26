@@ -1,4 +1,5 @@
-//! Changing a machine's network, and judging forwards against what else is running.
+//! Changing a machine's network, and judging forwards against what else is running. What changes a machine
+//! here only looks and sets: its caller has the settings held and saves them, as `Machine::change` does.
 
 use crate::context::Context;
 use crate::failure::{Failure, Result};
@@ -77,70 +78,70 @@ pub fn read_forward(
         return Err(Failure(format!("Ports must be whole numbers from 1 to {}.", network::MOST_PORT)));
     };
     let item = Forward::new(protocol, host, guest);
+    check_forward(context, machine, &item).map(|()| item)
+}
+
+fn check_forward(context: &Context, machine: &Machine, item: &Forward) -> Result<()> {
     if machine.forwards.iter().any(|old| (old.protocol, old.host) == (item.protocol, item.host)) {
         return Err(Failure(format!("{} on the host is already forwarded.", item.port_text())));
     }
-    match forward_problem(machine, &item, &other_machines(context)) {
-        Some(problem) => Err(Failure(problem)),
-        None => Ok(item),
-    }
+    forward_problem(machine, item, &other_machines(context)).map_or(Ok(()), |problem| Err(Failure(problem)))
 }
 
 pub fn add_forward(context: &Context, machine: &mut Machine, item: Forward) -> Result<()> {
+    check_forward(context, machine, &item)?;
     machine.forwards.push(item);
-    machine.save(context)
+    Ok(())
 }
 
-pub fn remove_forward(context: &Context, machine: &mut Machine, item: &Forward) -> Result<()> {
+pub fn remove_forward(machine: &mut Machine, item: &Forward) {
     machine.forwards.retain(|old| old != item);
-    machine.save(context)
 }
 
 /// A LAN can't hold two cards with one address, so Bridged is where a machine gets its own.
-pub fn set_network(context: &Context, machine: &mut Machine, mode: Mode) -> Result<()> {
+pub fn set_network(context: &Context, machine: &mut Machine, mode: Mode) {
     if mode == Mode::Bridged && machine.mac.is_empty() {
         machine.mac = unused_mac(context);
     }
     machine.network_mode = mode;
-    machine.save(context)
 }
 
-pub fn set_bridge(context: &Context, machine: &mut Machine, text: &str) -> Result<()> {
+pub fn set_bridge(machine: &mut Machine, text: &str) -> Result<()> {
     let name = text.trim();
     if let Some(problem) = network::bridge_name_problem(name) {
         return Err(Failure(problem));
     }
-    machine.bridge = name.to_owned();
-    machine.save(context)
+    name.clone_into(&mut machine.bridge);
+    Ok(())
 }
 
 /// An empty name turns the setting off. The interface needn't be there now, as a VPN may be down.
-pub fn set_only_through(context: &Context, machine: &mut Machine, text: &str) -> Result<()> {
+pub fn set_only_through(machine: &mut Machine, text: &str) -> Result<()> {
     let name = text.trim();
     if let Some(problem) = network::interface_name_problem(name) {
         return Err(Failure(problem));
     }
-    machine.only_through = name.to_owned();
-    machine.save(context)
+    name.clone_into(&mut machine.only_through);
+    Ok(())
 }
 
 /// An empty address has one found at each start.
-pub fn set_dns(context: &Context, machine: &mut Machine, text: &str) -> Result<()> {
+pub fn set_dns(machine: &mut Machine, text: &str) -> Result<()> {
     let address = text.trim();
     if let Some(problem) = network::dns_problem(address) {
         return Err(Failure(problem));
     }
-    machine.dns = address.to_owned();
-    machine.save(context)
+    address.clone_into(&mut machine.dns);
+    Ok(())
 }
 
-pub fn set_mac(context: &Context, machine: &mut Machine, text: &str) -> Result<()> {
+pub fn set_mac(machine: &mut Machine, text: &str) -> Result<()> {
     let mac = network::read_mac(text).unwrap_or_else(|| text.to_owned());
     if let Some(problem) = network::mac_problem(&mac) {
         return Err(Failure(problem));
     }
     machine.mac = mac;
-    machine.save(context)
+    Ok(())
 }
 
 /// What stops a NAT machine held to one interface: the interface gone, no way to name servers there,
@@ -289,13 +290,13 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut older = saved(&context);
-        set_network(&context, &mut older, Mode::None).unwrap();
+        set_network(&context, &mut older, Mode::None);
         assert_eq!(older.mac, "");
-        set_network(&context, &mut older, Mode::Bridged).unwrap();
+        set_network(&context, &mut older, Mode::Bridged);
         assert!(!older.mac.is_empty() && older.mac != network::DEFAULT_MAC);
         let kept = older.mac.clone();
-        set_network(&context, &mut older, Mode::Nat).unwrap();
-        set_network(&context, &mut older, Mode::Bridged).unwrap();
+        set_network(&context, &mut older, Mode::Nat);
+        set_network(&context, &mut older, Mode::Bridged);
         assert_eq!(older.mac, kept, "generated once");
     }
 
@@ -304,8 +305,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut older = saved(&context);
-        assert!(set_mac(&context, &mut older, "nothing").unwrap_err().0.contains("six pairs"));
-        assert!(set_bridge(&context, &mut older, "br0,x").unwrap_err().0.contains("up to 15"));
+        assert!(set_mac(&mut older, "nothing").unwrap_err().0.contains("six pairs"));
+        assert!(set_bridge(&mut older, "br0,x").unwrap_err().0.contains("up to 15"));
         assert_eq!((older.mac.as_str(), older.bridge.as_str()), ("", "br0"));
     }
 
@@ -314,16 +315,15 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut older = saved(&context);
-        set_only_through(&context, &mut older, " wg0 ").unwrap();
-        set_dns(&context, &mut older, "10.64.0.1").unwrap();
-        let kept = load(&context, "older").unwrap();
+        set_only_through(&mut older, " wg0 ").unwrap();
+        set_dns(&mut older, "10.64.0.1").unwrap();
+        let kept = older.clone();
         assert_eq!((kept.only_through.as_str(), kept.dns.as_str()), ("wg0", "10.64.0.1"));
-        assert!(set_only_through(&context, &mut older, "wg 0").unwrap_err().0.contains("up to 15"));
-        assert!(set_dns(&context, &mut older, "fc00::1").unwrap_err().0.contains("IPv4"));
-        set_only_through(&context, &mut older, "").unwrap();
-        set_dns(&context, &mut older, "").unwrap();
-        assert_eq!(load(&context, "older").unwrap().only_through, "");
-        assert_eq!(load(&context, "older").unwrap().dns, "");
+        assert!(set_only_through(&mut older, "wg 0").unwrap_err().0.contains("up to 15"));
+        assert!(set_dns(&mut older, "fc00::1").unwrap_err().0.contains("IPv4"));
+        set_only_through(&mut older, "").unwrap();
+        set_dns(&mut older, "").unwrap();
+        assert_eq!((older.only_through.as_str(), older.dns.as_str()), ("", ""));
     }
 
     fn no_dns(_: &str) -> Option<String> {
@@ -394,13 +394,15 @@ mod tests {
         let context = scratch_context(&scratch);
         let mut older = saved(&context);
         let item = read_forward(&context, &older, Protocol::Tcp, "28080", "80").unwrap();
-        add_forward(&context, &mut older, item).unwrap();
+        older.change(&context, |machine| add_forward(&context, machine, item)).unwrap();
         assert_eq!(load(&context, "older").unwrap().forwards, [item]);
+        let twice = older.change(&context, |machine| add_forward(&context, machine, item));
+        assert!(twice.unwrap_err().0.contains("already forwarded"));
         let refusal = |host, guest| read_forward(&context, &older, Protocol::Tcp, host, guest).unwrap_err().0;
         assert!(refusal("28080", "81").contains("already forwarded"));
         assert!(refusal("ssh", "22").contains("whole numbers"));
-        remove_forward(&context, &mut older, &item).unwrap();
-        assert!(load(&context, "older").unwrap().forwards.is_empty());
+        remove_forward(&mut older, &item);
+        assert!(older.forwards.is_empty());
     }
 
     #[test]

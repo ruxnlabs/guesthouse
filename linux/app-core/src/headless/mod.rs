@@ -635,7 +635,7 @@ fn show_status(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Re
         writeln!(plain, "{note}")?;
     }
     if let Some(point) = &found.restore_point {
-        writeln!(plain, "{}", snapshots::offer(&machine.id, point))?;
+        writeln!(plain, "{}", snapshots::offer(machine, point))?;
     }
     if in_use.is_some() {
         writeln!(plain, "{}", network::in_use_text(in_use))?;
@@ -697,7 +697,7 @@ fn run_task_if(
     still: impl Fn() -> bool,
 ) -> Result<Option<Status>> {
     let mut steps = Steps::from_end(context, action);
-    let (slot, mut task) = launch_if(context, action, machine, arguments, None, still)?;
+    let (slot, mut task) = launch_if(context, action, machine, arguments, None, None, still)?;
     if !wait {
         return Ok(None);
     }
@@ -770,7 +770,7 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>)
         let mut failure =
             follow_up(&found, format!("{name} did not start. The log has more: {}", log.display()));
         if let Some(point) = &found.restore_point {
-            failure.0 = format!("{} {}", failure.0, snapshots::offer(&machine.id, point));
+            failure.0 = format!("{} {}", failure.0, snapshots::offer(machine, point));
         }
         return Err(failure);
     }

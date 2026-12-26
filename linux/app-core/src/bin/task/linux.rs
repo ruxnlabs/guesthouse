@@ -1,7 +1,8 @@
-use guesthouse_app_core::actions::run_task;
+use guesthouse_app_core::actions::run_task_for;
 use guesthouse_app_core::capped_log;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::idle;
+use guesthouse_app_core::task_for::TaskFor;
 use guesthouse_app_core::vm_host::LocalHost;
 use std::env;
 use std::process::ExitCode;
@@ -52,7 +53,7 @@ pub fn main() -> ExitCode {
             }
         };
     }
-    match run_task(&context, &LocalHost::new(&context), action, machine, rest) {
+    match run_task_for(&context, &LocalHost::new(&context), TaskFor::from_process(), action, machine, rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

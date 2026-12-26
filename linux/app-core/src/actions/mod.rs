@@ -71,6 +71,7 @@ use crate::screen_gpu::setup_card;
 use crate::settings::max_vram_gib_for;
 use crate::snapshots::{delete_snapshot, finish_cut_short, go_back, take_snapshot};
 use crate::start_checks::{card_mates, start_problems, video_cap};
+use crate::task_for::TaskFor;
 use crate::tasks::{TaskRecord, start_of, wait_for_launch, write_task};
 use crate::text::shell_quote;
 use crate::vm_args::{Boot, VmPlan};
@@ -330,17 +331,11 @@ fn start_checked(task: &mut Task) -> Result<()> {
         task.ram_this_run = Some(smaller_start(task.context, machine.ram_gib).ok_or(Failure(short))?);
     }
     if !machine.has_gpu() {
-        task.step("Starting the VM");
         let plan = plan_for(task.context, &machine, Boot::Plain { iso: machine.iso.clone() });
-        return task.host.start(&plan, &machine);
+        return start_plan(task, &plan);
     }
-    auto_snapshot::before_start(task);
-    boot(task).map_err(|failure| auto_snapshot::failed_with_no_way_back(task, failure))?;
-    auto_snapshot::start_succeeded(task);
+    auto_snapshot::around_start(task, boot)?;
     crate::started_on::note(task);
-    if !task.auto.note.is_empty() {
-        task.error = [task.auto.note.as_str(), &task.error].join(" ").trim().to_owned();
-    }
     if !machine.uses_startup_ram()
         && let Some(gib) = task.ram_this_run
     {
@@ -348,6 +343,14 @@ fn start_checked(task: &mut Task) -> Result<()> {
         task.error = [note.as_str(), &task.error].join(" ").trim().to_owned();
     }
     Ok(())
+}
+
+/// Starts a machine that is no Windows on its plan, as its last step.
+fn start_plan(task: &mut Task, plan: &VmPlan) -> Result<()> {
+    auto_snapshot::around_start(task, |task| {
+        task.step("Starting the VM");
+        task.host.start(plan, &task.machine)
+    })
 }
 
 /// Starts a GPU machine. One that fails leaves nothing running, and says why.
@@ -762,6 +765,10 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
 
 /// What earlier tasks were cut short at, before this one does anything to the machine.
 pub(crate) fn finish_all_cut_short(task: &mut Task) -> Result<()> {
+    // While its VM is on, only that can write to the disk.
+    if task.pid().is_none() {
+        clean_state::put_back_cut_short(task)?;
+    }
     finish_cut_short(task)?;
     if let Some(note) = crate::old_disk::finish_cut_short(task.context, &mut task.machine)? {
         task.error = note;
@@ -872,11 +879,23 @@ fn take_lock(context: &Context) -> Result<File> {
     Ok(lock)
 }
 
-/// The task program's whole life: runs the action, and leaves what happened for the app to read.
-/// The error comes back too, so the program can exit with a failure when the action didn't happen.
+/// [`run_task_for`] what a person names, who says no more than that.
 pub fn run_task(
     context: &Context,
     host: &dyn VmHost,
+    action: &str,
+    id: &str,
+    words: &[String],
+) -> Result<()> {
+    run_task_for(context, host, TaskFor::default(), action, id, words)
+}
+
+/// The task program's whole life: runs the action, and leaves what happened for the app to read.
+/// The error comes back too, so the program can exit with a failure when the action didn't happen.
+pub fn run_task_for(
+    context: &Context,
+    host: &dyn VmHost,
+    meant: TaskFor,
     action: &str,
     machine_id: &str,
     arguments: &[String],
@@ -890,19 +909,24 @@ pub fn run_task(
             let record = TaskRecord {
                 action: action.to_owned(),
                 machine: machine_id.to_owned(),
-                pid: 0,
-                started: None,
-                step: String::new(),
                 error: error.0.clone(),
                 failed: true,
+                ..TaskRecord::default()
             };
             let _ = write_task(context, None, &record);
             return Err(error);
         }
     };
+    let _ = meant.machine(context, action, &machine.id);
     let mut task = Task::new(context, host, action, machine);
     let lock = if action == "force" { Ok(None) } else { take_lock(context).map(Some) };
-    let result = lock.and_then(|_lock| run_action(&mut task, arguments));
+    let result = lock.and_then(|_lock| {
+        if meant.has_its_vm(context, task.pid()) {
+            return run_action(&mut task, arguments);
+        }
+        let _ = write_log(context, &format!("{action}: the VM it was for has gone, so nothing was done"));
+        Ok(())
+    });
     if let Err(error) = &result {
         task.error = error.0.clone();
         task.failed = true;

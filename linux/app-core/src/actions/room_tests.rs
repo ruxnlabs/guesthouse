@@ -16,7 +16,7 @@ fn with_free(scratch: &Scratch, available_gib: u64, swap_gib: u64) -> Context {
 
 fn plain(context: &Context) -> Machine {
     let plain = Machine { kind: Kind::Plain, ram_gib: 8, ..machine(context) };
-    plain.save(context).unwrap();
+    plain.save_whole(context).unwrap();
     plain
 }
 
