@@ -406,6 +406,7 @@ impl Agent {
 
     /// Every machine in the machines folder, and any running one whose folder is gone.
     pub fn list(&self) -> Vec<MachineState> {
+        self.adopt_external();
         let mut ids: Vec<String> = store::list(&self.shared.config.machines)
             .map(|listing| listing.machines.into_iter().map(|machine| machine.id).collect())
             .unwrap_or_default();

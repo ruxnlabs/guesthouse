@@ -4,8 +4,8 @@
 use crate::agent::{Agent, Config, InstallConfig, LOOK_AFTER, SECOND_PRESS_AFTER, ending::Found};
 use crate::cli::Problem;
 use crate::cli::args::UsbAction;
+use crate::cli::xpc::AgentLink;
 use crate::protocol::{MachineState, Response};
-use crate::server::Connection;
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, Machine};
 use crate::{
@@ -90,70 +90,9 @@ fn cli_agent_config(machines: &Path) -> Config {
     }
 }
 
-pub(super) fn send_via_connection(conn: &Connection, req: &Value, id: u64) -> Result<(), Problem> {
-    conn.send(&req.to_string()).map_err(|e| fail(format!("Failed sending to agent: {e}")))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let line = conn.receive(WAIT_POLL).map_err(|e| fail(format!("Agent connection closed: {e}")))?;
-        let Some(line) = line else { continue };
-        if let Ok(resp) = serde_json::from_str::<Response>(&line)
-            && resp.id == id
-        {
-            return if resp.ok {
-                Ok(())
-            } else {
-                Err(fail(resp.error.unwrap_or_else(|| "Agent refused request.".to_owned())))
-            };
-        }
-    }
-    Err(fail("Timed out waiting for agent response."))
-}
-
-pub(super) fn wait_for_connection_state(
-    conn: &Connection,
-    machine_id: &str,
-    targets: &[&str],
-    limit: Duration,
-    out: &mut dyn Write,
-) -> Result<String, Problem> {
-    let mut held_up = false;
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        let Some(line) =
-            conn.receive(WAIT_POLL).map_err(|e| fail(format!("Lost connection to agent: {e}")))?
-        else {
-            continue;
-        };
-        if let Ok(val) = serde_json::from_str::<Value>(&line)
-            && val["event"] == "state"
-            && val["machine"] == machine_id
-        {
-            let state = val["state"].as_str().unwrap_or("");
-            if state == "failed" {
-                let reason = val["reason"].as_str().unwrap_or("unknown reason");
-                return Err(fail(format!("Machine failed: {reason}")));
-            }
-            if targets.contains(&state) {
-                return Ok(state.to_owned());
-            }
-            // Asked to stop. It may not go, which is told at once, and then it runs on: no use in waiting.
-            if let Some(reason) = val["reason"].as_str() {
-                if !std::mem::replace(&mut held_up, true) {
-                    writeln!(out, "{reason}")?;
-                }
-                if state == "running" {
-                    return Err(fail(RUNS_ON));
-                }
-            }
-        }
-    }
-    Err(fail("Timed out waiting for machine state transition."))
-}
-
-/// Starts `machine` via the running agent socket or an in-process detached launcher.
+/// Starts `machine` via the running agent (Unix socket or launchd XPC) or an in-process detached launcher.
 pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<(), Problem> {
     let id = &machine.id;
-    let is_default_store = store::default_folder().as_deref() == Some(machines);
     let req = json!({
         "v": 1,
         "id": 1,
@@ -163,13 +102,10 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
         "share_program": sibling_tool(guesthouse_share_core::SHARE_PROGRAM).and_then(|p| p.to_str().map(str::to_owned)),
     });
 
-    if is_default_store
-        && let Some(sock) = agent_socket(machines)
-        && let Ok(conn) = Connection::open(&sock)
-    {
-        send_via_connection(&conn, &req, 1)?;
+    if let Some(link) = AgentLink::open(machines) {
+        link.send_request(&req, 1)?;
         if wait {
-            wait_for_connection_state(&conn, id, &["running"], START_WAIT, out)?;
+            link.wait_for_state(id, &["running"], START_WAIT, out)?;
             writeln!(out, "{} is running.", machine.name)?;
         } else {
             writeln!(out, "Starting {}.", machine.name)?;
@@ -227,16 +163,11 @@ fn has_its_helpers(run_dir: &Path) -> bool {
 /// Gracefully shuts down (`shutdown`) or cuts power (`force_off`) on `machine`.
 pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write) -> Result<(), Problem> {
     let id = &machine.id;
-    let is_default_store = store::default_folder().as_deref() == Some(machines);
-    if is_default_store
-        && let Some(sock) = agent_socket(machines)
-        && let Ok(conn) = Connection::open(&sock)
-    {
+    if let Some(link) = AgentLink::open(machines) {
         let op = if force { "force_off" } else { "shutdown" };
         let req = json!({ "v": 1, "id": 1, "op": op, "machine": id });
-        send_via_connection(&conn, &req, 1)?;
-        if wait_for_connection_state(&conn, id, &["off", "stopping_stalled"], AGENT_STOP_WAIT, out)? != "off"
-        {
+        link.send_request(&req, 1)?;
+        if link.wait_for_state(id, &["off", "stopping_stalled"], AGENT_STOP_WAIT, out)? != "off" {
             return Err(fail(still_runs(machine)));
         }
         writeln!(out, "{} stopped.", machine.name)?;

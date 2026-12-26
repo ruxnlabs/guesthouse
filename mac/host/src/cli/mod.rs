@@ -6,6 +6,7 @@ mod interact;
 mod mcp_screen;
 mod ops;
 mod settings;
+mod xpc;
 
 use crate::launch;
 use crate::store::{self, Machine};

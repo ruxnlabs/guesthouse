@@ -272,7 +272,7 @@ pub(super) fn found(id: &str, socket: &Path) -> Option<Status> {
     status
 }
 
-fn query_status(socket: &Path) -> Option<Status> {
+pub(super) fn query_status(socket: &Path) -> Option<Status> {
     let running = vmm::control_for_socket(socket).is_running().ok()??;
     Some(if running { Status::Running } else { Status::Paused })
 }
