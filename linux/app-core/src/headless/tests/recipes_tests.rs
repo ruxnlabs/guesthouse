@@ -37,7 +37,10 @@ fn windows_made_for_the_native_backend_is_said_to_install_on_qemu() {
     let words = format!("{} --backend native", windows_words(&scratch, "Win"));
     let (out, result) = said(&context, &words);
     assert_eq!(result, Ok(()), "{out}");
-    assert!(out.contains("Windows installs on QEMU, and goes to the native backend at the end"), "{out}");
+    assert!(
+        out.contains("Windows installs on QEMU and then uses the same raw disk on the native backend"),
+        "{out}"
+    );
     assert!(said(&context, "show win").0.contains("qemu, and native once it is installed"));
 }
 

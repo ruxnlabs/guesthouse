@@ -479,7 +479,7 @@ pub(super) fn new_machine(
         }
     }
     if is_made_for_native(context, &machine) {
-        writeln!(plain, "Windows installs on QEMU, and goes to the native backend at the end by itself.")?;
+        writeln!(plain, "Windows installs on QEMU and then uses the same raw disk on the native backend.")?;
     }
     if windows {
         writeln!(plain, "{}", access_text(&new.access))?;

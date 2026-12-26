@@ -172,8 +172,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              --windows-server-index opts into experimental GPU-PV for a specific
                              x64 Windows Server 2025 Desktop Experience image (Standard or Datacenter).
                              Use media that installs without a product key. GPU support is unverified.
-                             --backend native has guesthouse-vmm run it, with a raw disk, and not QEMU.
-                             By default Windows installs on QEMU and moves by itself at the end.
+                             --backend native creates a raw disk for guesthouse-vmm.
+                             Windows normally installs on QEMU and switches without copying the disk.
                              On x86-64 set GUESTHOUSE_VMM_WINDOWS_INSTALL=direct for an experimental
                              native install with the Hyper-V network card. Older Guesthouse versions
                              can't read this machine's settings, even after a switch to QEMU.
@@ -229,16 +229,18 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              by its name in /dev/disk/by-id or a path to it, or none for its image
                              virtio-disk off has a Windows machine's next start move its disk from
                              virtio to NVMe, which a change of its backend needs
-                             backend is native or qemu: the machine's disks are written again in the
-                             format that one takes, and the ones there are stay
+                             set MACHINE backend native|qemu also accepts --keep-old
+  backend MACHINE [native|qemu [--keep-old]]
+                             show the backend and disk format, or switch a stopped machine.
+                             Raw disks stay in place with all changes. Use --keep-old to keep
+                             independent disks from before the switch. Required for qcow2 to native.
   old-disk MACHINE [go-back|forget] [--yes]
                              what a machine keeps from before its last change of backend: say it, go
                              back to it, or forget it. Its disks stay, for you to delete
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]
-                             extra virtual disks of a machine that is off, qcow2 ones on QEMU and
-                             raw ones on the native backend
+                             extra virtual disks of a machine that is off, in its main disk's format
   pci list [MACHINE]|add MACHINE BDF|remove MACHINE BDF|setup BDF
                              inspect host PCI devices, attach or detach VFIO passthrough devices on
                              a QEMU machine that is off, or print the host sudo setup commands
@@ -471,6 +473,13 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         }
         Command::DeleteSnapshot { name, snapshot, yes } => {
             snapshots::delete(context, &find(context, name)?, snapshot, yes, out)?
+        }
+        Command::Backend { name, to, keep_old } => {
+            let machine = find(context, name)?;
+            match to {
+                Some(to) => backend::set(context, &machine, to, keep_old, out)?,
+                None => backend::show(context, &machine, out)?,
+            }
         }
         Command::OldDisk { name, change, yes } => {
             backend::old(context, &find(context, name)?, change, yes, out)?

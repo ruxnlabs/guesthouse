@@ -1,10 +1,11 @@
-//! A machine's qcow2 disk as one `-blockdev` node, with the files it's built on given to QEMU as its
+//! A machine's disk as one `-blockdev` node, with the files it's built on given to QEMU as its
 //! backing nodes, nearest first, and none after the last. QEMU then never takes a backing file's name
 //! from the disk's header, which it may have written itself: it opens the files the machine's settings
 //! name, which a start has checked the header against (see [`crate::disk_image::backing`]).
 
 use super::VmPlan;
 use crate::disk_image::backing::{BackingFile, DISK_FORMAT};
+use crate::disk_image::format::DiskFormat;
 use serde_json::{Value, json};
 
 /// A raw file is all data, so it has no backing of its own to name.
@@ -63,6 +64,18 @@ pub fn disk_node(name: &str, path: &str, chain: &[BackingFile], options: DiskOpt
     guesthouse_basics::json_text::compact(&node)
 }
 
+/// There is no backing field on a raw node. Pin both drivers even for a file with a name
+/// QEMU might take for a protocol. The same lock bytes protect the image in the native VMM.
+pub(super) fn raw_node(name: &str, path: &str) -> String {
+    guesthouse_basics::json_text::compact(&json!({
+        "driver": RAW,
+        "node-name": name,
+        "discard": "unmap",
+        "cache": {"direct": false, "no-flush": false},
+        "file": {"driver": "file", "filename": path, "locking": "on", "discard": "unmap"}
+    }))
+}
+
 /// The words that open a running QEMU's disk by its path, in a `-blockdev` word, however the path
 /// has to be written in JSON.
 pub fn names_disk_file(word: &[u8], path: &str) -> bool {
@@ -71,13 +84,20 @@ pub fn names_disk_file(word: &[u8], path: &str) -> bool {
 }
 
 impl VmPlan {
+    pub(super) fn image_node(&self, name: &str, options: DiskOptions) -> String {
+        if self.disk_format == DiskFormat::Raw && self.throwaway.is_none() {
+            return raw_node(name, &self.disk);
+        }
+        disk_node(name, &self.disk, &self.disk_chain(), options)
+    }
+
     /// The files QEMU reads the machine's disk through, nearest first, as the settings name them: a
     /// throwaway run's overlay is on the machine's own disk, which is on its backing files.
     pub fn disk_chain(&self) -> Vec<BackingFile> {
         let own = self
             .throwaway
             .iter()
-            .map(|disk| BackingFile { path: disk.clone(), format: DISK_FORMAT.to_owned() });
+            .map(|disk| BackingFile { path: disk.clone(), format: self.disk_format.word().to_owned() });
         own.chain(self.backing_files.iter().cloned()).collect()
     }
 }

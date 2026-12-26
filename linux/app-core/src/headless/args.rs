@@ -7,6 +7,7 @@ use std::fmt;
 
 const NO_WAIT: &str = "--no-wait";
 const YES: &str = "--yes";
+const KEEP_OLD: &str = "--keep-old";
 const NAME: &str = "--name";
 const THROWAWAY: &str = "--throwaway";
 const DELETE_WHEN_STOPPED: &str = "--delete-when-stopped";
@@ -251,6 +252,11 @@ pub(super) enum Command<'a> {
         name: &'a str,
         snapshot: &'a str,
         yes: bool,
+    },
+    Backend {
+        name: &'a str,
+        to: Option<&'a str>,
+        keep_old: bool,
     },
     /// What a machine keeps from before its last change of backend.
     OldDisk {
@@ -535,6 +541,15 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             };
             Ok(with_json(Command::DeleteSnapshot { name, snapshot, yes: split.has(YES) }, &split))
         }
+        "backend" => {
+            let split = Split::new(command, rest, &[], &[KEEP_OLD])?;
+            let keep_old = split.has(KEEP_OLD);
+            match *split.words.as_slice() {
+                [name] if !keep_old => Ok(Command::Backend { name, to: None, keep_old }),
+                [name, to] => Ok(Command::Backend { name, to: Some(to), keep_old }),
+                _ => Err(mistake("Use backend MACHINE [native|qemu [--keep-old]].")),
+            }
+        }
         "old-disk" => {
             let split = Split::new(command, rest, &[], &[YES, JSON])?;
             let (name, change) = match *split.words.as_slice() {
@@ -613,10 +628,19 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             Ok(with_json(Command::New { name, options: Box::new(options) }, &split))
         }
         "set" => {
-            let split = Split::new(command, rest, &[LEASE], &[JSON])?;
+            let split = Split::new(command, rest, &[LEASE], &[KEEP_OLD, JSON])?;
             let [name, key, value] = split.exactly(command, "a machine, a setting and a value", 3)? else {
                 unreachable!("exactly three words")
             };
+            if split.has(KEEP_OLD) {
+                if *key != "backend" {
+                    return Err(mistake("--keep-old is only for a change of backend."));
+                }
+                if split.value(LEASE).is_some() {
+                    return Err(mistake(format!("{LEASE} is only for {}.", BY_LEASE.join(", "))));
+                }
+                return Ok(with_json(Command::Backend { name, to: Some(value), keep_old: true }, &split));
+            }
             let lease = split.lease()?;
             if lease.is_some() && !BY_LEASE.contains(key) {
                 return Err(mistake(format!("{LEASE} is only for {}.", BY_LEASE.join(", "))));

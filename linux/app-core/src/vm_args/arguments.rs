@@ -85,7 +85,11 @@ impl VmPlan {
     fn firmware_drives(&self) -> Vec<String> {
         let code = if self.tpm.is_some() { &self.firmware.code_secure } else { &self.firmware.code };
         let format = format_of(code);
-        let vars_format = settings_format(code, Path::new(&self.vars));
+        let vars_format = if self.disk_format == crate::disk_image::format::DiskFormat::Raw {
+            "raw"
+        } else {
+            settings_format(code, Path::new(&self.vars))
+        };
         words(&[
             "-global",
             "driver=cfi.pflash01,property=secure,value=on",
@@ -232,6 +236,7 @@ impl VmPlan {
     }
 
     fn gpu_arguments(&self) -> Vec<String> {
+        // KVM must be able to map the entire window at the same GPA the daemon uses.
         let [bus, global] = window_devices(window_base());
         let disc = self.driver_disc.as_ref().or(self.tools_disc.as_ref());
         let tools = disc.map_or_else(String::new, |path| path.display().to_string());

@@ -18,7 +18,7 @@
 
 use crate::carry::{Member, Reader};
 use crate::context::Context;
-use crate::disk_image::format::RAW_DISK_FILE;
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::header::{check_stands_alone, looks_like_qcow2};
 use crate::disk_image::limited_qemu_img;
 use crate::disk_image::packed::Unpacking;
@@ -123,7 +123,11 @@ fn machine_from(
         )?,
     };
     // One whose settings said native, and whose disk was still a qcow2, is a machine for QEMU.
-    let native = accepted::is_native(carried);
+    let raw = accepted::is_raw(carried);
+    if carried.disk_format == Some(DiskFormat::Raw) && !raw {
+        return Err(Failure::new("The export does not name a raw disk this machine can use."));
+    }
+    let native = raw && carried.vmm_backend == VmmBackend::Native;
     // Only what is the guest's own or a choice about how it shows is taken, field by field, so a
     // setting added later is this PC's until it's added here.
     let mut machine = Machine {
@@ -157,15 +161,15 @@ fn machine_from(
         virtio_net: carried.kind == Kind::Windows && carried.virtio_net,
         // Older exports have no Hyper-V setting. Without NetKVM this is the one native
         // adapter Windows can use, including for the start needed to leave a virtio disk.
-        netvsp: native
-            && carried.kind == Kind::Windows
-            && (carried.netvsp || (cfg!(target_arch = "x86_64") && !carried.virtio_net)),
+        netvsp: carried.kind == Kind::Windows
+            && (carried.netvsp || (native && cfg!(target_arch = "x86_64") && !carried.virtio_net)),
         opencore,
         android_data,
         android_play: carried.android_play,
         throwaway: carried.throwaway,
         vmm_backend: if native { VmmBackend::Native } else { VmmBackend::Qemu },
-        ..Machine::new(&id, name.trim(), &in_folder(if native { RAW_DISK_FILE } else { DISK_FILE }), &vars)
+        disk_format: carried.disk_format,
+        ..Machine::new(&id, name.trim(), &in_folder(if raw { RAW_DISK_FILE } else { DISK_FILE }), &vars)
     };
     if carried.network_mode == Mode::Bridged {
         notes.push("It was on a bridge there, and is on NAT here. Its network settings can put it on a bridge of this PC's.".to_owned());
@@ -423,7 +427,7 @@ fn make(
     if let Some(missing) = wanted.iter().find(|path| !folder.join(path).is_file()) {
         return Err(Failure(format!("The export has no {}, which the machine needs.", missing.display())));
     }
-    if machine.vmm_backend != VmmBackend::Native {
+    if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
         step("Checking the disk");
         check_disk(&folder.join(DISK_FILE))?;
     }

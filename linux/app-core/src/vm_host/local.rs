@@ -522,6 +522,12 @@ impl LocalHost<'_> {
         if *self.said_before.get_or_init(|| said) != said {
             crate::stopped::saved(self.context, machine)?;
         }
+        if let Some(selected) = env_override
+            && let Some(problem) =
+                crate::native_limits::disk_problem_on(machine, selected == VmmBackend::Native)
+        {
+            return Err(Failure(problem));
+        }
         let backend = VmmBackend::resolve(machine.vmm_backend, env_override, native_binaries.is_some())?;
         // QEMU opens whatever a disk's header names, jailed or not, and it may have written the header. All of a
         // raw disk is the guest's, and what it begins with is no header.

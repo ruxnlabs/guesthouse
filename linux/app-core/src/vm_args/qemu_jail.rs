@@ -12,6 +12,7 @@ use super::forwarding_jail::DEVICES as CARD_NODES;
 use super::ubuntu::{FORWARDED_INPUT_SOCKET, FRAMES_SOCKET};
 use super::{Boot, QemuJail, VmPlan};
 use crate::disk_image::backing::{BackingFile, DISK_FORMAT, checked_chain};
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::network::{Mode, Protocol, bridge_helper};
 use guesthouse_jail::launch::{self, Launch, Passt, Tap, UnixSocket};
@@ -311,10 +312,18 @@ impl VmPlan {
         }
         if let Some(image) = self.image_in_line() {
             let first = self.throwaway.as_deref().unwrap_or(image);
-            backing_files.extend(checked_chain(Path::new(first), &self.backing_files)?);
+            if self.disk_format == DiskFormat::Raw {
+                crate::native_limits::check_raw(Path::new(first), &self.backing_files)?;
+            } else {
+                backing_files.extend(checked_chain(Path::new(first), &self.backing_files)?);
+            }
         }
         for extra in &self.extra_disks {
-            checked_chain(Path::new(&extra.path), &[])?;
+            if self.disk_format == DiskFormat::Raw {
+                crate::native_limits::check_raw(Path::new(&extra.path), &[])?;
+            } else {
+                checked_chain(Path::new(&extra.path), &[])?;
+            }
         }
         // A throwaway run's Android data disk is an overlay on the machine's own, which stands alone.
         if let Some(boot) = self.android_boot() {

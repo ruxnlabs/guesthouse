@@ -5,7 +5,7 @@
 //! Carried as they are, as only the guest or a program for this guest reads them:
 //! - `disk.qcow2`, and the OpenCore image the settings name: qcow2s that stand alone, checked
 //!   from their headers and by qemu-img.
-//! - `disk.raw.packed` and `snapshots/TAG.raw.packed`, for a machine of the native backend: raw disks
+//! - `disk.raw.packed` and `snapshots/TAG.raw.packed`, for a machine with a raw disk: raw disks
 //!   without their holes, written out again as `disk.raw` and `snapshots/TAG.raw`, and never read as
 //!   anything else.
 //! - `vars.fd`, `OVMF_CODE.fd` beside the OpenCore image, `snapshots/TAG.fd`: firmware, read by the
@@ -63,7 +63,7 @@
 //! - Whatever an install, a report or a log left: `answer.iso`, `boot/`, the rest of `seed/`,
 //!   `test-report/`, and the like.
 
-use crate::disk_image::format::RAW_DISK_FILE;
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::packed::PACKED_SUFFIX;
 use crate::display::DisplayState;
 use crate::failure::{Failure, Result};
@@ -72,7 +72,6 @@ use crate::gpu_identity::IdentityState;
 use crate::machine::Machine;
 use crate::settings::write_json;
 use crate::snapshots::raw::{DISK_SUFFIX, TAKEN};
-use crate::vmm_backend::VmmBackend;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -113,8 +112,8 @@ pub(super) enum Handling {
 }
 
 /// Whether these settings are of a machine with raw disks.
-pub(super) fn is_native(carried: &Machine) -> bool {
-    carried.vmm_backend == VmmBackend::Native
+pub(super) fn is_raw(carried: &Machine) -> bool {
+    DiskFormat::of_main(carried) == DiskFormat::Raw
         && carried.disk == RAW_DISK_FILE
         && !carried.macos()
         && !carried.android()
@@ -139,12 +138,12 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
     let name = path.to_string_lossy();
     let opencore = Path::new(&carried.opencore);
     let opencore_firmware = opencore.parent().map(|folder| folder.join(OPENCORE_FIRMWARE));
-    let native = is_native(carried);
-    if native && name.strip_suffix(PACKED_SUFFIX) == Some(RAW_DISK_FILE) {
+    let raw = is_raw(carried);
+    if raw && name.strip_suffix(PACKED_SUFFIX) == Some(RAW_DISK_FILE) {
         return Some(Handling::Packed);
     }
     let extra = |named: &str| !named.is_empty() && is_extra_image(carried, named);
-    if (name == crate::library::DISK_FILE && !native)
+    if (name == crate::library::DISK_FILE && !raw)
         || (extra(&carried.opencore) && (path == opencore || Some(path) == opencore_firmware.as_deref()))
         || (extra(&carried.android_data) && path == Path::new(&carried.android_data))
         || in_folder(path, "tpm").is_some()
@@ -157,7 +156,7 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
     if let Some(file) = in_folder(path, "snapshots") {
         let (tag, kind) = file.split_once('.')?;
         return match kind {
-            "raw.packed" if native && super::is_snapshot_tag(tag) => Some(Handling::Packed),
+            "raw.packed" if raw && super::is_snapshot_tag(tag) => Some(Handling::Packed),
             "fd" if super::is_snapshot_tag(tag) => Some(Handling::Settings),
             "json" if super::is_snapshot_tag(tag) => Some(Handling::Small),
             _ => None,
@@ -285,6 +284,12 @@ pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> 
                 said["name"].as_str().unwrap_or_default().chars().take(SNAPSHOT_NAME_LIMIT).collect();
             let name = if name.trim().is_empty() { "Snapshot".to_owned() } else { name };
             let mut kept = json!({ "name": name });
+            if let Some(backend) = said.get("backend") {
+                if !matches!(backend.as_str(), Some("native" | "qemu")) {
+                    return Err(Failure::new("A snapshot in the export names an unknown backend."));
+                }
+                kept["backend"] = backend.clone();
+            }
             for place in ["nvme", "virtio_disk", "virtio_net"] {
                 if let Some(on) = said[place].as_bool() {
                     kept[place] = on.into();

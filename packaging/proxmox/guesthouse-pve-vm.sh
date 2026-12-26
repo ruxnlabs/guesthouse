@@ -316,6 +316,7 @@ drop_iso_copy() {
 
 # Keep the ISO while Guesthouse still refers to it, including after a failed Windows installation.
 clean_copies() {
+    [ -z "$import_copy" ] || drop_copy "$import_copy"
     [ -z "$driver_copy" ] || drop_copy "$driver_copy"
     if [ -n "$iso_copy" ] && [ "$(machine_value iso)" != "$iso_copy" ]; then
         drop_iso_copy "$iso_copy"
@@ -357,7 +358,53 @@ do_stop_machine() {
     done
 }
 
+# Read the actual settings after installation. As in Guesthouse, old settings use the backend and
+# the filename. A raw guest can write a convincing qcow2 header including the name of a backing file.
+read_import_disk() {
+    source_disk=$(as_user python3 -I -c '
+import json, re, sys
+with open(sys.argv[1]) as source:
+    machine = json.load(source)
+disk = machine["disk"]
+if not re.fullmatch(r"(/[A-Za-z0-9_.+-]+)+", disk):
+    sys.exit("The disk path cannot be passed to qm.")
+fmt = machine.get("disk_format")
+if "disk_format" not in machine:
+    native = machine.get("vmm_backend") == "native"
+    fmt = "raw" if native and not disk.lower().endswith(".qcow2") else "qcow2"
+if fmt not in ("raw", "qcow2"):
+    sys.exit("Unknown disk format.")
+print(fmt, disk)
+' "$(file "$machine_dir/machine.json")") || return 1
+    disk_path=${source_disk#* }
+    disk_format=${source_disk%% *}
+}
+
+# qm detects the source format itself for import-from by path. Its format= selects only the
+# destination. Pass it only a qcow2, created as the machine owner with an explicit input driver
+# for raw, so qm never interprets the guest's first sectors as image metadata.
+prepare_import() {
+    image_tool=$(file /usr/bin/qemu-img)
+    import_path=$disk_path
+    case $disk_format in
+        qcow2)
+            as_user "$image_tool" info -f qcow2 "$(file "$disk_path")" >/dev/null || return 1 ;;
+        raw)
+            say "  Preparing a temporary qcow2 copy of the raw disk in $stage."
+            as_user mkdir -p -m 700 -- "$(file "$stage")" || return 1
+            copy=$(as_user mktemp --suffix=.qcow2 "$(file "$stage")/import-XXXXXXXX") || return 1
+            name_part=${copy##*/}
+            case $name_part in "" | *[!a-zA-Z0-9._-]*) return 1 ;; esac
+            import_copy=$stage/$name_part
+            printf '%s\n' "$import_copy" | grep -Eqx '(/[A-Za-z0-9_.+-]+)+' || return 1
+            as_user "$image_tool" convert -f raw -O qcow2 "$(file "$disk_path")" "$copy" || return 1
+            import_path=$import_copy ;;
+        *) return 1 ;;
+    esac
+}
+
 do_create() {
+    read_import_disk || return 1
     # A machine made in this run wasn't there for the plan.
     machine_mac=$(machine_value mac)
     printf '%s\n' "$machine_mac" | grep -Eqx '([0-9a-f]{2}:){5}[0-9a-f]{2}' && mac=$machine_mac
@@ -365,10 +412,11 @@ do_create() {
         say "  A QEMU of $user's has $disk_path open, so it isn't imported. guesthouse-vm stop $machine_id, as $user."
         return 1
     fi
+    prepare_import || return 1
     set -- create "$vmid" --name "$pve_name" --ostype win11 --machine q35 --bios ovmf --cpu host,flags=-nested-virt \
         --cores "$cores" --sockets 1 --memory "$((ram * 1024))" --balloon 0 --vga std,memory=8 --tablet 1 --localtime 0 \
         --efidisk0 "$storage:1,efitype=4m,pre-enrolled-keys=1" --tpmstate0 "$storage:1,version=v2.0" \
-        --sata0 "$storage:0,import-from=$disk_path,discard=on,ssd=1" --boot order=sata0 --onboot 0 \
+        --sata0 "$storage:0,import-from=$import_path,discard=on,ssd=1" --boot order=sata0 --onboot 0 \
         --description "$(vm_notes)"
     case $network in
         nat) set -- "$@" --args "$(net_words)" ;;
@@ -447,7 +495,7 @@ say_access() {
 vm_new() {
     name='' vmid='' user=guesthouse iso='' driver='' card='' cores=4 ram='' disk=64 storage=local-lvm network=nat
     iso_count=0 server_index='' server_args='' windows_title="Windows 11"
-    driver_option='' new_driver_option='' driver_copy='' iso_copy='' maker=''
+    driver_option='' new_driver_option='' driver_copy='' iso_copy='' import_copy='' maker=''
     rdp_port='' agent_port='' bridge=vmbr0 part='' dry_run='' yes='' pool_ok=''
     case ${1:-} in
         '' | -*) die "vm new takes the machine's name first." ;;
@@ -683,7 +731,7 @@ sys.exit(0 if server.get("index") == int(sys.argv[2]) else 1)
                     [ -z "$agent_port" ] || net="$net, and Guesthouse's agent at 127.0.0.1:$agent_port" ;;
                 bridge) net="a network card on $bridge, where Remote Desktop is shut until a rule in Windows lets it in" ;;
             esac
-            step create "qm create $vmid --name $pve_name: $windows_title, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
+            step create "qm create $vmid --name $pve_name: $windows_title, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported to $storage as sata0. A raw disk needs room for a temporary qcow2 copy in $stage. Its notes say it needs Guesthouse." \
                 "qm destroy $vmid --purge"
         fi
         [ -n "$vm_set_up" ] ||

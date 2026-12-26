@@ -771,7 +771,7 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
 }
 
 /// What earlier tasks were cut short at, before this one does anything to the machine.
-fn finish_all_cut_short(task: &mut Task) -> Result<()> {
+pub(crate) fn finish_all_cut_short(task: &mut Task) -> Result<()> {
     finish_cut_short(task)?;
     if let Some(note) = crate::old_disk::finish_cut_short(task.context, &mut task.machine)? {
         task.error = note;
@@ -849,9 +849,13 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         "go_back" => go_back(task, text),
         "delete_snapshot" => delete_snapshot(task, text),
         crate::export::EXPORT_TASK => crate::export::export(task, text),
-        backend_switch::SWITCH_TASK => {
+        backend_switch::SWITCH_TASK | backend_switch::COPY_TASK => {
             let to = VmmBackend::parse(text).ok_or_else(|| Failure::new("That is no backend."))?;
-            backend_switch::switch(task, to)
+            if task.action == backend_switch::COPY_TASK {
+                backend_switch::switch_keeping(task, to)
+            } else {
+                backend_switch::switch(task, to)
+            }
         }
         backend_switch::PUT_BACK_TASK => backend_switch::put_back(task, text),
         backend_switch::FORGET_TASK => backend_switch::forget_old(task, arguments),

@@ -1,8 +1,9 @@
 //! The host's drives a guest has beside its disk, on the controller's free ports.
 
 use super::arguments::words;
-use super::disk_node::{Cache, DiskOptions, disk_node};
+use super::disk_node::{Cache, DiskOptions, disk_node, raw_node};
 use super::{Boot, VmPlan};
+use crate::disk_image::format::DiskFormat;
 use crate::host_drives::FIRST_DRIVE_FD;
 use crate::machine::{Drive, ExtraDisk, Machine};
 use crate::text::qemu_value;
@@ -36,7 +37,7 @@ impl VmPlan {
         if supports_extra_drives(machine, boot) { machine.drives.clone() } else { Vec::new() }
     }
 
-    /// Extra virtual disks (`qcow2`), attached beside `drives` on the controller's free ports.
+    /// Extra virtual disks, attached beside `drives` on the controller's free ports.
     pub(super) fn extra_disks_for(machine: &Machine, boot: &Boot) -> Vec<ExtraDisk> {
         if supports_extra_drives(machine, boot) { machine.extra_disks.clone() } else { Vec::new() }
     }
@@ -55,7 +56,7 @@ impl VmPlan {
             Some(system) => self.drive_node(name, &system.start.drive, 0, &self.system_drive_note()),
             None => {
                 let how = DiskOptions { discard: true, cache: Some(self.disk_cache()) };
-                let image = disk_node(name, &self.disk, &self.disk_chain(), how);
+                let image = self.image_node(name, how);
                 vec!["-blockdev".to_owned(), image]
             }
         }
@@ -104,7 +105,10 @@ impl VmPlan {
             let number = at + 1;
             let node_name = format!("extra{number}");
             let port = first_port + self.drives.len() + at;
-            let node = disk_node(&node_name, &disk.path, &[], options);
+            let node = match self.disk_format {
+                DiskFormat::Raw => raw_node(&node_name, &disk.path),
+                DiskFormat::Qcow2 => disk_node(&node_name, &disk.path, &[], options),
+            };
             let device = format!("ide-hd,bus={controller}.{port},drive={node_name}");
             arguments.extend(words(&["-blockdev", &node, "-device", &device]));
         }

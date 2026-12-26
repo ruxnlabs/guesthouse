@@ -67,7 +67,7 @@ pub enum StorageMsg {
     /// The step that needs root for a drive to start from, or why there is none.
     StartAccess(String, Result<StorageAsk, String>),
     /// What a switch of the machine's backend takes, or why there can't be one.
-    SwitchPlanned(String, Result<String, String>),
+    SwitchPlanned(String, bool, Result<String, String>),
     /// What a copy costs, or why there can't be one.
     Planned(String, Result<String, String>),
     /// The export fits where it was asked to go, or why not.
@@ -189,7 +189,8 @@ pub fn act(app: &mut App, action: StorageAction) {
             app.areas.storage.asking = None;
             change(app, &id, "use disk image", use_image);
         }
-        StorageAction::AskSwitchBackend => backend::plan_switch(app, &machine),
+        StorageAction::AskSwitchBackend => backend::plan_switch(app, &machine, false),
+        StorageAction::AskCopyBackend => backend::plan_switch(app, &machine, true),
         StorageAction::LeaveVirtio => backend::leave_virtio(app, &machine),
         StorageAction::AskPutOldDiskBack => backend::ask_put_back(app, &machine),
         StorageAction::AskForgetOldDisk => backend::ask_forget(app, &machine),
@@ -464,7 +465,7 @@ pub fn chosen(app: &mut App, what: PathFor, paths: Vec<PathBuf>) {
 
 /// Whether the machine's extra disks are raw ones, as on the native backend.
 fn takes_raw(app: &App, id: &str) -> bool {
-    app.entry(id).is_some_and(|entry| DiskFormat::on(entry.machine.vmm_backend) == DiskFormat::Raw)
+    app.entry(id).is_some_and(|entry| DiskFormat::of_main(&entry.machine) == DiskFormat::Raw)
 }
 
 /// Whether the file's name ends in `.extension`, in any case.
@@ -503,7 +504,7 @@ pub fn took(app: &mut App, msg: StorageMsg) {
         StorageMsg::StartOffered(id, list) => start_drive::offered(app, &id, list),
         StorageMsg::StartsFromDrive(id, set) => start_drive::set(app, &id, set),
         StorageMsg::StartAccess(id, step) => start_drive::step(app, &id, step),
-        StorageMsg::SwitchPlanned(id, planned) => backend::planned(app, &id, planned),
+        StorageMsg::SwitchPlanned(id, keep, planned) => backend::planned(app, &id, keep, planned),
         StorageMsg::Planned(id, planned) => copies::planned(app, &id, planned),
         StorageMsg::ExportPlanned(id, path, planned) => copies::export_planned(app, &id, path, planned),
         StorageMsg::Imported(made) => copies::imported(app, made),

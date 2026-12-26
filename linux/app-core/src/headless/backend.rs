@@ -4,8 +4,9 @@
 use super::json_out::{Output, non_empty};
 use super::make::read_backend;
 use super::run_task_with;
-use crate::backend_switch::{FORGET_TASK, PUT_BACK_TASK, SWITCH_TASK};
+use crate::backend_switch::{COPY_TASK, FORGET_TASK, INCOMPLETE, PUT_BACK_TASK, SWITCH_TASK};
 use crate::context::Context;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::machine::{Machine, load};
 use crate::old_disk::{NONE_KEPT, Setup, going_to, old_disk};
@@ -40,7 +41,7 @@ fn run(
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     let said = run_task_with(context, machine, action, &words, true, out)?.unwrap_or_default().error;
     let after = load(context, &machine.id)?;
-    if !said.is_empty() && !did(&before, &after) {
+    if said.starts_with(INCOMPLETE) || (!said.is_empty() && !did(&before, &after)) {
         return Err(Failure(said));
     }
     if !said.is_empty() {
@@ -49,10 +50,32 @@ fn run(
     Ok((after, non_empty(&said).map(str::to_owned)))
 }
 
-pub(super) fn set(context: &Context, machine: &Machine, word: &str, out: &mut Output<'_>) -> Result<()> {
+pub(super) fn show(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
+    let mut plain = out.plain();
+    writeln!(plain, "{} ({})", machine.vmm_backend.as_str(), DiskFormat::of_main(machine).word())?;
+    if let Some(cost) = crate::snapshots::raw_cost(machine) {
+        writeln!(plain, "{cost}")?;
+    }
+    say_kept(machine, context, &mut plain)
+}
+
+pub(super) fn set(
+    context: &Context,
+    machine: &Machine,
+    word: &str,
+    keep_old: bool,
+    out: &mut Output<'_>,
+) -> Result<()> {
+    super::change::must_be_off(context, machine)?;
     let to = read_backend(SETTING, word)?;
-    let (after, note) =
-        run(context, machine, (SWITCH_TASK, &[to.as_str()]), |before, after| before != after, out)?;
+    let action = if keep_old { COPY_TASK } else { SWITCH_TASK };
+    let (after, note) = run(
+        context,
+        machine,
+        (action, &[to.as_str()]),
+        |before, after| before.vmm_backend != after.vmm_backend || before.disk != after.disk,
+        out,
+    )?;
     if after.vmm_backend != to {
         return Err(Failure(format!("{} was not switched. The log has more.", machine.name)));
     }
@@ -62,12 +85,16 @@ pub(super) fn set(context: &Context, machine: &Machine, word: &str, out: &mut Ou
             "name": machine.name,
             "setting": SETTING,
             "value": to.as_str(),
+            "keep_old": keep_old,
             "note": note,
             "old_disks": kept_disks(context, &after),
         }));
     }
     let mut plain = out.plain();
     writeln!(plain, "{} runs on {} from its next start.", machine.name, name_of(to))?;
+    if !keep_old {
+        writeln!(plain, "The same disks stay in use. No copy was made.")?;
+    }
     say_kept(&after, context, &mut plain)
 }
 

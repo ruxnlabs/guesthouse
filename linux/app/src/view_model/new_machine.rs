@@ -39,9 +39,8 @@ const CARD_NOTE: &str = "Windows is installed for this card's maker. It can move
 const QEMU_NOTE: &str = "QEMU has everything Guesthouse offers. The native backend is Guesthouse's own VMM, which is \
                          new and has run on few PCs.";
 const NATIVE_NOTE: &str = "Guesthouse's own VMM runs the machine. It is new and has run on few PCs.";
-const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and moves by itself at the end, which writes its disk \
-                                   again and takes a few minutes more. The disk from QEMU stays, so the machine can \
-                                   go back.";
+const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and then starts on the native backend using the \
+                                   same raw disk. Switching back keeps later changes.";
 const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {

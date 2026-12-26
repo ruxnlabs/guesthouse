@@ -143,7 +143,7 @@ impl VmPlan {
             "-device",
             "ide-hd,bus=sata.2,drive=opencore,bootindex=1",
             "-blockdev",
-            &disk_node("disk", &self.disk, &self.disk_chain(), DiskOptions::default()),
+            &self.image_node("disk", DiskOptions::default()),
             "-device",
             "ide-hd,bus=sata.3,drive=disk,rotation_rate=1",
         ]);

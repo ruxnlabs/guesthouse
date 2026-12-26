@@ -3,7 +3,7 @@
 //! whether or not it gets the GPU.
 
 use super::arguments::{RELATIVE_MOUSE, XHCI, words};
-use super::disk_node::{DiskOptions, disk_node};
+use super::disk_node::DiskOptions;
 use super::{Boot, UbuntuBoot, UbuntuInstall, VmPlan};
 use crate::linux::card::ForwardedCard;
 use crate::text::qemu_value;
@@ -72,7 +72,7 @@ impl VmPlan {
             "-append",
             INSTALL_COMMAND_LINE,
             "-blockdev",
-            &disk_node("system", &self.disk, &self.disk_chain(), DiskOptions::default()),
+            &self.image_node("system", DiskOptions::default()),
             "-device",
             "virtio-blk-pci,drive=system",
             "-drive",
@@ -173,7 +173,7 @@ impl VmPlan {
             "-object",
             &format!("memory-backend-memfd,id=ram0,size={},share=on", self.ram),
             "-blockdev",
-            &disk_node("system", &self.disk, &self.disk_chain(), DiskOptions::default()),
+            &self.image_node("system", DiskOptions::default()),
             "-device",
             "virtio-blk-pci,drive=system,bootindex=1",
             "-nic",

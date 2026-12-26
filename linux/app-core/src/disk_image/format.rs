@@ -2,22 +2,23 @@
 //! writes every byte of a raw disk, so it can make one begin as a qcow2 does that is built on any
 //! file of the user's, and a program left to guess would open that file.
 //!
-//! QEMU is only ever given qcow2 disks, and the native backend only raw ones. A machine on the native
-//! backend can still name a qcow2, as it does right after it was moved there. The backend starts from
-//! none named so, which means no guest has written that file's header, and it is read as what it is.
+//! An explicit format stays with the disk across a backend switch. Older settings have none:
+//! they still mean qcow2 for a .qcow2 name or a QEMU machine, and raw otherwise.
 //!
 //! `GUESTHOUSE_VMM_BACKEND` can send a start elsewhere all the same, for one program and not for the next.
-//! What a disk is, or is made as, outlasts that, so only the backend in the settings counts here.
+//! What a disk is, or is made as, outlasts that, so only the saved settings count here.
 
 use crate::disk_image::backing::DISK_FORMAT;
 use crate::machine::Machine;
 use crate::vmm_backend::VmmBackend;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// What a raw disk is called in its machine's folder.
 pub const RAW_DISK_FILE: &str = "disk.raw";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DiskFormat {
     Qcow2,
     Raw,
@@ -26,6 +27,9 @@ pub enum DiskFormat {
 impl DiskFormat {
     /// The format of `disk`, one of this machine's.
     pub fn of(machine: &Machine, disk: &str) -> Self {
+        if let Some(format) = machine.disk_format {
+            return format;
+        }
         let named_qcow2 =
             Path::new(disk).extension().is_some_and(|name| name.eq_ignore_ascii_case(DISK_FORMAT));
         if named_qcow2 { Self::Qcow2 } else { Self::on(machine.vmm_backend) }
@@ -36,7 +40,12 @@ impl DiskFormat {
         Self::of(machine, &machine.disk)
     }
 
-    /// The one a machine's disks are in on `backend`.
+    /// New extra disks follow the main disk on a machine that has switched without a copy.
+    pub(crate) fn for_new(machine: &Machine) -> Self {
+        machine.disk_format.unwrap_or_else(|| Self::on(machine.vmm_backend))
+    }
+
+    /// The default format of disks made for `backend`.
     pub fn on(backend: VmmBackend) -> Self {
         if backend == VmmBackend::Native { Self::Raw } else { Self::Qcow2 }
     }
@@ -82,6 +91,24 @@ mod tests {
             DiskFormat::Qcow2,
             "moved, and not converted yet"
         );
+    }
+
+    #[test]
+    fn old_settings_keep_their_meaning_until_a_switch_records_the_format() {
+        let json = r#"{"name":"old","disk":"/a.raw","vars":"","extra_disks":[{"path":"/b.raw"}]}"#;
+        let mut machine: Machine = serde_json::from_str(json).unwrap();
+        assert_eq!(DiskFormat::of_main(&machine), DiskFormat::Qcow2);
+        assert_eq!(DiskFormat::of(&machine, "/b.raw"), DiskFormat::Qcow2);
+        machine.disk_format = Some(DiskFormat::Raw);
+        let saved = serde_json::to_value(&machine).unwrap();
+        assert_eq!(saved["disk_format"], "raw");
+        assert!(saved["extra_disks"][0].get("format").is_none());
+        let read: Machine = serde_json::from_value(saved).unwrap();
+        assert_eq!(DiskFormat::of_main(&read), DiskFormat::Raw);
+        assert_eq!(DiskFormat::of(&read, "/b.raw"), DiskFormat::Raw);
+        let mut unknown = serde_json::to_value(&read).unwrap();
+        unknown["disk_format"] = "auto".into();
+        assert!(serde_json::from_value::<Machine>(unknown).is_err());
     }
 
     #[test]

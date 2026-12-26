@@ -70,13 +70,6 @@ fn changed(file: &Path) -> i64 {
     since.and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_micros() as i64)
 }
 
-/// The note beside a snapshot, with when it was taken.
-pub(super) fn dated(note: &str) -> String {
-    let mut note: Value = serde_json::from_str(note).unwrap_or_default();
-    note[TAKEN] = jiff::Timestamp::now().as_microsecond().into();
-    guesthouse_basics::json_text::compact(&note)
-}
-
 /// Keeps a copy of the held disk as the snapshot's, whose other files are all there. The snapshot counts
 /// from the moment this gives the copy its name.
 pub(super) fn keep(task: &Task, machine: &Machine, held: &HeldDisk, tag: &str) -> Result<()> {

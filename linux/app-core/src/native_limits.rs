@@ -56,7 +56,7 @@ pub fn direct_windows_install() -> bool {
     cfg!(target_arch = "x86_64") && std::env::var("GUESTHOUSE_VMM_WINDOWS_INSTALL").as_deref() == Ok("direct")
 }
 
-/// The default Windows install needs to start on QEMU before it can move.
+/// Don't save a choice the current environment would immediately override at install time.
 pub(crate) fn check_new(kind: Kind) -> Result<()> {
     if kind != Kind::Windows {
         return Ok(());
@@ -158,32 +158,49 @@ pub fn check_install(context: &Context, machine: &Machine) -> Result<()> {
     if runs_native(machine) { check_native(context, machine) } else { Ok(()) }
 }
 
-/// Why the machine can't start from its disks on the backend a start uses now. Its settings go with its
-/// disks, and `GUESTHOUSE_VMM_BACKEND` can say something else. QEMU would take a raw disk for a qcow2, by
-/// a header its guest can have written.
+/// An override must not move Windows onto the other backend's virtio device, even during
+/// a start that begins on NVMe.
 pub fn disk_problem(machine: &Machine) -> Option<String> {
+    disk_problem_on(machine, runs_native(machine))
+}
+
+pub(crate) fn disk_problem_on(machine: &Machine, native: bool) -> Option<String> {
+    if native != (machine.vmm_backend == VmmBackend::Native) {
+        return Some(format!(
+            "{VMM_BACKEND_ENV} selects a different backend from the machine's settings. Unset it and \
+             switch the machine while it is shut down."
+        ));
+    }
     let extra = machine.extra_disks.iter().map(|disk| disk.path.as_str());
-    let disks = || std::iter::once(machine.disk.as_str()).chain(extra).filter(|disk| !disk.is_empty());
-    let native = runs_native(machine);
-    let other = if native { DiskFormat::Qcow2 } else { DiskFormat::Raw };
-    let wrong = disks().find(|disk| DiskFormat::of(machine, disk) == other)?;
-    Some(if native {
-        format!(
-            "{wrong} is a qcow2 disk, and the native backend takes raw ones. guesthouse-vm set {} backend \
-             native writes it again as one, and keeps this one.",
-            machine.id
-        )
-    } else {
-        format!(
-            "{wrong} is a raw disk, and {VMM_BACKEND_ENV} sends this start to QEMU, which takes qcow2 ones. \
-             Start it without that."
-        )
-    })
+    let main = (!machine.starts_from_drive()).then_some(machine.disk.as_str());
+    for disk in main.into_iter().chain(extra).filter(|disk| !disk.is_empty()) {
+        if native && DiskFormat::of(machine, disk) == DiskFormat::Qcow2 {
+            return Some(format!(
+                "{disk} is a qcow2 disk, and the native backend takes raw ones. To keep this disk and \
+                 write a raw copy, run guesthouse-vm set {} backend native --keep-old.",
+                machine.id
+            ));
+        }
+    }
+    None
 }
 
 /// What the file of a disk made for this machine is called, after `disk` or `disk-2`.
 pub(crate) fn disk_ending(machine: &Machine) -> &'static str {
-    if DiskFormat::of(machine, "") == DiskFormat::Raw { ".raw" } else { ".qcow2" }
+    if DiskFormat::for_new(machine) == DiskFormat::Raw { ".raw" } else { ".qcow2" }
+}
+
+/// QEMU sees a raw disk as data, including its first sector. Never parse that sector for a
+/// backing name, even in a throwaway run or when checking what the jail may grant.
+pub(crate) fn check_raw(path: &Path, backing: &[crate::disk_image::backing::BackingFile]) -> Result<()> {
+    if !backing.is_empty() {
+        return Err(Failure(format!("A raw disk cannot have backing files: {}.", path.display())));
+    }
+    let found = std::fs::metadata(path).map_err(|why| Failure(format!("{}: {why}", path.display())))?;
+    if !found.is_file() || found.len() == 0 || !found.len().is_multiple_of(512) {
+        return Err(Failure(format!("{} is not a regular file of whole sectors.", path.display())));
+    }
+    Ok(())
 }
 
 /// Whether the file is one a raw disk can be: whole sectors, and not a qcow2 by its name or its start.
@@ -191,10 +208,7 @@ pub(crate) fn raw_problem(path: &Path) -> Option<String> {
     const SECTOR_BYTES: u64 = 512;
     let named_qcow2 = path.extension().is_some_and(|name| name.eq_ignore_ascii_case("qcow2"));
     if named_qcow2 || crate::disk_image::header::looks_like_qcow2(path) {
-        return Some(format!(
-            "{} is a qcow2 disk, and this machine's disks are raw, as it runs on the native backend.",
-            path.display()
-        ));
+        return Some(format!("{} is a qcow2 disk, and this machine's disks are raw.", path.display()));
     }
     let length = std::fs::metadata(path).map_or(0, |found| found.len());
     (length == 0 || !length.is_multiple_of(SECTOR_BYTES))
@@ -209,6 +223,17 @@ mod tests {
 
     fn native(disk: &str) -> Machine {
         Machine { vmm_backend: VmmBackend::Native, ..Machine::new("vm", "VM", disk, "/v") }
+    }
+
+    #[test]
+    fn an_override_cannot_move_a_machine_even_with_a_shared_disk_format() {
+        for virtio_disk in [true, false] {
+            let vm = Machine { disk_format: Some(DiskFormat::Raw), virtio_disk, ..native("/m/disk.raw") };
+            assert!(disk_problem_on(&vm, false).unwrap().contains(VMM_BACKEND_ENV));
+            let qemu = Machine { vmm_backend: VmmBackend::Qemu, ..vm };
+            assert!(disk_problem_on(&qemu, true).unwrap().contains(VMM_BACKEND_ENV));
+            assert_eq!(disk_problem_on(&qemu, false), None);
+        }
     }
 
     #[test]

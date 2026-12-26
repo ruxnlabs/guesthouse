@@ -116,6 +116,13 @@ fi
 exec "\$@"
 EOF
     printf '#!/bin/sh\necho "chown $*" >>"%s"\n' "$T/calls" >"$b/chown"
+    mkdir -p "$R/usr/bin"
+    cat >"$R/usr/bin/qemu-img" <<EOF
+#!/bin/sh
+echo "qemu-img \$*" >>"$T/calls"
+[ ! -f "$S/image-error" ]
+EOF
+    chmod +x "$R/usr/bin/qemu-img"
     chmod +x "$b"/* "$S/guesthouse-vm"
     cp "$S/guesthouse-vm" "$R/home/alice/.local/lib/guesthouse/0.10.0/guesthouse-vm"
 }
@@ -156,11 +163,14 @@ test_vm_new_finish_installs_and_makes_the_vm_on_nat() {
     [ -f "$R$staged_iso" ] || fail "the ISO's copy went before the install"
     ! compgen -G "$R/home/alice/guesthouse-pve/win-145/*.exe" >/dev/null || fail "the driver's copy stayed"
     : >"$T/calls"
-    run_vm win --vmid 145 --user alice --agent-port 18775 --finish --yes
+    echo keep >"$R/home/alice/other.qcow2"
+    import_copy=/home/alice/other.qcow2 run_vm win --vmid 145 --user alice --agent-port 18775 --finish --yes
     exit_was 0
+    [ -f "$R/home/alice/other.qcow2" ] || fail "a file not made for this import was removed"
     called "guesthouse-vm install win"
     called "guesthouse-vm stop win"
     called "--cores 4 --sockets 1 --memory 6144 --balloon 0"
+    called "qemu-img info -f qcow2"
     called "--sata0 local-lvm:0,import-from=/home/alice/.local/share/guesthouse/machines/win/disk.qcow2,discard=on,ssd=1"
     called "--onboot 0"
     called "--args -netdev user,id=ghnat,hostfwd=tcp:127.0.0.1:3389-:3389,hostfwd=tcp:127.0.0.1:18775-:8765 -device e1000e,netdev=ghnat,mac=52:54:00:12:34:56,bus=pcie.0,addr=0x7"
@@ -391,4 +401,36 @@ test_vm_new_stops_before_touching_two_machines_with_the_same_name() {
     [ "$status" -ne 0 ] || fail "two machines with the same name were accepted"
     said "Several Guesthouse machines have this name."
     [ ! -s "$T/calls" ] || fail "an ambiguous name ran a command: $(cat "$T/calls")"
+}
+
+test_vm_new_passes_only_a_known_qcow2_to_qm_even_when_the_guest_controls_the_raw_header() {
+    make_vm_stand_ins
+    mapfile -t args < <(vm_args)
+    run_vm "${args[@]}" --prepare --yes
+    exit_was 0
+    sed -i '/"disk":/a\  "disk_format": "raw",' "$machines/win/machine.json"
+    : >"$S/image-error"
+    run_vm win --vmid 145 --user alice --finish --yes
+    exit_was 1
+    called "qemu-img convert -f raw -O qcow2"
+    not_called "qm create"
+    ! compgen -G "$R/home/alice/guesthouse-pve/win-145/import-*.qcow2" >/dev/null || fail "partial copy left"
+    rm -f "$S/image-error"
+    run_vm win --vmid 145 --user alice --finish --yes
+    exit_was 0
+    called "import-from=/home/alice/guesthouse-pve/win-145/import-"
+    not_called "import-from=/home/alice/.local/share/guesthouse/machines/"
+    ! compgen -G "$R/home/alice/guesthouse-pve/win-145/import-*.qcow2" >/dev/null || fail "copy left"
+}
+
+test_vm_new_never_guesses_an_unknown_disk_format() {
+    make_vm_stand_ins
+    mapfile -t args < <(vm_args)
+    run_vm "${args[@]}" --prepare --yes
+    exit_was 0
+    sed -i '/"disk":/a\  "disk_format": "other",' "$machines/win/machine.json"
+    run_vm win --vmid 145 --user alice --finish --yes
+    exit_was 1
+    said "Unknown disk format"
+    not_called "qm create"
 }

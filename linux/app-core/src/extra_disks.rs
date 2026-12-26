@@ -1,5 +1,4 @@
-//! Extra virtual disks and mounting an ISO on machines that have an AHCI controller. A machine on QEMU has
-//! qcow2 disks, and one on the native backend raw ones.
+//! Extra virtual disks and mounting an ISO on machines that have an AHCI controller.
 //!
 //! Host drives and extra virtual disks share the free ports on the machine's SATA/AHCI controller
 //! (`MAX_DRIVES`). Snapshots and Throwaway apply to the main disk only.
@@ -126,7 +125,7 @@ pub fn add_virtual_disk(
     fs::create_dir_all(&dir)?;
     let path = next_disk_path(machine, &dir);
     let path_str = path.to_string_lossy().into_owned();
-    make_empty(&path, DiskFormat::of(machine, &path_str), u64::from(gib) * GIB)
+    make_empty(&path, DiskFormat::for_new(machine), u64::from(gib) * GIB)
         .map_err(|failure| Failure(format!("The virtual disk could not be made: {}", failure.0)))?;
     let added = ExtraDisk { path: path_str, made: true };
     machine.extra_disks.push(added.clone());
@@ -163,7 +162,7 @@ pub fn attach_virtual_disk(context: &Context, machine: &mut Machine, path: &str)
     {
         return Err(Failure(format!("{path} is in use by {}, which is running.", other.name)));
     }
-    if DiskFormat::on(machine.vmm_backend) == DiskFormat::Raw {
+    if DiskFormat::for_new(machine) == DiskFormat::Raw {
         if let Some(problem) = raw_problem(file) {
             return Err(Failure(problem));
         }
@@ -377,6 +376,28 @@ mod tests {
                 .success()
         );
         assert!(attach_virtual_disk(&context, &mut vm, child.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_machine_on_qemu_adds_and_attaches_raw_disks_after_a_direct_switch() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut vm = machine(&context, "win");
+        let qcow2 = add_virtual_disk(&context, &mut vm, 1, None).unwrap();
+        remove_virtual_disk(&context, &mut vm, &qcow2.path, false).unwrap();
+        vm.disk = scratch.write("boot.raw", [0; 512]).display().to_string();
+        vm.disk_format = Some(DiskFormat::Raw);
+        vm.vmm_backend = crate::vmm_backend::VmmBackend::Qemu;
+        vm.save(&context).unwrap();
+        let made = add_virtual_disk(&context, &mut vm, 1, None).unwrap();
+        assert!(made.path.ends_with("disk-2.raw"), "{}", made.path);
+        assert_eq!(fs::metadata(&made.path).unwrap().len(), GIB);
+        assert!(!looks_like_qcow2(Path::new(&made.path)));
+        let refused = attach_virtual_disk(&context, &mut vm, &qcow2.path).unwrap_err();
+        assert!(refused.0.contains("is a qcow2 disk"), "{refused}");
+        let other = scratch.write("other.raw", [1; 512]);
+        let attached = attach_virtual_disk(&context, &mut vm, other.to_str().unwrap()).unwrap();
+        assert_eq!(crate::machine::load(&context, "win").unwrap().extra_disks, [made, attached]);
     }
 
     #[test]

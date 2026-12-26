@@ -486,11 +486,42 @@ fn a_run_on_a_raw_disk_does_not_go_by_a_header_its_guest_forged() {
         .arg("1M")
         .status();
     assert!(made.unwrap().success());
+    fs::OpenOptions::new().write(true).open(&forged).unwrap().set_len(512 * 1024).unwrap();
     let machine =
         Machine { disk: forged.display().to_string(), vmm_backend: VmmBackend::Native, ..machine.clone() };
     ThrowawayRun::prepare(&context, &machine, VmmBackend::Native).unwrap();
-    let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..machine };
-    assert!(ThrowawayRun::prepare(&context, &on_qemu, VmmBackend::Qemu).is_err());
+    let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, disk_format: Some(DiskFormat::Raw), ..machine };
+    let run = ThrowawayRun::prepare(&context, &on_qemu, VmmBackend::Qemu).unwrap();
+    let overlay = by_descriptor(&run.files()[0]);
+    let info = crate::disk_image::disk_info(&overlay, DiskFormat::Qcow2).unwrap();
+    assert_eq!(info["backing-filename-format"], "raw");
+    assert_eq!(info["virtual-size"], fs::metadata(&on_qemu.disk).unwrap().len());
+}
+
+#[test]
+fn a_qemu_run_writes_only_the_overlay_above_its_read_only_raw_disk() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = Machine {
+        disk: scratch.write("base.raw", [17; 65536]).display().to_string(),
+        disk_format: Some(DiskFormat::Raw),
+        ..throwaway(&scratch, &context)
+    };
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    let overlay = by_descriptor(&run.files()[0]);
+    assert!(qemu_io(&overlay, "read -P 17 0 64k"));
+    assert!(qemu_io(&overlay, "write -P 34 0 64k"));
+    assert_eq!(fs::read(&machine.disk).unwrap(), vec![17; 65536]);
+    let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
+    let plan = run.applied_to(&plan).unwrap();
+    assert_eq!(plan.checked_backing_files().unwrap(), [PathBuf::from(&machine.disk)]);
+    assert_eq!(plan.disk_chain()[0].format, "raw");
+    let args = plan.qemu_arguments();
+    let image = args.windows(2).find(|words| words[0] == "-blockdev").unwrap();
+    let node: serde_json::Value = serde_json::from_str(&image[1]).unwrap();
+    assert_eq!(node["driver"], "qcow2");
+    assert_eq!(node["backing"]["driver"], "raw");
+    assert!(node["backing"].get("backing").is_none());
 }
 
 /// The app went in the middle of making a copy that was to go one to keep. Long after, it is a throwaway again.

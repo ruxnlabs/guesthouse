@@ -133,3 +133,46 @@ fn checked_backing_files_refuses_an_extra_disk_with_a_backing_file() {
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
     assert!(plan.checked_backing_files().is_err());
 }
+
+#[test]
+fn raw_images_are_locked_flat_nodes_even_during_setup_and_own_their_header() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let primary = scratch.write("a,driver=qcow2.img", [0; 512]);
+    let extra = scratch.write("b.raw", [0; 512]);
+    let machine = Machine {
+        disk_format: Some(DiskFormat::Raw),
+        extra_disks: vec![ExtraDisk::attached(extra.display().to_string())],
+        ..Machine::new("vm", "VM", &primary.display().to_string(), "/v")
+    };
+    for boot in [Boot::Gpu, Boot::Install { iso: "/iso".into(), answer: "/answer".into() }] {
+        let install = matches!(boot, Boot::Install { .. });
+        let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
+        let args = plan.qemu_arguments();
+        super::drive_rules::check(&args);
+        let nodes: Vec<Value> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-blockdev" && pair[1].starts_with('{'))
+            .map(|pair| serde_json::from_str(&pair[1]).unwrap())
+            .collect();
+        assert_eq!(nodes.len(), if install { 1 } else { 2 });
+        for node in nodes {
+            assert_eq!(node["driver"], "raw");
+            assert!(node.get("backing").is_none());
+            assert_eq!(node["file"]["driver"], "file");
+            assert_eq!(node["file"]["locking"], "on");
+            assert_eq!(node["cache"]["no-flush"], false);
+        }
+        let jail = plan.with_backing_files(jail()).unwrap();
+        let granted = plan.qemu_jail_plan(&jail);
+        assert!(granted.paths.contains(&(Grant::Write, primary.clone())));
+        assert_eq!(granted.paths.contains(&(Grant::Write, extra.clone())), !install);
+    }
+    let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
+    for path in [&primary, &extra] {
+        std::fs::write(path, b"QFI\xfb".repeat(128)).unwrap();
+        assert!(plan.checked_backing_files().unwrap().is_empty());
+        assert_eq!(crate::native_limits::disk_problem(&machine), None);
+        std::fs::write(path, [0; 512]).unwrap();
+    }
+}

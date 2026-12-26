@@ -5,7 +5,7 @@
 use super::{StorageMsg, ask, launch_with, take_ask};
 use crate::app::{App, Message};
 use guesthouse_app_core::backend_offer::{Kept, Standing, leave_virtio_disk, other, plan};
-use guesthouse_app_core::backend_switch::{FORGET_TASK, PUT_BACK_TASK, SWITCH_TASK};
+use guesthouse_app_core::backend_switch::{COPY_TASK, FORGET_TASK, PUT_BACK_TASK, SWITCH_TASK};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::areas::storage::StorageAsk;
@@ -22,34 +22,33 @@ pub fn files_text(kept: &Kept) -> String {
 }
 
 /// Works out what the switch takes first, as that is what the question says.
-pub(super) fn plan_switch(app: &mut App, machine: &Machine) {
+pub(super) fn plan_switch(app: &mut App, machine: &Machine, keep_old: bool) {
     let offer = app.areas.storage.reads.get(&machine.id).and_then(|read| read.backend.as_ref());
     if offer.is_none_or(|offer| offer.standing != Standing::Ready || offer.kept.is_some()) {
         return;
     }
     let native = other(machine) == VmmBackend::Native;
-    ask(app, &machine.id, StorageAsk::SwitchBackend { native, cost: None });
+    ask(app, &machine.id, StorageAsk::SwitchBackend { native, keep_old, cost: None });
     let machine = machine.clone();
     app.jobs.spawn(format!("plan switch {}", machine.id), move |context| {
-        let planned = plan(context, &machine).map_err(|failure| failure.0);
-        Message::Storage(StorageMsg::SwitchPlanned(machine.id, planned))
+        let planned = plan(context, &machine, keep_old).map_err(|failure| failure.0);
+        Message::Storage(StorageMsg::SwitchPlanned(machine.id, keep_old, planned))
     });
 }
 
-pub(super) fn planned(app: &mut App, id: &str, planned: Result<String, String>) {
+pub(super) fn planned(app: &mut App, id: &str, keep: bool, planned: Result<String, String>) {
+    // A reply to a cancelled question must not enable the other kind of switch.
+    let Some((about, StorageAsk::SwitchBackend { keep_old, cost, .. })) = app.areas.storage.asking.as_mut()
+    else {
+        return;
+    };
+    if about != id || keep != *keep_old {
+        return;
+    }
     match planned {
-        Ok(words) => {
-            if let Some((about, StorageAsk::SwitchBackend { cost, .. })) = app.areas.storage.asking.as_mut()
-                && about == id
-            {
-                *cost = Some(words);
-            }
-        }
+        Ok(words) => *cost = Some(words),
         Err(problem) => {
-            // Another question can be open by now, which this says nothing of.
-            if matches!(app.areas.storage.asking, Some((_, StorageAsk::SwitchBackend { .. }))) {
-                take_ask(app, id);
-            }
+            take_ask(app, id);
             app.problem(problem);
         }
     }
@@ -100,9 +99,9 @@ pub(super) fn ask_forget(app: &mut App, machine: &Machine) {
 /// The yes to one of the questions here.
 pub(super) fn confirm(app: &mut App, machine: &Machine, question: StorageAsk) {
     let (task, words) = match question {
-        StorageAsk::SwitchBackend { native, cost: Some(_) } => {
+        StorageAsk::SwitchBackend { native, keep_old, cost: Some(_) } => {
             let to = if native { VmmBackend::Native } else { VmmBackend::Qemu };
-            (SWITCH_TASK, vec![to.as_str().to_owned()])
+            (if keep_old { COPY_TASK } else { SWITCH_TASK }, vec![to.as_str().to_owned()])
         }
         StorageAsk::PutOldDiskBack { disk, .. } => (PUT_BACK_TASK, vec![disk]),
         StorageAsk::ForgetOldDisk { asked, .. } => (FORGET_TASK, asked.to_vec()),
