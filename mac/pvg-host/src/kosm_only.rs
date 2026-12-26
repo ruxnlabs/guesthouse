@@ -18,7 +18,9 @@ use crate::export::{self, Shown, early};
 use crate::guest_memory::GuestMemory;
 use crate::guest_ram::{self, HostMem, Shared};
 use crate::keep;
-use crate::process::{Exporter, Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
+use crate::process::{
+    Exporter, HdrMode, Options, bind_private, modes, modes_asked, modes_text, save_pixels, send,
+};
 use crate::sandbox;
 use crate::vdec_import::{self, VdecImporter};
 use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
@@ -47,6 +49,10 @@ struct Greeted {
     feed: keep::Feed,
 }
 
+unsafe extern "C" {
+    fn pvg_host_display_supports_hdr() -> bool;
+}
+
 /// Waits for QEMU, takes the guest's memory from it and says that Kosmodrom alone is served. With
 /// `--resume` the keeper hands over what a process before this one was given (`keep`), and QEMU
 /// hears nothing.
@@ -55,6 +61,7 @@ fn greet(
     taker: Taker,
     to_show: Sender<Shown>,
     interrupts: &Arc<AtomicU64>,
+    hdr_enabled: bool,
 ) -> io::Result<Greeted> {
     let (from_qemu, shared, doorbell, hostmem, later, feed) = match &options.resume {
         Some(keeper) => {
@@ -127,6 +134,7 @@ fn greet(
             let _ = send(&raising, Answer::Interrupt(transport::VECTOR));
         }),
         Some(to_show),
+        hdr_enabled,
     );
     kosm.doorbell(doorbell);
     if let Some((file, bytes)) = hostmem {
@@ -325,8 +333,15 @@ pub fn run(options: &Options) -> io::Result<()> {
     };
     let (to_export, exported) = mpsc::channel();
     let interrupts = Arc::new(AtomicU64::new(0));
+    let hdr_enabled = match options.hdr {
+        HdrMode::On => true,
+        HdrMode::Off => false,
+        // Probe NSScreen HDR/EDR capability strictly before entering the Seatbelt sandbox.
+        HdrMode::Auto => unsafe { pvg_host_display_supports_hdr() },
+    };
+    eprintln!("pvg-host: hdr={:?} (enabled={hdr_enabled})", options.hdr);
     let Greeted { mut from_qemu, to_qemu, memory, kosm, later, mut feed } =
-        greet(options, taker.clone(), to_export.clone(), &interrupts)?;
+        greet(options, taker.clone(), to_export.clone(), &interrupts, hdr_enabled)?;
     let control_listener = match &options.control {
         Some(path) => Some(bind_private(path)?),
         None => None,
@@ -460,7 +475,7 @@ mod clock_tests {
             let offset = page.word64(408).unwrap().load(Ordering::Acquire);
             (seq, offset)
         };
-        let mut kosm = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None);
+        let mut kosm = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None, true);
         let (helper, mut peer) = UnixStream::pair().unwrap();
         let helper = Mutex::new(helper);
         peer.set_nonblocking(true).unwrap();

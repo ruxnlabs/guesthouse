@@ -275,6 +275,9 @@ struct Settings {
     /// Require hypervisor confinement (`guesthouse-vmm`).
     #[serde(default)]
     require_confinement: bool,
+    /// Per-VM HDR override (`None` follows Mac display, `Some(true)` forces on, `Some(false)` forces off).
+    #[serde(default)]
+    hdr: Option<bool>,
 }
 
 impl Settings {
@@ -395,6 +398,9 @@ pub struct Machine {
     /// Whether this machine requires hypervisor confinement.
     #[serde(default)]
     pub require_confinement: bool,
+    /// Per-VM HDR override (`None` follows Mac display, `Some(true)` forces on, `Some(false)` forces off).
+    #[serde(default)]
+    pub hdr: Option<bool>,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -598,6 +604,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         allow_mcp_exec: settings.allow_mcp_exec,
         vmm: settings.vmm,
         require_confinement: settings.require_confinement,
+        hdr: settings.hdr,
         launch,
     })
 }
@@ -661,6 +668,9 @@ pub fn set_require_confinement(machines: &Path, id: &str, on: bool) -> Result<()
         Ok(())
     })
 }
+
+mod display_settings;
+pub use display_settings::set_hdr;
 
 mod linux_switches;
 pub use linux_switches::{
@@ -925,6 +935,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         tpm_socket: settings.tpm.then(|| run_dir.join(crate::security::TPM_SOCKET)),
         secure_boot: settings.secure_boot,
         vmm: settings.vmm,
+        hdr: settings.hdr,
         run_dir,
     })
 }

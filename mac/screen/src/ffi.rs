@@ -185,6 +185,7 @@ unsafe extern "C" {
         ctx: *mut c_void,
     );
     pub fn gh_screen_app_terminate();
+    pub fn gh_screen_apply_identity(vm_name: *const c_char, machine_kind: *const c_char);
 
     pub fn gh_screen_ui_create(
         title: *const c_char,
@@ -193,6 +194,7 @@ unsafe extern "C" {
         cb: GHScreenCallbacks,
         hidden: bool,
     ) -> GHScreenUIPtr;
+    pub fn gh_screen_ui_set_machine_id(ui: GHScreenUIPtr, machine_id: *const c_char);
     pub fn gh_screen_ui_destroy(ui: GHScreenUIPtr);
     pub fn gh_screen_ui_set_media_state(
         ui: GHScreenUIPtr,
@@ -271,6 +273,7 @@ unsafe extern "C" {
     pub fn gh_screen_presenter_set_metalfx(ui: GHScreenUIPtr, enabled: bool);
     pub fn gh_screen_presenter_metalfx_active(ui: GHScreenUIPtr) -> bool;
     pub fn gh_screen_metalfx_supported() -> bool;
+    pub fn gh_screen_presenter_set_vsync(ui: GHScreenUIPtr, enabled: bool);
     pub fn gh_screen_presenter_set_cursor_glyph(
         ui: GHScreenUIPtr,
         width: u32,

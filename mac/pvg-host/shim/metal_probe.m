@@ -318,3 +318,32 @@ pvg_metal_sandbox_probe(const char *cache_dir, char *out_info, size_t out_info_l
       return true;
    }
 }
+
+// Queries whether any online macOS display currently advertises extended dynamic range (EDR/HDR).
+// Uses `dlopen` + KVC so `guesthouse-pvg-host` does not statically link AppKit; must be called
+// strictly before entering the Seatbelt sandbox.
+bool
+pvg_host_display_supports_hdr(void)
+{
+   @autoreleasepool {
+      dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+      Class screenClass = NSClassFromString(@"NSScreen");
+      if (!screenClass)
+         return false;
+      id screens = [screenClass valueForKey:@"screens"];
+      if (![screens isKindOfClass:[NSArray class]])
+         return false;
+      for (id screen in (NSArray *)screens) {
+         @try {
+            id pot = [screen valueForKey:@"maximumPotentialExtendedDynamicRangeColorComponentValue"];
+            if ([pot respondsToSelector:@selector(doubleValue)]) {
+               double v = [pot doubleValue];
+               if (isfinite(v) && v > 1.01)
+                  return true;
+            }
+         } @catch (__unused NSException *ex) {
+         }
+      }
+      return false;
+   }
+}

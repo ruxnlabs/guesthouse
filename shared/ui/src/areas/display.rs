@@ -20,6 +20,8 @@ pub struct DisplayArea {
     pub display_rows: Vec<DisplayRow>,
     /// The Viewer card on the Display tab: the overlay, the bar, fullscreen, matching the window.
     pub viewer: Option<CardVm<DisplayRow>>,
+    /// The Input card on the Display tab: keyboard remapping, scrolling direction and speed (Mac).
+    pub input: Option<CardVm<DisplayRow>>,
     /// The GPU card on the Overview tab: the Windows card, Ubuntu's or a Linux guest's GPU and its AMD
     /// card, macOS's and Android's card.
     pub gpu: Option<CardVm<DisplayRow>>,
@@ -157,6 +159,8 @@ pub enum DisplaySwitch {
     MetalFxUpscaling,
     /// Adaptive ProMotion VRR frame pacing in the Mac Metal viewer.
     AdaptivePacing,
+    /// Sync Metal frame presentation to the Mac display refresh (VSync).
+    Vsync,
 }
 
 /// The Display area's rows of chips.
@@ -173,6 +177,8 @@ pub enum DisplayChoice {
     FullscreenMonitor,
     /// Viewer scroll speed multiplier preset (Mac).
     ScrollSpeed,
+    /// Per-VM HDR scanout policy (Mac: System / On / Off).
+    HdrMode,
 }
 
 /// What the area's controls ask of the host, as `UiAction::Display`.

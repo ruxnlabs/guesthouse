@@ -374,6 +374,18 @@ static id<MTLRenderPipelineState> make_pipeline(
     return active;
 }
 
+- (void)setVsyncEnabled:(BOOL)enabled {
+    void (^apply)(void) = ^{
+        if (_metalLayer && _metalLayer.displaySyncEnabled != enabled) {
+            _metalLayer.displaySyncEnabled = enabled;
+            void (^notify)(void) = self.onDisplayStateChanged;
+            if (notify) notify();
+        }
+    };
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
 - (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t *)pixels bytes:(size_t)len {
     size_t need = (size_t)w * (size_t)h * 4u;
     // 256 from the guest, and an outline.
@@ -729,6 +741,11 @@ int gh_screen_test_missing_event(void) {
                              hostTime:0 onCompleted:NULL onPresented:NULL cbCtx:NULL];
         return !ok && missing ? 0 : -1;
     }
+}
+
+void gh_screen_presenter_set_vsync(GHScreenUI *ui, bool enabled) {
+    if (!ui || !ui->presenter) return;
+    [ui->presenter setVsyncEnabled:enabled];
 }
 
 int gh_screen_test_vrr_pacing(void) {

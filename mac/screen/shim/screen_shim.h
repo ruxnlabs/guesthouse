@@ -62,8 +62,10 @@ typedef struct GHScreenUI GHScreenUI;
 
 void gh_screen_app_run(double quit_after_secs, void (*on_ready)(void *), void *ctx);
 void gh_screen_app_terminate(void);
+void gh_screen_apply_identity(const char *vm_name, const char *machine_kind);
 
 GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb, bool hidden);
+void gh_screen_ui_set_machine_id(GHScreenUI *ui, const char *machine_id);
 void gh_screen_ui_destroy(GHScreenUI *ui);
 void gh_screen_ui_set_media_state(GHScreenUI *ui, bool camera, bool enabled, bool pending, const char *notice);
 void gh_screen_ui_set_volume(GHScreenUI *ui, int level, bool muted, const char *notice);
@@ -130,6 +132,7 @@ void gh_screen_presenter_set_metal_cursor(GHScreenUI *ui, bool enabled);
 void gh_screen_presenter_set_metalfx(GHScreenUI *ui, bool enabled);
 bool gh_screen_presenter_metalfx_active(GHScreenUI *ui);
 bool gh_screen_metalfx_supported(void);
+void gh_screen_presenter_set_vsync(GHScreenUI *ui, bool enabled);
 void gh_screen_presenter_set_cursor_glyph(
     GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
     const uint8_t *bgra, size_t len);

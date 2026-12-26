@@ -37,6 +37,7 @@ bool gh_mac_metal_gpu_info(char *name_buf, int name_cap, uint64_t *budget_out, u
 
 /* Display & desktop helpers */
 char *gh_mac_screen_names(void);
+bool gh_mac_display_supports_hdr(void);
 void gh_mac_show_in_finder(const char *path);
 bool gh_mac_move_to_trash(const char *path);
 void gh_mac_open_url(const char *url);

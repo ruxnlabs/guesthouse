@@ -661,7 +661,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
     if (msg[@"begin"]) {
         readBackingPercent();
         watchVisibility();
-        originalIcon = NSApp.applicationIconImage;
+        originalIcon = GHScreenDefaultIcon() ?: NSApp.applicationIconImage;
         windows = [NSMutableDictionary dictionary];
         covered = [NSMutableDictionary dictionary];
         coveredPids = [NSMutableDictionary dictionary];

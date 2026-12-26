@@ -50,6 +50,7 @@ unsafe extern "C" {
         alloc_out: *mut u64,
     ) -> bool;
     fn gh_mac_screen_names() -> *mut c_char;
+    fn gh_mac_display_supports_hdr() -> bool;
 
     fn gh_mac_show_in_finder(path: *const c_char);
     fn gh_mac_move_to_trash(path: *const c_char) -> bool;
@@ -292,6 +293,10 @@ impl Shell for NativeShell {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    fn display_supports_hdr(&self) -> bool {
+        unsafe { gh_mac_display_supports_hdr() }
+    }
+
     fn show_in_finder(&self, path: &str) {
         if let Some(p) = cstr(path) {
             unsafe { gh_mac_show_in_finder(p.as_ptr()) };
@@ -442,6 +447,7 @@ pub struct MockShell {
     pub menu_items: Mutex<Option<(bool, Vec<MenuBarItem>)>>,
     pub activations: Mutex<usize>,
     pub hides: Mutex<usize>,
+    pub hdr_supported: Mutex<bool>,
 }
 
 impl MockShell {
@@ -522,6 +528,9 @@ impl Shell for MockShell {
     }
     fn screen_names(&self) -> Vec<String> {
         vec!["Built-in Retina Display".into()]
+    }
+    fn display_supports_hdr(&self) -> bool {
+        *self.hdr_supported.lock().unwrap()
     }
     fn show_in_finder(&self, path: &str) {
         self.revealed.lock().unwrap().push(path.into());

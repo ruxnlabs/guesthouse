@@ -213,13 +213,16 @@ static NSMenuItem *addShortcutItem(NSMenu *menu, NSString *title, NSString *keyE
     return item;
 }
 
-NSMenu *GHAppsBuildMainMenu(void) {
+NSMenu *GHAppsBuildMainMenuForTitle(NSString *appName) {
     if (!menuTarget) menuTarget = [[GHAppMenu alloc] init];
     NSMenu *mainMenu = [[NSMenu alloc] init];
+    NSString *title = appName.length > 0 ? appName : @"Guesthouse";
 
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
-    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Guesthouse Screen"];
-    NSMenuItem *hide = [appMenu addItemWithTitle:@"Hide Guesthouse Screen" action:@selector(hide:) keyEquivalent:@"h"];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:title];
+    NSMenuItem *hide = [appMenu addItemWithTitle:[NSString stringWithFormat:@"Hide %@", title]
+                                          action:@selector(hide:)
+                                   keyEquivalent:@"h"];
     hide.target = NSApp;
     NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
     hideOthers.target = NSApp;
@@ -227,7 +230,9 @@ NSMenu *GHAppsBuildMainMenu(void) {
     NSMenuItem *showAll = [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
     showAll.target = NSApp;
     [appMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *quit = [appMenu addItemWithTitle:@"Quit Guesthouse Screen" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *quit = [appMenu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", title]
+                                          action:@selector(terminate:)
+                                   keyEquivalent:@"q"];
     quit.target = NSApp;
     appItem.submenu = appMenu;
     [mainMenu addItem:appItem];
@@ -306,6 +311,10 @@ NSMenu *GHAppsBuildMainMenu(void) {
     [mainMenu addItem:winItem];
 
     return mainMenu;
+}
+
+NSMenu *GHAppsBuildMainMenu(void) {
+    return GHAppsBuildMainMenuForTitle(nil);
 }
 
 // Do not leave a hidden viewer with no way to sign in or recover if the

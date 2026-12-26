@@ -48,6 +48,7 @@ fn launch() -> Launch {
         tpm_socket: None,
         secure_boot: false,
         vmm: crate::vmm::VmmPreference::Auto,
+        hdr: None,
     }
 }
 
@@ -68,7 +69,13 @@ fn the_graphics_process_gets_its_sockets_frame_name_and_modes() {
             "1024x768@60,640x480@60"
         ]
     );
-    assert!(!host_args(&launch).iter().any(|arg| arg == "--window" || arg == "--kosm-only"));
+    assert!(
+        !host_args(&launch).iter().any(|arg| arg == "--window" || arg == "--kosm-only" || arg == "--hdr")
+    );
+    launch.hdr = Some(true);
+    assert!(host_args(&launch).ends_with(&["--hdr".into(), "on".into()]));
+    launch.hdr = Some(false);
+    assert!(host_args(&launch).ends_with(&["--hdr".into(), "off".into()]));
 }
 
 #[test]

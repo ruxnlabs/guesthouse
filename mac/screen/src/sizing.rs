@@ -73,6 +73,7 @@ impl ScreenPrefs {
     pub const SHORTCUTS_ON_FOCUS_KEY: &str = "shortcutsOnFocus";
     pub const METALFX_KEY: &str = "viewerMetalFX";
     pub const ADAPTIVE_PACING_KEY: &str = "viewerAdaptivePacing";
+    pub const VSYNC_KEY: &str = "viewerVsync";
     pub const INPUT_CMD_SENDS_CTRL_KEY: &str = guesthouse_core::input_settings::INPUT_CMD_SENDS_CTRL_KEY;
     pub const INPUT_RIGHT_CMD_ALTGR_KEY: &str = guesthouse_core::input_settings::INPUT_RIGHT_CMD_ALTGR_KEY;
     pub const INPUT_PC_KEYBOARD_KEY: &str = guesthouse_core::input_settings::INPUT_PC_KEYBOARD_KEY;
@@ -202,5 +203,6 @@ mod tests {
         assert_eq!(ScreenPrefs::fixed_resolution_key("m1"), "screenFixedResolution.m1");
         assert_eq!(ScreenPrefs::fixed_refresh_hz_key("m1"), "screenFixedRefreshHz.m1");
         assert_eq!(ScreenPrefs::METALFX_KEY, "viewerMetalFX");
+        assert_eq!(ScreenPrefs::VSYNC_KEY, "viewerVsync");
     }
 }

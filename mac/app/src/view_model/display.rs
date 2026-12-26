@@ -149,7 +149,51 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
             }));
         }
     }
-    area.display_rows = drv_rows;
+    let host_hdr = app.shell.display_supports_hdr();
+    let hdr_chosen = match m.hdr {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    let mut hdr_sub = match m.hdr {
+        None if host_hdr => "Following Mac display (HDR active)".to_string(),
+        None => "Following Mac display (SDR)".to_string(),
+        Some(true) => "Always advertise HDR10 to the guest".to_string(),
+        Some(false) => "Force SDR scanout".to_string(),
+    };
+    if entry.is_running() {
+        hdr_sub.push_str(" · Takes effect at next start.");
+    }
+
+    let mut screen_rows = vec![
+        switch_row(
+            DisplaySwitch::MatchWindow,
+            "Match Window Size",
+            "Resize guest resolution as you drag the viewer window",
+            "When off, guest uses the fixed resolution above.",
+            sp.follows_window,
+            true,
+        ),
+        switch_row(
+            DisplaySwitch::SharpRetina,
+            "Sharp Retina Scaling",
+            "Render at native 2x Retina pixels (200% DPI)",
+            "Standard (1x) uses less GPU memory if needed.",
+            sp.sharp,
+            true,
+        ),
+        DisplayRow::Choice(ChoiceVm {
+            key: DisplayChoice::HdrMode,
+            title: "HDR".into(),
+            subtitle: hdr_sub,
+            info: "Per-machine HDR10 / EDR passthrough. System follows whether your Mac display currently has HDR enabled. Changes apply at the next start.".into(),
+            labels: ["System", "On", "Off"].into_iter().map(str::to_string).collect(),
+            chosen: hdr_chosen,
+            can_edit: true,
+        }),
+    ];
+    screen_rows.extend(drv_rows);
+    area.display_rows = screen_rows;
 
     let mut monitors = vec!["Automatic (Window Screen)".to_string()];
     monitors.extend(app.shell.screen_names());
@@ -160,22 +204,6 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
         note: "Shared live with the standalone Metal screen window.".into(),
         rows: vec![
             switch_row(
-                DisplaySwitch::MatchWindow,
-                "Match Window Size",
-                "Resize guest resolution as you drag the viewer window",
-                "When off, guest uses the fixed resolution above.",
-                sp.follows_window,
-                true,
-            ),
-            switch_row(
-                DisplaySwitch::SharpRetina,
-                "Sharp Retina Scaling",
-                "Render at native 2x Retina pixels (200% DPI)",
-                "Standard (1x) uses less GPU memory if needed.",
-                sp.sharp,
-                true,
-            ),
-            switch_row(
                 DisplaySwitch::Fullscreen,
                 "Open Fullscreen",
                 "Start this machine's screen in macOS Fullscreen",
@@ -183,14 +211,15 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
                 sp.opens_fullscreen,
                 true,
             ),
-            switch_row(
-                DisplaySwitch::Overlay,
-                "Show Screen Statistics",
-                "Display FPS, resolution, and transport status in viewer",
-                "",
-                app.prefs.show_screen_statistics,
-                true,
-            ),
+            DisplayRow::Choice(ChoiceVm {
+                key: DisplayChoice::FullscreenMonitor,
+                title: "Fullscreen Display".into(),
+                subtitle: "Which Mac monitor fullscreen windows open on".into(),
+                info: String::new(),
+                labels: monitors,
+                chosen: mon_idx,
+                can_edit: true,
+            }),
             switch_row(
                 DisplaySwitch::MetalFxUpscaling,
                 "MetalFX Spatial Upscaling",
@@ -207,15 +236,29 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
                 app.prefs.viewer_adaptive_pacing,
                 true,
             ),
-            DisplayRow::Choice(ChoiceVm {
-                key: DisplayChoice::FullscreenMonitor,
-                title: "Fullscreen Display".into(),
-                subtitle: "Which Mac monitor fullscreen windows open on".into(),
-                info: String::new(),
-                labels: monitors,
-                chosen: mon_idx,
-                can_edit: true,
-            }),
+            switch_row(
+                DisplaySwitch::Vsync,
+                "VSync",
+                "Sync Metal frame presentation to the Mac display refresh",
+                "Eliminates tearing at the cost of up to one frame of latency. Turn off for lowest latency in games. Takes effect immediately.",
+                app.prefs.viewer_vsync,
+                true,
+            ),
+            switch_row(
+                DisplaySwitch::Overlay,
+                "Show Screen Statistics",
+                "Display FPS, resolution, and transport status in viewer",
+                "",
+                app.prefs.show_screen_statistics,
+                true,
+            ),
+        ],
+    });
+
+    area.input = Some(CardVm {
+        title: "Input".into(),
+        note: "Shared live with the standalone screen window.".into(),
+        rows: vec![
             switch_row(
                 DisplaySwitch::CmdSendsCtrl,
                 "Command Sends Control",

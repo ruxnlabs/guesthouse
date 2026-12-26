@@ -75,7 +75,7 @@ mod wire;
 
 pub use picture::{ModeText, read_modes};
 #[cfg(target_os = "macos")]
-pub use process::Options;
+pub use process::{HdrMode, Options};
 
 /// The display's modes when the arguments name none.
 #[cfg(target_os = "macos")]
@@ -83,7 +83,7 @@ pub const DEFAULT_MODES: &str = "1920x1080@60,1280x800@60,1024x768@60,640x480@60
 /// What the program says to arguments it can't take, after `pvg-host: `: what the Mac app
 /// expects, byte for byte, as the app and the daemon's checks read it.
 #[cfg(target_os = "macos")]
-pub const USAGE: &str = "usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH]";
+pub const USAGE: &str = "usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH] [--hdr auto|on|off]";
 
 /// Reads the program's arguments, its name left out. A mistake is what the program says before
 /// it ends.
@@ -93,6 +93,7 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<Options, S
     let (mut socket, mut control, mut name) = (None, None, "Guesthouse".to_owned());
     let (mut frames, mut resume) = (None, None);
     let mut modes = picture::read_modes(DEFAULT_MODES)?;
+    let mut hdr = HdrMode::Auto;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("{argument} wants a value\n{USAGE}"));
         match argument.as_str() {
@@ -102,13 +103,21 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<Options, S
             "--modes" => modes = picture::read_modes(&value()?)?,
             "--frames" => frames = Some(value()?),
             "--resume" => resume = Some(value()?.into()),
+            "--hdr" => {
+                hdr = match value()?.trim().to_ascii_lowercase().as_str() {
+                    "auto" => HdrMode::Auto,
+                    "on" | "1" | "true" => HdrMode::On,
+                    "off" | "0" | "false" => HdrMode::Off,
+                    _ => return Err(USAGE.to_owned()),
+                };
+            }
             _ => return Err(USAGE.to_owned()),
         }
     }
     let (Some(socket), Some(_)) = (socket, &frames) else {
         return Err(USAGE.to_owned());
     };
-    Ok(Options { socket, control, name, modes, frames, resume })
+    Ok(Options { socket, control, name, modes, frames, resume, hdr })
 }
 
 /// Serves one guest until QEMU goes. The process's lines go to standard error, as the program's.
@@ -121,4 +130,28 @@ pub fn serve(options: Options) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub fn keep(path: &std::path::Path) -> Result<(), String> {
     keep::run(path).map_err(|error| error.to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Options, String> {
+        let mut args = vec!["--socket", "s.sock", "--frames", "f"];
+        args.extend_from_slice(extra);
+        options(args.into_iter().map(str::to_owned))
+    }
+
+    #[test]
+    fn hdr_option_parses_auto_on_off_and_rejects_invalid() {
+        assert_eq!(parse(&[]).unwrap().hdr, HdrMode::Auto);
+        assert_eq!(parse(&["--hdr", "auto"]).unwrap().hdr, HdrMode::Auto);
+        assert_eq!(parse(&["--hdr", "on"]).unwrap().hdr, HdrMode::On);
+        assert_eq!(parse(&["--hdr", "1"]).unwrap().hdr, HdrMode::On);
+        assert_eq!(parse(&["--hdr", "TRUE"]).unwrap().hdr, HdrMode::On);
+        assert_eq!(parse(&["--hdr", "off"]).unwrap().hdr, HdrMode::Off);
+        assert_eq!(parse(&["--hdr", "0"]).unwrap().hdr, HdrMode::Off);
+        assert_eq!(parse(&["--hdr", "false"]).unwrap().hdr, HdrMode::Off);
+        assert_eq!(parse(&["--hdr", "maybe"]).err().as_deref(), Some(USAGE));
+    }
 }

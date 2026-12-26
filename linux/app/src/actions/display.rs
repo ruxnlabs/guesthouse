@@ -272,6 +272,7 @@ fn toggle(app: &mut App, machine: &Machine, switch: DisplaySwitch) {
         }
         DisplaySwitch::SharpRetina
         | DisplaySwitch::AdaptivePacing
+        | DisplaySwitch::Vsync
         | DisplaySwitch::CmdSendsCtrl
         | DisplaySwitch::RightCmdAltGr
         | DisplaySwitch::PcKeyboard
@@ -317,7 +318,7 @@ fn choose(app: &mut App, machine: &Machine, choice: DisplayChoice, n: usize) {
             };
             plain(app, id, "android card", move |machine| machine.android_gpu = pci);
         }
-        DisplayChoice::FullscreenMonitor | DisplayChoice::ScrollSpeed => {}
+        DisplayChoice::FullscreenMonitor | DisplayChoice::ScrollSpeed | DisplayChoice::HdrMode => {}
     }
 }
 

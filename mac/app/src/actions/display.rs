@@ -65,7 +65,7 @@ pub fn act(app: &mut App, action: DisplayAction) {
             }
         }
         DisplayAction::Toggle(sw) => toggle(app, &id, sw),
-        DisplayAction::Choose(choice, idx) => choose(app, choice, idx),
+        DisplayAction::Choose(choice, idx) => choose(app, &id, choice, idx),
         DisplayAction::InstallDriver | DisplayAction::UpdateWindowsTools => {
             let Some(info) = app.driver_cache.get(&id) else { return };
             let tools = action == DisplayAction::UpdateWindowsTools;
@@ -169,6 +169,11 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
         app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
         return;
     }
+    if sw == DisplaySwitch::Vsync {
+        app.prefs.viewer_vsync = !app.prefs.viewer_vsync;
+        app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+        return;
+    }
     let mut sp = Prefs::machine_screen(app.shell.as_ref(), app.custom_support_dir, id);
     match sw {
         DisplaySwitch::MatchWindow => sp.follows_window = !sp.follows_window,
@@ -179,7 +184,7 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
     Prefs::set_machine_screen(app.shell.as_ref(), app.custom_support_dir, id, &sp);
 }
 
-fn choose(app: &mut App, choice: DisplayChoice, idx: usize) {
+fn choose(app: &mut App, id: &str, choice: DisplayChoice, idx: usize) {
     match choice {
         DisplayChoice::FullscreenMonitor => {
             let mut names = vec![String::new()];
@@ -193,6 +198,24 @@ fn choose(app: &mut App, choice: DisplayChoice, idx: usize) {
             if let Some(&pct) = guesthouse_core::input_settings::SCROLL_SPEED_PRESETS.get(idx) {
                 app.prefs.input_scroll_speed_pct = pct;
                 app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            }
+        }
+        DisplayChoice::HdrMode => {
+            let hdr = match idx {
+                0 => None,
+                1 => Some(true),
+                2 => Some(false),
+                _ => return,
+            };
+            let running = app.current().is_some_and(crate::app::MachineEntry::is_running);
+            match store::set_hdr(&app.machines_dir(), id, hdr) {
+                Ok(()) => {
+                    app.reload_machines();
+                    if running {
+                        app.set_toast("HDR change will take effect at next start", false);
+                    }
+                }
+                Err(err) => app.set_toast(err, true),
             }
         }
         _ => {}

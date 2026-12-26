@@ -470,6 +470,7 @@ mod tests {
             allow_mcp_exec: false,
             vmm: Default::default(),
             require_confinement: false,
+            hdr: None,
             launch: None,
         }];
 

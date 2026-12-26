@@ -86,6 +86,9 @@ pub trait Shell: Send + Sync {
 
     fn metal_gpu_info(&self) -> Option<MetalGpuInfo>;
     fn screen_names(&self) -> Vec<String>;
+    fn display_supports_hdr(&self) -> bool {
+        false
+    }
 
     fn show_in_finder(&self, path: &str);
     fn move_to_trash(&self, path: &str) -> bool;

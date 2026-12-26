@@ -206,6 +206,25 @@ char *gh_mac_screen_names(void) {
     return dup_cstr(json ?: @"[]");
 }
 
+bool gh_mac_display_supports_hdr(void) {
+    __block bool supported = false;
+    void (^check)(void) = ^{
+        for (NSScreen *s in NSScreen.screens) {
+            CGFloat pot = s.maximumPotentialExtendedDynamicRangeColorComponentValue;
+            if (isfinite(pot) && pot > 1.01) {
+                supported = true;
+                break;
+            }
+        }
+    };
+    if (NSThread.isMainThread) {
+        check();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), check);
+    }
+    return supported;
+}
+
 void gh_mac_show_in_finder(const char *path) {
     if (!path) return;
     NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];

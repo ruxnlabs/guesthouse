@@ -5,7 +5,7 @@
 
 use std::process::Command;
 
-const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH]\n";
+const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH] [--hdr auto|on|off]\n";
 
 fn run(arguments: &[&str]) -> (Option<i32>, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_guesthouse-pvg-host"))

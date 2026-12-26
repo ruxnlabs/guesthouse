@@ -5,7 +5,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.ruxn.guesthouse.screen</string>
 	<key>CFBundleName</key>
-	<string>guesthouse-screen</string>
+	<string>Guesthouse</string>
+	<key>CFBundleDisplayName</key>
+	<string>Guesthouse</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>NSMicrophoneUsageDescription</key>
