@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 pub(crate) struct MockVmmServer {
     pub(crate) path: PathBuf,
@@ -18,6 +19,10 @@ pub(crate) struct MockVmmServer {
     pub(crate) drop_replies: Arc<AtomicUsize>,
     pub(crate) disk_full: Arc<AtomicBool>,
     pub(crate) failed_flush: Arc<AtomicBool>,
+    /// How many milliseconds each status takes.
+    pub(crate) late: Arc<AtomicUsize>,
+    /// If not 0, hangs up on this many requests from the next cont on, which it does all the same.
+    pub(crate) lose_cont_reply: Arc<AtomicUsize>,
     pub(crate) fail_stop: Arc<AtomicBool>,
     /// Holds the guest at a stop and hangs up without saying so.
     pub(crate) lose_stop_reply: Arc<AtomicBool>,
@@ -44,6 +49,8 @@ impl MockVmmServer {
         let full = disk_full.clone();
         let failed_flush = Arc::new(AtomicBool::new(false));
         let failed = failed_flush.clone();
+        let (late, lose_cont_reply) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (late_t, lose_cont_reply_t) = (late.clone(), lose_cont_reply.clone());
         let fail_stop = Arc::new(AtomicBool::new(false));
         let (lose_stop_reply, ending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (lose_stop_reply_t, ending_t) = (lose_stop_reply.clone(), ending.clone());
@@ -86,6 +93,9 @@ impl MockVmmServer {
                     {
                         break;
                     }
+                    if req["op"] == "status" {
+                        thread::sleep(Duration::from_millis(late_t.load(Ordering::SeqCst) as u64));
+                    }
                     let reply = match req["op"].as_str() {
                         Some("status") if full.load(Ordering::SeqCst) => json!({
                             "ok": true, "paused": true, "running": false, "online_vcpus": 4, "total_vcpus": 4,
@@ -122,6 +132,10 @@ impl MockVmmServer {
                         Some("cont") => {
                             full.store(false, Ordering::SeqCst);
                             paused_t.store(false, Ordering::SeqCst);
+                            if let Some(more) = lose_cont_reply_t.swap(0, Ordering::SeqCst).checked_sub(1) {
+                                drop_replies_t.store(more, Ordering::SeqCst);
+                                break;
+                            }
                             json!({"ok": true})
                         }
                         Some("powerdown" | "reset") => json!({"ok": true}),
@@ -206,6 +220,8 @@ impl MockVmmServer {
             drop_replies,
             disk_full,
             failed_flush,
+            late,
+            lose_cont_reply,
             fail_stop,
             lose_stop_reply,
             ending,

@@ -14,7 +14,7 @@ use crate::monitor::{Command, Monitor};
 use crate::parking::Parking;
 use crate::parking::stand_in::{RecordingDaemon, fake_daemon};
 use crate::processes::stand_in::fake_process;
-use crate::tasks::{State, status};
+use crate::tasks::{State, Status, status};
 use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_daemon::park;
@@ -770,32 +770,25 @@ fn a_failed_pause_lets_no_other_vm_go_than_the_one_it_held() {
     assert_eq!(fs::read_to_string(&qemu.note).unwrap(), "another VM's");
 }
 
+/// This process as the machine's own VMM, which waits for room on the host's disk.
+fn out_of_room(context: &Context, vm: &Machine) -> crate::vmm_control::stand_in::MockVmmServer {
+    context.make_run_folder(None).unwrap();
+    let dir = context.run_folder(None);
+    let socket = dir.join(crate::vmm_control::VMM_CONTROL_SOCKET);
+    let vmm = crate::vmm_control::stand_in::MockVmmServer::start(socket);
+    let run = ["guesthouse-vmm", "--run-dir", dir.to_str().unwrap(), "--disk", &vm.disk];
+    fake_process(context, std::process::id(), &[&run[..], &["--on-disk-full", "pause"]].concat(), &[], "");
+    vmm.disk_full.store(true, std::sync::atomic::Ordering::SeqCst);
+    vmm
+}
+
 #[test]
 fn disk_full_is_shown_without_a_note_and_waking_or_automatic_resume_cannot_clear_it() {
-    use crate::vmm_control::{VMM_CONTROL_SOCKET, stand_in::MockVmmServer};
     use std::sync::atomic::Ordering;
     let scratch = Scratch::new();
     let context = plain_task_context(&scratch);
     let vm = plain(&context);
-    context.make_run_folder(None).unwrap();
-    let dir = context.run_folder(None);
-    let vmm = MockVmmServer::start(dir.join(VMM_CONTROL_SOCKET));
-    fake_process(
-        &context,
-        std::process::id(),
-        &[
-            "guesthouse-vmm",
-            "--run-dir",
-            dir.to_str().unwrap(),
-            "--disk",
-            &vm.disk,
-            "--on-disk-full",
-            "pause",
-        ],
-        &[],
-        "",
-    );
-    vmm.disk_full.store(true, Ordering::SeqCst);
+    let vmm = out_of_room(&context, &vm);
     let host = RecordingHost::default();
     let install = Task::new(&context, &host, "install", vm.clone());
     install.step("Installing");
@@ -825,4 +818,101 @@ fn disk_full_is_shown_without_a_note_and_waking_or_automatic_resume_cannot_clear
     assert!(resumed.error.contains("start it again"), "{}", resumed.error);
     assert!(!pause::on_purpose(&context, &vm, None));
     before_shutdown(&mut Task::new(&context, &host, "stop", vm.clone())).unwrap();
+}
+
+#[test]
+fn a_machine_out_of_room_goes_on_under_the_task_that_has_it() {
+    use std::sync::atomic::Ordering;
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    let vm = plain(&context);
+    let vmm = out_of_room(&context, &vm);
+    let host = RecordingHost::default();
+    for (action, state) in
+        [("install", State::Installing), ("start", State::Starting), ("stop", State::Stopping)]
+    {
+        vmm.disk_full.store(true, Ordering::SeqCst);
+        let task = Task::new(&context, &host, action, vm.clone());
+        task.step("At work");
+        let found = status(&context, &vm);
+        assert_eq!((found.state, found.busy, found.holds_write), (state, true, true));
+        assert!(pause::go_on_from_full_disk(&context, &vm, &found).unwrap());
+        assert_eq!(vmm.recorded().last(), Some(&json!({"op": "cont"})));
+        let found = status(&context, &vm);
+        assert_eq!((found.state, found.busy, found.holds_write), (state, true, false));
+        assert_eq!(found.step, "At work", "the task is left alone");
+        // One that waits for nothing isn't told to go on.
+        let asked = vmm.recorded().len();
+        assert!(!pause::go_on_from_full_disk(&context, &vm, &found).unwrap());
+        assert_eq!(vmm.recorded()[asked..], [json!({"op": "status"})]);
+        task.finish();
+    }
+}
+
+#[test]
+fn only_the_vm_that_was_seen_waiting_goes_on_and_a_lost_answer_is_asked_after() {
+    use std::sync::atomic::Ordering;
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    let vm = plain(&context);
+    let vmm = out_of_room(&context, &vm);
+    let host = RecordingHost::default();
+    let task = Task::new(&context, &host, "start", vm.clone());
+    task.step("At work");
+    let seen = status(&context, &vm);
+    let conts = || vmm.recorded().iter().filter(|asked| asked["op"] == "cont").count();
+    // The machine was started anew since, in this slot or in another.
+    let earlier = seen.qemu.map(|vm| crate::process_stat::Seen { started: vm.started + 1, ..vm });
+    for gone in [Status { qemu: earlier, ..seen.clone() }, Status { slot: Some(1), ..seen.clone() }] {
+        assert!(!pause::go_on_from_full_disk(&context, &vm, &gone).unwrap());
+    }
+    assert_eq!(conts(), 0);
+
+    vmm.lose_cont_reply.store(1, Ordering::SeqCst);
+    assert!(pause::go_on_from_full_disk(&context, &vm, &seen).unwrap(), "it runs, whatever was heard");
+    vmm.disk_full.store(true, Ordering::SeqCst);
+    vmm.lose_cont_reply.store(2, Ordering::SeqCst);
+    let why = pause::go_on_from_full_disk(&context, &vm, &seen).unwrap_err().0;
+    assert!(why.contains("did not answer") && !why.contains("still paused"), "{why}");
+    assert_eq!(conts(), 2, "nor is it asked twice");
+}
+
+/// In a process of its own, as this one is the VMM a stop would end.
+#[test]
+fn a_machine_that_runs_out_of_room_as_it_shuts_down_is_not_turned_off() {
+    const SELF: &str = "GUESTHOUSE_TEST_IS_THE_VMM";
+    if std::env::var_os(SELF).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(SELF, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{}: {said}", run.status);
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    context.clock = Arc::new(crate::clock::stand_in::Ticking::default());
+    let vm = plain(&context);
+    let vmm = out_of_room(&context, &vm);
+    // Longer than a look at the machine waits.
+    vmm.late.store(650, std::sync::atomic::Ordering::SeqCst);
+    let host = crate::vm_host::LocalHost::new(&context);
+    let why = crate::vm_host::VmHost::stop(&host, &vm, 100).unwrap_err().0;
+    assert!(why.contains(&vm.disk) && why.contains("Free space on the host"), "{why}");
+    assert!(why.contains("Turning it off now loses the write"), "{why}");
+    let mut task = Task::new(&context, &host, "start", vm.clone());
+    crate::actions::turn_off_after_failed_start(&mut task);
+    assert!(vmm.recorded().iter().all(|asked| asked["op"] != "quit" && asked["op"] != "cont"));
+    vmm.late.store(0, std::sync::atomic::Ordering::SeqCst);
+    // Its task ends with that, and the row says it once.
+    let mut stop = Task::new(&context, &host, "stop", vm.clone());
+    stop.error = why;
+    stop.failed = true;
+    stop.finish();
+    let found = status(&context, &vm);
+    assert_eq!((found.state, found.busy, found.failed), (State::Paused, false, true));
+    assert_eq!(found.error.matches("The host is out of space").count(), 1, "{}", found.error);
+    assert!(found.error.contains("shut it down"), "{}", found.error);
 }

@@ -10,6 +10,7 @@ use std::fs;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
+const PAUSE_ON_FULL_DISK: &str = "GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK";
 /// Where the VMM finds a throwaway run's file, as QEMU finds its overlay.
 const SCRATCH_FD: RawFd = THROWAWAY_FDS[0];
 
@@ -145,6 +146,13 @@ fn controller(plan: &VmPlan) -> &'static str {
     }
 }
 
+/// A machine waits for room on the host's disk, so its guest gets no error for a write there is none for. An
+/// install gets it, as its task waits only so long for the guest. `0` and `1` in the environment choose for both.
+fn when_full(installs: bool, chosen: Option<&str>) -> Option<(&'static str, String)> {
+    let waits = chosen == Some("1") || (chosen != Some("0") && !installs);
+    waits.then(|| ("--on-disk-full", "pause".to_owned()))
+}
+
 /// Every disk the guest gets, in the order it sees them, as `guesthouse-vmm`'s flags. `others` are images
 /// of the app's own, with their serials and whether they are only read.
 pub(super) fn disk_arguments(
@@ -154,10 +162,10 @@ pub(super) fn disk_arguments(
     others: &[(PathBuf, &'static str, bool)],
 ) -> Vec<(&'static str, String)> {
     let controller = controller(plan);
+    // An install cut short starts over on a new disk, and has no other.
+    let installs = matches!(plan.boot, Boot::Install { .. } | Boot::UbuntuInstall(_));
     let mut words = Vec::new();
-    if std::env::var("GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK").as_deref() == Ok("1") {
-        words.push(("--on-disk-full", "pause".to_owned()));
-    }
+    words.extend(when_full(installs, std::env::var(PAUSE_ON_FULL_DISK).ok().as_deref()));
     let own_disk = plan.throwaway.as_deref().unwrap_or(&plan.disk);
     if nbd {
         // Keep the controller and let the existing --disk-serial policy name the disks by order.
@@ -188,8 +196,6 @@ pub(super) fn disk_arguments(
     // The host's drives come after everything the guest had before, so none of that changes its place.
     let drives = plan.drives.iter().enumerate().map(|(at, drive)| host_drive_spec(at, drive, controller));
     words.extend(drives.map(|spec| ("--disk-spec", spec)));
-    // An install cut short starts over on a new disk, and has no other.
-    let installs = matches!(plan.boot, Boot::Install { .. } | Boot::UbuntuInstall(_));
     // OVMF creates two NVMe I/O queue pairs before the guest OS can negotiate its own count.
     let minimum = if controller == "nvme" { 2 } else { 1 };
     words.extend([
@@ -256,8 +262,41 @@ mod tests {
             assert!(args.contains(&("--disk-flush", "barrier".to_owned())));
             assert_eq!(
                 args.contains(&("--on-disk-full", "pause".to_owned())),
-                std::env::var("GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK").as_deref() == Ok("1")
+                std::env::var(PAUSE_ON_FULL_DISK).as_deref() != Ok("0")
             );
+        }
+    }
+
+    #[test]
+    fn a_machine_waits_for_room_on_a_full_host_disk_unless_that_is_turned_off() {
+        let waits = |installs, chosen| when_full(installs, chosen).is_some();
+        for chosen in [None, Some("1"), Some("")] {
+            assert!(waits(false, chosen), "{chosen:?}");
+        }
+        assert!(!waits(false, Some("0")) && waits(true, Some("1")) && !waits(true, Some("0")));
+
+        // Of the starts themselves, as they are without the variable.
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine =
+            Machine { kind: Kind::Windows, ..Machine::new("m", "M", "/vm/disk.raw", "/vm/vars.fd") };
+        let file = |name: &str| scratch.path(name);
+        let (iso, seed, kernel, initrd) = (file("iso"), file("seed"), file("kernel"), file("initrd"));
+        let ubuntu = crate::vm_args::UbuntuInstall { iso: "/iso".into(), seed, kernel, initrd };
+        for (boot, expected) in [
+            (Boot::Install { iso: "/iso".into(), answer: iso }, false),
+            (Boot::UbuntuInstall(ubuntu), false),
+            (Boot::Gpu, true),
+            (Boot::Plain { iso: "/iso".into() }, true),
+        ] {
+            let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
+            let args = disk_arguments(&plan, false, false, &[]);
+            let expected = match std::env::var(PAUSE_ON_FULL_DISK).as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => expected,
+            };
+            assert_eq!(args.iter().any(|(flag, _)| *flag == "--on-disk-full"), expected, "{:?}", plan.boot);
         }
     }
 

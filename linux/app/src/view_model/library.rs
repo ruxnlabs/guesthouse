@@ -45,8 +45,9 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     } else {
         let entry = |label: &str, ask, enabled| PowerEntryVm { label: label.into(), ask, enabled };
         let mut menu = Vec::new();
-        if paused {
-            menu.push(entry("Continue", PowerAsk::Continue, !status.busy));
+        if paused || status.waits_under_a_task() {
+            // One that waits for room on the host's disk goes on under the task that has it.
+            menu.push(entry("Continue", PowerAsk::Continue, !status.busy || status.waits_under_a_task()));
         } else if status.state == State::Running {
             menu.push(entry("Pause", PowerAsk::Pause, running_idle));
         }

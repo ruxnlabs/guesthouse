@@ -88,6 +88,13 @@ pub(super) fn go_on(
     reconcile_machine(context, machine);
     let name = &machine.name;
     let before = status(context, machine);
+    if before.waits_under_a_task() && !automatic {
+        if crate::pause::go_on_from_full_disk(context, machine, &before)? {
+            return Ok(writeln!(out, "{name} goes on, and so does what was under way.")?);
+        }
+        let why = "no longer waits for room on the host's disk, so nothing was done";
+        return Err(Failure(format!("{name} {why}. status shows where it stands.")));
+    }
     match before.state {
         State::Running => {
             if out.is_json() {

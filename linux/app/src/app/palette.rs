@@ -53,8 +53,9 @@ impl App {
             };
             all.push(action("start", "Start", state == State::Off && !busy && !self.vm_running));
             all.push(action("stop", "Shut Down", matches!(state, State::Running | State::Paused) && !busy));
-            if state == State::Paused {
-                all.push(action("continue", "Continue", !busy));
+            let waits = entry.status.waits_under_a_task();
+            if state == State::Paused || waits {
+                all.push(action("continue", "Continue", !busy || waits));
             } else {
                 all.push(action("pause", "Pause", state == State::Running && !busy));
             }

@@ -10,6 +10,7 @@ use crate::machine::Kind;
 use crate::pause;
 use crate::process_stat::Seen;
 use crate::processes::still_running;
+use crate::vm_control::disk_full::before_off;
 use crate::vm_control::{Stop, VmmControl, vm_in_slot};
 use guesthouse_daemon::park::Op;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,14 +135,9 @@ fn continue_vm(task: &mut Task, automatic: bool) -> Result<()> {
     take(task, steps(task, &CONTINUE, &CONTINUE_PARKED), automatic)
 }
 
-fn held_write(task: &Task) -> Option<Failure> {
-    crate::vm_control::disk_full::message(task.context, &task.machine, None, None)
-        .map(|why| Failure(format!("{why} Once it is running again, shut it down.")))
-}
-
 /// A machine paused on purpose goes on before it is asked to shut down, so its guest hears it.
 pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
-    if let Some(why) = held_write(task) {
+    if let Some(why) = before_off(task.context, &task.machine) {
         return Err(why);
     }
     if !pause::noted(task.context, &task.machine, None) || task.pid().is_none() {
@@ -149,7 +145,7 @@ pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
     }
     task.step("Continuing the machine, so it can shut down");
     take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED), true)
-        .map_err(|_| held_write(task).unwrap_or_else(|| Failure::new(NOT_SHUT_DOWN)))
+        .map_err(|_| before_off(task.context, &task.machine).unwrap_or_else(|| Failure::new(NOT_SHUT_DOWN)))
 }
 
 fn take(task: &mut Task, steps: &[Step], automatic: bool) -> Result<()> {

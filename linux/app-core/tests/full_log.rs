@@ -32,24 +32,30 @@ fn a_machine_is_turned_off_with_the_log_on_a_full_disk() {
         .spawn()
         .unwrap();
     let full = || Stdio::from(OpenOptions::new().write(true).open("/dev/full").unwrap());
-    let turned_off = Command::new(env!("CARGO_BIN_EXE_guesthouse-task"))
-        .args(["force", "lab"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &home)
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("GUESTHOUSE_STORE", root.join("store"))
-        .env("GUESTHOUSE_SHARED_MEMORY", folder("shm"))
-        .env("QEMU", &qemu)
-        .stdin(Stdio::null())
-        .stdout(full())
-        .stderr(full())
-        .status()
-        .unwrap();
+    let task = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_guesthouse-task"))
+            .args([action, "lab"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("GUESTHOUSE_STORE", root.join("store"))
+            .env("GUESTHOUSE_SHARED_MEMORY", folder("shm"))
+            .env("QEMU", &qemu)
+            .stdin(Stdio::null())
+            .stdout(full())
+            .stderr(full())
+            .status()
+            .unwrap()
+    };
+    let turned_off = task("force");
     let ended = vm.try_wait().unwrap();
     let _ = vm.kill();
     let _ = vm.wait();
+    // One that fails says so by its status, with nowhere to say why.
+    let refused = task("no-such-action");
     fs::remove_dir_all(&root).unwrap();
     assert!(ended.is_some(), "the machine still runs: {turned_off}");
     assert!(turned_off.success(), "{turned_off}");
+    assert_eq!(refused.code(), Some(1));
 }

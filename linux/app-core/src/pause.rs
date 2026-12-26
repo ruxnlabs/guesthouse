@@ -19,7 +19,7 @@
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::machine::Machine;
-use crate::tasks::{State, is_paused};
+use crate::tasks::{State, Status, is_paused};
 use guesthouse_daemon::slot::Slot;
 use std::fs;
 use std::path::PathBuf;
@@ -48,6 +48,13 @@ fn note_file(context: &Context, slot: Option<Slot>) -> PathBuf {
 pub fn on_purpose(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
     noted(context, machine, slot)
         || crate::vm_control::disk_full::message(context, machine, slot, None).is_some()
+}
+
+/// Lets a machine go on that was `seen` waiting for room on the host's disk under a task, such as its install,
+/// start or stop, which goes on with it ([`Status::waits_under_a_task`]). Says whether that VM still waited.
+pub fn go_on_from_full_disk(context: &Context, machine: &Machine, seen: &Status) -> crate::Result<bool> {
+    let (Some(slot), Some(vm)) = (seen.slot, seen.qemu) else { return Ok(false) };
+    crate::vm_control::disk_full::go_on(context, machine, crate::slots::number(slot), vm)
 }
 
 pub(crate) fn noted(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {

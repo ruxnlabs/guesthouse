@@ -271,6 +271,14 @@ impl App {
                 self.launch_on(id, PAUSE_TASK);
             }
             PowerAsk::Continue if state == State::Paused && !busy => self.launch_on(id, CONTINUE_TASK),
+            PowerAsk::Continue if entry.status.waits_under_a_task() => {
+                let (machine, seen) = (entry.machine.clone(), entry.status.clone());
+                self.jobs.spawn(format!("go on {id}"), move |context| {
+                    let done = guesthouse_app_core::pause::go_on_from_full_disk(context, &machine, &seen);
+                    Message::Done(done.map(drop).map_err(|failure| failure.0))
+                });
+                self.look_soon();
+            }
             PowerAsk::ForceRestart if matches!(state, State::Running | State::Starting) => {
                 self.launch_on(id, "force_restart");
             }

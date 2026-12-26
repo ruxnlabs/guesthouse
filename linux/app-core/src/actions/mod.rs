@@ -675,7 +675,10 @@ fn start_again_in_new_vm(task: &mut Task, new_identity: bool, moving: &str) -> R
 /// that, so what goes wrong here is logged and the first reason stays.
 fn turn_off_after_failed_start(task: &mut Task) {
     task.step("Turning off the VM");
-    if task.host.stop(&task.machine, FAILED_START_STOP_SECONDS).is_ok() {
+    // One that waits for room on the host's disk stays, as cutting its power would lose what it wrote.
+    if task.host.stop(&task.machine, FAILED_START_STOP_SECONDS).is_ok()
+        || crate::vm_control::disk_full::before_off(task.context, &task.machine).is_some()
+    {
         return;
     }
     if let Err(failure) = force(task, None) {

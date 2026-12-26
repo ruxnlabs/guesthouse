@@ -420,6 +420,36 @@ fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_conti
 }
 
 #[test]
+fn a_machine_out_of_room_can_be_continued_whatever_is_under_way() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+    let go_on = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Continue)));
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.palette = Some(Default::default());
+    // Under another task, such as a pause, it waits for that one.
+    let states =
+        [(State::Installing, true), (State::Starting, true), (State::Stopping, true), (State::Paused, false)];
+    for (state, can_go_on) in states {
+        for holds_write in [false, true] {
+            let expected = holds_write && can_go_on;
+            app.jobs.take();
+            app.entry_mut("w11").unwrap().status =
+                Status { state, busy: true, holds_write, ..Status::default() };
+            let menu = crate::view_model::build(&app).machines[0].power_menu.clone();
+            let offered = menu.iter().any(|entry| entry.ask == PowerAsk::Continue && entry.enabled);
+            assert_eq!(offered, expected, "{state:?}");
+            let commands = app.palette_commands();
+            let listed = commands.iter().any(|command| command.title == "Continue" && command.enabled);
+            assert_eq!(listed, expected, "{state:?}");
+            act(&mut app, go_on.clone());
+            let asked = app.jobs.whats().iter().any(|what| what == "go on w11");
+            assert_eq!(asked, expected, "{state:?}");
+            assert!(!app.jobs.whats().contains(&"continue w11".to_owned()), "no second task");
+        }
+    }
+}
+
+#[test]
 fn gpu_info_lives_in_the_page_s_head_and_activity_log_reads_real_logs() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));

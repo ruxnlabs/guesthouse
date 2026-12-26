@@ -5,7 +5,13 @@ use guesthouse_app_core::idle;
 use guesthouse_app_core::task_for::TaskFor;
 use guesthouse_app_core::vm_host::LocalHost;
 use std::env;
+use std::io::Write;
 use std::process::ExitCode;
+
+/// `eprintln` ends the program where the log it goes to is on a full disk.
+fn say(text: &dyn std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
 
 pub fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -13,7 +19,7 @@ pub fn main() -> ExitCode {
         return match guesthouse_app_core::qcow2::run(&arguments[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
+                say(&error);
                 ExitCode::FAILURE
             }
         };
@@ -24,13 +30,13 @@ pub fn main() -> ExitCode {
         return keep_log(file, most);
     }
     let [action, machine, rest @ ..] = &arguments[..] else {
-        eprintln!("usage: guesthouse-task ACTION MACHINE [ARGUMENT...]");
+        say(&"usage: guesthouse-task ACTION MACHINE [ARGUMENT...]");
         return ExitCode::from(2);
     };
     let context = match Context::from_process() {
         Ok(context) => context,
         Err(error) => {
-            eprintln!("{error}");
+            say(&error);
             return ExitCode::FAILURE;
         }
     };
@@ -48,7 +54,7 @@ pub fn main() -> ExitCode {
         return match idle::run_watcher(&context, machine) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
+                say(&error);
                 ExitCode::FAILURE
             }
         };
@@ -65,7 +71,7 @@ pub fn main() -> ExitCode {
     match run_task_for(&context, &LocalHost::new(&context), TaskFor::from_process(), action, machine, rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            say(&error);
             ExitCode::FAILURE
         }
     }
@@ -74,13 +80,13 @@ pub fn main() -> ExitCode {
 /// QEMU's output or a guest's serial port, from standard input into the file, held to its size.
 fn keep_log(file: &str, most: &str) -> ExitCode {
     let Ok(most) = most.parse::<u64>() else {
-        eprintln!("usage: guesthouse-task keep-log FILE MOST_BYTES");
+        say(&"usage: guesthouse-task keep-log FILE MOST_BYTES");
         return ExitCode::from(2);
     };
     match capped_log::keep_through_logout(std::io::stdin().lock(), std::path::Path::new(file), most) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{file}: {error}");
+            say(&format!("{file}: {error}"));
             ExitCode::FAILURE
         }
     }

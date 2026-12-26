@@ -664,6 +664,10 @@ impl VmHost for LocalHost<'_> {
                 left -= self.press_power_button(seconds);
             }
             if !self.wait_gone(left) {
+                // The guest may have been about to go. It can again once there is room.
+                if let Some(why) = crate::vm_control::disk_full::before_off(self.context, machine) {
+                    return Err(why);
+                }
                 terminate(
                     qemu_pid(self.context, None)
                         .filter(|pid| !crate::processes::closing_images(self.context, *pid)),

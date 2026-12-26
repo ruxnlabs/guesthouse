@@ -94,15 +94,17 @@ Run `enable` first without confirmation. After reviewing the permissions, repeat
 
 ### Pausing on a full host disk
 
-On Linux with the native VMM, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1` for one start. The default is off, and the guest then gets a write error when the host has no space left.
+On Linux, when the host has no space left for a write, a machine on the native backend pauses and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. That works too while the machine is starting or shutting down. If `stop` runs out of time over it, the machine stays paused: continue it, then stop it again. `off` loses the write.
+
+While Windows Setup or Ubuntu's installer runs, the guest gets the write error instead.
+
+If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends.
+
+To have the guest get the error at any time, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0` for one start. `1` has an install wait for room too. Its task still waits only as long as it always does, and what it leaves then can be a paused machine:
 
 ```sh
-GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1 guesthouse-vm start NAME
+GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0 guesthouse-vm start NAME
 ```
-
-The VM pauses instead and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. Turning the VM off instead loses the write.
-
-If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends. Writes are slower with this on: about a third in a test of the disk code alone.
 
 ### Trying Hyper-V sockets on Linux
 
@@ -137,7 +139,7 @@ guesthouse-vm continue NAME
 - `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an Intel card, as pause has only been tried on AMD's and NVIDIA's so far. A machine with no GPU and a macOS machine can be paused.
 - A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. Once work already on the card finishes, the daemon moves the guest's video memory into host RAM when enough host RAM is available, and back to the card on continue. It says it is paused first and moves the memory in steps, so a machine with a lot of it can be continued at any time. On NVIDIA cards what is smaller than 1 MiB stays, and so do the screen's buffers, what the guest's CPU has locked, and what NVIDIA's driver keeps for each program. All of it is back before the machine goes on there, which takes about a second for each 9 GiB on an RTX 5090. What finds no room, as when a game on this PC has filled the card meanwhile, stays in host RAM and is slower there, until a later pause and continue finds room for it. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
 - `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent and that of an Ubuntu guest it installed through SSH; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
-- While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app` or `recipe`, says the machine is paused rather than wait.
+- While a machine is paused with `pause`, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app` or `recipe`, says the machine is paused rather than wait.
 - The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
 - Per-machine pause triggers can be set with `guesthouse-vm set NAME on-close default|keep|pause|shutdown`, `pause-on-sleep on|off` (holds a systemd-logind delay lock while the app is open), `idle-action off|pause|shutdown` (off by default; runs a detached watcher that outlives the app and never forces a shut down), and `idle-minutes 5..1440`. `idle-action` is only for a Windows machine, as no other guest says when it was last used. A machine that was continued has its whole `idle-minutes` before it counts as idle again. A setting that would pause a machine that can't be paused is refused.
 
