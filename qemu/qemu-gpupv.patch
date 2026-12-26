@@ -13589,3 +13589,88 @@ index 63119b3..5f6e394 100644
 -- 
 2.56.1
 
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Fri, 25 Dec 2026 16:22:31 -0800
+Subject: [PATCH] hw/audio/hda-codec: room for a host that takes sound in large
+ steps
+
+The stream's buffer held 8192 bytes, 43 ms at 48 kHz, and playback threw all of
+it away whenever it was full. A PipeWire graph with a quantum of 1024 or 2048
+takes 21 or 43 ms at a time, so the buffer filled between two pulls, over and
+over: the guest's sound crackled and ran up to a quarter too fast.
+
+Make the buffer 32 KiB. The timer still aims for 4096 bytes in it, as before,
+and the rest is only room. After a host that stops for a moment, more sound can
+be waiting than before, and the timer works that off within a few seconds.
+
+The saved state of a stream has the buffer in it, so its version goes up.
+---
+ hw/audio/hda-codec.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
+index 173fe56..9fb6367 100644
+--- a/hw/audio/hda-codec.c
++++ b/hw/audio/hda-codec.c
+@@ -134,6 +134,11 @@ static void hda_codec_parse_fmt(uint32_t format, struct audsettings *as)
+ #define HDA_TIMER_TICKS (SCALE_MS)
+ #define B_SIZE sizeof(st->buf)
+ #define B_MASK (sizeof(st->buf) - 1)
++/*
++ * How full the timer aims to keep the buffer, about 21 ms at 48 kHz. The rest
++ * is room for a host that takes or gives sound in large steps.
++ */
++#define B_FILL 4096
+ 
+ /* -------------------------------------------------------------------------- */
+ 
+@@ -167,7 +172,7 @@ struct HDAAudioStream {
+     } voice;
+     uint8_t compat_buf[HDA_BUFFER_SIZE];
+     uint32_t compat_bpos;
+-    uint8_t buf[8192]; /* size must be power of two */
++    uint8_t buf[32768]; /* size must be power of two */
+     int64_t rpos;
+     int64_t wpos;
+     QEMUTimer *buft;
+@@ -196,7 +201,7 @@ static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
+ 
+ static inline void hda_timer_sync_adjust(HDAAudioStream *st, int64_t target_pos)
+ {
+-    int64_t limit = B_SIZE / 8;
++    int64_t limit = B_FILL / 4;
+     int64_t corr = 0;
+ 
+     if (target_pos > limit) {
+@@ -284,7 +289,7 @@ static void hda_audio_input_cb(void *opaque, int avail)
+         }
+     }
+ 
+-    hda_timer_sync_adjust(st, -((wpos - rpos) - (B_SIZE >> 1)));
++    hda_timer_sync_adjust(st, -((wpos - rpos) - B_FILL));
+ }
+ 
+ static void hda_audio_output_timer(void *opaque)
+@@ -364,7 +369,7 @@ static void hda_audio_output_cb(void *opaque, int avail)
+         }
+     }
+ 
+-    hda_timer_sync_adjust(st, (wpos - rpos) - (B_SIZE >> 1));
++    hda_timer_sync_adjust(st, (wpos - rpos) - B_FILL);
+ }
+ 
+ static void hda_audio_set_running(HDAAudioStream *st, bool running)
+@@ -749,7 +754,8 @@ static bool vmstate_hda_audio_stream_buf_needed(void *opaque)
+ 
+ static const VMStateDescription vmstate_hda_audio_stream_buf = {
+     .name = "hda-audio-stream/buffer",
+-    .version_id = 1,
++    .version_id = 2, /* 2: a larger buf */
++    .minimum_version_id = 2,
+     .needed = vmstate_hda_audio_stream_buf_needed,
+     .fields = (const VMStateField[]) {
+         VMSTATE_BUFFER(buf, HDAAudioStream),
+-- 
+2.56.1
+

@@ -10,6 +10,8 @@ Two more changes are for a Linux guest on an AMD card. QEMU's D-Bus display read
 
 An Android guest needs one more on the GL device: `resource_uuid=on` makes it answer the guest's requests for a buffer's UUID. Android's allocator asks for one for every buffer it shares, and the guest's kernel refuses those buffers on a GPU that can't answer.
 
+QEMU's HDA sound card gets a larger buffer, 32 KiB in place of 8, and aims for the same fill as before. With PipeWire at a quantum of 1024 or 2048 the small one filled up and was thrown away over and over, so the sound crackled and ran too fast.
+
 For an AMD card, QEMU shows the guest a virtio GPU on the host's card, through virglrenderer. The distros' virglrenderer has no AMD native context, so it's built from upstream's source first, with native context for AMD and Venus. It needs libdrm 2.4.121 or newer, libepoxy and Mesa's GBM.
 
 An Intel card on the xe driver goes the same way, as an experiment. Upstream's virglrenderer has no renderer for xe, so `virglrenderer-xe.patch` adds one before the build, and its first lines say where it comes from. It needs the kernel's `drm/xe_drm.h`, which Linux 6.8's headers have. [`guest/linux/README.md`](../guest/linux/README.md#an-intel-card-on-xe) says what the guest needs.
