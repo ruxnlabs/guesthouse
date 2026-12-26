@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
 use crate::devices::vmbus::{
-    HVCALL_POST_MESSAGE, HVCALL_SIGNAL_EVENT, HypercallInfo, SynicBackend, SynicMsrUpdate,
-    VMBUS_VERSION_WIN10, VmbusBridge, VmbusExitHandler,
+    HV_STATUS_INVALID_CONNECTION_ID, HVCALL_POST_MESSAGE, HVCALL_SIGNAL_EVENT, HypercallInfo, SynicBackend,
+    SynicMsrUpdate, VMBUS_VERSION_WIN10, VmbusBridge, VmbusExitHandler,
 };
 use crate::mem::GuestMemory;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,10 +11,14 @@ const TX: u64 = 8 * 4096;
 const RX: u64 = 10 * 4096;
 const PENDING: u64 = RX + 12;
 
-struct Synic;
+#[derive(Default)]
+struct Synic {
+    messages: Mutex<Vec<Vec<u8>>>,
+}
 
 impl SynicBackend for Synic {
-    fn post_message(&self, _: u32, _: u8, _: u32, _: &[u8]) -> Result<(), VmmError> {
+    fn post_message(&self, _: u32, _: u8, _: u32, payload: &[u8]) -> Result<(), VmmError> {
+        self.messages.lock().unwrap().push(payload.to_vec());
         Ok(())
     }
 
@@ -34,7 +38,9 @@ impl SynicBackend for Synic {
 }
 
 struct Guest {
+    device: Arc<GpupvChannelDevice>,
     bus: Arc<VmbusBridge>,
+    synic: Arc<Synic>,
     mem: Arc<GuestMemory>,
     daemon: UnixStream,
 }
@@ -47,34 +53,62 @@ impl Guest {
         let cfg = GpupvChannelConfig::vgpu("vgpu.sock".into());
         let device = GpupvChannelDevice::from_stream_deferred(stream, cfg, None).unwrap();
         let mem = Arc::new(GuestMemory::new_shm(0, 16 * 4096).unwrap());
-        let bus = VmbusBridge::new(mem.clone(), Arc::new(Synic), 7, BASE, 4096).unwrap();
+        let synic = Arc::new(Synic::default());
+        let bus = VmbusBridge::new(mem.clone(), synic.clone(), 7, BASE, 4096).unwrap();
         device.start_worker().unwrap();
-        assert_eq!(bus.register_device(device).unwrap(), 1);
-        let post = |kind, words: &[u32]| {
-            let size = 8 + size_of_val(words) as u32;
-            let bytes: Vec<_> = [1, 0, 1, size, kind, 0]
-                .into_iter()
-                .chain(words.iter().copied())
-                .flat_map(u32::to_le_bytes)
-                .collect();
-            mem.write_bytes(4096, &bytes).unwrap();
-            let call = HypercallInfo {
-                input: u64::from(HVCALL_POST_MESSAGE),
-                params: [4096, 0],
-                longmode: true,
-                ..Default::default()
-            };
-            assert_eq!(bus.on_hypercall(call), 0);
-        };
-        post(14, &[VMBUS_VERSION_WIN10, 0, 0, 0, 0x3000, 0, 0x4000, 0]); // contact
-        post(3, &[]); // request offers
+        assert_eq!(bus.register_device(device.clone()).unwrap(), 1);
+        let guest = Self { device, bus, synic, mem, daemon };
+        guest.post(14, &[VMBUS_VERSION_WIN10, 0, 0, 0, 0x3000, 0, 0x4000, 0]); // contact
+        guest.post(3, &[]); // request offers
         // GPADL 1, one four-page range. Each direction has one control and one data page.
-        post(8, &[1, 1, (1 << 16) | 40, 4 * 4096, 0, 8, 0, 9, 0, 10, 0, 11, 0]);
+        guest.post(8, &[1, 1, (1 << 16) | 40, 4 * 4096, 0, 8, 0, 9, 0, 10, 0, 11, 0]);
+        assert_eq!(guest.open_channel(1), 0);
+        assert_event(&guest.daemon, FrameKind::ChannelOpened, ASKS, &[]);
+        guest
+    }
+
+    fn post(&self, kind: u32, words: &[u32]) {
+        let size = 8 + size_of_val(words) as u32;
+        let bytes: Vec<_> = [1, 0, 1, size, kind, 0]
+            .into_iter()
+            .chain(words.iter().copied())
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        self.mem.write_bytes(4096, &bytes).unwrap();
+        let call = HypercallInfo {
+            input: u64::from(HVCALL_POST_MESSAGE),
+            params: [4096, 0],
+            longmode: true,
+            ..Default::default()
+        };
+        assert_eq!(self.bus.on_hypercall(call), 0);
+    }
+
+    fn take_messages(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.synic.messages.lock().unwrap())
+    }
+
+    fn open_channel(&self, open_id: u32) -> u32 {
+        self.take_messages();
         let mut open = [0; 35];
-        open[..5].copy_from_slice(&[1, 1, 1, 0, 2]);
-        post(5, &open);
-        assert_event(&daemon, FrameKind::ChannelOpened, ASKS, &[]);
-        Self { bus, mem, daemon }
+        open[..5].copy_from_slice(&[1, open_id, 1, 0, 2]);
+        self.post(5, &open);
+        let msgs = self.take_messages();
+        let reply = msgs
+            .iter()
+            .find(|m| m.len() >= 20 && u32::from_le_bytes(m[0..4].try_into().unwrap()) == 6)
+            .expect("OPEN_RESULT");
+        u32::from_le_bytes(reply[16..20].try_into().unwrap())
+    }
+
+    fn signal(&self) -> u64 {
+        let call = HypercallInfo {
+            input: u64::from(HVCALL_SIGNAL_EVENT) | (1 << 16),
+            params: [1, 0],
+            longmode: true,
+            ..Default::default()
+        };
+        self.bus.on_hypercall(call)
     }
 
     fn control<T>(&self, gpa: u64, access: impl FnOnce(&AtomicU32) -> T) -> T {
@@ -161,4 +195,129 @@ fn permanently_oversized_packet_stops_relay_without_waiting_for_a_kick() {
     assert_eq!(guest.daemon.read(&mut [0]).unwrap(), 0);
     assert_eq!(guest.load(RX), 0);
     assert_eq!(guest.load(PENDING), 0);
+}
+
+#[test]
+fn corrupt_guest_ring_closes_only_that_channel_and_keeps_the_relay() {
+    let mut guest = Guest::open();
+    let tx1 = guest.request(1, b"before!!");
+    guest.daemon.write_all(&frame(FrameKind::Completion, 0, tx1, b"ok1!")).unwrap();
+    guest.wait_for(RX, 32);
+
+    // Corrupt the guest->host TX ring write index to an unaligned offset.
+    guest.publish_and_notify(TX, 3);
+    assert_reset(&guest.daemon, 1);
+    assert_eq!(guest.signal(), u64::from(HV_STATUS_INVALID_CONNECTION_ID));
+
+    // Reopen on clean rings without restarting the relay or the daemon socket.
+    guest.mem.write_bytes(TX, &[0; 4096]).unwrap();
+    guest.mem.write_bytes(RX, &[0; 4096]).unwrap();
+    assert_eq!(guest.open_channel(2), 0);
+    assert_event(&guest.daemon, FrameKind::ChannelOpened, ASKS, &[]);
+
+    let tx2 = guest.request(2, b"after!!!");
+    guest.daemon.write_all(&frame(FrameKind::Completion, 0, tx2, b"ok2!")).unwrap();
+    guest.wait_for(RX, 32);
+    assert_eq!(guest.mem.read_u64_le(RX + 4096 + 8), Some(2));
+
+    // Corrupting the host->guest RX ring also closes only that channel and keeps the relay.
+    guest.control(RX, |w| w.store(3u32.to_le(), Ordering::Release));
+    guest.daemon.write_all(&frame(FrameKind::Inband, 0, 0, b"poke")).unwrap();
+    assert_reset(&guest.daemon, 2);
+    assert_eq!(guest.signal(), u64::from(HV_STATUS_INVALID_CONNECTION_ID));
+
+    guest.mem.write_bytes(TX, &[0; 4096]).unwrap();
+    guest.mem.write_bytes(RX, &[0; 4096]).unwrap();
+    assert_eq!(guest.open_channel(3), 0);
+    assert_event(&guest.daemon, FrameKind::ChannelOpened, ASKS, &[]);
+    let tx3 = guest.request(3, b"again!!!");
+    guest.daemon.write_all(&frame(FrameKind::Completion, 0, tx3, b"ok3!")).unwrap();
+    guest.wait_for(RX, 32);
+    assert_eq!(guest.mem.read_u64_le(RX + 4096 + 8), Some(3));
+
+    // A normal reset afterwards still completes at-rest synchronization cleanly.
+    guest.daemon.write_all(&frame(FrameKind::Other(0xf014), 0, 0, &[])).unwrap();
+    guest.bus.reset();
+    assert_reset(&guest.daemon, 3);
+    guest.daemon.write_all(&frame(FrameKind::Other(0xf015), 0, 3, &[])).unwrap();
+    guest.device.wait_at_rest(Instant::now() + TIMEOUT, || false).unwrap();
+}
+
+#[test]
+fn unexpected_daemon_disconnect_takes_channel_out_of_service_and_keeps_reset_guard() {
+    let guest = Guest::open();
+    let reports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reports_cb = Arc::clone(&reports);
+    guest.device.set_on_daemon_lost(Arc::new(move |msg| {
+        reports_cb.lock().unwrap().push(msg);
+    }));
+    let _tx = guest.request(77, b"pending!");
+    guest.take_messages();
+
+    // Daemon exits between request and reply.
+    guest.daemon.shutdown(std::net::Shutdown::Both).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while guest.signal() != u64::from(HV_STATUS_INVALID_CONNECTION_ID) {
+        assert!(Instant::now() < deadline, "open VMBus channel stayed live after GPU daemon disconnect");
+        thread::sleep(Duration::from_millis(2));
+    }
+    while reports.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "GPU daemon loss was not reported to machine control");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Guest receives CHANNELMSG_RESCIND_CHANNELOFFER (type 2) for relid 1.
+    let msgs = guest.take_messages();
+    assert!(
+        msgs.iter().any(|m| {
+            m.len() >= 12
+                && u32::from_le_bytes(m[0..4].try_into().unwrap()) == 2
+                && u32::from_le_bytes(m[8..12].try_into().unwrap()) == 1
+        }),
+        "expected VMBus RESCIND for relid 1, got {msgs:?}"
+    );
+    assert_ne!(guest.open_channel(2), 0, "reopening a channel with a lost daemon must fail");
+    let err = guest.device.wait_at_rest(Instant::now() + TIMEOUT, || false).unwrap_err();
+    assert!(err.contains("ended"), "{err}");
+
+    // Reported exactly once, even after shutdown.
+    guest.device.shutdown();
+    let seen = reports.lock().unwrap();
+    assert_eq!(seen.len(), 1, "expected exactly one daemon-lost report, got {seen:?}");
+    assert!(seen[0].contains("gpupv-vgpu"), "unexpected report: {}", seen[0]);
+}
+
+#[test]
+fn clean_shutdown_does_not_report_daemon_loss() {
+    let guest = Guest::open();
+    let reports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reports_cb = Arc::clone(&reports);
+    guest.device.set_on_daemon_lost(Arc::new(move |msg| {
+        reports_cb.lock().unwrap().push(msg);
+    }));
+    guest.device.shutdown();
+    assert!(reports.lock().unwrap().is_empty(), "clean shutdown must not report daemon loss");
+}
+
+#[test]
+fn a_late_at_rest_answer_does_not_cover_a_channel_opened_since() {
+    let mut guest = Guest::open();
+    guest.daemon.write_all(&frame(FrameKind::Other(0xf014), 0, 0, &[])).unwrap();
+    guest.publish_and_notify(TX, 3);
+    assert_reset(&guest.daemon, 1);
+    while guest.signal() == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    guest.mem.write_bytes(TX, &[0; 4096]).unwrap();
+    guest.mem.write_bytes(RX, &[0; 4096]).unwrap();
+    // The daemon answered reset 1 just before it saw the channel open again.
+    assert_eq!(guest.open_channel(2), 0);
+    guest.daemon.write_all(&frame(FrameKind::Other(0xf015), 0, 1, &[])).unwrap();
+    assert_event(&guest.daemon, FrameKind::ChannelOpened, ASKS, &[]);
+    let _ = guest.request(9, b"DMA here");
+    guest.bus.reset();
+    assert_reset(&guest.daemon, 2);
+    let result = guest.device.wait_at_rest(Instant::now() + Duration::from_millis(300), || false);
+    assert!(result.is_err(), "the restart did not wait for the daemon");
 }

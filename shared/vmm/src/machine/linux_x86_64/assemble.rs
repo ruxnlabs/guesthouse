@@ -168,6 +168,7 @@ pub(crate) fn assemble_q35_platform(
     let mut gpupv_global: Option<Arc<GpupvChannelDevice>> = None;
     let mut gpupv_vgpu: Option<Arc<GpupvChannelDevice>> = None;
     let mut gpupv_render: Option<Arc<GpupvRenderPci>> = None;
+    let gpupv_error: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
 
     if let Some(ref vmbus_acpi) = acpi_cfg.vmbus {
         let synic: Arc<dyn SynicBackend> = hyperv_deps.synic.unwrap_or_else(|| Arc::new(NoopSynicBackend));
@@ -224,6 +225,12 @@ pub(crate) fn assemble_q35_platform(
                 .map_err(|e| format!("connect --gpupv-global-sock {}: {e}", global_sock.display()))?;
             let vgpu_dev = GpupvChannelDevice::connect_deferred(vgpu_cfg, window.clone())
                 .map_err(|e| format!("connect --gpupv-vgpu-sock {}: {e}", vgpu_sock.display()))?;
+            for dev in [&global_dev, &vgpu_dev] {
+                let slot = Arc::clone(&gpupv_error);
+                dev.set_on_daemon_lost(Arc::new(move |msg| {
+                    let _ = slot.set(msg);
+                }));
+            }
 
             bridge
                 .register_device(Arc::clone(&global_dev) as Arc<dyn VmbusDevice>)
@@ -359,6 +366,7 @@ pub(crate) fn assemble_q35_platform(
         gpupv_window,
         gpupv_global,
         gpupv_vgpu,
+        gpupv_error,
         gpupv_render,
         nvfwd,
         virtio_gpu,

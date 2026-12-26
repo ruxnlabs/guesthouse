@@ -296,3 +296,58 @@ fn a_peer_that_does_not_ask_hears_nothing_of_resets() {
     assert_eq!(receive(&mut vgpu).0.transaction, 9, "the first frame since the start");
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// With Guesthouse's own VMM as the peer, which says at the open that it wants resets answered.
+#[test]
+fn a_guest_that_takes_no_answers_waits_and_goes_on_once_it_does() {
+    const REQUESTS: usize = 700;
+    const SIZE: usize = 256 << 10;
+    let folder = run_folder("untaken");
+    let mut server = server(&folder);
+    let mut vgpu = connect(&mut server, &folder, Channel::Vgpu);
+    send(&mut vgpu, FrameKind::ChannelOpened, FrameFlags(FLAG_ANSWER_RESETS), 0, &[]);
+    server.step(STEP).unwrap();
+    assert_eq!(receive(&mut vgpu).0.kind, FrameKind::Other(EVENT_ANSWERS_RESETS));
+    let (done, finished) = std::sync::mpsc::channel();
+    let guest = std::thread::spawn(move || {
+        // A context's reply is as long as its message, so a few fill the socket.
+        let request = message(Command::CreateContext, SIZE);
+        let mut writer = vgpu.try_clone().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        for transaction in 0..REQUESTS as u64 {
+            let (kind, flags) = (FrameKind::Inband, WANTS_COMPLETION);
+            let header = FrameHeader { payload_len: SIZE as u32, kind, flags, transaction };
+            bytes.extend_from_slice(&header.encode());
+            bytes.extend_from_slice(&request);
+        }
+        // Until nothing has gone for a while, and only then the answers are read.
+        let (mut sent, mut refused) = (0, 0);
+        while sent < bytes.len() && refused < 500 {
+            match writer.write(&bytes[sent..]) {
+                Ok(count) => (sent, refused) = (sent + count, 0),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    refused += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        let stopped_at = sent;
+        writer.set_nonblocking(false).unwrap();
+        let rest = std::thread::spawn(move || writer.write_all(&bytes[sent..]).unwrap());
+        for transaction in 0..REQUESTS as u64 {
+            assert_eq!(receive(&mut vgpu).0.transaction, transaction, "in order, and none is missing");
+        }
+        rest.join().unwrap();
+        done.send(()).unwrap();
+        stopped_at
+    });
+    while finished.try_recv().is_err() {
+        assert!(!guest.is_finished(), "the guest's side failed");
+        server.step(Some(Duration::from_millis(10))).unwrap();
+    }
+    let stopped_at = guest.join().unwrap();
+    assert!(stopped_at < REQUESTS * SIZE, "the daemon took all {stopped_at} bytes with no answer read");
+    fs::remove_dir_all(folder).unwrap();
+}

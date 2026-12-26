@@ -2588,6 +2588,7 @@ dependencies = [
  "guesthouse-messages",
  "guesthouse-sensors",
  "guesthouse-transport",
+ "guesthouse-vmm",
  "libc",
  "log",
  "serde_json",

@@ -4,6 +4,9 @@ use super::*;
 use crate::pending::{MOST_FAILED_QUEUES, QUEUE_TIMEOUT};
 use crate::{FAULT_WINDOW, MOST_FAULTS};
 
+/// Who writes a queue's fence when, with work of it that fails and without.
+mod stand_in;
+
 const FIRST_PROCESS: u32 = 100;
 const OTHER_PROCESS: u32 = 200;
 const PAST_THE_TIMEOUT: Duration = Duration::from_secs(1);

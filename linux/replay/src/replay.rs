@@ -96,6 +96,7 @@ fn build_session(recording: &Recording<'_>) -> Result<ReplaySession, BadRecordin
         card_reserve: 0,
         // A replay has no QEMU to lay video memory into the window.
         vram_lock: false,
+        window_locks: 0,
     };
     let memory = SparseMemory::new(WINDOW_BASE + recording.number("window_size")?);
     Ok(Session::new(RecordedAnswers::new(facts), memory, config))

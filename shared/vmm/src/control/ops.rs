@@ -70,6 +70,9 @@ pub fn dispatch_rpc_with_fd(
             if !sandbox_reasons.is_empty() {
                 reply["sandbox_reasons"] = json!(sandbox_reasons);
             }
+            if let Some(err) = target.gpupv_error() {
+                reply["gpupv_error"] = json!(err);
+            }
             if let Some(power) = target.power_state() {
                 reply["power_state"] = json!(power);
             }

@@ -227,9 +227,9 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     vendor: Vendor,
     configure: impl FnOnce(&mut B),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use guesthouse_core::{MemoryLimits, Session};
+    use guesthouse_core::{MemoryLimits, Session, window_locks_within};
     use guesthouse_daemon::environment::{guest_ram, video_cap};
-    use guesthouse_daemon::guest_memory::SharedMemory;
+    use guesthouse_daemon::guest_memory::{SharedMemory, most_mappings};
     use guesthouse_daemon::jail::{lock_calls, lock_files};
     use guesthouse_daemon::router::Router;
     use guesthouse_daemon::startup::start_backend;
@@ -237,13 +237,17 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     let run_folder = slot.run_folder(&project);
     let (ram, cap) = (env::var("GUESTHOUSE_RAM").ok(), env::var("GUESTHOUSE_VRAM").ok());
     let memory = SharedMemory::from_environment(slot, guest_ram(ram.as_deref()))?;
+    // Before the jail, so as not to count on what that allows. It's the system's, so the VMM's too.
+    let most_mappings = most_mappings();
     needs.prepare()?;
     let locked = lock_files(&needs)?;
     let mut backend: B = start_backend(setup)?;
     configure(&mut backend);
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()))
         .within_the_card(backend.video_memory_cap());
-    let config = session_config(limits, vendor);
+    let mut config = session_config(limits, vendor);
+    config.window_locks = window_locks_within(most_mappings);
+    log::info!("at most {} CPU locks at once in video memory", config.window_locks);
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     let mut server = bind_server(&run_folder, Router::new(session))?;

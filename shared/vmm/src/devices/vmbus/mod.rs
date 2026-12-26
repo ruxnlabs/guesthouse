@@ -203,6 +203,13 @@ pub trait VmbusChannelTransport: Send + Sync {
     fn try_recv_packet(&self) -> Result<Option<VmbusPacket>, VmmError>;
     fn notify_guest(&self) -> Result<(), VmmError>;
     fn set_host_interrupt_mask(&self, masked: bool);
+    /// Close an open channel from the device side, releasing its rings and eventfd
+    /// without revoking the offer.
+    fn close(&self) {}
+    /// Permanently take the channel out of service and rescind its offer to the guest.
+    fn rescind(&self) {
+        self.close();
+    }
 }
 
 /// Cloneable handle to an open VMBus channel passed to [`VmbusDevice::on_open`].
@@ -304,6 +311,16 @@ impl VmbusChannelHandle {
     pub fn set_host_interrupt_mask(&self, masked: bool) {
         self.0.set_host_interrupt_mask(masked);
     }
+
+    #[inline]
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    #[inline]
+    pub fn rescind(&self) {
+        self.0.rescind();
+    }
 }
 
 /// Device endpoint attached to [`VmbusBridge`] (e.g. `gpupv-global`, `gpupv-vgpu`, `hv-timesync`).
@@ -334,6 +351,7 @@ pub struct InMemoryVmbusChannel {
     connection_id: u32,
     open_id: u32,
     open: AtomicBool,
+    rescinded: AtomicBool,
     host_masked: AtomicBool,
     max_host_to_guest_bytes: usize,
     guest_to_host: Mutex<VecDeque<VmbusPacket>>,
@@ -350,6 +368,7 @@ impl InMemoryVmbusChannel {
             connection_id: channel_id,
             open_id: 1,
             open: AtomicBool::new(true),
+            rescinded: AtomicBool::new(false),
             host_masked: AtomicBool::new(false),
             max_host_to_guest_bytes,
             guest_to_host: Mutex::new(VecDeque::new()),
@@ -382,6 +401,10 @@ impl InMemoryVmbusChannel {
 
     pub fn set_open(&self, open: bool) {
         self.open.store(open, Ordering::Release);
+    }
+
+    pub fn is_rescinded(&self) -> bool {
+        self.rescinded.load(Ordering::Acquire)
     }
 
     pub fn guest_notify_count(&self) -> u64 {
@@ -454,6 +477,15 @@ impl VmbusChannelTransport for InMemoryVmbusChannel {
     fn set_host_interrupt_mask(&self, masked: bool) {
         self.host_masked.store(masked, Ordering::Release);
     }
+
+    fn close(&self) {
+        self.open.store(false, Ordering::Release);
+    }
+
+    fn rescind(&self) {
+        self.open.store(false, Ordering::Release);
+        self.rescinded.store(true, Ordering::Release);
+    }
 }
 
 /// Control operations from all vCPUs are serialized. Ring I/O and device
@@ -488,6 +520,32 @@ impl Bus {
             && let Some(binding) = offer.open.take()
         {
             binding.close(self.worker.as_ref(), false);
+        }
+    }
+
+    fn close_from_device(&mut self, relid: u32, channel: *const channel::Channel) {
+        if let Some(offer) = self.offers.get_mut(relid.wrapping_sub(1) as usize)
+            && offer.open.as_ref().is_some_and(|b| b.is_channel(channel))
+            && let Some(binding) = offer.open.take()
+        {
+            binding.close_from_device(self.worker.as_ref());
+        }
+    }
+
+    fn rescind_from_device(
+        &mut self,
+        relid: u32,
+        channel: *const channel::Channel,
+        synic: &dyn SynicBackend,
+    ) {
+        self.close_from_device(relid, channel);
+        if !self.stopped
+            && self.offered(relid)
+            && let Some(contact) = self.contact
+            && self.pending.len() < MAX_PENDING
+        {
+            self.pending.push_back((contact.target, proto::rescind_offer(relid)));
+            let _ = self.drain(synic);
         }
     }
 

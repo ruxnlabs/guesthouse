@@ -127,6 +127,10 @@ fn offer_with(relid: u32, cfg: VmbusChannelConfig, flags: u16) -> Vec<u8> {
     msg
 }
 
+pub(super) fn rescind_offer(relid: u32) -> Vec<u8> {
+    message(RESCIND, &[relid])
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Contact {
     pub(super) version: u32,
@@ -153,7 +157,7 @@ impl Bus {
         false
     }
 
-    fn offered(&self, relid: u32) -> bool {
+    pub(super) fn offered(&self, relid: u32) -> bool {
         self.offers.get(relid.wrapping_sub(1) as usize).is_some_and(|o| o.offered)
     }
 
@@ -233,6 +237,7 @@ impl Bus {
             rings,
             offer.device.clone(),
             bridge.synic.clone(),
+            std::sync::Arc::downgrade(&bridge.bus),
             self.worker.as_ref(),
         )?);
         Ok(())

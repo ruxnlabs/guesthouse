@@ -17,11 +17,12 @@ use super::{
     VmbusChannelTransport, VmbusDevice, VmbusPacket, VmbusPacketKind, VmmError,
 };
 
-struct Channel {
+pub(super) struct Channel {
     relid: u32,
     open_id: u32,
     vp: AtomicU32,
     synic: Arc<dyn SynicBackend>,
+    bus: Weak<Mutex<Bus>>,
     rings: Mutex<Option<Rings>>,
     /// The guest hasn't heard of what is in its ring. Only used with the rings locked.
     owes_signal: AtomicBool,
@@ -134,6 +135,20 @@ impl VmbusChannelTransport for Channel {
             let _ = rings.from_guest.mask(masked);
         }
     }
+
+    fn close(&self) {
+        self.rings.lock().unwrap().take();
+        if let Some(bus) = self.bus.upgrade() {
+            bus.lock().unwrap().close_from_device(self.relid, self);
+        }
+    }
+
+    fn rescind(&self) {
+        self.rings.lock().unwrap().take();
+        if let Some(bus) = self.bus.upgrade() {
+            bus.lock().unwrap().rescind_from_device(self.relid, self, self.synic.as_ref());
+        }
+    }
 }
 
 pub(super) struct Offer {
@@ -200,6 +215,7 @@ impl Binding {
         rings: Rings,
         device: Arc<dyn VmbusDevice>,
         synic: Arc<dyn SynicBackend>,
+        bus: Weak<Mutex<Bus>>,
         worker: Option<&Worker>,
     ) -> Result<Arc<Self>, VmmError> {
         let event = bind_event(synic.as_ref(), request.relid)?;
@@ -208,6 +224,7 @@ impl Binding {
             open_id: request.open_id,
             vp: AtomicU32::new(request.vp),
             synic,
+            bus,
             rings: Mutex::new(Some(rings)),
             owes_signal: AtomicBool::new(false),
             late: request.late,
@@ -271,6 +288,16 @@ impl Binding {
             }
             let _ = self.channel.synic.unregister_eventfd(self.channel.relid, fd);
         }
+    }
+
+    pub fn is_channel(&self, channel: *const Channel) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.channel), channel)
+    }
+
+    pub fn close_from_device(&self, worker: Option<&Worker>) {
+        self.channel.rings.lock().unwrap().take();
+        let _callback = self.callback.lock().unwrap();
+        self.unbind(worker);
     }
 
     pub fn close(&self, worker: Option<&Worker>, reset: bool) {

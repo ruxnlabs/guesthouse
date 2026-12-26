@@ -219,7 +219,7 @@ impl Ring {
             .filter(|&len| len <= max_packet)
             .ok_or_else(|| VmmError::bad_argument("VMBus packet exceeds ring buffer capacity"))?;
         if bytes - FOOTER > MAX_PACKET {
-            return Err(invalid());
+            return Err(VmmError::bad_argument("VMBus packet exceeds ring buffer capacity"));
         }
         Ok(bytes)
     }

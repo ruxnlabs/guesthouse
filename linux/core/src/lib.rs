@@ -27,8 +27,9 @@ mod session;
 mod sync_table;
 mod tables;
 mod timing;
+mod waiting_room;
 
-pub use config::{Config, CopyOrder, MemoryLimits, video_budget};
+pub use config::{Config, CopyOrder, MemoryLimits, video_budget, window_locks_within};
 pub use fault_rate::{FAULT_WINDOW, MOST_FAULTS};
 pub use fences::{FENCE_AREA, FENCE_PAGE};
 pub use frames::{
@@ -45,3 +46,4 @@ pub use session::{
     WINDOW_RESTORED_EVENT, WindowEvent,
 };
 pub use timing::{HeldFor, Stage, Timings};
+pub use waiting_room::Waited;

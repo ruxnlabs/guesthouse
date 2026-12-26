@@ -1,6 +1,6 @@
 //! Sync objects. One object can have many handles, and goes away with the last.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 
 /// What's left of a mutex or semaphore, which engines take and give back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +28,9 @@ pub struct SyncTable {
     objects: Vec<Option<SyncObject>>,
     vacant: Vec<usize>,
     by_handle: HashMap<u32, usize>,
-    /// Waits in line for each object that has tokens, by the object's place in `objects`.
-    lines: HashMap<usize, VecDeque<u64>>,
+    /// Waits in line for each object that has tokens, by the object's place in `objects`. A later wait
+    /// has a higher number, so the order of the numbers is the line.
+    lines: HashMap<usize, BTreeSet<u64>>,
     /// The process that made or opened each handle, where the guest said.
     holders: HashMap<u32, u32>,
 }
@@ -79,23 +80,24 @@ impl SyncTable {
 
     /// Puts a wait in line. The guest's engines take a mutex in the order they asked for it: a copy
     /// is queued first and then the encoder that reads what it wrote, and the other way round the
-    /// encoder gets an old picture.
+    /// encoder gets an old picture. A fence has no line, as reaching a value takes nothing from others.
     pub fn join_line(&mut self, handle: u32, wait: u64) {
-        if let Some(&index) = self.by_handle.get(&handle) {
-            self.lines.entry(index).or_default().push_back(wait);
+        let has_tokens = self.get(handle).is_some_and(|object| object.tokens.is_some());
+        if let (true, Some(&index)) = (has_tokens, self.by_handle.get(&handle)) {
+            self.lines.entry(index).or_default().insert(wait);
         }
     }
 
     pub fn leave_line(&mut self, handle: u32, wait: u64) {
         if let Some(line) = self.by_handle.get(&handle).and_then(|index| self.lines.get_mut(index)) {
-            line.retain(|&waiting| waiting != wait);
+            line.remove(&wait);
         }
     }
 
     /// Who is next for this object, if anyone is waiting.
     pub fn next_in_line(&self, handle: u32) -> Option<u64> {
         let line = self.by_handle.get(&handle).and_then(|index| self.lines.get(index))?;
-        line.front().copied()
+        line.first().copied()
     }
 
     /// Takes one token, if this object has them. Only for an object that has one free.
@@ -223,6 +225,21 @@ mod tests {
         assert_eq!(table.next_in_line(1), Some(7));
         table.leave_line(1, 7);
         assert_eq!(table.next_in_line(1), Some(9));
+    }
+
+    #[test]
+    fn a_wait_stands_in_an_objects_line_once_and_in_a_fences_never() {
+        let mut table = SyncTable::new();
+        table.insert(1, 0x1000, 0, None);
+        table.insert(2, 0, 0, None);
+        table.set_tokens(2, 1, 1);
+        for handle in [1, 1, 2, 2] {
+            table.join_line(handle, 7);
+        }
+        assert_eq!(table.next_in_line(1), None);
+        assert_eq!(table.lines.values().map(BTreeSet::len).sum::<usize>(), 1);
+        table.leave_line(2, 7);
+        assert_eq!(table.next_in_line(2), None);
     }
 
     #[test]

@@ -42,3 +42,5 @@ pub mod use_note;
 #[cfg(any(feature = "amd", feature = "intel"))]
 pub mod vendor_setup;
 pub mod viewer;
+#[cfg(test)]
+mod vmm_tests;

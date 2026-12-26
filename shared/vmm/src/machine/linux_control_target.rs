@@ -65,6 +65,7 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) input: MachineInputRouter,
     pub(crate) mixer: Mutex<(u8, bool)>,
     pub(crate) sandbox_report: Arc<OnceLock<SandboxReport>>,
+    pub(crate) gpupv_error: Arc<OnceLock<String>>,
 }
 
 pub(crate) fn last_saves(
@@ -297,6 +298,10 @@ impl VmControlTarget for LinuxControlTarget {
             Some(r) => (r.state, r.reasons.iter().map(|s| (*s).to_string()).collect()),
             None => ("unknown", Vec::new()),
         }
+    }
+
+    fn gpupv_error(&self) -> Option<String> {
+        self.gpupv_error.get().cloned()
     }
 }
 
@@ -607,6 +612,7 @@ mod tests {
             input: MachineInputRouter::with_com1(None, None, Arc::clone(&com1)),
             mixer: Mutex::new((204, false)),
             sandbox_report,
+            gpupv_error: Arc::new(OnceLock::new()),
         };
 
         // 1. Status & sandbox RPC check.
@@ -619,6 +625,11 @@ mod tests {
         assert_eq!(st_json["cpus"], 2);
         assert_eq!(st_json["tso"], true);
         assert_eq!(st_json["sandbox"], "applied");
+        assert!(st_json.get("gpupv_error").is_none());
+
+        let _ = target.gpupv_error.set("gpupv-vgpu relay stopped: broken pipe".to_string());
+        let (st_err, _) = dispatch_rpc(&json!({"op": "status"}), &target);
+        assert_eq!(st_err["gpupv_error"], "gpupv-vgpu relay stopped: broken pipe");
 
         // 2. Configure ramfb framebuffer -> becomes active and publishes initial frame.
         let fb_gpa = 0x1_0000u64;
@@ -808,6 +819,7 @@ mod tests {
             input: MachineInputRouter::with_com1(None, Some(Arc::clone(&xhci)), com1),
             mixer: Mutex::new((204, false)),
             sandbox_report: Arc::new(OnceLock::new()),
+            gpupv_error: Arc::new(OnceLock::new()),
         };
 
         // Initially empty.

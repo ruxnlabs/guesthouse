@@ -146,6 +146,7 @@ pub(crate) struct AssembledQ35Platform {
     pub(crate) gpupv_window: Option<Arc<GpupvIomemWindow>>,
     pub(crate) gpupv_global: Option<Arc<GpupvChannelDevice>>,
     pub(crate) gpupv_vgpu: Option<Arc<GpupvChannelDevice>>,
+    pub(crate) gpupv_error: Arc<OnceLock<String>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gpupv_render: Option<Arc<GpupvRenderPci>>,
     pub(crate) nvfwd: Option<Arc<NvfwdProxyPci>>,
@@ -804,6 +805,7 @@ impl Machine {
             ),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             sandbox_report,
+            gpupv_error: Arc::clone(&platform.gpupv_error),
         });
         let mut input_socket = None;
         let started = bound_control

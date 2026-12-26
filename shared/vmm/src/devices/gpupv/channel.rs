@@ -91,7 +91,12 @@ struct Rest {
     used: bool,
     /// The number of the last reset.
     reset: u64,
+    /// What that was when the guest last opened the channel. An answer to that reset or an earlier one says
+    /// nothing about what the guest has given the card since.
+    opened_after: u64,
 }
+
+type DaemonLostHook = Arc<dyn Fn(String) + Send + Sync>;
 
 struct Shared {
     stream: UnixStream,
@@ -102,6 +107,27 @@ struct Shared {
     rest_changed: Condvar,
     wake: WakePipe,
     stopped: AtomicBool,
+    on_daemon_lost: Mutex<Option<DaemonLostHook>>,
+    daemon_lost_reported: AtomicBool,
+}
+
+impl Shared {
+    fn name(&self) -> &'static str {
+        match self.role {
+            GpupvRole::Global => "gpupv-global",
+            GpupvRole::Vgpu => "gpupv-vgpu",
+        }
+    }
+
+    fn report_daemon_lost(&self, err: &io::Error) {
+        if !self.daemon_lost_reported.swap(true, Ordering::AcqRel) {
+            let message = format!("{} relay stopped: {err}", self.name());
+            eprintln!("{message}");
+            if let Some(cb) = self.on_daemon_lost.lock().unwrap().clone() {
+                cb(message);
+            }
+        }
+    }
 }
 
 /// One GPU-PV VMBus offer. Connect before the jail and start the relay afterwards.
@@ -156,8 +182,15 @@ impl GpupvChannelDevice {
             rest_changed: Condvar::new(),
             wake: WakePipe::new()?,
             stopped: AtomicBool::new(false),
+            on_daemon_lost: Mutex::new(None),
+            daemon_lost_reported: AtomicBool::new(false),
         });
         Ok(Arc::new(Self { cfg, shared, worker: Mutex::new(None) }))
+    }
+
+    /// Register a callback invoked once if the GPU daemon connection is lost unexpectedly.
+    pub fn set_on_daemon_lost(&self, cb: DaemonLostHook) {
+        *self.shared.on_daemon_lost.lock().unwrap() = Some(cb);
     }
 
     pub fn start_worker(self: &Arc<Self>) -> io::Result<()> {
@@ -174,13 +207,16 @@ impl GpupvChannelDevice {
         poller.register(shared.wake.read_raw(), WAKE, true, false)?;
         let name = self.name();
         *worker = Some(thread::Builder::new().name(name.into()).spawn(move || {
-            let result = Relay::new().run(&shared, poller);
+            let mut relay = Relay::new();
+            let result = relay.run(&shared, poller);
             let shutting_down = shared.stopped.swap(true, Ordering::AcqRel);
             let _ = shared.stream.shutdown(Shutdown::Both);
+            relay.teardown(&shared, !shutting_down);
+            shared.rest_changed.notify_all();
             if let Err(err) = result
                 && !shutting_down
             {
-                eprintln!("{name} relay stopped: {err}");
+                shared.report_daemon_lost(&err);
             }
         })?);
         Ok(())
@@ -194,7 +230,11 @@ impl GpupvChannelDevice {
             let _ = handle.join();
         }
         let _ = self.shared.stream.shutdown(Shutdown::Both);
-        *self.shared.control.lock().unwrap() = Control::default();
+        let pending = std::mem::take(&mut *self.shared.control.lock().unwrap());
+        if let Some(channel) = pending.channel {
+            channel.close();
+        }
+        self.shared.rest_changed.notify_all();
     }
 
     /// After a reset, wait until the daemon has answered it: the card has finished all the guest
@@ -232,6 +272,11 @@ impl GpupvChannelDevice {
             self.shared.wake.force_wake();
             return Err(VmmError::NoResources);
         }
+        if event == Event::Opened {
+            let mut rest = self.shared.rest.lock().unwrap();
+            rest.used = true;
+            rest.opened_after = rest.reset;
+        }
         control.channel = channel;
         control.events.push_back(event);
         drop(control);
@@ -248,10 +293,7 @@ impl Drop for GpupvChannelDevice {
 
 impl VmbusDevice for GpupvChannelDevice {
     fn name(&self) -> &'static str {
-        match self.cfg.role {
-            GpupvRole::Global => "gpupv-global",
-            GpupvRole::Vgpu => "gpupv-vgpu",
-        }
+        self.shared.name()
     }
 
     fn config(&self) -> VmbusChannelConfig {
@@ -271,7 +313,6 @@ impl VmbusDevice for GpupvChannelDevice {
     }
 
     fn on_open(&self, channel: VmbusChannelHandle, _user_data: &[u8; 120]) -> Result<(), VmmError> {
-        self.shared.rest.lock().unwrap().used = true;
         self.lifecycle(Event::Opened, Some(channel))
     }
 
@@ -322,6 +363,22 @@ impl Relay {
         }
     }
 
+    /// Release any open or queued VMBus channel when the relay exits so the guest does
+    /// not keep signaling a dead worker. Rescinds the offer on unexpected daemon loss.
+    fn teardown(&mut self, shared: &Shared, rescind: bool) {
+        self.in_flight.clear();
+        self.to_guest = None;
+        let active = self.channel.take();
+        let pending = std::mem::take(&mut *shared.control.lock().unwrap()).channel;
+        for channel in [active, pending].into_iter().flatten() {
+            if rescind {
+                channel.rescind();
+            } else {
+                channel.close();
+            }
+        }
+    }
+
     fn run(&mut self, shared: &Shared, poller: EventPoller) -> io::Result<()> {
         let mut events = [PollEvent::default(); 2];
         let mut interest = (true, false);
@@ -345,7 +402,7 @@ impl Relay {
                 return self.flush_on_shutdown(shared, &poller);
             }
             if wake {
-                self.retry_guest()?;
+                self.retry_guest(shared)?;
             }
             if let Some(socket) = ready.iter().find(|e| e.token == SOCKET) {
                 if socket.readable && self.can_read() {
@@ -436,7 +493,32 @@ impl Relay {
         self.to_guest.is_none() && self.to_daemon.can_ack()
     }
 
-    fn retry_guest(&mut self) -> io::Result<()> {
+    /// A broken guest ring closes only this VMBus channel and resets the daemon session
+    /// while keeping the relay thread and daemon socket alive for later opens.
+    fn drop_broken_channel(&mut self, shared: &Shared, err: &VmmError) -> io::Result<()> {
+        eprintln!("{} closing channel after ring error: {err}", shared.name());
+        self.in_flight.clear();
+        self.to_guest = None;
+        self.closed = true;
+        // Before the channel closes, as a guest that runs on can open it again right after. It may also have
+        // closed and opened it since the ring failed, and this reset's answer doesn't cover that channel.
+        let number = {
+            let control = shared.control.lock().unwrap();
+            let mut rest = shared.rest.lock().unwrap();
+            rest.reset += 1;
+            if control.events.contains(&Event::Opened) {
+                rest.opened_after = rest.reset;
+            }
+            rest.reset
+        };
+        if let Some(channel) = self.channel.take() {
+            channel.close();
+        }
+        self.lifecycle_event(shared, Event::Reset(number))?;
+        self.to_daemon.flush(&shared.stream)
+    }
+
+    fn retry_guest(&mut self, shared: &Shared) -> io::Result<()> {
         let Some(header) = self.to_guest else { return Ok(()) };
         let kind = VmbusPacketKind::from_u16(header.kind.to_wire())
             .ok_or_else(|| malformed("unknown GPU-PV daemon packet"))?;
@@ -451,19 +533,18 @@ impl Relay {
                 Ok(false) => {}
                 // Close can invalidate the ring between is_open and the transport call.
                 Err(_) if !channel.is_open() => self.to_guest = None,
-                // A packet larger than the ring can never be retried on a space notification.
-                Err(err @ VmmError::BadArgument(_)) => {
+                // A daemon packet larger than the ring can never be retried on a space kick.
+                Err(err @ VmmError::BadArgument(_)) if is_oversized_packet(&err) => {
                     self.to_guest = None;
                     return Err(io::Error::new(ErrorKind::InvalidData, err));
                 }
-                Err(err) => return Err(io::Error::other(err)),
+                Err(err) => return self.drop_broken_channel(shared, &err),
             }
         }
         Ok(())
     }
 
     fn read_daemon(&mut self, shared: &Shared) -> io::Result<()> {
-        let mut bytes = 0;
         let mut frames = 0;
         while self.can_read() && !shared.stopped.load(Ordering::Acquire) {
             let (frame, file) = match self.receiver.next(&shared.stream) {
@@ -480,7 +561,6 @@ impl Relay {
                 other => other?,
             };
             let discard = std::mem::take(&mut self.discard_partial);
-            bytes += guesthouse_transport::HEADER_SIZE + frame.payload.len();
             match frame.header.kind {
                 wire::ARENA | wire::WINDOW_MAP | wire::WINDOW_RESTORE => {
                     let window = shared.window.as_deref().ok_or_else(|| malformed("no GPU-PV window"))?;
@@ -493,7 +573,7 @@ impl Relay {
                 wire::ANSWERS_RESETS => shared.rest.lock().unwrap().announced = true,
                 wire::AT_REST => {
                     let mut rest = shared.rest.lock().unwrap();
-                    if frame.header.transaction == rest.reset {
+                    if frame.header.transaction == rest.reset && rest.reset > rest.opened_after {
                         rest.used = false;
                         shared.rest_changed.notify_all();
                     }
@@ -508,14 +588,16 @@ impl Relay {
                 }
                 _ => self.to_guest = Some(frame.header),
             }
-            self.retry_guest()?;
-            // A closed channel must reach the end of the backlog before reopening.
-            // Bound this drain too, in case the peer never stops writing.
+            self.retry_guest(shared)?;
+            // A closed channel reaches the end of the backlog before it reopens, in as many batches as
+            // that takes: the daemon first answers all it was sent, and the answers can be far longer.
+            // How long a reset may take is for `wait_at_rest` to say.
             frames += 1;
-            if self.closed && bytes > wire::MAX_QUEUED {
-                return Err(malformed("excess data for a closed GPU-PV channel"));
-            }
-            if !self.closed && frames >= BATCH {
+            if frames >= BATCH {
+                if self.reopening() {
+                    // The backlog may end just here, and then nothing else says that it has.
+                    shared.wake.wake();
+                }
                 break;
             }
         }
@@ -531,21 +613,32 @@ impl Relay {
             if self.closed {
                 return Ok(());
             }
+            // Reopening just queued ChannelOpened. Only a partial write should wait for EPOLLOUT.
+            self.to_daemon.flush(&shared.stream)?;
         }
+        self.forward_packets(shared, |queue| queue.flush(&shared.stream))
+    }
+
+    fn forward_packets(
+        &mut self,
+        shared: &Shared,
+        mut flush: impl FnMut(&mut ToDaemon) -> io::Result<()>,
+    ) -> io::Result<()> {
         let Some(channel) = &self.channel else { return Ok(()) };
-        for _ in 0..BATCH {
-            if self.in_flight.len() >= MAX_INFLIGHT
-                || !self.to_daemon.can_pop()
-                || !channel.is_open()
-                || shared.stopped.load(Ordering::Acquire)
-            {
-                return Ok(());
-            }
+        // A partial flush waits for EPOLLOUT. The guest needn't kick the ring again.
+        let mut blocked = !self.to_daemon.is_empty();
+        let mut count = 0;
+        while count < BATCH
+            && self.in_flight.len() < MAX_INFLIGHT
+            && self.to_daemon.can_pop()
+            && channel.is_open()
+            && !shared.stopped.load(Ordering::Acquire)
+        {
             let packet = match channel.try_recv_packet() {
                 Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(()),
-                Err(_) if !channel.is_open() => return Ok(()),
-                Err(err) => return Err(io::Error::other(err)),
+                Ok(None) => break,
+                Err(_) if !channel.is_open() => break,
+                Err(err) => return self.drop_broken_channel(shared, &err),
             };
             // Even a successful smaller send clears the blocked reply's
             // pending_send_sz, losing the guest's space notification.
@@ -558,17 +651,30 @@ impl Relay {
             } else {
                 0
             };
-            let was_empty = self.to_daemon.is_empty();
-            self.to_daemon.packet(&packet, daemon_tx)?;
-            // Once a write blocks, queue subsequent packets until the next EPOLLOUT.
-            if was_empty {
-                self.to_daemon.flush(&shared.stream)?;
+            let queued = self.to_daemon.packet(&packet, daemon_tx);
+            // Either peer can be waiting for a reply. Give it the packet before taking another.
+            let reply = packet.flags & NEED_COMP != 0 || packet.kind == VmbusPacketKind::Completion;
+            if !blocked && (reply || !self.to_daemon.can_pop() || queued.is_err()) {
+                flush(&mut self.to_daemon)?;
+                blocked = !self.to_daemon.is_empty();
             }
+            queued?;
+            count += 1;
+        }
+        if !blocked && !self.to_daemon.is_empty() {
+            flush(&mut self.to_daemon)?;
         }
         // Continue until empty, checking for socket and lifecycle events between batches.
-        shared.wake.wake();
+        if count == BATCH {
+            shared.wake.wake();
+        }
         Ok(())
     }
+}
+
+/// Oversized replies come from the daemon rather than corrupt guest ring indices.
+fn is_oversized_packet(err: &VmmError) -> bool {
+    matches!(err, VmmError::BadArgument(msg) if msg.contains("exceeds"))
 }
 
 fn window_event(
@@ -619,7 +725,46 @@ mod tests {
     use super::*;
     use crate::devices::vmbus::InMemoryVmbusChannel;
     use guesthouse_transport::HEADER_SIZE;
-    use std::io::Write;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_request_for_a_reply_ends_a_burst_before_the_next_packet() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let cfg = GpupvChannelConfig::vgpu("vgpu.sock".into());
+        let device = GpupvChannelDevice::from_stream_deferred(stream, cfg, None).unwrap();
+        let guest = InMemoryVmbusChannel::new(1, 1024);
+        let mut relay = Relay::new();
+        relay.channel = Some(guest.handle());
+        for (i, flags) in [0, 0, NEED_COMP, 0, 0].into_iter().enumerate() {
+            guest.push_from_guest(VmbusPacket {
+                kind: VmbusPacketKind::Inband,
+                flags,
+                transaction_id: i as u64,
+                ranges: vec![],
+                payload: vec![i as u8],
+            });
+        }
+        let mut bursts = vec![];
+        peer.set_nonblocking(true).unwrap();
+        relay
+            .forward_packets(&device.shared, |queue| {
+                queue.flush(&device.shared.stream)?;
+                let mut burst = vec![];
+                let mut frame = [0; HEADER_SIZE + 1];
+                loop {
+                    match peer.read_exact(&mut frame) {
+                        Ok(()) => burst.push(frame[HEADER_SIZE]),
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                        Err(err) => panic!("{err}"),
+                    }
+                }
+                bursts.push(burst);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(bursts, [vec![0, 1, 2], vec![3, 4]]);
+        assert_eq!(relay.in_flight.get(&1), Some(&2));
+    }
 
     #[test]
     fn reopen_waits_for_would_block_after_the_daemon_queue_fills() {
@@ -628,13 +773,15 @@ mod tests {
         let device = GpupvChannelDevice::from_stream_deferred(stream, cfg, None).unwrap();
         let shared = &device.shared;
         let mut relay = Relay::new();
-        // Leave just four lifecycle headers free. The restore ACK reservation
+        // Fill the room for restore ACKs too, more than the daemon can ask for. That
         // prevents even starting a receive until the next writable socket pass.
         let payload = vec![0; wire::MAX_FRAME - 2 * HEADER_SIZE];
         for _ in 0..4 {
             relay.to_daemon.event(FrameKind::Inband, 0, &payload).unwrap();
         }
-        assert!(!relay.to_daemon.can_ack());
+        while relay.to_daemon.can_ack() {
+            relay.to_daemon.event(wire::WINDOW_RESTORED, 0, &[0; 8]).unwrap();
+        }
         peer.write_all(&FrameHeader::host_message(3).encode()).unwrap();
         peer.write_all(b"old").unwrap();
         let guest = InMemoryVmbusChannel::new(1, 1024);
@@ -651,5 +798,68 @@ mod tests {
         relay.read_daemon(shared).unwrap();
         assert_eq!(guest.pop_to_guest().unwrap().payload, b"new");
         assert!(guest.pop_to_guest().is_none());
+    }
+
+    /// The daemon reads nothing while it waits to send, and goes on once the relay has read what it
+    /// sent. So the relay may never wait for the daemon to read first.
+    #[test]
+    fn a_full_queue_for_the_daemon_still_leaves_room_to_answer_what_it_sends() {
+        let mut queue = ToDaemon::default();
+        let packet = |payload| VmbusPacket {
+            kind: VmbusPacketKind::Inband,
+            flags: 0,
+            transaction_id: 0,
+            ranges: vec![],
+            payload,
+        };
+        // As full as packets can make it: the largest one, where there was only just room for it.
+        let largest = HEADER_SIZE + wire::MAX_FRAME;
+        for _ in 0..2 {
+            queue.packet(&packet(vec![0; wire::MAX_FRAME]), 0).unwrap();
+        }
+        let before = wire::MAX_QUEUED - 3 * HEADER_SIZE - 3 * largest;
+        queue.packet(&packet(vec![0; before - HEADER_SIZE]), 0).unwrap();
+        assert!(queue.can_pop());
+        queue.packet(&packet(vec![0; wire::MAX_FRAME]), 0).unwrap();
+        assert!(!queue.can_pop());
+        for _ in 0..wire::MOST_RESTORES {
+            assert!(queue.can_ack());
+            queue.event(wire::WINDOW_RESTORED, 0, &[0; 8]).unwrap();
+        }
+        assert!(queue.can_ack(), "and the frame after the last restore is read too");
+        // A close, a reset and an open fit as well.
+        for kind in [FrameKind::ChannelClosed, FrameKind::Reset, FrameKind::ChannelOpened] {
+            queue.lifecycle(kind, 0, 0).unwrap();
+        }
+    }
+
+    /// The daemon answers all it was sent before it hears of the close.
+    #[test]
+    fn a_closed_channel_takes_any_amount_of_answers_and_opens_again() {
+        const ANSWERS: usize = 24 << 20;
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let cfg = GpupvChannelConfig::vgpu("vgpu.sock".into());
+        let device = GpupvChannelDevice::from_stream_deferred(stream, cfg, None).unwrap();
+        let guest = InMemoryVmbusChannel::new(1, 1024);
+        let mut relay = Relay::new();
+        relay.channel = Some(guest.handle());
+        device.on_close();
+        relay.apply_control(&device.shared).unwrap();
+        let daemon = thread::spawn(move || {
+            // The shortest there are, so they come faster than the relay takes them.
+            let many = FrameHeader::completion(1, 0).encode().repeat((1 << 20) / HEADER_SIZE);
+            (0..ANSWERS / many.len()).for_each(|_| peer.write_all(&many).unwrap());
+            peer
+        });
+        while !daemon.is_finished() {
+            relay.read_daemon(&device.shared).unwrap();
+        }
+        let _peer = daemon.join().unwrap();
+        device.on_open(guest.handle(), &[0; 120]).unwrap();
+        relay.apply_control(&device.shared).unwrap();
+        while relay.reopening() {
+            relay.read_daemon(&device.shared).unwrap();
+        }
+        assert!(guest.pop_to_guest().is_none(), "none of it is for the guest that opened since");
     }
 }

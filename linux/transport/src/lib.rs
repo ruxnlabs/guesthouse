@@ -10,7 +10,7 @@ mod stream;
 
 pub use frame::{
     EVENT_ANSWERS_RESETS, EVENT_AT_REST, FLAG_ANSWER_RESETS, FrameFlags, FrameHeader, FrameKind, HEADER_SIZE,
-    MAX_OUTGOING_PAYLOAD,
+    MAX_OUTGOING_PAYLOAD, WINDOW_RANGE_GRAIN, WINDOW_SIZE,
 };
 pub use ranges::{GpaRange, GpaRanges, split_ranges};
 pub use stream::{Frame, FrameStream};

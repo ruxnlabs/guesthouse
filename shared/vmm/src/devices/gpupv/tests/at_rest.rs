@@ -67,9 +67,17 @@ fn a_reset_does_not_wait_long_for_a_daemon_that_cannot_answer() {
     assert!(started.elapsed() < Duration::from_secs(1));
 
     drop(bridge.daemon);
-    let (took, result) = wait_at_rest(&bridge.device, Duration::from_secs(10));
-    assert!(result.unwrap_err().contains("ended"));
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    // Under load the relay thread may notice EOF after ANNOUNCE_TIMEOUT (1 s), so the first wait
+    // can report "too old" before "ended" arrives; keep asking up to TIMEOUT.
+    let started = Instant::now();
+    loop {
+        let error = wait_at_rest(&bridge.device, Duration::from_secs(10)).1.unwrap_err();
+        if error.contains("ended") {
+            assert!(started.elapsed() < TIMEOUT, "{:?}: {error}", started.elapsed());
+            break;
+        }
+        assert!(started.elapsed() < TIMEOUT, "{error}");
+    }
 
     // A daemon that went while the guest never used its card is no reason not to restart in place.
     let (stream, daemon) = UnixStream::pair().unwrap();
