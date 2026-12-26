@@ -100,12 +100,8 @@ fn a_raw_disk_that_begins_as_a_qcow2_stays_a_raw_one() {
 fn a_packed_raw_disk_and_its_snapshots_round_trip_on_qemu() {
     let (here, there) = (Scratch::new(), Scratch::new());
     let (from, to) = (roomy_pc(&here), roomy_pc(&there));
-    let machine = Machine {
-        vmm_backend: VmmBackend::Qemu,
-        disk_format: Some(DiskFormat::Raw),
-        netvsp: true,
-        ..native(&from)
-    };
+    let machine =
+        Machine { vmm_backend: VmmBackend::Qemu, disk_format: Some(DiskFormat::Raw), ..native(&from) };
     machine.save(&from).unwrap();
     let host = RecordingHost::default();
     let mut task = Task::new(&from, &host, "take_snapshot", machine.clone());
@@ -115,7 +111,6 @@ fn a_packed_raw_disk_and_its_snapshots_round_trip_on_qemu() {
     let copy = import(&to, &file, None, &mut |_| {}).unwrap().machine;
     assert_eq!(copy.vmm_backend, VmmBackend::Qemu);
     assert_eq!(copy.disk_format, Some(DiskFormat::Raw));
-    assert!(copy.netvsp, "a switch to the native backend needs it");
     assert_eq!(fs::read(&copy.disk).unwrap(), fs::read(&machine.disk).unwrap());
     let snapshot = &list_snapshots(&to, &copy)[0];
     assert_eq!(snapshot.name, "Before");
@@ -235,10 +230,13 @@ fn imported_native_windows_can_boot_and_switch_back_even_from_before_the_hyper_v
         with_native_backend(&there, &to);
         let made = import(&to, &file, None, &mut |_| {}).unwrap();
         let copy = load(&to, &made.machine.id).unwrap();
-        assert_eq!(network_start_problems(&to, &copy, &[]), Vec::<String>::new());
         assert!(copy.netvsp && !copy.virtio_net && copy.virtio_disk);
         assert!(made.notes.iter().any(|note| note.contains("guesthouse-bus-helper")));
+        assert!(
+            network_start_problems(&to, &copy, &[]).iter().any(|why| why.contains("guesthouse-bus-helper"))
+        );
         there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        assert_eq!(network_start_problems(&to, &copy, &[]), Vec::<String>::new());
         check_to_native(&to, &copy).unwrap();
 
         // The native start can now move the boot disk to NVMe before switching, as instructed.
@@ -356,4 +354,118 @@ fn imported_native_windows_on_virtio_or_trial_with_native_backend_present_keeps_
     let note = made.notes.iter().find(|n| n.contains("can't start on it here")).unwrap();
     assert!(note.contains("odd.qcow2") && note.contains("can't switch to QEMU"), "{note}");
     assert!(!note.contains("the QEMU backend"), "must not offer what it rules out: {note}");
+}
+
+#[test]
+fn imported_netvsp_choice_is_preserved_across_backends_and_explains_incompatible_targets() {
+    use crate::native_vmm::NativeVmmLaunchPlan;
+    use crate::network_settings::network_start_problems;
+    use crate::slots;
+    use crate::vm_args::{Boot, VmPlan};
+
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+
+    // 1. Native raw Plain with explicit netvsp=true preserves netvsp and reports missing helper/arch.
+    let plain_native = Machine { kind: Kind::Plain, netvsp: true, nvme: false, tpm: false, ..native(&from) };
+    plain_native.save(&from).unwrap();
+    let plain_file = here.path("plain-netvsp.guesthouse");
+    exported(&from, &plain_native, &plain_file).unwrap();
+    let mut reader = Reader::new(BufReader::new(File::open(&plain_file).unwrap())).unwrap();
+    assert!(read_settings(&mut reader).unwrap().netvsp);
+
+    with_native_backend(&there, &to);
+    let no_helper = import(&to, &plain_file, Some("PlainNoHelper"), &mut |_| {}).unwrap();
+    let copy_no_helper = load(&to, &no_helper.machine.id).unwrap();
+    assert!(copy_no_helper.netvsp && copy_no_helper.vmm_backend == VmmBackend::Native);
+    let expected_missing = if cfg!(target_arch = "x86_64") { "guesthouse-bus-helper" } else { "x86-64" };
+    assert!(no_helper.notes.iter().any(|n| n.contains(expected_missing)), "{:?}", no_helper.notes);
+    assert!(network_start_problems(&to, &copy_no_helper, &[]).iter().any(|p| p.contains(expected_missing)));
+
+    there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+    let with_helper = import(&to, &plain_file, Some("PlainNetvsp"), &mut |_| {}).unwrap();
+    let copy = load(&to, &with_helper.machine.id).unwrap();
+    assert!(copy.netvsp && copy.vmm_backend == VmmBackend::Native);
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            with_helper.notes.iter().any(|n| n.contains("runs on the native backend, as it did there")),
+            "{:?}",
+            with_helper.notes
+        );
+        assert!(network_start_problems(&to, &copy, &[]).is_empty());
+        let bins = crate::vmm_backend::find_native_vmm_binaries(&to.paths).unwrap();
+        let plan = VmPlan::new(&to, &copy, Boot::Plain { iso: String::new() }, slots::first(), 0);
+        let launch = NativeVmmLaunchPlan::build(&plan, &copy, &bins).unwrap();
+        assert!(launch.args.windows(2).any(|w| w == ["--net-card", "netvsp"]), "{:?}", launch.args);
+        assert!(launch.args.windows(2).any(|w| w == ["--hyperv", "on"]), "{:?}", launch.args);
+    } else {
+        assert!(with_helper.notes.iter().any(|n| n.contains("x86-64")), "{:?}", with_helper.notes);
+    }
+
+    // 2. QEMU-backed Windows and Plain exports with netvsp=true preserve netvsp across QEMU import
+    // and warn on incompatible targets (missing VMM, missing helper, or ARM64).
+    for (label, kind) in [("QemuWin", Kind::Windows), ("QemuPlain", Kind::Plain)] {
+        let qemu_vm = Machine {
+            kind,
+            vmm_backend: VmmBackend::Qemu,
+            disk_format: Some(DiskFormat::Raw),
+            netvsp: true,
+            virtio_net: false,
+            tpm: false,
+            ..native(&from)
+        };
+        qemu_vm.save(&from).unwrap();
+        let file = here.path(&format!("{label}.guesthouse"));
+        exported(&from, &qemu_vm, &file).unwrap();
+
+        let bare_scratch = Scratch::new();
+        let bare = roomy_pc(&bare_scratch);
+        let imported_bare = import(&bare, &file, Some(label), &mut |_| {}).unwrap();
+        assert!(imported_bare.machine.netvsp && imported_bare.machine.vmm_backend == VmmBackend::Qemu);
+        let want_bare = if cfg!(target_arch = "x86_64") { "guesthouse-vmm was not found" } else { "x86-64" };
+        assert!(
+            imported_bare
+                .notes
+                .iter()
+                .any(|n| n.contains(want_bare) && n.contains("On QEMU that setting is unused")),
+            "{label}: {:?}",
+            imported_bare.notes
+        );
+
+        with_native_backend(&bare_scratch, &bare);
+        let imported_no_helper =
+            import(&bare, &file, Some(&format!("{label}NoHelper")), &mut |_| {}).unwrap();
+        assert!(imported_no_helper.machine.netvsp);
+        assert!(
+            imported_no_helper.notes.iter().any(|n| n.contains(expected_missing)),
+            "{label}: {:?}",
+            imported_no_helper.notes
+        );
+
+        bare_scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        let imported_ok = import(&bare, &file, Some(&format!("{label}Ok")), &mut |_| {}).unwrap();
+        assert!(imported_ok.machine.netvsp);
+        assert_eq!(
+            imported_ok.notes.iter().any(|n| n.contains("On QEMU that setting is unused")),
+            !cfg!(target_arch = "x86_64"),
+            "{label}: {:?}",
+            imported_ok.notes
+        );
+    }
+
+    // 3. Plain without netvsp stays netvsp=false, and ineligible kinds drop netvsp.
+    let plain_off = Machine { kind: Kind::Plain, netvsp: false, tpm: false, ..native(&from) };
+    plain_off.save(&from).unwrap();
+    let plain_off_file = here.path("plain-off.guesthouse");
+    exported(&from, &plain_off, &plain_off_file).unwrap();
+    let imported_off = import(&to, &plain_off_file, Some("PlainOff"), &mut |_| {}).unwrap();
+    assert!(!imported_off.machine.netvsp);
+
+    let linux_gpu_crafted = crafted(
+        &here,
+        &Machine { linux_gpu: true, netvsp: true, tpm: false, ..raw_settings() },
+        &[("disk.raw.packed", packed(&here, 1)), ("vars.fd", vec![0; 16])],
+    );
+    let imported_lgpu = import(&to, &linux_gpu_crafted, Some("PlainGpu"), &mut |_| {}).unwrap();
+    assert!(!imported_lgpu.machine.netvsp);
 }

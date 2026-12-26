@@ -1,8 +1,8 @@
 //! `show`: prints a machine's settings as aligned text lines or structured JSON.
 
 use super::change::{
-    ALLOW_MCP_ADMIN, ALLOW_MCP_EXEC, MCP_CP_MAX_MIB, PROFILE, START_SNAPSHOTS, STREAM_CLOCKS, VIRTIO_DISK,
-    VIRTIO_NET, has_sound, must_be_off, native_plain_net_card, switch,
+    ALLOW_MCP_ADMIN, ALLOW_MCP_EXEC, MCP_CP_MAX_MIB, NETVSP, PROFILE, START_SNAPSHOTS, STREAM_CLOCKS,
+    VIRTIO_DISK, has_sound, must_be_off, net_card, switch,
 };
 use super::json_out::{Output, non_empty};
 use super::{backend, drive, kind_word, mcp_folder};
@@ -133,6 +133,14 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
             (on, _) => switch(on),
         };
         line(out, VIRTIO_DISK, &done_to_windows(disk))?;
+        if machine.netvsp {
+            let value = if machine.virtio_net {
+                "on (only for a Windows without the virtio network driver)"
+            } else {
+                "on"
+            };
+            line(out, NETVSP, &value)?;
+        }
         if machine.windows_maker() == Some(GpuMaker::Nvidia) {
             line(out, "dlss", &done_to_windows(switch(machine.nvapi_wrapper())))?;
             line(out, STREAM_CLOCKS, &switch(machine.stream_clocks()))?;
@@ -173,16 +181,7 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
     line(out, "idle-minutes", &pause_settings.idle_minutes)?;
     line(out, "throwaway", &switch(machine.throwaway))?;
     if machine.kind == Kind::Plain {
-        if crate::vmm_backend::runs_native(machine) {
-            let card = native_plain_net_card(context);
-            line(
-                out,
-                VIRTIO_NET,
-                &format!("{} (QEMU setting; native uses {card})", switch(machine.virtio_net)),
-            )?;
-        } else {
-            line(out, VIRTIO_NET, &switch(machine.virtio_net))?;
-        }
+        net_card::show_plain(context, machine, out)?;
     }
     if machine.kind != Kind::Linux {
         line(out, "network", &machine.network_mode.name())?;
@@ -239,6 +238,7 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
     if let Some(note) = crate::token_change::refused_note(context, machine) {
         writeln!(out, "{note}")?;
     }
+    net_card::show_refused_note(context, machine, out)?;
     Ok(())
 }
 
@@ -310,6 +310,7 @@ fn show_json(context: &Context, machine: &Machine) -> Result<Value> {
             "virtio_disk_leaving",
             json!((!from_drive).then(|| crate::actions::virtio_disk_is_leaving(context, machine))),
         );
+        put(&mut map, "netvsp", json!(machine.netvsp));
         if machine.windows_maker() == Some(GpuMaker::Nvidia) {
             put(&mut map, "dlss", json!((!from_drive).then(|| machine.nvapi_wrapper())));
             put(&mut map, "stream_clocks", json!(machine.stream_clocks()));
@@ -366,6 +367,7 @@ fn show_json(context: &Context, machine: &Machine) -> Result<Value> {
     put(&mut map, "lease", json!(crate::lease::of(context, machine)?));
     if machine.kind == Kind::Plain {
         put(&mut map, "virtio_net", json!(machine.virtio_net));
+        put(&mut map, "netvsp", json!(machine.netvsp));
     }
     if machine.kind != Kind::Linux {
         put(&mut map, "network", json!(machine.network_mode));

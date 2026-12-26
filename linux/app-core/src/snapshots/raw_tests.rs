@@ -347,19 +347,80 @@ fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
         let now = Machine { virtio_net: true, vmm_backend: VmmBackend::Native, ..early };
         now.save_whole(&context).unwrap();
         task.machine = now.clone();
+        // Without guesthouse-vmm, netvsp on must not be suggested.
+        let refused_no_vmm = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(refused_no_vmm.contains("guesthouse-vm backend raw qemu"), "{refused_no_vmm}");
+        assert!(!refused_no_vmm.contains("netvsp on"), "{refused_no_vmm}");
+        assert_eq!(time_of(&context, &now), (2, true), "nothing has changed");
+
+        // With guesthouse-vmm but without guesthouse-bus-helper, netvsp on must not be suggested
+        // and restoring even with netvsp=true is refused because the restored snapshot would need
+        // NetVSP without a helper.
+        crate::testing::with_native_backend(&scratch, &context);
+        let refused_no_helper = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(!refused_no_helper.contains("netvsp on"), "{refused_no_helper}");
+        let with_netvsp = Machine { netvsp: true, ..now.clone() };
+        with_netvsp.save_whole(&context).unwrap();
+        task.machine = with_netvsp.clone();
+        let refused_netvsp_no_helper = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(
+            refused_netvsp_no_helper.contains(if cfg!(target_arch = "x86_64") {
+                "guesthouse-bus-helper"
+            } else {
+                "x86-64"
+            }),
+            "{refused_netvsp_no_helper}"
+        );
+        assert_eq!(time_of(&context, &now), (2, true), "nothing has changed");
+
+        // Once guesthouse-bus-helper is present, x86-64 suggests netvsp on and allows restoring
+        // with netvsp=true; switching to QEMU works on every architecture.
+        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        now.save_whole(&context).unwrap();
+        task.machine = now.clone();
         let refused = go_back(&mut task, &tag).unwrap_err().0;
         assert!(refused.contains("guesthouse-vm backend raw qemu"), "{refused}");
+        assert_eq!(
+            refused.contains("guesthouse-vm set raw netvsp on"),
+            cfg!(target_arch = "x86_64"),
+            "{refused}"
+        );
         assert_eq!(time_of(&context, &now), (2, true), "nothing has changed");
-        // The card that every Windows has a driver for, and the other backend.
-        for fits in [
-            Machine { netvsp: true, ..now.clone() },
-            Machine { vmm_backend: VmmBackend::Qemu, ..now.clone() },
-        ] {
+
+        if cfg!(target_arch = "x86_64") {
             live_on(&context, &now, 2);
-            fits.save_whole(&context).unwrap();
-            task.machine = fits;
+            with_netvsp.save_whole(&context).unwrap();
+            task.machine = with_netvsp;
             go_back(&mut task, &tag).unwrap();
             assert_eq!(time_of(&context, &now), (1, true));
         }
+        live_on(&context, &now, 2);
+        let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..now.clone() };
+        on_qemu.save_whole(&context).unwrap();
+        task.machine = on_qemu;
+        go_back(&mut task, &tag).unwrap();
+        assert_eq!(time_of(&context, &now), (1, true));
+    }
+}
+
+#[test]
+fn a_snapshot_on_the_native_virtio_disk_is_no_reason_to_go_to_qemu() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    crate::testing::with_native_backend(&scratch, &context);
+    let early = Machine { virtio_disk: true, vmm_backend: VmmBackend::Native, ..native(&context) };
+    early.save_whole(&context).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "take_snapshot", early.clone());
+    let tag = make_snapshot(&mut task, "Early", false).unwrap();
+    live_on(&context, &early, 2);
+    // QEMU can't bring that one back, whichever controller Windows starts from today.
+    for virtio_disk in [false, true] {
+        let now = Machine { virtio_net: true, virtio_disk, ..early.clone() };
+        now.save_whole(&context).unwrap();
+        task.machine = now;
+        let refused = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(refused.contains("no driver yet for a network card"), "{refused}");
+        assert!(!refused.contains("QEMU"), "{refused}");
     }
 }

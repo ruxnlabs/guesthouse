@@ -292,6 +292,15 @@ fn gone_back(context: &Context, machine: &Machine, to: &Setup) -> Result<Machine
     Ok(back)
 }
 
+/// The target machine for a new [`put_back`], refusing first if a previous going back left
+/// `old-disk` in the way.
+pub(crate) fn preview_go_back(context: &Context, machine: &Machine, to: &Setup) -> Result<Machine> {
+    if going(context, machine).is_some() {
+        return Err(Failure(in_the_way(&inside(context, machine, FOLDER))));
+    }
+    gone_back(context, machine, to)
+}
+
 /// Puts the machine back on the disks it had, and keeps the ones it has now in their place. Returns what there
 /// is to say of it.
 ///
@@ -316,6 +325,10 @@ pub(crate) fn put_back(context: &Context, machine: &mut Machine) -> Result<Optio
     if kept_format == DiskFormat::Qcow2 {
         check_before_use(&old.kept.disk, &old.kept.backing_files, "The machine did not go back")?;
     }
+    let target = preview_go_back(context, machine, &old.kept)?;
+    if old.kept.backend == VmmBackend::Native {
+        crate::backend_switch::check_go_back_to_native(context, &target)?;
+    }
     keep(context, machine, old.kept.clone())?;
     // All that is to be put back can be read. A link leads to somebody else's.
     let folder = inside(context, machine, FOLDER);
@@ -330,7 +343,6 @@ pub(crate) fn put_back(context: &Context, machine: &mut Machine) -> Result<Optio
         }
     }
     snapshot_state::check_kept(context, machine, &folder.join(STATE_FOLDER))?;
-    gone_back(context, machine, &old.kept)?;
     cut::point();
     let new = inside(context, machine, NEW_FOLDER);
     fs::write(new.join(GOING_MARK), "")?;

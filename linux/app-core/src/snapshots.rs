@@ -303,22 +303,61 @@ fn check_controller(context: &Context, machine: &Machine, tag: &str) -> Result<(
     Ok(())
 }
 
-/// Refuses a snapshot whose Windows has no driver for the network card it would have after going back, on the
-/// backend the machine is on. Its next start would be refused, with the disk of today gone by then. One that
-/// has none today either can't lose it.
+/// Refuses a snapshot whose Windows has no usable network card after going back, on the backend the
+/// machine is on. Its next start would be refused, with the disk of today gone by then. One that
+/// cannot start with a network today either can't lose it.
 fn check_card(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
-    if !runs_native(machine) || card_problem(machine).is_some() {
+    if !runs_native(machine) || card_problem(context, machine, false).is_some() {
         return Ok(());
     }
     let note = fs::read_to_string(snapshot_file(context, machine, tag, ".json"))?;
     let after = Machine { virtio_net: snapshot_state::card_after(machine, &note), ..machine.clone() };
-    if card_problem(&after).is_none() {
+    let Some(problem) = card_problem(context, &after, false) else {
         return Ok(());
+    };
+    // Back to one that starts from the native virtio disk only goes from the native backend.
+    let on_virtio =
+        serde_json::from_str::<serde_json::Value>(&note).is_ok_and(|note| note["virtio_disk"] == true);
+    let can_switch_qemu = !on_virtio
+        && !machine.virtio_disk
+        && !machine.installing
+        && !crate::backend_switch::first_start_is_due(context, machine)
+        && crate::old_disk::old_disk(context, machine).is_none();
+    if after.netvsp {
+        let qemu_hint = if can_switch_qemu {
+            format!(" Or switch the machine to QEMU first: guesthouse-vm backend {} qemu.", machine.id)
+        } else {
+            String::new()
+        };
+        return Err(Failure(format!(
+            "Windows in this snapshot would need the Hyper-V network card on the native backend. \
+             {problem}{qemu_hint}"
+        )));
     }
+    let netvsp = if card_problem(context, &Machine { netvsp: true, ..after }, false).is_none() {
+        format!(
+            " Or enable the Hyper-V network card (Windows includes the driver): guesthouse-vm set {} netvsp on.",
+            machine.id
+        )
+    } else {
+        String::new()
+    };
+    let qemu = if can_switch_qemu {
+        format!(
+            " Switch the machine to QEMU first: guesthouse-vm backend {} qemu. Then go back to the snapshot.",
+            machine.id
+        )
+    } else if machine.virtio_disk && !on_virtio {
+        format!(
+            " Move Windows off the native virtio disk first (guesthouse-vm set {} virtio-disk off, start \
+             and shut it down once), then switch to QEMU before going back to the snapshot.",
+            machine.id
+        )
+    } else {
+        String::new()
+    };
     Err(Failure(format!(
-        "Windows in this snapshot has no driver yet for a network card of the native backend. Switch the \
-         machine to QEMU first: guesthouse-vm backend {} qemu. Then go back to the snapshot.",
-        machine.id
+        "Windows in this snapshot has no driver yet for a network card of the native backend.{qemu}{netvsp}"
     )))
 }
 

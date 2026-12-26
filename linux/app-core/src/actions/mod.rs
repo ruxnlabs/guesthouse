@@ -117,7 +117,12 @@ pub(crate) use virtio_disk::{
     pending as virtio_disk_pending, scratch_disk as virtio_scratch_disk,
     state_files as virtio_disk_state_files, try_after_going_back as try_virtio_disk_after_going_back,
 };
-pub(crate) use virtio_net::state_files as virtio_net_state_files;
+#[cfg(test)]
+pub(crate) use virtio_net::install_test_driver_files as install_test_virtio_net_driver;
+pub(crate) use virtio_net::{
+    has_driver_files as has_virtio_net_driver, refused_reason as virtio_net_refused_reason,
+    retry as retry_virtio_net, state_files as virtio_net_state_files,
+};
 use window_speed::apply_window_speed;
 
 const LOCK_FILE: &str = "guesthouse.lock";

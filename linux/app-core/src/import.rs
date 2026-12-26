@@ -161,10 +161,22 @@ fn machine_from(
         // Where a start moved a Windows machine's disk and card: its Windows boots from there.
         virtio_disk: carried.kind == Kind::Windows && carried.virtio_disk,
         virtio_net: carried.kind == Kind::Windows && carried.virtio_net,
-        // Older exports have no Hyper-V setting. Without NetKVM this is the one native
-        // adapter Windows can use, including for the start needed to leave a virtio disk.
-        netvsp: carried.kind == Kind::Windows
-            && (carried.netvsp || (native && cfg!(target_arch = "x86_64") && !carried.virtio_net)),
+        // Keep an explicit Hyper-V card choice for guest kinds that can use it on the native
+        // backend, whichever backend the machine runs on now. Legacy exports without `netvsp`
+        // still default native Windows without NetKVM to NetVSP on x86-64 so it can start.
+        netvsp: {
+            let explicit = carried.netvsp
+                && (carried.kind == Kind::Windows
+                    || (carried.kind == Kind::Plain
+                        && opencore.is_empty()
+                        && android_data.is_empty()
+                        && !carried.own_linux_gpu()));
+            let legacy_native_windows = native
+                && carried.kind == Kind::Windows
+                && cfg!(target_arch = "x86_64")
+                && !carried.virtio_net;
+            explicit || legacy_native_windows
+        },
         opencore,
         android_data,
         android_play: carried.android_play,
@@ -180,8 +192,24 @@ fn machine_from(
     fit_to_this_pc(context, &mut machine, notes);
     if native {
         notes.push(native_note(context, &machine, false));
-    } else if carried.vmm_backend == VmmBackend::Native {
-        notes.push("It ran on the native backend there, and runs on QEMU here.".to_owned());
+    } else {
+        if carried.vmm_backend == VmmBackend::Native {
+            notes.push("It ran on the native backend there, and runs on QEMU here.".to_owned());
+        }
+        if machine.netvsp && !(machine.kind == Kind::Windows && machine.virtio_net) {
+            if !cfg!(target_arch = "x86_64") {
+                notes.push(
+                    "It keeps the Hyper-V network card saved for the native backend, which is only \
+                     available on x86-64 hosts. On QEMU that setting is unused."
+                        .to_owned(),
+                );
+            } else if let Some(why) = crate::native_vmm::net::netvsp_helper_problem(context) {
+                notes.push(format!(
+                    "It keeps the Hyper-V network card saved for the native backend, which can't be \
+                     used here: {why} On QEMU that setting is unused."
+                ));
+            }
+        }
     }
     let cap = max_vram_gib_for(context, &machine);
     if machine.vram_gib > cap {

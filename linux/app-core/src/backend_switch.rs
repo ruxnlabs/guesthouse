@@ -203,7 +203,7 @@ pub(crate) fn wanted(machine: &Machine, to: VmmBackend) -> Result<Machine> {
 /// Whether the native backend can run the machine here with a network. Gives what it goes without there.
 pub(crate) fn check_to_native(context: &Context, machine: &Machine) -> Result<Option<String>> {
     check_native(context, machine)?;
-    if let Some(problem) = card_problem(machine) {
+    if let Some(problem) = card_problem(context, machine, false) {
         return Err(Failure(problem));
     }
     // Windows starts without the folder, and any other guest would not start.
@@ -384,6 +384,7 @@ fn put_on(context: &Context, before: &Machine, setup: &Setup) -> Result<Machine>
         || saved.virtio_disk != before.virtio_disk
         || saved.nvme != before.nvme
         || saved.virtio_net != before.virtio_net
+        || saved.netvsp != before.netvsp
         || saved.installing != before.installing
         || saved.system_drive != before.system_drive
         || saved.kind != before.kind
@@ -470,18 +471,48 @@ pub fn put_back(task: &mut Task, to: &str) -> Result<()> {
     go_back(task, &old)
 }
 
+/// Checks whether returning to a kept native disk produces a startable native machine, using the
+/// kept disk's driver state together with today's card and host settings.
+pub(crate) fn check_go_back_to_native(context: &Context, target: &Machine) -> Result<Option<String>> {
+    check_native(context, target)?;
+    if let Some(problem) = card_problem(context, target, false) {
+        if target.kind == Kind::Windows && !target.virtio_net && !target.netvsp {
+            if card_problem(context, &Machine { netvsp: true, ..target.clone() }, false).is_none() {
+                return Err(Failure(format!(
+                    "Windows on the kept native disk has no driver for a network card enabled by default on \
+                     the native backend. Enable the Hyper-V network card (Windows includes the driver) first \
+                     with guesthouse-vm set {} netvsp on, then go back to it.",
+                    target.id
+                )));
+            }
+            return Err(Failure::new(
+                "Windows on the kept native disk has no driver for a network card of the native backend \
+                 here.",
+            ));
+        }
+        return Err(Failure(problem));
+    }
+    match share_problem(context, target) {
+        Some(problem) if target.kind != Kind::Windows => Err(Failure(problem)),
+        without => Ok(without),
+    }
+}
+
 /// [`put_back`] to `old`, for a machine that is off.
 pub(crate) fn go_back(task: &mut Task, old: &OldDisk) -> Result<()> {
     let (context, machine, to) = (task.context, task.machine.clone(), &old.kept.disk);
-    if old.kept.backend == VmmBackend::Native {
-        check_native(context, &machine)?;
-    }
+    let share_without = if old.kept.backend == VmmBackend::Native {
+        let target = old_disk::preview_go_back(context, &machine, &old.kept)?;
+        check_go_back_to_native(context, &target)?
+    } else {
+        None
+    };
     task.step(&format!("Going back to {to}"));
     let left = old.left_by_going_back(&machine);
     let said = old_disk::put_back(context, &mut task.machine)?;
     let without = (!left.is_empty())
         .then(|| format!("No longer attached, as the other backend can't read it: {}.", left.join(", ")));
-    task.error = without.into_iter().chain(said).collect::<Vec<_>>().join(" ");
+    task.error = without.into_iter().chain(share_without).chain(said).collect::<Vec<_>>().join(" ");
     Ok(write_log(context, &format!("{} is back on {to}", machine.id))?)
 }
 

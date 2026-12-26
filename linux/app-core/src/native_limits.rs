@@ -146,9 +146,7 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         check_ram(machine.ram_gib)?;
     }
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
-    if machine.netvsp && !machine.virtio_net && native.bus_helper.is_none() {
-        return Err(Failure::new(NO_NETVSP_HELPER));
-    }
+    crate::native_vmm::net::check_selected_card(machine, native.bus_helper.is_some())?;
     // Any start can end up without the GPU, and then takes this one.
     firmware_there(native_code(&context.paths.firmware, machine.tpm, false)?)?;
     // A machine doesn't lose its GPU by a move. One that has none here on QEMU either starts there as well.

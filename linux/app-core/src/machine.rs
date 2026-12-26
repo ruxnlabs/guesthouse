@@ -243,8 +243,10 @@ pub struct Machine {
     /// it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub virtio_net: bool,
-    /// Keep the native Hyper-V adapter available even across a switch to QEMU. Older builds
-    /// cannot read a machine with this setting, so only write it when needed.
+    /// Use the native Hyper-V network card (and Hyper-V settings) on x86-64 instead of virtio,
+    /// kept across switches to QEMU. Enables networking for Windows without NetKVM and for plain
+    /// Windows VMs without GPU-PV. Older builds cannot read a machine with this setting, so only
+    /// write it when needed.
     #[serde(default, skip_serializing_if = "is_off")]
     pub netvsp: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.

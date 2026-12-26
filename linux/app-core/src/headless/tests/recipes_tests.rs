@@ -304,6 +304,30 @@ fn recipe_lean_and_scan_all_succeed_with_a_persistent_flush_warning_and_fail_on_
         assert_eq!(failure_of(result), fallback, "{command}");
     }
 
+    // Nor is a failure of the follow-up task that of a command that had finished its work by then.
+    for (command, _, done_line, _) in cases {
+        let successor = TaskRecord {
+            action: "apply_display".into(),
+            machine: vm.id.clone(),
+            failed: true,
+            error: "The screen would not change.".into(),
+            ..Default::default()
+        };
+        let replaced =
+            scratch.write("record-failed-successor.json", serde_json::to_string(&successor).unwrap());
+        let script = format!(
+            "#!/bin/sh\nflock '{}' sh -c \"cat '{}' > '{}'\"\n",
+            context.paths.runtime.display(),
+            replaced.display(),
+            crate::tasks::task_path(&context, None).display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+
+        let (out, result) = said(&context, command);
+        assert_eq!(result, Ok(()), "{command}: {out}");
+        assert!(out.contains(done_line) && !out.contains("The screen"), "{command}: {out}");
+    }
+
     // Without a warning and with an empty task error on failure, the fallback message is used.
     server.failed_flush.store(false, Ordering::SeqCst);
     for (command, action, _, fallback) in cases {

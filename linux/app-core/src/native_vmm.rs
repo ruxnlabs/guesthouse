@@ -41,7 +41,7 @@ use std::sync::Arc;
 mod bwrap;
 mod disks;
 pub(crate) mod firmware;
-mod net;
+pub(crate) mod net;
 mod ports;
 mod reach;
 mod serial;

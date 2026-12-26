@@ -212,7 +212,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              app-windows, remote-view, stream-clocks, auto-snapshot,
                              start-snapshots, share-read-only, iso, throwaway, vendor-id,
                              backing-files, allow-mcp, allow-mcp-exec, allow-mcp-admin,
-                             mcp-cp-max-mib, virtio-net, virtio-disk, backend, on-close,
+                             mcp-cp-max-mib, virtio-net, netvsp, virtio-disk, backend, on-close,
                              pause-on-sleep, idle-action, idle-minutes, system-drive
                              allow-mcp-exec lets ruxn-mcp run commands in the guest and
                              allow-mcp-admin lets them ask for administrator rights, both only with
@@ -233,9 +233,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              machine nobody has used for idle-minutes (5 to 1440): off, pause or
                              shutdown. system-drive has a Windows machine that is off start from a
                              whole drive of this PC, by its name in /dev/disk/by-id or a path to it,
-                             or none for its image. virtio-disk off has a Windows machine's next
-                             start move its disk from virtio to NVMe, which a change of its backend
-                             needs. set MACHINE backend native|qemu also accepts --keep-old
+                             or none for its image. virtio-net retry clears a failed virtio-net move
+                             on Windows so the next QEMU start tries again. netvsp on uses the
+                             Hyper-V network card and Hyper-V settings on the native backend
+                             (x86-64, for Windows or a plain Windows VM without GPU-PV). virtio-disk
+                             off has a Windows machine's next start move its disk from virtio to
+                             NVMe, which a change of its backend needs. set MACHINE backend
+                             native|qemu also accepts --keep-old
   backend MACHINE [native|qemu [--keep-old]]
                              show the backend and disk format, or switch a stopped machine.
                              Raw disks stay in place with all changes. Use --keep-old to keep
@@ -716,8 +720,7 @@ fn run_task_if(
 }
 
 /// Starts a short task (`recipe`, `lean`, `scan-all`) that exits once its work finishes, and
-/// checks its own process exit status alongside the slot record so a succeeding follow-up task in
-/// the same slot cannot mask a failure.
+/// goes by its own exit status, as the slot can be another task's by the time it is read.
 fn run_short_task(
     context: &Context,
     machine: &Machine,
@@ -746,12 +749,10 @@ fn run_short_task(
     };
     let record = crate::tasks::read_task(context, Some(slot));
     let mut found = status_after(context, machine, slot);
-    if !exit.success() {
-        found.failed = true;
-        if record.action != action {
-            found.error.clear();
-        }
+    if record.action != action || record.failed == exit.success() {
+        found.error.clear();
     }
+    found.failed = !exit.success();
     Ok(Some(found))
 }
 
