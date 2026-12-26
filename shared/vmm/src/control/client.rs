@@ -63,7 +63,9 @@ impl<S> ClientConn<S> {
     pub(super) fn disconnect_gamepads(&mut self, target: &InputTarget<'_>) {
         let mask = std::mem::take(&mut self.connected_gamepads);
         for pad in 0..4u8 {
-            if (mask & (1u8 << pad)) != 0 {
+            let owner = &target.pads[usize::from(pad)];
+            if (mask & (1u8 << pad)) != 0 && owner.get() == Some(self.id) {
+                owner.set(None);
                 let _ =
                     target.vm.send_gamepad(VmmGamepadState { pad, connected: false, ..Default::default() });
             }
@@ -168,8 +170,13 @@ pub(super) fn process_buffered_lines<S>(
             let reply = match parse_gamepad_state(&req) {
                 Ok(state) => {
                     client.persistent_input = true;
-                    match target.vm.send_gamepad(state) {
+                    let owner = &target.pads[usize::from(state.pad)];
+                    let anothers = !state.connected && owner.get().is_some_and(|id| id != client.id);
+                    match if anothers { Ok(()) } else { target.vm.send_gamepad(state) } {
                         Ok(()) => {
+                            if !anothers {
+                                owner.set(state.connected.then_some(client.id));
+                            }
                             let bit = 1u8 << state.pad;
                             if state.connected {
                                 client.connected_gamepads |= bit;

@@ -392,6 +392,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_gamepad_stays_when_only_an_earlier_connection_of_it_ends() {
+        use std::io::{BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("vmm.sock");
+        let target = Arc::new(MockTarget::new(None));
+        let vm = Arc::clone(&target) as Arc<dyn VmControlTarget>;
+        let mut server = crate::control::ControlServer::start(sock.clone(), vm).unwrap();
+        let ask = |client: &UnixStream, request: Value| {
+            writeln!(&mut &*client, "{request}").unwrap();
+            let reply = guesthouse_basics::capped_line::read_capped_line(&mut BufReader::new(client), 4096);
+            assert!(reply.unwrap().unwrap().contains("\"ok\":true"));
+        };
+        let connect = || {
+            let client = UnixStream::connect(&sock).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+        };
+        let (first, second) = (connect(), connect());
+        for client in [&first, &second] {
+            ask(client, json!({"op": "gamepad", "pad": 0, "connected": true}));
+        }
+        drop(first);
+        // The server takes the end of one connection before a later request of another.
+        std::thread::sleep(Duration::from_millis(100));
+        ask(&second, json!({"op": "status"}));
+        assert_eq!(target.gamepads.lock().unwrap().len(), 2, "still plugged in");
+        drop(second);
+        server.shutdown();
+        let states = target.gamepads.lock().unwrap();
+        assert_eq!(states.iter().map(|s| s.connected).collect::<Vec<_>>(), [true, true, false]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn gamepad_disconnects_on_control_client_eof() {
         use std::io::{BufReader, Write};
         use std::os::unix::net::UnixStream;

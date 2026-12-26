@@ -260,6 +260,11 @@ impl UsbHidGamepad {
         }
     }
 
+    /// Another pad comes in its place, or none.
+    pub(super) fn unplug(&mut self) {
+        *self = Self::new(self.pad);
+    }
+
     pub(super) fn is_configured(&self) -> bool {
         self.config_value != 0
     }
@@ -294,12 +299,15 @@ impl UsbDevice for UsbHidGamepad {
         SPEED_HIGH
     }
 
+    /// What the player holds outlasts it, and the guest hears of that once it listens again.
     fn reset(&mut self) {
         self.config_value = 0;
         self.idle = 0;
         self.protocol = 1;
-        self.current = neutral_report();
         self.reports.clear();
+        if self.current != neutral_report() {
+            self.reports.push_back(self.current);
+        }
     }
 
     fn handle_control(&mut self, setup: SetupPacket, _data_out: &[u8]) -> ControlResult {
@@ -373,6 +381,22 @@ mod tests {
     #[test]
     fn report_descriptor_bit_length_matches_wire_report_size() {
         assert_eq!(input_bit_length(GAMEPAD_REPORT_DESC), GAMEPAD_REPORT_LEN * 8);
+    }
+
+    #[test]
+    fn what_a_player_holds_outlasts_a_reset_of_the_port_but_not_the_pad() {
+        let held =
+            VmmGamepadState { connected: true, buttons: BTN_A, lx: 12_000, rt: 255, ..Default::default() };
+        let mut pad = UsbHidGamepad::new(0);
+        assert!(pad.update(&held));
+        pad.reset();
+        let TransferResult::Complete(report) = pad.handle_transfer(0x81, &[], 64) else {
+            panic!("the guest has to hear of the held button")
+        };
+        assert_eq!(report, encode_report(&held));
+        pad.unplug();
+        assert!(matches!(pad.handle_transfer(0x81, &[], 64), TransferResult::Nak));
+        assert_eq!(pad.current, neutral_report());
     }
 
     #[test]

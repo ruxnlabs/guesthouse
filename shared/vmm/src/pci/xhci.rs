@@ -753,7 +753,7 @@ impl XhciPci {
         }
         if !state.connected {
             if st.ports[idx].connected_speed.is_some() {
-                st.gamepads[pad].reset();
+                st.gamepads[pad].unplug();
                 st.ports[idx] = PortState {
                     portsc: PORTSC_PP | PORTSC_CSC | PORTSC_PLS_RXDETECT,
                     portpmsc: 0,
@@ -765,7 +765,7 @@ impl XhciPci {
             return Ok(());
         }
         if st.ports[idx].connected_speed.is_none() {
-            st.gamepads[pad].reset();
+            st.gamepads[pad].unplug();
             st.ports[idx] = PortState::connected(SPEED_HIGH);
             self.core.port_changed(&mut st, port_id);
         }
