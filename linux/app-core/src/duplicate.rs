@@ -260,6 +260,9 @@ pub(crate) fn removal_problem(context: &Context, machine: &Machine) -> Option<Fa
             crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
         })
         .or_else(|| crate::qcow2::close_leftovers(context, machine).err())
+        .or_else(|| {
+            crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
+        })
         .or_else(|| disk_in_use(&machine.disk, DiskFormat::of_main(machine), DISK_IN_USE))
 }
 

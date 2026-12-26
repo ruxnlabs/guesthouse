@@ -224,7 +224,8 @@ fn pids(context: &Context) -> Vec<u32> {
 pub struct Qemu {
     pub seen: Seen,
     pub words: Words,
-    image_owner: Option<String>,
+    /// The machine its slot's own note names.
+    noted: Option<String>,
 }
 
 /// Whether `words` open the machine's main disk via the native qcow2 NBD helper (which passes an
@@ -237,16 +238,12 @@ fn has_nbd_main_disk<W: AsRef<[u8]>>(words: &[W]) -> bool {
     })
 }
 
-/// If `words` belong to a VM that opened its main disk as an NBD image in one of `run_folders`,
-/// returns the machine ID recorded in that slot's app-owned machine note (outside the writable
-/// run folder).
-fn nbd_owner_in<W: AsRef<[u8]>>(
+/// The machine recorded for the slot, one of `run_folders`, that a VM with these words runs in. The note is
+/// the app's own, outside the run folder the jailed programs write in.
+fn noted_in<W: AsRef<[u8]>>(
     words: &[W],
     mut run_folders: impl Iterator<Item = std::path::PathBuf>,
 ) -> Option<String> {
-    if !has_nbd_main_disk(words) {
-        return None;
-    }
     let folder = run_folders.find(|folder| RunPatterns::new(folder).matches_vm(words))?;
     read_note_nofollow(
         &crate::paths::notes_beside(&folder).join(crate::vm_host::MACHINE_NOTE),
@@ -254,31 +251,48 @@ fn nbd_owner_in<W: AsRef<[u8]>>(
     )
 }
 
-/// Only a machine whose disk its VMM gets as an image can be one that the note names: another installation's
-/// machine in the slot may have the same name.
-fn words_match_machine<W: AsRef<[u8]>>(words: &[W], image_owner: Option<&str>, machine: &Machine) -> bool {
-    (image_owner == Some(machine.id.as_str()) && crate::qcow2::uses_helper(machine))
-        || words.iter().any(|word| opens_disk(word.as_ref(), machine))
+/// The machine's own disk among a native VMM's words, which is the first of them all.
+fn native_main_disk<W: AsRef<[u8]>>(words: &[W]) -> Option<&[u8]> {
+    let mut pairs = words.windows(2);
+    let main = pairs.find(|pair| [&b"--disk"[..], b"--disk-spec"].contains(&pair[0].as_ref()))?;
+    Some(main[1].as_ref())
 }
 
-/// Whether a VM process in `run_folder` with command-line `words` runs `machine`: either its
-/// arguments open the disk directly, or it opened the main disk as an NBD image in `run_folder`
-/// whose app-owned machine note names `machine`.
+/// Whether this word is QEMU's node for an extra disk, as `vm_args::drives` names it.
+fn is_extra_node(word: &[u8]) -> bool {
+    let node =
+        word.starts_with(b"{").then(|| serde_json::from_slice::<serde_json::Value>(word).ok()).flatten();
+    let name = node.as_ref().and_then(|node| node["node-name"].as_str()).unwrap_or_default();
+    name.strip_prefix("extra").is_some_and(|number| number.parse::<usize>().is_ok())
+}
+
+/// A VM is the machine's by the disk it starts from, which can be an extra one of another machine too. Its words
+/// alone tell, as the note of the slot can be of an earlier VM there. Only a disk that the VMM gets as an image
+/// has no path in them, so that takes the note.
+fn words_match_machine<W: AsRef<[u8]>>(words: &[W], noted: Option<&str>, machine: &Machine) -> bool {
+    if has_nbd_main_disk(words) {
+        return noted == Some(machine.id.as_str()) && crate::qcow2::uses_helper(machine);
+    }
+    match native_main_disk(words) {
+        Some(main) => opens_disk(main, machine),
+        None => words.iter().map(AsRef::as_ref).any(|word| opens_disk(word, machine) && !is_extra_node(word)),
+    }
+}
+
+/// Whether a VM process in `run_folder` with command-line `words` runs `machine`.
 pub(crate) fn words_run_machine_in_folder<W: AsRef<[u8]>>(
     words: &[W],
     run_folder: &Path,
     machine: &Machine,
 ) -> bool {
-    let owner = nbd_owner_in(words, std::iter::once(run_folder.to_path_buf()));
-    words_match_machine(words, owner.as_deref(), machine)
+    let noted = noted_in(words, std::iter::once(run_folder.to_path_buf()));
+    words_match_machine(words, noted.as_deref(), machine)
 }
 
 impl Qemu {
     fn identified(context: &Context, seen: Seen, words: Words) -> Self {
-        // An NBD image has no path in the VMM. Its verified process and control socket identify
-        // the slot, whose machine note is outside the jailed programs' writable run folder.
-        let image_owner = nbd_owner_in(&words, slots::all().map(|slot| context.paths.run_folder(slot)));
-        Self { seen, words, image_owner }
+        let noted = noted_in(&words, slots::all().map(|slot| context.paths.run_folder(slot)));
+        Self { seen, words, noted }
     }
 
     fn names_slot(&self, context: &Context, slot: Slot) -> bool {
@@ -342,7 +356,7 @@ impl Qemu {
 
     /// Whether this is the VM of `machine`.
     pub fn runs(&self, machine: &Machine) -> bool {
-        words_match_machine(&self.words, self.image_owner.as_deref(), machine)
+        words_match_machine(&self.words, self.noted.as_deref(), machine)
     }
 }
 
@@ -687,8 +701,9 @@ pub fn running_machine(context: &Context, machine: &Machine) -> Option<(u8, Qemu
     running_vms(context).into_iter().find(|(_, qemu)| qemu.runs(machine))
 }
 
-/// Whether a VM in another slot than `slot` has the machine's disk open, be it as an extra one. A lock on the
-/// file says it too, but not every file system has them.
+/// Whether a VM in another slot than `slot` has `machine`'s disk open, be it an extra one there, and also
+/// where the VM is of another library, which only its words tell. A lock on the file says it too, but not
+/// every file system has them.
 pub(crate) fn another_has_its_disk(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
     let opens = |vm: &Qemu| vm.words.iter().any(|word| opens_disk(word, machine));
     running_vms(context).iter().any(|(number, vm)| slot.map(Slot::number) != Some(*number) && opens(vm))
