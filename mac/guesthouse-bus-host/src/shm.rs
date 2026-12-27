@@ -621,11 +621,14 @@ impl UnixStreamListener {
             }
             // SAFETY: `raw` is a newly accepted socket descriptor.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            set_cloexec(fd.as_raw_fd())?;
-            set_nonblock(fd.as_raw_fd())?;
-            set_nosigpipe(fd.as_raw_fd())?;
-            if verify_peer_uid(fd.as_raw_fd(), self.expected_peer_uid).is_err() {
-                drop(fd);
+            let raw = fd.as_raw_fd();
+            // macOS sets no options on a socket whose client has hung up already (EINVAL). That is an
+            // end of this client, and no fault of the listener that its caller should wait for.
+            let usable = set_cloexec(raw)
+                .and_then(|()| set_nonblock(raw))
+                .and_then(|()| set_nosigpipe(raw))
+                .and_then(|()| verify_peer_uid(raw, self.expected_peer_uid));
+            if usable.is_err() {
                 continue;
             }
             return Ok(Some(fd));
@@ -646,6 +649,26 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use std::thread;
+
+    #[test]
+    fn a_client_that_hung_up_is_no_fault_of_the_listener() {
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("gh-accept-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("listen.sock");
+        let listener = UnixStreamListener::bind(path.clone()).unwrap();
+        for _ in 0..5 {
+            drop(UnixStream::connect(&path).unwrap());
+        }
+        let live = UnixStream::connect(&path).unwrap();
+        let mut last = None;
+        while let Some(fd) = listener.accept_nonblocking().expect("the listener is still good") {
+            last = Some(fd);
+        }
+        assert!(!is_peer_eof(last.expect("the live client").as_raw_fd()));
+        drop((live, listener));
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn pipe_pair_coalesces_rapid_kicks_and_never_loses_wakeups() {
