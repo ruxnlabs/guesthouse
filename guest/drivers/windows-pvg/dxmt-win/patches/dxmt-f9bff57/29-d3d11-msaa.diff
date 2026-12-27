@@ -1,0 +1,76 @@
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 8ea32be..769dc3f 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -38,7 +38,7 @@ public:
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+           depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++          unorm_output_reg_mask, pDesc->SampleCount > 1});
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index efa605e..07ae4a4 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -54,7 +54,7 @@ public:
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+           depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++          unorm_output_reg_mask, pDesc->SampleCount > 1});
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 8b7f1f3..409535c 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -82,7 +82,7 @@ public:
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+           depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++          unorm_output_reg_mask, pDesc->SampleCount > 1});
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index e11d16c..9c4950a 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -168,6 +168,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+                     ShaderVariantPixel variant) {
+   Sha1HashState h;
+   h.update(getGlobalShaderFlag());
++  if (variant.multisample)
++    h.update(variant.multisample);
+   h.update(variant.sample_mask);
+   h.update(variant.unorm_output_reg_mask);
+   h.update(variant.dual_source_blending);
+@@ -179,6 +181,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
+     data.type = SM50_SHADER_PSO_PIXEL_SHADER;
+     data.next = common;
++    if (variant.multisample)
++      common->flags |= SM50_SHADER_FLAG_MULTISAMPLE;
+     data.sample_mask = variant.sample_mask;
+     data.dual_source_blending = variant.dual_source_blending;
+     data.disable_depth_output = variant.disable_depth_output;
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index fd31bd9..d6e547e 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -104,8 +104,9 @@ struct ShaderVariantPixel {
+   bool dual_source_blending;
+   bool disable_depth_output;
+   uint32_t unorm_output_reg_mask;
++  bool multisample;
+   bool operator==(const this_type &rhs) const {
+-    return sample_mask == rhs.sample_mask &&
++    return multisample == rhs.multisample && sample_mask == rhs.sample_mask &&
+            dual_source_blending == rhs.dual_source_blending &&
+            disable_depth_output == rhs.disable_depth_output &&
+            unorm_output_reg_mask == rhs.unorm_output_reg_mask;
