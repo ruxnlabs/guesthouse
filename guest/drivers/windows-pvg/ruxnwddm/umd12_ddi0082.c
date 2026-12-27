@@ -11,10 +11,8 @@
 // New slots left as logged stubs (umd12_stubs.c), each matched by a cap we
 // report as absent: scheduling groups, meta commands, ray tracing state
 // objects, sampler feedback, mesh and amplification shaders, depth bounds,
-// programmable sample positions, protected sessions, view instancing,
-// shading rate, WriteBufferImmediate. ResolveSubresourceRegion is the one
-// an application may call regardless; it is logged when first called and
-// does nothing.
+// protected sessions, view instancing and shading rate. WriteBufferImmediate,
+// sample positions and region resolves use the inner D3D12 command list.
 
 #include "umd12.h"
 #include "umd12_fl12_2.h"

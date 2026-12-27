@@ -333,6 +333,7 @@ static HRESULT answer_caps12(const UMD12_ADAPTER *adapter, const D3D12DDIARG_GET
 		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0032)) {
 			D3D12DDI_D3D12_OPTIONS_DATA_0032 *c = args->pData;
 
+			c->ProgrammableSamplePositionsTier = D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
 			c->WriteBufferImmediateQueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_3D |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COPY;

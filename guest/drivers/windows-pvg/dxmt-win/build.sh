@@ -150,7 +150,7 @@ if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
 	for metal in "$src"/helpers/*.metal; do
 		air="$out/gen/$(basename "$metal" .metal).air"
 		xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 -c "$metal" -o "$air"
-		for name in $(grep -oE '^\[\[kernel\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
+		for name in $(grep -oE '^\[\[(kernel|vertex|fragment)\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
 				sed -E 's/.* ([a-z_0-9]+) *\($/\1/'); do
 			"$out/host/air2metallib" "$air" "$out/gen/$name.metallib" "$name"
 			helper_names="$helper_names $name"

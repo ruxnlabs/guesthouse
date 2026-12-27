@@ -1,0 +1,454 @@
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 73c88a8..31d11c7 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -176,6 +176,17 @@ struct ResolveEncoderData : EncoderData {
+   TextureViewRef src;
+   TextureViewRef dst;
+
++  enum class Kind { Hardware, Float, SInt, UInt, Depth, DepthColor, Stencil, StencilColor };
++  Kind kind = Kind::Hardware;
++  WMTPixelFormat format{};
++  unsigned samples = 1;
++  struct {
++    int32_t dx, dy;
++    uint32_t mode, pad;
++  } parameters{};
++  WMTScissorRect rect{};
++  pvg_sample_positions positions{};
++
+   ResolveEncoderData() {
+     type = EncoderType::Resolve;
+   }
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index c9e120e..8bb7b06 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -476,6 +476,8 @@ public:
+     if (encoder_count < std::numeric_limits<size_t>::max())
+       return E_FAIL; // the command list has already been closed
+
++    if (in_render_pass_)
++      cmdlist_valid_ = false;
+     if (!occlusion_query_state_.Flush([this](auto info) { ResolveOcclusionQueryData(info); })) {
+       ERR("D3D12CommandList::Close(): exists outstanding `BeginQuery()` of occlusion queries");
+       cmdlist_valid_ = false;
+@@ -2753,13 +2755,7 @@ public:
+       EndCommandListPass();
+   }
+
+-  void STDMETHODCALLTYPE
+-  ResolveSubresourceRegion(
+-      ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
+-      UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
+-  ) {
+-    IMPLEMENT_ME
+-  }
++#include "d3d12_region.inc"
+
+   void STDMETHODCALLTYPE
+   SetViewInstanceMask(UINT Mask) {
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index bf167e6..4a2ef16 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -21,6 +21,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_occlusion_query.hpp"
++#include "dxmt_format.hpp"
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+@@ -235,6 +236,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+
++#include "d3d12_region_encoder.inc"
++
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
+   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+@@ -594,6 +597,10 @@ public:
+         case EncoderType::Resolve: {
+           auto data = static_cast<ResolveEncoderData *>(current);
+
++          if (data->kind != ResolveEncoderData::Kind::Hardware) {
++            EncodeRegion(cmdbuf, *data);
++            break;
++          }
+           WMTRenderPassInfo info;
+           WMT::InitializeRenderPassInfo(info);
+           info.colors[0].texture = data->src.texture();
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index b912659..63f079f 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -32,7 +32,7 @@ namespace dxmt {
+
+ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
+
+-HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
++HRESULT PopulateWMTTextureInfo(MTLD3D12Device *dev, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
+
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+
+@@ -403,7 +403,7 @@ public:
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS2 *>(pFeatureData);
+       out->DepthBoundsTestSupported = FALSE;
+-      out->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
++      out->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS3: {
+@@ -1302,7 +1302,7 @@ public:
+         resource_info.SizeInBytes = size_and_align.size;
+       } else {
+         WMTTextureInfo texture_info;
+-        if (FAILED(PopulateWMTTextureInfo(GetMTLDevice(), texture_info, *desc))) {
++        if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc))) {
+           DEBUG("GetResourceAllocationInfo: invalid texture descriptor\n");
+           goto invalid;
+         }
+diff --git a/src/d3d12/d3d12_region.inc b/src/d3d12/d3d12_region.inc
+new file mode 100644
+index 0000000..ff39492
+--- /dev/null
++++ b/src/d3d12/d3d12_region.inc
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Included in the command list. A pass ending access outlives its input
++// descriptor (including the application's subresource parameter array).
++struct EndResolve {
++  ID3D12Resource *dst, *src;
++  DXGI_FORMAT format;
++  D3D12_RESOLVE_MODE mode;
++  D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS region;
++};
++small_vector<EndResolve, 2> end_resolves_;
++bool in_render_pass_ = false;
++
++void STDMETHODCALLTYPE BeginRenderPass(
++    UINT count, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *targets,
++    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *depth, D3D12_RENDER_PASS_FLAGS flags
++) {
++  if (in_render_pass_ || count > 8 || (count && !targets)) {
++    cmdlist_valid_ = false;
++    return;
++  }
++  in_render_pass_ = true;
++  auto remember = [&](const D3D12_RENDER_PASS_ENDING_ACCESS &access) {
++    if (access.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE ||
++        (flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS))
++      return;
++    auto &r = access.Resolve;
++    if (!r.pSrcResource || !r.pDstResource || !r.pSubresourceParameters || r.SubresourceCount > 4096) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    for (UINT i = 0; i < r.SubresourceCount; ++i)
++      end_resolves_.push_back(EndResolve{r.pDstResource, r.pSrcResource, r.Format, r.ResolveMode,
++                                         r.pSubresourceParameters[i]});
++  };
++  bool resume = flags & D3D12_RENDER_PASS_FLAG_RESUMING_PASS;
++  D3D12_CPU_DESCRIPTOR_HANDLE handles[8];
++  for (UINT i = 0; i < count; ++i) {
++    auto &t = targets[i];
++    handles[i] = t.cpuDescriptor;
++    if (!resume && t.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
++      ClearRenderTargetView(handles[i], t.BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
++    remember(t.EndingAccess);
++  }
++  if (depth) {
++    auto &d = depth->DepthBeginningAccess;
++    auto &s = depth->StencilBeginningAccess;
++    bool cd = d.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
++    bool cs = s.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
++    if (!resume && (cd || cs))
++      ClearDepthStencilView(depth->cpuDescriptor,
++          D3D12_CLEAR_FLAGS((cd ? D3D12_CLEAR_FLAG_DEPTH : 0) | (cs ? D3D12_CLEAR_FLAG_STENCIL : 0)),
++          cd ? d.Clear.ClearValue.DepthStencil.Depth : 0, cs ? s.Clear.ClearValue.DepthStencil.Stencil : 0,
++          0, nullptr);
++    remember(depth->DepthEndingAccess);
++    remember(depth->StencilEndingAccess);
++  }
++  OMSetRenderTargets(count, handles, FALSE, depth ? &depth->cpuDescriptor : nullptr);
++}
++
++void STDMETHODCALLTYPE EndRenderPass() {
++  if (!in_render_pass_) {
++    cmdlist_valid_ = false;
++    return;
++  }
++  in_render_pass_ = false;
++  OMSetRenderTargets(0, nullptr, FALSE, nullptr);
++  for (auto &r : end_resolves_) {
++    auto &s = r.region;
++    ResolveSubresourceRegion(r.dst, s.DstSubresource, s.DstX, s.DstY, r.src, s.SrcSubresource,
++                             &s.SrcRect, r.format, r.mode);
++  }
++  end_resolves_.clear();
++}
++
++void STDMETHODCALLTYPE ResolveSubresourceRegion(
++    ID3D12Resource *dst_res, UINT dst_sub, UINT x, UINT y, ID3D12Resource *src_res, UINT src_sub,
++    D3D12_RECT *rect, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode
++) {
++  if (!src_res || !dst_res || unsigned(mode) > D3D12_RESOLVE_MODE_AVERAGE) {
++    cmdlist_valid_ = false;
++    return;
++  }
++  auto &src = static_cast<MTLD3D12Resource *>(src_res)->texture;
++  auto &dst = static_cast<MTLD3D12Resource *>(dst_res)->texture;
++  bool copy = mode == D3D12_RESOLVE_MODE_DECOMPRESS;
++  if (!src || !dst || src->sampleCount() > 8 ||
++      (copy ? dst->sampleCount() != src->sampleCount() : dst->sampleCount() != 1 || src->sampleCount() == 1)) {
++    cmdlist_valid_ = false;
++    return;
++  }
++  unsigned sm = src->miplevelCount(), dm = dst->miplevelCount();
++  unsigned sw = std::max(1u, src->width() >> (src_sub % sm));
++  unsigned sh = std::max(1u, src->height() >> (src_sub % sm));
++  unsigned dw = std::max(1u, dst->width() >> (dst_sub % dm));
++  unsigned dh = std::max(1u, dst->height() >> (dst_sub % dm));
++  unsigned sp = src_sub / sm / src->arrayLength(), dp = dst_sub / dm / dst->arrayLength();
++  unsigned src_ds = DepthStencilPlanarFlags(src->pixelFormat()), dst_ds = DepthStencilPlanarFlags(dst->pixelFormat());
++  D3D12_RECT r = rect ? *rect : D3D12_RECT{0, 0, LONG(sw), LONG(sh)};
++  if (r.right <= r.left || r.bottom <= r.top)
++    return;
++  if (sp > (src_ds == 3) || dp > (dst_ds == 3) || r.left < 0 || r.top < 0 ||
++      unsigned(r.right) > sw || unsigned(r.bottom) > sh || x > dw || y > dh ||
++      unsigned(r.right - r.left) > dw - x || unsigned(r.bottom - r.top) > dh - y ||
++      (dst_ds && sp != dp)) {
++    cmdlist_valid_ = false;
++    return;
++  }
++  if (copy && src_res == dst_res && src_sub == dst_sub) {
++    // All Metal texture access already sees decompressed values.
++    if (x != unsigned(r.left) || y != unsigned(r.top))
++      cmdlist_valid_ = false;
++    return;
++  }
++  if (copy && src->sampleCount() == 1) {
++    D3D12_TEXTURE_COPY_LOCATION a{}, b{};
++    a.pResource = src_res;
++    a.SubresourceIndex = src_sub;
++    b.pResource = dst_res;
++    b.SubresourceIndex = dst_sub;
++    D3D12_BOX box{UINT(r.left), UINT(r.top), 0, UINT(r.right), UINT(r.bottom), 1};
++    CopyTextureRegion(&b, x, y, 0, &a, &box);
++    return;
++  }
++  MTL_DXGI_FORMAT_DESC desc{};
++  if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), format, desc))) {
++    cmdlist_valid_ = false;
++    return;
++  }
++  bool stencil = sp || src_ds == 2;
++  if (mode == D3D12_RESOLVE_MODE_AVERAGE) {
++    if (stencil || IsIntegerFormat(desc.PixelFormat)) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    if (!src_ds && !dst_ds && !r.left && !r.top && unsigned(r.right) == sw && unsigned(r.bottom) == sh &&
++        !x && !y && sw == dw && sh == dh) {
++      ResolveSubresource(dst_res, dst_sub, src_res, src_sub, format);
++      return;
++    }
++  }
++  TextureViewDescriptor a{}, b{};
++  a.format = stencil ? WMTPixelFormatX32_Stencil8 : src_ds ? src->pixelFormat() : desc.PixelFormat;
++  a.type = WMTTextureType2DMultisample;
++  a.firstArraySlice = src_sub / sm % src->arrayLength();
++  b.format = dst_ds ? dst->pixelFormat() : desc.PixelFormat;
++  b.type = copy ? WMTTextureType2DMultisample : WMTTextureType2D;
++  b.firstArraySlice = dst_sub / dm % dst->arrayLength();
++  b.firstMiplevel = dst_sub % dm;
++  auto *pass = StartCommandListPass<ResolveEncoderData>();
++  pass->src = src->view(src->createView(a));
++  pass->dst = dst->view(dst->createView(b));
++  pass->format = b.format;
++  pass->samples = dst->sampleCount();
++  pass->parameters = {r.left - int(x), r.top - int(y), unsigned(mode), 0};
++  pass->rect = {x, y, UINT(r.right - r.left), UINT(r.bottom - r.top)};
++  if (copy && positions_.count == pass->samples)
++    pass->positions = positions_;
++  using Kind = ResolveEncoderData::Kind;
++  if (stencil) {
++    pass->kind = dst_ds ? Kind::Stencil : Kind::StencilColor;
++  } else if (src_ds) {
++    pass->kind = dst_ds ? Kind::Depth : Kind::DepthColor;
++  } else if (IsIntegerFormat(b.format)) {
++    switch (b.format) {
++    case WMTPixelFormatR8Sint: case WMTPixelFormatR16Sint: case WMTPixelFormatR32Sint:
++    case WMTPixelFormatRG8Sint: case WMTPixelFormatRG16Sint: case WMTPixelFormatRG32Sint:
++    case WMTPixelFormatRGBA8Sint: case WMTPixelFormatRGBA16Sint: case WMTPixelFormatRGBA32Sint:
++      pass->kind = Kind::SInt;
++      break;
++    default: pass->kind = Kind::UInt; break;
++    }
++  } else {
++    pass->kind = Kind::Float;
++  }
++  EndCommandListPass();
++}
+diff --git a/src/d3d12/d3d12_region_encoder.inc b/src/d3d12/d3d12_region_encoder.inc
+new file mode 100644
+index 0000000..d7b99f9
+--- /dev/null
++++ b/src/d3d12/d3d12_region_encoder.inc
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Included in the command queue. Resolve pipelines are reusable across
++// source formats within a shader's component type, rectangles and modes.
++struct RegionPipeline {
++  WMTPixelFormat format;
++  unsigned samples;
++  ResolveEncoderData::Kind kind;
++  WMT::Reference<WMT::RenderPipelineState> state;
++};
++std::vector<RegionPipeline> resolve_pipelines_;
++WMT::Reference<WMT::DepthStencilState> resolve_depth_, resolve_stencil_;
++
++void EncodeRegion(WMT::CommandBuffer cmdbuf, const ResolveEncoderData &d) {
++  using Kind = ResolveEncoderData::Kind;
++  bool depth = d.kind == Kind::Depth, stencil = d.kind == Kind::Stencil;
++  auto ds = DepthStencilPlanarFlags(d.format);
++  WMT::RenderPipelineState pipeline{};
++  for (auto &p : resolve_pipelines_) {
++    if (p.format == d.format && p.kind == d.kind && p.samples == d.samples) {
++      pipeline = p.state;
++      break;
++    }
++  }
++  if (!pipeline) {
++    const char *names[] = {nullptr, "ruxn_resolve_float", "ruxn_resolve_sint", "ruxn_resolve_uint",
++                            "ruxn_resolve_depth", "ruxn_resolve_depth_color", "ruxn_resolve_stencil",
++                            "ruxn_resolve_stencil_color"};
++    auto library = device_->GetLib().getLibrary();
++    auto vs = library.newFunction("ruxn_resolve_vs");
++    auto fs = library.newFunction(names[unsigned(d.kind)]);
++    WMTRenderPipelineInfo info;
++    WMT::InitializeRenderPipelineInfo(info);
++    info.vertex_function = vs;
++    info.fragment_function = fs;
++    info.raster_sample_count = d.samples;
++    if (ds & 1)
++      info.depth_pixel_format = d.format;
++    if (ds & 2)
++      info.stencil_pixel_format = d.format;
++    if (!ds)
++      info.colors[0].pixel_format = d.format;
++    WMT::Reference<WMT::Error> error;
++    auto pso = device_->GetMTLDevice().newRenderPipelineState(info, error);
++    if (!vs || !fs || !pso || error) {
++      ERR("Cannot create the region resolve pipeline for format ", d.format);
++      return;
++    }
++    resolve_pipelines_.push_back({d.format, d.samples, d.kind, std::move(pso)});
++    pipeline = resolve_pipelines_.back().state;
++  }
++  auto &state = stencil ? resolve_stencil_ : resolve_depth_;
++  if ((depth || stencil) && !state) {
++    WMTDepthStencilInfo info{};
++    info.depth_compare_function = WMTCompareFunctionAlways;
++    info.depth_write_enabled = depth;
++    if (stencil) {
++      auto &s = info.front_stencil;
++      s.enabled = true;
++      s.depth_stencil_pass_op = WMTStencilOperationReplace;
++      s.stencil_compare_function = WMTCompareFunctionAlways;
++      s.read_mask = s.write_mask = 0xff;
++      info.back_stencil = s;
++    }
++    state = device_->GetMTLDevice().newDepthStencilState(info);
++    if (!state) {
++      ERR("Cannot create the depth or stencil resolve state");
++      return;
++    }
++  }
++  WMTRenderPassInfo pass;
++  WMT::InitializeRenderPassInfo(pass);
++  auto bind = [&](auto &attachment) {
++    attachment.texture = d.dst.texture();
++    attachment.load_action = WMTLoadActionLoad;
++    attachment.store_action = WMTStoreActionStore;
++  };
++  if (ds & 1)
++    bind(pass.depth);
++  if (ds & 2)
++    bind(pass.stencil);
++  if (!ds)
++    bind(pass.colors[0]);
++  auto encoder = d.positions.count
++      ? WMT::RenderCommandEncoder{RuxnKosmBeginRenderAtSamples(cmdbuf, &pass, &d.positions)}
++      : cmdbuf.renderCommandEncoder(pass);
++  encoder.waitForFence(fence_, WMTRenderStageFragment);
++  encoder.setRenderPipelineState(pipeline);
++  if (depth || stencil) {
++    wmtcmd_render_setdepthstencilstate cmd{};
++    cmd.type = WMTRenderCommandSetDepthStencilState;
++    cmd.depth_stencil_state = state;
++    encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
++  }
++  encoder.setFragmentBytes(&d.parameters, sizeof(d.parameters), 0);
++  encoder.setFragmentTexture(d.src.texture(), 0);
++  auto &r = d.rect;
++  encoder.setViewport({double(r.x), double(r.y), double(r.width), double(r.height), 0, 1});
++  wmtcmd_render_setscissorrect scissor{};
++  scissor.type = WMTRenderCommandSetScissorRect;
++  scissor.scissor_rect = r;
++  encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&scissor));
++  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
++  encoder.updateFence(fence_, WMTRenderStageFragment);
++  encoder.endEncoding();
++}
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index bce88b9..9bfcf2a 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -24,7 +24,8 @@
+ namespace dxmt {
+
+ HRESULT
+-PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc) {
++PopulateWMTTextureInfo(MTLD3D12Device *dev, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc) {
++  auto Device = dev->GetMTLDevice();
+   MTL_DXGI_FORMAT_DESC Format;
+   HRESULT hr = MTLQueryDXGIFormat(Device, Desc.Format, Format);
+   if (FAILED(hr))
+@@ -106,7 +107,13 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+     InfoOut.mipmap_level_count = std::min<uint32_t>(InfoOut.mipmap_level_count, Desc.MipLevels);
+
+   WMTTextureUsage Usage = WMTTextureUsagePixelFormatView;
+-  if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
++  // D3D12 permits a resolve destination without ALLOW_RENDER_TARGET.
++  // Reserve Metal render access on compatible 2D textures in both the
++  // heap allocation query and the matching resource creation.
++  auto caps = unsigned(dev->GetMTLPixelFormatCapability(InfoOut.pixel_format));
++  if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
++      (Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && Desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
++       (caps & unsigned(FormatCapability::Color)) && (caps & unsigned(FormatCapability::MSAA))))
+     Usage |= WMTTextureUsageRenderTarget;
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+     Usage |= WMTTextureUsageRenderTarget;
+@@ -116,7 +123,8 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+         (Format.PixelFormat == WMTPixelFormatRG32Uint && Device.supportsFamily(WMTGPUFamilyApple8)))
+       Usage |= WMTTextureUsageShaderAtomic;
+   }
+-  if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++  // ResolveSubresourceRegion may read a depth image even when an application cannot bind it as an SRV.
++  if (Desc.SampleDesc.Count > 1 || !(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+     Usage |= WMTTextureUsageShaderRead;
+   InfoOut.usage = Usage;
+
+@@ -199,7 +207,7 @@ public:
+     }
+
+     WMTTextureInfo texture_info;
+-    HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
++    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_);
+     if (FAILED(hr))
+       return hr;
+
