@@ -89,6 +89,12 @@ static void APIENTRY check_format_support12(D3D12DDI_HDEVICE h, DXGI_FORMAT form
 		c |= D3D12DDI_FORMAT_SUPPORT_DISPLAY;
 	}
 	switch (format) {
+	case DXGI_FORMAT_R32G32B32_UINT:
+	case DXGI_FORMAT_R32G32B32_SINT:
+		// D3D12 typed buffer views use three adjacent R32 texels.
+		// This adds no texture or typed UAV capability.
+		c |= D3D12DDI_FORMAT_SUPPORT_BUFFER;
+		break;
 	// Typed UAV loads: R32 always; the rest is the "additional formats"
 	// set that TypedUAVLoadAdditionalFormats promises, which is also what
 	// Metal's read-write texture tier 2 reads.
