@@ -1,0 +1,12 @@
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index c533cb1..ca6c229 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -303,6 +303,7 @@ enum SM50_SHADER_METAL_VERSION {
+ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
++  SM50_SHADER_FLAG_MULTISAMPLE = 1 << 2,
+ };
+
+ struct SM50_SHADER_COMMON_DATA {

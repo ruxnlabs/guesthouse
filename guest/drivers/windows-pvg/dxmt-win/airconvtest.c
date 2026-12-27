@@ -87,7 +87,8 @@ int main(int argc, char **argv) {
   struct SM50_SHADER_COMMON_DATA common = {0};
   common.type = SM50_SHADER_COMMON;
   common.metal_version = SM50_SHADER_METAL_320;
-  common.flags = (enum SM50_SHADER_FLAG)0;
+  const char *msaa = getenv("AIRCONVTEST_MSAA");
+  common.flags = msaa && !strcmp(msaa, "1") ? SM50_SHADER_FLAG_MULTISAMPLE : (enum SM50_SHADER_FLAG)0;
   common.next = NULL;
 
   struct SM50_SHADER_GS_PASS_THROUGH_DATA vs = {0};
