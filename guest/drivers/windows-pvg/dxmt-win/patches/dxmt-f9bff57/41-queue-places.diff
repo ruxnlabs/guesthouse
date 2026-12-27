@@ -1,0 +1,45 @@
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 4a2ef16..548a5d3 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -296,14 +296,28 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+         lock(queue->mutex_commit_),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+-        inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
+-        pool(WMT::MakeAutoreleasePool()) {
+-      inflight.cmdbuf = queue->queue_.commandBuffer();
+-    };
++        inflight(Begin(queue, seq)),
++        pool(WMT::MakeAutoreleasePool()) {};
++
++    // Waits for a free place. Under the lock: the thread that waited outside
++    // could find it taken again.
++    static InflightCommandBuffer &
++    Begin(MTLD3D12CommandQueueImpl *queue, uint64_t seq) {
++      queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
++      auto &slot = queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
++      slot.cmdbuf = queue->queue_.commandBuffer();
++      return slot;
++    }
+
+-    ~CommittingScope() {
++    // Counted before the waiting thread hears of it, which counts it down.
++    void
++    Commit() {
+       inflight.cmdbuf.commit();
++      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
+       queue->inflight_cmdbuf_seq_.notify_one();
+-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    ~CommittingScope() {
++      Commit();
+     }
+   };
+@@ -311,5 +325,4 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   CommittingScope
+   StartCommitting() {
+-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+     return CommittingScope(this);
+   }

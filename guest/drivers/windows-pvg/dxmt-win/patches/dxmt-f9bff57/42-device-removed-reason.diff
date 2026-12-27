@@ -1,0 +1,22 @@
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 191c652..c61076d 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -815,5 +815,5 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   GetDeviceRemovedReason() {
+-    return S_OK;
++    return RuxnKosmGpuLost() ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+   };
+
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 651889c..3be3ebf 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2261,4 +2261,5 @@ WINEMETAL_API uint64_t RuxnKosmTimestampFrequency(void);
+ WINEMETAL_API bool RuxnKosmClockCalibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);
+ WINEMETAL_API obj_handle_t RuxnNewCounterHeap(uint32_t count);
++WINEMETAL_API bool RuxnKosmGpuLost(void);
+
+ #endif
+\ No newline at end of file
