@@ -242,7 +242,7 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 		// for submitted work, then fall back to a dedicated buffer on OOM.
 		if (priv_retire_count && !wm_kosm_has_uncommitted_work() &&
 		    priv_earliest <= wm_kosm_last_commit())
-			wm_kosm_wait_queue(priv_earliest, 10000000ULL);
+			wm_kosm_wait_queue(priv_earliest, 10);
 		reap_priv_retires();
 		if (!priv_reserve_retire())
 			return false;

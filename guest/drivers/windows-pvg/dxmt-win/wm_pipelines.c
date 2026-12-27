@@ -303,6 +303,11 @@ WINEMETAL_API uint64_t RuxnKosmLastCommit(void)
 	return wm_kosm_last_commit();
 }
 
+WINEMETAL_API bool RuxnKosmGpuLost(void)
+{
+	return wm_kosm_gpu_lost();
+}
+
 WINEMETAL_API bool RuxnKosmQueueWaitCtx(uint32_t producer_ctx, uint32_t producer_queue,
 					uint32_t producer_open_serial, uint64_t commit_no)
 {

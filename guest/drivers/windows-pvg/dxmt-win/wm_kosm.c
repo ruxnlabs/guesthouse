@@ -7,6 +7,7 @@
 #include "wm_kosm.h"
 #include "wm_kosm_sync.h"
 #include "wm_kosm_timeout.h"
+#include "wm_kosm_stall.h"
 #include "ruxnwddm_escape.h"
 #include "wm_kosm_open.h"
 
@@ -29,6 +30,7 @@
 #define MOST_FREE_BLOCKS	1024u
 #define MOST_STAGE_RECS		1024u
 #define MOST_RETIRE		4096u
+#define RING_LOOK_MS		10u
 
 struct slab_block {
 	uint32_t offset;
@@ -144,9 +146,71 @@ uint64_t wm_kosm_last_commit(void)
 	return __atomic_load_n(&next_commit_no, __ATOMIC_ACQUIRE);
 }
 
+static struct wm_commits commits;
+static uint32_t waits_ahead;	// written since the last commit
+static LONG gpu_lost, stall_looking;
+
+// Under the lock, as all that writes to the ring.
 uint64_t wm_kosm_next_commit_no(void)
 {
-	return __atomic_add_fetch(&next_commit_no, 1ull, __ATOMIC_ACQ_REL);
+	uint64_t no = next_commit_no + 1;
+
+	wm_commit_begin(&commits, no, waits_ahead);
+	waits_ahead = 0;
+	__atomic_store_n(&next_commit_no, no, __ATOMIC_RELEASE);
+	return no;
+}
+
+void wm_kosm_note_commit(uint64_t commit_no)
+{
+	wm_commit_written(&commits, commit_no, ring_head);
+}
+
+// False once the Mac refused the context or a commit never ended. From then on
+// nothing more reaches the ring, and memory of unfinished work is not reused.
+static bool ring_usable(void)
+{
+	return !__atomic_load_n(&gpu_lost, __ATOMIC_ACQUIRE) &&
+	       __atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) == KOSM_STATE_OK;
+}
+
+// Look every second or so while waiting for the Mac or its GPU. True: this
+// process's GPU work is lost, and no value of unfinished work may be reported.
+bool wm_kosm_gpu_lost(void)
+{
+	static struct wm_stall stall;
+	static uint32_t limit_ms;
+
+	if (!hdr)
+		return false;
+	if (!ring_usable())
+		return true;
+	if (InterlockedExchange(&stall_looking, 1))
+		return false;
+	if (!limit_ms) {
+		// Higher for a program whose GPU work takes longer (BUILDING.md).
+		char text[32];
+		DWORD n = GetEnvironmentVariableA("RUXN_GPU_LOSS_MS", text, sizeof(text));
+
+		limit_ms = wm_kosm_parse_ms(n && n < sizeof(text) ? text : NULL, WM_STALL_LIMIT_MS);
+	}
+	uint64_t last = wm_kosm_last_commit(), completed = wm_kosm_completed();
+	uint64_t consumed = __atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE);
+	uint64_t head = __atomic_load_n(&hdr->ring_head, __ATOMIC_ACQUIRE);
+	enum wm_stall_answer stalled = wm_stall_look(&stall, GetTickCount64(), completed, last, consumed, head,
+						     &commits, limit_ms);
+
+	if (stalled)
+		__atomic_store_n(&gpu_lost, 1, __ATOMIC_RELEASE);
+	InterlockedExchange(&stall_looking, 0);
+	if (stalled == WM_STALL_GPU)
+		pvg_log("FAILED: command buffer %llu of %llu did not end in %u ms (RUXN_GPU_LOSS_MS); no more work is handed over",
+			(unsigned long long)completed + 1, (unsigned long long)last, limit_ms);
+	else if (stalled == WM_STALL_HELPER)
+		pvg_log("FAILED: the Mac's helper hangs: at %llu of %llu in the ring for %u s, command buffer %llu of %llu done; no more work is handed over",
+			(unsigned long long)consumed, (unsigned long long)head, WM_HELPER_LIMIT_MS / 1000,
+			(unsigned long long)completed, (unsigned long long)last);
+	return stalled;
 }
 
 bool wm_kosm_has_uncommitted_work(void)
@@ -288,7 +352,7 @@ bool wm_kosm_has_error(char *why, size_t size)
 	if (!hdr)
 		return false;
 	st = __atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE);
-	if (st == KOSM_STATE_OK)
+	if (ring_usable())
 		return false;
 	if (why && size)
 		snprintf(why, size, "kosm context state %u error %u op 0x%x detail %u",
@@ -314,49 +378,54 @@ void wm_kosm_publish(void)
 	}
 }
 
-static bool ring_wait_room(uint64_t need)
+// Sleeps for ms at most, or until what is asked for has come. False: the kernel
+// does not let this process wait any more. Then nothing of it will be heard.
+static bool sleep_for(uint32_t what, uint64_t value, uint32_t ms)
 {
-	uint64_t target, start_ms, limit_ms;
+	struct ruxnwddm_escape_kosm_wait w;
+	LONG st = 0;
 
+	memset(&w, 0, sizeof(w));
+	w.what = what;
+	w.value = value;
+	w.timeout_ns = ms * 1000000LL;
+	if (pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) || st == 0x00000102L /* STATUS_TIMEOUT */)
+		return true;
+	if (ring_usable() && !InterlockedExchange(&gpu_lost, 1))
+		pvg_log("FAILED: no way to wait for the Mac (status 0x%08lx); no more work is handed over",
+			(unsigned long)st);
+	return false;
+}
+
+static bool ring_has(uint32_t bytes)
+{
+	if (ring_size - (ring_head - cached_tail) >= bytes)
+		return true;
+	cached_tail = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE);
+	return ring_size - (ring_head - cached_tail) >= bytes;
+}
+
+static bool ring_wait_room(uint32_t need)
+{
 	if (need > ring_size)
 		return false;
-	target = ring_head - (ring_size - need);
 	for (unsigned i = 0; i < 200; i++) {
-		cached_tail = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE);
-		if (ring_head - cached_tail <= ring_size - need)
+		if (ring_has(need))
 			return true;
 		YieldProcessor();
 	}
 	wm_kosm_publish();
-	start_ms = GetTickCount64();
-	limit_ms = wm_kosm_timeout_ms();
-	for (;;) {
-		struct ruxnwddm_escape_kosm_wait w;
-		LONG st = 0;
-		uint64_t elapsed, rem_ms;
-
-		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
-			return false;
-		cached_tail = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE);
-		if (ring_head - cached_tail <= ring_size - need)
+	// A record left out here may be the signal a fence waits for, or a commit
+	// whose number is given out. So wait while the Mac and the GPU get on, and
+	// after that write nothing at all. Room comes when a record is read, and
+	// the kernel wakes only for those encoded, so it is looked for often.
+	while (!wm_kosm_gpu_lost()) {
+		if (ring_has(need))
 			return true;
-		elapsed = GetTickCount64() - start_ms;
-		if (elapsed >= limit_ms) {
-			pvg_log("FAILED: kosm ring_wait_room timed out after %llu ms",
-				(unsigned long long)elapsed);
-			return false;
-		}
-		rem_ms = limit_ms - elapsed;
-		if (rem_ms > 1000u)
-			rem_ms = 1000u;
-		memset(&w, 0, sizeof(w));
-		w.what = KOSM_WAIT_CONSUMED;
-		w.value = target;
-		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
-		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
-		    st != 0x00000102L /* STATUS_TIMEOUT */)
+		if (!sleep_for(KOSM_WAIT_CONSUMED, ring_head - (ring_size - need), RING_LOOK_MS))
 			return false;
 	}
+	return false;
 }
 
 bool wm_kosm_ring_write(const void *rec, uint32_t bytes)
@@ -365,36 +434,32 @@ bool wm_kosm_ring_write(const void *rec, uint32_t bytes)
 
 	if (!hdr || !bytes || (bytes & 3) || bytes > ring_size / 2)
 		return false;
-	if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+	if (!ring_usable())
 		return false;
 	idx = (uint32_t)(ring_head & ring_mask);
-	if (bytes > ring_size - idx) {
-		uint32_t pad_bytes = ring_size - idx;
+	uint32_t pad_bytes = bytes > ring_size - idx ? ring_size - idx : 0;
 
-		if (ring_size - (ring_head - cached_tail) < pad_bytes + bytes) {
-			cached_tail = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE);
-			if (ring_size - (ring_head - cached_tail) < pad_bytes + bytes &&
-			    !ring_wait_room(pad_bytes + bytes))
-				return false;
-		}
+	if (!ring_has(pad_bytes + bytes) && !ring_wait_room(pad_bytes + bytes))
+		return false;
+	if (pad_bytes) {
 		*(uint32_t *)(ring + idx) = KOSM_HDR(KOSM_OP_PAD, 0, 0);
 		if (pad_bytes > 4)
 			memset(ring + idx + 4, 0, pad_bytes - 4);
 		ring_head += pad_bytes;
-	} else if (ring_size - (ring_head - cached_tail) < bytes) {
-		cached_tail = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE);
-		if (ring_size - (ring_head - cached_tail) < bytes && !ring_wait_room(bytes))
-			return false;
 	}
 	memcpy(ring + (ring_head & ring_mask), rec, bytes);
 	ring_head += bytes;
+	uint32_t op = kosm_hdr_op(*(const uint32_t *)rec);
+	if (op == KOSM_OP_QUEUE_WAIT || op == KOSM_OP_QUEUE_WAIT_CTX || op == KOSM_OP_QUEUE_WAIT_GATE)
+		waits_ahead++;
 	return true;
 }
 
 bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_t *status_out)
 {
 	const struct kosm_value_slot *slot;
-	uint64_t seq, start_ms, limit_ms;
+	const uint64_t asked = ring_head;	// the request is before this
+	struct wm_reply reply = {0};
 
 	if (!hdr || id >= values_count)
 		return false;
@@ -405,39 +470,25 @@ bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_
 	for (unsigned i = 0; i < 400; i++) {
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
 			goto done;
-		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+		if (!ring_usable())
 			return false;
 		YieldProcessor();
 	}
-	start_ms = GetTickCount64();
-	limit_ms = wm_kosm_timeout_ms();
-	for (;;) {
-		struct ruxnwddm_escape_kosm_wait w;
-		LONG st = 0;
-		uint64_t elapsed, rem_ms;
+	while (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) != serial) {
+		uint64_t seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
+		bool read = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE) >= asked;
 
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-			goto done;
-		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+			break;
+		if (wm_kosm_gpu_lost())
 			return false;
-		elapsed = GetTickCount64() - start_ms;
-		if (elapsed >= limit_ms) {
-			pvg_log("FAILED: kosm wait_value id=%u timed out after %llu ms",
-				id, (unsigned long long)elapsed);
+		// Unread, it waits for the Mac, on which wm_kosm_gpu_lost has an eye.
+		if (read && wm_reply_late(&reply, GetTickCount64(), true, wm_kosm_timeout_ms())) {
+			pvg_log("FAILED: kosm wait_value id=%u: read, and no answer after %llu ms", id,
+				(unsigned long long)reply.due_ms);
 			return false;
 		}
-		rem_ms = limit_ms - elapsed;
-		if (rem_ms > 1000u)
-			rem_ms = 1000u;
-		seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
-		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-			goto done;
-		memset(&w, 0, sizeof(w));
-		w.what = KOSM_WAIT_VALUE;
-		w.value = seq;
-		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
-		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
-		    st != 0x00000102L /* STATUS_TIMEOUT */)
+		if (!sleep_for(KOSM_WAIT_VALUE, seq, 1000))
 			return false;
 	}
 done:
@@ -448,13 +499,8 @@ done:
 	return true;
 }
 
-bool wm_kosm_wait_queue(uint64_t commit_no, uint64_t timeout_ns)
+bool wm_kosm_wait_queue(uint64_t commit_no, uint32_t timeout_ms)
 {
-	struct ruxnwddm_escape_kosm_wait w;
-	LONG st = 0;
-
-	if (!commit_no || wm_kosm_completed() >= commit_no)
-		return true;
 	for (unsigned i = 0; i < 200; i++) {
 		if (wm_kosm_completed() >= commit_no)
 			return true;
@@ -462,13 +508,19 @@ bool wm_kosm_wait_queue(uint64_t commit_no, uint64_t timeout_ns)
 			return false;
 		YieldProcessor();
 	}
-	memset(&w, 0, sizeof(w));
-	w.what = KOSM_WAIT_QUEUE;
-	w.index = 0;
-	w.value = commit_no;
-	w.timeout_ns = (LONGLONG)timeout_ns;
-	pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st);
-	return wm_kosm_completed() >= commit_no;
+	return sleep_for(KOSM_WAIT_QUEUE, commit_no, timeout_ms) && wm_kosm_completed() >= commit_no;
+}
+
+// Until the commit is done, however long that takes. False: it never will be,
+// and what it writes must not be read or used again.
+bool wm_kosm_wait_commit(uint64_t commit_no)
+{
+	while (!wm_kosm_wait_queue(commit_no, 500)) {
+		if (wm_kosm_gpu_lost())
+			return false;
+		Sleep(1);
+	}
+	return true;
 }
 
 uint64_t wm_kosm_read_event(uint32_t slot)
@@ -524,7 +576,7 @@ static bool wait_region_ready(uint32_t reg_id, uint32_t serial,
 			      const struct kosm_region_slot **slot_out)
 {
 	const struct kosm_region_slot *slot;
-	uint64_t start_ms, limit_ms;
+	struct wm_reply reply = {0};
 
 	if (!hdr || !reg_id || reg_id >= hdr->regions_count)
 		return false;
@@ -534,39 +586,26 @@ static bool wait_region_ready(uint32_t reg_id, uint32_t serial,
 	for (unsigned i = 0; i < 400; i++) {
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
 			goto done;
-		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+		if (!ring_usable())
 			return false;
 		YieldProcessor();
 	}
-	start_ms = GetTickCount64();
-	limit_ms = wm_kosm_timeout_ms();
-	for (;;) {
-		struct ruxnwddm_escape_kosm_wait w;
-		LONG st = 0;
-		uint64_t seq, elapsed, rem_ms;
+	while (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) != serial) {
+		uint64_t seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
 
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-			goto done;
-		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+			break;
+		if (wm_kosm_gpu_lost())
 			return false;
-		elapsed = GetTickCount64() - start_ms;
-		if (elapsed >= limit_ms) {
-			pvg_log("FAILED: kosm wait_region_ready reg=%u timed out after %llu ms",
-				reg_id, (unsigned long long)elapsed);
+		// The request went through the kernel's ring. The helper sleeps
+		// only when that is read; else it is busy, maybe for another program.
+		if (wm_reply_late(&reply, GetTickCount64(), __atomic_load_n(&dp->helper_sleeping, __ATOMIC_ACQUIRE),
+				  wm_kosm_timeout_ms())) {
+			pvg_log("FAILED: kosm wait_region_ready reg=%u: no answer, the Mac idle for %llu ms and busy for %llu ms",
+				reg_id, (unsigned long long)reply.due_ms, (unsigned long long)reply.busy_ms);
 			return false;
 		}
-		rem_ms = limit_ms - elapsed;
-		if (rem_ms > 1000u)
-			rem_ms = 1000u;
-		seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
-		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-			goto done;
-		memset(&w, 0, sizeof(w));
-		w.what = KOSM_WAIT_VALUE;
-		w.value = seq;
-		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
-		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
-		    st != 0x00000102L /* STATUS_TIMEOUT */)
+		if (!sleep_for(KOSM_WAIT_VALUE, seq, 1000))
 			return false;
 	}
 done:
@@ -688,40 +727,14 @@ void wm_kosm_destroy_id_now(uint32_t id)
 
 #include "wm_kosm_slabs.inc"
 
+// The bytes stay in use until then, also while the Mac builds a pipeline.
 static bool wait_stage_consumed(uint64_t ring_pos)
 {
-	uint64_t start_ms = GetTickCount64();
-	uint64_t limit_ms = wm_kosm_timeout_ms();
-
-	for (;;) {
-		uint64_t c = __atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE);
-		uint64_t elapsed, rem_ms;
-
-		if (c >= ring_pos)
-			return true;
-		wm_kosm_publish();
-		struct ruxnwddm_escape_kosm_wait w;
-		LONG st = 0;
-
-		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+	wm_kosm_publish();
+	while (__atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE) < ring_pos)
+		if (wm_kosm_gpu_lost() || !sleep_for(KOSM_WAIT_CONSUMED, ring_pos, 1000))
 			return false;
-		elapsed = GetTickCount64() - start_ms;
-		if (elapsed >= limit_ms) {
-			pvg_log("FAILED: kosm wait_stage_consumed timed out after %llu ms",
-				(unsigned long long)elapsed);
-			return false;
-		}
-		rem_ms = limit_ms - elapsed;
-		if (rem_ms > 1000u)
-			rem_ms = 1000u;
-		memset(&w, 0, sizeof(w));
-		w.what = KOSM_WAIT_CONSUMED;
-		w.value = ring_pos;
-		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
-		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
-		    st != 0x00000102L /* STATUS_TIMEOUT */)
-			return false;
-	}
+	return true;
 }
 
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out)

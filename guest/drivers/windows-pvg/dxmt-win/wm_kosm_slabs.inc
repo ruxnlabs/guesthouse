@@ -6,7 +6,7 @@ static void queue_retire(const struct retire_item *it)
 {
 	if (retire_count == MOST_RETIRE) {
 		if (next_commit_no)
-			wm_kosm_wait_queue(next_commit_no, 10000000000ULL);
+			wm_kosm_wait_queue(next_commit_no, 10000);
 		wm_kosm_reap();
 	}
 	if (retire_count < MOST_RETIRE) {

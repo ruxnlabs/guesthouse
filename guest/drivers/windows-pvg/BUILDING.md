@@ -153,6 +153,16 @@ Rasterizer ordered views are tested on the Mac with DXC and vkd3d-compiler, agai
 
 For the driver in Windows, build `dxmt-win/rov/rovwin.cpp` with llvm-mingw (`aarch64-w64-mingw32-clang++ -std=c++20 -O2 -static -s rovwin.cpp -o rovwin.exe -ld3d11 -ld3d12 -ld3dcompiler_47`) and put it beside `rov.hlsl` and the files of `OUT/shaders`. It has to end with `all ordered shaders are right`.
 
+## GPU work that does not end
+
+macOS ends an endless compute job neither with an error nor after a time. When a command buffer has been on the GPU for 10 s without an end, the driver hands over nothing more and reports the Direct3D 12 device as removed. Time in which the Mac still builds a pipeline, or in which the work waits for another program or the CPU, does not count. Windows itself allows 2 s on other drivers.
+
+A program whose GPU work legally takes longer needs a higher limit, in milliseconds from 1000 to 600000, set before it starts:
+
+    set RUXN_GPU_LOSS_MS=60000
+
+Anything but a number means 10 s. A second limit is fixed: when the Mac's helper has work of the program and gets no further with it for 600 s, it is taken to hang, and the device is removed too. The log names which of the two it was. Neither counts while the Mac sleeps or the virtual machine is paused.
+
 ## Checking private placed buffers
 
 Winemetal can keep a Metal buffer view after the guest releases its

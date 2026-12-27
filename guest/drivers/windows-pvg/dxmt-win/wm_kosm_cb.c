@@ -855,6 +855,7 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 		cm.ref.region = cb->chunks[0].region;
 		cm.ref.offset = cb->chunks[0].offset;
 		if (wm_kosm_ring_write(&cm, sizeof(cm))) {
+			wm_kosm_note_commit(cno);
 			cb->commit_no = cno;
 			committed_cno = cno;
 		} else {
@@ -916,7 +917,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 	NSObject_release(cmdbuf);
 
 	if (need) {
-		wm_kosm_wait_queue(cno, (uint64_t)wm_kosm_timeout_ms() * 1000000ULL);
+		wm_kosm_wait_commit(cno);
 		wm_gaps_lock(2);
 		wm_kosm_reap();
 		LeaveCriticalSection(&lock);

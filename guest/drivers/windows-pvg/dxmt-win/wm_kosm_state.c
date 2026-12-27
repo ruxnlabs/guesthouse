@@ -64,6 +64,7 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 	uint32_t sreg = 0, soff = 0, scap = 0;
 	uint8_t *sva = NULL;
 	uint64_t done_cno = wm_kosm_last_commit();
+	bool done = false;
 
 	if (wm_kosm_stream_chunk_alloc(&sreg, &soff, &scap, (void **)&sva)) {
 		uint8_t *p = sva;
@@ -104,13 +105,14 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 		cm.ref.region = sreg;
 		cm.ref.offset = soff;
 		if (wm_kosm_ring_write(&cm, sizeof(cm))) {
+			wm_kosm_note_commit(cno);
 			wm_kosm_publish();
 			done_cno = cno;
-			wm_kosm_wait_queue(cno, 10000000000ULL);
+			done = wm_kosm_wait_commit(cno);
 		}
 		wm_kosm_stream_chunk_retire(sreg, soff, scap, done_cno);
 	}
-	if (!to_texture) {
+	if (!to_texture && done) {
 		for (uint64_t z = 0; z < depth; z++)
 			for (uint64_t y = 0; y < rows; y++)
 				memcpy((uint8_t *)data.ptr + z * user_bpi + y * user_bpr,
