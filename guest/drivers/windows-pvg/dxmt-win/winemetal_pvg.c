@@ -172,29 +172,6 @@ static void open_log(HINSTANCE self)
 			       FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-// A line for the user-mode driver's log (RUXNUMD_LOG) as well: inside a
-// game winemetal's own log goes to the kernel, which no run collects.
-void wm_umd_line(const char *line)
-{
-	static void(WINAPI *umd_line)(const char *);
-	static bool looked;
-
-	if (!looked) {
-		HMODULE umd = GetModuleHandleW(L"ruxnumd.dll");
-
-		if (!umd)
-			umd = GetModuleHandleW(L"ruxnumd32.dll");
-		if (umd)
-			umd_line = (void(WINAPI *)(const char *))(void *)GetProcAddress(umd, "RuxnUmdLogLine");
-		// The 32-bit driver exports it with its stdcall decoration.
-		if (umd && !umd_line)
-			umd_line = (void(WINAPI *)(const char *))(void *)GetProcAddress(umd, "_RuxnUmdLogLine@4");
-		looked = true;
-	}
-	if (umd_line)
-		umd_line(line);
-}
-
 // Whether the process is ending: ntdll says so from the moment ExitProcess
 // starts letting DLLs go, before DXMT's own (loaded after this one, so let
 // go of first) releases what it holds.
@@ -208,6 +185,26 @@ bool wm_process_ending(void)
 	return shutting && shutting();
 }
 
+// A live display-driver update can unload the UMD while winemetal
+// still has queued diagnostics. Never cache a borrowed function address
+// or take a loader reference while this module is attaching/detaching.
+static LONG log_ready;
+void wm_umd_line(const char *line)
+{
+	HMODULE umd;
+	if (!__atomic_load_n(&log_ready, __ATOMIC_ACQUIRE) || wm_process_ending())
+		return;
+	if (!GetModuleHandleExW(0, L"ruxnumd.dll", &umd) && !GetModuleHandleExW(0, L"ruxnumd32.dll", &umd))
+		return;
+	void (WINAPI *write_line)(const char *) =
+		(void (WINAPI *)(const char *))(void *)GetProcAddress(umd, "RuxnUmdLogLine");
+	if (!write_line)
+		write_line = (void (WINAPI *)(const char *))(void *)GetProcAddress(umd, "_RuxnUmdLogLine@4");
+	if (write_line)
+		write_line(line);
+	FreeLibrary(umd);
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
 	(void)reserved;
@@ -217,7 +214,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		wm_gaps_start();
 		open_log(instance);
 		pvg_log("winemetal over Kosmodrom: loaded");
+		__atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
 	} else if (reason == DLL_PROCESS_DETACH) {
+		__atomic_store_n(&log_ready, 0, __ATOMIC_RELEASE);
 		pvg_log("winemetal over Kosmodrom: unloaded");
 	}
 	return TRUE;
