@@ -36,6 +36,7 @@ def key(name):
 
 
 told = subprocess.run([converter, '--dxr-facts', out / 'raygen.dxil'], stdout=subprocess.PIPE, check=True).stdout
+(out / 'raygen.facts').write_bytes(told)
 told = {int(k): (int(s), int(r)) for k, s, r in (line.split() for line in told.split(b'\n') if line)}
 want = {key(n): (s, sum(1 << k for k in runs.get(n, ()))) for n, s in stages.items()}
 if told != want:
@@ -60,6 +61,8 @@ COPY, SHARE = 0x40000000, 0x80000000
 
 def state(name, names, only, flags=COPY):
     # b0,space1 of ClosestB at byte 32 of its record
+    if only:  # the driver's order
+        names = sorted(names, key=key)
     local = words(key('ClosestB'), 1, 0, 1, 0, 1) if 'ClosestB' in names else b''
     (out / (name + '.rt')).write_bytes(
         words(0x52585650, 1, 3, flags, 1, len(names), len(local) // 24, only) +
@@ -92,6 +95,15 @@ state('all_shared', list(stages), 0, SHARE)
 for n in names:
     state(n, reached(n), key(n))
     state(n + '_shared', reached(n), key(n), SHARE)
+# The driver takes the same shaders for each kernel.
+reducer = out / 'reduce'
+subprocess.run([os.environ.get('HOST_CXX', '/usr/bin/clang++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                Path(__file__).parents[1] / 'dxr_kernels_test.cpp', '-o', reducer], check=True)
+state('driver', list(stages), 0)
+for n in names:
+    subprocess.run([reducer.resolve(), out / 'driver.rt', out / 'raygen.facts', str(key(n)), out / 'reduced.rt'], check=True)
+    if (out / 'reduced.rt').read_bytes() != (out / (n + '.rt')).read_bytes():
+        sys.exit('raygen: FAIL, the driver makes another kernel of ' + n)
 # Not the shader the kernel is for, more than one, or none
 state('bad-other', reached('Clear'), key('Full'))
 state('bad-two', ['Full'] + reached('Shadow'), key('Shadow'))

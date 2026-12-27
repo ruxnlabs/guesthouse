@@ -73,8 +73,10 @@ cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -I "$drv/ruxnwd
 
 cc -std=c11 -Wall -Wextra -Werror "$drv/dxmt-win/tests/tex_size_test.c" -o "$work/tex-size"
 "$work/tex-size" "$drv/dxmt-win/tests/tex_sizes_m6.txt"
-c++ -std=c++17 -Wall -Wextra -Werror "$drv/dxmt-win/tests/texture_limits_test.cpp" -o "$work/texture-limits"
-"$work/texture-limits"
+for name in texture_limits dxr_kernels; do
+	c++ -std=c++17 -Wall -Wextra -Werror "$drv/dxmt-win/tests/${name}_test.cpp" -o "$work/$name"
+	"$work/$name"
+done
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
