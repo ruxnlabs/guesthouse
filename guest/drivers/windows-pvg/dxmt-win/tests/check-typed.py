@@ -12,6 +12,11 @@ out = Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
 llvm = tools / 'llvm15-mac/bin'
 
+subprocess.run([os.environ.get('HOST_CXX', '/usr/bin/clang++'), '-std=c++17',
+                '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                Path(__file__).with_name('texel_window_test.cpp'), '-o', out / 'texel-window'], check=True)
+subprocess.run([(out / 'texel-window').resolve()], check=True)
+
 def words(*v):
     return struct.pack('<%dI' % len(v), *v)
 

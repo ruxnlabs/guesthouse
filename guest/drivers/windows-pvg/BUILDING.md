@@ -289,6 +289,13 @@ writes. None of it needs a GPU.
 
     python3 dxmt-win/tests/check-typed.py ROOT OUT
 
+`texel_window.c` is for Windows. It writes two views in a buffer too large for
+one Metal texture and compares what a shader and the CPU read. Run it with
+`warp` and with `system`.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 dxmt-win/tests/texel_window.c \
+        -o texel_window.exe -ld3d12 -ld3dcompiler -ldxgi -ldxguid
+
 ## Checking D3D12 logic operations
 
 Build DXMT and winemetal together when changing the pipeline interface.
