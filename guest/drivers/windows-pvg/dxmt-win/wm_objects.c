@@ -187,6 +187,11 @@ static void destroy_object(obj_handle_t h)
 	}
 
 	switch (o->kind) {
+	case K_DATA:
+		// DispatchData_alloc_init owns a copy. Library creation has
+		// already staged the bytes by the time its caller releases it.
+		free(o->u.data.data);
+		break;
 	case K_STRING:
 	case K_ERROR:
 		free(o->u.string.text);
