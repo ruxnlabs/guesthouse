@@ -470,5 +470,8 @@ fn smram_closed_between_two_pieces_of_a_discard_is_left_alone() {
     };
     assert_eq!(mem.discard_range_until(0, 3 * piece, stopped), Some(2 * piece));
     mem.set_smm_dma_exclusions(false, None);
-    assert_eq!((mem.read_u32_le(16), mem.read_u32_le(tseg.0)), (Some(0), Some(0x5a5a_1234)));
+    assert_eq!(mem.read_u32_le(tseg.0), Some(0x5a5a_1234));
+    // macOS takes the pages back later, so they can still have what was in them.
+    #[cfg(target_os = "linux")]
+    assert_eq!(mem.read_u32_le(16), Some(0));
 }
