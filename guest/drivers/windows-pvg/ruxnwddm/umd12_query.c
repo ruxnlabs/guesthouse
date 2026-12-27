@@ -411,6 +411,17 @@ static void APIENTRY write_buffer_immediate(D3D12DDI_HCOMMANDLIST hcl, UINT coun
 							(const D3D12_WRITEBUFFERIMMEDIATE_MODE *)modes);
 }
 
+static void APIENTRY set_sample_positions(D3D12DDI_HCOMMANDLIST hcl, UINT samples, UINT pixels,
+					  D3D12DDI_SAMPLE_POSITION *positions)
+{
+	UMD12_COMMAND_LIST *cl = cl_of(hcl);
+	ID3D12GraphicsCommandList2 *list = cl && cl->inner ? immediate_list(cl) : NULL;
+
+	_Static_assert(sizeof(D3D12_SAMPLE_POSITION) == sizeof(D3D12DDI_SAMPLE_POSITION), "sample layout");
+	if (list)
+		ID3D12GraphicsCommandList2_SetSamplePositions(list, samples, pixels, (D3D12_SAMPLE_POSITION *)positions);
+}
+
 static void APIENTRY resolve_region(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hdst, UINT dst_sub,
 				    UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE hsrc, UINT src_sub,
 				    D3D12DDI_RECT *src_rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode)
@@ -449,6 +460,7 @@ void umd12_fill_queries(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 void umd12_fill_cmdlist_extras_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f)
 {
 	f->pfnWriteBufferImmediate = write_buffer_immediate;
+	f->pfnSetSamplePositions = set_sample_positions;
 	f->pfnResourceResolveSubresourceRegion = resolve_region;
 	f->pfnOMSetDepthBounds = set_depth_bounds;
 }

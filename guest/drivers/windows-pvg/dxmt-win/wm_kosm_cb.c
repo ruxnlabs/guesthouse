@@ -4,6 +4,7 @@
 
 #include "wm_kosm_enc_priv.h"
 #include "wm_kosm_sync.h"
+#include "pvg_sample_positions.h"
 
 #define MAX_NO_ATTACH_TARGETS 32u
 
@@ -461,6 +462,12 @@ static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAG
 
 obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info)
 {
+	return RuxnKosmBeginRenderAtSamples(cmdbuf, info, NULL);
+}
+
+WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info,
+						       const struct pvg_sample_positions *positions)
+{
 	struct wm_kosm_cb *cb = NULL;
 	struct wm_kosm_enc *e = NULL;
 	obj_handle_t eh = 0;
@@ -601,9 +608,10 @@ obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo 
 	if (info->visibility_buffer && wm_kosm_buf_info(info->visibility_buffer, 0, &e->vis_base, NULL, NULL, NULL))
 		e->has_vis = true;
 
-	uint32_t arg = cmask | (has_depth ? (1u << 8) : 0u) | (has_stencil ? (1u << 9) : 0u) |
+	uint32_t count = positions && positions->count == samples && samples <= 8 ? samples : 0;
+	uint32_t arg = (count << 11) | cmask | (has_depth ? (1u << 8) : 0u) | (has_stencil ? (1u << 9) : 0u) |
 		       (e->has_vis ? (1u << 10) : 0u);
-	uint32_t words = KOSM_WORDS(struct kosm_s_render_begin) + n_att * 4 + n_clr_words;
+	uint32_t words = KOSM_WORDS(struct kosm_s_render_begin) + n_att * 4 + n_clr_words + 2 * count;
 	struct kosm_s_render_begin *rb = wm_kosm_stream_emit(cb, words * 4);
 	if (!rb) {
 		free(e);
@@ -623,6 +631,8 @@ obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo 
 	}
 	if (n_clr_words)
 		memcpy(tail, clr_words, n_clr_words * 4);
+	if (count)
+		pvg_encode_positions(tail + n_clr_words * 4, positions);
 	if (cb->pending_for_render) {
 		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
 				     cb->pending_for_render, render_stage_mask());
