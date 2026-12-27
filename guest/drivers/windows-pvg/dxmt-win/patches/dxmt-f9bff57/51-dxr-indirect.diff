@@ -1,0 +1,132 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index cf64c83..4215750 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1111,7 +1111,8 @@ public:
+ #endif
+ 
+   uint64_t
+-  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1, uint64_t dispatch = 0) {
++  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1, uint64_t dispatch = 0,
++                     uint32_t dispatch_stride = 0) {
+     auto stride = pRootSig->UploadQwords + (dispatch != 0);
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * stride * Count, 64);
+     for (unsigned i = 0; i < Count; i++) {
+@@ -1124,7 +1125,7 @@ public:
+       if (pRootSig->LockTableQword != MTLD3D12RootSignature::NoHeapQword)
+         qwords[pRootSig->LockTableQword + (dispatch != 0)] = device_->GetLockTableAddress();
+       if (dispatch)
+-        qwords[pRootSig->LockTableQword] = dispatch;
++        qwords[pRootSig->LockTableQword] = dispatch + uint64_t(i) * dispatch_stride;
+     }
+     return Offset;
+   }
+@@ -2413,7 +2414,8 @@ public:
+       MTLD3D12CommandSignature *sig, UINT MaxCommandCount, MTLD3D12Resource *arg_buffer, UINT64 ArgBufferOffset,
+       ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
+   ) {
+-    bool dispatch = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
++    bool rays = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
++    bool dispatch = rays || sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+     MTLD3D12RootSignature *rootsig = dispatch ? rootsig_compute_.ptr() : rootsig_graphics_.ptr();
+     auto expand = device_->GetIndirectExpandPipeline();
+     if (!MaxCommandCount || !expand || (!rootsig && !sig->ExpandOps.empty())) {
+@@ -2425,7 +2427,22 @@ public:
+       return;
+ 
+     // Root arguments of their own only for commands that change them.
+-    uint32_t root_words = rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
++    uint64_t ray_args = 0;
++    if (rays) {
++      auto holds = [](MTLD3D12Resource *r, uint64_t offset, uint64_t size) {
++        return !(offset & 3) && offset <= r->buffer->length() && size <= r->buffer->length() - offset;
++      };
++      auto bytes = uint64_t(MaxCommandCount) * sig->ByteStride;
++      if (!ray_pipeline_ || !rootsig || bytes > UINT32_MAX || !holds(arg_buffer, ArgBufferOffset, bytes) ||
++          (count_buffer && !holds(count_buffer, CountBufferOffset, 4))) {
++        cmdlist_valid_ = false;
++        return;
++      }
++      ray_args = arg_buffer->buffer->current()->gpuAddress() + ArgBufferOffset +
++                 4ull * sig->DrawSrcWord - offsetof(D3D12_DISPATCH_RAYS_DESC, Width);
++    }
++    uint32_t root_words = rays ? (rootsig->UploadQwords + 1) * 2 :
++                          rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
+     if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * (root_words + sig->DrawWords) * sizeof(uint32_t) +
+                                     kDrawHeapBytes)) {
+       WARN("ExecuteIndirect: no room for ", MaxCommandCount, " commands, skipped");
+@@ -2433,7 +2450,7 @@ public:
+     }
+     uint64_t roots_offset = root_words
+                                 ? EncodeRootArgument(rootsig, dispatch ? rootarg_compute_staging_ : rootarg_graphics_staging_,
+-                                                     MaxCommandCount)
++                                                     MaxCommandCount, ray_args, sig->ByteStride)
+                                 : 0;
+     // Behind the commands of a dispatch: a size the kernel has for the log.
+     size_t draw_words = size_t(sig->DrawWords) * MaxCommandCount;
+@@ -2441,7 +2458,7 @@ public:
+     if (dispatch) {
+       auto told = static_cast<uint32_t *>(DrawPtr) + draw_words;
+       memset(told, 0, 3 * sizeof(uint32_t));
+-      allocator_->NoteGuard(told, pso_compute_ ? pso_compute_->shader_id : 0, false);
++      allocator_->NoteGuard(told, pso_compute_ ? pso_compute_->shader_id : 0, rays);
+     }
+     uint32_t param_words = 8 + 4 * (uint32_t)sig->ExpandOps.size();
+     auto [ParamPtr, ParamOffset] = allocator_->AllocateGPUHeap(sizeof(uint32_t) * param_words, 16);
+@@ -2453,7 +2470,7 @@ public:
+     params[4] = sig->DrawWords;
+     params[5] = root_words;
+     params[6] = (uint32_t)sig->ExpandOps.size();
+-    params[7] = dispatch ? 2 : 0;
++    params[7] = rays ? 1 : dispatch ? 2 : 0;
+     for (size_t k = 0; k < sig->ExpandOps.size(); k++) {
+       params[8 + 4 * k] = sig->ExpandOps[k].SrcWord;
+       params[9 + 4 * k] = sig->ExpandOps[k].DstWord;
+@@ -2565,6 +2582,10 @@ public:
+       EndCommandListPass();
+     if (!arg_buffer || !arg_buffer->buffer)
+       return;
++    if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) {
++      ExecuteIndirectExpanded(sig, MaxCommandCount, arg_buffer, ArgBufferOffset, pCountBuffer, CountBufferOffset);
++      return;
++    }
+ #ifdef DXMT_PVG
+     if (pso_graphics_.ptr() && pso_graphics_->conservative &&
+         sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
+diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
+index 725f1c7..badcba8 100644
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -124,6 +124,13 @@ public:
+       auto &arg = pDesc->pArgumentDescs[i];
+       bool last = i + 1 == pDesc->NumArgumentDescs;
+       switch (arg.Type) {
++      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
++        if (!last || uint64_t(word) * 4 + sizeof(D3D12_DISPATCH_RAYS_DESC) > pDesc->ByteStride)
++          return false;
++        CommandType = arg.Type;
++        DrawSrcWord = word + offsetof(D3D12_DISPATCH_RAYS_DESC, Width) / 4;
++        DrawWords = 3;
++        break;
+       case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+       case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 84db412..9c61eab 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -239,12 +239,8 @@ HRESULT
+ MTLD3D12PipelineState::InitializeShader(
+     D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
+ ) {
+-  using namespace microsoft;
+-  HRESULT hr;
+-  CDXBCParser Parser;
+-  if (FAILED(hr = Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)))
+-    return hr;
+-
++  // airconv validates ordinary DXBC and the private ray pipeline packet.
++  // The latter contains several DXBC libraries and has no outer DXBC header.
+   SM50Error error;
+   if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+     ERR("Failed to initialize shader: ", SM50GetErrorMessageString(error));

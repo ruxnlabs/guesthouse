@@ -1,0 +1,38 @@
+diff --git a/src/d3d12/d3d12_command_list_dispatch_guard.inc b/src/d3d12/d3d12_command_list_dispatch_guard.inc
+index 6d827381..88bcb07b 100644
+--- a/src/d3d12/d3d12_command_list_dispatch_guard.inc
++++ b/src/d3d12/d3d12_command_list_dispatch_guard.inc
+@@ -26,6 +26,7 @@
+         return;
+       if (list_current_encoder_type_ != EncoderType::Compute)
+         StartCommandListPass<ComputeEncoderData>();
++      ray_sequence_ = false;
+       auto [memory, at] = allocator_->AllocateGPUHeap(sizeof(DispatchGuardSlot) * count, 16);
+       auto slots = static_cast<DispatchGuardSlot *>(memory);
+       memset(slots, 0, sizeof(DispatchGuardSlot) * count);
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index d266cd1c..ef1d2f1a 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -143,15 +143,17 @@
+   DispatchRays(const D3D12_DISPATCH_RAYS_DESC *desc) {
+     static_assert(offsetof(D3D12_DISPATCH_RAYS_DESC, Width) == 88);
+     if (!desc || !ray_pipeline_ || !rootsig_compute_ || !desc->RayGenerationShaderRecord.StartAddress ||
+-        desc->RayGenerationShaderRecord.SizeInBytes < 32 || desc->Width > (1u << 30) ||
+-        desc->Height > (1u << 30) || desc->Depth > (1u << 30) ||
+-        uint64_t(desc->Width) * desc->Height > (1u << 30) ||
+-        uint64_t(desc->Width) * desc->Height * desc->Depth > (1u << 30)) {
++        desc->RayGenerationShaderRecord.SizeInBytes < 32) {
+       cmdlist_valid_ = false;
+       return;
+     }
+     if (!desc->Width || !desc->Height || !desc->Depth)
+       return;
++    if (RaysTooLarge(desc->Width, desc->Height, desc->Depth)) {
++      LogLargeDispatch(desc->Width, desc->Height, desc->Depth, 0, true);
++      cmdlist_valid_ = false;
++      return;
++    }
+     // Only the small API argument block is recorded. Shader tables remain
+     // GPU addresses and can still be changed by earlier GPU commands.
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(*desc), 16);

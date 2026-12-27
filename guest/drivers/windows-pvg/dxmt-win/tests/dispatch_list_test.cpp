@@ -71,6 +71,7 @@ struct List {
   struct Pipeline { uint64_t shader_id = 1; } pipeline, *pso_compute_ = &pipeline;
   struct Dirty { template <typename... T> void set(T...) {} } dirty_state_;
   EncoderType list_current_encoder_type_ = EncoderType::Null;
+  bool ray_sequence_ = false;
   // While running: is the check bound, and its slots.
   bool checking = false;
   uint32_t *slots = nullptr;

@@ -1,0 +1,81 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 47375ed..12fd1f2 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -29,10 +29,18 @@ uint32_t key(LPCWSTR name) {
+   return pvg_dxr_selector(bytes.data(), n - 1);
+ }
+ 
++// Keep the root's Metal sampler objects and their immutable GPU table
++// alive across collection imports and AddToStateObject.
++struct SamplerTable {
++  Com<MTLD3D12RootSignature, false> root;
++  Com<ID3D12Resource> buffer;
++};
++
+ struct Description {
+   std::vector<std::vector<uint8_t>> libraries;
+   std::vector<pvg_dxr_export> shaders;
+   std::vector<pvg_dxr_binding> bindings;
++  std::vector<SamplerTable> samplers;
+   // AddToStateObject inherits the actual identifier pointers. Sharing the
+   // entries also keeps them valid if the application releases the parent.
+   std::map<std::wstring, std::shared_ptr<pvg_dxr_identifier>> ids;
+@@ -118,8 +126,48 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+     if (FAILED(hr = parser->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &version)))
+       return hr;
+     auto &rs = version->Desc_1_1;
+-    if (!(rs.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) || rs.NumStaticSamplers)
++    if (!(rs.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE))
+       return E_INVALIDARG;
++    if (rs.NumStaticSamplers) {
++      auto *root = static_cast<MTLD3D12RootSignature *>(sig);
++      if (root->NumStaticSamplers != rs.NumStaticSamplers || !root->EncodedStaticSamplers ||
++          rs.NumStaticSamplers > 2048 || desc.bindings.size() + rs.NumStaticSamplers > 65536)
++        return E_INVALIDARG;
++      uint64_t base = 0;
++      for (auto &t : desc.samplers)
++        if (t.root.ptr() == root)
++          base = t.buffer->GetGPUVirtualAddress();
++      if (!base) {
++        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
++        D3D12_RESOURCE_DESC data{};
++        data.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++        data.Width = 32ull * rs.NumStaticSamplers;
++        data.Height = data.DepthOrArraySize = data.MipLevels = 1;
++        data.SampleDesc.Count = 1;
++        data.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        SamplerTable t;
++        t.root = root;
++        hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &data,
++            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&t.buffer));
++        if (FAILED(hr))
++          return hr;
++        void *mapped = nullptr;
++        if (FAILED(hr = t.buffer->Map(0, nullptr, &mapped)))
++          return hr;
++        memcpy(mapped, root->EncodedStaticSamplers, size_t(data.Width));
++        t.buffer->Unmap(0, nullptr);
++        base = t.buffer->GetGPUVirtualAddress();
++        if (!base)
++          return E_FAIL;
++        desc.samplers.push_back(std::move(t));
++      }
++      for (unsigned i = 0; i < rs.NumStaticSamplers; ++i) {
++        auto &sampler = rs.pStaticSamplers[i];
++        auto address = base + 32ull * i;
++        desc.bindings.push_back({shader, sampler.RegisterSpace, sampler.ShaderRegister, 5,
++                                 uint32_t(address), uint32_t(address >> 32)});
++      }
++    }
+     uint32_t offset = 0;
+     for (unsigned i = 0; i < rs.NumParameters; ++i) {
+       auto &p = rs.pParameters[i];
+@@ -267,6 +315,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+         desc.shaders.push_back(e);
+       }
+     }
++    desc.samplers.insert(desc.samplers.end(), other.samplers.begin(), other.samplers.end());
+     for (auto &binding : other.bindings)
+       if (!c.NumExports || !binding.selector || selected.count(binding.selector))
+         desc.bindings.push_back(binding);

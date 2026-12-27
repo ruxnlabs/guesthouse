@@ -1,0 +1,125 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 156d651..85efaa9 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -7,6 +7,7 @@
+ #include "com/com_pointer.hpp"
+ 
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <vector>
+@@ -31,8 +32,10 @@ struct Description {
+   std::vector<std::vector<uint8_t>> libraries;
+   std::vector<pvg_dxr_export> shaders;
+   std::vector<pvg_dxr_binding> bindings;
+-  std::map<std::wstring, pvg_dxr_identifier> ids;
+-  Com<ID3D12RootSignature> global;
++  // AddToStateObject inherits the actual identifier pointers. Sharing the
++  // entries also keeps them valid if the application releases the parent.
++  std::map<std::wstring, std::shared_ptr<pvg_dxr_identifier>> ids;
++  Com<MTLD3D12RootSignature, false> global;
+   UINT depth = 0, flags = 0;
+   bool grow = false;
+ };
+@@ -66,7 +69,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+           return false;
+         wide.pop_back();
+         auto id = key(wide.c_str());
+-        if (!id || !d.ids.emplace(wide, pvg_dxr_identifier{id}).second)
++        if (!id || !d.ids.emplace(wide, std::make_shared<pvg_dxr_identifier>(pvg_dxr_identifier{id})).second)
+           return false;
+         d.shaders.push_back({uint32_t(d.libraries.size() - 1), id, id});
+         return true;
+@@ -85,7 +88,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+       auto &e = lib.pExports[i];
+       auto source = key(e.ExportToRename ? e.ExportToRename : e.Name);
+       auto id = key(e.Name);
+-      if (!id || !source || !desc.ids.emplace(e.Name, pvg_dxr_identifier{id}).second)
++      if (!id || !source || !desc.ids.emplace(e.Name, std::make_shared<pvg_dxr_identifier>(pvg_dxr_identifier{id})).second)
+         return E_INVALIDARG;
+       desc.shaders.push_back({index, source, id});
+     }
+@@ -98,7 +101,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+       return E_INVALIDARG;
+     pvg_dxr_identifier id{key(g.ClosestHitShaderImport), key(g.AnyHitShaderImport), key(g.IntersectionShaderImport),
+                           group};
+-    return desc.ids.emplace(g.HitGroupExport, id).second ? S_OK : E_INVALIDARG;
++    return desc.ids.emplace(g.HitGroupExport, std::make_shared<pvg_dxr_identifier>(id)).second ? S_OK : E_INVALIDARG;
+   }
+ 
+   HRESULT local(ID3D12RootSignature *sig, uint32_t shader) {
+@@ -189,7 +192,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+         auto found = desc.ids.find(a.pExports[j]);
+         if (found == desc.ids.end())
+           return E_INVALIDARG;
+-        auto id = found->second;
++        auto &id = *found->second;
+         for (auto k : {id.shader, id.any_hit, id.intersection})
+           if (k)
+             if (auto hr = local(rs, k); FAILED(hr))
+@@ -232,9 +235,10 @@ public:
+       return E_INVALIDARG;
+     if (base) {
+       std::lock_guard guard(base->lock);
+-      if (!base->desc.grow || !base->pipeline)
++      if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || !base->desc.grow || !base->pipeline)
+         return E_INVALIDARG;
+       desc = base->desc;
++      desc.grow = false; // The addition needs its own ALLOW_STATE_OBJECT_ADDITIONS flag.
+     }
+     for (unsigned i = 0; i < d.NumSubobjects; ++i) {
+       auto &s = d.pSubobjects[i];
+@@ -247,7 +251,8 @@ public:
+                          D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS);
+         break;
+       case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
+-        desc.global = static_cast<const D3D12_GLOBAL_ROOT_SIGNATURE *>(s.pDesc)->pGlobalRootSignature;
++        desc.global = static_cast<MTLD3D12RootSignature *>(
++            static_cast<const D3D12_GLOBAL_ROOT_SIGNATURE *>(s.pDesc)->pGlobalRootSignature);
+         break;
+       case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY:
+         hr = library(*static_cast<const D3D12_DXIL_LIBRARY_DESC *>(s.pDesc));
+@@ -286,6 +291,8 @@ public:
+         if (auto hr = associate(d, s); FAILED(hr))
+           return hr;
+     }
++    if (base && !desc.grow)
++      return E_INVALIDARG;
+     if (d.Type == D3D12_STATE_OBJECT_TYPE_COLLECTION)
+       return S_OK;
+     if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || !desc.global ||
+@@ -336,13 +343,30 @@ public:
+       return nullptr;
+     std::lock_guard guard(lock);
+     auto found = desc.ids.find(name);
+-    return found == desc.ids.end() ? nullptr : &found->second;
++    return found == desc.ids.end() ? nullptr : found->second.get();
+   }
+ 
+   // Every valid call is flattened into the kernel. No separately allocated
+   // shader stack is required. Preserve an application-selected stack size.
+   UINT64 STDMETHODCALLTYPE GetShaderStackSize(LPCWSTR name) override {
+-    return GetShaderIdentifier(name) ? 0 : UINT64_MAX;
++    if (!name || !*name)
++      return UINT64_MAX;
++    std::wstring path(name);
++    auto sep = path.find(L"::");
++    std::lock_guard guard(lock);
++    auto found = desc.ids.find(path.substr(0, sep));
++    if (found == desc.ids.end())
++      return UINT64_MAX;
++    auto &id = *found->second;
++    if (sep == std::wstring::npos)
++      return id.group ? UINT64_MAX : 0;
++    if (id.group) {
++      auto entry = path.substr(sep + 2);
++      if ((entry == L"anyhit" && id.any_hit) || (entry == L"closesthit" && id.shader) ||
++          (entry == L"intersection" && id.intersection))
++        return 0;
++    }
++    return UINT64_MAX;
+   }
+   UINT64 STDMETHODCALLTYPE GetPipelineStackSize() override { return stack.load(); }
+   void STDMETHODCALLTYPE SetPipelineStackSize(UINT64 size) override { stack.store(size); }

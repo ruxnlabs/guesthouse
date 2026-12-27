@@ -1,0 +1,526 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index b20e8e9..cf64c83 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -237,6 +237,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   uint64_t graphics_bound_mask_ = 0;
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
++  bool ray_pipeline_ = false;
+   ComputeEncoderData *refits_ = nullptr;
+   bool refit_barrier_ = false;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+@@ -414,6 +415,7 @@ public:
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
+     graphics_bound_mask_ = 0;
+ 
++    ray_pipeline_ = false;
+     refits_ = nullptr;
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+@@ -1109,17 +1111,20 @@ public:
+ #endif
+ 
+   uint64_t
+-  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1) {
+-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64);
++  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1, uint64_t dispatch = 0) {
++    auto stride = pRootSig->UploadQwords + (dispatch != 0);
++    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * stride * Count, 64);
+     for (unsigned i = 0; i < Count; i++) {
+-      auto *qwords = reinterpret_cast<uint64_t *>(Ptr) + i * pRootSig->UploadQwords;
++      auto *qwords = reinterpret_cast<uint64_t *>(Ptr) + i * stride;
+       memcpy(qwords, pStaging, pRootSig->UploadQwords * sizeof(uint64_t));
+       if (pRootSig->ResourceHeapQword != MTLD3D12RootSignature::NoHeapQword)
+         qwords[pRootSig->ResourceHeapQword] = resource_heap_base_;
+       if (pRootSig->SamplerHeapQword != MTLD3D12RootSignature::NoHeapQword)
+         qwords[pRootSig->SamplerHeapQword] = sampler_heap_base_;
+       if (pRootSig->LockTableQword != MTLD3D12RootSignature::NoHeapQword)
+-        qwords[pRootSig->LockTableQword] = device_->GetLockTableAddress();
++        qwords[pRootSig->LockTableQword + (dispatch != 0)] = device_->GetLockTableAddress();
++      if (dispatch)
++        qwords[pRootSig->LockTableQword] = dispatch;
+     }
+     return Offset;
+   }
+@@ -1133,7 +1138,7 @@ public:
+   }
+ 
+   bool
+-  PreDispatch(bool SkipResourceBinding = false) {
++  PreDispatch(bool SkipResourceBinding = false, uint64_t dispatch = 0) {
+     if (list_current_encoder_type_ != EncoderType::Compute) {
+       StartCommandListPass<ComputeEncoderData>();
+       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+@@ -1144,8 +1149,10 @@ public:
+         return false;
+ 
+     auto *compute = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+-    if (SkipResourceBinding)
++    if (SkipResourceBinding || dispatch)
+       compute->exact_residency = false;
++    if (dispatch)
++      dirty_state_.set(DirtyState::ComputeRootArguments);
+ 
+     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
+       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+@@ -1161,7 +1168,7 @@ public:
+             compute->binding_head, compute->exact_residency, rootsig_compute_.ptr(), compute_bound_mask_,
+             rootarg_compute_staging_
+         );
+-        auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
++        auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, 1, dispatch);
+         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+         cmd_argbuf.type = WMTComputeCommandSetBuffer;
+         cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
+@@ -1576,6 +1583,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   SetPipelineState(ID3D12PipelineState *pPSO) {
++    ray_pipeline_ = false;
+     if (!pPSO) {
+       pso_graphics_ = nullptr;
+       pso_compute_ = nullptr;
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index 62d822a..179f77e 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -121,5 +121,36 @@
+   }
+   void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
+   void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
+-  void STDMETHODCALLTYPE SetPipelineState1(ID3D12StateObject *) { cmdlist_valid_ = false; }
+-  void STDMETHODCALLTYPE DispatchRays(const D3D12_DISPATCH_RAYS_DESC *) { cmdlist_valid_ = false; }
++  void STDMETHODCALLTYPE
++  SetPipelineState1(ID3D12StateObject *object) {
++    auto *pipeline = object ? static_cast<MTLD3D12StateObject *>(object)->Pipeline() : nullptr;
++    SetPipelineState(pipeline);
++    ray_pipeline_ = pipeline != nullptr;
++  }
++
++  void STDMETHODCALLTYPE
++  DispatchRays(const D3D12_DISPATCH_RAYS_DESC *desc) {
++    static_assert(offsetof(D3D12_DISPATCH_RAYS_DESC, Width) == 88);
++    if (!desc || !ray_pipeline_ || !rootsig_compute_ || !desc->RayGenerationShaderRecord.StartAddress ||
++        desc->RayGenerationShaderRecord.SizeInBytes < 32 || desc->Width > (1u << 30) ||
++        desc->Height > (1u << 30) || desc->Depth > (1u << 30) ||
++        uint64_t(desc->Width) * desc->Height > (1u << 30) ||
++        uint64_t(desc->Width) * desc->Height * desc->Depth > (1u << 30)) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    if (!desc->Width || !desc->Height || !desc->Depth)
++      return;
++    // Only the small API argument block is recorded. Shader tables remain
++    // GPU addresses and can still be changed by earlier GPU commands.
++    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(*desc), 16);
++    memcpy(Ptr, desc, sizeof(*desc));
++    if (!PreDispatch(false, allocator_->gpu_heap_buffer_address_ + Offset)) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    cmd.type = WMTComputeCommandDispatch;
++    cmd.size = {(desc->Width + 7) / 8, (desc->Height + 7) / 8, desc->Depth};
++    dirty_state_.set(DirtyState::ComputeRootArguments);
++  }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 77815e5..da166ee 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -203,7 +203,8 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
+         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
+-        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5)) {
++        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) ||
++        (DXREnabled() && (riid == __uuidof(ID3D12Device6) || riid == __uuidof(ID3D12Device7)))) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -1393,7 +1394,26 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateStateObject(const D3D12_STATE_OBJECT_DESC *pDesc, REFIID riid, void **ppStateObject) {
+-    return E_NOTIMPL;
++    return CreateDXRStateObject(this, pDesc, nullptr, riid, ppStateObject);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE, D3D12_MEASUREMENTS_ACTION, HANDLE event, BOOL *further) {
++    if (further)
++      *further = FALSE;
++    if (event)
++      SetEvent(event);
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  AddToStateObject(const D3D12_STATE_OBJECT_DESC *desc, ID3D12StateObject *base, REFIID iid, void **out) {
++    return base ? CreateDXRStateObject(this, desc, base, iid, out) : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateProtectedResourceSession1(const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *, REFIID, void **) {
++    return DXGI_ERROR_UNSUPPORTED;
+   }
+ 
+   void STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index c8fe589..51988ad 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -252,7 +252,7 @@ public:
+   virtual void ReleasePrivate() = 0;
+ };
+ 
+-class MTLD3D12Device : public ID3D12Device5 {
++class MTLD3D12Device : public ID3D12Device7 {
+ public:
+   virtual WMT::Device GetMTLDevice() = 0;
+ 
+diff --git a/src/d3d12/d3d12_dxr.hpp b/src/d3d12/d3d12_dxr.hpp
+index c9ea76e..6150e62 100644
+--- a/src/d3d12/d3d12_dxr.hpp
++++ b/src/d3d12/d3d12_dxr.hpp
+@@ -105,3 +105,11 @@ DXRPrebuild(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+ }
+ 
+ } // namespace dxmt
++
++namespace dxmt {
++class MTLD3D12StateObject : public ID3D12StateObject {
++public:
++  virtual ID3D12PipelineState *Pipeline() = 0;
++};
++HRESULT CreateDXRStateObject(MTLD3D12Device *, const D3D12_STATE_OBJECT_DESC *, ID3D12StateObject *, REFIID, void **);
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+new file mode 100644
+index 0000000..5df40f8
+--- /dev/null
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#include "d3d12_device.hpp"
++#include "d3d12_dxr.hpp"
++#include "d3d12_pageable.hpp"
++#include "pvg_dxr_pipeline.h"
++#include "com/com_pointer.hpp"
++
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace dxmt {
++namespace {
++static_assert(sizeof(pvg_dxr_identifier) == D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
++
++uint32_t key(LPCWSTR name) {
++  if (!name || !*name)
++    return 0;
++  auto n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, nullptr, 0, nullptr, nullptr);
++  if (!n)
++    return 0;
++  std::string bytes(n, '\0');
++  if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, bytes.data(), n, nullptr, nullptr))
++    return 0;
++  return pvg_dxr_selector(bytes.data(), n - 1);
++}
++
++struct Description {
++  std::vector<std::vector<uint8_t>> libraries;
++  std::vector<pvg_dxr_export> shaders;
++  std::vector<pvg_dxr_binding> bindings;
++  std::map<std::wstring, pvg_dxr_identifier> ids;
++  Com<ID3D12RootSignature> global;
++  UINT depth = 0, flags = 0;
++  bool wildcard = false, grow = false;
++};
++
++class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12StateObjectProperties> {
++  Description desc;
++  Com<ID3D12PipelineState> pipeline;
++  std::atomic<uint64_t> stack{0};
++  std::mutex lock;
++
++  HRESULT library(const D3D12_DXIL_LIBRARY_DESC &lib) {
++    auto *p = static_cast<const uint8_t *>(lib.DXILLibrary.pShaderBytecode);
++    auto size = lib.DXILLibrary.BytecodeLength;
++    if (!p || size < 32 || size > UINT32_MAX || (size & 3) || desc.libraries.size() == 256 ||
++        lib.NumExports > PVG_DXR_MAX_EXPORTS - desc.shaders.size() || (lib.NumExports && !lib.pExports))
++      return E_INVALIDARG;
++    auto index = uint32_t(desc.libraries.size());
++    desc.libraries.emplace_back(p, p + size);
++    desc.wildcard |= !lib.NumExports;
++    for (unsigned i = 0; i < lib.NumExports; ++i) {
++      auto &e = lib.pExports[i];
++      auto source = key(e.ExportToRename ? e.ExportToRename : e.Name);
++      auto id = key(e.Name);
++      if (!id || !source || !desc.ids.emplace(e.Name, pvg_dxr_identifier{id}).second)
++        return E_INVALIDARG;
++      desc.shaders.push_back({index, source, id});
++    }
++    return S_OK;
++  }
++
++  HRESULT hitGroup(const D3D12_HIT_GROUP_DESC &g) {
++    auto group = key(g.HitGroupExport);
++    if (!group || (g.Type == D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE) != bool(g.IntersectionShaderImport))
++      return E_INVALIDARG;
++    pvg_dxr_identifier id{key(g.ClosestHitShaderImport), key(g.AnyHitShaderImport), key(g.IntersectionShaderImport),
++                          group};
++    return desc.ids.emplace(g.HitGroupExport, id).second ? S_OK : E_INVALIDARG;
++  }
++
++  HRESULT local(ID3D12RootSignature *sig, uint32_t shader) {
++    if (!sig)
++      return E_INVALIDARG;
++    const void *data;
++    auto size = static_cast<MTLD3D12RootSignature *>(sig)->GetBlob(&data);
++    Com<ID3D12VersionedRootSignatureDeserializer> parser;
++    HRESULT hr = D3D12CreateVersionedRootSignatureDeserializer(data, size, IID_PPV_ARGS(&parser));
++    if (FAILED(hr))
++      return hr;
++    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *version;
++    if (FAILED(hr = parser->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &version)))
++      return hr;
++    auto &rs = version->Desc_1_1;
++    if (!(rs.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) || rs.NumStaticSamplers)
++      return E_INVALIDARG;
++    uint32_t offset = 0;
++    for (unsigned i = 0; i < rs.NumParameters; ++i) {
++      auto &p = rs.pParameters[i];
++      pvg_dxr_binding b{shader, 0, 0, uint32_t(p.ParameterType)};
++      if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
++        b.space = p.Constants.RegisterSpace;
++        b.reg = p.Constants.ShaderRegister;
++        b.count = p.Constants.Num32BitValues;
++        b.offset = offset;
++        if (!b.count || b.count > 1024)
++          return E_INVALIDARG;
++        offset += 4 * b.count;
++      } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
++        b.space = p.Descriptor.RegisterSpace;
++        b.reg = p.Descriptor.ShaderRegister;
++        b.offset = (offset + 7) & ~7u;
++        offset = b.offset + 8;
++      } else {
++        return DXGI_ERROR_UNSUPPORTED;
++      }
++      if (offset > 4096 - 32 || desc.bindings.size() >= 65536)
++        return E_INVALIDARG;
++      desc.bindings.push_back(b);
++    }
++    return S_OK;
++  }
++
++  HRESULT associate(const D3D12_STATE_OBJECT_DESC &d, const D3D12_STATE_SUBOBJECT *target) {
++    auto *rs = static_cast<const D3D12_LOCAL_ROOT_SIGNATURE *>(target->pDesc)->pLocalRootSignature;
++    bool associated = false;
++    for (unsigned i = 0; i < d.NumSubobjects; ++i) {
++      auto &s = d.pSubobjects[i];
++      if (s.Type != D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION)
++        continue;
++      auto &a = *static_cast<const D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION *>(s.pDesc);
++      if (a.pSubobjectToAssociate != target || !a.NumExports)
++        continue;
++      if (!a.pExports || a.NumExports > PVG_DXR_MAX_EXPORTS)
++        return E_INVALIDARG;
++      associated = true;
++      for (unsigned j = 0; j < a.NumExports; ++j) {
++        if (!a.pExports[j])
++          return E_INVALIDARG;
++        auto found = desc.ids.find(a.pExports[j]);
++        if (found == desc.ids.end() && !desc.wildcard)
++          return E_INVALIDARG;
++        auto id = found == desc.ids.end() ? pvg_dxr_identifier{key(a.pExports[j])} : found->second;
++        for (auto k : {id.shader, id.any_hit, id.intersection})
++          if (k)
++            if (auto hr = local(rs, k); FAILED(hr))
++              return hr;
++      }
++    }
++    return associated ? S_OK : local(rs, 0);
++  }
++
++  HRESULT collect(const D3D12_EXISTING_COLLECTION_DESC &c) {
++    if (!c.pExistingCollection)
++      return E_INVALIDARG;
++    if (c.NumExports)
++      return DXGI_ERROR_UNSUPPORTED;
++    auto *source = static_cast<StateObject *>(c.pExistingCollection);
++    std::lock_guard guard(source->lock);
++    auto &other = source->desc;
++    if (source->pipeline || desc.libraries.size() + other.libraries.size() > 256)
++      return E_INVALIDARG;
++    uint32_t first = desc.libraries.size();
++    desc.libraries.insert(desc.libraries.end(), other.libraries.begin(), other.libraries.end());
++    for (auto e : other.shaders) {
++      e.library += first;
++      desc.shaders.push_back(e);
++    }
++    for (auto &id : other.ids)
++      if (!desc.ids.insert(id).second)
++        return E_INVALIDARG;
++    desc.bindings.insert(desc.bindings.end(), other.bindings.begin(), other.bindings.end());
++    desc.wildcard |= other.wildcard;
++    if (!desc.global)
++      desc.global = other.global;
++    return S_OK;
++  }
++
++public:
++  StateObject(MTLD3D12Device *device) : MTLD3D12Pageable(device) {}
++
++  HRESULT init(const D3D12_STATE_OBJECT_DESC &d, StateObject *base) {
++    if (d.NumSubobjects > 65536 || (d.NumSubobjects && !d.pSubobjects))
++      return E_INVALIDARG;
++    if (base) {
++      std::lock_guard guard(base->lock);
++      if (!base->desc.grow || !base->pipeline)
++        return E_INVALIDARG;
++      desc = base->desc;
++    }
++    for (unsigned i = 0; i < d.NumSubobjects; ++i) {
++      auto &s = d.pSubobjects[i];
++      if (!s.pDesc)
++        return E_INVALIDARG;
++      HRESULT hr = S_OK;
++      switch (s.Type) {
++      case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
++        desc.grow = bool(static_cast<const D3D12_STATE_OBJECT_CONFIG *>(s.pDesc)->Flags &
++                         D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS);
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
++        desc.global = static_cast<const D3D12_GLOBAL_ROOT_SIGNATURE *>(s.pDesc)->pGlobalRootSignature;
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY:
++        hr = library(*static_cast<const D3D12_DXIL_LIBRARY_DESC *>(s.pDesc));
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP:
++        hr = hitGroup(*static_cast<const D3D12_HIT_GROUP_DESC *>(s.pDesc));
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
++        desc.depth = static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG *>(s.pDesc)->MaxTraceRecursionDepth;
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1: {
++        auto &config = *static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG1 *>(s.pDesc);
++        desc.depth = config.MaxTraceRecursionDepth;
++        desc.flags = config.Flags;
++        break;
++      }
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
++        if (static_cast<const D3D12_RAYTRACING_SHADER_CONFIG *>(s.pDesc)->MaxAttributeSizeInBytes > 32)
++          return E_INVALIDARG;
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION:
++        hr = collect(*static_cast<const D3D12_EXISTING_COLLECTION_DESC *>(s.pDesc));
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK:
++      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
++      case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
++        break;
++      default: return DXGI_ERROR_UNSUPPORTED;
++      }
++      if (FAILED(hr))
++        return hr;
++    }
++    for (unsigned i = 0; i < d.NumSubobjects; ++i) {
++      auto *s = &d.pSubobjects[i];
++      if (s->Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE)
++        if (auto hr = associate(d, s); FAILED(hr))
++          return hr;
++    }
++    if (d.Type == D3D12_STATE_OBJECT_TYPE_COLLECTION)
++      return S_OK;
++    if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || !desc.global ||
++        desc.depth > PVG_DXR_MAX_DEPTH || desc.libraries.empty())
++      return E_INVALIDARG;
++    pvg_dxr_pipeline header{PVG_DXR_LIBRARY, PVG_DXR_VERSION, desc.depth, desc.flags,
++                             uint32_t(desc.libraries.size()), uint32_t(desc.shaders.size()),
++                             uint32_t(desc.bindings.size()), 0};
++    std::vector<uint8_t> bytes;
++    auto append = [&](const void *p, size_t length) {
++      auto *start = static_cast<const uint8_t *>(p);
++      if (length)
++        bytes.insert(bytes.end(), start, start + length);
++    };
++    append(&header, sizeof(header));
++    append(desc.shaders.data(), desc.shaders.size() * sizeof(pvg_dxr_export));
++    append(desc.bindings.data(), desc.bindings.size() * sizeof(pvg_dxr_binding));
++    for (auto &lib : desc.libraries) {
++      uint32_t n = lib.size();
++      append(&n, 4);
++      append(lib.data(), n);
++    }
++    D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
++    cs.CS = {bytes.data(), bytes.size()};
++    cs.pRootSignature = desc.global.ptr();
++    return device_->CreateComputePipelineState(&cs, IID_PPV_ARGS(&pipeline));
++  }
++
++  ID3D12PipelineState *Pipeline() override { return pipeline.ptr(); }
++
++  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
++    if (!out)
++      return E_POINTER;
++    *out = nullptr;
++    if (iid == __uuidof(IUnknown) || iid == __uuidof(ID3D12Object) || iid == __uuidof(ID3D12DeviceChild) ||
++        iid == __uuidof(ID3D12Pageable) || iid == __uuidof(ID3D12StateObject))
++      *out = static_cast<ID3D12StateObject *>(this);
++    else if (iid == __uuidof(ID3D12StateObjectProperties))
++      *out = static_cast<ID3D12StateObjectProperties *>(this);
++    else
++      return E_NOINTERFACE;
++    AddRef();
++    return S_OK;
++  }
++
++  void *STDMETHODCALLTYPE GetShaderIdentifier(LPCWSTR name) override {
++    if (!name || !*name)
++      return nullptr;
++    std::lock_guard guard(lock);
++    auto found = desc.ids.find(name);
++    if (found == desc.ids.end() && desc.wildcard)
++      found = desc.ids.emplace(name, pvg_dxr_identifier{key(name)}).first;
++    return found == desc.ids.end() ? nullptr : &found->second;
++  }
++
++  // Every valid call is flattened into the kernel. No separately allocated
++  // shader stack is required. Preserve an application-selected stack size.
++  UINT64 STDMETHODCALLTYPE GetShaderStackSize(LPCWSTR name) override {
++    return GetShaderIdentifier(name) ? 0 : UINT64_MAX;
++  }
++  UINT64 STDMETHODCALLTYPE GetPipelineStackSize() override { return stack.load(); }
++  void STDMETHODCALLTYPE SetPipelineStackSize(UINT64 size) override { stack.store(size); }
++};
++} // namespace
++
++HRESULT CreateDXRStateObject(MTLD3D12Device *dev, const D3D12_STATE_OBJECT_DESC *desc,
++                             ID3D12StateObject *base, REFIID iid, void **out) {
++  if (!out)
++    return E_POINTER;
++  *out = nullptr;
++  if (!DXREnabled())
++    return DXGI_ERROR_UNSUPPORTED;
++  if (!desc)
++    return E_INVALIDARG;
++  auto state = Com(new StateObject(dev));
++  auto hr = state->init(*desc, static_cast<StateObject *>(base));
++  return FAILED(hr) ? hr : state->QueryInterface(iid, out);
++}
++} // namespace dxmt
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index a657c7d..9ae2213 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -7,6 +7,7 @@ d3d12_src = [
+   'd3d12_command_signature.cpp',
+   'd3d12_descriptor_heap.cpp',
+   'd3d12_device.cpp',
++  'd3d12_state_object.cpp',
+   'd3d12_fence.cpp',
+   'd3d12_heap.cpp',
+   'd3d12_occlusion_query.cpp',

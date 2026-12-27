@@ -1,0 +1,295 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 2d60e49d..cb0e791f 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -238,6 +238,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+   bool ray_pipeline_ = false;
++  Com<MTLD3D12StateObject> ray_state_;
+   ComputeEncoderData *refits_ = nullptr;
+   bool refit_barrier_ = false, ray_sequence_ = false;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+@@ -416,6 +417,7 @@ public:
+     graphics_bound_mask_ = 0;
+ 
+     ray_pipeline_ = false;
++    ray_state_ = nullptr;
+     refits_ = nullptr;
+     ray_sequence_ = false;
+     rootsig_compute_ = nullptr;
+@@ -1588,6 +1590,7 @@ public:
+   void STDMETHODCALLTYPE
+   SetPipelineState(ID3D12PipelineState *pPSO) {
+     ray_pipeline_ = false;
++    ray_state_ = nullptr;
+     if (!pPSO) {
+       pso_graphics_ = nullptr;
+       pso_compute_ = nullptr;
+@@ -1657,6 +1660,13 @@ public:
+     } else {
+       rootsig_compute_ = nullptr;
+     }
++    if (ray_state_) {
++      auto state = ray_state_;
++      auto *kernel = state->Pipeline(pRootSignature);
++      SetPipelineState(kernel);
++      ray_state_ = std::move(state);
++      ray_pipeline_ = kernel != nullptr;
++    }
+     compute_bound_mask_ = 0;
+     dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+   };
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index 821f45c0..d266cd1c 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -128,12 +128,14 @@
+   void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
+   void STDMETHODCALLTYPE
+   SetPipelineState1(ID3D12StateObject *object) {
+-    auto *pipeline = object ? static_cast<MTLD3D12StateObject *>(object)->Pipeline() : nullptr;
+-    if (pipeline && !rootsig_compute_) {
+-      if (auto *root = static_cast<MTLD3D12StateObject *>(object)->ImplicitRoot())
++    Com<MTLD3D12StateObject> state = static_cast<MTLD3D12StateObject *>(object);
++    ray_state_ = nullptr;
++    if (state && !rootsig_compute_)
++      if (auto *root = state->ImplicitRoot())
+         SetComputeRootSignature(root);
+-    }
++    auto *pipeline = state ? state->Pipeline(rootsig_compute_.ptr()) : nullptr;
+     SetPipelineState(pipeline);
++    ray_state_ = std::move(state);
+     ray_pipeline_ = pipeline != nullptr;
+   }
+ 
+diff --git a/src/d3d12/d3d12_dxr.hpp b/src/d3d12/d3d12_dxr.hpp
+index fb0cd00a..f1b2b3d1 100644
+--- a/src/d3d12/d3d12_dxr.hpp
++++ b/src/d3d12/d3d12_dxr.hpp
+@@ -109,7 +109,7 @@ DXRPrebuild(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+ namespace dxmt {
+ class MTLD3D12StateObject : public ID3D12StateObject {
+ public:
+-  virtual ID3D12PipelineState *Pipeline() = 0;
++  virtual ID3D12PipelineState *Pipeline(ID3D12RootSignature *root) = 0;
+   virtual ID3D12RootSignature *ImplicitRoot() = 0;
+ };
+ HRESULT CreateDXRStateObject(MTLD3D12Device *, const D3D12_STATE_OBJECT_DESC *, ID3D12StateObject *, REFIID, void **);
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 74d1c6d1..e1aadc1c 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -46,13 +46,18 @@ struct Description {
+   // entries also keeps them valid if the application releases the parent.
+   std::map<std::wstring, std::shared_ptr<pvg_dxr_identifier>> ids;
+   Com<MTLD3D12RootSignature, false> global;
++  std::map<uint32_t, Com<MTLD3D12RootSignature, false>> shader_roots;
+   UINT depth = 0, flags = 0;
+   bool grow = false, have_pipeline = false, have_shader = false;
+ };
+ 
+ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12StateObjectProperties> {
+   Description desc;
+-  Com<ID3D12PipelineState> pipeline;
++  struct Variant {
++    Com<MTLD3D12RootSignature, false> root;
++    Com<ID3D12PipelineState> pipeline;
++  };
++  std::vector<Variant> variants;
+   Com<ID3D12RootSignature> implicit_root;
+   std::atomic<uint64_t> stack{0};
+   std::mutex lock;
+@@ -225,7 +230,11 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+   }
+ 
+   HRESULT associate(const D3D12_STATE_OBJECT_DESC &d, const D3D12_STATE_SUBOBJECT *target) {
+-    auto *rs = static_cast<const D3D12_LOCAL_ROOT_SIGNATURE *>(target->pDesc)->pLocalRootSignature;
++    bool global = target->Type == D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
++    auto *rs = global ? static_cast<const D3D12_GLOBAL_ROOT_SIGNATURE *>(target->pDesc)->pGlobalRootSignature
++                      : static_cast<const D3D12_LOCAL_ROOT_SIGNATURE *>(target->pDesc)->pLocalRootSignature;
++    if (!rs)
++      return E_INVALIDARG;
+     bool associated = false;
+     for (unsigned i = 0; i < d.NumSubobjects; ++i) {
+       auto &s = d.pSubobjects[i];
+@@ -244,13 +253,22 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+         if (found == desc.ids.end())
+           return E_INVALIDARG;
+         auto &id = *found->second;
+-        for (auto k : {id.shader, id.any_hit, id.intersection})
+-          if (k)
+-            if (auto hr = local(rs, k); FAILED(hr))
+-              return hr;
++        for (auto k : {id.shader, id.any_hit, id.intersection}) {
++          if (!k)
++            continue;
++          if (global) {
++            auto *root = static_cast<MTLD3D12RootSignature *>(rs);
++            auto it = desc.shader_roots.find(k);
++            if (it != desc.shader_roots.end() && !sameRoot(it->second.ptr(), root))
++              return E_INVALIDARG;
++            desc.shader_roots[k] = root;
++          } else if (auto hr = local(rs, k); FAILED(hr)) {
++            return hr;
++          }
++        }
+       }
+     }
+-    return associated ? S_OK : local(rs, 0);
++    return associated || global ? S_OK : local(rs, 0);
+   }
+ 
+   HRESULT collect(const D3D12_EXISTING_COLLECTION_DESC &c) {
+@@ -259,7 +277,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+     auto *source = static_cast<StateObject *>(c.pExistingCollection);
+     std::lock_guard guard(source->lock);
+     auto &other = source->desc;
+-    if (source->pipeline)
++    if (!source->variants.empty())
+       return E_INVALIDARG;
+ 
+     // Share identifier storage even if the public name changes. A hit
+@@ -290,6 +308,11 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+     for (auto e : other.shaders) {
+       if (c.NumExports && !selected.count(e.selector))
+         continue;
++      auto root = other.shader_roots.find(e.selector);
++      if (root != other.shader_roots.end())
++        desc.shader_roots[e.selector] = root->second;
++      else if (other.global)
++        desc.shader_roots[e.selector] = other.global;
+       auto found = libraries.find(e.library);
+       if (found == libraries.end()) {
+         auto &lib = other.libraries[e.library];
+@@ -370,7 +393,10 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+       return static_cast<MTLD3D12RootSignature *>(
+           static_cast<const D3D12_LOCAL_ROOT_SIGNATURE *>(s->pDesc)->pLocalRootSignature);
+     };
+-    auto *x = root(a), *y = root(b);
++    return sameRoot(root(a), root(b));
++  }
++
++  static bool sameRoot(MTLD3D12RootSignature *x, MTLD3D12RootSignature *y) {
+     if (!x || !y || x == y)
+       return x == y;
+     const void *xp, *yp;
+@@ -386,7 +412,7 @@ public:
+       return E_INVALIDARG;
+     if (base) {
+       std::lock_guard guard(base->lock);
+-      if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || !base->desc.grow || !base->pipeline)
++      if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || !base->desc.grow || base->variants.empty())
+         return E_INVALIDARG;
+       desc = base->desc;
+       desc.grow = false; // The addition needs its own ALLOW_STATE_OBJECT_ADDITIONS flag.
+@@ -431,6 +457,8 @@ public:
+                          D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS);
+         break;
+       case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
++        if (named.count(&s))
++          break;
+         desc.global = static_cast<MTLD3D12RootSignature *>(
+             static_cast<const D3D12_GLOBAL_ROOT_SIGNATURE *>(s.pDesc)->pGlobalRootSignature);
+         break;
+@@ -505,7 +533,8 @@ public:
+     }
+     for (unsigned i = 0; i < d.NumSubobjects; ++i) {
+       auto *s = &d.pSubobjects[i];
+-      if (s->Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE && named.count(s))
++      if ((s->Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE ||
++           s->Type == D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE) && named.count(s))
+         if (auto hr = associate(d, s); FAILED(hr))
+           return hr;
+     }
+@@ -520,7 +549,7 @@ public:
+     if (!collection || !external) {
+       if (!desc.shaders.empty() && (!desc.have_shader || !desc.have_pipeline))
+         return E_INVALIDARG;
+-      if (!desc.global)
++      if (!desc.global && desc.shader_roots.empty())
+         if (auto hr = implicitRoot(collection); FAILED(hr))
+           return hr;
+     }
+@@ -529,8 +558,43 @@ public:
+     if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE ||
+         desc.depth > PVG_DXR_MAX_DEPTH || desc.libraries.empty())
+       return E_INVALIDARG;
++    // Each dispatch binds one global root. Compile only its exports so
++    // unrelated descriptor ranges and static samplers cannot leak across
++    // roots. Collections keep their associations when re-exported.
++    std::vector<std::vector<pvg_dxr_export>> selected;
++    for (auto e : desc.shaders) {
++      auto match = desc.shader_roots.find(e.selector);
++      auto *root = match != desc.shader_roots.end() ? match->second.ptr() : desc.global.ptr();
++      if (!root)
++        root = implicit_root ? static_cast<MTLD3D12RootSignature *>(implicit_root.ptr())
++                             : desc.shader_roots.empty() ? nullptr : desc.shader_roots.begin()->second.ptr();
++      size_t index = 0;
++      while (index < variants.size() && !sameRoot(root, variants[index].root.ptr()))
++        ++index;
++      if (index == variants.size()) {
++        variants.push_back({root, {}});
++        selected.emplace_back();
++      }
++      selected[index].push_back(e);
++    }
++    for (size_t i = 0; i < variants.size(); ++i)
++      if (auto hr = compile(variants[i], selected[i]); FAILED(hr))
++        return hr;
++    return variants.empty() ? E_INVALIDARG : S_OK;
++  }
++
++  HRESULT compile(Variant &variant, std::vector<pvg_dxr_export> &exports) {
++    std::vector<uint32_t> indices(desc.libraries.size(), UINT32_MAX), libraries;
++    for (auto &e : exports) {
++      auto &id = indices[e.library];
++      if (id == UINT32_MAX) {
++        id = uint32_t(libraries.size());
++        libraries.push_back(e.library);
++      }
++      e.library = id;
++    }
+     pvg_dxr_pipeline header{PVG_DXR_LIBRARY, PVG_DXR_VERSION, desc.depth, desc.flags,
+-                             uint32_t(desc.libraries.size()), uint32_t(desc.shaders.size()),
++                             uint32_t(libraries.size()), uint32_t(exports.size()),
+                              uint32_t(desc.bindings.size()), 0};
+     std::vector<uint8_t> bytes;
+     auto append = [&](const void *p, size_t length) {
+@@ -539,21 +603,31 @@ public:
+         bytes.insert(bytes.end(), start, start + length);
+     };
+     append(&header, sizeof(header));
+-    append(desc.shaders.data(), desc.shaders.size() * sizeof(pvg_dxr_export));
++    append(exports.data(), exports.size() * sizeof(pvg_dxr_export));
+     append(desc.bindings.data(), desc.bindings.size() * sizeof(pvg_dxr_binding));
+-    for (auto &lib : desc.libraries) {
++    for (auto index : libraries) {
++      auto &lib = desc.libraries[index];
+       uint32_t n = lib.size();
+       append(&n, 4);
+       append(lib.data(), n);
+     }
+     D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
+     cs.CS = {bytes.data(), bytes.size()};
+-    cs.pRootSignature = desc.global ? desc.global.ptr() : implicit_root.ptr();
+-    return device_->CreateComputePipelineState(&cs, IID_PPV_ARGS(&pipeline));
++    cs.pRootSignature = variant.root.ptr();
++    return device_->CreateComputePipelineState(&cs, IID_PPV_ARGS(&variant.pipeline));
+   }
+ 
+   ID3D12RootSignature *ImplicitRoot() override { return implicit_root.ptr(); }
+-  ID3D12PipelineState *Pipeline() override { return pipeline.ptr(); }
++  ID3D12PipelineState *Pipeline(ID3D12RootSignature *root) override {
++    if (variants.empty())
++      return nullptr;
++    if (!root || variants.size() == 1)
++      return variants[0].pipeline.ptr();
++    for (auto &v : variants)
++      if (sameRoot(v.root.ptr(), static_cast<MTLD3D12RootSignature *>(root)))
++        return v.pipeline.ptr();
++    return nullptr;
++  }
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+     if (!out)
