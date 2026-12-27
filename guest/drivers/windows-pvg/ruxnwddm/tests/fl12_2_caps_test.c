@@ -34,14 +34,18 @@ static void test_auto_selection(void)
 	assert(umd12_select_raytracing_tier("1", 1, v10, mesh_only) == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v10, mesh_only, m10, r10) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// 1.12 host with mesh + ray_query: default FL 12_1, mesh and RT default OFF
-	// and a ray query feature alone never implies a full DXR tier.
+	// The driver also checks the two features2 bits on the live device
+	// before reporting a tier, covered by dxr_wire_test.
 	uint32_t m12 = umd12_select_mesh_tier(NULL, 0, v12, mesh_and_rt);
 	uint32_t r12 = umd12_select_raytracing_tier(NULL, 0, v12, mesh_and_rt);
 	assert(m12 == UMD12_MESH_TIER_NONE);
 	assert(r12 == UMD12_RT_TIER_NONE);
 	assert(umd12_select_mesh_tier("1", 1, v12, mesh_and_rt) == UMD12_MESH_TIER_1);
-	assert(umd12_select_raytracing_tier("1", 1, v12, mesh_and_rt) == UMD12_RT_TIER_NONE);
+	assert(umd12_select_raytracing_tier("1", 1, v12, mesh_and_rt) == UMD12_RT_TIER_1_1);
+	assert(umd12_select_raytracing_tier("1", 1, v12, mesh_only) == UMD12_RT_TIER_NONE);
+	assert(umd12_select_raytracing_tier("1", 1, v12 - 1, mesh_and_rt) == UMD12_RT_TIER_NONE);
+	assert(umd12_select_raytracing_tier("10", 2, v12, mesh_and_rt) == UMD12_RT_TIER_NONE);
+	assert(umd12_select_raytracing_tier("", 0, v12, mesh_and_rt) == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m12, r12) == UMD12_PIPELINE_LEVEL_12_1);
 
 	// Explicit =0 stays OFF and keeps FL 12_1.
