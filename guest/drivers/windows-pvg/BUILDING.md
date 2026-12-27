@@ -278,6 +278,17 @@ rasterizer through the same check. On Windows 11 build 26100 that one doesn't
 pass: it leaves out triangles smaller than a pixel behind a geometry shader and
 doesn't keep the order of ordered views everywhere.
 
+## Check texture copies between formats
+
+Metal has no copy between a depth format and a colour one. `CopyResource` and
+`CopyTextureRegion` take such a copy through a buffer. The test runs both
+functions of the patched DXMT with its own format table on textures in memory.
+It fails for a blit the Mac's side refuses, and for one between depth and
+colour. It needs the headers of step `airconv_mac`, no GPU and no Windows.
+
+    python3 dxmt-win/tests/check-copies.py ROOT/build/dxmt-win/src \
+        ROOT/.tools/airconv-mac/directx OUT
+
 ## Checking typed resource access in shaders
 
 After building airconv for the Mac, this translates twelve small shaders and looks
