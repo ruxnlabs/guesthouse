@@ -309,6 +309,26 @@ results. It also checks RGBA8_UNORM and BGRA8_UNORM. For each of those
 formats the test expects either correct pixels when advertised or
 E_INVALIDARG on the first logic pipeline when unsupported.
 
+## Checking memory writes of pixel shaders under MSAA
+
+After building airconv for the Mac, this translates small pixel shaders and looks
+at the result:
+
+    python3 dxmt-win/tests/check-msaa.py ROOT OUT
+
+The test for Windows counts how often a shader writes at each of 4096 pixels.
+Build it with llvm-mingw and run it beside our DLLs with `dxmt`, with `system`
+for the installed driver, or with `warp` to compare. The number is 11 or 12.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/ps_uav.c -o ps_uav.exe -ld3d12 -ld3d11 -ld3dcompiler -ldxgi -ldxguid
+    ps_uav.exe system 12
+
+A shader writes once a pixel under 4x MSAA, and four times if it reads
+`SV_SampleIndex`. Only the first covered sample gets the old value of an atomic
+operation. A triangle cut at the edge of the viewport can write twice there.
+Rasterizer ordered views under MSAA are still refused.
+
 ## Checking ExecuteIndirect of many draws
 
 `d3d12multi.exe` (`d3d12multi-x64.exe` under Prism) draws 17 lists of
