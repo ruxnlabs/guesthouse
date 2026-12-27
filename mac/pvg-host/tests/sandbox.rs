@@ -107,6 +107,41 @@ fn run_in_child(test_name: &str) {
     }
 }
 
+/// What Metal's archiver left goes from inside the sandbox (no Metal device here), and the
+/// sandbox keeps the same removal away from a folder that is not this machine's.
+#[test]
+fn metals_leftovers_go_inside_the_sandbox_and_only_from_the_own_cache() {
+    use guesthouse_pvg_host::sandbox::leftovers::{Outcome, claim};
+    const NAME: &str = "metals_leftovers_go_inside_the_sandbox_and_only_from_the_own_cache";
+    if env::var(CHILD_VAR).as_deref() != Ok(NAME) {
+        run_in_child(NAME);
+        return;
+    }
+
+    let root = fs::canonicalize(env::var_os(ROOT_VAR).expect("ROOT_VAR set by parent")).unwrap();
+    let [own, other] = ["own", "other"].map(|machine| {
+        let cache = root.join(machine).join("metal-cache");
+        let folder = cache.join("gpuarchiver-0a1b2c");
+        fs::create_dir_all(folder.join("descriptor/ab")).unwrap();
+        fs::write(folder.join("descriptor/ab/data"), b"x").unwrap();
+        fs::write(folder.join("PersistentState"), b"x").unwrap();
+        fs::write(folder.join("PersistentState-lock"), b"").unwrap();
+        cache
+    });
+    let lists = [&own, &other].map(|cache| claim(cache).unwrap().1);
+    jail::pvg_host_with_extension_roots(std::slice::from_ref(&own), &[], &[])
+        .expect("enter the sandbox")
+        .expect("the sandbox is on");
+    assert!(is_sandboxed(std::process::id()));
+    let later = std::time::SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+    let outcomes = lists.map(|list| list.remove(later));
+    assert_eq!(outcomes[0], Outcome { removed: 1, kept: 0 });
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+    assert_eq!(outcomes[1].removed, 0);
+    assert!(refused(fs::remove_dir_all(other.join("gpuarchiver-0a1b2c"))));
+    println!("T-JAIL-PVG metal leftovers: removed from the own cache only");
+}
+
 #[test]
 fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
     const NAME: &str = "t_jail_pvg_metal_rendering_cache_writes_and_negative_probes";
