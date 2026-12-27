@@ -1,0 +1,89 @@
+diff --git a/src/airconv/dxil_lower_globals.cpp b/src/airconv/dxil_lower_globals.cpp
+index f4302e0..28b620f 100644
+--- a/src/airconv/dxil_lower_globals.cpp
++++ b/src/airconv/dxil_lower_globals.cpp
+@@ -21,10 +21,11 @@
+ //   - constants with an initializer and internal linkage (lookup tables): kept, mapped to constant data
+ //     (nt/dxil_converter_base.cpp MapGlobal);
+ //   - groupshared (address space 3): kept, mapped to threadgroup memory;
+-//   - these: every shader invocation has its own copy, so each becomes an alloca at the start of the entry
+-//     function, initialised from the initializer (if it is not undef) before anything else runs.
+-// DXC inlines everything into the entry function, so that is the only function that uses them; a global used
+-// from another function is refused.
++//   - these: every shader invocation has its own copy, so each becomes an alloca at the start of the function,
++//     initialised from the initializer (if it is not undef) before anything else runs. A ray tracing library
++//     has a function for each shader. What one of them leaves in its copy no other sees, nor its next call.
++// DXC inlines everything into the shaders' functions. If one called a function that uses the same global, both
++// would need one copy: that is refused.
+ 
+ #include "dxil_lower_sm66.hpp"
+ 
+@@ -89,31 +90,32 @@ lower_private_globals(Module &M) {
+   if (privates.empty())
+     return Error::success();
+ 
+-  Function *entry = nullptr;
+-  if (auto *entries = M.getNamedMetadata("dx.entryPoints"))
+-    if (entries->getNumOperands() && entries->getOperand(0)->getNumOperands())
+-      if (auto *md = dyn_cast_or_null<ValueAsMetadata>(entries->getOperand(0)->getOperand(0)))
+-        entry = dyn_cast<Function>(md->getValue());
+-  if (!entry || entry->isDeclaration())
+-    return unsupported("dxil: global variable without an entry function");
+-
+   for (auto *G : privates) {
+-    // constant expressions (GEPs of the global) become instructions, so that the global can be replaced by a value
+-    for (auto &bb : *entry)
+-      for (auto &inst : llvm::make_early_inc_range(bb))
+-        expand(&inst, G);
+-    G->removeDeadConstantUsers();
+-    for (auto *user : G->users()) {
+-      auto *inst = dyn_cast<Instruction>(user);
+-      if (!inst || inst->getFunction() != entry)
+-        return unsupported("dxil: global variable " + G->getName().str() + " used outside the entry function");
++    for (auto &F : M) {
++      if (F.isDeclaration())
++        continue;
++      // constant expressions (GEPs of the global) become instructions, so that the global can be replaced by a value
++      for (auto &bb : F)
++        for (auto &inst : llvm::make_early_inc_range(bb))
++          expand(&inst, G);
++      auto here = [&](Use &U) {
++        auto *inst = dyn_cast<Instruction>(U.getUser());
++        return inst && inst->getFunction() == &F;
++      };
++      if (llvm::none_of(G->uses(), here))
++        continue;
++      if (!F.use_empty())
++        return unsupported("dxil: global variable " + G->getName().str() + " used by a function that is called");
++      IRBuilder<> b(&*F.getEntryBlock().getFirstInsertionPt());
++      auto *alloca = b.CreateAlloca(G->getValueType(), nullptr, G->getName());
++      alloca->setAlignment(G->getAlign().valueOrOne());
++      if (!isa<UndefValue>(G->getInitializer()))
++        b.CreateStore(G->getInitializer(), alloca);
++      G->replaceUsesWithIf(alloca, here);
+     }
+-    IRBuilder<> b(&*entry->getEntryBlock().getFirstInsertionPt());
+-    auto *alloca = b.CreateAlloca(G->getValueType(), nullptr, G->getName());
+-    alloca->setAlignment(G->getAlign().valueOrOne());
+-    if (!isa<UndefValue>(G->getInitializer()))
+-      b.CreateStore(G->getInitializer(), alloca);
+-    G->replaceAllUsesWith(alloca);
++    G->removeDeadConstantUsers();
++    if (!G->use_empty())
++      return unsupported("dxil: global variable " + G->getName().str() + " used outside a shader function");
+   }
+   for (auto *G : privates)
+     G->eraseFromParent();
+diff --git a/src/airconv/dxil_rt.cpp b/src/airconv/dxil_rt.cpp
+index f3d66dd..a1e1bf8 100644
+--- a/src/airconv/dxil_rt.cpp
++++ b/src/airconv/dxil_rt.cpp
+@@ -255,6 +255,8 @@ static Expected<ParsedModule> compile(StringRef Bytes) {
+     // before collecting and renumbering each library's resource table.
+     if (auto Err = lower_sm66_handles(*Lib))
+       return std::move(Err);
++    if (auto Err = lower_private_globals(*Lib))
++      return std::move(Err);
+     if (auto Err = handles(P, *Lib))
+       return std::move(Err);
+     if (!Result.module)

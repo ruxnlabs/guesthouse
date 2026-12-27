@@ -214,6 +214,12 @@ bool wm_kosm_gpu_lost(void)
 	return stalled;
 }
 
+__declspec(dllexport) void RuxnKosmGiveUp(const char *why)
+{
+	if (hdr && ring_usable() && !InterlockedExchange(&gpu_lost, 1))
+		pvg_log("FAILED: %s; no more work is handed over", why);
+}
+
 bool wm_kosm_has_uncommitted_work(void)
 {
 	return __atomic_load_n(&uncommitted_work_cbs, __ATOMIC_ACQUIRE) != 0;
