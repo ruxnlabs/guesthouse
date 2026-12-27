@@ -48,6 +48,7 @@ impl Agent {
                     bus_helpers::stop_leftovers(&run_dir);
                     webdav::stop_leftover(&run_dir);
                     crate::rest::remove_note(&run_dir);
+                    crate::usb::kept::clear(&run_dir);
                 }
                 continue;
             };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Per-machine USB auto-connect rules stored in `machine.json` (`usb_rules`).
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -73,6 +74,21 @@ pub fn matching_devices<'a>(rules: &[UsbAutoRule], devices: &'a [UsbDevice]) -> 
         .iter()
         .filter(|dev| !dev.attached && rules.iter().any(|r| r.auto_connect && r.matches(dev)))
         .collect()
+}
+
+/// Like [`matching_devices`], excluding any device ID already handled on this startup (for example,
+/// a device restored by `usb::kept` after a guest restart).
+pub(crate) fn matching_devices_excluding<'a>(
+    rules: &[UsbAutoRule],
+    devices: &'a [UsbDevice],
+    skip: &HashSet<String>,
+) -> Vec<&'a UsbDevice> {
+    matching_devices(rules, devices).into_iter().filter(|dev| !skip.contains(&dev.id)).collect()
+}
+
+/// Whether machine `id` has at least one enabled USB auto-connect rule.
+pub(crate) fn has_auto_connect_rules(machines: &Path, id: &str) -> bool {
+    list_rules(machines, id).map(|rules| rules.iter().any(|r| r.auto_connect)).unwrap_or(false)
 }
 
 /// Reads saved USB auto-connect rules from `<machine>/machine.json`.
@@ -149,6 +165,17 @@ pub fn remove_rule(
 /// Evaluates saved auto-connect rules for a running machine and attaches matching host devices.
 /// Returns the IDs of devices successfully attached.
 pub fn apply_auto_connect(machines: &Path, id: &str) -> Vec<String> {
+    apply_auto_connect_with(machines, id, &HashSet::new(), || true)
+}
+
+/// Evaluates saved auto-connect rules for a running machine, skipping any device IDs in `skip` and
+/// stopping if `goes_on` becomes false. Returns the IDs of devices successfully attached.
+pub(crate) fn apply_auto_connect_with(
+    machines: &Path,
+    id: &str,
+    skip: &HashSet<String>,
+    goes_on: impl Fn() -> bool,
+) -> Vec<String> {
     let Ok(rules) = list_rules(machines, id) else {
         return Vec::new();
     };
@@ -159,7 +186,10 @@ pub fn apply_auto_connect(machines: &Path, id: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut attached = Vec::new();
-    for dev in matching_devices(&rules, &devices) {
+    for dev in matching_devices_excluding(&rules, &devices, skip) {
+        if !goes_on() {
+            break;
+        }
         match usb::attach(machines, id, dev.vendor_id, dev.product_id, &dev.id) {
             Ok(()) => attached.push(dev.id.clone()),
             Err(e) => eprintln!("guesthouse-agent: {id}: USB auto-connect skipped for {}: {e}", dev.id),
@@ -170,9 +200,7 @@ pub fn apply_auto_connect(machines: &Path, id: &str) -> Vec<String> {
 
 /// Runs [`apply_auto_connect`] on a detached thread only if the machine has enabled rules.
 pub fn spawn_auto_connect(machines: PathBuf, id: String) {
-    let has_rules =
-        list_rules(&machines, &id).map(|rules| rules.iter().any(|r| r.auto_connect)).unwrap_or(false);
-    if !has_rules {
+    if !has_auto_connect_rules(&machines, &id) {
         return;
     }
     let _ = thread::Builder::new().name(format!("usb-autoconnect-{id}")).spawn(move || {
@@ -258,6 +286,9 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].serial.as_deref(), Some("SN-1"));
         assert!(!matched[0].attached);
+
+        let skip = HashSet::from([matched[0].id.clone()]);
+        assert!(matching_devices_excluding(&rules, &devices, &skip).is_empty());
     }
 
     #[test]
