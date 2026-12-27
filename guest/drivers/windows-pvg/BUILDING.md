@@ -394,3 +394,14 @@ of 8 KiB, needs no GPU, and fails if the process keeps more than 8 MiB of them.
 
     aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
         dxmt-win/tests/wm_data_test.c -o wm_data_test.exe -lpsapi
+
+## Shaders in the forms of their pipelines
+
+A shader is converted in another form when a geometry or hull shader follows,
+or for another kind of target. This takes each through all of them, and LLVM's
+verifier looks at what comes out. Metal's own compiler has no part in it.
+
+    python3 dxmt-win/tests/check-pipelines.py ROOT OUT [SHADERS [SIGNATURES]]
+
+It uses the shaders in `sm6/`. SHADERS is a folder of a program's instead, as
+`RUXNUMD_SHADER_DUMP` writes them, its root signatures too.
