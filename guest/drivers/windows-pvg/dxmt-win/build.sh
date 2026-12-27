@@ -85,6 +85,8 @@ cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11
 cp "$src/pvg_buffer_ranges.hpp" "$out/src/src/d3d12/"
 # The sample positions its 32-sample-positions.diff hands over.
 cp "$src/pvg_sample_positions.h" "$out/src/src/d3d12/"
+# The indirect dispatch bounds its 43-dispatch-guard.diff checks.
+cp "$src/pvg_dispatch_guard.hpp" "$out/src/src/d3d12/"
 
 # The stand-in's two libraries, from the triangle's shaders (standin/):
 # glslang and our airc, nothing of the host vendor's.
