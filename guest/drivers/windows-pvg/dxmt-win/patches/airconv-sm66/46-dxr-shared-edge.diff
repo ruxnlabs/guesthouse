@@ -1,0 +1,59 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 22396d8..7a9b02a 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -305,6 +305,20 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   R.reported = slot(ArrayType::get(I32, 8));
+   R.reportedKind = slot(I32);
+   B.CreateStore(u(0), R.reportedKind);
++  // Metal can report each triangle of a shared edge independently, even
++  // after IgnoreHit. Keep this state per TraceRay. An instance and geometry
++  // identify a mesh within the TLAS, even if several share one hit record.
++  Value *EdgeInstance = nullptr, *EdgeGeometry = nullptr, *EdgeT = nullptr, *EdgeFront = nullptr;
++  if (has(AnyHit)) {
++    EdgeInstance = slot(I32);
++    EdgeGeometry = slot(I32);
++    EdgeT = slot(I32);
++    EdgeFront = slot(B.getInt1Ty());
++    B.CreateStore(u(~0u), EdgeInstance);
++    B.CreateStore(u(0), EdgeGeometry);
++    B.CreateStore(u(0), EdgeT);
++    B.CreateStore(B.getFalse(), EdgeFront);
++  }
+   auto *Next = block(), *Candidate = block(), *Done = block();
+   B.CreateBr(Next);
+   B.SetInsertPoint(Next);
+@@ -323,6 +337,33 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   B.SetInsertPoint(Tri);
+   Value *Decision = u(1);
+   if (has(AnyHit)) {
++    auto *U = element(R, kOpRayQuery_CandidateTriangleBarycentrics, 0);
++    auto *V = element(R, kOpRayQuery_CandidateTriangleBarycentrics, 1);
++    auto *Epsilon = ConstantFP::get(F32, 0x1p-23);
++    auto *OnEdge = B.CreateOr(B.CreateOr(B.CreateFCmpOLE(U, Epsilon), B.CreateFCmpOLE(V, Epsilon)),
++                              B.CreateFCmpOGE(B.CreateFAdd(U, V), ConstantFP::get(F32, 1.0 - 0x1p-23)));
++    auto *Check = block(), *Remember = block(), *Invoke = block();
++    B.CreateCondBr(OnEdge, Check, Invoke);
++    B.SetInsertPoint(Check);
++    auto *Instance = state(R, kOpRayQuery_CandidateInstanceIndex, I32);
++    auto *Geometry = state(R, kOpRayQuery_CandidateGeometryIndex, I32);
++    auto *Front = state(R, kOpRayQuery_CandidateTriangleFrontFace, B.getInt1Ty());
++    auto *T = B.CreateBitCast(state(R, kOpRayQuery_CandidateTriangleRayT, F32), I32);
++    // Nonnegative distances are ordered by their IEEE bits. Allow up to
++    // four ULPs of rounding between the two intersection calculations.
++    auto *Delta = B.CreateSub(T, B.CreateLoad(I32, EdgeT));
++    auto *Duplicate = B.CreateAnd(B.CreateICmpULE(B.CreateAdd(Delta, u(4)), u(8)),
++                                  B.CreateICmpEQ(Front, B.CreateLoad(B.getInt1Ty(), EdgeFront)));
++    Duplicate = B.CreateAnd(Duplicate, B.CreateICmpEQ(Geometry, B.CreateLoad(I32, EdgeGeometry)));
++    Duplicate = B.CreateAnd(Duplicate, B.CreateICmpEQ(Instance, B.CreateLoad(I32, EdgeInstance)));
++    B.CreateCondBr(Duplicate, Next, Remember);
++    B.SetInsertPoint(Remember);
++    B.CreateStore(Instance, EdgeInstance);
++    B.CreateStore(Geometry, EdgeGeometry);
++    B.CreateStore(T, EdgeT);
++    B.CreateStore(Front, EdgeFront);
++    B.CreateBr(Invoke);
++    B.SetInsertPoint(Invoke);
+     auto A = R;
+     A.record = hitRecord(R);
+     A.attributes = triangle(R);

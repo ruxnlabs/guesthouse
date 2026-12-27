@@ -24,11 +24,11 @@ known = set(re.findall(r'@(mock_\w+)', MOCKED))
 failed = False
 cases = [(shader, 'distance.c', ('root', 'table')) for shader in ('distance', 'reads')]
 cases += [('loop-query', 'distance.c', ('root',))]
-cases += [('rays', 'rays.c', ('root',))]
+cases += [(shader, 'rays.c', ('root',)) for shader in ('rays', 'rays-pipeline')]
 for shader, program, kinds in cases:
     for kind in kinds:
         name = shader + '-' + kind
-        source = out / (shader + '.dxil')
+        source = out / (shader + ('.rt' if shader == 'rays-pipeline' else '.dxil'))
         lib = out / (name + '.metallib')
         subprocess.run([tools / 'airconv-mac/bin/airconvtest', source, lib,
                         'cs_main', out / (kind + '.rts')], check=True)
@@ -70,7 +70,7 @@ for shader, program, kinds in cases:
         subprocess.run([os.environ.get('HOST_CC', '/usr/bin/clang'), '-Wno-override-module',
                         '-Wall', '-Wextra', '-Werror', '-DTABLE=%d' % (kind == 'table'),
                         '-DREADS=%d' % (shader == 'reads'), '-DLOOP=%d' % (shader == 'loop-query'),
-                        '-DPIPELINE=0',
+                        '-DPIPELINE=%d' % (shader == 'rays-pipeline'),
                         host, Path(__file__).with_name(program), '-o', exe], check=True)
         print(name, flush=True)
         failed |= subprocess.run([exe.resolve()], timeout=5).returncode != 0

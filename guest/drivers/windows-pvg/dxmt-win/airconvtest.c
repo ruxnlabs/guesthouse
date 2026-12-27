@@ -23,6 +23,8 @@
  *   rootsig: a serialized root signature, for the bindings of Direct3D 12
  * Builds for macOS (native) and for aarch64-w64-mingw32; see airconv-build.sh.
  */
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,7 +70,21 @@ static int program_type(const unsigned char *dxbc, size_t size) {
   return -1;
 }
 
+extern bool pvg_dxr_library_exports(const void *, uint32_t, void *, bool (*)(void *, const char *));
+
+static bool print_export(void *unused, const char *name) {
+  (void)unused;
+  return puts(name) >= 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--dxr-exports")) {
+    size_t size;
+    void *lib = read_file(argv[2], &size);
+    bool ok = lib && size <= UINT32_MAX && pvg_dxr_library_exports(lib, (uint32_t)size, NULL, print_export);
+    free(lib);
+    return ok ? 0 : 1;
+  }
   if (argc < 3) {
     fprintf(stderr, "usage: %s input.dxbc output.metallib [function_name [rootsig]]\n", argv[0]);
     return 2;

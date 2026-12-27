@@ -1,0 +1,104 @@
+diff --git a/src/airconv/dxil_rt.cpp b/src/airconv/dxil_rt.cpp
+index bec146e..4219026 100644
+--- a/src/airconv/dxil_rt.cpp
++++ b/src/airconv/dxil_rt.cpp
+@@ -26,13 +26,14 @@ static uint32_t number(const MDOperand &V) {
+   return ~0u;
+ }
+ 
+-static uint32_t selector(StringRef Name) {
++static StringRef unmangle(StringRef Name) {
+   if (Name.consume_front("\1?") || Name.consume_front("?"))
+     Name = Name.split('@').first;
+-  return pvg_dxr_selector(Name.data(), Name.size());
++  return Name;
+ }
+ 
+-static Error exports(Pipeline &P, Module &M, ArrayRef<pvg_dxr_export> Exports, unsigned Library) {
++static Error exports(Pipeline &P, Module &M, ArrayRef<pvg_dxr_export> Exports, unsigned Library,
++                     void *Context = nullptr, bool (*Visit)(void *, const char *) = nullptr) {
+   auto *EPs = M.getNamedMetadata("dx.entryPoints");
+   if (!EPs)
+     return unsupported("DXR: no library exports");
+@@ -56,7 +57,12 @@ static Error exports(Pipeline &P, Module &M, ArrayRef<pvg_dxr_export> Exports, u
+         Stage = number(Props->getOperand(i + 1));
+     if (Stage < RayGen || Stage > Callable)
+       continue;
+-    auto Key = selector(Name->getString());
++    auto Plain = unmangle(Name->getString());
++    if (Plain.empty() || Plain.contains(char(0)))
++      return unsupported("DXR: invalid shader name");
++    if (Visit && !Visit(Context, Plain.str().c_str()))
++      return unsupported("DXR: rejected shader name");
++    auto Key = pvg_dxr_selector(Plain.data(), Plain.size());
+     F->setName("pvg.rt." + std::to_string(Library) + "." + std::to_string(Key));
+     if (!Requested)
+       P.shaders.push_back({F->getName().str(), Key, Stage});
+@@ -133,6 +139,43 @@ static Error handles(Pipeline &P, Module &M) {
+   return Error::success();
+ }
+ 
++static Expected<std::unique_ptr<Module>> library(StringRef Bytes, LLVMContext &C) {
++  microsoft::CDXBCParser Parser;
++  if (Parser.ReadDXBC(Bytes.data(), Bytes.size()) != S_OK)
++    return unsupported("DXR: invalid library container");
++  auto Index = Parser.FindNextMatchingBlob(microsoft::DXBC_DXIL, 0);
++  if (Index == DXBC_BLOB_NOT_FOUND)
++    return unsupported("DXR: missing DXIL library");
++  auto Code = extract_dxil_bitcode(StringRef((const char *)Parser.GetBlob(Index), Parser.GetBlobSize(Index)));
++  if (!Code)
++    return Code.takeError();
++  SMDiagnostic Diag;
++  auto Lib = parseIR(MemoryBufferRef(*Code, "DXR"), Diag, C);
++  if (!Lib)
++    return unsupported("DXR: invalid library bitcode");
++  return std::move(Lib);
++}
++
++// The Windows runtime can hand the UMD a bare DXIL program. In that case
++// its reconstructed DXBC container has no RDAT part. Read dx.entryPoints.
++extern "C" bool pvg_dxr_library_exports(const void *Data, uint32_t Size, void *Context,
++                                         bool (*Visit)(void *, const char *)) {
++  if (!Data || !Size || !Visit)
++    return false;
++  LLVMContext C;
++  auto Lib = library(StringRef(static_cast<const char *>(Data), Size), C);
++  if (!Lib) {
++    consumeError(Lib.takeError());
++    return false;
++  }
++  Pipeline P;
++  if (auto Err = exports(P, **Lib, {}, 0, Context, Visit)) {
++    consumeError(std::move(Err));
++    return false;
++  }
++  return !P.shaders.empty();
++}
++
+ static Expected<ParsedModule> compile(StringRef Bytes) {
+   Pipeline P;
+   auto read = [&](void *Out, size_t Size) {
+@@ -159,19 +202,10 @@ static Expected<ParsedModule> compile(StringRef Bytes) {
+     uint32_t Size;
+     if (!read(&Size, 4) || (Size & 3) || Size > Bytes.size())
+       return unsupported("DXR: truncated library");
+-    microsoft::CDXBCParser Parser;
+-    if (Parser.ReadDXBC(Bytes.data(), Size) != S_OK)
+-      return unsupported("DXR: invalid library container");
+-    auto Index = Parser.FindNextMatchingBlob(microsoft::DXBC_DXIL, 0);
+-    if (Index == DXBC_BLOB_NOT_FOUND)
+-      return unsupported("DXR: missing DXIL library");
+-    auto Code = extract_dxil_bitcode(StringRef((const char *)Parser.GetBlob(Index), Parser.GetBlobSize(Index)));
+-    if (!Code)
+-      return Code.takeError();
+-    SMDiagnostic Diag;
+-    auto Lib = parseIR(MemoryBufferRef(*Code, "DXR"), Diag, *Result.context);
+-    if (!Lib)
+-      return unsupported("DXR: invalid library bitcode");
++    auto Parsed = library(Bytes.take_front(Size), *Result.context);
++    if (!Parsed)
++      return Parsed.takeError();
++    auto Lib = std::move(*Parsed);
+     if (auto Err = exports(P, *Lib, Exports, i))
+       return std::move(Err);
+     if (auto Err = handles(P, *Lib))

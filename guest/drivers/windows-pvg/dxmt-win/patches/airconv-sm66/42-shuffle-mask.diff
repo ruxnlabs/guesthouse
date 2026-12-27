@@ -1,0 +1,18 @@
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 96d21c1..3eaa7f5 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -645,10 +645,9 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
+     auto Second = operand(1);
+     if (!Second)
+       return Second.takeError();
+-    auto Mask = operand(2);
+-    if (!Mask)
+-      return Mask.takeError();
+-    return ir.CreateShuffleVector(*First, *Second, *Mask);
++    // LLVM 15 stores the mask in the instruction, outside its two operands.
++    auto Mask = cast<ShuffleVectorInst>(Inst)->getShuffleMask();
++    return ir.CreateShuffleVector(*First, *Second, Mask);
+   }
+   case llvm::Instruction::ExtractValue: {
+     auto *OldExtract = llvm::cast<llvm::ExtractValueInst>(Inst);

@@ -1,0 +1,21 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index eb4acb8..74ebbac 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -529,6 +529,16 @@ bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
+   for (auto &L : P.bindings) {
+     if (L.selector != Selector || L.space != Resource.space)
+       continue;
++    if (L.kind == 5) {
++      if (Resource.resource_class != ResourceClass::Sampler || L.reg != Resource.lower_bound)
++        continue;
++      B.SetInsertPoint(Call);
++      auto *Address = B.getInt64(L.offset | (uint64_t(L.count) << 32));
++      auto *V = op(PVG_DXR_LOCAL_BUFFER, Handle->getType(), {u(Class), u(Resource.id), Address});
++      Handle->replaceAllUsesWith(V);
++      Handle->eraseFromParent();
++      return true;
++    }
+     bool Table = (L.kind & 0xf0) == 0x10;
+     if (Table) {
+       if ((L.kind & 15) != Class || Resource.lower_bound < L.reg || Resource.lower_bound - L.reg >= L.count)

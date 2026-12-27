@@ -1,0 +1,69 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 301198f..ba0bb81 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -217,18 +217,56 @@ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+   // synthesized later and limited by RayQuery::Proceed in the converter.
+   DominatorTree DT(*F);
+   LoopInfo Loops(DT);
++  // Every entry from outside a loop starts a fresh induction variable.
++  // This includes re-entering an inner loop, or calling a hit shader again
++  // from the same TraceRay site. Bound the total work across nested loops too.
++  Value *Budget = nullptr;
++  for (auto *L : Loops)
++    if (!L->getSubLoops().empty()) {
++      Budget = slot(I32);
++      B.SetInsertPoint(&*Blocks.front()->getFirstInsertionPt());
++      B.CreateStore(u(65536), Budget);
++      break;
++    }
++  SmallVector<std::pair<BasicBlock *, Value *>, 4> Guards;
+   for (auto *L : Loops.getLoopsInPreorder()) {
+     auto *Header = cast<BasicBlock>(Map[L->getHeader()]);
+-    auto *Tail = Header->splitBasicBlock(Header->getFirstNonPHI());
++    B.SetInsertPoint(Header->getFirstNonPHI());
++    auto *Count = B.CreatePHI(I32, pred_size(Header));
++    auto *Next = B.CreateAdd(Count, u(1));
++    for (auto *Pred : predecessors(L->getHeader()))
++      Count->addIncoming(L->contains(Pred) ? Next : u(0), cast<BasicBlock>(Map[Pred]));
++    auto *Allowed = B.CreateICmpULT(Count, u(4096));
++    if (Budget) {
++      auto *Left = B.CreateLoad(I32, Budget);
++      auto *Ready = B.CreateICmpNE(Left, u(0));
++      B.CreateStore(B.CreateSub(Left, B.CreateZExt(Ready, I32)), Budget);
++      Allowed = B.CreateAnd(Allowed, Ready);
++    }
++    // A normal conditional exit preserves the loop's live-out values
++    // and lets the rest of the shader run even at the safety limit.
++    auto *Exit = L->getExitingBlock();
++    SmallVector<BasicBlock *, 2> Latches;
++    L->getLoopLatches(Latches);
++    if (Exit && llvm::all_of(Latches, [&](auto *BB) { return DT.dominates(Exit, BB); })) {
++      auto *Br = dyn_cast<BranchInst>(cast<BasicBlock>(Map[Exit])->getTerminator());
++      if (Br && Br->isConditional()) {
++        B.SetInsertPoint(Br);
++        auto *Cond = Br->getCondition();
++        bool FirstInside = L->contains(Exit->getTerminator()->getSuccessor(0));
++        Br->setCondition(FirstInside ? B.CreateAnd(Cond, Allowed) : B.CreateOr(Cond, B.CreateNot(Allowed)));
++        continue;
++      }
++    }
++    Guards.emplace_back(Header, Allowed);
++  }
++  // With no single safe exit use the shader's continuation. Delay splits
++  // until every PHI above names the original (unsplit) predecessors.
++  for (auto [Header, Allowed] : Guards) {
++    auto *Tail = Header->splitBasicBlock(cast<Instruction>(Allowed)->getNextNode());
+     Header->getTerminator()->eraseFromParent();
+-    auto *Counter = slot(I32);
+-    IRBuilder<> Init(&*Main->getEntryBlock().getFirstInsertionPt());
+-    Init.SetInsertPoint(cast<Instruction>(Counter)->getNextNode());
+-    Init.CreateStore(u(0), Counter);
+     B.SetInsertPoint(Header);
+-    auto *N = B.CreateLoad(I32, Counter);
+-    B.CreateStore(B.CreateAdd(N, u(1)), Counter);
+-    B.CreateCondBr(B.CreateICmpULT(N, u(4096)), Tail, End);
++    B.CreateCondBr(Allowed, Tail, End);
+   }
+   for (auto *Call : Calls) {
+     if (!failure.empty())

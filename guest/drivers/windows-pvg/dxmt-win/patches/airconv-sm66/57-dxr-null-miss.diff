@@ -1,0 +1,27 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 57846cc..331e574 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -464,8 +464,11 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+     B.CreateStore(u(0), EdgeT);
+     B.CreateStore(B.getFalse(), EdgeFront);
+   }
+-  auto *Next = block(), *Candidate = block(), *Done = block();
+-  B.CreateBr(Next);
++  auto *Next = block(), *Candidate = block(), *Done = block(), *MissPath = block();
++  // Go directly to the miss program for a null TLAS. The non-null edge
++  // then dominates every operation in this traversal.
++  auto *Scene = state(R, kOpPvgSceneAddress, I64);
++  B.CreateCondBr(B.CreateIsNull(Scene), MissPath, Next);
+   B.SetInsertPoint(Next);
+   B.CreateCondBr(state(R, kOpRayQuery_Proceed, B.getInt1Ty()), Candidate, Done);
+   B.SetInsertPoint(Candidate);
+@@ -537,7 +540,7 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   B.SetInsertPoint(Done);
+   R.candidate = false;
+   auto *Status = state(R, kOpRayQuery_CommittedStatus, I32);
+-  auto *MissPath = block(), *HitPath = block(), *End = block();
++  auto *HitPath = block(), *End = block();
+   B.CreateCondBr(B.CreateICmpEQ(Status, u(0)), MissPath, HitPath);
+   B.SetInsertPoint(MissPath);
+   R.record = record(16, B.CreateAnd(arg(6), u(0xffff)));
