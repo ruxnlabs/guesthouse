@@ -1,0 +1,280 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index adeefae..60b8e96 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_command_allocator.hpp"
++#include "d3d12_dxr.hpp"
+ #include "d3d12_occlusion_query.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
+@@ -454,7 +455,8 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+         riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) ||
+-        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2)) {
++        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2) ||
++        ((riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4)) && DXREnabled())) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -1595,6 +1597,7 @@ public:
+     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState, DirtyState::VertexBuffer);
+   };
+ 
++#include "d3d12_command_list_dxr.inc"
+ #include "d3d12_command_list_dispatch_guard.inc"
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+new file mode 100644
+index 0000000..c2d81e2
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Included in MTLD3D12GraphicsCommandListImpl. Keep AS records on the
++// allocator until reset, so closing and submitting again replays them.
++  void
++  RecordDXR(pvg_rt_command cmd) {
++    cmd.type = PVG_RT_COMMAND;
++    if (cmd.src) {
++      cmd.src_buffer = device_->LookupBufferByVAChecked(cmd.src);
++      if (!cmd.src_buffer) {
++        cmdlist_valid_ = false;
++        return;
++      }
++    }
++    cmd.dst_buffer = device_->LookupBufferByVAChecked(cmd.dst);
++    if (!cmd.dst_buffer) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    // Helpers use their own bindings. Closing the pass makes the next
++    // dispatch restore the application's root arguments and pipeline.
++    StartCommandListPass<ComputeEncoderData>()->exact_residency = false;
++    allocator_->EncodeComputeCommand<pvg_rt_command>() = cmd;
++    EndCommandListPass();
++  }
++
++  void STDMETHODCALLTYPE
++  BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc,
++                                       UINT count, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post) {
++    if (!desc || (count && !post) || count > PVG_RT_MAX_SOURCES) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    pvg_rt_command cmd{};
++    cmd.operation = PVG_RT_BUILD;
++    cmd.dst = desc->DestAccelerationStructureData;
++    cmd.scratch = desc->ScratchAccelerationStructureData;
++    auto &in = desc->Inputs;
++    pvg_rt_geometry *g = nullptr;
++    static_assert(sizeof(*g) * PVG_RT_MAX_GEOMETRIES < kCPUHeapSize);
++    if (in.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && in.NumDescs &&
++        in.NumDescs <= PVG_RT_MAX_GEOMETRIES)
++      g = allocator_->AllocateCommandData<pvg_rt_geometry>(in.NumDescs);
++    if (!DXRInputs(in, cmd.inputs, g)) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    if (cmd.inputs.flags & PVG_RT_PERFORM_UPDATE)
++      cmd.src = desc->SourceAccelerationStructureData;
++    RecordDXR(cmd);
++    for (UINT i = 0; i < count; ++i)
++      EmitRaytracingAccelerationStructurePostbuildInfo(&post[i], 1, &desc->DestAccelerationStructureData);
++  }
++
++  void STDMETHODCALLTYPE
++  EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post,
++                                                  UINT count, const D3D12_GPU_VIRTUAL_ADDRESS *sources) {
++    if (!post || (count && !sources) || count > PVG_RT_MAX_SOURCES || post->DestBuffer > UINT64_MAX - 8ull * count) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    pvg_rt_command cmd{};
++    switch (post->InfoType) {
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE: cmd.operation = PVG_RT_COMPACTED_SIZE; break;
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE: cmd.operation = PVG_RT_CURRENT_SIZE; break;
++    default: cmdlist_valid_ = false; return;
++    }
++    for (UINT i = 0; i < count; ++i) {
++      cmd.src = sources[i];
++      cmd.dst = post->DestBuffer + 8ull * i;
++      RecordDXR(cmd);
++    }
++  }
++
++  void STDMETHODCALLTYPE
++  CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS dst, D3D12_GPU_VIRTUAL_ADDRESS src,
++                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode) {
++    pvg_rt_command cmd{};
++    cmd.dst = dst;
++    cmd.src = src;
++    switch (mode) {
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE: cmd.operation = PVG_RT_CLONE; break;
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT: cmd.operation = PVG_RT_COMPACT; break;
++    default: cmdlist_valid_ = false; return;
++    }
++    RecordDXR(cmd);
++  }
++
++  void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *session) {
++    if (session)
++      cmdlist_valid_ = false;
++  }
++  void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
++  void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
++  void STDMETHODCALLTYPE SetPipelineState1(ID3D12StateObject *) { cmdlist_valid_ = false; }
++  void STDMETHODCALLTYPE DispatchRays(const D3D12_DISPATCH_RAYS_DESC *) { cmdlist_valid_ = false; }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 16825d5..18a2088 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_device.hpp"
+ #include "pvg_buffer_ranges.hpp"
++#include "d3d12_dxr.hpp"
+ #include "d3d12_device_child.hpp"
+ #include "Metal.hpp"
+ #include "com/com_pointer.hpp"
+@@ -1397,7 +1398,9 @@ public:
+   GetRaytracingAccelerationStructurePrebuildInfo(
+       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc,
+       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo
+-  ) {}
++  ) {
++    DXRPrebuild(pDesc, pInfo);
++  }
+ 
+   D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE
+   CheckDriverMatchingIdentifier(
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index f0c53ef..c8fe589 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -40,7 +40,7 @@
+ 
+ namespace dxmt {
+ 
+-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
++class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList4 {
+ public:
+   EncoderData *entry;
+   size_t encoder_count;
+diff --git a/src/d3d12/d3d12_dxr.hpp b/src/d3d12/d3d12_dxr.hpp
+new file mode 100644
+index 0000000..c9ea76e
+--- /dev/null
++++ b/src/d3d12/d3d12_dxr.hpp
+@@ -0,0 +1,107 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++#include "pvg_dxr.h"
++
++namespace dxmt {
++
++inline bool
++DXREnabled() {
++  char value[2];
++  return GetEnvironmentVariableA("RUXN_RAYTRACING", value, sizeof(value)) == 1 && value[0] == '1';
++}
++
++inline bool
++DXRInputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in, pvg_rt_inputs &out,
++          pvg_rt_geometry *geometries) {
++  static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == 64);
++  static_assert(sizeof(pvg_rt_geometry) == 56);
++  static_assert(PVG_RT_PERFORM_UPDATE == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
++#define CHECK_FORMAT(name) static_assert(uint32_t(DXGI_FORMAT_##name) == uint32_t(PVG_RT_##name))
++  CHECK_FORMAT(R32G32B32A32_FLOAT);
++  CHECK_FORMAT(R32G32B32_FLOAT);
++  CHECK_FORMAT(R32G32_FLOAT);
++  CHECK_FORMAT(R16G16B16A16_FLOAT);
++  CHECK_FORMAT(R16G16_FLOAT);
++  CHECK_FORMAT(R16G16B16A16_UNORM);
++  CHECK_FORMAT(R16G16_UNORM);
++  CHECK_FORMAT(R16G16B16A16_SNORM);
++  CHECK_FORMAT(R16G16_SNORM);
++  CHECK_FORMAT(R8G8B8A8_UNORM);
++  CHECK_FORMAT(R8G8_UNORM);
++  CHECK_FORMAT(R8G8B8A8_SNORM);
++  CHECK_FORMAT(R8G8_SNORM);
++  CHECK_FORMAT(R10G10B10A2_UNORM);
++  CHECK_FORMAT(R16_UINT);
++  CHECK_FORMAT(R32_UINT);
++#undef CHECK_FORMAT
++  out = {};
++  out.flags = in.Flags;
++  out.count = in.NumDescs;
++  out.pointers = in.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
++  if (in.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
++    out.top = 1;
++    out.instances = in.InstanceDescs;
++    return out.count <= PVG_RT_MAX_INSTANCES;
++  }
++  if (in.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL ||
++      out.count > PVG_RT_MAX_GEOMETRIES || (out.count && (!geometries || !in.pGeometryDescs)))
++    return false;
++  out.geometries = geometries;
++  for (uint32_t i = 0; i < out.count; ++i) {
++    const auto *g = out.pointers ? in.ppGeometryDescs[i] : &in.pGeometryDescs[i];
++    if (!g)
++      return false;
++    auto &dst = geometries[i];
++    dst = {};
++    dst.flags = g->Flags;
++    if (g->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
++      auto &t = g->Triangles;
++      dst.input = t.VertexBuffer.StartAddress;
++      dst.stride = t.VertexBuffer.StrideInBytes;
++      dst.vertices = t.VertexCount;
++      dst.format = t.VertexFormat;
++      dst.transform = t.Transform3x4;
++      dst.index_count = t.IndexCount;
++      dst.index_format = t.IndexFormat;
++      dst.indices = t.IndexBuffer;
++    } else if (g->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
++      if (g->AABBs.AABBCount > UINT32_MAX)
++        return false;
++      dst.boxes = 1;
++      dst.input = g->AABBs.AABBs.StartAddress;
++      dst.stride = g->AABBs.AABBs.StrideInBytes;
++      dst.vertices = uint32_t(g->AABBs.AABBCount);
++    } else {
++      return false;
++    }
++  }
++  return true;
++}
++
++inline void
++DXRPrebuild(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
++            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *out) {
++  if (!out)
++    return;
++  *out = {};
++  if (!in || !DXREnabled())
++    return;
++  pvg_rt_geometry local[8];
++  std::unique_ptr<pvg_rt_geometry[]> large;
++  if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && in->NumDescs > std::size(local)) {
++    if (in->NumDescs > PVG_RT_MAX_GEOMETRIES)
++      return;
++    large.reset(new (std::nothrow) pvg_rt_geometry[in->NumDescs]);
++    if (!large)
++      return;
++  }
++  pvg_rt_inputs inputs;
++  pvg_rt_sizes sizes;
++  if (!DXRInputs(*in, inputs, large ? large.get() : local) || !RuxnKosmQueryAs2(&inputs, &sizes))
++    return;
++  out->ResultDataMaxSizeInBytes = sizes.result;
++  out->ScratchDataSizeInBytes = sizes.build;
++  out->UpdateScratchDataSizeInBytes = sizes.update;
++}
++
++} // namespace dxmt
