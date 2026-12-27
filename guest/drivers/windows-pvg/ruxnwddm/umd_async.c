@@ -35,6 +35,11 @@
 #define UMD_ASYNC_MOST_FRAMES	3
 #define UMD_ASYNC_TIMEOUT_MS	8000
 #define UMD_ASYNC_STOP_MS	8000
+#define UMD_ASYNC_GONE_MS	100
+
+// The door to the runtime's callback, which needs the runtime's device.
+#define DOOR_INSIDE	1	// somebody is in there
+#define DOOR_SHUT	2	// the device goes: nobody gets in any more
 
 struct umd_async_sync {
 	ULONG64 reads[UMD_SURFSYNC_FRAME_MAX];
@@ -43,9 +48,16 @@ struct umd_async_sync {
 	UINT write_count;
 };
 
+// Held by two, the device and its completer. The completer never touches the
+// device: the close waits for it, but not for ever, and what both use goes with
+// the last of them.
 struct umd_async {
-	UMD_DEVICE *dev;
-	ID3D11DeviceContext3 *ctx3;
+	volatile LONG refs;
+	HMODULE module;			// this DLL, held by the completer
+	PFND3DDDI_SIGNALSYNCHRONIZATIONOBJECTFROMCPUCB signal;	// the runtime's, and
+	HANDLE runtime;			// its device, behind the door
+	volatile LONG door;
+	ID3D11DeviceContext3 *ctx3;	// the device's side only
 	D3DKMT_HANDLE kfence;		// monitored fence: frame seq + 1
 	D3DKMT_HANDLE far_adapter;	// the second kernel device, its adapter
 	D3DKMT_HANDLE far_device;	// and the fence as opened on it (0: none)
@@ -60,6 +72,8 @@ struct umd_async {
 	HANDLE wake;
 	HANDLE room;
 	HANDLE ready;
+	HANDLE quit;			// set with stop, ends the wait for a frame
+	HANDLE ended;			// the completer has done all it will do
 	HANDLE thread;
 	volatile LONG stop;
 	volatile LONG trial_ok;
@@ -198,11 +212,14 @@ static BOOL kernel_signal(struct umd_async *a, UINT64 v)
 				 (ULONG64)(ULONG)status);
 		return FALSE;
 	}
+	if (InterlockedCompareExchange(&a->door, DOOR_INSIDE, 0))
+		return FALSE;
 	umd_zero(&s, sizeof(s));
 	s.ObjectCount = 1;
 	s.ObjectHandleArray = &a->kfence;
 	s.FenceValueArray = &value;
-	hr = a->dev->kt->pfnSignalSynchronizationObjectFromCpuCb(a->dev->runtime.handle, &s);
+	hr = a->signal(a->runtime, &s);
+	InterlockedAnd(&a->door, ~DOOR_INSIDE);
 	if (SUCCEEDED(hr))
 		return TRUE;
 	if (InterlockedIncrement(&a->signal_failures) <= 4)
@@ -222,15 +239,19 @@ static void release_slot_sync(struct umd_async_sync *ss)
 	ss->write_count = 0;
 }
 
-static DWORD WINAPI completer(void *arg)
+static BOOL stopped(struct umd_async *a)
 {
-	struct umd_async *a = arg;
+	return InterlockedCompareExchange(&a->stop, 0, 0) != 0;
+}
+
+static void complete(struct umd_async *a)
+{
 	UINT64 signalled = 0;
 
 	InterlockedExchange(&a->trial_ok, kernel_signal(a, 0));
 	SetEvent(a->ready);
-	if (!a->trial_ok)
-		return 0;
+	if (!InterlockedCompareExchange(&a->trial_ok, 0, 0))
+		return;
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 	for (;;) {
 		UINT64 issued = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0);
@@ -238,13 +259,16 @@ static DWORD WINAPI completer(void *arg)
 		DWORD r;
 
 		if (signalled >= issued) {
-			if (a->stop)
-				return 0;
+			if (stopped(a))
+				return;
 			WaitForSingleObject(a->wake, INFINITE);
 			continue;
 		}
 		next = signalled + 1;
-		r = WaitForSingleObject(a->slot_ev[next & (UMD_ASYNC_SLOTS - 1)], UMD_ASYNC_TIMEOUT_MS);
+		HANDLE either[2] = { a->slot_ev[next & (UMD_ASYNC_SLOTS - 1)], a->quit };
+		r = WaitForMultipleObjects(2, either, FALSE, UMD_ASYNC_TIMEOUT_MS);
+		if (r == WAIT_OBJECT_0 + 1)
+			return;	// the close lets go of what is left
 		if (r != WAIT_OBJECT_0) {
 			InterlockedIncrement(&a->timeouts);
 			umd_logf("umd async: frame %u timed out after 10 s", next);
@@ -255,8 +279,8 @@ static DWORD WINAPI completer(void *arg)
 		for (UINT64 s = signalled + 1; s <= next; s++)
 			release_slot_sync(&a->slot_sync[s & (UMD_ASYNC_SLOTS - 1)]);
 		while (!kernel_signal(a, next)) {
-			if (a->stop)
-				return 0;
+			if (stopped(a))
+				return;
 			WaitForSingleObject(a->wake, 1);
 		}
 		signalled = next;
@@ -265,19 +289,13 @@ static DWORD WINAPI completer(void *arg)
 	}
 }
 
-static void forget(struct umd_async *a)
+static void drop(struct umd_async *a)
 {
-	UMD_DEVICE *dev = a->dev;
-	D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d;
 	UINT i;
 
+	if (InterlockedDecrement(&a->refs))
+		return;
 	far_close(a);
-	if (a->kfence && dev->kt && dev->kt->pfnDestroySynchronizationObjectCb) {
-		d.hSyncObject = a->kfence;
-		dev->kt->pfnDestroySynchronizationObjectCb(dev->runtime.handle, &d);
-	}
-	if (a->ctx3)
-		ID3D11DeviceContext3_Release(a->ctx3);
 	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
 		release_slot_sync(&a->slot_sync[i]);
 		if (a->slot_ev[i])
@@ -291,7 +309,58 @@ static void forget(struct umd_async *a)
 		CloseHandle(a->room);
 	if (a->ready)
 		CloseHandle(a->ready);
+	if (a->quit)
+		CloseHandle(a->quit);
+	if (a->ended)
+		CloseHandle(a->ended);
 	umd_free(a);
+}
+
+// The DLL can be let go as soon as the close returns, so the completer holds
+// it and lets go of it with its last step.
+static DWORD WINAPI completer(void *arg)
+{
+	struct umd_async *a = arg;
+	HMODULE module = a->module;
+
+	complete(a);
+	SetEvent(a->ended);
+	drop(a);
+	FreeLibraryAndExitThread(module, 0);
+}
+
+// Tells the completer to stop and gives it some time. Its own event counts, as
+// no thread can end under the loader's lock, and the thread does, as the end of
+// the process stops it anywhere. TRUE: it touches nothing any more.
+static BOOL end(struct umd_async *a, DWORD ms)
+{
+	HANDLE either[2] = { a->ended, a->thread };
+
+	InterlockedExchange(&a->stop, 1);
+	SetEvent(a->quit);
+	SetEvent(a->wake);
+	if (WaitForMultipleObjects(2, either, FALSE, ms) == WAIT_TIMEOUT)
+		return FALSE;
+	// Nearly always it is gone at once: then nobody is left behind.
+	WaitForSingleObject(a->thread, UMD_ASYNC_GONE_MS);
+	return TRUE;
+}
+
+// The device's side goes. A completer that still runs finds the door shut and
+// goes on with what it holds itself.
+static void leave(UMD_DEVICE *dev, struct umd_async *a)
+{
+	D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d = { a->kfence };
+	BOOL inside = InterlockedOr(&a->door, DOOR_SHUT) & DOOR_INSIDE;
+
+	// In the runtime's callback it uses the fence: that goes with the device.
+	if (inside)
+		umd_logf("umd async: a callback of the runtime's is still under way");
+	else if (a->kfence)
+		dev->kt->pfnDestroySynchronizationObjectCb(dev->runtime.handle, &d);
+	if (a->ctx3)
+		ID3D11DeviceContext3_Release(a->ctx3);
+	drop(a);
 }
 
 void umd_async_start(UMD_DEVICE *dev)
@@ -317,7 +386,9 @@ void umd_async_start(UMD_DEVICE *dev)
 	if (!a)
 		return;
 	umd_zero(a, sizeof(*a));
-	a->dev = dev;
+	a->refs = 1;
+	a->signal = kt->pfnSignalSynchronizationObjectFromCpuCb;
+	a->runtime = dev->runtime.handle;
 
 	hr = ID3D11DeviceContext1_QueryInterface(dev->context_inner, &IID_ID3D11DeviceContext3, (void **)&a->ctx3);
 	if (SUCCEEDED(hr)) {
@@ -348,17 +419,27 @@ void umd_async_start(UMD_DEVICE *dev)
 	a->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
 	a->room = CreateEventW(NULL, FALSE, FALSE, NULL);
 	a->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-	if (FAILED(hr) || !a->ctx3 || !a->kfence || !a->wake || !a->room || !a->ready) {
+	a->quit = CreateEventW(NULL, TRUE, FALSE, NULL);
+	a->ended = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (FAILED(hr) || !a->ctx3 || !a->kfence || !a->wake || !a->room || !a->ready || !a->quit || !a->ended) {
 		umd_logf("umd async: init failed (hr=%x); present will wait synchronously", (ULONG64)(ULONG)hr);
-		forget(a);
+		leave(dev, a);
 		return;
 	}
-	a->thread = CreateThread(NULL, 0, completer, a, 0, NULL);
-	if (!a->thread || WaitForSingleObject(a->ready, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0 || !a->trial_ok) {
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(ULONG_PTR)completer, &a->module)) {
+		a->refs = 2;
+		a->thread = CreateThread(NULL, 0, completer, a, 0, NULL);
+		if (!a->thread) {
+			a->refs = 1;
+			FreeLibrary(a->module);
+		}
+	}
+	if (!a->thread || WaitForSingleObject(a->ready, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0 ||
+	    !InterlockedCompareExchange(&a->trial_ok, 0, 0)) {
 		umd_logf("umd async: completer trial failed; present will wait synchronously");
-		if (a->thread && WaitForSingleObject(a->thread, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0)
-			return;
-		forget(a);
+		if (a->thread)
+			end(a, 0);
+		leave(dev, a);
 		return;
 	}
 	// The trial signalled the fence to 1. Blt presents rely on the second
@@ -456,24 +537,28 @@ BOOL umd_async_order_present(UMD_DEVICE *dev)
 void umd_async_stop(UMD_DEVICE *dev)
 {
 	struct umd_async *a = dev ? dev->async : NULL;
+	BOOL dead, ended;
 
 	if (!a)
 		return;
-	while ((UINT64)InterlockedCompareExchange64(&a->signalled, 0, 0) <
-	       (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0)) {
-		if (WaitForSingleObject(a->room, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0)
-			break;
-	}
-	umd_async_wait_idle(dev);
-	InterlockedExchange(&a->stop, 1);
-	SetEvent(a->wake);
+	// First the completer: Windows may hold its lock on the device now, and a
+	// frame that came to an end would take the completer into it.
+	dead = WaitForSingleObject(a->thread, 0) == WAIT_OBJECT_0;
+	ended = end(a, UMD_ASYNC_STOP_MS);
+	if (!ended)
+		umd_logf("umd async: the completer does not end; left to itself");
+	// Did the end of the process stop it, others may be gone, too: no waiting.
+	if (!dead)
+		umd_async_wait_idle(dev);
 	dev->async = NULL;
+	if (ended && a->signalled < a->issued) {
+		// What it left, whether or not the GPU got there in time.
+		for (UINT i = 0; i < UMD_ASYNC_SLOTS; i++)
+			release_slot_sync(&a->slot_sync[i]);
+		kernel_signal(a, (UINT64)a->issued);
+	}
 	umd_logf("umd async: ends: %u presents, %u bound waits, %u timeouts, %u failed signals",
 		 (ULONG64)a->marks, (ULONG64)a->bound_waits, (ULONG64)a->timeouts, (ULONG64)a->signal_failures);
 	umd_surfsync_log_stats("d3d11");
-	if (WaitForSingleObject(a->thread, UMD_ASYNC_STOP_MS) != WAIT_OBJECT_0) {
-		umd_logf("umd async: completer did not exit cleanly; left running");
-		return;
-	}
-	forget(a);
+	leave(dev, a);
 }
