@@ -24,5 +24,6 @@ extern _Atomic unsigned mac_regions;	// of the guest's memory, now
 extern _Atomic unsigned log_failed;	// lines with FAILED
 extern _Atomic bool process_ends;	// Windows has begun to end it
 void mac_start(void);
+unsigned mac_large_regions(void);	// that are not slabs or the staging ring
 void mac_check_quiet(void);	// everything written was read, and all of it was done
 #endif

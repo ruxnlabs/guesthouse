@@ -324,9 +324,14 @@ obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
 		return h;
 	}
 	uint32_t lid = 0;
+	bool fits = d->u.data.length <= WM_MOST_LIBRARY;
 
-	if (!send_create_library(d->u.data.data, (uint32_t)d->u.data.length, &lid)) {
-		set_error(err_out, "newLibrary: failed to queue library");
+	if (!fits || !send_create_library(d->u.data.data, (uint32_t)d->u.data.length, &lid)) {
+		char why[120];
+
+		snprintf(why, sizeof(why), "newLibrary: %llu bytes %s", (unsigned long long)d->u.data.length,
+			 fits ? "could not be handed to the Mac" : "are more than the Mac takes, 256 MiB");
+		set_error(err_out, why);
 		return 0;
 	}
 	h = new_object(K_LIBRARY);

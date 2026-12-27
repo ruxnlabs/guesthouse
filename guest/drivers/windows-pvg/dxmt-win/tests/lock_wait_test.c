@@ -212,6 +212,35 @@ static void much_freed_behind_a_build(void)
 	check(gone < MANY && mac_destroyed >= MANY, "textures forgotten");
 }
 
+// Libraries larger than the staging ring, behind a build and after it. Their
+// memory goes back, but not before the Mac has read them.
+static void large_libraries(void)
+{
+	begin_build();
+	for (unsigned i = 0; i < 6; i++)
+		check(new_pipeline((3u << 20) + i * 4000000, i), "no large pipeline");
+	check(new_pipeline(1u << 20, 7) && new_pipeline((1u << 20) + 1, 8), "no pipeline at the limit");
+	mac_check_quiet();
+	NSObject_release(commit(0));
+	mac_check_quiet();
+	check(new_pipeline(20u << 20, 9), "no large pipeline after the build");
+	mac_check_quiet();
+	NSObject_release(commit(0));
+	check(mac_large_regions() == 0, "a library's memory stays");
+	unsigned before = log_failed;
+	void *huge = calloc(1, 257u << 20);
+	obj_handle_t err = 0, data = DispatchData_alloc_init((uintptr_t)huge, 257u << 20);
+	char why[200] = "";
+
+	check(!MTLDevice_newLibrary(0, data, &err) && err, "more than the Mac takes");
+	NSString_getCString(NSObject_description(err), why, sizeof(why), WMTUTF8StringEncoding);
+	check(strstr(why, "269484032 bytes are more"), "the error does not say why");
+	check(log_failed == before + 1, "the log does not say why");
+	log_failed = before;
+	NSObject_release(data);
+	free(huge);
+}
+
 // The Mac reads nothing for a while: creates take that long, and succeed.
 static void *create_some(void *arg)
 {
@@ -648,6 +677,7 @@ int main(int argc, char **argv)
 		{ "large memory never comes", large_memory_never, true },
 		{ "a full ring for 60 s", full_ring },
 		{ "the Mac's helper hangs", mac_that_hangs, true },
+		{ "libraries larger than the staging ring", large_libraries },
 		{ "threads that need new shared memory at once", slabs_at_once },
 		{ "threads that need new private memory at once", private_slabs_at_once },
 		{ "one of many threads makes what all need", one_makes_it },

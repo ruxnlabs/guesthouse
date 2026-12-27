@@ -520,6 +520,17 @@ void mac_start(void)
 	LeaveCriticalSection(&lock);
 }
 
+unsigned mac_large_regions(void)
+{
+	unsigned n = 0;
+
+	pthread_mutex_lock(&region_lock);
+	for (unsigned i = 1; i < REGIONS; i++)
+		n += regions[i].live && regions[i].size != 4u << 20 && regions[i].size != 16u << 20;
+	pthread_mutex_unlock(&region_lock);
+	return n;
+}
+
 void mac_check_quiet(void)
 {
 	for (unsigned i = 0; i < 20000; i++) {

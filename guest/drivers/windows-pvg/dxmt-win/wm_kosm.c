@@ -117,6 +117,10 @@ static uint64_t retire_earliest = UINT64_MAX;
 static uint32_t stage_region_id, stage_region_serial;
 static uint8_t *stage_va;
 static struct wm_stage stage = { .size = STAGE_BYTES };
+// Regions of large libraries, each until the Mac has consumed its record, and
+// the one whose record is written next.
+static struct wm_lent { uint32_t region, serial; uint64_t behind; } *lent, lending;
+static unsigned lent_count, lent_cap;
 
 static ULONG64 align_up_u64(ULONG64 v, ULONG64 a)
 {
@@ -718,10 +722,25 @@ uint32_t wm_kosm_slab_bytes(void)
 // Bytes for the record the caller writes next. wm_kosm_stage_written follows.
 // Bytes in use stay so until the Mac has read them, which a pipeline build ahead
 // of them in the ring holds back: the lock is let go for that.
+// A large one does not go through the ring, as a whole ray tracing pipeline can
+// be larger than that: it gets a region of its own.
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out)
 {
+	wm_kosm_lent_reap();
 	if (!stage_region_id)
 		return false;
+	if (size > STAGE_BYTES / 4) {
+		struct wm_lent l = {0};
+		void *va = NULL;
+
+		if (!wm_kosm_region_alloc_guest(size, false, false, &l.region, &l.serial, NULL, &va))
+			return false;
+		memcpy(va, bytes, size);
+		lending = l;
+		*region_out = l.region;
+		*offset_out = 0;
+		return true;
+	}
 	for (;;) {
 		uint64_t until = 0;
 		enum wm_stage_answer a = wm_stage_put(&stage, size, __atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE),
@@ -746,7 +765,44 @@ bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, 
 
 void wm_kosm_stage_written(bool written)
 {
-	wm_stage_written(&stage, written ? ring_head : 0);
+	struct wm_lent l = lending;
+
+	if (!l.region) {
+		wm_stage_written(&stage, written ? ring_head : 0);
+		return;
+	}
+	lending = (struct wm_lent){0};
+	if (!written) {
+		wm_kosm_region_free_deferred(l.region, l.serial, 0);
+		return;
+	}
+	if (lent_count == lent_cap) {
+		unsigned cap = lent_cap ? 2 * lent_cap : 16;
+		struct wm_lent *more = realloc(lent, cap * sizeof(*more));
+
+		if (!more) {
+			pvg_log("FAILED: no memory to give back a library's region later; it stays");
+			return;
+		}
+		lent = more;
+		lent_cap = cap;
+	}
+	l.behind = ring_head;
+	lent[lent_count++] = l;
+}
+
+void wm_kosm_lent_reap(void)
+{
+	uint64_t consumed = lent_count ? __atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE) : 0;
+
+	for (unsigned i = 0; i < lent_count;) {
+		if (lent[i].behind > consumed) {
+			i++;
+			continue;
+		}
+		wm_kosm_region_free_deferred(lent[i].region, lent[i].serial, 0);
+		lent[i] = lent[--lent_count];
+	}
 }
 
 static bool create_arg_table(uint32_t *id_out)

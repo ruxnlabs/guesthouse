@@ -212,6 +212,7 @@ void wm_kosm_reap(void)
 {
 	uint64_t done = wm_kosm_completed();
 
+	wm_kosm_lent_reap();
 	// Until the earliest one completes, every entry would simply stay.
 	if ((done < still_after(retire_earliest) || reap_retires(done)) && slabs_empty)
 		trim_slabs(done);
