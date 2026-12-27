@@ -1,0 +1,76 @@
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 0419bf3..73c88a8 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+
+ #include "dxmt_texture.hpp"
++#include "pvg_sample_positions.h"
+ #include "util_svector.hpp"
+ #include <cstdint>
+
+@@ -110,6 +111,7 @@ struct RenderEncoderStencilAttachmentData {
+ };
+
+ struct RenderEncoderData : EncoderData {
++  pvg_sample_positions positions{};
+   std::array<RenderEncoderColorAttachmentData, 8> colors{{}};
+   RenderEncoderDepthAttachmentData depth{};
+   RenderEncoderStencilAttachmentData stencil{};
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index ae4698b..c9e120e 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -244,6 +244,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   UINT8 stencil_ref_;
+
+   bool cmdlist_valid_ = true;
++  pvg_sample_positions positions_{};
+
+   VisibilityResultOffsetBumpState vro_state_;
+   CommandListOcclusionQueryState occlusion_query_state_;
+@@ -378,6 +379,7 @@ public:
+
+   void
+   ResetState(ID3D12PipelineState *pInitialPipelineState) {
++    positions_ = {};
+     pso_graphics_ = nullptr;
+     pso_compute_ = nullptr;
+     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
+@@ -607,6 +609,7 @@ public:
+
+       unsigned clears = TakeRecentClears();
+       auto render = StartCommandListPass<RenderEncoderData>();
++      render->positions = positions_;
+       render->render_target_count = num_rtvs;
+
+       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
+@@ -2743,7 +2746,11 @@ public:
+
+   void STDMETHODCALLTYPE
+   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
+-    IMPLEMENT_ME
++    static_assert(sizeof(D3D12_SAMPLE_POSITION) == 2);
++    // The sample pattern belongs to the render pass, including draws
++    // recorded before the next change on this command list.
++    if (pvg_set_positions(&positions_, NumSamplesPerPixel, NumPixels, pSamplePositions))
++      EndCommandListPass();
+   }
+
+   void STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 0269125..bf167e6 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -519,7 +519,9 @@ public:
+             encoder.updateFence(fence_);
+             encoder.endEncoding();
+           }
+-          auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
++          auto encoder = data->positions.count
++              ? WMT::RenderCommandEncoder{RuxnKosmBeginRenderAtSamples(cmdbuf, &render_pass_info, &data->positions)}
++              : cmdbuf.renderCommandEncoder(render_pass_info);
+           encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+           std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
+           if (CollectPassResources(

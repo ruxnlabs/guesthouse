@@ -52,6 +52,32 @@ static const struct test probes[] = {
 	{ "early", early, 8, UINT_MAX, 1 },
 };
 
+// A diagonal from (0, 64) to (64, 0) cuts the 64 edge pixels in
+// half. Samples with x + y < 0 are inside. Choose unequal lane masks.
+static const char positions[] = COUNTER
+	"float4 main(float4 p:SV_Position,uint m:SV_Coverage):SV_Target {"
+	"InterlockedOr(counts[uint(p.y)*64+uint(p.x)],m); return 1;}";
+static const struct test patterns[] = {
+	{ "positions", positions, 2, UINT_MAX, 2 },
+	{ "positions", positions, 4, UINT_MAX, 5 },
+	{ "positions", positions, 8, UINT_MAX, 201 },
+};
+
+static int check_positions(const struct test *t, const UINT *pixels)
+{
+	unsigned errors = 0;
+	for (unsigned y = 0; y < SIDE; ++y) {
+		for (unsigned x = 0; x < SIDE; ++x) {
+			unsigned expected = x + y < SIDE - 1 ? (1u << t->samples) - 1 :
+					    x + y == SIDE - 1 ? t->expected : 0;
+			errors += pixels[y * SIDE + x] != expected;
+		}
+	}
+	printf("sample positions %ux edge mask %u expected %u, errors=%u\n",
+	       t->samples, pixels[SIDE - 1], t->expected, errors);
+	return errors != 0;
+}
+
 static int compile(const char *text, const char *profile, ID3DBlob **out)
 {
 	ID3DBlob *error = NULL;
@@ -66,6 +92,8 @@ static int compile(const char *text, const char *profile, ID3DBlob **out)
 
 static int check(const struct test *t, const UINT *pixels)
 {
+	if (t->source == positions)
+		return check_positions(t, pixels);
 	UINT hist[10] = {0};
 	for (unsigned i = 0; i < SIDE * SIDE; ++i)
 		++hist[pixels[i] < 9 ? pixels[i] : 9];
@@ -282,6 +310,19 @@ static int draw12(const char *mode, const struct test *t, ID3DBlob *vb, ID3DBlob
 	util_transition(cl, buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	D3D12_VIEWPORT vp = {0, 0, 3 * SIDE, 3 * SIDE, 0, 1};
 	D3D12_RECT rect = {0, 0, SIDE, SIDE};
+	if (t->source == positions) {
+		ID3D12GraphicsCommandList1 *list;
+		D3D12_SAMPLE_POSITION pattern[8];
+		CHECK("positions list", ID3D12GraphicsCommandList_QueryInterface(
+			cl, &IID_ID3D12GraphicsCommandList1, (void **)&list));
+		for (UINT i = 0; i < t->samples; ++i) {
+			pattern[i].X = (t->expected & (1u << i)) ? -6 : 6;
+			pattern[i].Y = (INT8)((int)i - 4);
+		}
+		ID3D12GraphicsCommandList1_SetSamplePositions(list, t->samples, 1, pattern);
+		ID3D12GraphicsCommandList1_Release(list);
+		vp.Width = vp.Height = SIDE;
+	}
 	ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, rs);
 	ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(cl, 0, ID3D12Resource_GetGPUVirtualAddress(buf));
 	ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 1, &rtv, FALSE, db ? &dsv : NULL);
@@ -347,18 +388,19 @@ static int draw12(const char *mode, const struct test *t, ID3DBlob *vb, ID3DBlob
 int main(int argc, char **argv)
 {
 	BOOL probe = argc == 4 && !strcmp(argv[2], "12") && !strcmp(argv[3], "probe");
-	if ((!probe && argc != 3) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system") && strcmp(argv[1], "warp")) ||
+	BOOL custom = argc == 4 && !strcmp(argv[2], "12") && !strcmp(argv[3], "positions");
+	if ((!probe && !custom && argc != 3) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system") && strcmp(argv[1], "warp")) ||
 	    (strcmp(argv[2], "11") && strcmp(argv[2], "12"))) {
-		puts("usage: ps_uav [dxmt|system|warp] [11|12] [probe (12 only)]");
+		puts("usage: ps_uav [dxmt|system|warp] [11|12] [probe|positions (12 only)]");
 		return 2;
 	}
 	ID3DBlob *v = NULL, *d = NULL;
 	if (compile(vs, "vs_5_0", &v) || compile(depth, "ps_5_0", &d))
 		return 1;
 	int failed = 0;
-	unsigned count = probe ? ARRAYSIZE(probes) : ARRAYSIZE(tests);
+	unsigned count = custom ? ARRAYSIZE(patterns) : probe ? ARRAYSIZE(probes) : ARRAYSIZE(tests);
 	for (unsigned i = 0; i < count; ++i) {
-		const struct test *t = probe ? &probes[i] : &tests[i];
+		const struct test *t = custom ? &patterns[i] : probe ? &probes[i] : &tests[i];
 		ID3DBlob *p = NULL;
 		if (compile(t->source, "ps_5_0", &p))
 			return 1;
