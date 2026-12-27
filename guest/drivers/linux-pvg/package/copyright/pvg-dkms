@@ -17,7 +17,7 @@ Files: usr/src/pvg-*/bus/guesthouse_bus_proto.h usr/src/pvg-*/bus/guesthouse_bus
 Copyright: 2026 RUXN LLC and contributors
 License: GPL-2.0-only or MIT
 
-Files: usr/src/pvg-*/driver/kosm_protocol.h usr/src/pvg-*/uapi/*
+Files: usr/src/pvg-*/driver/kosm_protocol.h usr/src/pvg-*/driver/kosm_kernel_records.h usr/src/pvg-*/uapi/*
 Copyright: 2026 Guesthouse contributors
 License: MIT
 

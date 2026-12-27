@@ -20,8 +20,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
 # tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=d388e9dfe8df8fc170d6826dc9251973a97e30fb
-MESA_TREE=291d7d6206a7f3728d104faa0297d5c73b6517ed
+MESA_COMMIT=431b53e8bb91419e629f9910f1ac6efa3ec925a4
+MESA_TREE=bb4f126f6aa76d6d45795184d0d307e90bcafe4e
 MAKO=1.3.10
 PYYAML=6.0.2
 

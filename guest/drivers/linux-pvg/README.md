@@ -13,7 +13,7 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 |---|---|---|
 | `driver/` | The kernel module `pvg`: the PCI device, a display through KMS, its surfaces, and Kosmodrom's part in the kernel (`pvg_kosm*.c`, below) | GPL-2.0, as a Linux kernel module |
 | `uapi/pvg_drm.h` | What a program includes to reach the driver: a surface as a buffer object, and what the driver can do | MIT |
-| `driver/kosm_protocol.h`, `uapi/kosm_drm.h` | Kosmodrom's records and its calls for programs. Both are copies of Mesa's `src/kosmickrisp/bridge/remote/` files of the same names, byte for byte | MIT |
+| `driver/kosm_protocol.h`, `driver/kosm_kernel_records.h`, `uapi/kosm_drm.h` | Kosmodrom's records and its calls for programs. All are copies of Mesa's `src/kosmickrisp/bridge/remote/` files of the same names, byte for byte | MIT |
 | `vdec/` | The VA-API driver `kosm_drv_video.so`: hardware video for browsers and players, decoded by the Mac. `make check` tests its streams with no VM | MIT |
 | `package/` | The Ubuntu package: DKMS, our Mesa's place beside Ubuntu's, the desktops, `install.sh`, and the scripts that make it | GPL-2.0-or-later, apart from `build-mesa.sh`, `vm-mesa.sh` and `drirc/` (MIT) |
 
