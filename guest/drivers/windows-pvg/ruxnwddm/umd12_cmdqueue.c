@@ -201,23 +201,24 @@ void umd12_q_write_release_all(UMD12_COMMAND_QUEUE *q)
 }
 
 // Synchronous submissions and signals wait here. RUXNUMD_FRAME_STATS counts the time.
-void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
+// FALSE: the work is not done and may never be, or nobody can tell. The device
+// is removed then. The caller may hold its lock, so it is for the DDI call to
+// tell the runtime (umd12_tell_removed).
+BOOL umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 {
 	LARGE_INTEGER start = { 0 };
 	UINT64 v;
+	BOOL done;
 
 	if (!q || !q->inner || !q->internal_fence || !q->internal_event)
-		return;
+		return TRUE;
 	if (umd12_stats_on)
 		QueryPerformanceCounter(&start);
 	v = ++q->internal_value;
-	if (FAILED(ID3D12CommandQueue_Signal(q->inner, q->internal_fence, v)))
-		return;
-	if (ID3D12Fence_GetCompletedValue(q->internal_fence) < v) {
-		if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->internal_fence, v,
-							       q->internal_event)))
-			WaitForSingleObject(q->internal_event, 10000);
-	}
+	done = SUCCEEDED(ID3D12CommandQueue_Signal(q->inner, q->internal_fence, v)) &&
+	       umd12_async_wait(q, v, q->internal_event);
+	if (!done && q->dev)
+		umd12_set_removed(q->dev);
 	if (umd12_stats_on) {
 		LARGE_INTEGER end, f;
 
@@ -227,6 +228,18 @@ void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 		umd12_count(UMD12_ST_DRAIN_US, (UINT)MulDiv((int)(end.QuadPart - start.QuadPart), 1000000,
 							      (int)f.QuadPart));
 	}
+	return done;
+}
+
+// At a queue's destruction, before its kernel context goes. The runtime hears
+// of a loss first: what the program still has in that context must not be
+// signalled as done.
+void umd12_queue_end(UMD12_COMMAND_QUEUE *q)
+{
+	umd12_queue_drain(q);
+	umd12_q_write_release_all(q);
+	umd12_tell_removed(q->dev);
+	umd12_async_queue_stop(q);
 }
 
 static BOOL traced_execute(UMD12_COMMAND_QUEUE *q, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
@@ -259,6 +272,11 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 
 	if (!q || !q->inner || !count || !lists)
 		return;
+	// Nothing more for a GPU that does not end what it has.
+	if (umd12_report_loss(q->dev)) {
+		umd12_q_write_release_all(q);
+		return;
+	}
 	for (i = 0; i < count; i++) {
 		UMD12_COMMAND_LIST *cl = lists[i].pDrvPrivate;
 
@@ -320,6 +338,7 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 		for (j = 0; j < cl->release_token_count; j++)
 			umd12_q_write_release(q, cl->release_tokens[j], mark_v ? mark_v : q->internal_value);
 	}
+	umd12_tell_removed(q->dev);
 }
 
 static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
@@ -328,6 +347,7 @@ static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FEN
 
 	umd12_count(UMD12_ST_SIGNALS, 1);
 	umd12_queue_drain(q);
+	umd12_tell_removed(q->dev);
 	if (op) {
 		UMD12_FENCE *f = op->Fence.pDrvPrivate;
 
@@ -337,8 +357,11 @@ static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FEN
 	}
 }
 
-// Nothing to wait for: every queue is idle after each submit and signal
-// (umd12_queue_drain), so a wait on another queue's fence is already met.
+// Nothing to wait for: all queues of a process share one Metal queue, which
+// runs their work in the order of the calls. That meets every wait whose
+// signal was handed over first. A wait for a signal still to come is NOT held:
+// the runtime keeps it in the queue's kernel context, which the work here does
+// not pass through, so work behind it runs too early.
 static void APIENTRY q_wait_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
 {
 	UNREFERENCED_PARAMETER(hq);

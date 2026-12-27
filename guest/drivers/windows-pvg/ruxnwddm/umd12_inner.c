@@ -32,6 +32,7 @@ static HAS_KOSM_FEATURE has_logic_op;
 static HAS_KOSM_FEATURE has_ray_query;
 static HAS_KOSM_FEATURE has_mesh_range;
 static QUERY_AS_SIZES query_as_sizes;
+static HAS_KOSM_FEATURE gpu_lost;
 static SURFACE_NEXT surface_next;
 static SURFACE_IMPORT_NEXT surface_import_next;
 static SURFACE_TOKEN surface_token;
@@ -106,6 +107,7 @@ static BOOL CALLBACK load12(PINIT_ONCE once, PVOID param, PVOID *context)
 	has_ray_query = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasRayQuery");
 	has_mesh_range = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasMeshRange");
 	query_as_sizes = (QUERY_AS_SIZES)(void *)GetProcAddress(wm, "RuxnKosmQueryAsSizes");
+	gpu_lost = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmGpuLost");
 	surface_next = (SURFACE_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceNext");
 	surface_import_next = (SURFACE_IMPORT_NEXT)(void *)
 		GetProcAddress(wm, "RuxnSurfaceImportNext");
@@ -216,11 +218,22 @@ BOOL umd12_inner_work_lost(UMD12_DEVICE *dev)
 {
 	if (!dev)
 		return FALSE;
-	if (!dev->removed && work_lost && work_lost()) {
-		dev->removed = TRUE;
+	if (!umd12_is_removed(dev) && work_lost && work_lost()) {
+		umd12_set_removed(dev);
 		umd_log("umd12 inner: device removed after lost work", 1);
 	}
-	return dev->removed;
+	return umd12_is_removed(dev);
+}
+
+// Asked while waiting for the GPU and before handing it more work, on any
+// thread. A commit that does not end is lost work for every device of the
+// process.
+BOOL umd12_inner_gpu_lost(UMD12_DEVICE *dev)
+{
+	if (!dev || !gpu_lost || !gpu_lost())
+		return FALSE;
+	umd12_set_removed(dev);
+	return TRUE;
 }
 
 void umd12_lock(UMD12_DEVICE *dev)
