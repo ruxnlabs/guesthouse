@@ -407,3 +407,19 @@ verifier looks at what comes out. Metal's own compiler has no part in it.
 
 It uses the shaders in `sm6/`. SHADERS is a folder of a program's instead, as
 `RUXNUMD_SHADER_DUMP` writes them, its root signatures too.
+
+## Check Direct3D ray tracing acceleration structures and inline ray queries
+
+Build `airconv`, `ruxnwddm` and DXMT from the same revision. After changing
+either set of patches, start with fresh source directories under the build root.
+On the Mac, run the geometry planning, command-stream wire, host capability,
+and inline `RayQuery` shader-compiler tests after building `airconv_mac`:
+
+    sh dxmt-win/tests/check-dxr.sh ROOT OUT
+
+On an Apple GPU with ray tracing support in compute and fragment stages,
+`RUN_GPU=1 sh dxmt-win/tests/check-dxr.sh ROOT OUT` also runs the bounded
+inline ray-query GPU test.
+
+The Windows DDI and DXMT keep ray tracing tiers disabled until the follow-up
+ray-tracing pipeline and state-object support lands.

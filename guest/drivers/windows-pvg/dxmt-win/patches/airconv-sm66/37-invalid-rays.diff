@@ -1,0 +1,54 @@
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+index c7fabd8..c00b583 100644
+--- a/src/airconv/nt/dxil_ray_query.cpp
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -23,7 +23,8 @@ objectType(IRBuilder<> &B, StringRef Name, unsigned Space) {
+ 
+ // Scene header, origin, direction, TMin and TMax. They answer a miss, and a
+ // ray without a Metal query behind it. The header stays null for such a ray:
+-// before the first trace, for a null descriptor and for a header without an ID.
++// before the first trace, for a null descriptor, for a header without an ID and
++// for a ray that must not be traced.
+ StructType *rayInputs(IRBuilder<> &B) {
+   auto *V3 = FixedVectorType::get(B.getFloatTy(), 3);
+   return StructType::get(B.getContext(), {B.getInt32Ty()->getPointerTo(1), V3, V3, B.getFloatTy(), B.getFloatTy()});
+@@ -38,6 +39,29 @@ query(IRBuilder<> &B, StringRef Method, Type *Result, ArrayRef<Value *> Args) {
+   auto *M = B.GetInsertBlock()->getModule();
+   return B.CreateCall(M->getOrInsertFunction(Name, FunctionType::get(Result, Types, false)), Args);
+ }
++
++// DXR leaves a ray undefined with NaN anywhere, with a TMin that is negative or
++// above TMax. Metal says nothing about those, nor about infinity. An infinite
++// origin, direction or TMin meets no triangle, so all of them are a miss. Only
++// TMax may be infinite. Tests on the bits hold whatever Metal assumes about NaN.
++Value *
++traceable(IRBuilder<> &B, ArrayRef<Value *> Vectors, Value *TMin, Value *TMax) {
++  auto bits = [&](Value *V) { return B.CreateBitCast(V, B.getInt32Ty()); };
++  auto *Infinity = B.getInt32(0x7f800000);
++  Value *Valid = B.getTrue();
++  for (auto *V : Vectors)
++    Valid = B.CreateAnd(Valid, B.CreateICmpNE(B.CreateAnd(bits(V), Infinity), Infinity));
++  // Without a sign the bits of two floats are ordered as the floats are. With
++  // one they are above infinity, except that -0 is 0.
++  auto unsign = [&](Value *V) {
++    auto *Bits = bits(V);
++    return B.CreateSelect(B.CreateICmpEQ(Bits, B.getInt32(0x80000000)), B.getInt32(0), Bits);
++  };
++  auto *Low = unsign(TMin), *High = unsign(TMax);
++  Valid = B.CreateAnd(Valid, B.CreateICmpULT(Low, Infinity));
++  Valid = B.CreateAnd(Valid, B.CreateICmpULE(High, Infinity));
++  return B.CreateAnd(Valid, B.CreateICmpULE(Low, High));
++}
+ } // namespace
+ 
+ Error
+@@ -159,7 +183,8 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+     auto *Max = ir.CreateSelect(BothZero, ConstantFP::get(F32, std::numeric_limits<float>::min()), A[12]);
+     // A null AS is an immediate miss. Keep the resource-ID load inside
+     // real control flow, never a select between two speculative loads.
+-    return guarded(ir.CreateIsNotNull(Header), nullptr, [&] {
++    auto *Valid = traceable(ir, {A[5], A[6], A[7], A[9], A[10], A[11]}, A[8], A[12]);
++    return guarded(ir.CreateAnd(ir.CreateIsNotNull(Header), Valid), nullptr, [&] {
+       auto *ID = ir.CreatePointerCast(Header, ir.getInt64Ty()->getPointerTo(1));
+       auto *Resource = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), ID, 1), true);
+       // Memory of a structure that was never built has no resource ID yet.

@@ -1,0 +1,301 @@
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index 00cb489..b8bef91 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -70,6 +70,7 @@ to_shader_resource_type(ResourceKind kind) {
+     return ResourceType::TextureCubeArray;
+   case ResourceKind::TypedBuffer:
+     return ResourceType::TextureBuffer;
++  case ResourceKind::RTAccelerationStructure:
+   case ResourceKind::RawBuffer:
+   case ResourceKind::StructuredBuffer:
+     return ResourceType::NonApplicable;
+@@ -1096,13 +1097,15 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+       auto type = to_shader_resource_type(resource.kind);
+       if (!type)
+         return unsupported("dxil: unsupported shader resource kind");
+-      auto scaler = resource.kind == ResourceKind::StructuredBuffer || resource.kind == ResourceKind::RawBuffer
++      auto scaler = resource.kind == ResourceKind::RTAccelerationStructure ||
++                            resource.kind == ResourceKind::StructuredBuffer || resource.kind == ResourceKind::RawBuffer
+                         ? std::optional(dxmt::shader::common::ScalerDataType::Uint)
+                         : to_shader_scaler((ComponentType)resource.element_type);
+       if (!scaler)
+         return unsupported("dxil: unsupported shader resource component type");
+       dxbc::ShaderResourceViewInfo srv{};
+       srv.range = range;
++      srv.read = resource.kind == ResourceKind::RTAccelerationStructure;
+       srv.scaler_type = *scaler;
+       srv.resource_type = *type;
+       srv.structure_stride = resource.element_stride;
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index f35f71e..3e58071 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -31,6 +31,7 @@ airconv_src = files([
+  'nt/dxbc_io_helper.cpp',
+  'nt/dxil_converter_base.cpp',
+  'nt/dxil_atomic64.cpp',
++ 'nt/dxil_ray_query.cpp',
+  'nt/dxil_quad_derivs.cpp',
+  'nt/dxil_wave_ext.cpp',
+  'nt/dxil_packed_ops.cpp',
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 646cb5b..3e3b586 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -107,6 +107,8 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+         first_block = false;
+         ir.SetInsertPoint(NewBB);
+         PrepareAtomic64();
++        if (auto err = PrepareRayQueries())
++          return err;
+       }
+       ir.SetInsertPoint(NewBB);
+       for (auto &Inst : BB) {
+@@ -390,6 +392,7 @@ Converter::TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *Return
+   if (auto *Return = dyn_cast<ReturnInst>(Inst)) {
+     if (Return->getNumOperands())
+       return unsupported("dxil: non-void return");
++    FreeRayQueries();
+     ir.CreateBr(ReturnBB);
+   } else if (auto *Branch = dyn_cast<BranchInst>(Inst)) {
+     if (Branch->isConditional()) {
+@@ -924,6 +927,11 @@ Converter::EmitDxilOp(CallInst &Call) {
+   if (!Op)
+     return unsupported("dxil: non-constant dxil op");
+ 
++  if ((*Op >= kOpAllocateRayQuery && *Op <= kOpRayQuery_CommittedObjectRayDirection) ||
++      *Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex ||
++      *Op == kOpRayQuery_CommittedInstanceContributionToHitGroupIndex)
++    return EmitRayQuery(Call, *Op);
++
+   switch (auto OpId = *Op) {
+   case kOpCreateHandle:
+     return EmitCreateHandle(Call);
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index e6a276c..d579157 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -52,6 +52,14 @@ private:
+   llvm::DenseMap<llvm::Constant *, llvm::Constant *> constant_map_;
+   llvm::DenseMap<llvm::GlobalVariable *, llvm::GlobalVariable *> global_map_;
+   llvm::DenseMap<const llvm::Value *, HandleInfo> handles_;
++  struct RayQuery {
++    llvm::Value *object, *scene, *flags, *steps;
++    uint32_t static_flags;
++  };
++  llvm::DenseMap<const llvm::Value *, RayQuery> queries_;
++  llvm::Error PrepareRayQueries();
++  void FreeRayQueries();
++  llvm::Expected<llvm::Value *> EmitRayQuery(llvm::CallInst &Call, uint32_t Op);
+   Atomic64Plan atomic64_;
+   llvm::GlobalVariable *tg_locks_ = nullptr;
+ 
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+new file mode 100644
+index 0000000..86ba47a
+--- /dev/null
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -0,0 +1,202 @@
++// Copyright 2026 Guesthouse contributors
++// SPDX-License-Identifier: MIT
++// AIR intersection_query ABI and flag mapping adapted from Mesa's
++// src/air/nir_to_air.c (MIT). Query lifetimes and SRVs follow DXIL.
++
++#include "dxil_constants.hpp"
++#include "dxil_converter_base.hpp"
++#include "llvm/IR/Module.h"
++
++#include <limits>
++
++using namespace llvm;
++
++namespace dxmt::dxil {
++namespace {
++PointerType *
++objectType(IRBuilder<> &B, StringRef Name, unsigned Space) {
++  auto *T = StructType::getTypeByName(B.getContext(), Name);
++  if (!T)
++    T = StructType::create(B.getContext(), Name);
++  return T->getPointerTo(Space);
++}
++
++Value *
++query(IRBuilder<> &B, StringRef Method, Type *Result, ArrayRef<Value *> Args) {
++  SmallVector<Type *, 18> Types;
++  for (auto *V : Args)
++    Types.push_back(V->getType());
++  auto Name = ("air." + Method + "_intersection_query.instancing.triangle_data").str();
++  auto *M = B.GetInsertBlock()->getModule();
++  return B.CreateCall(M->getOrInsertFunction(Name, FunctionType::get(Result, Types, false)), Args);
++}
++} // namespace
++
++Error
++Converter::PrepareRayQueries() {
++  for (auto &BB : *entry.function) {
++    for (auto &I : BB) {
++      auto *C = dyn_cast<CallInst>(&I);
++      if (!C || !C->getCalledFunction() || !C->getCalledFunction()->getName().startswith("dx.op.") ||
++          C->arg_empty())
++        continue;
++      auto *Op = dyn_cast<ConstantInt>(C->getArgOperand(0));
++      if (!Op || !Op->equalsInt(kOpAllocateRayQuery))
++        continue;
++      auto *Flags = C->arg_size() == 2 ? dyn_cast<ConstantInt>(C->getArgOperand(1)) : nullptr;
++      if (!Flags)
++        return unsupported("dxil: expected static RayQuery flags");
++      auto *T = objectType(ir, "struct._intersection_query_t", 0);
++      auto *I32 = ir.getInt32Ty();
++      queries_[C] = {query(ir, "allocate", T, {}), ir.CreateAlloca(I32->getPointerTo(1)),
++                     ir.CreateAlloca(I32), ir.CreateAlloca(I32), uint32_t(Flags->getZExtValue())};
++    }
++  }
++  return Error::success();
++}
++
++void
++Converter::FreeRayQueries() {
++  for (auto &Q : queries_)
++    query(ir, "deallocate", ir.getVoidTy(), {Q.second.object});
++}
++
++Expected<Value *>
++Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
++  if (Op == kOpAllocateRayQuery)
++    return nullptr;
++  if (Call.arg_size() < 2)
++    return unsupported("dxil: missing query");
++  auto It = queries_.find(Call.getArgOperand(1));
++  if (It == queries_.end())
++    return unsupported("dxil: indirect RayQuery handle");
++  auto &R = It->second;
++  auto *Q = R.object;
++  auto *I32 = ir.getInt32Ty();
++  auto *F32 = ir.getFloatTy();
++  auto *V3 = FixedVectorType::get(F32, 3);
++  auto *Void = ir.getVoidTy();
++  auto get = [&](StringRef Name, Type *T) { return query(ir, Name, T, {Q}); };
++  auto component = [&](Value *V) -> Expected<Value *> {
++    if (Call.arg_size() != 3)
++      return unsupported("dxil: bad RayQuery component");
++    auto Index = Get(Call.getArgOperand(2));
++    if (!Index)
++      return Index.takeError();
++    return ir.CreateExtractElement(V, *Index);
++  };
++  switch (Op) {
++  case kOpRayQuery_TraceRayInline: {
++    if (Call.arg_size() != 13)
++      return unsupported("dxil: bad TraceRayInline signature");
++    auto H = ResolveHandleOperand(Call.getArgOperand(2));
++    if (!H)
++      return H.takeError();
++    auto D = GetBufferDescriptor(*H);
++    if (!D || H->resource_class != ResourceClass::SRV)
++      return unsupported("dxil: no TLAS binding");
++    Value *A[13] = {};
++    for (unsigned i = 3; i != 13; ++i) {
++      auto V = Get(Call.getArgOperand(i));
++      if (!V)
++        return V.takeError();
++      A[i] = *V;
++    }
++    auto *Header = ir.CreatePointerCast(D->Pointer, I32->getPointerTo(1));
++    auto *ID = ir.CreatePointerCast(Header, ir.getInt64Ty()->getPointerTo(1));
++    auto *Scene = ir.CreateIntToPtr(ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), ID, 1)),
++                                   objectType(ir, "struct._instance_acceleration_structure_t", 1));
++    auto *Flags = ir.CreateOr(A[3], ir.getInt32(R.static_flags));
++    ir.CreateStore(Header, R.scene);
++    ir.CreateStore(Flags, R.flags);
++    ir.CreateStore(ir.getInt32(0), R.steps);
++    auto bits = [&](unsigned Offset, unsigned Mask) {
++      return ir.CreateAnd(ir.CreateLShr(Flags, Offset), Mask);
++    };
++    auto *Zero = ConstantFP::get(F32, 0.0);
++    auto *BothZero = ir.CreateAnd(ir.CreateFCmpOEQ(A[8], Zero), ir.CreateFCmpOEQ(A[12], Zero));
++    // Keep an AABB at the origin eligible even for the closed interval [0,0].
++    auto *Max = ir.CreateSelect(BothZero, ConstantFP::get(F32, std::numeric_limits<float>::min()), A[12]);
++    return query(ir, "reset", Void, {
++        Q, MakeVec({A[5], A[6], A[7]}), MakeVec({A[9], A[10], A[11]}), A[8], Max, Scene,
++        ir.CreateAnd(A[4], 255), ir.getInt32(0), ir.CreateOr(bits(5, 1), bits(3, 2)), bits(8, 3),
++        bits(6, 3), bits(0, 3), ir.getInt32(3), ir.getInt32(-1), ir.getInt32(-1), ir.getInt32(0),
++        ir.getFalse(), ir.CreateICmpNE(bits(2, 1), ir.getInt32(0))});
++  }
++  case kOpRayQuery_Proceed: {
++    // Limit traversal in experimental pipelines, including HLSL while (q.Proceed()).
++    auto *N = ir.CreateLoad(I32, R.steps);
++    ir.CreateStore(ir.CreateAdd(N, ir.getInt32(1)), R.steps);
++    return ir.CreateAnd(ir.CreateICmpULT(N, ir.getInt32(4096)), get("next", ir.getInt1Ty()));
++  }
++  case kOpRayQuery_Abort: return get("abort", Void);
++  case kOpRayQuery_CommitNonOpaqueTriangleHit: return get("commit_triangle_intersection", Void);
++  case kOpRayQuery_CommitProceduralPrimitiveHit: {
++    if (Call.arg_size() != 3)
++      return unsupported("dxil: missing procedural hit distance");
++    auto T = Get(Call.getArgOperand(2));
++    if (!T)
++      return T.takeError();
++    return query(ir, "commit_bounding_box_intersection", Void, {Q, *T});
++  }
++  case kOpRayQuery_CommittedStatus: return get("get_committed_intersection_type", I32);
++  case kOpRayQuery_CandidateType: return ir.CreateSub(get("get_candidate_intersection_type", I32), ir.getInt32(1));
++  case kOpRayQuery_CandidateProceduralPrimitiveNonOpaque:
++    return get("is_candidate_non_opaque_bounding_box", ir.getInt1Ty());
++  case kOpRayQuery_CandidateTriangleFrontFace: return get("is_candidate_triangle_front_facing", ir.getInt1Ty());
++  case kOpRayQuery_CommittedTriangleFrontFace: return get("is_committed_triangle_front_facing", ir.getInt1Ty());
++  case kOpRayQuery_CandidateTriangleBarycentrics:
++    return component(get("get_candidate_triangle_barycentric_coord", FixedVectorType::get(F32, 2)));
++  case kOpRayQuery_CommittedTriangleBarycentrics:
++    return component(get("get_committed_triangle_barycentric_coord", FixedVectorType::get(F32, 2)));
++  case kOpRayQuery_RayFlags: return ir.CreateLoad(I32, R.flags);
++  case kOpRayQuery_WorldRayOrigin: return component(get("get_world_space_ray_origin", V3));
++  case kOpRayQuery_WorldRayDirection: return component(get("get_world_space_ray_direction", V3));
++  case kOpRayQuery_RayTMin: return get("get_ray_min_distance", F32);
++  case kOpRayQuery_CandidateTriangleRayT: return get("get_candidate_triangle_distance", F32);
++  case kOpRayQuery_CommittedRayT: return get("get_committed_distance", F32);
++  case kOpRayQuery_CandidateInstanceIndex: return get("get_candidate_instance_id", I32);
++  case kOpRayQuery_CandidateInstanceID: return get("get_candidate_user_instance_id", I32);
++  case kOpRayQuery_CandidateGeometryIndex: return get("get_candidate_geometry_id", I32);
++  case kOpRayQuery_CandidatePrimitiveIndex: return get("get_candidate_primitive_id", I32);
++  case kOpRayQuery_CandidateObjectRayOrigin: return component(get("get_candidate_ray_origin", V3));
++  case kOpRayQuery_CandidateObjectRayDirection: return component(get("get_candidate_ray_direction", V3));
++  case kOpRayQuery_CommittedInstanceIndex: return get("get_committed_instance_id", I32);
++  case kOpRayQuery_CommittedInstanceID: return get("get_committed_user_instance_id", I32);
++  case kOpRayQuery_CommittedGeometryIndex: return get("get_committed_geometry_id", I32);
++  case kOpRayQuery_CommittedPrimitiveIndex: return get("get_committed_primitive_id", I32);
++  case kOpRayQuery_CommittedObjectRayOrigin: return component(get("get_committed_ray_origin", V3));
++  case kOpRayQuery_CommittedObjectRayDirection: return component(get("get_committed_ray_direction", V3));
++  case kOpRayQuery_CandidateInstanceContributionToHitGroupIndex:
++  case kOpRayQuery_CommittedInstanceContributionToHitGroupIndex: {
++    bool Candidate = Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex;
++    auto *Index = get(Candidate ? "get_candidate_instance_id" : "get_committed_instance_id", I32);
++    auto *Header = ir.CreateLoad(I32->getPointerTo(1), R.scene);
++    return ir.CreateLoad(I32, ir.CreateGEP(I32, Header, ir.CreateAdd(Index, ir.getInt32(16))));
++  }
++  case kOpRayQuery_CandidateObjectToWorld3x4:
++  case kOpRayQuery_CandidateWorldToObject3x4:
++  case kOpRayQuery_CommittedObjectToWorld3x4:
++  case kOpRayQuery_CommittedWorldToObject3x4: {
++    static const char *Names[] = {"get_candidate_object_to_world_transform", "get_candidate_world_to_object_transform",
++                                  "get_committed_object_to_world_transform", "get_committed_world_to_object_transform"};
++    if (Call.arg_size() != 4)
++      return unsupported("dxil: missing RayQuery matrix indices");
++    auto Row = Get(Call.getArgOperand(2));
++    if (!Row)
++      return Row.takeError();
++    auto Col = Get(Call.getArgOperand(3));
++    if (!Col)
++      return Col.takeError();
++    auto *M = get(Names[Op - kOpRayQuery_CandidateObjectToWorld3x4],
++                  StructType::get(ir.getContext(), {V3, V3, V3, V3}));
++    Value *V = ir.CreateExtractValue(M, 0);
++    for (unsigned i = 1; i < 4; ++i)
++      V = ir.CreateSelect(ir.CreateICmpEQ(*Col, ConstantInt::get((*Col)->getType(), i)),
++                          ir.CreateExtractValue(M, i), V);
++    return ir.CreateExtractElement(V, *Row);
++  }
++  default: return unsupported("dxil: unknown RayQuery operation");
++  }
++}
++} // namespace dxmt::dxil

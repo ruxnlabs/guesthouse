@@ -1,0 +1,21 @@
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+index c00b583..28c6c12 100644
+--- a/src/airconv/nt/dxil_ray_query.cpp
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -257,10 +257,13 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+   case kOpRayQuery_CandidateInstanceContributionToHitGroupIndex:
+   case kOpRayQuery_CommittedInstanceContributionToHitGroupIndex: {
+     bool Candidate = Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex;
+-    // The instance index becomes an address, so a miss must not reach the load.
+-    return guarded(Candidate ? active() : ir.CreateIsNotNull(committed()), ir.getInt32(0), [&] {
++    // The instance index becomes an address. Without a hit or a candidate Metal
++    // gives it no value, and it must not reach the load.
++    auto *Type = Candidate ? get("get_candidate_intersection_type", I32) : committed();
++    return guarded(ir.CreateIsNotNull(Type), ir.getInt32(0), [&] {
+       auto *Index = touch(Candidate ? "get_candidate_instance_id" : "get_committed_instance_id", I32);
+-      return ir.CreateLoad(I32, ir.CreateGEP(I32, header(), ir.CreateAdd(Index, ir.getInt32(16))));
++      auto *Word = ir.CreateAdd(ir.CreateZExt(Index, ir.getInt64Ty()), ir.getInt64(16));
++      return ir.CreateLoad(I32, ir.CreateGEP(I32, header(), Word));
+     });
+   }
+   case kOpRayQuery_CandidateObjectToWorld3x4:
