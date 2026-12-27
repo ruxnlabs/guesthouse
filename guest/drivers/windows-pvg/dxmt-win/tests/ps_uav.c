@@ -42,6 +42,16 @@ static const struct test tests[] = {
 	{ "early", early, 4, UINT_MAX, 1 },
 };
 
+// A six-face environment probe uses an R11G11B10 render target and D16
+// depth. In the masked case only sample 7 can receive the write.
+static const struct test probes[] = {
+	{ "probe", pixel, 8, UINT_MAX, 1 },
+	{ "masked", pixel, 8, 128, 1 },
+	{ "sample", per_sample, 8, UINT_MAX, 8 },
+	{ "coverage", coverage, 8, UINT_MAX, 8 },
+	{ "early", early, 8, UINT_MAX, 1 },
+};
+
 static int compile(const char *text, const char *profile, ID3DBlob **out)
 {
 	ID3DBlob *error = NULL;
@@ -56,12 +66,14 @@ static int compile(const char *text, const char *profile, ID3DBlob **out)
 
 static int check(const struct test *t, const UINT *pixels)
 {
-	UINT hist[6] = {0};
+	UINT hist[10] = {0};
 	for (unsigned i = 0; i < SIDE * SIDE; ++i)
-		++hist[pixels[i] < 5 ? pixels[i] : 5];
+		++hist[pixels[i] < 9 ? pixels[i] : 9];
 	UINT errors = SIDE * SIDE - hist[t->expected];
-	printf("%s %ux expected %u, histogram 0..4,other = %u %u %u %u %u %u, errors=%u\n",
-	       t->name, t->samples, t->expected, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], errors);
+	printf("%s %ux expected %u, histogram 0..8,other =", t->name, t->samples, t->expected);
+	for (unsigned i = 0; i < ARRAYSIZE(hist); ++i)
+		printf(" %u", hist[i]);
+	printf(", errors=%u\n", errors);
 	return errors != 0;
 }
 
@@ -166,18 +178,34 @@ static int draw11(const char *mode, const struct test *t, ID3DBlob *vb, ID3DBlob
 	return status;
 }
 
+static DXGI_FORMAT format12(UINT samples, BOOL z)
+{
+	if (samples == 8)
+		return z ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_R11G11B10_FLOAT;
+	return z ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
 static int target(struct ctx *c, UINT samples, BOOL z, ID3D12Resource **resource,
 		  ID3D12DescriptorHeap **heap, D3D12_CPU_DESCRIPTOR_HANDLE *handle)
 {
 	D3D12_RESOURCE_DESC rd = {
 		.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = SIDE, .Height = SIDE,
-		.DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {samples, 0},
-		.Format = z ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
+		.DepthOrArraySize = samples == 8 ? 6 : 1, .MipLevels = 1, .SampleDesc = {samples, 0},
+		.Format = format12(samples, z),
 		.Flags = z ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
 	};
 	D3D12_RESOURCE_STATES state = z ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
 	D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = z ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
 					 .NumDescriptors = 1};
+	if (samples == 8) {
+		D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = {rd.Format, samples, 0, 0};
+		CHECK("sample count", ID3D12Device_CheckFeatureSupport(c->dev,
+						      D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q)));
+		if (!q.NumQualityLevels) {
+			fprintf(stderr, "8x unavailable on format %d\n", rd.Format);
+			return 1;
+		}
+	}
 	CHECK("attachment", ID3D12Device_CreateCommittedResource(c->dev, &util_default_heap, 0, &rd, state, NULL,
 								 &IID_ID3D12Resource, (void **)resource));
 	CHECK("view heap", ID3D12Device_CreateDescriptorHeap(c->dev, &hd, &IID_ID3D12DescriptorHeap, (void **)heap));
@@ -186,6 +214,29 @@ static int target(struct ctx *c, UINT samples, BOOL z, ID3D12Resource **resource
 		ID3D12Device_CreateDepthStencilView(c->dev, *resource, NULL, *handle);
 	else
 		ID3D12Device_CreateRenderTargetView(c->dev, *resource, NULL, *handle);
+	return 0;
+}
+
+static int resolve_probe(struct ctx *c, ID3D12GraphicsCommandList *cl, ID3D12Resource *rt,
+			 ID3D12Resource **one, ID3D12Resource **result)
+{
+	D3D12_RESOURCE_DESC rd = {
+		.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = SIDE, .Height = SIDE,
+		.DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Format = DXGI_FORMAT_R11G11B10_FLOAT,
+	};
+	CHECK("resolve target", ID3D12Device_CreateCommittedResource(c->dev, &util_default_heap, 0, &rd,
+				   D3D12_RESOURCE_STATE_RESOLVE_DEST, NULL, &IID_ID3D12Resource, (void **)one));
+	if (util_buffer(c, &util_readback_heap, BYTES, 0, D3D12_RESOURCE_STATE_COPY_DEST, result))
+		return 1;
+	util_transition(cl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+	ID3D12GraphicsCommandList_ResolveSubresource(cl, *one, 0, rt, 0, rd.Format);
+	util_transition(cl, *one, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	D3D12_TEXTURE_COPY_LOCATION src = {.pResource = *one, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+	D3D12_TEXTURE_COPY_LOCATION dst = {
+		.pResource = *result, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+		.PlacedFootprint = {0, {rd.Format, SIDE, SIDE, 1, SIDE * 4}},
+	};
+	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &dst, 0, 0, 0, &src, NULL);
 	return 0;
 }
 
@@ -216,8 +267,8 @@ static int draw12(const char *mode, const struct test *t, ID3DBlob *vb, ID3DBlob
 		.RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE,
 				    .DepthClipEnable = TRUE, .MultisampleEnable = TRUE},
 		.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-		.NumRenderTargets = 1, .RTVFormats = {DXGI_FORMAT_R8G8B8A8_UNORM},
-		.DSVFormat = db ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN,
+		.NumRenderTargets = 1, .RTVFormats = {format12(t->samples, FALSE)},
+		.DSVFormat = db ? format12(t->samples, TRUE) : DXGI_FORMAT_UNKNOWN,
 		.DepthStencilState = {.DepthEnable = db != NULL, .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL,
 				      .DepthFunc = D3D12_COMPARISON_FUNC_LESS},
 	};
@@ -249,11 +300,27 @@ static int draw12(const char *mode, const struct test *t, ID3DBlob *vb, ID3DBlob
 	ID3D12GraphicsCommandList_DrawInstanced(cl, 3, 1, 0, 0);
 	util_transition(cl, buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	ID3D12GraphicsCommandList_CopyBufferRegion(cl, read, 0, buf, 0, BYTES);
+	ID3D12Resource *one = NULL, *result = NULL;
+	if (t == &probes[0] && resolve_probe(&c, cl, rt, &one, &result))
+		return 1;
 	if (util_run(&c, cl))
 		return 1;
 	CHECK("readback", ID3D12Resource_Map(read, 0, NULL, &map));
 	int status = check(t, map);
 	ID3D12Resource_Unmap(read, 0, NULL);
+	if (result) {
+		UINT errors = 0;
+		CHECK("resolve readback", ID3D12Resource_Map(result, 0, NULL, &map));
+		// In R11G11B10_FLOAT, 1.0 in each color has exponent 15 and zero mantissa.
+		const UINT white = (15u << 6) | (15u << 17) | (15u << 27);
+		for (UINT i = 0; i < SIDE * SIDE; ++i)
+			errors += ((const UINT *)map)[i] != white;
+		ID3D12Resource_Unmap(result, 0, NULL);
+		ID3D12Resource_Release(result);
+		ID3D12Resource_Release(one);
+		printf("probe resolve, slice 0 of 6, errors=%u\n", errors);
+		status |= errors != 0;
+	}
 	if (db) {
 		ID3D12PipelineState_Release(pre);
 		ID3D12DescriptorHeap_Release(zh);
@@ -279,17 +346,19 @@ static int draw12(const char *mode, const struct test *t, ID3DBlob *vb, ID3DBlob
 
 int main(int argc, char **argv)
 {
-	if (argc != 3 || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system") && strcmp(argv[1], "warp")) ||
+	BOOL probe = argc == 4 && !strcmp(argv[2], "12") && !strcmp(argv[3], "probe");
+	if ((!probe && argc != 3) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system") && strcmp(argv[1], "warp")) ||
 	    (strcmp(argv[2], "11") && strcmp(argv[2], "12"))) {
-		puts("usage: ps_uav [dxmt|system|warp] [11|12]");
+		puts("usage: ps_uav [dxmt|system|warp] [11|12] [probe (12 only)]");
 		return 2;
 	}
 	ID3DBlob *v = NULL, *d = NULL;
 	if (compile(vs, "vs_5_0", &v) || compile(depth, "ps_5_0", &d))
 		return 1;
 	int failed = 0;
-	for (unsigned i = 0; i < ARRAYSIZE(tests); ++i) {
-		const struct test *t = &tests[i];
+	unsigned count = probe ? ARRAYSIZE(probes) : ARRAYSIZE(tests);
+	for (unsigned i = 0; i < count; ++i) {
+		const struct test *t = probe ? &probes[i] : &tests[i];
 		ID3DBlob *p = NULL;
 		if (compile(t->source, "ps_5_0", &p))
 			return 1;
@@ -299,6 +368,6 @@ int main(int argc, char **argv)
 	}
 	ID3D10Blob_Release(d);
 	ID3D10Blob_Release(v);
-	printf("D3D%s %s %u/%u passed\n", argv[2], argv[1], (unsigned)ARRAYSIZE(tests) - failed, (unsigned)ARRAYSIZE(tests));
+	printf("D3D%s %s %u/%u passed\n", argv[2], argv[1], count - failed, count);
 	return failed != 0;
 }
