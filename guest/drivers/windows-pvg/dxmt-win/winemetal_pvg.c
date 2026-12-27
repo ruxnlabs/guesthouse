@@ -285,6 +285,11 @@ bool wm_open_device(void)
 		return false;
 	opened = true;
 	connected = wm_kosm_try_open();
+	// A direct DXMT device can upload a serialized AS before any query
+	// reaches the system DDI. Check the process opt-in once at open.
+	char rt[2];
+	if (connected && GetEnvironmentVariableA("RUXN_RAYTRACING", rt, sizeof(rt)) == 1 && rt[0] == '1')
+		wm_rt_enable_tracking();
 	return connected;
 }
 

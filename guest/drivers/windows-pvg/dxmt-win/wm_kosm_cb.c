@@ -4,6 +4,7 @@
 
 #include "wm_kosm_enc_priv.h"
 #include "wm_kosm_sync.h"
+#include "wm_kosm_rt.h"
 #include "pvg_sample_positions.h"
 
 #define MAX_NO_ATTACH_TARGETS 32u
@@ -239,6 +240,19 @@ bool wm_kosm_alloc_inline_bytes(struct wm_kosm_cb *cb, const void *bytes, uint64
 	return true;
 }
 
+void *wm_kosm_alloc_geometry(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref)
+{
+	void *va;
+	if (!alloc_cb_slab(cb, length, &ref->region, &ref->offset, NULL, &va))
+		return NULL;
+	return va;
+}
+
+bool wm_rt_alloc_slab(struct wm_kosm_cb *cb, uint64_t length, uint64_t *gpu)
+{
+	return length && length <= UINT32_MAX && alloc_cb_slab(cb, (uint32_t)length, NULL, NULL, gpu, NULL);
+}
+
 bool wm_kosm_alloc_temp_ref(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref_out)
 {
 	uint32_t reg = 0, off = 0;
@@ -410,6 +424,7 @@ static void retire_cb_allocations(struct wm_kosm_cb *cb, uint64_t after_commit)
 	for (unsigned i = 0; i < cb->inline_count; i++)
 		wm_kosm_inline_retire(cb->inlines[i].slab, cb->inlines[i].offset,
 				      cb->inlines[i].alloc_size, after_commit);
+	wm_rt_retire(cb, after_commit);
 	cb->retired = true;
 }
 
@@ -851,7 +866,7 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 			struct kosm_ref ref;
 		} cm;
 		memset(&cm, 0, sizeof(cm));
-		cm.c.hdr = KOSM_HDR(KOSM_OP_COMMIT, KOSM_WORDS(cm), 0);
+		cm.c.hdr = KOSM_HDR(KOSM_OP_COMMIT, KOSM_WORDS(cm), cb->has_as ? KOSM_COMMIT_AS << 8 : 0);
 		cm.c.commit_no = kosm_u64_make(cno);
 		cm.ref.region = cb->chunks[0].region;
 		cm.ref.offset = cb->chunks[0].offset;

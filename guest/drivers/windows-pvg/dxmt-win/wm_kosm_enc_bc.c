@@ -3,6 +3,7 @@
 // Kosmodrom blit and compute encoder command translation for winemetal.dll (Protocol 1.10).
 
 #include "wm_kosm_enc_priv.h"
+#include "wm_kosm_rt.h"
 
 static void flush_compute_table(struct wm_kosm_enc *e)
 {
@@ -131,6 +132,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 			    next->src_offset - c->src_offset == c->copy_length)
 				cmd = copy_run(cmd, cp);
 		}
+		wm_rt_track_copy(c->src, c->src_offset, c->dst, c->dst_offset, cp->size);
 		e->sub_ops++;
 		break;
 	}
@@ -384,6 +386,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		e->cs_dirty = true;
 		e->has_pipeline = false;
 		e->sub_ops = 0;
+		e->as_barrier = false;
 		break;
 	}
 	case WMTBlitCommandResolveCounters: {
@@ -576,12 +579,13 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		e->cs_dirty = true;
 		break;
 	}
+	case PVG_RT_PARALLEL:
 	case WMTComputeCommandDispatch:
 	case WMTComputeCommandDispatchThreads: {
 		const struct wmtcmd_compute_dispatch *c = (const void *)cmd;
 		if (!e->has_pipeline || !c->size.width || !c->size.height || !c->size.depth)
 			break;
-		if (!e->concurrent && e->sub_ops > 0 && !e->compute_had_barrier)
+		if (cmd->type != PVG_RT_PARALLEL && !e->concurrent && e->sub_ops > 0 && !e->compute_had_barrier)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
 		e->compute_had_barrier = false;
 		flush_compute_table(e);
@@ -701,8 +705,12 @@ void wm_kosm_encode_compute(obj_handle_t encoder, const struct wmtcmd_base *cmd_
 		return;
 	EnterCriticalSection(&e->cb->cb_lock);
 	if (!e->ended && e->kind == 2) {
-		for (; cmd_head && !e->cb->failed; cmd_head = (const struct wmtcmd_base *)cmd_head->next.ptr)
-			handle_compute_cmd(e, cmd_head);
+		for (; cmd_head && !e->cb->failed; cmd_head = (const struct wmtcmd_base *)cmd_head->next.ptr) {
+			if (cmd_head->type == PVG_RT_COMMAND)
+				cmd_head = (const void *)wm_rt_encode(e, (const void *)cmd_head);
+			else
+				handle_compute_cmd(e, cmd_head);
+		}
 	}
 	LeaveCriticalSection(&e->cb->cb_lock);
 	NSObject_release(cb_h);
