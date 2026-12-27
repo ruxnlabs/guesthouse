@@ -16,6 +16,7 @@
 bool RuxnKosmGpuLost(void);
 
 static obj_handle_t queue, event;
+static unsigned half;	// of a long scene
 static _Atomic unsigned bad;
 
 static void check(bool ok, const char *what)
@@ -201,6 +202,14 @@ static void much_freed_behind_a_build(void)
 	for (unsigned i = 0; i < MANY; i++)
 		NSObject_release(textures[i]);
 	within(40000, "freeing 12000 textures");	// 1 s here, for the sanitizers
+	mac_check_quiet();
+	unsigned gone = mac_destroyed;
+
+	for (unsigned i = 0; i < 4; i++) {	// each clears up behind the last
+		NSObject_release(commit(0));
+		mac_check_quiet();
+	}
+	check(gone < MANY && mac_destroyed >= MANY, "textures forgotten");
 }
 
 // The Mac reads nothing for a while: creates take that long, and succeed.
@@ -231,6 +240,56 @@ static void creates_wait_for_a_busy_mac(void)
 	}
 	pthread_join(t[0], NULL);
 	pthread_join(t[1], NULL);
+}
+
+static void *new_large(void *arg)
+{
+	obj_handle_t b = new_buffer(20u << 20, false);
+
+	check(!b == !arg, arg ? "no large buffer" : "a buffer of a Mac that hangs");
+	NSObject_release(b);
+	return NULL;
+}
+
+// The Mac maps large memory on a thread of its own, and seems idle.
+static void large_memory(void)
+{
+	NSObject_release(new_buffer(1000, false));	// its memory is large, too, and stays
+	NSObject_release(commit(0));
+	mac_check_quiet();
+	mac_map_ms = 60000;
+	uint64_t start_ms = GetTickCount64();
+	pthread_t t = start(new_large, (void *)1);
+
+	Sleep(2000);
+	begin();
+	for (unsigned i = 0; i < 8 && !bad; i++) {
+		MTLSharedEvent_signaledValue(event);
+		at_once("reading a fence");
+		NSObject_release(new_buffer(100000, false));
+		at_once("a small buffer");
+		NSObject_release(commit(0));
+		at_once("a commit");
+		Sleep(500);
+	}
+	pthread_join(t, NULL);
+	check(GetTickCount64() - start_ms >= 60000, "mapped too early");
+}
+
+// It never ends: one long wait, and no second one.
+static void large_memory_never(void)
+{
+	mac_check_quiet();
+	stand_in_scale = 200;
+	mac_map_ms = 100000000;
+	uint64_t start_ms = GetTickCount64();
+
+	new_large(NULL);
+	check(GetTickCount64() - start_ms >= 600000, "given up early");
+	begin();
+	new_large(NULL);
+	within(20000, "a buffer after that");
+	check(RuxnKosmGpuLost(), "not lost");
 }
 
 // The ring is full, and threads that would commit wait for room in it.
@@ -307,6 +366,96 @@ static void mac_that_hangs(void)
 	printf("     given up after %llu s\n", (unsigned long long)ms / 1000);
 }
 
+// A texture over a buffer's bytes is the last to hold the buffer.
+static obj_handle_t texture_over_bytes(uint64_t length)
+{
+	struct WMTTextureInfo info = texture_info(64);
+	obj_handle_t b = new_buffer(length, false), t;
+
+	info.type = WMTTextureTypeTextureBuffer;
+	info.height = 1;
+	t = MTLBuffer_newTexture(b, &info, 0, 256);
+	check(b && t, "no texture over a buffer");
+	NSObject_release(b);
+	return t;
+}
+
+// Both go at once: the bytes only after the Mac heard of the texture, whether
+// it reads slowly or the ring has no room to tell it.
+static void textures_over_bytes(void)
+{
+	enum { MANY = 30000 };	// more than the ring has room to tell of at once
+	static obj_handle_t fences[MANY], over[2][20];
+	unsigned regions;
+
+	NSObject_release(new_buffer(1000, false));	// one piece of shared memory is kept
+	NSObject_release(commit(0));
+	mac_check_quiet();
+	regions = mac_regions;
+	for (unsigned i = 0; i < MANY; i++)
+		fences[i] = MTLDevice_newFence(0);
+	for (unsigned i = 0; i < 40; i++)
+		over[i / 20][i % 20] = texture_over_bytes(i % 2 ? 5u << 20 : 4u << 20);
+	mac_blocked = GetTickCount64() + 2000;	// the ring has room
+	for (unsigned i = 0; i < 20; i++)
+		NSObject_release(over[0][i]);
+	NSObject_release(commit(0));
+	mac_check_quiet();
+	begin_build();
+	for (unsigned i = 0; i < MANY; i++)
+		NSObject_release(fences[i]);
+	for (unsigned i = 0; i < 20; i++)
+		NSObject_release(over[1][i]);
+	mac_check_quiet();
+	for (unsigned i = 0; i < 8; i++) {
+		NSObject_release(commit(0));
+		mac_check_quiet();
+		Sleep(300);
+	}
+	printf("     %u regions, %u before\n", (unsigned)mac_regions, regions);
+	check(mac_regions <= regions, "memory not given back");
+}
+
+// Much goes when a commit is done, and much is made, while the Mac builds a
+// pipeline but reads on: nobody sleeps for room in the ring.
+static void much_goes_and_comes(void)
+{
+	enum { MANY = 30000 };
+	static obj_handle_t fences[MANY];
+
+	NSObject_release(commit(0));
+	for (unsigned i = 0; i < MANY; i++)
+		fences[i] = MTLDevice_newFence(0);
+	mac_check_quiet();
+	begin_build();
+	for (unsigned i = 0; i < MANY; i++)
+		NSObject_release(fences[i]);
+	mac_check_quiet();
+	unsigned built = mac_pipelines, slept = mac_ring_waits;
+
+	mac_build_ms = BUILD_MS;
+	new_pipeline(1000, 2);
+	EnterCriticalSection(&lock);
+	wm_kosm_publish();
+	LeaveCriticalSection(&lock);
+	while (mac_pipelines == built)
+		Sleep(10);
+	mac_blocked = GetTickCount64() + 4000;	// not even if it reads nothing for a moment
+	NSObject_release(commit(0));	// tells of what went
+	for (unsigned i = 0; i < 40; i++) {
+		NSObject_release(MTLDevice_newFence(0));
+		NSObject_release(commit(0));
+	}
+	printf("     slept %u times after a clearing up", mac_ring_waits - slept);
+	check(mac_ring_waits == slept, "slept for room after a clearing up");
+	slept = mac_ring_waits;
+	for (unsigned i = 0; i < MANY; i++)
+		fences[i] = MTLDevice_newFence(0);
+	printf(", %u times for 30000 creates\n", mac_ring_waits - slept);
+	check(mac_ring_waits == slept, "slept for room while the Mac reads");
+	mac_build_ms = 0;
+}
+
 // Everything at once, against a Mac that is slow by turns.
 static uint32_t next(uint32_t *s) { return *s = *s * 1664525u + 1013904223u, *s >> 8; }
 
@@ -323,7 +472,7 @@ static void *any_work(void *arg)
 		if (*h)
 			NSObject_release(*h);
 		*h = 0;
-		switch (next(&seed) % 9) {
+		switch (next(&seed) % 10) {
 		case 0: check(new_pipeline(1 + next(&seed) % 900000, i), "no pipeline"); break;
 		case 1: *h = commit(0); break;
 		case 2: *h = new_texture(1 + next(&seed) % 64); check(*h, "no texture"); break;
@@ -356,6 +505,7 @@ static void *any_work(void *arg)
 			NSObject_release(cb);
 			break;
 		}
+		case 8: *h = texture_over_bytes(1 + next(&seed) % 6000000); break;
 		default: MTLSharedEvent_signalValue(event, i); MTLSharedEvent_signaledValue(event); break;
 		}
 	}
@@ -376,6 +526,7 @@ static void everything_at_once(void)
 
 	while (GetTickCount64() < end && !bad) {
 		mac_build_ms = next(&seed) % 3 ? 0 : next(&seed) % 2000;
+		mac_map_ms = next(&seed) % 1000;
 		if (!(next(&seed) % 4))
 			mac_blocked = GetTickCount64() + next(&seed) % 2000;
 		Sleep(500);
@@ -431,17 +582,156 @@ static void memory_at_once(bool private)
 	}
 }
 
+// Many threads that all fit into one piece of new memory: one makes it. Then
+// one kind of which there may only be so many.
+static void *one_mib(void *arg)
+{
+	NSObject_release(commit(0));	// needs memory for its commands, too
+	return (void *)(uintptr_t)new_buffer(1u << 20, arg);
+}
+
+static void *pooled_heap(void *unused)
+{
+	struct WMTHeapInfo info = { .size = 4u << 20 };
+
+	(void)unused;
+	return (void *)(uintptr_t)MTLDevice_newHeap(0, &info);
+}
+
+static obj_handle_t no_library;	// asks for the driver's own functions
+static void *own_function(void *name)
+{
+	return (void *)(uintptr_t)MTLLibrary_newFunction(no_library, name);
+}
+
+static void *pass_without_targets(void *unused)
+{
+	struct WMTRenderPassInfo info = { .render_target_width = 128, .render_target_height = 128 };
+	obj_handle_t pool = NSAutoreleasePool_alloc_init(), cb = MTLCommandQueue_commandBuffer(queue);
+	obj_handle_t enc = MTLCommandBuffer_renderCommandEncoder(cb, &info);
+
+	check(enc, "no pass");
+	MTLCommandEncoder_endEncoding(enc);
+	MTLCommandBuffer_commit(cb);
+	NSObject_release(pool);
+	return unused;
+}
+
+// The same for the driver's own library, whose bytes wait for room behind a
+// build, and for the target of passes that have none.
+static void one_makes_the_drivers_own(void)
+{
+	static char *const names[] = { "dxmt_clear_buffer", "dxmt_clear_buffer", "dxmt_clear_buffer", "dxmt_clear_buffer" };
+	obj_handle_t data = DispatchData_alloc_init(0, 0), err = 0;
+	pthread_t t[4];
+
+	no_library = MTLDevice_newLibrary(0, data, &err);
+	begin_build();
+	pthread_t loader = start(load_shaders, NULL);
+
+	Sleep(4000);
+	check(!loader_done, "the staging ring did not fill");
+	for (int i = 0; i < 4; i++)
+		t[i] = start(own_function, names[i]);
+	for (int i = 0; i < 4; i++) {
+		void *f;
+
+		pthread_join(t[i], &f);
+		check(f, "no function of the driver's own");
+	}
+	pthread_join(loader, NULL);
+	mac_check_quiet();
+	printf("     %u libraries of the driver's own", mac_libraries - 61);
+	check(mac_libraries == 62, "the driver's library made too often");
+	unsigned textures = mac_textures;
+
+	mac_blocked = GetTickCount64() + 4000;
+	for (int i = 0; i < 4; i++)
+		t[i] = start(pass_without_targets, NULL);
+	for (int i = 0; i < 4; i++)
+		pthread_join(t[i], NULL);
+	printf(", %u textures\n", mac_textures - textures);
+	check(mac_textures == textures + 1, "a target made too often");
+}
+
+static void one_makes_it(void)
+{
+	static const struct { void *(*make)(void *); void *arg; unsigned threads, regions, heaps; } turns[] = {
+		{ one_mib, NULL, 8, 2, 0 }, { one_mib, (void *)1, 8, 0, 1 }, { pooled_heap, NULL, 12, 3, 0 },
+	};
+
+	for (unsigned k = 0; k < 3; k++) {
+		pthread_t t[12];
+		void *made[12];
+		unsigned regions = mac_regions, heaps = mac_heaps;
+
+		mac_blocked = GetTickCount64() + 4000;
+		for (unsigned i = 0; i < turns[k].threads; i++)
+			t[i] = start(turns[k].make, turns[k].arg);
+		for (unsigned i = 0; i < turns[k].threads; i++) {
+			pthread_join(t[i], &made[i]);
+			check(made[i], "no memory");
+		}
+		printf("     %u threads: %u regions, %u heaps\n", turns[k].threads, mac_regions - regions, mac_heaps - heaps);
+		check(mac_regions - regions <= turns[k].regions && mac_heaps - heaps <= turns[k].heaps, "made too often");
+		for (unsigned i = 0; i < turns[k].threads; i++)
+			NSObject_release((obj_handle_t)(uintptr_t)made[i]);
+	}
+}
+
 static void slabs_at_once(void) { memory_at_once(false); }
 static void private_slabs_at_once(void) { memory_at_once(true); }
 
-// Views kept for later, of two heaps whose places share an entry of the table.
+// A view that cannot be kept for want of handles, while another thread took the
+// kept one of the same place: that stays.
 static struct { obj_handle_t h; uint64_t gpu; } heaps[2];
+static void *view_too_many(void *unused)
+{
+	struct WMTBufferInfo b = { .length = 4096 };
+
+	check(!MTLHeap_newBuffer(heaps[0].h, &b, 0), "more handles than there are");
+	return unused;
+}
+
+static void view_that_fails(void)
+{
+	struct WMTHeapInfo info = { .size = 1u << 20, .options = WMTResourceStorageModePrivate };
+	struct WMTBufferInfo b = { .length = 16384 };
+	static obj_handle_t fill[MOST_OBJECTS];
+	unsigned n = 0;
+
+	heaps[0].h = MTLDevice_newHeap(0, &info);
+	NSObject_release(MTLHeap_newBuffer(heaps[0].h, &b, 0));
+	mac_check_quiet();
+	mac_blocked = GetTickCount64() + 8000;
+	pthread_t t = start(view_too_many, NULL);
+
+	Sleep(1000);
+	obj_handle_t kept = MTLHeap_newBuffer(heaps[0].h, &b, 0);
+
+	EnterCriticalSection(&lock);
+	while (n < MOST_OBJECTS && (fill[n] = new_object(K_RESIDENCY_SET)))
+		n++;
+	LeaveCriticalSection(&lock);
+	pthread_join(t, NULL);
+	while (n)
+		NSObject_release(fill[--n]);
+	NSObject_release(kept);
+	mac_check_quiet();
+	mac_blocked = GetTickCount64() + 8000;
+	begin();
+	NSObject_release(MTLHeap_newBuffer(heaps[0].h, &b, 0));
+	at_once("the kept view");
+	log_failed = 0;	// the handles
+}
+
+// Views kept for later, of two heaps whose places share an entry of the table.
 static void *views(void *arg)
 {
 	uint32_t seed = (uint32_t)(uintptr_t)arg * 7919;
 	uint64_t apart = ((heaps[0].gpu >> 32) - (heaps[1].gpu >> 32)) * 2654435761u;
 
-	for (unsigned i = 0; i < 20000 && !bad; i++) {
+	for (unsigned i = 0; i < 10000 && !bad; i++) {
 		unsigned n = next(&seed) % 2;
 		uint64_t at = ((next(&seed) % 2 + n * apart) & 1023) * 65536;
 		struct WMTBufferInfo b = { .length = 4096 << next(&seed) % 2 };
@@ -466,23 +756,31 @@ static void views_kept(void)
 		heaps[i].gpu = whole.gpu_address;
 	}
 	for (uintptr_t i = 0; i < AT_ONCE; i++)
-		t[i] = start(views, (void *)(i + 1));
+		t[i] = start(views, (void *)(i + 1 + half * AT_ONCE));
 	for (unsigned i = 0; i < AT_ONCE; i++)
 		pthread_join(t[i], NULL);
 }
 
 int main(int argc, char **argv)
 {
-	static const struct { const char *name; void (*run)(void); bool lost; const char *keep; } scenes[] = {
+	static const struct { const char *name; void (*run)(void); bool lost; const char *keep; unsigned half; } scenes[] = {
 		{ "120 s of a build, shaders pile up behind it", shaders_behind_a_build },
 		{ "120 s of a build, a texture is read", readback_behind_a_build },
 		{ "120 s of a build, 12000 textures go", much_freed_behind_a_build },
 		{ "the Mac reads nothing for 60 s", creates_wait_for_a_busy_mac },
+		{ "large memory takes 60 s", large_memory },
+		{ "large memory never comes", large_memory_never, true },
 		{ "a full ring for 60 s", full_ring },
 		{ "the Mac's helper hangs", mac_that_hangs, true },
 		{ "threads that need new shared memory at once", slabs_at_once },
 		{ "threads that need new private memory at once", private_slabs_at_once },
+		{ "one of many threads makes what all need", one_makes_it },
+		{ "the same for what the driver itself needs", one_makes_the_drivers_own },
 		{ "views of two heaps in one place of the table", views_kept, false, "2" },
+		{ "the same, second half", views_kept, false, "2", 1 },
+		{ "textures over bytes that go with them", textures_over_bytes },
+		{ "much goes and much comes during a build", much_goes_and_comes },
+		{ "a view that fails beside a kept one", view_that_fails, false, "2" },
 		{ "everything at once", everything_at_once },
 	};
 	int failed = 0, only = argc > 1 ? atoi(argv[1]) : -1;
@@ -498,6 +796,8 @@ int main(int argc, char **argv)
 			alarm(60);
 			if (scenes[i].keep)
 				setenv("RUXN_PLACED_BUFFERS", scenes[i].keep, 1);
+			setenv("RUXN_HEAP_POOL", "1", 1);
+			half = scenes[i].half;
 			mac_start();
 			queue = MTLDevice_newCommandQueue(0, 64);
 			event = MTLDevice_newSharedEvent(0);

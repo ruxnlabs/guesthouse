@@ -228,8 +228,8 @@ void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
 	pvg_log("FAILED: unknown private slab %u", heap_id);
 }
 
-static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_out,
-				  uint64_t *offset_out, uint64_t *alloc_len_out)
+static bool take_private(uint64_t size, uint64_t align, uint32_t *heap_out, uint64_t *offset_out,
+			 uint64_t *alloc_len_out, bool *making)
 {
 	// Bound both alignments and all additions before rounding or scanning.
 	if (size > PRIV_SLAB_BYTES / 2 || (align != 256 && align != 65536))
@@ -256,11 +256,16 @@ again:
 			uint64_t total = 0, shift = 0, gpu = 0;
 			uint32_t hid = 0;
 
+			if (!*making) {
+				*making = true;
+				wm_kosm_make_begin(MAKE_PRIVATE_SLAB);
+				goto again;
+			}
 			if (!probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
 				return false;
-			// The lock was let go. Others may have taken this place
-			// and what was reserved: put the slab in the first free
-			// one and begin again.
+			// The lock was let go. Others may have taken what was
+			// reserved: put the slab in the first free place and
+			// begin again.
 			for (s = priv_slabs; s < priv_slabs + MOST_PRIV_SLABS && s->used; s++)
 				;
 			if (s == priv_slabs + MOST_PRIV_SLABS || !priv_reserve_free(s)) {
@@ -316,6 +321,17 @@ again:
 		reported = true;
 	}
 	return false;
+}
+
+static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_out,
+				  uint64_t *offset_out, uint64_t *alloc_len_out)
+{
+	bool making = false;
+	bool ok = take_private(size, align, heap_out, offset_out, alloc_len_out, &making);
+
+	if (making)
+		wm_kosm_make_end(MAKE_PRIVATE_SLAB);
+	return ok;
 }
 
 struct WMTSizeAndAlign wm_kosm_heap_buf_size_align(uint64_t length, enum WMTResourceOptions options)
@@ -491,12 +507,14 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 
 		struct placed_slot *slot = placed_lookup(hk->id, offset, info->length,
 							info->options, &bid, &gpu);
+		bool kept = bid;	// else the slot may be another thread's by now
+
 		if (!bid && !create_host_buffer(hk->id, hk->heap_shift + offset,
 						info->length ? info->length : 256, 0, &bid, &gpu))
 			return 0;
 		h = new_object(K_BUFFER);
 		if (!h) {
-			if (slot && slot->active)
+			if (kept)
 				placed_forget(slot);
 			wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
 			return 0;

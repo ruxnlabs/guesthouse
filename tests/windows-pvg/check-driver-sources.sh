@@ -79,7 +79,7 @@ c++ -std=c++17 -Wall -Wextra -Werror "$drv/dxmt-win/tests/texture_limits_test.cp
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
 wm="$drv/dxmt-win"
-sed -n '/^enum wm_kosm_subkind {/,/^};/p; /^struct wm_kosm_slab;$/p; /^struct wm_kosm_obj {/,/^};/p' \
+sed -n '/^enum wm_kosm_subkind {/,/^};/p; /^enum wm_kosm_shared {/p; /^struct wm_kosm_slab;$/p; /^struct wm_kosm_obj {/,/^};/p' \
 	"$wm/wm_kosm.h" > "$work/pool-types.inc"
 {
 	sed -n '/^#ifdef _WIN64$/,/^\/\/ Whether this process has its context/p; /^\/\/ Whether this process has its context/q' "$wm/wm_kosm.c"

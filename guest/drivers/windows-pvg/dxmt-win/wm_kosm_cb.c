@@ -69,7 +69,7 @@ static bool append_chunk(struct wm_kosm_cb *cb)
 	void *va = NULL;
 	bool got;
 
-	wm_kosm_lock();
+	EnterCriticalSection(&lock);	// writes nothing to the ring
 	got = wm_kosm_stream_chunk_alloc(&reg, &off, &cap, &va);
 	LeaveCriticalSection(&lock);
 	if (!got) {
@@ -189,7 +189,7 @@ static bool alloc_cb_slab(struct wm_kosm_cb *cb, uint32_t length, uint32_t *reg_
 	void *va = NULL;
 	bool got;
 
-	wm_kosm_lock();
+	EnterCriticalSection(&lock);
 	got = wm_kosm_shared_alloc(len, 256, false, &slab, &reg, &off, &alloc_sz, &gpu, &va);
 	LeaveCriticalSection(&lock);
 	if (!got) {
