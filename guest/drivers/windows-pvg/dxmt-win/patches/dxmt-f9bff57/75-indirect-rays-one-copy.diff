@@ -1,0 +1,141 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 8859080..421d37e 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1115,9 +1115,16 @@ public:
+ 
+   uint64_t
+   EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1, uint64_t dispatch = 0,
+-                     uint32_t dispatch_stride = 0) {
+-    auto stride = pRootSig->UploadQwords + (dispatch != 0);
++                     uint32_t dispatch_stride = 0, RayRecord **records = nullptr) {
++    // With records each copy has one behind it, and dispatch is told from that.
++    auto args = pRootSig->UploadQwords + (dispatch != 0 || records);
++    auto stride = args + (records ? sizeof(RayRecord) / sizeof(uint64_t) : 0);
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * stride * Count, 64);
++    if (records) {
++      *records = reinterpret_cast<RayRecord *>(reinterpret_cast<uint64_t *>(Ptr) + args);
++      dispatch = allocator_->gpu_heap_buffer_address_ + Offset + args * sizeof(uint64_t);
++      dispatch_stride = stride * sizeof(uint64_t);
++    }
+     for (unsigned i = 0; i < Count; i++) {
+       auto *qwords = reinterpret_cast<uint64_t *>(Ptr) + i * stride;
+       memcpy(qwords, pStaging, pRootSig->UploadQwords * sizeof(uint64_t));
+@@ -1129,6 +1136,8 @@ public:
+         qwords[pRootSig->LockTableQword + (dispatch != 0)] = device_->GetLockTableAddress();
+       if (dispatch)
+         qwords[pRootSig->LockTableQword] = dispatch + uint64_t(i) * dispatch_stride;
++      if (records)
++        memset(qwords + args, 0, sizeof(RayRecord));
+     }
+     return Offset;
+   }
+@@ -2454,30 +2463,23 @@ public:
+                  4ull * sig->DrawSrcWord - offsetof(D3D12_DISPATCH_RAYS_DESC, Width);
+     }
+     bool chosen_later = rays && ChosenLater();
+-    uint32_t root_words = rays ? (rootsig->UploadQwords + 1) * 2 :
++    uint32_t record_word = rays ? (rootsig->UploadQwords + 1) * 2 : 0;
++    uint32_t root_words = rays ? record_word + (chosen_later ? sizeof(RayRecord) / 4 : 0) :
+                           rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
+-    if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * ((root_words + sig->DrawWords) * sizeof(uint32_t) +
+-                                                                 (chosen_later ? sizeof(RayRecord) : 0)) +
++    if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * ((root_words + sig->DrawWords) * sizeof(uint32_t)) +
+                                     (chosen_later ? 32ull * rootsig->NumStaticSamplers : 0) + kDrawHeapBytes)) {
+       WARN("ExecuteIndirect: no room for ", MaxCommandCount, " commands, skipped");
+       return;
+     }
+-    // The kernels of launches chosen later read copies of the arguments, into
+-    // which they may write.
+-    uint64_t ray_source = ray_args, ray_stride = sig->ByteStride;
++    // Launches chosen later read copies of the arguments, into which they may
++    // write. The expansion makes them with the thread groups and the root
++    // arguments: the program may write the arguments anew before the launch.
+     RayRecord *records = nullptr;
+-    uint64_t samplers_offset = 0;
+-    if (chosen_later) {
+-      samplers_offset = EncodeStaticSamplers(rootsig);
+-      auto [memory, at] = allocator_->AllocateGPUHeap(sizeof(RayRecord) * MaxCommandCount, 16);
+-      records = static_cast<RayRecord *>(memory);
+-      memset(records, 0, sizeof(RayRecord) * MaxCommandCount);
+-      ray_args = allocator_->gpu_heap_buffer_address_ + at;
+-      ray_stride = sizeof(RayRecord);
+-    }
++    uint64_t samplers_offset = chosen_later ? EncodeStaticSamplers(rootsig) : 0;
+     uint64_t roots_offset = root_words
+                                 ? EncodeRootArgument(rootsig, dispatch ? rootarg_compute_staging_ : rootarg_graphics_staging_,
+-                                                     MaxCommandCount, ray_args, uint32_t(ray_stride))
++                                                     MaxCommandCount, ray_args, sig->ByteStride,
++                                                     chosen_later ? &records : nullptr)
+                                 : 0;
+     // Behind the commands of a dispatch: a size the kernel has for the log.
+     size_t draw_words = size_t(sig->DrawWords) * MaxCommandCount;
+@@ -2487,7 +2489,11 @@ public:
+       memset(told, 0, 3 * sizeof(uint32_t));
+       allocator_->NoteGuard(told, pso_compute_ ? pso_compute_->shader_id : 0, rays);
+     }
+-    uint32_t param_words = 8 + 4 * (uint32_t)sig->ExpandOps.size();
++    auto ops = sig->ExpandOps;
++    if (chosen_later)
++      ops.push_back({sig->DrawSrcWord - uint32_t(offsetof(D3D12_DISPATCH_RAYS_DESC, Width) / 4), record_word,
++                     sizeof(D3D12_DISPATCH_RAYS_DESC) / 4});
++    uint32_t param_words = 8 + 4 * (uint32_t)ops.size();
+     auto [ParamPtr, ParamOffset] = allocator_->AllocateGPUHeap(sizeof(uint32_t) * param_words, 16);
+     auto params = reinterpret_cast<uint32_t *>(ParamPtr);
+     params[0] = sig->ByteStride / 4;
+@@ -2496,12 +2502,12 @@ public:
+     params[3] = sig->DrawSrcWord;
+     params[4] = sig->DrawWords;
+     params[5] = root_words;
+-    params[6] = (uint32_t)sig->ExpandOps.size();
++    params[6] = (uint32_t)ops.size();
+     params[7] = rays ? 1 : dispatch ? 2 : 0;
+-    for (size_t k = 0; k < sig->ExpandOps.size(); k++) {
+-      params[8 + 4 * k] = sig->ExpandOps[k].SrcWord;
+-      params[9 + 4 * k] = sig->ExpandOps[k].DstWord;
+-      params[10 + 4 * k] = sig->ExpandOps[k].Words;
++    for (size_t k = 0; k < ops.size(); k++) {
++      params[8 + 4 * k] = ops[k].SrcWord;
++      params[9 + 4 * k] = ops[k].DstWord;
++      params[10 + 4 * k] = ops[k].Words;
+       params[11 + 4 * k] = 0;
+     }
+ 
+@@ -2538,8 +2544,9 @@ public:
+       // more of the heap, or the offsets would be another block's.
+       for (UINT i = 0; i < MaxCommandCount; i++) {
+         uint64_t counts = DrawOffset + (uint64_t)i * draw_bytes;
+-        BeginRays({ray_args + i * sizeof(RayRecord), ray_source + (uint64_t)i * sig->ByteStride,
+-                   allocator_->gpu_heap_buffer_address_ + counts, 0}, &records[i], i != 0);
++        auto *record = reinterpret_cast<RayRecord *>(reinterpret_cast<char *>(records) + i * root_bytes);
++        BeginRays({allocator_->gpu_heap_buffer_address_ + roots_offset + i * root_bytes + 4 * record_word,
++                   allocator_->gpu_heap_buffer_address_ + counts}, record, i != 0);
+         auto bind_launch = [&](uint64_t offset, uint32_t index) {
+           auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+           cmd.type = WMTComputeCommandSetBuffer;
+diff --git a/src/d3d12/d3d12_command_list_rays.inc b/src/d3d12/d3d12_command_list_rays.inc
+index ca3c636..53aff6b 100644
+--- a/src/d3d12/d3d12_command_list_rays.inc
++++ b/src/d3d12/d3d12_command_list_rays.inc
+@@ -85,7 +85,7 @@
+     }
+     bool chosen_later = ChosenLater();
+     if (chosen_later)
+-      BeginRays({allocator_->gpu_heap_buffer_address_ + Offset, 0, 0, 0}, static_cast<RayRecord *>(Ptr), independent);
++      BeginRays({allocator_->gpu_heap_buffer_address_ + Offset, 0}, static_cast<RayRecord *>(Ptr), independent);
+     if (!PreDispatch(false, allocator_->gpu_heap_buffer_address_ + Offset)) {
+       cmdlist_valid_ = false;
+       return;
+diff --git a/src/d3d12/d3d12_command_queue_rays.inc b/src/d3d12/d3d12_command_queue_rays.inc
+index a7aecb0..7b2d9de 100644
+--- a/src/d3d12/d3d12_command_queue_rays.inc
++++ b/src/d3d12/d3d12_command_queue_rays.inc
+@@ -42,7 +42,7 @@
+     for (uint32_t i = 0; i < n; ++i) {
+       uint64_t address, offset;
+       memcpy(&address, segments[i]->record->desc, sizeof(address));
+-      s.indirect += segments[i]->ask.source != 0;
++      s.indirect += segments[i]->ask.counts != 0;
+       s.shaders = std::max(s.shaders, segments[i]->variant->each.size());
+       auto *buffer = device_->LookupBufferByVA(address, 32, &offset);
+       ++(!buffer ? s.unknown : buffer->flags().test(BufferAllocationFlag::CpuInvisible) ? s.gpu : s.cpu);

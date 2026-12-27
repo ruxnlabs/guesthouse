@@ -368,6 +368,8 @@ static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FEN
 // signal was handed over first. A wait for a signal still to come is NOT held:
 // the runtime keeps it in the queue's kernel context, which the work here does
 // not pass through, so work behind it runs too early.
+// Whoever holds it back here: DXMT's queue then may no longer wait for the GPU
+// in ExecuteCommandLists, as it does for ray tracing (d3d12_command_queue_rays.inc).
 static void APIENTRY q_wait_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
 {
 	UNREFERENCED_PARAMETER(hq);

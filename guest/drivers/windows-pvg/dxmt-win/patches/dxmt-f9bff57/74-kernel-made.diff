@@ -1,0 +1,24 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index f7a03d4..95e40e2 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -674,6 +674,7 @@ public:
+ 
+ bool
+ BuildDXRKernel(MTLD3D12Device *device, DXRKernel<RayPipeline> &kernel) {
++  auto start = GetTickCount64();
+   Com<ID3D12RootSignature> root;
+   if (FAILED(device->CreateRootSignature(0, kernel.root.data(), kernel.root.size(), IID_PPV_ARGS(&root))))
+     return false;
+@@ -686,6 +687,11 @@ BuildDXRKernel(MTLD3D12Device *device, DXRKernel<RayPipeline> &kernel) {
+     return false;
+   auto *state = static_cast<MTLD3D12ComputePipelineState *>(made.ptr());
+   kernel.pipeline = {state->pso, state->threadgroup_size};
++  // Most are made with the state object, before a launch could tell.
++  char value[2];
++  if (GetEnvironmentVariableA("RUXN_RAY_STATS", value, sizeof(value)) == 1 && value[0] == '1')
++    WARN("rays: made the kernel of ray generation shader 0x", std::hex, kernel.only, std::dec, " with ",
++         kernel.parts.shaders.size(), " shaders, ", bytes.size() >> 10, " KiB, in ", GetTickCount64() - start, " ms");
+   return true;
+ }
+ 

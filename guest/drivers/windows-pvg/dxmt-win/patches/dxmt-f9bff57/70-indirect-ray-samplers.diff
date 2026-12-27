@@ -1,0 +1,41 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 9ec1e2a..8859080 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2458,7 +2458,7 @@ public:
+                           rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
+     if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * ((root_words + sig->DrawWords) * sizeof(uint32_t) +
+                                                                  (chosen_later ? sizeof(RayRecord) : 0)) +
+-                                    kDrawHeapBytes)) {
++                                    (chosen_later ? 32ull * rootsig->NumStaticSamplers : 0) + kDrawHeapBytes)) {
+       WARN("ExecuteIndirect: no room for ", MaxCommandCount, " commands, skipped");
+       return;
+     }
+@@ -2466,7 +2466,9 @@ public:
+     // which they may write.
+     uint64_t ray_source = ray_args, ray_stride = sig->ByteStride;
+     RayRecord *records = nullptr;
++    uint64_t samplers_offset = 0;
+     if (chosen_later) {
++      samplers_offset = EncodeStaticSamplers(rootsig);
+       auto [memory, at] = allocator_->AllocateGPUHeap(sizeof(RayRecord) * MaxCommandCount, 16);
+       records = static_cast<RayRecord *>(memory);
+       memset(records, 0, sizeof(RayRecord) * MaxCommandCount);
+@@ -2532,6 +2534,8 @@ public:
+     uint64_t root_bytes = (uint64_t)root_words * sizeof(uint32_t);
+     bool per_command_roots = root_words != 0;
+     if (chosen_later) {
++      // Everything is in the one block reserved above: nothing in here may take
++      // more of the heap, or the offsets would be another block's.
+       for (UINT i = 0; i < MaxCommandCount; i++) {
+         uint64_t counts = DrawOffset + (uint64_t)i * draw_bytes;
+         BeginRays({ray_args + i * sizeof(RayRecord), ray_source + (uint64_t)i * sig->ByteStride,
+@@ -2544,7 +2548,7 @@ public:
+           cmd.index = index;
+         };
+         bind_launch(roots_offset + i * root_bytes, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+-        bind_launch(EncodeStaticSamplers(rootsig), SM50_BINDING_INDEX_STATIC_SAMPLERS);
++        bind_launch(samplers_offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+         auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
+         cmd.type = WMTComputeCommandDispatchIndirect;
+         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;

@@ -1,0 +1,785 @@
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index f7fda23..74253a1 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -164,6 +164,10 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+     if (note.told[0])
+       LogLargeDispatch(note.told[0], note.told[1], note.told[2], note.shader, note.rays);
+   guard_notes_.clear();
++  for (auto *foreign : ray_notes_)
++    if (*foreign)
++      ERR("a DispatchRays met the record of another shader than it was given the kernel of, and did nothing");
++  ray_notes_.clear();
+ 
+   for (auto &encoder_list : encoder_lists_) {
+     EncoderData *next = encoder_list.next;
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 29a0f67..ed38f34 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -118,6 +118,7 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+   small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
+ 
+   std::vector<DispatchGuardNote> guard_notes_;
++  std::vector<const uint32_t *> ray_notes_; // RayRecord::foreign
+ 
+   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
+   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;
+@@ -198,6 +199,11 @@ public:
+     guard_notes_.push_back({told, shader, rays});
+   }
+ 
++  void
++  NoteRays(const uint32_t *foreign) {
++    ray_notes_.push_back(foreign);
++  }
++
+   void *
+   AllocateCPUHeap(size_t Length, size_t Alignment) {
+     assert(Length < kCPUHeapSize);
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 31d11c7..474f02e 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include "dxmt_texture.hpp"
++#include "pvg_ray_launch.hpp"
+ #include "pvg_sample_positions.h"
+ #include "util_svector.hpp"
+ #include <cstdint>
+@@ -157,9 +158,23 @@ struct BlitEncoderData : EncoderData {
+   }
+ };
+ 
++struct RayVariant;
++
++// A DispatchRays whose kernel is chosen when the list is executed, and the
++// commands behind it. It binds all it needs itself, and so does what follows:
++// the command buffer may end in front of it.
++struct RaySegment {
++  RaySegment *next;
++  RayAsk ask;
++  bool beside;
++  RayVariant *variant;
++  wmtcmd_compute_nop launch, rest;
++};
++
+ struct ComputeEncoderData : EncoderData {
+   wmtcmd_compute_nop cmd_head;
+   wmtcmd_base *cmd_tail;
++  RaySegment *rays = nullptr, *last_rays = nullptr;
+   bool exact_residency = true;
+   PassBindingSnapshot *binding_head = nullptr;
+   PassResourceNode *extra_res_head = nullptr;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index cb0e791..9ec1e2a 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -237,8 +237,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   uint64_t graphics_bound_mask_ = 0;
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+-  bool ray_pipeline_ = false;
+   Com<MTLD3D12StateObject> ray_state_;
++  RayVariant *ray_variant_ = nullptr; // of ray_state_, for the root signature bound
+   ComputeEncoderData *refits_ = nullptr;
+   bool refit_barrier_ = false, ray_sequence_ = false;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+@@ -416,7 +416,7 @@ public:
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
+     graphics_bound_mask_ = 0;
+ 
+-    ray_pipeline_ = false;
++    ray_variant_ = nullptr;
+     ray_state_ = nullptr;
+     refits_ = nullptr;
+     ray_sequence_ = false;
+@@ -1151,7 +1151,9 @@ public:
+       dirty_state_.set(DirtyState::ComputePipelineState);
+     }
+ 
+-    if (!pso_compute_)
++    // Of several ray generation shaders the kernel is known only later.
++    bool chosen_later = dispatch && ChosenLater();
++    if (!pso_compute_ && !chosen_later)
+         return false;
+ 
+     auto *compute = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+@@ -1160,7 +1162,7 @@ public:
+     if (dispatch)
+       dirty_state_.set(DirtyState::ComputeRootArguments);
+ 
+-    if (dirty_state_.test(DirtyState::ComputePipelineState)) {
++    if (dirty_state_.test(DirtyState::ComputePipelineState) && !chosen_later) {
+       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+       cmd_setpso.type = WMTComputeCommandSetPSO;
+       cmd_setpso.pso = pso_compute_->pso;
+@@ -1589,7 +1591,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   SetPipelineState(ID3D12PipelineState *pPSO) {
+-    ray_pipeline_ = false;
++    ray_variant_ = nullptr;
+     ray_state_ = nullptr;
+     if (!pPSO) {
+       pso_graphics_ = nullptr;
+@@ -1618,6 +1620,7 @@ public:
+   };
+ 
+ #include "d3d12_command_list_dxr.inc"
++#include "d3d12_command_list_rays.inc"
+ #include "d3d12_command_list_dispatch_guard.inc"
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+@@ -1660,13 +1663,8 @@ public:
+     } else {
+       rootsig_compute_ = nullptr;
+     }
+-    if (ray_state_) {
+-      auto state = ray_state_;
+-      auto *kernel = state->Pipeline(pRootSignature);
+-      SetPipelineState(kernel);
+-      ray_state_ = std::move(state);
+-      ray_pipeline_ = kernel != nullptr;
+-    }
++    if (ray_state_)
++      SetRayVariant(ray_state_);
+     compute_bound_mask_ = 0;
+     dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+   };
+@@ -2447,7 +2445,7 @@ public:
+         return !(offset & 3) && offset <= r->buffer->length() && size <= r->buffer->length() - offset;
+       };
+       auto bytes = uint64_t(MaxCommandCount) * sig->ByteStride;
+-      if (!ray_pipeline_ || !rootsig || bytes > UINT32_MAX || !holds(arg_buffer, ArgBufferOffset, bytes) ||
++      if (!ray_variant_ || !rootsig || bytes > UINT32_MAX || !holds(arg_buffer, ArgBufferOffset, bytes) ||
+           (count_buffer && !holds(count_buffer, CountBufferOffset, 4))) {
+         cmdlist_valid_ = false;
+         return;
+@@ -2455,16 +2453,29 @@ public:
+       ray_args = arg_buffer->buffer->current()->gpuAddress() + ArgBufferOffset +
+                  4ull * sig->DrawSrcWord - offsetof(D3D12_DISPATCH_RAYS_DESC, Width);
+     }
++    bool chosen_later = rays && ChosenLater();
+     uint32_t root_words = rays ? (rootsig->UploadQwords + 1) * 2 :
+                           rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
+-    if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * (root_words + sig->DrawWords) * sizeof(uint32_t) +
++    if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * ((root_words + sig->DrawWords) * sizeof(uint32_t) +
++                                                                 (chosen_later ? sizeof(RayRecord) : 0)) +
+                                     kDrawHeapBytes)) {
+       WARN("ExecuteIndirect: no room for ", MaxCommandCount, " commands, skipped");
+       return;
+     }
++    // The kernels of launches chosen later read copies of the arguments, into
++    // which they may write.
++    uint64_t ray_source = ray_args, ray_stride = sig->ByteStride;
++    RayRecord *records = nullptr;
++    if (chosen_later) {
++      auto [memory, at] = allocator_->AllocateGPUHeap(sizeof(RayRecord) * MaxCommandCount, 16);
++      records = static_cast<RayRecord *>(memory);
++      memset(records, 0, sizeof(RayRecord) * MaxCommandCount);
++      ray_args = allocator_->gpu_heap_buffer_address_ + at;
++      ray_stride = sizeof(RayRecord);
++    }
+     uint64_t roots_offset = root_words
+                                 ? EncodeRootArgument(rootsig, dispatch ? rootarg_compute_staging_ : rootarg_graphics_staging_,
+-                                                     MaxCommandCount, ray_args, sig->ByteStride)
++                                                     MaxCommandCount, ray_args, uint32_t(ray_stride))
+                                 : 0;
+     // Behind the commands of a dispatch: a size the kernel has for the log.
+     size_t draw_words = size_t(sig->DrawWords) * MaxCommandCount;
+@@ -2520,6 +2531,28 @@ public:
+     uint32_t draw_bytes = sig->DrawWords * sizeof(uint32_t);
+     uint64_t root_bytes = (uint64_t)root_words * sizeof(uint32_t);
+     bool per_command_roots = root_words != 0;
++    if (chosen_later) {
++      for (UINT i = 0; i < MaxCommandCount; i++) {
++        uint64_t counts = DrawOffset + (uint64_t)i * draw_bytes;
++        BeginRays({ray_args + i * sizeof(RayRecord), ray_source + (uint64_t)i * sig->ByteStride,
++                   allocator_->gpu_heap_buffer_address_ + counts, 0}, &records[i], i != 0);
++        auto bind_launch = [&](uint64_t offset, uint32_t index) {
++          auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++          cmd.type = WMTComputeCommandSetBuffer;
++          cmd.buffer = allocator_->gpu_heap_buffer_;
++          cmd.offset = offset;
++          cmd.index = index;
++        };
++        bind_launch(roots_offset + i * root_bytes, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
++        bind_launch(EncodeStaticSamplers(rootsig), SM50_BINDING_INDEX_STATIC_SAMPLERS);
++        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
++        cmd.type = WMTComputeCommandDispatchIndirect;
++        cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
++        cmd.indirect_args_offset = counts;
++        EndRays();
++      }
++      return;
++    }
+     if (dispatch) {
+       if (!PreDispatch())
+         return;
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index ef1d2f1..d3d0640 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -121,53 +121,3 @@
+   }
+   void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
+   void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) { cmdlist_valid_ = false; }
+-  void STDMETHODCALLTYPE
+-  SetPipelineState1(ID3D12StateObject *object) {
+-    Com<MTLD3D12StateObject> state = static_cast<MTLD3D12StateObject *>(object);
+-    ray_state_ = nullptr;
+-    if (state && !rootsig_compute_)
+-      if (auto *root = state->ImplicitRoot())
+-        SetComputeRootSignature(root);
+-    auto *pipeline = state ? state->Pipeline(rootsig_compute_.ptr()) : nullptr;
+-    SetPipelineState(pipeline);
+-    ray_state_ = std::move(state);
+-    ray_pipeline_ = pipeline != nullptr;
+-  }
+-
+-  void STDMETHODCALLTYPE
+-  DispatchRays(const D3D12_DISPATCH_RAYS_DESC *desc) {
+-    static_assert(offsetof(D3D12_DISPATCH_RAYS_DESC, Width) == 88);
+-    if (!desc || !ray_pipeline_ || !rootsig_compute_ || !desc->RayGenerationShaderRecord.StartAddress ||
+-        desc->RayGenerationShaderRecord.SizeInBytes < 32) {
+-      cmdlist_valid_ = false;
+-      return;
+-    }
+-    if (!desc->Width || !desc->Height || !desc->Depth)
+-      return;
+-    if (RaysTooLarge(desc->Width, desc->Height, desc->Depth)) {
+-      LogLargeDispatch(desc->Width, desc->Height, desc->Depth, 0, true);
+-      cmdlist_valid_ = false;
+-      return;
+-    }
+-    // Only the small API argument block is recorded. Shader tables remain
+-    // GPU addresses and can still be changed by earlier GPU commands.
+-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(*desc), 16);
+-    memcpy(Ptr, desc, sizeof(*desc));
+-    // A UAV barrier terminates the sequence, as does a new encoder.
+-    // Only adjacent DispatchRays can omit the conservative dispatch barrier.
+-    bool independent = false;
+-    if (ray_sequence_ && list_current_encoder_type_ == EncoderType::Compute) {
+-      auto *pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+-      auto previous = pass->cmd_tail->type;
+-      independent = previous == WMTComputeCommandDispatch || previous == PVG_RT_PARALLEL;
+-    }
+-    if (!PreDispatch(false, allocator_->gpu_heap_buffer_address_ + Offset)) {
+-      cmdlist_valid_ = false;
+-      return;
+-    }
+-    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+-    cmd.type = independent ? static_cast<WMTComputeCommandType>(PVG_RT_PARALLEL) : WMTComputeCommandDispatch;
+-    ray_sequence_ = true;
+-    cmd.size = {(desc->Width + 15) / 16, (desc->Height + 3) / 4, desc->Depth};
+-    dirty_state_.set(DirtyState::ComputeRootArguments);
+-  }
+diff --git a/src/d3d12/d3d12_command_list_rays.inc b/src/d3d12/d3d12_command_list_rays.inc
+new file mode 100644
+index 0000000..953912f
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_rays.inc
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Included in MTLD3D12GraphicsCommandListImpl: state objects and DispatchRays.
++  void STDMETHODCALLTYPE
++  SetPipelineState1(ID3D12StateObject *object) {
++    Com<MTLD3D12StateObject> state = static_cast<MTLD3D12StateObject *>(object);
++    ray_state_ = nullptr;
++    if (state && !rootsig_compute_)
++      if (auto *root = state->ImplicitRoot())
++        SetComputeRootSignature(root);
++    SetRayVariant(std::move(state));
++  }
++
++  void
++  SetRayVariant(Com<MTLD3D12StateObject> state) {
++    auto *variant = state ? state->Variant(rootsig_compute_.ptr()) : nullptr;
++    SetPipelineState(variant && variant->only ? variant->only->pipeline.ptr() : nullptr);
++    ray_state_ = std::move(state);
++    ray_variant_ = variant;
++  }
++
++  bool
++  ChosenLater() const {
++    return ray_variant_ && !ray_variant_->only;
++  }
++
++  // Commands from here to EndRays are the launch, those after it are behind it.
++  void
++  BeginRays(const RayAsk &ask, RayRecord *record, bool beside) {
++    if (list_current_encoder_type_ != EncoderType::Compute)
++      StartCommandListPass<ComputeEncoderData>();
++    auto *pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
++    pass->exact_residency = false;
++    auto *segment = allocator_->AllocateCommandData<RaySegment>(1);
++    memset(segment, 0, sizeof(*segment));
++    segment->ask = ask;
++    // Behind the launch before there may be other work of this pass.
++    segment->beside = beside && pass->last_rays &&
++                      pass->cmd_tail == reinterpret_cast<wmtcmd_base *>(&pass->last_rays->rest);
++    segment->variant = ray_variant_;
++    segment->launch.type = segment->rest.type = WMTComputeCommandNop;
++    (pass->last_rays ? pass->last_rays->next : pass->rays) = segment;
++    pass->last_rays = segment;
++    pass->cmd_tail = reinterpret_cast<wmtcmd_base *>(&segment->launch);
++    allocator_->NoteRays(&record->foreign);
++    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature, DirtyState::ComputePipelineState);
++  }
++
++  void
++  EndRays() {
++    auto *pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
++    pass->cmd_tail = reinterpret_cast<wmtcmd_base *>(&pass->last_rays->rest);
++    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature, DirtyState::ComputePipelineState);
++  }
++
++  void STDMETHODCALLTYPE
++  DispatchRays(const D3D12_DISPATCH_RAYS_DESC *desc) {
++    static_assert(offsetof(D3D12_DISPATCH_RAYS_DESC, Width) == 88);
++    if (!desc || !ray_variant_ || !rootsig_compute_ || !desc->RayGenerationShaderRecord.StartAddress ||
++        desc->RayGenerationShaderRecord.SizeInBytes < 32) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    if (!desc->Width || !desc->Height || !desc->Depth)
++      return;
++    if (RaysTooLarge(desc->Width, desc->Height, desc->Depth)) {
++      LogLargeDispatch(desc->Width, desc->Height, desc->Depth, 0, true);
++      cmdlist_valid_ = false;
++      return;
++    }
++    // Only the small API argument block is recorded. Shader tables remain
++    // GPU addresses and can still be changed by earlier GPU commands.
++    static_assert(sizeof(*desc) == offsetof(RayRecord, foreign) && offsetof(RayRecord, foreign) == PVG_DXR_FOREIGN);
++    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(RayRecord), 16);
++    memset(Ptr, 0, sizeof(RayRecord));
++    memcpy(Ptr, desc, sizeof(*desc));
++    // A UAV barrier terminates the sequence, as does a new encoder.
++    // Only adjacent DispatchRays can omit the conservative dispatch barrier.
++    bool independent = false;
++    if (ray_sequence_ && list_current_encoder_type_ == EncoderType::Compute) {
++      auto *pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
++      auto previous = pass->cmd_tail->type;
++      independent = previous == WMTComputeCommandDispatch || previous == PVG_RT_PARALLEL ||
++                    (pass->last_rays && pass->cmd_tail == reinterpret_cast<wmtcmd_base *>(&pass->last_rays->rest));
++    }
++    bool chosen_later = ChosenLater();
++    if (chosen_later)
++      BeginRays({allocator_->gpu_heap_buffer_address_ + Offset, 0, 0, 0}, static_cast<RayRecord *>(Ptr), independent);
++    if (!PreDispatch(false, allocator_->gpu_heap_buffer_address_ + Offset)) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    cmd.type = independent ? static_cast<WMTComputeCommandType>(PVG_RT_PARALLEL) : WMTComputeCommandDispatch;
++    ray_sequence_ = true;
++    cmd.size = {(desc->Width + 15) / 16, (desc->Height + 3) / 4, desc->Depth};
++    dirty_state_.set(DirtyState::ComputeRootArguments);
++    if (chosen_later)
++      EndRays();
++  }
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 548a5d3..175b530 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -19,6 +19,8 @@
+ #include "com/com_guid.hpp"
+ #include "com/com_pointer.hpp"
+ #include "d3d12_device.hpp"
++#include "d3d12_dxr.hpp"
++#include "d3d12_pipeline.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_format.hpp"
+@@ -288,35 +290,44 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     MTLD3D12CommandQueueImpl *queue;
+     std::lock_guard<dxmt::mutex> lock;
+     uint64_t seq;
+-    InflightCommandBuffer &inflight;
++    InflightCommandBuffer *inflight;
+     WMT::Reference<WMT::Object> pool;
+ 
+     CommittingScope(MTLD3D12CommandQueueImpl *queue) :
+         queue(queue),
+         lock(queue->mutex_commit_),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+-        inflight(Begin(queue, seq)),
+-        pool(WMT::MakeAutoreleasePool()) {};
++        pool(WMT::MakeAutoreleasePool()) {
++      Begin();
++    };
+ 
+     // Waits for a free place. Under the lock: the thread that waited outside
+     // could find it taken again.
+-    static InflightCommandBuffer &
+-    Begin(MTLD3D12CommandQueueImpl *queue, uint64_t seq) {
++    void
++    Begin() {
+       queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+-      auto &slot = queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+-      slot.cmdbuf = queue->queue_.commandBuffer();
+-      return slot;
++      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
++      inflight->cmdbuf = queue->queue_.commandBuffer();
+     }
+ 
+     // Counted before the waiting thread hears of it, which counts it down.
+     void
+     Commit() {
+-      inflight.cmdbuf.commit();
++      inflight->cmdbuf.commit();
+       queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
+       queue->inflight_cmdbuf_seq_.notify_one();
+     }
+ 
++    // Hands over what is encoded and goes on in another command buffer, with
++    // nothing of another thread between the two.
++    void
++    Turn() {
++      Commit();
++      ++seq;
++      Begin();
++    }
++
+     ~CommittingScope() {
+       Commit();
+     }
+@@ -327,6 +338,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return CommittingScope(this);
+   }
+ 
++#include "d3d12_command_queue_rays.inc"
++
+ public:
+   MTLD3D12CommandQueueImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory>(pDevice),
+@@ -420,7 +433,6 @@ public:
+   void STDMETHODCALLTYPE
+   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+     auto scope = StartCommitting();
+-    auto &cmdbuf = scope.inflight.cmdbuf;
+     for (unsigned i = 0; i < Count; i++) {
+       auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
+       WMT::Reference<WMT::Buffer> visibility_buffer;
+@@ -436,6 +448,7 @@ public:
+       }
+       EncoderData *current = pCommandList->entry;
+       while (current) {
++        auto &cmdbuf = scope.inflight->cmdbuf; // another one after rays
+         switch (current->type) {
+         case EncoderType::Null:
+           break;
+@@ -578,6 +591,10 @@ public:
+         }
+         case EncoderType::Compute: {
+           auto data = static_cast<ComputeEncoderData *>(current);
++          if (data->rays) {
++            EncodeRays(scope, *data, visibility_buffer);
++            break;
++          }
+           auto encoder = cmdbuf.computeCommandEncoder(false);
+           encoder.waitForFence(fence_);
+           std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
+@@ -671,7 +688,7 @@ public:
+         current = current->next;
+       }
+       if (visibility_buffer)
+-        scope.inflight.visibility_buffers.push_back(std::move(visibility_buffer));
++        scope.inflight->visibility_buffers.push_back(std::move(visibility_buffer));
+     }
+   };
+ 
+@@ -684,7 +701,7 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
+-    auto &cmdbuf = scope.inflight.cmdbuf;
++    auto &cmdbuf = scope.inflight->cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
+     return S_OK;
+   };
+@@ -692,7 +709,7 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
+-    auto &cmdbuf = scope.inflight.cmdbuf;
++    auto &cmdbuf = scope.inflight->cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
+     return S_OK;
+   };
+@@ -741,7 +758,7 @@ public:
+   HRESULT
+   Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
+     auto scope = StartCommitting();
+-    auto &cmdbuf = scope.inflight.cmdbuf;
++    auto &cmdbuf = scope.inflight->cmdbuf;
+ 
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
+     auto &view = g->texture->view(g->texture->fullView);
+@@ -757,7 +774,7 @@ public:
+       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+     else
+       cmdbuf.presentDrawable(drawable);
+-    scope.inflight.semaphore = hLantecyWaitable;
++    scope.inflight->semaphore = hLantecyWaitable;
+ 
+     return S_OK;
+   }
+diff --git a/src/d3d12/d3d12_command_queue_rays.inc b/src/d3d12/d3d12_command_queue_rays.inc
+new file mode 100644
+index 0000000..427ae7d
+--- /dev/null
++++ b/src/d3d12/d3d12_command_queue_rays.inc
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Included in MTLD3D12CommandQueueImpl: passes with launches whose kernel is
++// chosen now (pvg_ray_launch.hpp).
++//
++// ExecuteCommandLists waits here for the GPU. That cannot lock up: all queues
++// of the process share one Metal queue, and what was handed over never waits
++// for a signal the program has still to give (umd12_cmdqueue.c in our driver).
++// If waits are ever held there, this has to move to a thread.
++
++  WMT::Reference<WMT::Buffer> ray_answers_; // under mutex_commit_
++  void *ray_answers_mapped_ = nullptr;
++
++  bool
++  HaveRayAnswers() {
++    if (ray_answers_)
++      return true;
++    WMTBufferInfo info;
++    info.length = sizeof(RayAnswer) * kMostRayAsks;
++    info.memory.set(nullptr);
++    info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
++    ray_answers_ = device_->GetMTLDevice().newBuffer(info);
++    ray_answers_mapped_ = info.memory.get();
++    if (!ray_answers_mapped_)
++      ray_answers_ = nullptr;
++    return bool(ray_answers_);
++  }
++
++  struct RayOps {
++    MTLD3D12CommandQueueImpl &queue;
++    CommittingScope &scope;
++    WMT::Reference<WMT::Buffer> &visibility_buffer;
++    WMT::ComputeCommandEncoder encoder{};
++
++    void
++    begin() {
++      encoder = scope.inflight->cmdbuf.computeCommandEncoder(false);
++      encoder.waitForFence(queue.fence_);
++    }
++
++    void
++    end() {
++      encoder.updateFence(queue.fence_);
++      encoder.endEncoding();
++    }
++
++    bool
++    ask(RaySegment *const *segments, uint32_t n, RayAnswer *answers) {
++      auto kernel = queue.device_->GetHelperKernel("dxmt_ray_ask");
++      if (!kernel || !queue.HaveRayAnswers()) {
++        ERR("DispatchRays: no way to ask for the shader");
++        return false;
++      }
++      RayAsk asks[kMostRayAsks];
++      for (uint32_t i = 0; i < n; ++i)
++        asks[i] = segments[i]->ask;
++      memset(queue.ray_answers_mapped_, 0, sizeof(RayAnswer) * n);
++      wmtcmd_compute_setpso pso{};
++      wmtcmd_compute_setbytes bytes{};
++      wmtcmd_compute_setbuffer buffer{};
++      wmtcmd_compute_dispatch dispatch{};
++      pso.type = WMTComputeCommandSetPSO;
++      pso.pso = kernel;
++      pso.threadgroup_size = {1, 1, 1};
++      pso.next.set(&bytes);
++      bytes.type = WMTComputeCommandSetBytes;
++      bytes.bytes.set(asks);
++      bytes.length = sizeof(RayAsk) * n;
++      bytes.index = 0;
++      bytes.next.set(&buffer);
++      buffer.type = WMTComputeCommandSetBuffer;
++      buffer.buffer = queue.ray_answers_;
++      buffer.index = 1;
++      buffer.next.set(&dispatch);
++      dispatch.type = WMTComputeCommandDispatch;
++      dispatch.size = {n, 1, 1};
++      dispatch.next.set(nullptr);
++      encoder.encodeCommands(reinterpret_cast<wmtcmd_compute_nop *>(&pso));
++      end();
++      if (visibility_buffer)
++        scope.inflight->visibility_buffers.push_back(visibility_buffer);
++      WMT::Reference<WMT::CommandBuffer> handed = scope.inflight->cmdbuf;
++      scope.Turn();
++      handed.waitUntilCompleted();
++      std::atomic_thread_fence(std::memory_order_acquire);
++      memcpy(answers, queue.ray_answers_mapped_, sizeof(RayAnswer) * n);
++      begin();
++      return true;
++    }
++
++    bool
++    kernel(RaySegment &segment, uint32_t shader, RayKernel &kernel) {
++      auto found = segment.variant->each.find(shader);
++      if (found == segment.variant->each.end()) {
++        static std::atomic<uint32_t> times = 0;
++        if (uint32_t t = ++times; !(t & (t - 1)))
++          WARN("DispatchRays with a record that names none of the object's ray generation shaders: 0x", std::hex, shader,
++               std::dec, " (", t, " so far)");
++        return true;
++      }
++      auto &kernels = queue.device_->GetRayKernels();
++      if (!kernels.build(found->second)) {
++        ERR("DispatchRays: no kernel for ray generation shader 0x", std::hex, shader, std::dec);
++        return false;
++      }
++      kernels.launched(*found->second);
++      kernel = found->second;
++      return true;
++    }
++
++    void
++    launch(RaySegment &segment, RayKernel &kernel) {
++      auto *pipeline = static_cast<MTLD3D12ComputePipelineState *>(kernel->pipeline.ptr());
++      wmtcmd_compute_setpso pso{};
++      pso.type = WMTComputeCommandSetPSO;
++      pso.pso = pipeline->pso;
++      pso.threadgroup_size = pipeline->threadgroup_size;
++      pso.next.set(segment.launch.next.ptr);
++      encoder.encodeCommands(reinterpret_cast<wmtcmd_compute_nop *>(&pso));
++    }
++
++    void
++    rest(RaySegment &segment) {
++      if (segment.rest.next.ptr)
++        encoder.encodeCommands(&segment.rest);
++    }
++  };
++
++  void
++  EncodeRays(CommittingScope &scope, ComputeEncoderData &data, WMT::Reference<WMT::Buffer> &visibility_buffer) {
++    RayOps ops{*this, scope, visibility_buffer};
++    ops.begin();
++    ops.encoder.encodeCommands(&data.cmd_head);
++    if (!EncodeRayLaunches<RayKernel>(data.rays, ops))
++      RuxnKosmGiveUp("ray tracing work cannot be done");
++    ops.end();
++  }
+diff --git a/src/d3d12/d3d12_dxr.hpp b/src/d3d12/d3d12_dxr.hpp
+index 80a7759..f08212f 100644
+--- a/src/d3d12/d3d12_dxr.hpp
++++ b/src/d3d12/d3d12_dxr.hpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ #pragma once
+ #include "pvg_dxr.h"
++#include <map>
+ 
+ namespace dxmt {
+ 
+@@ -107,9 +108,20 @@ DXRPrebuild(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+ } // namespace dxmt
+ 
+ namespace dxmt {
++using RayKernel = DXRKernelUse<Com<ID3D12PipelineState>>;
++
++// The ray generation shaders of a state object that share a global root
++// signature. One alone has its kernel from the start. Of several each has its
++// own, made when it is first launched.
++struct RayVariant {
++  Com<MTLD3D12RootSignature, false> root;
++  RayKernel only;
++  std::map<uint32_t, RayKernel> each;
++};
++
+ class MTLD3D12StateObject : public ID3D12StateObject {
+ public:
+-  virtual ID3D12PipelineState *Pipeline(ID3D12RootSignature *root) = 0;
++  virtual RayVariant *Variant(ID3D12RootSignature *root) = 0;
+   virtual ID3D12RootSignature *ImplicitRoot() = 0;
+ };
+ bool BuildDXRKernel(MTLD3D12Device *, DXRKernel<Com<ID3D12PipelineState>> &);
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index cb04bff..92b7e9a 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -50,11 +50,7 @@ struct Description {
+ 
+ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12StateObjectProperties> {
+   Description desc;
+-  struct Variant {
+-    Com<MTLD3D12RootSignature, false> root;
+-    DXRKernelUse<Com<ID3D12PipelineState>> kernel;
+-  };
+-  std::vector<Variant> variants;
++  std::vector<RayVariant> variants;
+   Com<ID3D12RootSignature> implicit_root;
+   std::atomic<uint64_t> stack{0};
+   std::mutex lock;
+@@ -569,7 +565,7 @@ public:
+       while (index < variants.size() && !sameRoot(root, variants[index].root.ptr()))
+         ++index;
+       if (index == variants.size()) {
+-        variants.push_back({root, {}});
++        variants.push_back({root, {}, {}});
+         selected.emplace_back();
+       }
+       selected[index].push_back(e);
+@@ -580,29 +576,41 @@ public:
+     return variants.empty() ? E_INVALIDARG : S_OK;
+   }
+ 
+-  HRESULT compile(Variant &variant, std::vector<pvg_dxr_export> &exports) {
++  HRESULT compile(RayVariant &variant, std::vector<pvg_dxr_export> &exports) {
+     auto &kernels = device_->GetRayKernels();
+     DXRParts parts = desc.parts;
+     parts.shaders = std::move(exports);
+     const void *root;
+     auto size = variant.root->GetBlob(&root);
+-    variant.kernel = kernels.kernel(parts, 0, root, size);
+-    if (!variant.kernel) {
+-      ERR("CreateStateObject: an export is not a ray tracing shader of its library");
+-      return E_INVALIDARG;
++    std::vector<uint32_t> generators;
++    for (auto &e : parts.shaders) {
++      auto *facts = parts.facts(e);
++      if (!facts) {
++        ERR("CreateStateObject: an export is not a ray tracing shader of its library");
++        return E_INVALIDARG;
++      }
++      if (facts->stage == PVG_DXR_RAYGEN)
++        generators.push_back(e.selector);
++    }
++    if (generators.size() < 2) {
++      variant.only = kernels.kernel(parts, 0, root, size);
++      return variant.only && kernels.build(variant.only) ? S_OK : E_FAIL;
+     }
+-    return kernels.build(variant.kernel) ? S_OK : E_FAIL;
++    for (auto id : generators)
++      if (!(variant.each[id] = kernels.kernel(parts, id, root, size)))
++        return E_FAIL;
++    return S_OK;
+   }
+ 
+   ID3D12RootSignature *ImplicitRoot() override { return implicit_root.ptr(); }
+-  ID3D12PipelineState *Pipeline(ID3D12RootSignature *root) override {
++  RayVariant *Variant(ID3D12RootSignature *root) override {
+     if (variants.empty())
+       return nullptr;
+     if (!root || variants.size() == 1)
+-      return variants[0].kernel->pipeline.ptr();
++      return &variants[0];
+     for (auto &v : variants)
+       if (sameRoot(v.root.ptr(), static_cast<MTLD3D12RootSignature *>(root)))
+-        return v.kernel->pipeline.ptr();
++        return &v;
+     return nullptr;
+   }
+ 

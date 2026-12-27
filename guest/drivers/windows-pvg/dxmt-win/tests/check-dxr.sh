@@ -24,6 +24,8 @@ done
 "$cc" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
     "$tests/../../ruxnwddm/tests/fl12_2_caps_test.c" -o "$out/caps"
 "$out/caps"
+dxmt=$root/build/dxmt-win/src
+python3 "$tests/ray-launch.py" "$root/.tools" "$out/launch" $([ -d "$dxmt" ] && echo "$dxmt")
 sh "$tests/rayquery/check.sh" "$root" "$out/query"
 
 if [ "${RUN_GPU:-0}" = 1 ]; then

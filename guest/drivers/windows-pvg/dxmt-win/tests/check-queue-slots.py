@@ -26,8 +26,8 @@ def cut(text, start, end):
 (out / 'queue-thread.inc').write_text(
     cut(queue_cpp, '  void\n  CommandBufferWaitingThread()', '  struct CommittingScope {')
 )
-(out / 'queue-scope.inc').write_text(
-    cut(queue_cpp, '  struct CommittingScope {', '\npublic:')
+(out / 'ray-queue.inc').write_text(
+    cut(queue_cpp, '  struct CommittingScope {', '#include "d3d12_command_queue_rays.inc"')
 )
 
 cxx = os.environ.get('HOST_CXX', '/usr/bin/clang++')

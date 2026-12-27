@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 // A queue has 32 places for command buffers under way, and a thread that clears
-// them in order. Several threads hand over work at once here. No place may be
-// taken before it is clear. DXMT's own code, cut out by check-queue-slots.py,
-// which builds it with ASan+UBSan and the thread sanitizer.
+// them in order. Several threads hand over work at once here, one of them many
+// command buffers in one call, as ray tracing does. No place may be taken before
+// it is clear. DXMT's own code, cut out by ray-launch.py, which also builds it
+// with the thread sanitizer.
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -87,10 +89,16 @@ inline Object MakeAutoreleasePool() { return {}; }
 
 namespace dxmt {
 using mutex = std::mutex;
+using shared_mutex = std::shared_mutex;
+struct MTLD3D12Device {
+  shared_mutex hand_over;
+  shared_mutex &GetHandOverMutex() { return hand_over; }
+};
 constexpr auto kCommandQueueSize = 32u;
 
 class MTLD3D12CommandQueueImpl {
 public:
+  MTLD3D12Device device, *device_ = &device;
   WMT::CommandQueue queue_;
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1, inflight_cmdbuf_count_ = 0, inflight_cmdbuf_stop_ = 0;
   struct InflightCommandBuffer {
@@ -102,7 +110,7 @@ public:
   dxmt::mutex mutex_commit_;
 
 #include "queue-thread.inc"
-#include "queue-scope.inc"
+#include "ray-queue.inc"
 
   std::thread waiting{[this] { CommandBufferWaitingThread(); }};
   ~MTLD3D12CommandQueueImpl() {
@@ -116,20 +124,26 @@ public:
 
 int
 main() {
-  constexpr unsigned kThreads = 5, kCalls = 2000;
-  uint64_t handed = 0, expected = kThreads * kCalls;
+  constexpr unsigned kThreads = 5, kCalls = 1500;
+  uint64_t handed = 0, expected = 0;
   {
     dxmt::MTLD3D12CommandQueueImpl queue;
     std::vector<std::thread> threads;
     for (unsigned t = 0; t < kThreads; ++t)
-      threads.emplace_back([&queue] {
-        for (unsigned i = 0; i < kCalls; ++i)
+      threads.emplace_back([&queue, t] {
+        for (unsigned i = 0; i < kCalls; ++i) {
           auto scope = queue.StartCommitting();
+          for (unsigned k = t ? 0 : i % 5; k; --k)
+            scope.Turn();
+        }
       });
     for (auto &t : threads)
       t.join();
     handed = queue.inflight_cmdbuf_seq_ - 1;
   }
+  for (unsigned i = 0; i < kCalls; ++i)
+    expected += i % 5;
+  expected += kThreads * kCalls;
   CHECK(handed == expected);
   CHECK(WMT::most <= dxmt::kCommandQueueSize);
   CHECK(WMT::most > dxmt::kCommandQueueSize / 2);
