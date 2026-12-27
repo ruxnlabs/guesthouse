@@ -228,8 +228,11 @@ void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
 	pvg_log("FAILED: unknown private slab %u", heap_id);
 }
 
+// Whether this thread is the one that makes a slab (wm_kosm_make_begin).
+enum making { NOBODY, MINE, FAILED };
+
 static bool take_private(uint64_t size, uint64_t align, uint32_t *heap_out, uint64_t *offset_out,
-			 uint64_t *alloc_len_out, bool *making)
+			 uint64_t *alloc_len_out, enum making *making)
 {
 	// Bound both alignments and all additions before rounding or scanning.
 	if (size > PRIV_SLAB_BYTES / 2 || (align != 256 && align != 65536))
@@ -256,11 +259,12 @@ again:
 			uint64_t total = 0, shift = 0, gpu = 0;
 			uint32_t hid = 0;
 
-			if (!*making) {
-				*making = true;
-				wm_kosm_make_begin(MAKE_PRIVATE_SLAB);
+			if (*making == NOBODY) {
+				*making = wm_kosm_make_begin(MAKE_PRIVATE_SLAB) ? MINE : FAILED;
 				goto again;
 			}
+			if (*making == FAILED)
+				return false;
 			if (!probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
 				return false;
 			// The lock was let go. Others may have taken what was
@@ -326,11 +330,11 @@ again:
 static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_out,
 				  uint64_t *offset_out, uint64_t *alloc_len_out)
 {
-	bool making = false;
+	enum making making = NOBODY;
 	bool ok = take_private(size, align, heap_out, offset_out, alloc_len_out, &making);
 
 	if (making)
-		wm_kosm_make_end(MAKE_PRIVATE_SLAB);
+		wm_kosm_make_end(MAKE_PRIVATE_SLAB, ok || making == FAILED);
 	return ok;
 }
 

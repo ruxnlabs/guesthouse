@@ -111,9 +111,10 @@ void wm_kosm_lock(void);	// that lock, with room in the ring
 unsigned wm_kosm_let_go(void);	// around a wait for the Mac: how often it was held
 void wm_kosm_take_again(unsigned held);
 // Around the making of something others may need at the same moment.
-enum wm_kosm_shared { MAKE_SLAB, MAKE_STREAM_SLAB, MAKE_HEAP_SLAB, MAKE_PRIVATE_SLAB, MAKE_KINDS };
-void wm_kosm_make_begin(enum wm_kosm_shared what);
-void wm_kosm_make_end(enum wm_kosm_shared what);
+enum wm_kosm_shared { MAKE_SLAB, MAKE_STREAM_SLAB, MAKE_HEAP_SLAB, MAKE_PRIVATE_SLAB, MAKE_HELPER,
+		      MAKE_TARGET, MAKE_KINDS };
+bool wm_kosm_make_begin(enum wm_kosm_shared what);
+void wm_kosm_make_end(enum wm_kosm_shared what, bool made);
 bool wm_kosm_ring_spare(void);
 bool wm_kosm_try_open(void);
 uint64_t wm_kosm_working_set(void);
@@ -199,6 +200,7 @@ bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
 				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out);
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit);
 
+uint32_t wm_kosm_slab_bytes(void);
 bool wm_kosm_shared_alloc(uint64_t size, uint64_t align, bool gpu64k,
 			  struct wm_kosm_slab **slab_out, uint32_t *region_out,
 			  uint32_t *offset_out, uint32_t *alloc_size_out,

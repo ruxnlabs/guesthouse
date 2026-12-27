@@ -13,9 +13,9 @@
 #define MOST_IDS (1u << 20)
 #define WORK 65536u
 
-_Atomic unsigned stand_in_scale = 40, mac_build_ms, mac_map_ms, mac_faults, mac_commits, mac_pipelines, mac_libraries, mac_regions, mac_ring_waits, mac_heaps, mac_textures, mac_destroyed, log_failed;
+_Atomic unsigned stand_in_scale = 40, mac_build_ms, mac_map_ms, mac_faults, mac_commits, mac_pipelines, mac_libraries, mac_regions, mac_ring_waits, mac_heaps, mac_textures, mac_destroyed, mac_region_asks, log_failed;
 _Atomic uint64_t mac_blocked;
-_Atomic bool mac_hangs;
+_Atomic bool mac_hangs, mac_gpu_hangs, mac_forgets;
 
 CRITICAL_SECTION lock;
 
@@ -145,6 +145,7 @@ static void decode(const uint32_t *rec, uint64_t from)
 	case KOSM_OP_CREATE_TEXTURE: {
 		const struct kosm_create_texture *t = (const void *)rec;
 		made(t->id);
+		mac_textures++;
 		if (!(t->flags & KOSM_TEXTURE_HEAP) && t->memory.region < REGIONS)
 			texture_over(t->id, t->memory.region);
 		answer(t->id, t->serial, t->id + 7ull);
@@ -279,6 +280,8 @@ static void finish(const struct work *w)
 {
 	const uint8_t *p;
 
+	if (mac_gpu_hangs && w->op != KOSM_OP_CREATE_LIBRARY)
+		return;
 	switch (w->op) {
 	case KOSM_OP_CREATE_LIBRARY:
 		p = bytes_of(w, w->size);
@@ -311,7 +314,7 @@ static bool pass(void)
 		for (unsigned i = 1; i < REGIONS; i++) {
 			struct kosm_region_slot *s = (struct kosm_region_slot *)(block + hdr->regions_offset) + i;
 
-			if (!regions[i].asked)
+			if (!regions[i].asked || mac_forgets)
 				continue;
 			// Beside the ring, which then rests, as this program's records may name it.
 			if (regions[i].size >= 8u << 20 && !regions[i].mapped)
@@ -321,7 +324,7 @@ static bool pass(void)
 				continue;
 			}
 			regions[i].asked = false;
-			s->gpu_base = ((uint64_t)MOST_IDS + i) << 32;
+			s->gpu_base = (((uint64_t)MOST_IDS + i) << 32) + 16384;	// no better aligned than a page
 			s->status = 0;
 			__atomic_store_n(&s->serial, regions[i].serial, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&hdr->values_seq, 1, __ATOMIC_ACQ_REL);
@@ -366,9 +369,25 @@ static bool pass(void)
 	return busy;
 }
 
+// What wakes the real one: something to read, or work that is done.
+static bool woken(void)
+{
+	bool asked = false;
+
+	pthread_mutex_lock(&region_lock);
+	for (unsigned i = 1; i < REGIONS && !mac_forgets; i++)
+		asked |= regions[i].asked;
+	pthread_mutex_unlock(&region_lock);
+	return asked || __atomic_load_n(&hdr->ring_head, __ATOMIC_ACQUIRE) != hdr->ring_tail ||
+	       (work_count && work[work_first].ready <= GetTickCount64());
+}
+
 static void *helper(void *unused)
 {
 	while (!mac_hangs) {
+		// As the real one: asleep only while it sleeps, not while it works on.
+		if (woken())
+			__atomic_store_n(&page->helper_sleeping, 0, __ATOMIC_RELEASE);
 		bool busy = pass();
 
 		__atomic_store_n(&page->helper_sleeping, !busy, __ATOMIC_RELEASE);
@@ -434,6 +453,7 @@ bool pvg_kmt_kosm_escape(unsigned command, void *buf, unsigned size, LONG *statu
 			regions[i].mapped = 0;
 			regions[i].live = regions[i].asked = true;
 			mac_regions++;
+			mac_region_asks++;
 			r->serial = ++regions[i].serial;
 			r->region = i;
 			r->user_va = (uintptr_t)regions[i].va;

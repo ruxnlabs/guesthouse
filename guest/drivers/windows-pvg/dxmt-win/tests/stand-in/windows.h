@@ -64,6 +64,10 @@ static inline void LeaveCriticalSection(CRITICAL_SECTION *c)
 	pthread_mutex_unlock(&c->m);
 }
 
+extern _Atomic unsigned stand_in_scale;
+// This much longer lasts a short look, for a slow test. Defined here, so that
+// another stand-in for the Mac need not know of it.
+__attribute__((weak)) _Atomic unsigned stand_in_patience = 1;
 typedef pthread_rwlock_t SRWLOCK;
 #define SRWLOCK_INIT PTHREAD_RWLOCK_INITIALIZER
 #define AcquireSRWLockExclusive(l) ((void)pthread_rwlock_wrlock(l))
@@ -72,7 +76,6 @@ typedef pthread_rwlock_t SRWLOCK;
 #define AcquireSRWLockShared(l) ((void)pthread_rwlock_rdlock(l))
 #define ReleaseSRWLockShared(l) ((void)pthread_rwlock_unlock(l))
 
-extern _Atomic unsigned stand_in_scale;
 uint64_t GetTickCount64(void);
 void Sleep(DWORD ms);
 BOOL SetEvent(HANDLE h);
@@ -92,7 +95,7 @@ static inline BOOL QueryPerformanceCounter(LARGE_INTEGER *v)
 	struct timespec t;
 
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	v->QuadPart = t.tv_sec * 1000000000ll + t.tv_nsec;
+	v->QuadPart = (t.tv_sec * 1000000000ll + t.tv_nsec) / stand_in_patience;
 	return TRUE;
 }
 static inline BOOL QueryPerformanceFrequency(LARGE_INTEGER *v) { v->QuadPart = 1000000000; return TRUE; }

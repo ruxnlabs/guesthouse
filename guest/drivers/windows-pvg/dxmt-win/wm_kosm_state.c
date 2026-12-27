@@ -366,8 +366,9 @@ obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name)
 		objects[h].u.kosm.subkind = WK_FUNCTION;
 		if (i < HELPER_COUNT) {
 			if (!helper_cache[i].fn_id) {
-				wm_kosm_make_begin(MAKE_HELPER);
-				if (!helper_cache[i].fn_id) {
+				bool mine = wm_kosm_make_begin(MAKE_HELPER);
+
+				if (!helper_cache[i].fn_id && mine) {
 					uint32_t lid = helper_cache[i].lib_id, fid = 0;
 
 					if (lid || send_create_library(helper_bytes[i], (uint32_t)helper_sizes[i], &lid)) {
@@ -376,7 +377,7 @@ obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name)
 							helper_cache[i].fn_id = fid;
 					}
 				}
-				wm_kosm_make_end(MAKE_HELPER);
+				wm_kosm_make_end(MAKE_HELPER, helper_cache[i].fn_id || !mine);
 			}
 			if (helper_cache[i].fn_id) {
 				objects[h].u.kosm.id = helper_cache[i].fn_id;

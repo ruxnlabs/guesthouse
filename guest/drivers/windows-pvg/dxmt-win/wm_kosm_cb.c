@@ -291,32 +291,31 @@ static uint32_t encode_clear_channel(double v, uint32_t fmt)
 	return out;
 }
 
-static obj_handle_t get_no_attach_target(uint32_t w, uint32_t h)
+static obj_handle_t find_no_attach_target(uint32_t w, uint32_t h)
 {
-	struct WMTTextureInfo info;
-	obj_handle_t t;
-
 	for (unsigned i = 0; i < no_attach_count; i++)
 		if (no_attach[i].width == w && no_attach[i].height == h)
 			return no_attach[i].tex;
-	memset(&info, 0, sizeof(info));
-	info.type = WMTTextureType2D;
-	info.pixel_format = WMTPixelFormatR8Unorm;
-	info.width = w;
-	info.height = h;
-	info.depth = 1;
-	info.mipmap_level_count = 1;
-	info.sample_count = 1;
-	info.array_length = 1;
-	info.usage = WMTTextureUsageRenderTarget;
-	info.options = WMTResourceStorageModePrivate;
-	t = wm_kosm_new_texture(&info);
-	if (t && no_attach_count < MAX_NO_ATTACH_TARGETS) {
-		no_attach[no_attach_count].width = w;
-		no_attach[no_attach_count].height = h;
-		no_attach[no_attach_count].tex = t;
-		no_attach_count++;
-	}
+	return 0;
+}
+
+static obj_handle_t get_no_attach_target(uint32_t w, uint32_t h)
+{
+	struct WMTTextureInfo info = {
+		.type = WMTTextureType2D, .pixel_format = WMTPixelFormatR8Unorm, .width = w, .height = h, .depth = 1,
+		.mipmap_level_count = 1, .sample_count = 1, .array_length = 1,
+		.usage = WMTTextureUsageRenderTarget, .options = WMTResourceStorageModePrivate,
+	};
+	obj_handle_t t = find_no_attach_target(w, h);
+
+	if (t)
+		return t;
+	bool mine = wm_kosm_make_begin(MAKE_TARGET);
+
+	t = find_no_attach_target(w, h);
+	if (!t && mine && (t = wm_kosm_new_texture(&info)) && no_attach_count < MAX_NO_ATTACH_TARGETS)
+		no_attach[no_attach_count++] = (struct no_attach_cache){ .width = w, .height = h, .tex = t };
+	wm_kosm_make_end(MAKE_TARGET, t || !mine);
 	return t;
 }
 
