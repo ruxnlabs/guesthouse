@@ -210,6 +210,7 @@ void wm_kosm_inline_retire(struct wm_kosm_slab *slab, uint32_t offset, uint32_t 
 			   uint64_t after_commit);
 
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out);
+void wm_kosm_stage_written(bool written);
 void wm_kosm_destroy_id_now(uint32_t id);
 void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit);
 void wm_kosm_reap(void);

@@ -262,7 +262,10 @@ static bool send_create_library(const void *bytes, uint32_t size, uint32_t *id_o
 	r.size = size;
 	r.hash_lo = (uint32_t)hash;
 	r.hash_hi = (uint32_t)(hash >> 32);
-	if (!wm_kosm_ring_write(&r, sizeof(r))) {
+	bool written = wm_kosm_ring_write(&r, sizeof(r));
+
+	wm_kosm_stage_written(written);
+	if (!written) {
 		wm_kosm_free_id(id);
 		return false;
 	}

@@ -8,6 +8,7 @@
 #include "wm_kosm_sync.h"
 #include "wm_kosm_timeout.h"
 #include "wm_kosm_stall.h"
+#include "wm_kosm_stage.h"
 #include "ruxnwddm_escape.h"
 #include "wm_kosm_open.h"
 
@@ -28,7 +29,6 @@
 #define HEAP_IDLE_MS		3000u
 #define MOST_SLABS		256u
 #define MOST_FREE_BLOCKS	1024u
-#define MOST_STAGE_RECS		1024u
 #define MOST_RETIRE		4096u
 #define RING_LOOK_MS		10u
 
@@ -65,11 +65,6 @@ struct retire_item {
 	struct wm_kosm_slab *slab;
 	uint32_t offset;
 	uint32_t length;
-};
-
-struct stage_entry {
-	uint32_t end_off;
-	uint64_t ring_pos;
 };
 
 // Whether this process has its context: set once, by wm_kosm_try_open.
@@ -117,9 +112,7 @@ static uint64_t retire_earliest = UINT64_MAX;
 
 static uint32_t stage_region_id, stage_region_serial;
 static uint8_t *stage_va;
-static uint32_t stage_head, stage_tail;
-static struct stage_entry stage_q[MOST_STAGE_RECS];
-static unsigned stage_q_head, stage_q_count;
+static struct wm_stage stage = { .size = STAGE_BYTES };
 
 static ULONG64 align_up_u64(ULONG64 v, ULONG64 a)
 {
@@ -737,53 +730,29 @@ static bool wait_stage_consumed(uint64_t ring_pos)
 	return true;
 }
 
+// Bytes for the record the caller writes next. wm_kosm_stage_written follows.
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out)
 {
-	uint32_t need = (uint32_t)align_up_u64(size, 64);
-
-	if (!stage_region_id || need > STAGE_BYTES / 2)
+	if (!stage_region_id)
 		return false;
-	while (stage_q_count) {
-		struct stage_entry *e = &stage_q[stage_q_head];
+	for (;;) {
+		uint64_t until = 0;
+		enum wm_stage_answer a = wm_stage_put(&stage, size, __atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE),
+						      offset_out, &until);
 
-		if (__atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE) < e->ring_pos)
+		if (a == WM_STAGE_PUT)
 			break;
-		stage_tail = e->end_off % STAGE_BYTES;
-		stage_q_head = (stage_q_head + 1) % MOST_STAGE_RECS;
-		stage_q_count--;
-	}
-	if (stage_head + need > STAGE_BYTES) {
-		while (stage_q_count && stage_tail > stage_head) {
-			struct stage_entry *e = &stage_q[stage_q_head];
-
-			if (!wait_stage_consumed(e->ring_pos))
-				return false;
-			stage_tail = e->end_off % STAGE_BYTES;
-			stage_q_head = (stage_q_head + 1) % MOST_STAGE_RECS;
-			stage_q_count--;
-		}
-		stage_head = 0;
-	}
-	while (stage_q_count == MOST_STAGE_RECS ||
-	       (stage_q_count && stage_tail >= stage_head && stage_head + need > stage_tail)) {
-		struct stage_entry *e = &stage_q[stage_q_head];
-
-		if (!wait_stage_consumed(e->ring_pos))
+		if (a == WM_STAGE_NEVER || !wait_stage_consumed(until))
 			return false;
-		stage_tail = e->end_off % STAGE_BYTES;
-		stage_q_head = (stage_q_head + 1) % MOST_STAGE_RECS;
-		stage_q_count--;
 	}
-	memcpy(stage_va + stage_head, bytes, size);
+	memcpy(stage_va + *offset_out, bytes, size);
 	*region_out = stage_region_id;
-	*offset_out = stage_head;
-	unsigned idx = (stage_q_head + stage_q_count) % MOST_STAGE_RECS;
-
-	stage_q[idx].end_off = stage_head + need;
-	stage_q[idx].ring_pos = ring_head + 64; // past upcoming ring record
-	stage_q_count++;
-	stage_head += need;
 	return true;
+}
+
+void wm_kosm_stage_written(bool written)
+{
+	wm_stage_written(&stage, written ? ring_head : 0);
 }
 
 static bool create_arg_table(uint32_t *id_out)
