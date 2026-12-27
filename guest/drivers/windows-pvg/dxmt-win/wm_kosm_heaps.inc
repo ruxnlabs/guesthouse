@@ -182,7 +182,7 @@ static void reap_priv_retires(void)
 			r->pending_work = wm_kosm_has_uncommitted_work();
 			priv_pending_work |= r->pending_work;
 		}
-		if (r->pending_work || r->after_commit > done) {
+		if (r->pending_work || r->after_commit > done || (r->buf_id && !wm_kosm_ring_spare())) {
 			if (r->after_commit < priv_earliest)
 				priv_earliest = r->after_commit;
 			i++;
@@ -236,6 +236,7 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 		return false;
 	uint64_t need = align_up(size ? size : 256, 256);
 
+again:
 	reap_priv_retires();
 	if (!priv_reserve_retire()) {
 		// The object lock also serializes submission. Only wait briefly
@@ -255,9 +256,17 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 			uint64_t total = 0, shift = 0, gpu = 0;
 			uint32_t hid = 0;
 
-			if (!priv_reserve_free(s) ||
-			    !probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
+			if (!probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
 				return false;
+			// The lock was let go. Others may have taken this place
+			// and what was reserved: put the slab in the first free
+			// one and begin again.
+			for (s = priv_slabs; s < priv_slabs + MOST_PRIV_SLABS && s->used; s++)
+				;
+			if (s == priv_slabs + MOST_PRIV_SLABS || !priv_reserve_free(s)) {
+				wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+				return false;
+			}
 			s->used = true;
 			s->heap_id = hid;
 			s->size = total - shift;
@@ -265,6 +274,7 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 			s->base_gpu = gpu;
 			s->free_count = 1;
 			s->free[0] = (struct priv_block){ 0, s->size };
+			goto again;
 		}
 		for (unsigned bi = 0; bi < s->free_count; bi++) {
 			uint64_t bo = s->free[bi].offset;

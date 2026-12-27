@@ -29,7 +29,6 @@
 #define HEAP_IDLE_MS		3000u
 #define MOST_SLABS		256u
 #define MOST_FREE_BLOCKS	1024u
-#define MOST_RETIRE		4096u
 #define RING_LOOK_MS		10u
 
 struct slab_block {
@@ -104,10 +103,10 @@ uint32_t wm_kosm_timeout_ms(void)
 static uint32_t next_event_slot;
 
 static struct wm_kosm_slab slabs[MOST_SLABS];
-static struct retire_item retires[MOST_RETIRE];
+static struct retire_item *retires;
 static unsigned heap_slabs;
 static uint64_t next_heap_check;
-static unsigned retire_count;
+static unsigned retire_count, retire_cap;
 static uint64_t retire_earliest = UINT64_MAX;
 
 static uint32_t stage_region_id, stage_region_serial;
@@ -398,6 +397,60 @@ static bool ring_has(uint32_t bytes)
 	return ring_size - (ring_head - cached_tail) >= bytes;
 }
 
+// What an operation may write without having to wait for room with the lock
+// held, and what clearing up behind finished work leaves it of that.
+static bool ring_has_most(void) { return !ring_usable() || ring_has(ring_size / 4); }
+bool wm_kosm_ring_spare(void) { return !ring_usable() || ring_has(ring_size / 8); }
+
+// winemetal's one lock is let go while a thread sleeps for the Mac. That can
+// take as long as a pipeline build, minutes, and the other threads have work of
+// their own. Whoever calls something that waits must bear that others make,
+// free and commit meanwhile. Only the opening of the context keeps the lock:
+// there is nothing the others could do before.
+unsigned wm_kosm_let_go(void)
+{
+	unsigned held = connected ? (unsigned)lock.RecursionCount : 0;
+
+	for (unsigned i = 0; i < held; i++)
+		LeaveCriticalSection(&lock);
+	return held;
+}
+
+static void ring_make_room(void)
+{
+	while (!ring_has_most()) {
+		uint64_t until = ring_head - (ring_size - ring_size / 4);
+
+		wm_kosm_publish();
+		unsigned held = wm_kosm_let_go();
+		bool go_on = !wm_kosm_gpu_lost() && sleep_for(KOSM_WAIT_CONSUMED, until, RING_LOOK_MS);
+
+		for (unsigned i = 0; i < held; i++)
+			EnterCriticalSection(&lock);
+		if (!go_on)
+			break;
+	}
+}
+
+void wm_kosm_take_again(unsigned held)
+{
+	for (unsigned i = 0; i < held; i++)
+		EnterCriticalSection(&lock);
+	if (held)
+		ring_make_room();
+}
+
+// The lock for whatever writes to the ring. Room is made before anything is
+// begun: records that belong together, as a commit and its signals, are then
+// written without letting go in between.
+void wm_kosm_lock(void)
+{
+	EnterCriticalSection(&lock);
+	if (connected && lock.RecursionCount == 1)
+		ring_make_room();
+}
+
+// Only for one operation that writes more than wm_kosm_lock made room for.
 static bool ring_wait_room(uint32_t need)
 {
 	if (need > ring_size)
@@ -448,25 +501,10 @@ bool wm_kosm_ring_write(const void *rec, uint32_t bytes)
 	return true;
 }
 
-bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_t *status_out)
+static bool wait_answer(const struct kosm_value_slot *slot, uint32_t id, uint32_t serial, uint64_t asked)
 {
-	const struct kosm_value_slot *slot;
-	const uint64_t asked = ring_head;	// the request is before this
 	struct wm_reply reply = {0};
 
-	if (!hdr || id >= values_count)
-		return false;
-	slot = &values[id];
-	if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-		goto done;
-	wm_kosm_publish();
-	for (unsigned i = 0; i < 400; i++) {
-		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-			goto done;
-		if (!ring_usable())
-			return false;
-		YieldProcessor();
-	}
 	while (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) != serial) {
 		uint64_t seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
 		bool read = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE) >= asked;
@@ -484,7 +522,35 @@ bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_
 		if (!sleep_for(KOSM_WAIT_VALUE, seq, 1000))
 			return false;
 	}
-done:
+	return true;
+}
+
+// The Mac's answer to the record written last. Lets the lock go while it sleeps.
+bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_t *status_out)
+{
+	const struct kosm_value_slot *slot;
+	bool here = false;
+
+	if (!hdr || id >= values_count)
+		return false;
+	slot = &values[id];
+	wm_kosm_publish();
+	for (unsigned i = 0; i < 400 && !here; i++) {
+		here = __atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial;
+		if (!here && !ring_usable())
+			return false;
+		if (!here)
+			YieldProcessor();
+	}
+	if (!here) {
+		uint64_t asked = ring_head;
+		unsigned held = wm_kosm_let_go();
+
+		here = wait_answer(slot, id, serial, asked);
+		wm_kosm_take_again(held);
+		if (!here)
+			return false;
+	}
 	if (val_out)
 		*val_out = slot->value;
 	if (status_out)
@@ -574,11 +640,10 @@ static bool wait_region_ready(uint32_t reg_id, uint32_t serial,
 	if (!hdr || !reg_id || reg_id >= hdr->regions_count)
 		return false;
 	slot = (const struct kosm_region_slot *)((const uint8_t *)hdr + hdr->regions_offset) + reg_id;
-	if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-		goto done;
+	*slot_out = slot;
 	for (unsigned i = 0; i < 400; i++) {
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
-			goto done;
+			return true;
 		if (!ring_usable())
 			return false;
 		YieldProcessor();
@@ -601,9 +666,37 @@ static bool wait_region_ready(uint32_t reg_id, uint32_t serial,
 		if (!sleep_for(KOSM_WAIT_VALUE, seq, 1000))
 			return false;
 	}
-done:
-	*slot_out = slot;
 	return true;
+}
+
+// Asks the kernel for a region and waits for the Mac to have it, with the lock
+// let go for the wait. The region is given back when that fails.
+static bool region_new(struct ruxnwddm_escape_kosm_region *reg, const char *what, uint64_t *gpu_base)
+{
+	const struct kosm_region_slot *slot = NULL;
+	struct ruxnwddm_escape_kosm_region_free rf;
+	LONG st = 0;
+
+	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION, reg, sizeof(*reg), &st)) {
+		pvg_log("FAILED: kosm region %s (%llu bytes, handle=%lu token=%016llx): status 0x%08lx", what,
+			(unsigned long long)reg->size, (unsigned long)reg->surface_handle,
+			(unsigned long long)reg->surface_token, (unsigned long)st);
+		return false;
+	}
+	unsigned held = wm_kosm_let_go();
+	bool ok = wait_region_ready(reg->region, reg->serial, &slot);
+
+	wm_kosm_take_again(held);
+	if (ok && slot->status == KOSM_ERR_NONE) {
+		*gpu_base = slot->gpu_base;
+		return true;
+	}
+	pvg_log("FAILED: kosm region %u (%s) host status %u", reg->region, what, ok ? slot->status : 999u);
+	memset(&rf, 0, sizeof(rf));
+	rf.region = reg->region;
+	rf.serial = reg->serial;
+	pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
+	return false;
 }
 
 bool wm_kosm_region_alloc_guest(uint64_t size, bool wc, bool streams,
@@ -611,37 +704,21 @@ bool wm_kosm_region_alloc_guest(uint64_t size, bool wc, bool streams,
 				uint64_t *gpu_base_out, void **va_out)
 {
 	struct ruxnwddm_escape_kosm_region reg;
-	const struct kosm_region_slot *slot = NULL;
-	LONG st = 0;
-	uint64_t aligned = align_up_u64(size ? size : KOSM_HOST_PAGE, KOSM_HOST_PAGE);
+	uint64_t gpu_base = 0;
 
 	memset(&reg, 0, sizeof(reg));
-	reg.size = aligned;
+	reg.size = align_up_u64(size ? size : KOSM_HOST_PAGE, KOSM_HOST_PAGE);
 	reg.kind = KOSM_REGION_GUEST;
 	reg.flags = (wc ? KOSM_REGION_WRITE_COMBINED : 0u) |
 		    (streams ? KOSM_REGION_STREAMS : 0u);
-	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION, &reg, sizeof(reg), &st)) {
-		pvg_log("FAILED: kosm region guest (%llu bytes): status 0x%08lx",
-			(unsigned long long)aligned, (unsigned long)st);
+	if (!region_new(&reg, "guest", &gpu_base))
 		return false;
-	}
-	if (!wait_region_ready(reg.region, reg.serial, &slot) || slot->status != KOSM_ERR_NONE) {
-		struct ruxnwddm_escape_kosm_region_free rf;
-
-		pvg_log("FAILED: kosm region %u host status %u",
-			reg.region, slot ? slot->status : 999u);
-		memset(&rf, 0, sizeof(rf));
-		rf.region = reg.region;
-		rf.serial = reg.serial;
-		pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
-		return false;
-	}
 	if (region_out)
 		*region_out = reg.region;
 	if (serial_out)
 		*serial_out = reg.serial;
 	if (gpu_base_out)
-		*gpu_base_out = slot->gpu_base;
+		*gpu_base_out = gpu_base;
 	if (va_out)
 		*va_out = (void *)(uintptr_t)reg.user_va;
 	return true;
@@ -653,39 +730,19 @@ static bool region_open_surface(bool imported, ULONG surface_handle, ULONG64 tok
 				uint32_t *h_out, uint32_t *pitch_out)
 {
 	struct ruxnwddm_escape_kosm_region reg;
-	const struct kosm_region_slot *slot = NULL;
-	LONG st = 0;
+	uint32_t rflags = 0, rhandle = 0;
+	uint64_t rtoken = 0, gpu_base = 0;
 
 	memset(&reg, 0, sizeof(reg));
 	reg.kind = KOSM_REGION_SURFACE;
 	reg.surface_format = pixel_format;
-	{
-		uint32_t rflags = 0, rhandle = 0;
-		uint64_t rtoken = 0;
-
-		wm_kosm_fill_surface_region_flags(imported, (uint32_t)surface_handle, (uint64_t)token,
-						  &rflags, &rhandle, &rtoken);
-		reg.flags = rflags;
-		reg.surface_handle = rhandle;
-		reg.surface_token = rtoken;
-	}
-	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION, &reg, sizeof(reg), &st)) {
-		pvg_log("FAILED: kosm surface %s (handle=%lu token=%016llx): status 0x%08lx",
-			imported ? "import" : "own", (unsigned long)surface_handle,
-			(unsigned long long)token, (unsigned long)st);
+	wm_kosm_fill_surface_region_flags(imported, (uint32_t)surface_handle, (uint64_t)token,
+					  &rflags, &rhandle, &rtoken);
+	reg.flags = rflags;
+	reg.surface_handle = rhandle;
+	reg.surface_token = rtoken;
+	if (!region_new(&reg, imported ? "surface import" : "surface own", &gpu_base))
 		return false;
-	}
-	if (!wait_region_ready(reg.region, reg.serial, &slot) || slot->status != KOSM_ERR_NONE) {
-		struct ruxnwddm_escape_kosm_region_free rf;
-
-		pvg_log("FAILED: kosm surface region %u host status %u",
-			reg.region, slot ? slot->status : 999u);
-		memset(&rf, 0, sizeof(rf));
-		rf.region = reg.region;
-		rf.serial = reg.serial;
-		pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
-		return false;
-	}
 	*region_out = reg.region;
 	*serial_out = reg.serial;
 	*w_out = reg.width;
@@ -720,17 +777,9 @@ void wm_kosm_destroy_id_now(uint32_t id)
 
 #include "wm_kosm_slabs.inc"
 
-// The bytes stay in use until then, also while the Mac builds a pipeline.
-static bool wait_stage_consumed(uint64_t ring_pos)
-{
-	wm_kosm_publish();
-	while (__atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE) < ring_pos)
-		if (wm_kosm_gpu_lost() || !sleep_for(KOSM_WAIT_CONSUMED, ring_pos, 1000))
-			return false;
-	return true;
-}
-
 // Bytes for the record the caller writes next. wm_kosm_stage_written follows.
+// Bytes in use stay so until the Mac has read them, which a pipeline build ahead
+// of them in the ring holds back: the lock is let go for that.
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out)
 {
 	if (!stage_region_id)
@@ -742,7 +791,14 @@ bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, 
 
 		if (a == WM_STAGE_PUT)
 			break;
-		if (a == WM_STAGE_NEVER || !wait_stage_consumed(until))
+		if (a == WM_STAGE_NEVER)
+			return false;
+		wm_kosm_publish();
+		unsigned held = wm_kosm_let_go();
+		bool go_on = !wm_kosm_gpu_lost() && sleep_for(KOSM_WAIT_CONSUMED, until, 1000);
+
+		wm_kosm_take_again(held);
+		if (!go_on)
 			return false;
 	}
 	memcpy(stage_va + *offset_out, bytes, size);

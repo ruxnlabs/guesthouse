@@ -2,18 +2,24 @@
 //
 // Included by wm_kosm.c for guest slab allocation and GPU retirement.
 
+// Never waits: nothing retires while the Mac builds a pipeline for the first
+// commit in flight, and programs free much while they load.
 static void queue_retire(const struct retire_item *it)
 {
-	if (retire_count == MOST_RETIRE) {
-		if (next_commit_no)
-			wm_kosm_wait_queue(next_commit_no, 10000);
-		wm_kosm_reap();
+	if (retire_count == retire_cap) {
+		unsigned cap = retire_cap ? 2 * retire_cap : 4096;
+		struct retire_item *more = realloc(retires, cap * sizeof(*more));
+
+		if (!more) {
+			pvg_log("FAILED: no memory to free later what the GPU still uses; it stays");
+			return;
+		}
+		retires = more;
+		retire_cap = cap;
 	}
-	if (retire_count < MOST_RETIRE) {
-		if (it->after_commit < retire_earliest)
-			retire_earliest = it->after_commit;
-		retires[retire_count++] = *it;
-	}
+	if (it->after_commit < retire_earliest)
+		retire_earliest = it->after_commit;
+	retires[retire_count++] = *it;
 }
 
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit)
@@ -41,7 +47,7 @@ void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit)
 
 	if (!id)
 		return;
-	if (wm_kosm_completed() >= after_commit && !uncommitted_work_cbs) {
+	if (wm_kosm_completed() >= after_commit && !wm_kosm_has_uncommitted_work() && wm_kosm_ring_spare()) {
 		uint32_t rec[2] = { KOSM_HDR(KOSM_OP_DESTROY, 2, 1), id };
 
 		wm_kosm_ring_write(rec, sizeof(rec));
@@ -167,9 +173,9 @@ void wm_kosm_reap(void)
 		// the retirement to the last submission seen at that point.
 		if (retires[i].pending_heap) {
 			after = retires[i].after_commit = wm_kosm_destroy_commit_no();
-			retires[i].pending_heap = uncommitted_work_cbs != 0;
+			retires[i].pending_heap = wm_kosm_has_uncommitted_work();
 		}
-		if (after > done) {
+		if (after > done || (retires[i].kind == RETIRE_ID && !wm_kosm_ring_spare())) {
 			if (after < retire_earliest)
 				retire_earliest = after;
 			if (keep != i)
@@ -201,17 +207,29 @@ void wm_kosm_reap(void)
 static struct wm_kosm_slab *new_slab(uint32_t bytes, bool streams)
 {
 	unsigned idx;
+	uint32_t region = 0, serial = 0;
+	uint64_t gpu = 0;
+	void *va = NULL;
 	struct wm_kosm_slab *s;
 
 	for (idx = 0; idx < MOST_SLABS && slabs[idx].used; idx++)
 		;
-	if (idx == MOST_SLABS)
+	if (idx == MOST_SLABS ||
+	    !wm_kosm_region_alloc_guest(bytes, false, streams, &region, &serial, &gpu, &va))
 		return NULL;
+	// The lock was let go: the place may be taken by now.
+	for (idx = 0; idx < MOST_SLABS && slabs[idx].used; idx++)
+		;
+	if (idx == MOST_SLABS) {
+		wm_kosm_region_free_deferred(region, serial, 0);
+		return NULL;
+	}
 	s = &slabs[idx];
 	memset(s, 0, sizeof(*s));
-	if (!wm_kosm_region_alloc_guest(bytes, false, streams, &s->region_id, &s->region_serial,
-					&s->gpu_base, (void **)&s->va))
-		return NULL;
+	s->region_id = region;
+	s->region_serial = serial;
+	s->gpu_base = gpu;
+	s->va = va;
 	s->used = true;
 	s->streams = streams;
 	s->size = bytes;
@@ -330,7 +348,7 @@ void wm_kosm_shared_free_deferred(struct wm_kosm_slab *slab, uint32_t offset, ui
 			maybe_free_empty_slab(slab, false);
 		return;
 	}
-	it.pending_heap = slab->size == HEAP_SLAB_BYTES && uncommitted_work_cbs != 0;
+	it.pending_heap = slab->size == HEAP_SLAB_BYTES && wm_kosm_has_uncommitted_work();
 	queue_retire(&it);
 }
 

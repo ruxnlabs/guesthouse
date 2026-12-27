@@ -108,7 +108,11 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 			wm_kosm_note_commit(cno);
 			wm_kosm_publish();
 			done_cno = cno;
+
+			unsigned held = wm_kosm_let_go();
+
 			done = wm_kosm_wait_commit(cno);
+			wm_kosm_take_again(held);
 		}
 		wm_kosm_stream_chunk_retire(sreg, soff, scap, done_cno);
 	}
@@ -799,15 +803,14 @@ obj_handle_t wm_kosm_new_shared_event(void)
 	return h;
 }
 
+// Without the lock, as the thread that completes the program's fences must
+// never wait for it: the caller holds the event, whose slot never changes.
 uint64_t wm_kosm_shared_event_value(obj_handle_t event)
 {
-	struct object *e = get(event, K_EVENT);
+	uint32_t slot;
+	uint64_t v;
 
-	if (!e || e->u.kosm.subkind != WK_EVENT)
-		return 0;
-	uint64_t v = wm_kosm_read_event(e->u.kosm.event_slot);
-
-	return v > e->u.kosm.event_value ? v : e->u.kosm.event_value;
+	return wm_kosm_shared_event_lookup(event, &slot, &v) ? v : 0;
 }
 
 void wm_kosm_shared_event_signal(obj_handle_t event, uint64_t value)
@@ -818,7 +821,7 @@ void wm_kosm_shared_event_signal(obj_handle_t event, uint64_t value)
 	if (!e || e->u.kosm.subkind != WK_EVENT)
 		return;
 	if (value > e->u.kosm.event_value)
-		e->u.kosm.event_value = value;
+		__atomic_store_n(&e->u.kosm.event_value, value, __ATOMIC_RELEASE);
 	memset(&r, 0, sizeof(r));
 	r.hdr = KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(struct kosm_event_set), 0);
 	r.event = e->u.kosm.id;
@@ -834,9 +837,10 @@ bool wm_kosm_shared_event_lookup(obj_handle_t event, uint32_t *slot_out, uint64_
 	if (!e || e->u.kosm.subkind != WK_EVENT)
 		return false;
 	uint64_t v = wm_kosm_read_event(e->u.kosm.event_slot);
+	uint64_t set = __atomic_load_n(&e->u.kosm.event_value, __ATOMIC_ACQUIRE);
 
-	if (e->u.kosm.event_value > v)
-		v = e->u.kosm.event_value;
+	if (set > v)
+		v = set;
 	*slot_out = e->u.kosm.event_slot;
 	if (val_out)
 		*val_out = v;
@@ -852,6 +856,7 @@ bool wm_kosm_shared_event_wait(obj_handle_t event, uint64_t value, uint64_t time
 	return wm_kosm_wait_event(e->u.kosm.event_slot, value, timeout_ms);
 }
 
+// Without the lock, as above.
 void wm_kosm_shared_event_bind_win32(obj_handle_t event, void *nt_event_handle, uint64_t at_value)
 {
 	struct object *e = get(event, K_EVENT);

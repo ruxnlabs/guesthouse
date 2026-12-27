@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+// The guest's kernel driver and the Mac's helper, as far as winemetal sees
+// them. It answers creates as soon as it reads them, builds pipelines in ring
+// order beside that, and runs a commit when all before it is done. What it is
+// told in a wrong order, or finds overwritten before it was done with it, is a
+// fault.
+#ifndef STAND_IN_MAC_H
+#define STAND_IN_MAC_H
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+extern _Atomic unsigned mac_build_ms;	// how long the next pipelines take
+extern _Atomic uint64_t mac_blocked;	// reads nothing until this time, as in a slow library
+extern _Atomic bool mac_hangs;		// for ever
+extern _Atomic unsigned mac_faults, mac_commits, mac_pipelines, mac_libraries;
+extern _Atomic unsigned log_failed;	// lines with FAILED
+void mac_start(void);
+void mac_check_quiet(void);	// everything written was read, and all of it was done
+#endif

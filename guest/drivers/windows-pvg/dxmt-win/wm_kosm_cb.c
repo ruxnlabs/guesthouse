@@ -69,7 +69,7 @@ static bool append_chunk(struct wm_kosm_cb *cb)
 	void *va = NULL;
 	bool got;
 
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	got = wm_kosm_stream_chunk_alloc(&reg, &off, &cap, &va);
 	LeaveCriticalSection(&lock);
 	if (!got) {
@@ -189,7 +189,7 @@ static bool alloc_cb_slab(struct wm_kosm_cb *cb, uint32_t length, uint32_t *reg_
 	void *va = NULL;
 	bool got;
 
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	got = wm_kosm_shared_alloc(len, 256, false, &slab, &reg, &off, &alloc_sz, &gpu, &va);
 	LeaveCriticalSection(&lock);
 	if (!got) {
@@ -448,14 +448,16 @@ static uint32_t render_stage_mask(void)
 
 static bool pass_barriers_disabled(void)
 {
-	static int off = -1;
+	static int known = -1;
+	int off = __atomic_load_n(&known, __ATOMIC_RELAXED);
 
 	if (off < 0) {
 		char v[4];
 
 		off = (GetEnvironmentVariableA("RUXN_KOSM_PASS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '0');
+		__atomic_store_n(&known, off, __ATOMIC_RELAXED);
 	}
-	return off != 0;
+	return off;
 }
 
 static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
@@ -579,7 +581,7 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 		uint32_t nh = info->render_target_height ? info->render_target_height : 1;
 		uint32_t ntid = 0;
 
-		EnterCriticalSection(&lock);
+		wm_kosm_lock();
 		{
 			obj_handle_t nt = get_no_attach_target(nw, nh);
 			if (nt)
@@ -823,7 +825,7 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 	if (cb->has_work && !cb->failed)
 		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_END, 0);
 
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	{
 		struct wm_kosm_wait_ctx_entry ctx_waits[WM_KOSM_MAX_PENDING_CTX_WAITS];
 		unsigned nw = wm_kosm_drain_wait_ctx(ctx_waits, WM_KOSM_MAX_PENDING_CTX_WAITS);
@@ -918,7 +920,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 
 	if (need) {
 		wm_kosm_wait_commit(cno);
-		wm_gaps_lock(2);
+		wm_gaps_lock();
 		wm_kosm_reap();
 		LeaveCriticalSection(&lock);
 	}

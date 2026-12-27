@@ -107,6 +107,10 @@ struct wm_kosm_cb;
 struct wm_kosm_enc;
 
 // Initialization and context helpers (under winemetal's global lock where noted).
+void wm_kosm_lock(void);	// that lock, with room in the ring
+unsigned wm_kosm_let_go(void);	// around a wait for the Mac: how often it was held
+void wm_kosm_take_again(unsigned held);
+bool wm_kosm_ring_spare(void);
 bool wm_kosm_try_open(void);
 uint64_t wm_kosm_working_set(void);
 uint64_t wm_kosm_allocated_bytes(void);

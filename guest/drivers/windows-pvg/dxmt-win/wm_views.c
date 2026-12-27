@@ -13,7 +13,7 @@ obj_handle_t MTLTexture_newTextureView(obj_handle_t texture, enum WMTPixelFormat
 	obj_handle_t h;
 
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_texture_view(texture, format, texture_type, level_start,
 				     level_count, slice_start, slice_count, swizzle,
 				     out_gpu_resource_id);
