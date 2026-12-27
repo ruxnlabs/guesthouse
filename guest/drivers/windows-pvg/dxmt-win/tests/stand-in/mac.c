@@ -43,7 +43,8 @@ void pvg_log(const char *format, ...)
 	}
 }
 void wm_umd_line(const char *line) { (void)line; }
-bool wm_process_ending(void) { return false; }
+_Atomic bool process_ends;
+bool wm_process_ending(void) { return process_ends; }
 bool wm_open_device(void) { return wm_kosm_try_open(); }
 void wm_trace_say(const char *kind, const char *what) { (void)kind, (void)what; }
 bool wm_tracing(void) { return false; }

@@ -177,11 +177,14 @@ static void open_log(HINSTANCE self)
 // go of first) releases what it holds.
 bool wm_process_ending(void)
 {
-	static BOOLEAN(NTAPI *shutting)(void);
+	static BOOLEAN(NTAPI *known)(void);
+	BOOLEAN(NTAPI *shutting)(void) = __atomic_load_n(&known, __ATOMIC_RELAXED);
 
-	if (!shutting)
+	if (!shutting) {
 		shutting = (BOOLEAN(NTAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
 									  "RtlDllShutdownInProgress");
+		__atomic_store_n(&known, shutting, __ATOMIC_RELAXED);
+	}
 	return shutting && shutting();
 }
 

@@ -918,8 +918,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 	LeaveCriticalSection(&cb->cb_lock);
 	NSObject_release(cmdbuf);
 
-	if (need) {
-		wm_kosm_wait_commit(cno);
+	if (need && wm_kosm_wait_commit(cno)) {
 		wm_gaps_lock();
 		wm_kosm_reap();
 		LeaveCriticalSection(&lock);

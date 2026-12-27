@@ -245,6 +245,9 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 {
 	UMD_DEVICE *dev = device_of(h);
 
+	// No other thread is left, and the kernel takes all back (umd12_queue_end).
+	if (umd_process_ending())
+		return;
 	if (dev->stats.id)
 		umd11_stats_log(dev, "end");
 	if (dev->inner)

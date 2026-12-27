@@ -626,11 +626,12 @@ bool wm_kosm_wait_queue(uint64_t commit_no, uint32_t timeout_ms)
 }
 
 // Until the commit is done, however long that takes. False: it never will be,
-// and what it writes must not be read or used again.
+// and what it writes must not be read or used again. Nobody does when the
+// process ends.
 bool wm_kosm_wait_commit(uint64_t commit_no)
 {
 	while (!wm_kosm_wait_queue(commit_no, 500)) {
-		if (wm_kosm_gpu_lost())
+		if (wm_kosm_gpu_lost() || wm_process_ending())
 			return false;
 		Sleep(1);
 	}

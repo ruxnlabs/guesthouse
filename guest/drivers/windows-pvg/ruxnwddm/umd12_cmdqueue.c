@@ -234,12 +234,18 @@ BOOL umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 // At a queue's destruction, before its kernel context goes. The runtime hears
 // of a loss first: what the program still has in that context must not be
 // signalled as done.
-void umd12_queue_end(UMD12_COMMAND_QUEUE *q)
+// FALSE: the process ends, and the queue must not be touched. The other threads
+// are gone, maybe with a lock held, so nobody is left to wait for its work. The
+// kernel takes back all of it.
+BOOL umd12_queue_end(UMD12_COMMAND_QUEUE *q)
 {
+	if (umd_process_ending())
+		return FALSE;
 	umd12_queue_drain(q);
 	umd12_q_write_release_all(q);
 	umd12_tell_removed(q->dev);
 	umd12_async_queue_stop(q);
+	return TRUE;
 }
 
 static BOOL traced_execute(UMD12_COMMAND_QUEUE *q, UINT count, const D3D12DDI_HCOMMANDLIST *lists,

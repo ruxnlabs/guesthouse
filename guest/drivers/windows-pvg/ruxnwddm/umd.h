@@ -226,6 +226,9 @@ BOOL umd_multisamples(DXGI_FORMAT format, UINT samples);
 // Whether this process is the desktop compositor (umd_framecap.c).
 BOOL umd_is_compositor(void);
 
+// umd12_inner.c
+BOOL umd_process_ending(void);
+
 // umd_util.c
 void *umd_alloc(SIZE_T bytes);
 void umd_free(void *p);

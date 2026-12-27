@@ -218,6 +218,7 @@ void umd12_tell_removed(UMD12_DEVICE *dev);
 #endif
 void umd12_q_write_release_all(UMD12_COMMAND_QUEUE *q);
 BOOL umd12_inner_gpu_lost(UMD12_DEVICE *dev);
+BOOL umd_process_ending(void);
 BOOL umd12_report_loss(UMD12_DEVICE *dev);
 void umd12_queue_loss_report(UMD12_DEVICE *dev);
 BOOL umd12_is_removed(UMD12_DEVICE *dev);

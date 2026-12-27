@@ -393,7 +393,7 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 // umd12_cmdqueue.c
 void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
 BOOL umd12_queue_drain(UMD12_COMMAND_QUEUE *q);
-void umd12_queue_end(UMD12_COMMAND_QUEUE *q);
+BOOL umd12_queue_end(UMD12_COMMAND_QUEUE *q);
 void umd12_cl_note_write(UMD12_COMMAND_LIST *cl, ULONG64 token);
 void umd12_cl_note_release(UMD12_COMMAND_LIST *cl, ULONG64 token);
 void umd12_cl_note_transition(UMD12_COMMAND_LIST *cl, const UMD12_RESOURCE *r,

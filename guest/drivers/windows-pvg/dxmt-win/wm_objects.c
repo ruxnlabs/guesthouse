@@ -237,6 +237,10 @@ void NSObject_release(obj_handle_t obj)
 		if (InterlockedCompareExchange(&objects[obj].references, ref - 1, ref) == ref)
 			return;
 	}
+	// The thread that held the lock may be gone. Windows ends a process that
+	// waits for it at once, before other DLLs have put their things in order.
+	if (wm_process_ending())
+		return;
 	// Not wm_kosm_lock: with little room in the ring what goes is told later.
 	EnterCriticalSection(&lock);
 	release_locked(obj);

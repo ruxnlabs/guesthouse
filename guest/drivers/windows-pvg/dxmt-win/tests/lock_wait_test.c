@@ -456,6 +456,35 @@ static void much_goes_and_comes(void)
 	mac_build_ms = 0;
 }
 
+// The process ends during a build: the other threads are gone, one of them
+// with the lock.
+static _Atomic bool taken;
+static void *gone_with_the_lock(void *unused)
+{
+	EnterCriticalSection(&lock);
+	taken = true;
+	for (;;)
+		sleep(10);
+	return unused;
+}
+
+static void process_that_ends(void)
+{
+	obj_handle_t b = new_buffer(1000, false), cb;
+
+	begin_build();
+	cb = commit(0);
+	pthread_detach(start(gone_with_the_lock, NULL));
+	while (!taken)
+		Sleep(10);
+	process_ends = true;
+	begin();
+	NSObject_release(b);
+	at_once("letting go of the last things");
+	MTLCommandBuffer_waitUntilCompleted(cb);
+	at_once("a wait for the GPU");
+}
+
 // Everything at once, against a Mac that is slow by turns.
 static uint32_t next(uint32_t *s) { return *s = *s * 1664525u + 1013904223u, *s >> 8; }
 
@@ -781,6 +810,7 @@ int main(int argc, char **argv)
 		{ "textures over bytes that go with them", textures_over_bytes },
 		{ "much goes and much comes during a build", much_goes_and_comes },
 		{ "a view that fails beside a kept one", view_that_fails, false, "2" },
+		{ "the process ends during a build", process_that_ends, true },
 		{ "everything at once", everything_at_once },
 	};
 	int failed = 0, only = argc > 1 ? atoi(argv[1]) : -1;

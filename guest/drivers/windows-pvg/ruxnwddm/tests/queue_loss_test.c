@@ -268,6 +268,8 @@ HRESULT umd12_error(UMD12_DEVICE *dev, HRESULT hr, const char *what)
 }
 
 BOOL umd12_async_on = TRUE;
+static _Atomic BOOL process_ending;
+BOOL umd_process_ending(void) { return process_ending; }
 
 BOOL umd12_inner_gpu_lost(UMD12_DEVICE *dev)
 {
@@ -493,6 +495,19 @@ static BOOL late_completer(void)
 	return drains;
 }
 
+// The program ends while the Mac builds a pipeline for minutes.
+static BOOL process_ends(void)
+{
+	create();
+	execute();
+	app_signal(1);
+	process_ending = TRUE;
+	ULONGLONG start = GetTickCount64();
+
+	umd12_queue_end(q);
+	return GetTickCount64() - start < 1000 && !app_fence && !told;
+}
+
 int main(void)
 {
 	static const struct { const char *name; BOOL (*run)(void); } cases[] = {
@@ -509,6 +524,7 @@ int main(void)
 		{ "the runtime calls back while it is told", told_and_back },
 		{ "the completer is held up, the queue goes", slow_completer },
 		{ "the completer starts after the queue", late_completer },
+		{ "the process ends during a build", process_ends },
 	};
 	int bad = 0;
 
