@@ -145,14 +145,25 @@ static void APIENTRY check_format_support12(D3D12DDI_HDEVICE h, DXGI_FORMAT form
 static void APIENTRY check_msaa12(D3D12DDI_HDEVICE h, DXGI_FORMAT format, UINT samples,
 				  D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAGS flags, UINT *levels)
 {
-	UNREFERENCED_PARAMETER(h);
+	UMD12_DEVICE *dev = dev_of(h);
+	// Metal reports sample counts per device. Use one renderable format
+	// to get that mask so a typeless parent and its views always agree.
+	D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = { DXGI_FORMAT_R8G8B8A8_UNORM, samples, 0, 0 };
+
 	if (!levels)
 		return;
-	if (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE) {
-		*levels = 0;
+	*levels = 0;
+	if (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE)
+		return;
+	if (samples == 1) {
+		*levels = 1;
 		return;
 	}
-	*levels = (samples == 1 || umd_multisamples(format, samples)) ? 1 : 0;
+	if ((samples != 2 && samples != 4 && samples != 8) || !umd_multisample_format(format))
+		return;
+	if (dev && dev->inner && SUCCEEDED(ID3D12Device_CheckFeatureSupport(
+			dev->inner, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))))
+		*levels = q.NumQualityLevels;
 }
 
 static UINT APIENTRY get_implicit_phys_adapter_mask12(D3D12DDI_HDEVICE h)

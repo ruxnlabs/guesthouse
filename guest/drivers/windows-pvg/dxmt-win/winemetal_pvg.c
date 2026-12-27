@@ -371,7 +371,15 @@ bool MTLDevice_supportsTextureSampleCount(obj_handle_t dev, uint8_t count)
 {
 	CALLED();
 	(void)dev;
-	return count == 1 || count == 2 || count == 4;
+	const struct kosm_device_page *page = wm_kosm_device_page();
+
+	if (count == 1)
+		return true;
+	if (count != 2 && count != 4 && count != 8)
+		return false;
+	if (!page || wm_kosm_version() < ((KOSM_VERSION_MAJOR << 16) | 3u))
+		return count <= 4;
+	return (page->caps.sample_counts & (1u << count)) != 0;
 }
 
 uint64_t MTLDevice_minimumLinearTextureAlignmentForPixelFormat(obj_handle_t dev, enum WMTPixelFormat format)
