@@ -83,7 +83,7 @@ struct object {
 		struct { char *text; } string;
 		struct { obj_handle_t first; uint64_t count; } array;
 		struct { obj_handle_t *held; unsigned count, room; obj_handle_t outer; } pool;
-		struct { const void *data; uint64_t length; } data;
+		struct { void *data; uint64_t length; } data;
 		char placeholder_name[48];
 		struct wm_kosm_obj kosm;
 		struct wm_kosm_cb *kosm_cb;
