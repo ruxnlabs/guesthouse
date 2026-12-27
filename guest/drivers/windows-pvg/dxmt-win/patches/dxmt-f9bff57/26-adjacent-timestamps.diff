@@ -1,0 +1,17 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index ae4698b..1a4c059 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2066,7 +2066,11 @@ public:
+           cmd.type = WMTRenderCommandWriteTimestamp;
+           cmd.heap = heap->CounterHeap;
+           cmd.index = Index;
+-        } else if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute) {
++        } else if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute &&
++                   static_cast<ComputeEncoderData *>(allocator_->encoder_current)->cmd_tail->type !=
++                       WMTComputeCommandWriteTimestamp) {
++          // Of two samples without work between them in one compute pass the
++          // second may never be written. It goes between the passes instead.
+           auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_writetimestamp>();
+           cmd.type = WMTComputeCommandWriteTimestamp;
+           cmd.heap = heap->CounterHeap;
