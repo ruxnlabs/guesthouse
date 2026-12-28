@@ -13,14 +13,13 @@
 
 mod config;
 mod control;
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod driver;
 mod guest;
 #[cfg_attr(windows, path = "serial/socket_windows.rs")]
 mod socket;
-// They work with Unix sockets, and the pipe's are beside it. A Mac has no such device, and its poller says
-// nothing of a client that hangs up unless it is watched for reading or writing, which these rely on.
-#[cfg(all(test, target_os = "linux"))]
+// They work with Unix sockets, and the pipe's are beside it.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 mod worker;
 

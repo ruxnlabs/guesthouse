@@ -66,6 +66,9 @@ impl PollerInner {
     pub(super) fn register(&self, fd: RawFd, token: u64, readable: bool, writable: bool) -> io::Result<()> {
         if readable {
             self.kevent_ctl(fd, libc::EVFILT_READ, libc::EV_ADD, token)?;
+        } else if !writable {
+            // Keep watching edge-triggered reads so peer hangup (`EV_EOF`) still arrives.
+            self.kevent_ctl(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_CLEAR, token)?;
         }
         if writable && let Err(err) = self.kevent_ctl(fd, libc::EVFILT_WRITE, libc::EV_ADD, token) {
             if readable {
@@ -79,6 +82,8 @@ impl PollerInner {
     pub(super) fn modify(&self, fd: RawFd, token: u64, readable: bool, writable: bool) -> io::Result<()> {
         if readable {
             self.kevent_ctl(fd, libc::EVFILT_READ, libc::EV_ADD, token)?;
+        } else if !writable {
+            self.kevent_ctl(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_CLEAR, token)?;
         } else {
             self.delete_filter(fd, libc::EVFILT_READ, false)?;
         }

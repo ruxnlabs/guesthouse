@@ -9,7 +9,7 @@ const MOST_PORTS: usize = 31;
 /// The guest makes a device's name of it.
 const LONGEST_NAME: usize = 127;
 /// Whether this host has the device.
-const SERVED: bool = cfg!(any(target_os = "linux", windows));
+const SERVED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SerialPortSpec {
@@ -57,7 +57,7 @@ impl VirtioSerialConfig {
 
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.enabled() && !SERVED {
-            return Err("--virtio-serial is only served on Linux and Windows".to_string());
+            return Err("--virtio-serial is not served on this host".to_string());
         }
         if self.ports.len() > MOST_PORTS {
             return Err(format!("at most {MOST_PORTS} --virtio-serial-port"));
