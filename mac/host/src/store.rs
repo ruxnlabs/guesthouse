@@ -662,9 +662,11 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
 }
 
 mod mcp_settings;
+#[cfg(test)]
+pub use mcp_settings::set_mcp_folders;
 pub use mcp_settings::{
-    DEFAULT_MCP_CP_MAX_MIB, MAX_MCP_CP_MAX_MIB, McpFolder, McpFolderMode, set_allow_mcp_admin,
-    set_allow_mcp_exec, set_mcp_cp_max_mib, set_mcp_folders,
+    DEFAULT_MCP_CP_MAX_MIB, MAX_MCP_CP_MAX_MIB, McpFolder, McpFolderMode, add_mcp_folder, remove_mcp_folder,
+    set_allow_mcp_admin, set_allow_mcp_exec, set_mcp_cp_max_mib,
 };
 
 /// Returns the VMM backend preference configured in `machine.json` (`VmmPreference::Auto` when absent).

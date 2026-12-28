@@ -261,7 +261,11 @@ fn parse_u16(word: &str, what: &str) -> Result<u16, Problem> {
 
 /// Extracts `--json` anywhere before `--`, rejecting `--json=...` and preventing valued options
 /// from swallowing `--json` as their value.
-fn take_json(rest: &[String], valued_flags: &[&str]) -> Result<(bool, Vec<String>), Problem> {
+fn take_json(
+    rest: &[String],
+    valued_flags: &[&str],
+    switches: &[&str],
+) -> Result<(bool, Vec<String>), Problem> {
     let mut json = false;
     let mut out = Vec::with_capacity(rest.len());
     let mut i = 0;
@@ -281,7 +285,12 @@ fn take_json(rest: &[String], valued_flags: &[&str]) -> Result<(bool, Vec<String
         }
         if valued_flags.contains(&arg) {
             let next = rest.get(i + 1).ok_or_else(|| usage_err(format!("Missing value for `{arg}`.")))?;
-            if next == "--json" {
+            let next_str = next.as_str();
+            if next_str == "--json"
+                || next_str.starts_with("--json=")
+                || valued_flags.contains(&next_str)
+                || switches.contains(&next_str)
+            {
                 return Err(usage_err(format!("Missing value for `{arg}`.")));
             }
             out.push(rest[i].clone());
@@ -302,6 +311,13 @@ fn reject_json(cmd: &str, rest: &[String]) -> Result<(), Problem> {
     Ok(())
 }
 
+fn reject_json_all(cmd: &str, rest: &[String]) -> Result<(), Problem> {
+    if rest.iter().any(|a| a == "--json" || a.starts_with("--json=")) {
+        return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+    }
+    Ok(())
+}
+
 /// Parses CLI arguments (without program name `argv[0]`).
 pub fn parse(args: &[String]) -> Result<Command, Problem> {
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -310,11 +326,11 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
     let rest = &args[1..];
     match cmd {
         "-h" | "--help" | "help" => {
-            reject_json(cmd, rest)?;
+            reject_json_all(cmd, rest)?;
             Ok(Command::Help)
         }
         "list" | "ls" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             ensure_consumed(&tail, 0)?;
             Ok(Command::List { json })
         }
@@ -327,17 +343,17 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
             one_arg(rest, "machine", Command::McpAgent)
         }
         "mcp-folder" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             parse_mcp_folder(&tail, json)
         }
         "status" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Status { machine, json })
         }
         "show" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Show { machine, json })
@@ -347,25 +363,25 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
             one_arg(rest, "machine", Command::ShowCommand)
         }
         "stop" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Stop { machine, json })
         }
         "pause" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Pause { machine, json })
         }
         "continue" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Continue { machine, json })
         }
         "off" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Off { machine, json })
@@ -374,56 +390,50 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
             reject_json(cmd, rest)?;
             one_arg(rest, "machine", Command::Screen)
         }
-        "ssh" => {
-            reject_json(cmd, rest)?;
-            parse_ssh(rest, false)
-        }
-        "shell" => {
-            reject_json(cmd, rest)?;
-            parse_ssh(rest, true)
-        }
+        "ssh" => parse_ssh(rest, false, cmd),
+        "shell" => parse_ssh(rest, true, cmd),
         "exec" => exec::parse(rest).map(Command::Exec),
         "cp" => cp::parse(rest).map(Command::Cp),
         "app" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &["--start-menu"])?;
             parse_app(&tail, json)
         }
         "snapshots" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Snapshots { machine, json })
         }
         "recipes" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             ensure_consumed(&tail, 0)?;
             Ok(Command::Recipes { json })
         }
         "recipe" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::RunRecipe { machine, json })
         }
         "lean" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::Lean { machine, json })
         }
         "scan-all" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             ensure_consumed(&tail, 1)?;
             Ok(Command::ScanAll { machine, json })
         }
         "share" | "telemetry" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             ensure_consumed(&tail, 0)?;
             Ok(Command::Telemetry { json })
         }
         "start" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &["--no-wait"])?;
             parse_start(&tail, json)
         }
         "log" => {
@@ -450,45 +460,46 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
                     "--code",
                     "--vars",
                 ],
+                &["--yes"],
             )?;
             parse_new(&tail, json)
         }
         "remove" | "rm" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &["--yes"])?;
             parse_remove(&tail, json)
         }
         "duplicate" => {
-            let (json, tail) = take_json(rest, &["--name"])?;
+            let (json, tail) = take_json(rest, &["--name"], &["--throwaway", "--delete-when-stopped"])?;
             parse_duplicate(&tail, json)
         }
         "export" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             let file = need(&tail, 1, "output file")?.to_owned();
             ensure_consumed(&tail, 2)?;
             Ok(Command::Export { machine, file, json })
         }
         "import" => {
-            let (json, tail) = take_json(rest, &["--name"])?;
+            let (json, tail) = take_json(rest, &["--name"], &[])?;
             parse_import(&tail, json)
         }
         "take-snapshot" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             let name = need(&tail, 1, "snapshot name")?.to_owned();
             ensure_consumed(&tail, 2)?;
             Ok(Command::TakeSnapshot { machine, name, json })
         }
         "go-back" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &["--yes"])?;
             parse_go_back(&tail, json)
         }
         "delete-snapshot" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &["--yes"])?;
             parse_delete_snapshot(&tail, json)
         }
         "set" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             let machine = need(&tail, 0, "machine")?.to_owned();
             let key = need(&tail, 1, "setting name")?.to_owned();
             let value = need(&tail, 2, "setting value")?.to_owned();
@@ -496,23 +507,23 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
             Ok(Command::Set { machine, key, value, json })
         }
         "forward" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &[])?;
             parse_forward(&tail, json)
         }
         "disk" => {
-            let (json, tail) = take_json(rest, &["--folder", "--label"])?;
+            let (json, tail) = take_json(rest, &["--folder", "--label"], &["--read-only", "--delete"])?;
             parse_disk(&tail, json)
         }
         "idle" => {
-            let (json, tail) = take_json(rest, &["--minutes"])?;
+            let (json, tail) = take_json(rest, &["--minutes"], &[])?;
             parse_idle(&tail, json)
         }
         "usb" => {
-            let (json, tail) = take_json(rest, &["--serial", "--label"])?;
+            let (json, tail) = take_json(rest, &["--serial", "--label"], &["--unmount", "--read-only"])?;
             parse_usb(&tail, json)
         }
         "check-update" => {
-            let (json, tail) = take_json(rest, &[])?;
+            let (json, tail) = take_json(rest, &[], &["--nightly"])?;
             parse_check_update(&tail, json)
         }
         other => Err(usage_err(format!("Unknown command `{other}`."))),
@@ -701,8 +712,12 @@ fn parse_forward(rest: &[String], json: bool) -> Result<Command, Problem> {
     Ok(Command::Forward { machine, action, json })
 }
 
-fn parse_ssh(rest: &[String], force_tty: bool) -> Result<Command, Problem> {
-    let machine = need(rest, 0, "machine")?.to_owned();
+fn parse_ssh(rest: &[String], force_tty: bool, cmd: &str) -> Result<Command, Problem> {
+    let machine = need(rest, 0, "machine")?;
+    if machine == "--json" || machine.starts_with("--json=") {
+        return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+    }
+    let machine = machine.to_owned();
     let mut user = None;
     let mut port = None;
     let mut command = Vec::new();
@@ -713,12 +728,26 @@ fn parse_ssh(rest: &[String], force_tty: bool) -> Result<Command, Problem> {
                 command.extend(rest[i + 1..].iter().cloned());
                 break;
             }
+            "--json" => {
+                return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+            }
+            other if other.starts_with("--json=") => {
+                return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+            }
             "--user" | "-u" => {
-                user = Some(need(rest, i + 1, "username")?.to_owned());
+                let value = need(rest, i + 1, "username")?;
+                if value == "--json" || value.starts_with("--json=") {
+                    return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+                }
+                user = Some(value.to_owned());
                 i += 2;
             }
             "--port" | "-p" => {
-                port = Some(parse_u16(need(rest, i + 1, "SSH host port")?, "SSH port")?);
+                let value = need(rest, i + 1, "SSH host port")?;
+                if value == "--json" || value.starts_with("--json=") {
+                    return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+                }
+                port = Some(parse_u16(value, "SSH port")?);
                 i += 2;
             }
             other if other.starts_with('-') => {

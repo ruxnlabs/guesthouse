@@ -712,3 +712,245 @@ fn mcp_agent_gates_caps_confinement_and_stdin_eof_cancel() {
 
     broker.join();
 }
+
+#[test]
+fn mcp_folder_and_agent_hardening_regression_tests() {
+    use std::os::unix::net::UnixListener as SockListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (machines, run_dir) = make_vm(dir.path(), "hard", "linux", json!({}));
+    let v2_sock = run_dir.join(AGENT_V2_SOCKET_NAME);
+    store::set_allow_mcp(&machines, "hard", true).unwrap();
+    store::set_allow_mcp_exec(&machines, "hard", true).unwrap();
+
+    let real_parent = dir.path().join("parent");
+    let real_folder = real_parent.join("out");
+    let decoy_parent = dir.path().join("decoy");
+    let decoy_folder = decoy_parent.join("out");
+    fs::create_dir_all(&real_folder).unwrap();
+    fs::create_dir_all(&decoy_folder).unwrap();
+    let real_parent_canon = fs::canonicalize(&real_parent).unwrap();
+    let real_folder_canon = fs::canonicalize(&real_folder).unwrap();
+
+    // Trailing slash on symlink MUST be rejected (Darwin XNU O_NOFOLLOW bypass).
+    let link_folder = dir.path().join("link");
+    symlink(&real_folder, &link_folder).unwrap();
+    let link_with_slash = format!("{}/", link_folder.display());
+    assert_eq!(call_cli(&machines, &["mcp-folder", "hard", "add", "bad", &link_with_slash, "read"]).0, 1);
+
+    // Trailing slash on real directory is accepted and canonicalized.
+    let real_with_slash = format!("{}/", real_folder.display());
+    assert_eq!(
+        call_cli(&machines, &["mcp-folder", "hard", "add", "ok", &real_with_slash, "read_write"]).0,
+        0
+    );
+
+    // macOS system volume roots and firmlink parents refused.
+    for forbidden in ["/", "/System", "/System/Volumes", "/System/Volumes/Data"] {
+        assert_eq!(
+            call_cli(&machines, &["mcp-folder", "hard", "add", "sys", forbidden, "read"]).0,
+            1,
+            "{forbidden} must be rejected"
+        );
+    }
+
+    // Name bounds: 64 chars ok, 65 chars / dot / colon rejected.
+    let n64 = "a".repeat(64);
+    let n65 = "a".repeat(65);
+    assert_eq!(
+        call_cli(&machines, &["mcp-folder", "hard", "add", &n64, real_folder.to_str().unwrap(), "read"]).0,
+        0
+    );
+    for bad_name in [n65.as_str(), "", "a.b", "a:b"] {
+        assert_eq!(
+            call_cli(
+                &machines,
+                &["mcp-folder", "hard", "add", bad_name, real_folder.to_str().unwrap(), "read"]
+            )
+            .0,
+            1,
+            "{bad_name:?} should be rejected"
+        );
+    }
+
+    // Unix domain socket in cp_in and cp_out returns invalid_argument (not error) on macOS.
+    let sock_file = real_folder_canon.join("sock");
+    let _sock_guard = SockListener::bind(&sock_file).unwrap();
+    for op in ["cp_in", "cp_out"] {
+        let ask = json!({ "op": op, "folder": "ok", "host_path": "sock", "guest_path": "/tmp/x" });
+        let (_, resp) = run_agent_once(&machines, "hard", &ask.to_string(), v2_sock.clone());
+        assert_eq!(resp["ok"], false, "{op}: {resp}");
+        assert_eq!(resp["code"], "invalid_argument", "{op}: {resp}");
+    }
+
+    // Missing parent dir does not get created; file-as-parent rejected.
+    fs::write(real_folder_canon.join("file.txt"), b"x").unwrap();
+    for (op, rel, want) in [
+        ("cp_out", "missing_dir/new.txt", "not_found"),
+        ("cp_out", "file.txt/child.txt", "not_found"),
+        ("cp_in", "missing.txt", "not_found"),
+    ] {
+        let ask = json!({ "op": op, "folder": "ok", "host_path": rel, "guest_path": "/tmp/x" });
+        let (_, resp) = run_agent_once(&machines, "hard", &ask.to_string(), v2_sock.clone());
+        assert_eq!(resp["code"], want, "{op} {rel}: {resp}");
+    }
+    assert!(!real_folder_canon.join("missing_dir").exists());
+
+    // Parent directory swapped to a symlink after add MUST be refused by open_root (Opus M3).
+    let moved_parent = dir.path().join("parent-moved");
+    fs::rename(&real_parent_canon, &moved_parent).unwrap();
+    symlink(&decoy_parent, &real_parent_canon).unwrap();
+    fs::write(decoy_folder.join("secret.txt"), b"decoy").unwrap();
+    let ask = json!({ "op": "cp_in", "folder": "ok", "host_path": "secret.txt", "guest_path": "/tmp/s" });
+    let (_, resp) = run_agent_once(&machines, "hard", &ask.to_string(), v2_sock.clone());
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["code"], "permission_denied", "parent symlink swap bypassed: {resp}");
+}
+
+#[test]
+fn cli_args_startup_debug_bounded_stderr_and_sanitization_parity() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // ssh allows remote command flags like --json after the remote command word; rejects before.
+    assert!(args::parse(&argv(&["ssh", "vm", "gh", "pr", "list", "--json", "number"])).is_ok());
+    assert!(args::parse(&argv(&["ssh", "vm", "--json"])).is_err());
+    assert!(args::parse(&argv(&["ssh", "--json", "vm"])).is_err());
+    assert!(args::parse(&argv(&["ssh", "vm", "--user", "--json"])).is_err());
+    assert!(args::parse(&argv(&["help", "--", "--json"])).is_err());
+
+    // Valued flags reject --json=1 and sibling flags.
+    assert!(args::parse(&argv(&["duplicate", "vm", "--name", "--json=1"])).is_err());
+    assert!(args::parse(&argv(&["duplicate", "vm", "--name", "--throwaway"])).is_err());
+    assert!(args::parse(&argv(&["new", "Tiny", "--iso", "--cores", "2"])).is_err());
+    assert!(args::parse(&argv(&["disk", "vm", "add", "10", "--folder", "--label", "x"])).is_err());
+
+    // ExecRequest Debug redacts env values.
+    let secret = "top-secret-token-999";
+    let req = exec::parse(&argv(&["vm", "--env", &format!("API_KEY={secret}"), "--", "true"])).unwrap();
+    let dbg = format!("{req:?}");
+    assert!(!dbg.contains(secret), "ExecRequest Debug leaked secret: {dbg}");
+    assert!(dbg.contains("<redacted>"));
+
+    // Problem::Failed sanitizes ANSI/control bytes; Problem::Usage has no double trailing newline.
+    let failed_text = Problem::Failed("bad \x1b[31mred\x1b[0m\nline".into()).to_string();
+    assert!(!failed_text.contains('\x1b'), "ANSI leaked: {failed_text:?}");
+    let usage_text = Problem::Usage("oops".into()).to_string();
+    assert!(!usage_text.ends_with('\n'), "Usage Display should not include trailing newline");
+
+    // report_missing_machines_folder across all framing modes.
+    for (words, want_code, check_json) in [
+        (vec!["exec", "vm", "--json", "--", "id"], 125u8, true),
+        (vec!["cp", "/a", "vm:/b", "--json"], 125u8, true),
+        (vec!["cp", "/a", "vm:/b"], 125u8, false),
+        (vec!["mcp-agent", "vm"], 0u8, true),
+        (vec!["list", "--json"], 1u8, true),
+        (vec!["list"], 1u8, false),
+    ] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = report_missing_machines_folder(&argv(&words), &mut out, &mut err);
+        assert_eq!(code, want_code, "{words:?}");
+        if check_json {
+            let v = single_json(&String::from_utf8(out).unwrap());
+            assert!(v.is_object(), "{words:?}: {v}");
+        }
+    }
+
+    // BoundedFdWriter times out on a full unread pipe and restores blocking mode (clears O_NONBLOCK).
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe`.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: both descriptors are newly created unique fds.
+    let (_read_end, write_end) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let mut writer = exec::BoundedFdWriter::new(write_end, Duration::from_millis(80));
+    let chunk = vec![b'P'; 64 * 1024];
+    let mut timed_out = false;
+    for _ in 0..32 {
+        if let Err(err) = writer.write(&chunk) {
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            timed_out = true;
+            break;
+        }
+    }
+    assert!(timed_out, "expected BoundedFdWriter to time out on full pipe");
+}
+
+#[test]
+fn mcp_agent_validation_bounds_and_escape_budget() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (machines, run_dir) = make_vm(dir.path(), "valvm", "linux", json!({}));
+    let v2_sock = run_dir.join(AGENT_V2_SOCKET_NAME);
+    store::set_allow_mcp(&machines, "valvm", true).unwrap();
+    store::set_allow_mcp_exec(&machines, "valvm", true).unwrap();
+
+    // Empty stdin EOF -> invalid_argument.
+    let (mut out, cancel) = (Vec::new(), Arc::new(AtomicBool::new(false)));
+    let v2_c = v2_sock.clone();
+    let connect = move |_: store::Machine, cancel: Arc<AtomicBool>| -> Box<dyn GuestConnector> {
+        Box::new(
+            AgentSockConnector::for_socket(v2_c.clone(), crate::guest_exec::GuestPathStyle::Posix)
+                .with_cancel(cancel),
+        )
+    };
+    mcp_agent::serve(&machines, "valvm", io::BufReader::new(io::empty()), &mut out, &cancel, &connect)
+        .unwrap();
+    assert_eq!(single_json(&String::from_utf8(out).unwrap())["code"], "invalid_argument");
+
+    // Pre-request cancel -> cancelled.
+    let (mut out, cancel) = (Vec::new(), Arc::new(AtomicBool::new(true)));
+    let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+    mcp_agent::serve(
+        &machines,
+        "valvm",
+        io::BufReader::new(PipeReader { rx, buf: Vec::new(), pos: 0 }),
+        &mut out,
+        &cancel,
+        &connect,
+    )
+    .unwrap();
+    assert_eq!(single_json(&String::from_utf8(out).unwrap())["code"], "cancelled");
+
+    // Malformed JSON, unknown field, invalid timeout_ms, and secret non-leakage.
+    let secret = "never-leak-this-secret";
+    for bad in [
+        "not json".to_owned(),
+        "[]".to_owned(),
+        json!({"op":"exec","command":"ok","extra":secret}).to_string(),
+        json!({"op":"exec","command":"ok","timeout_ms":0}).to_string(),
+        json!({"op":"exec","command":"ok","timeout_ms":600_001}).to_string(),
+        json!({"op":"exec","command":"ok","timeout_ms":-5}).to_string(),
+        json!({"op":"exec","command":"ok","env":{"BAD=KEY":secret}}).to_string(),
+    ] {
+        let (_, resp) = run_agent_once(&machines, "valvm", &bad, v2_sock.clone());
+        assert_eq!(resp["ok"], false, "{bad}");
+        assert_eq!(resp["code"], "invalid_argument", "{bad}: {resp}");
+        assert!(!resp.to_string().contains(secret), "secret leaked in {resp}");
+    }
+
+    // 256 KiB + 1 request line rejected with invalid_argument.
+    let too_long = format!("{{\"op\":\"exec\",\"command\":\"{}\"}}", "a".repeat(256 * 1024));
+    let (_, resp) = run_agent_once(&machines, "valvm", &too_long, v2_sock.clone());
+    assert_eq!(resp["code"], "invalid_argument");
+
+    // Unknown machine returns not_found without leaking other VM names.
+    let (_, resp) = run_agent_once(&machines, "nope", r#"{"op":"exec","command":"ok"}"#, v2_sock.clone());
+    assert_eq!(resp["code"], "not_found");
+    assert!(!resp["message"].as_str().unwrap().contains("valvm"));
+
+    // Worst-case JSON-escaped 32 KiB stdout+stderr stays well within 512 KiB.
+    let broker = MockBroker::start(&v2_sock, 1, |_| {
+        MockOutcome::Exec(MockExecReply::Script {
+            stdout: vec![0x01; MCP_STREAM_LIMIT],
+            stderr: vec![0x02; MCP_STREAM_LIMIT],
+            exit_code: Some(0),
+            error: None,
+            message: None,
+            duration_ms: 1,
+            delay: Duration::ZERO,
+        })
+    });
+    let (_, resp) = run_agent_once(&machines, "valvm", r#"{"op":"exec","command":"esc"}"#, v2_sock);
+    assert_eq!(resp["ok"], true);
+    let wire_len = guesthouse_basics::json_text::compact(&resp).len();
+    assert!(wire_len < 512 * 1024, "escaped MCP response too large: {wire_len}");
+    broker.join();
+}

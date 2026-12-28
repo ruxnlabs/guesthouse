@@ -44,15 +44,22 @@ fn check_host_path(path: &str) -> Result<(), Refusal> {
 
 fn open_root(machines: &Path, folder: &McpFolder) -> Result<AnchoredDir, Refusal> {
     let name = &folder.name;
-    open_folder(machines, &folder.path).map(|(root, _)| root).map_err(|problem| match problem {
-        FolderProblem::Missing => Refusal::not_found(format!("The folder {name} isn't there any more.")),
-        FolderProblem::Link => Refusal::denied(format!(
+    let (root, real) =
+        open_folder(machines, &folder.path).map_err(|problem| match problem {
+            FolderProblem::Missing => Refusal::not_found(format!("The folder {name} isn't there any more.")),
+            FolderProblem::Link => Refusal::denied(format!(
+                "The folder {name} is a symbolic link now, which is never followed."
+            )),
+            FolderProblem::Refused(_) => Refusal::denied(format!(
+                "The folder {name} can't be used for copies. guesthouse-vm mcp-folder says why when it is added again."
+            )),
+        })?;
+    if real != Path::new(&folder.path) {
+        return Err(Refusal::denied(format!(
             "The folder {name} is a symbolic link now, which is never followed."
-        )),
-        FolderProblem::Refused(_) => Refusal::denied(format!(
-            "The folder {name} can't be used for copies. guesthouse-vm mcp-folder says why when it is added again."
-        )),
-    })
+        )));
+    }
+    Ok(root)
 }
 
 fn walk_parent_dirs(root: AnchoredDir, parent_rel: &str) -> Result<AnchoredDir, Refusal> {
@@ -121,7 +128,7 @@ fn map_open_error(dir: &AnchoredDir, component: &str, err: &io::Error) -> Refusa
         }
         Some(libc::ENOENT) => Refusal::not_found(NOT_THERE),
         Some(libc::EACCES | libc::EPERM) => Refusal::denied("This Mac's user may not open that host_path."),
-        Some(libc::ENXIO) => Refusal::invalid(NOT_A_FILE),
+        Some(libc::ENXIO | libc::EOPNOTSUPP) => Refusal::invalid(NOT_A_FILE),
         Some(libc::ENAMETOOLONG) => Refusal::invalid("host_path is too long."),
         _ => Refusal::internal(format!("Could not open host_path: {err}.")),
     }

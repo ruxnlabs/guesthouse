@@ -26,7 +26,7 @@ pub(super) const DIAGNOSTIC_WRITE_TIMEOUT: Duration = Duration::from_millis(200)
 const DIAGNOSTIC_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Parsed `guesthouse-vm exec` arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecRequest {
     pub machine: String,
     pub command: String,
@@ -36,6 +36,22 @@ pub struct ExecRequest {
     pub admin: bool,
     pub json: bool,
     pub timeout_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for ExecRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: Vec<(&str, &str)> = self.env.iter().map(|(k, _)| (k.as_str(), "<redacted>")).collect();
+        f.debug_struct("ExecRequest")
+            .field("machine", &self.machine)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &env)
+            .field("admin", &self.admin)
+            .field("json", &self.json)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 impl ExecRequest {
@@ -245,7 +261,7 @@ pub(super) fn run(
 ) -> Result<u8, Problem> {
     let machine = match find_machine(machines, &request.machine) {
         Ok(machine) => machine,
-        Err(error) => return report_early_failure(error.to_string(), request.json, out, err),
+        Err(error) => return report_early_failure(error.to_string(), request.json, live_stdio, out, err),
     };
     let options = ExecOptions::default();
     let _signals = SignalRelay::start(options.cancel.clone());
@@ -263,15 +279,15 @@ pub(super) fn run(
     if live_stdio {
         let stdout = match dup_live_writer(&io::stdout()) {
             Ok(writer) => writer,
-            Err(error) => return report_early_failure(error.to_string(), false, out, err),
+            Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
         let stderr = match dup_live_writer(&io::stderr()) {
             Ok(writer) => writer,
-            Err(error) => return report_early_failure(error.to_string(), false, out, err),
+            Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
         let mut diagnostics = match dup_bounded_writer(&io::stderr(), DIAGNOSTIC_WRITE_TIMEOUT) {
             Ok(writer) => writer,
-            Err(error) => return report_early_failure(error.to_string(), false, out, err),
+            Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
         let result = run_exec(&connector, request.to_open(), Output::Live { stdout, stderr }, &options);
         return Ok(finish_live(&result, &mut diagnostics));
@@ -292,12 +308,19 @@ pub(super) fn run(
 fn report_early_failure(
     message: String,
     json: bool,
+    live_stdio: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, Problem> {
     let result = ExecResult::failed(ExecError::StartFailed, message);
     if json {
         return finish_json(&result, out);
+    }
+    if live_stdio {
+        if let Ok(mut diagnostics) = dup_bounded_writer(&io::stderr(), DIAGNOSTIC_WRITE_TIMEOUT) {
+            return Ok(finish_live(&result, &mut diagnostics));
+        }
+        return Ok(map_cli_exit_code(&result).0);
     }
     Ok(finish_live(&result, err))
 }

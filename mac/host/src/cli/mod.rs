@@ -119,8 +119,8 @@ pub enum Problem {
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Problem::Usage(msg) => writeln!(f, "{msg}\n\n{USAGE}"),
-            Problem::Failed(msg) => write!(f, "{msg}"),
+            Problem::Usage(msg) => write!(f, "{msg}\n\n{USAGE}"),
+            Problem::Failed(msg) => f.write_str(&guesthouse_basics::text::shown(msg, true)),
         }
     }
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-use super::agent_sock::{AGENT_V2_SOCKET_NAME, AgentSockConnector, current_euid, is_ready_for_uid};
+use super::agent_sock::{
+    AGENT_V2_SOCKET_NAME, AgentSockConnector, AgentV2Status, current_euid, probe_for_uid,
+};
 use super::connect::{GuestConnector, GuestPathStyle};
 use super::copy::{CpOptions, run_cp_get, run_cp_put};
 use super::copy_fs::AnchoredDir;
@@ -11,6 +13,7 @@ use guesthouse_guest_exec::result::{MCP_STREAM_LIMIT, map_cli_exit_code};
 use guesthouse_guest_exec::{ExecError, OpenKind};
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -41,8 +44,8 @@ fn agent_v2_connector_validates_running_state_symlink_type_and_uid() {
     let run_dir = store::run_folder(&machines, "dev");
     let sock = run_dir.join(AGENT_V2_SOCKET_NAME);
 
-    // Missing socket -> AgentUnreachable.
-    assert!(!is_ready_for_uid(&machines, &vm, current_euid()));
+    // Missing socket -> Absent / AgentUnreachable.
+    assert_eq!(probe_for_uid(&machines, &vm, current_euid()), AgentV2Status::Absent);
     let conn = AgentSockConnector::new(machines.clone(), store::find(&machines, "dev").unwrap());
     let err = match conn.connect() {
         Err(err) => err,
@@ -52,7 +55,7 @@ fn agent_v2_connector_validates_running_state_symlink_type_and_uid() {
 
     // Regular file instead of socket -> refused.
     fs::write(&sock, b"not-a-socket").unwrap();
-    assert!(!is_ready_for_uid(&machines, &vm, current_euid()));
+    assert!(matches!(probe_for_uid(&machines, &vm, current_euid()), AgentV2Status::Refused(_)));
     let err = match conn.connect() {
         Err(err) => err,
         Ok(_) => panic!("expected non-socket refusal"),
@@ -65,7 +68,7 @@ fn agent_v2_connector_validates_running_state_symlink_type_and_uid() {
     let target = dir.path().join("real.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
     symlink(&target, &sock).unwrap();
-    assert!(!is_ready_for_uid(&machines, &vm, current_euid()));
+    assert!(matches!(probe_for_uid(&machines, &vm, current_euid()), AgentV2Status::Refused(_)));
     let err = match conn.connect() {
         Err(err) => err,
         Ok(_) => panic!("expected symlink refusal"),
@@ -77,7 +80,7 @@ fn agent_v2_connector_validates_running_state_symlink_type_and_uid() {
     // Real socket with mismatched expected UID -> refused.
     let _real = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let wrong_uid = current_euid().wrapping_add(1);
-    assert!(!is_ready_for_uid(&machines, &vm, wrong_uid));
+    assert!(matches!(probe_for_uid(&machines, &vm, wrong_uid), AgentV2Status::Refused(_)));
     let conn_wrong = AgentSockConnector::new(machines.clone(), store::find(&machines, "dev").unwrap())
         .with_expected_uid(wrong_uid);
     let err = match conn_wrong.connect() {
@@ -88,7 +91,7 @@ fn agent_v2_connector_validates_running_state_symlink_type_and_uid() {
     assert!(err.message.contains("another user"));
 
     // Matching UID succeeds.
-    assert!(is_ready_for_uid(&machines, &vm, current_euid()));
+    assert_eq!(probe_for_uid(&machines, &vm, current_euid()), AgentV2Status::Ready);
     assert!(conn.connect().is_ok());
 
     // Stopped VM -> VmNotRunning.
@@ -266,4 +269,52 @@ fn v2_cp_round_trip_refuses_symlinks_and_enforces_mcp_size_limit() {
         &CpOptions::default(),
     );
     assert!(matches!(too_big_put, LimitedCopy::TooLarge(_)));
+}
+
+#[test]
+fn open_nofollow_rejects_trailing_slash_symlink_and_allows_search_only_dropbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let real_dir = dir.path().join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = dir.path().join("link");
+    symlink(&real_dir, &link_dir).unwrap();
+    let with_slash = PathBuf::from(format!("{}/", link_dir.display()));
+    assert!(AnchoredDir::open_nofollow(&with_slash).is_err(), "link/ must be refused");
+
+    // Trailing slash on a real directory is accepted.
+    let real_with_slash = PathBuf::from(format!("{}/", real_dir.display()));
+    assert!(AnchoredDir::open_nofollow(&real_with_slash).is_ok());
+
+    // Search-only drop-box (0o300) opens via Darwin O_SEARCH and allows creating files beneath it.
+    let dropbox = dir.path().join("dropbox");
+    fs::create_dir_all(&dropbox).unwrap();
+    fs::set_permissions(&dropbox, fs::Permissions::from_mode(0o300)).unwrap();
+    let opened = AnchoredDir::open_nofollow(&dropbox);
+    let _ = fs::set_permissions(&dropbox, fs::Permissions::from_mode(0o700));
+    assert!(opened.is_ok(), "O_SEARCH should open 0o300 dropbox: {:?}", opened.err());
+}
+
+#[test]
+fn agent_sock_path_limit_omits_host_path_and_retries_econnrefused() {
+    use std::os::unix::net::UnixListener;
+
+    let long_path = PathBuf::from(format!("/tmp/{}/agent-v2.sock", "x".repeat(120)));
+    let conn = AgentSockConnector::for_socket(long_path.clone(), GuestPathStyle::Posix);
+    let err = conn.connect().err().expect("long path must fail");
+    assert_eq!(err.error, ExecError::AgentUnreachable);
+    assert!(!err.message.contains("xxxx"), "socket path leaked: {}", err.message);
+
+    // Dead socket file fails within the bounded ECONNREFUSED retry window.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join(AGENT_V2_SOCKET_NAME);
+    let listener = UnixListener::bind(&sock).unwrap();
+    drop(listener);
+    assert!(sock.exists());
+    let start = std::time::Instant::now();
+    let conn = AgentSockConnector::for_socket(sock.clone(), GuestPathStyle::Posix);
+    let err = conn.connect().err().expect("dead socket must fail");
+    assert_eq!(err.error, ExecError::AgentUnreachable);
+    assert!(start.elapsed() < Duration::from_secs(2), "retry exceeded bound: {:?}", start.elapsed());
 }

@@ -29,6 +29,9 @@ pub const AGENT_V2_SOCKET_ENV: &str = "GUESTHOUSE_AGENT_V2_SOCK";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_RETRY_SLICE: Duration = Duration::from_millis(10);
+/// Darwin returns `ECONNREFUSED` when a Unix socket's listen backlog is momentarily full; retry
+/// briefly so client bursts succeed while genuinely stale sockets still fail quickly.
+const ECONNREFUSED_RETRY_BUDGET: Duration = Duration::from_millis(500);
 
 struct MachineTarget {
     machines: PathBuf,
@@ -56,22 +59,45 @@ pub fn socket_path(machines: &Path, id: &str) -> PathBuf {
     store::run_folder(machines, id).join(AGENT_V2_SOCKET_NAME)
 }
 
-/// Zero-side-effect check for whether `machine` is running (not paused) with a valid, owner-matched
-/// v2 broker socket.
-pub fn is_ready(machines: &Path, machine: &Machine) -> bool {
-    is_ready_for_uid(machines, machine, current_euid())
+/// Result of probing whether a machine's dedicated `agent-v2.sock` broker is usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentV2Status {
+    /// Machine is running and unpaused, and `<run_dir>/agent-v2.sock` does not exist.
+    Absent,
+    /// Machine is running and unpaused, and `<run_dir>/agent-v2.sock` is a valid owner-matched socket.
+    Ready,
+    /// Machine is not running.
+    NotRunning,
+    /// Machine is currently paused.
+    Paused,
+    /// `<run_dir>/agent-v2.sock` exists (or failed metadata check) but is unsafe or unusable.
+    Refused(String),
 }
 
-pub(crate) fn is_ready_for_uid(machines: &Path, machine: &Machine, expected_uid: u32) -> bool {
+/// Zero-side-effect probe for a machine's v2 broker socket.
+pub fn probe(machines: &Path, machine: &Machine) -> AgentV2Status {
+    probe_for_uid(machines, machine, current_euid())
+}
+
+pub(crate) fn probe_for_uid(machines: &Path, machine: &Machine, expected_uid: u32) -> AgentV2Status {
     let run_dir = store::run_folder(machines, &machine.id);
     if vmm::live_pid(&run_dir).is_none() {
-        return false;
+        return AgentV2Status::NotRunning;
     }
     if vmm::control_for_run_dir(&run_dir).is_running().ok().flatten() == Some(false) {
-        return false;
+        return AgentV2Status::Paused;
     }
     let path = socket_path(machines, &machine.id);
-    check_socket_metadata(&path, expected_uid).is_ok()
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => AgentV2Status::Absent,
+        Err(error) => {
+            AgentV2Status::Refused(format!("Could not inspect the guest's v2 agent socket: {error}"))
+        }
+        Ok(_) => match check_socket_metadata(&path, expected_uid) {
+            Ok(()) => AgentV2Status::Ready,
+            Err(error) => AgentV2Status::Refused(error.message),
+        },
+    }
 }
 
 /// Connects to a running VM's `<run_dir>/agent-v2.sock` (or explicit socket path) using v2 framing.
@@ -119,11 +145,12 @@ impl AgentSockConnector {
     fn connect_bounded(&self, path: &Path) -> Result<UnixStream, ConnectError> {
         if path.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(unreachable(format!(
-                "Agent v2 socket path exceeds macOS limit ({MAX_SOCKET_PATH} bytes): {}",
-                path.display()
+                "Agent v2 socket path exceeds macOS limit ({MAX_SOCKET_PATH} bytes)."
             )));
         }
-        let deadline = Instant::now() + self.connect_timeout;
+        let started = Instant::now();
+        let deadline = started + self.connect_timeout;
+        let refused_deadline = started + ECONNREFUSED_RETRY_BUDGET.min(self.connect_timeout);
         let mut last_error: Option<io::Error> = None;
         loop {
             if self.is_cancelled() {
@@ -148,18 +175,32 @@ impl AgentSockConnector {
                     })?;
                     return Ok(stream);
                 }
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionRefused
+                    ) =>
+                {
                     if self.is_cancelled() {
                         return Err(cancelled());
                     }
-                    let Some(remaining) =
-                        deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
-                    else {
-                        return Err(unreachable(format!(
-                            "Timed out connecting to the guest's v2 agent socket: {error}"
-                        )));
+                    let cap = if error.kind() == ErrorKind::ConnectionRefused {
+                        refused_deadline
+                    } else {
+                        deadline
                     };
-                    let should_sleep = error.kind() == ErrorKind::WouldBlock;
+                    let Some(remaining) =
+                        cap.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+                    else {
+                        let detail = if error.kind() == ErrorKind::ConnectionRefused {
+                            format!("Could not connect to the guest's v2 agent socket: {error}")
+                        } else {
+                            format!("Timed out connecting to the guest's v2 agent socket: {error}")
+                        };
+                        return Err(unreachable(detail));
+                    };
+                    let should_sleep =
+                        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused);
                     last_error = Some(error);
                     if should_sleep {
                         thread::sleep(remaining.min(CONNECT_RETRY_SLICE));

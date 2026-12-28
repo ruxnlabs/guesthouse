@@ -141,7 +141,7 @@ pub(super) fn run(
 ) -> Result<u8, Problem> {
     let machine = match find_machine(machines, request.machine()) {
         Ok(machine) => machine,
-        Err(error) => return report_early_failure(error.to_string(), request.json, out, err),
+        Err(error) => return report_early_failure(error.to_string(), request.json, live_stderr, out, err),
     };
     let options = CpOptions::default();
     let _signals = SignalRelay::start(options.cancel.clone());
@@ -158,8 +158,11 @@ pub(super) fn run(
     if request.json {
         return finish_json(&result, out);
     }
-    if live_stderr && let Ok(mut diagnostics) = dup_bounded_writer(&io::stderr(), DIAGNOSTIC_WRITE_TIMEOUT) {
-        return Ok(finish_text(&result, &mut diagnostics));
+    if live_stderr {
+        if let Ok(mut diagnostics) = dup_bounded_writer(&io::stderr(), DIAGNOSTIC_WRITE_TIMEOUT) {
+            return Ok(finish_text(&result, &mut diagnostics));
+        }
+        return Ok(cp_exit_code(&result));
     }
     Ok(finish_text(&result, err))
 }
@@ -171,6 +174,7 @@ pub(super) fn cp_exit_code(result: &CpResult) -> u8 {
 fn report_early_failure(
     message: String,
     json: bool,
+    live_stderr: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, Problem> {
@@ -183,6 +187,12 @@ fn report_early_failure(
     };
     if json {
         return finish_json(&result, out);
+    }
+    if live_stderr {
+        if let Ok(mut diagnostics) = dup_bounded_writer(&io::stderr(), DIAGNOSTIC_WRITE_TIMEOUT) {
+            return Ok(finish_text(&result, &mut diagnostics));
+        }
+        return Ok(cp_exit_code(&result));
     }
     Ok(finish_text(&result, err))
 }

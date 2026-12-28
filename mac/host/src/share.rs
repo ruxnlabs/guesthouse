@@ -61,6 +61,19 @@ pub fn share_problem(
     share_problem_with_home(home.as_deref(), support_dir, machines, folder)
 }
 
+/// Returns `true` when `folder` resolves to the same `(st_dev, st_ino)` as any existing ancestor
+/// of `protected` (catching macOS APFS firmlink aliases such as `/System/Volumes/Data/Users`).
+pub(crate) fn holds_by_identity(folder: &Path, protected: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(folder_meta) = fs::metadata(folder) else {
+        return false;
+    };
+    let wanted = (folder_meta.dev(), folder_meta.ino());
+    protected
+        .ancestors()
+        .any(|ancestor| fs::metadata(ancestor).is_ok_and(|meta| (meta.dev(), meta.ino()) == wanted))
+}
+
 pub(crate) fn share_problem_with_home(
     home: Option<&Path>,
     support_dir: Option<&Path>,
@@ -75,8 +88,17 @@ pub(crate) fn share_problem_with_home(
     if folder_real == Path::new("/") {
         return Some("Cannot share the Mac's root folder with a guest.".to_owned());
     }
+    if matches!(
+        folder_real.as_os_str().to_str(),
+        Some("/System" | "/System/Volumes" | "/System/Volumes/Data")
+    ) {
+        return Some("Cannot share macOS system volume roots with a guest.".to_owned());
+    }
     if let Some(home_real) = home.map(real) {
-        if folder_real == home_real || home_real.starts_with(&folder_real) {
+        if folder_real == home_real
+            || home_real.starts_with(&folder_real)
+            || holds_by_identity(&folder_real, &home_real)
+        {
             return Some(
                 "A guest can change anything inside its shared folder, so it cannot be your home folder or contain it."
                     .to_owned(),
@@ -92,7 +114,9 @@ pub(crate) fn share_problem_with_home(
         }
     }
     if let Some(support_real) = support_dir.map(real)
-        && (folder_real.starts_with(&support_real) || support_real.starts_with(&folder_real))
+        && (folder_real.starts_with(&support_real)
+            || support_real.starts_with(&folder_real)
+            || holds_by_identity(&folder_real, &support_real))
     {
         return Some(
             "The shared folder cannot overlap Guesthouse's own application support folder.".to_owned(),
@@ -108,12 +132,15 @@ pub(crate) fn share_problem_with_home(
             protected.push(launch.firmware_code.clone());
         }
         for file in protected {
-            if !file.as_os_str().is_empty() && real(&file).starts_with(&folder_real) {
-                return Some(format!(
-                    "The shared folder holds {}, which {} starts from. Choose a folder that holds no machine's disk or firmware files.",
-                    file.display(),
-                    machine.name
-                ));
+            if !file.as_os_str().is_empty() {
+                let file_real = real(&file);
+                if file_real.starts_with(&folder_real) || holds_by_identity(&folder_real, &file_real) {
+                    return Some(format!(
+                        "The shared folder holds {}, which {} starts from. Choose a folder that holds no machine's disk or firmware files.",
+                        file.display(),
+                        machine.name
+                    ));
+                }
             }
         }
     }

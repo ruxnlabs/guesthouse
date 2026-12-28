@@ -198,7 +198,11 @@ impl StagedFileCleanup {
     }
 }
 
-/// An open macOS directory handle (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
+/// Darwin open flag for opening a directory for traversal only (`O_EXEC | O_DIRECTORY`), allowing
+/// search-only drop-box folders (`0o300`) to be opened without read permission.
+const DARWIN_O_SEARCH: libc::c_int = 0x4000_0000 | libc::O_DIRECTORY;
+
+/// An open macOS directory handle (`O_SEARCH | O_CLOEXEC`).
 #[derive(Clone)]
 pub(crate) struct AnchoredDir {
     fd: Arc<OwnedFd>,
@@ -213,7 +217,7 @@ impl AnchoredDir {
     /// where macOS paths commonly traverse `/tmp -> /private/tmp`).
     pub(crate) fn open(folder: &Path) -> io::Result<Self> {
         let c_path = path_to_cstring(folder)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let flags = DARWIN_O_SEARCH | libc::O_CLOEXEC;
         // SAFETY: `c_path` is a valid NUL-terminated string.
         let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
         if raw < 0 {
@@ -223,10 +227,15 @@ impl AnchoredDir {
         Ok(Self::from_fd(unsafe { OwnedFd::from_raw_fd(raw) }))
     }
 
-    /// Opens a directory refusing a symbolic link at the final component (`O_NOFOLLOW`).
+    /// Opens a directory refusing a symbolic link at the final component (`O_NOFOLLOW`), stripping
+    /// trailing slashes first so Darwin XNU cannot resolve a symlink before applying `O_NOFOLLOW`.
     pub(crate) fn open_nofollow(folder: &Path) -> io::Result<Self> {
-        let c_path = path_to_cstring(folder)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let text = folder
+            .to_str()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "folder path is not UTF-8"))?;
+        let normalized = Path::new(strip_trailing_slashes(text));
+        let c_path = path_to_cstring(normalized)?;
+        let flags = DARWIN_O_SEARCH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `c_path` is a valid NUL-terminated string.
         let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
         if raw < 0 {
@@ -240,7 +249,7 @@ impl AnchoredDir {
     pub(crate) fn open_sub_dir_nofollow(&self, component: &str) -> io::Result<Self> {
         validate_single_component(component)?;
         let c_name = cstring_component(component)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let flags = DARWIN_O_SEARCH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `self.fd` is a valid open directory fd and `c_name` is NUL-terminated.
         let raw = unsafe { libc::openat(self.fd.as_raw_fd(), c_name.as_ptr(), flags) };
         if raw < 0 {

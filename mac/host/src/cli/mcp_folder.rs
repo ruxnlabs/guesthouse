@@ -5,7 +5,7 @@ use crate::cli::Problem;
 use crate::cli::args::McpFolderAction;
 use crate::cli::json_out::Output;
 use crate::guest_exec::AnchoredDir;
-use crate::share::share_problem;
+use crate::share::{holds_by_identity, share_problem};
 use crate::store::{self, Machine, McpFolder, McpFolderMode};
 use serde_json::{Value, json};
 use std::fs;
@@ -53,7 +53,10 @@ pub(super) fn open_folder(machines: &Path, path: &str) -> Result<(AnchoredDir, P
     let run_root = machines.with_file_name("Run");
     for ours in [machines, run_root.as_path()] {
         let ours_real = real_or_to_be(ours);
-        if ours_real.starts_with(&real) || real.starts_with(&ours_real) {
+        if ours_real.starts_with(&real)
+            || real.starts_with(&ours_real)
+            || holds_by_identity(&real, &ours_real)
+        {
             return Err(refused(HOLDS_OURS));
         }
     }
@@ -110,7 +113,7 @@ pub(super) fn summary(machine: &Machine) -> String {
 
 pub(super) fn run(
     machines: &Path,
-    mut machine: Machine,
+    machine: Machine,
     action: &McpFolderAction,
     out: &mut Output<'_>,
 ) -> Result<(), Problem> {
@@ -133,17 +136,16 @@ pub(super) fn run(
             check_name(name)?;
             let parsed_mode = McpFolderMode::named(mode)
                 .ok_or_else(|| Problem::Failed("A folder's mode is read, write or read-write.".into()))?;
-            if machine.mcp_folders.iter().any(|folder| folder.name == *name) {
-                return Err(Problem::Failed(format!(
-                    "{} already has an MCP folder called {name}.",
-                    machine.name
-                )));
-            }
             let (_, real) = open_folder(machines, path).map_err(|why| Problem::Failed(why.text().into()))?;
             let folder =
                 McpFolder { name: name.clone(), path: real.display().to_string(), mode: parsed_mode };
-            machine.mcp_folders.push(folder.clone());
-            store::set_mcp_folders(machines, &machine.id, &machine.mcp_folders).map_err(Problem::Failed)?;
+            store::add_mcp_folder(machines, &machine.id, &folder).map_err(|err| {
+                if err.starts_with("Already has") {
+                    Problem::Failed(format!("{} already has an MCP folder called {name}.", machine.name))
+                } else {
+                    Problem::Failed(err)
+                }
+            })?;
             if out.is_json() {
                 return out.write_json(&described(&folder));
             }
@@ -151,11 +153,13 @@ pub(super) fn run(
             Ok(())
         }
         McpFolderAction::Remove { name } => {
-            let Some(place) = machine.mcp_folders.iter().position(|folder| folder.name == *name) else {
-                return Err(Problem::Failed(format!("{} has no MCP folder called {name}.", machine.name)));
-            };
-            let folder = machine.mcp_folders.remove(place);
-            store::set_mcp_folders(machines, &machine.id, &machine.mcp_folders).map_err(Problem::Failed)?;
+            let folder = store::remove_mcp_folder(machines, &machine.id, name).map_err(|err| {
+                if err.starts_with("No MCP folder") {
+                    Problem::Failed(format!("{} has no MCP folder called {name}.", machine.name))
+                } else {
+                    Problem::Failed(err)
+                }
+            })?;
             if out.is_json() {
                 return out.write_json(&described(&folder));
             }

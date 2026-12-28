@@ -117,7 +117,47 @@ pub fn set_mcp_cp_max_mib(machines: &Path, id: &str, mib: Option<u32>) -> Result
     })
 }
 
+/// Atomically appends `folder` to `mcp_folders` under the machine lock, preserving unknown keys
+/// on existing entries and rejecting duplicate names inside the lock.
+pub fn add_mcp_folder(machines: &Path, id: &str, folder: &McpFolder) -> Result<(), String> {
+    let encoded = serde_json::to_value(folder).map_err(|e| e.to_string())?;
+    update_settings_json(machines, id, |settings| {
+        let map = settings.as_object_mut().ok_or_else(|| "Settings must be a JSON object.".to_owned())?;
+        let entry = map.entry("mcp_folders").or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let list = entry.as_array_mut().ok_or_else(|| "mcp_folders must be a JSON array.".to_owned())?;
+        if list.iter().any(|item| item["name"].as_str() == Some(folder.name.as_str())) {
+            return Err(format!("Already has an MCP folder called {}.", folder.name));
+        }
+        list.push(encoded.clone());
+        Ok(())
+    })
+}
+
+/// Atomically removes the `mcp_folders` entry matching `name` under the machine lock, preserving
+/// unknown keys on sibling entries and omitting `mcp_folders` when empty.
+pub fn remove_mcp_folder(machines: &Path, id: &str, name: &str) -> Result<McpFolder, String> {
+    let mut removed: Option<McpFolder> = None;
+    update_settings_json(machines, id, |settings| {
+        let map = settings.as_object_mut().ok_or_else(|| "Settings must be a JSON object.".to_owned())?;
+        let list = map
+            .get_mut("mcp_folders")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| format!("No MCP folder called {name}."))?;
+        let Some(place) = list.iter().position(|item| item["name"].as_str() == Some(name)) else {
+            return Err(format!("No MCP folder called {name}."));
+        };
+        let raw = list.remove(place);
+        removed = Some(serde_json::from_value(raw).map_err(|e| e.to_string())?);
+        if list.is_empty() {
+            map.remove("mcp_folders");
+        }
+        Ok(())
+    })?;
+    removed.ok_or_else(|| format!("No MCP folder called {name}."))
+}
+
 /// Replaces the `mcp_folders` allowlist on machine `id` atomically, omitting the key when empty.
+#[cfg(test)]
 pub fn set_mcp_folders(machines: &Path, id: &str, folders: &[McpFolder]) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         if folders.is_empty() {
@@ -129,4 +169,42 @@ pub fn set_mcp_folders(machines: &Path, id: &str, folders: &[McpFolder]) -> Resu
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn atomic_add_and_remove_mcp_folder_preserve_unknown_keys() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let vm = machines.join("dev");
+        fs::create_dir_all(&vm).unwrap();
+        let file = vm.join(super::super::MACHINE_FILE);
+        fs::write(
+            &file,
+            r#"{"name":"Dev","kind":"linux","cores":2,"memory_mb":2048,"disk":"disk.img","mcp_folders":[{"name":"a","path":"/tmp/a","mode":"read","future":"keep"}]}"#,
+        )
+        .unwrap();
+
+        let b = McpFolder { name: "b".into(), path: "/tmp/b".into(), mode: McpFolderMode::Write };
+        add_mcp_folder(&machines, "dev", &b).unwrap();
+        assert!(add_mcp_folder(&machines, "dev", &b).unwrap_err().contains("Already has"));
+
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["mcp_folders"][0]["future"], "keep");
+        assert_eq!(saved["mcp_folders"][1]["name"], "b");
+
+        let removed = remove_mcp_folder(&machines, "dev", "b").unwrap();
+        assert_eq!(removed, b);
+        let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(after["mcp_folders"].as_array().unwrap().len(), 1);
+        assert_eq!(after["mcp_folders"][0]["future"], "keep");
+
+        remove_mcp_folder(&machines, "dev", "a").unwrap();
+        let empty: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(empty.get("mcp_folders").is_none());
+    }
 }
