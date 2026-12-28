@@ -204,6 +204,20 @@ pub(super) fn stop(
     force: bool,
     out: &mut Output<'_>,
 ) -> Result<(), Problem> {
+    if status_state_label(machines, machine).state.eq_ignore_ascii_case("off") {
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": machine.name,
+                "state": "off",
+                "forced": force,
+                "already_off": true,
+                "note": Value::Null,
+            }));
+        }
+        writeln!(out.stdout(), "{} is already off.", machine.name)?;
+        return Ok(());
+    }
     let id = &machine.id;
     let mut note: Option<String> = None;
     if let Some(link) = AgentLink::open(machines) {
@@ -230,7 +244,18 @@ pub(super) fn stop(
     let run_dir = store::run_folder(machines, id);
     let pid_file = run_dir.join(crate::agent::PID_FILE);
     let Some(pid) = vmm::live_pid(&run_dir) else {
-        return Err(fail(format!("{} is not running.", machine.name)));
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": machine.name,
+                "state": "off",
+                "forced": force,
+                "already_off": true,
+                "note": Value::Null,
+            }));
+        }
+        writeln!(out.stdout(), "{} is already off.", machine.name)?;
+        return Ok(());
     };
     let ctrl = vmm::control_for_run_dir(&run_dir);
     let found = Found::now(&run_dir);

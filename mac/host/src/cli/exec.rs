@@ -67,6 +67,11 @@ impl ExecRequest {
     }
 }
 
+/// Returns `true` when `arguments` targets the `exec` subcommand.
+pub fn is_exec(arguments: &[String]) -> bool {
+    arguments.first().map(String::as_str) == Some("exec")
+}
+
 /// Returns `true` when `arguments` is a valid `exec` invocation requesting `--json`.
 pub fn wants_json(arguments: &[String]) -> bool {
     let Some((command, rest)) = arguments.split_first() else {

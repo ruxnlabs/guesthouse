@@ -150,6 +150,10 @@ pub fn report_missing_machines_folder(argv: &[String], out: &mut dyn Write, err:
         }
         return guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code();
     }
+    if exec::is_exec(argv) {
+        cp::write_bounded_stderr(&format!("guesthouse-vm: start_failed: {message}"));
+        return guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code();
+    }
     if cp::is_cp(argv) {
         return cp::report_context_error(argv, message.to_owned(), out);
     }
@@ -176,13 +180,14 @@ pub fn run_cli_with_io(
     err: &mut dyn Write,
     live_stdio: bool,
 ) -> u8 {
-    if matches!(argv.first().map(String::as_str), Some("exec" | "cp" | "mcp-agent")) {
+    let is_agent_cmd = exec::is_exec(argv) || cp::is_cp(argv);
+    if is_agent_cmd || matches!(argv.first().map(String::as_str), Some("mcp-agent")) {
         let _ = guesthouse_relay::signal::watch_for_end();
     }
     match run_with_exit(machines, argv, out, err, live_stdio) {
         Ok(code) => code,
         Err(problem @ Problem::Usage(_)) => {
-            if cp::is_cp(argv) && live_stdio {
+            if is_agent_cmd && live_stdio {
                 cp::write_bounded_stderr(&problem.to_string());
             } else {
                 let _ = writeln!(err, "{problem}");
@@ -190,7 +195,7 @@ pub fn run_cli_with_io(
             2
         }
         Err(problem) => {
-            if cp::is_cp(argv) {
+            if is_agent_cmd {
                 if live_stdio {
                     cp::write_bounded_stderr(&problem.to_string());
                 } else {
@@ -401,6 +406,34 @@ pub(crate) fn find_machine(machines: &Path, name_or_id: &str) -> Result<Machine,
     }
 }
 
+fn remote_view_json(machines: &Path, m: &Machine) -> Option<serde_json::Value> {
+    if !m.remote_view {
+        return None;
+    }
+    let run_dir = store::run_folder(machines, &m.id);
+    let live = crate::process::read_file(&run_dir.join(crate::remote::PID_FILE))
+        .is_some_and(|pid| crate::process::is_running(&pid));
+    let (mut port, mut address, mut fingerprint) = (m.remote_port, None::<String>, None::<String>);
+    if live && let Ok(log) = fs::read_to_string(run_dir.join(crate::remote::LOG_FILE)) {
+        for line in log.lines().rev() {
+            if let Some(crate::remote::LogEvent::Listening {
+                port: listening_port, fingerprint: fp, ..
+            }) = crate::remote::parse_line(line)
+            {
+                port = Some(listening_port);
+                address = guesthouse_relay::lan_address().map(|ip| ip.to_string());
+                fingerprint = Some(fp);
+                break;
+            }
+        }
+    }
+    Some(json!({
+        "port": port,
+        "address": address,
+        "fingerprint": fingerprint,
+    }))
+}
+
 fn list_machines(machines: &Path, out: &mut Output<'_>) -> Result<(), Problem> {
     let listing = store::list(machines).map_err(|e| Problem::Failed(e.to_string()))?;
     if out.is_json() {
@@ -409,7 +442,7 @@ fn list_machines(machines: &Path, out: &mut Output<'_>) -> Result<(), Problem> {
             .iter()
             .map(|m| {
                 let state = ops::status_state_label(machines, m);
-                let remote = m.remote_view.then(|| json!({ "port": m.remote_port }));
+                let remote = remote_view_json(machines, m);
                 json!({
                     "id": m.id,
                     "name": m.name,

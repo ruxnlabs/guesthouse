@@ -417,7 +417,7 @@ fn send_native_steps(socket: &Path, steps: &[NativeInputStep]) -> Result<usize, 
 }
 
 fn find_snap_helper() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
     let dir = exe.parent()?;
     [dir.join(SNAP_HELPER), dir.parent()?.join("Helpers").join(SNAP_HELPER)]
         .into_iter()
