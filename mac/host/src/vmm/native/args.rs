@@ -429,6 +429,13 @@ pub(crate) fn command_args_with_env(
     } else {
         push("--console-log", run_dir.join("serial.log").display().to_string());
     }
+    if linux || windows {
+        let guest_sock = run_dir.join(launch::AGENT_GUEST_SOCKET_NAME);
+        push(
+            "--virtio-serial-port",
+            format!("{}={}", guesthouse_guest_exec::v2::AGENT_V2_PORT_NAME, guest_sock.display()),
+        );
+    }
     push("--vmm-sock", run_dir.join(NATIVE_CONTROL_SOCKET).display().to_string());
     push("--pid-file", run_dir.join(NATIVE_PID_FILE).display().to_string());
 

@@ -5,8 +5,12 @@ use super::{LINUX, Launch, MAX_SOCKET_PATH, ShareWay, WEBDAV_SOCKET, WINDOWS, ha
 use crate::extra_disks::DiskController;
 use std::path::{Path, PathBuf};
 
+/// Virtio-serial socket filename inside `<run_dir>` bridging `guesthouse-vmm` to `agent-broker`.
+/// Kept <= 14 bytes (`audio-sup.sock`) to preserve macOS `MAX_SOCKET_PATH` budget for machine IDs.
+pub(crate) const AGENT_GUEST_SOCKET_NAME: &str = "agent-v2g.sock";
+
 /// Native VMM and helper sockets created under `run_dir` that must fit within `MAX_SOCKET_PATH`.
-pub(crate) const NATIVE_RUN_SOCKETS: [&str; 11] = [
+pub(crate) const NATIVE_RUN_SOCKETS: [&str; 13] = [
     "audio-sup.sock",
     "dns-watch.sock",
     "fsd-sup.sock",
@@ -15,6 +19,8 @@ pub(crate) const NATIVE_RUN_SOCKETS: [&str; 11] = [
     "usb-sup.sock",
     "camera.sock",
     crate::vmm::NATIVE_CONTROL_SOCKET,
+    AGENT_GUEST_SOCKET_NAME,
+    crate::agent::bus_helpers::AGENT_V2_SOCKET_NAME,
     "mic.sock",
     "vdec.sock",
     WEBDAV_SOCKET,

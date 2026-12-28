@@ -159,6 +159,10 @@ fn command_args_emits_full_linux_desktop_guesthouse_bus_pvg_balloon_and_ram_swap
     );
     assert_eq!(flag_values(&args, "--hostfwd"), ["tcp:2222:22", "udp:5353:5353"]);
     assert_eq!(
+        flag_values(&args, "--virtio-serial-port"),
+        ["com.ruxn.guesthouse.agent.v2=/s/Run/fed/agent-v2g.sock"]
+    );
+    assert_eq!(
         flag_values(&args, "--fw-cfg"),
         [
             "opt/com.ruxn.guesthouse/scale=2",
@@ -318,6 +322,10 @@ fn command_args_emits_full_windows_11_arm64_contract() {
         [r#"{"path":"/vm/win11/games.img","read_only":false,"controller":"nvme","serial":"extra1"}"#]
     );
     assert_absent(&args, &["--smbios-oem", "--tpm-builtin", "--ram-swap-mb", "--fw-cfg"]);
+    assert_eq!(
+        flag_values(&args, "--virtio-serial-port"),
+        ["com.ruxn.guesthouse.agent.v2=/s/Run/win11/agent-v2g.sock"]
+    );
 
     // Opt-in Windows TSO emits `--tso=1` without Linux FEX `--fw-cfg` entries.
     let tso_win = Launch { tso: true, ..win.clone() };
@@ -367,6 +375,10 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     assert_eq!(offline_args.len() % 2, 0, "all flags take one value: {offline_args:?}");
     assert_eq!(flag_values(&offline_args, "--no-net"), ["1"]);
     assert_eq!(flag_values(&offline_args, "--guesthouse-bus"), ["input+stream"]);
+    assert_eq!(
+        flag_values(&offline_args, "--virtio-serial-port"),
+        ["com.ruxn.guesthouse.agent.v2=/s/Run/win11/agent-v2g.sock"]
+    );
     assert!(flag_values(&offline_args, "--mac").is_empty());
     assert!(flag_values(&offline_args, "--hostfwd").is_empty());
     assert!(flag_values(&offline_args, "--mtu").is_empty());
