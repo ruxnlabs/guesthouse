@@ -269,6 +269,15 @@ struct Settings {
     /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest (`op: "exec"`).
     #[serde(default)]
     allow_mcp_exec: bool,
+    /// Opt-in gate allowing `ruxn-mcp` guest commands to request elevation (`admin: true`).
+    #[serde(default)]
+    allow_mcp_admin: bool,
+    /// Named host folders allowlisted for single-file MCP copies.
+    #[serde(default)]
+    mcp_folders: Vec<McpFolder>,
+    /// Optional per-VM maximum file size for MCP copies, in MiB (`1..=512`; default `64`).
+    #[serde(default)]
+    mcp_cp_max_mib: Option<u32>,
     /// Preferred VMM backend (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"` loads as `Auto`).
     #[serde(default)]
     vmm: crate::vmm::VmmPreference,
@@ -392,6 +401,15 @@ pub struct Machine {
     pub allow_mcp: bool,
     /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest.
     pub allow_mcp_exec: bool,
+    /// Opt-in gate allowing `ruxn-mcp` guest commands to request elevation.
+    #[serde(default)]
+    pub allow_mcp_admin: bool,
+    /// Named host folders allowlisted for single-file MCP copies.
+    #[serde(default)]
+    pub mcp_folders: Vec<McpFolder>,
+    /// Optional per-VM maximum file size for MCP copies, in MiB (`None` uses 64 MiB default).
+    #[serde(default)]
+    pub mcp_cp_max_mib: Option<u32>,
     /// Preferred VMM backend (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"` loads as `Auto`).
     #[serde(default)]
     pub vmm: crate::vmm::VmmPreference,
@@ -602,6 +620,9 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         secure_boot: settings.secure_boot,
         allow_mcp: settings.allow_mcp,
         allow_mcp_exec: settings.allow_mcp_exec,
+        allow_mcp_admin: settings.allow_mcp_admin,
+        mcp_folders: settings.mcp_folders,
+        mcp_cp_max_mib: settings.mcp_cp_max_mib,
         vmm: settings.vmm,
         require_confinement: settings.require_confinement,
         hdr: settings.hdr,
@@ -640,13 +661,11 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
     })
 }
 
-/// Opt-in gate allowing or forbidding `ruxn-mcp` guest command execution on machine `id`.
-pub fn set_allow_mcp_exec(machines: &Path, id: &str, on: bool) -> Result<(), String> {
-    update_settings_json(machines, id, |settings| {
-        settings["allow_mcp_exec"] = on.into();
-        Ok(())
-    })
-}
+mod mcp_settings;
+pub use mcp_settings::{
+    DEFAULT_MCP_CP_MAX_MIB, MAX_MCP_CP_MAX_MIB, McpFolder, McpFolderMode, set_allow_mcp_admin,
+    set_allow_mcp_exec, set_mcp_cp_max_mib, set_mcp_folders,
+};
 
 /// Returns the VMM backend preference configured in `machine.json` (`VmmPreference::Auto` when absent).
 pub fn vmm_preference(machines: &Path, id: &str) -> Result<crate::vmm::VmmPreference, String> {

@@ -44,6 +44,10 @@ const DROP_KEYS: &[&str] = &[
     // The person's own choices on this Mac. An archive from someone else must not make them.
     "clipboard",
     "allow_mcp",
+    "allow_mcp_exec",
+    "allow_mcp_admin",
+    "mcp_folders",
+    "mcp_cp_max_mib",
     // A key older versions wrote; its file is not carried.
     "option_rom",
 ];
@@ -443,6 +447,11 @@ mod tests {
                 "shared_folder_virtiofs_project": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
                 "remote_port": 5955,
+                "allow_mcp": true,
+                "allow_mcp_exec": true,
+                "allow_mcp_admin": true,
+                "mcp_cp_max_mib": 128,
+                "mcp_folders": [{"name": "proj", "path": machines.join("Shared"), "mode": "read_write"}],
                 "network": { "mode": "bridged", "bridge_interface": "en0", "mac": "52:54:00:aa:bb:cc" }
             })
             .to_string(),
@@ -478,6 +487,16 @@ mod tests {
         assert!(raw.get("share_drive").is_none());
         assert!(raw.get("share_quarantine").is_none());
         assert!(raw.get("shared_folder_virtiofs_project").is_none());
+        assert!(raw.get("allow_mcp").is_none());
+        assert!(raw.get("allow_mcp_exec").is_none());
+        assert!(raw.get("allow_mcp_admin").is_none());
+        assert!(raw.get("mcp_folders").is_none());
+        assert!(raw.get("mcp_cp_max_mib").is_none());
+        assert!(!imported.allow_mcp);
+        assert!(!imported.allow_mcp_exec);
+        assert!(!imported.allow_mcp_admin);
+        assert!(imported.mcp_folders.is_empty());
+        assert_eq!(imported.mcp_cp_max_mib, None);
         assert!(raw["network"]["bridge_interface"].is_null());
         assert_ne!(raw["network"]["mac"].as_str(), Some("52:54:00:aa:bb:cc"));
     }
@@ -544,6 +563,11 @@ mod tests {
         settings["clipboard"] = true.into();
         settings["on_close"] = "shutdown".into();
         settings["allow_mcp"] = true.into();
+        settings["allow_mcp_exec"] = true.into();
+        settings["allow_mcp_admin"] = true.into();
+        settings["mcp_cp_max_mib"] = 256.into();
+        settings["mcp_folders"] =
+            serde_json::json!([{"name": "proj", "path": root.0.display().to_string(), "mode": "read"}]);
         settings["qmp"] = "/tmp/someone-else.sock".into();
         settings["frames"] = "guesthouse.another".into();
         settings["extra_disks"] = serde_json::json!([{ "path": "extra-1.img" }]);
@@ -560,6 +584,10 @@ mod tests {
         assert!(!machine.clipboard_shared);
         assert_eq!(machine.on_close, store::OnClose::Default);
         assert!(!machine.allow_mcp);
+        assert!(!machine.allow_mcp_exec);
+        assert!(!machine.allow_mcp_admin);
+        assert!(machine.mcp_folders.is_empty());
+        assert_eq!(machine.mcp_cp_max_mib, None);
         let folder = machines.join(&id);
         assert_eq!(
             machine.qmp.as_deref(),
