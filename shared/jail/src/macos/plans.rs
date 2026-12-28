@@ -139,6 +139,46 @@ pub fn usb_helper(unlink_paths: &[&Path], vmm_pid_file: Option<&Path>) -> io::Re
     Ok(Plan { rules, usb_helper: true, ..Plan::nothing() })
 }
 
+/// Seatbelt plan for `guesthouse-bus-helper agent-broker`, bridging `guest_socket`
+/// (`<run_dir>/agent-v2g.sock`) to the multi-client `client_socket` (`<run_dir>/agent-v2.sock`).
+///
+/// Denies everything by default: zero TCP/UDP networking, zero fork/exec, zero Mach service
+/// lookups, and zero arbitrary filesystem access. Grants only:
+/// - `network-outbound` connect and `file-read-metadata` on resolved `guest_socket`;
+/// - `file-read-metadata` on resolved `client_socket`'s parent directory;
+/// - `network-bind`, `network-inbound`, `file-write-data`, `file-write-create`,
+///   `file-write-mode`, `file-write-unlink`, and `file-read-metadata` on resolved `client_socket`;
+/// - optional read-only access to resolved `vmm_pid_file` so `SignalRelay` can watch VMM exit.
+pub fn agent_broker(
+    guest_socket: &Path,
+    client_socket: &Path,
+    vmm_pid_file: Option<&Path>,
+) -> io::Result<Plan> {
+    let real_guest = super::resolve(guest_socket)?;
+    let real_client = super::resolve(client_socket)?;
+    let mut rules = Vec::with_capacity(11);
+    push_unique(&mut rules, Rule::allow(Access::Connect, Place::Exactly(real_guest.clone())));
+    push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(real_guest)));
+    if let Some(parent) = real_client.parent() {
+        push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(parent.to_path_buf())));
+    }
+    for access in [
+        Access::BindUnix,
+        Access::AcceptUnix,
+        Access::WriteFile,
+        Access::WriteMode,
+        Access::Unlink,
+        Access::Stat,
+    ] {
+        push_unique(&mut rules, Rule::allow(access, Place::Exactly(real_client.clone())));
+    }
+    if let Some(pid_file) = vmm_pid_file {
+        let resolved = super::resolve(pid_file)?;
+        push_unique(&mut rules, Rule::allow(Access::Read, Place::Exactly(resolved)));
+    }
+    Ok(Plan { rules, ..Plan::nothing() })
+}
+
 /// Seatbelt plan for `guesthouse-bus-helper fs-supervisor`, entered after
 /// `BoundFsdSupervisor::bind` has canonicalized `share_path`, bound `fsd-sup.sock`, and
 /// detached its pre-Seatbelt fixed-spec `guesthouse-fsd` launcher while still single-threaded.
@@ -851,6 +891,56 @@ mod tests {
 
         assert!(fs_supervisor(Some(Path::new("relative/share")), &[]).is_err());
         assert!(fs_supervisor(None, &[Path::new("relative/fsd.sock")]).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agent_broker_grants_only_exact_sockets_parent_stat_and_optional_pid() {
+        let dir = std::env::temp_dir().join(format!("gh-jail-agent-broker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guest = dir.join("agent-v2g.sock");
+        let client = dir.join("agent-v2.sock");
+        let pid_file = dir.join("vmm.pid");
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+
+        let plan = agent_broker(&guest, &client, Some(&pid_file)).unwrap();
+        assert!(!plan.network);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+
+        let profile = plan.profile();
+        assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!profile.text.contains("process-fork"));
+        assert!(!profile.text.contains("process-exec"));
+        assert!(!profile.text.contains("mach-lookup"));
+        assert!(profile.text.contains("(allow network-outbound (literal (param \"PATH0\")))\n"));
+        assert!(
+            profile.text.contains("(allow network-bind (local unix-socket (literal (param \"PATH2\"))))\n")
+        );
+        assert!(
+            profile
+                .text
+                .contains("(allow network-inbound (local unix-socket (literal (param \"PATH2\"))))\n")
+        );
+        assert!(profile.text.contains("(allow file-write-mode (literal (param \"PATH2\")))\n"));
+        assert!(profile.text.contains("(allow file-write-unlink (literal (param \"PATH2\")))\n"));
+        assert_eq!(
+            profile.parameters,
+            [
+                ("PATH0".to_owned(), real_dir.join("agent-v2g.sock").as_os_str().as_encoded_bytes().to_vec()),
+                ("PATH1".to_owned(), real_dir.as_os_str().as_encoded_bytes().to_vec()),
+                ("PATH2".to_owned(), real_dir.join("agent-v2.sock").as_os_str().as_encoded_bytes().to_vec()),
+                ("PATH3".to_owned(), real_dir.join("vmm.pid").as_os_str().as_encoded_bytes().to_vec()),
+            ]
+        );
+
+        let no_pid = agent_broker(&guest, &client, None).unwrap();
+        assert_eq!(no_pid.rules.len(), plan.rules.len() - 1);
+        assert!(agent_broker(Path::new("rel/guest.sock"), &client, None).is_err());
+        assert!(agent_broker(&guest, Path::new("rel/client.sock"), None).is_err());
+        assert!(agent_broker(&guest, &client, Some(Path::new("rel/vmm.pid"))).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
