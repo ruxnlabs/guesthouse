@@ -40,6 +40,21 @@ fn the_account_file_is_read_as_the_guests_scripts_read_it() {
 }
 
 #[test]
+fn the_mac_desktop_user_file_is_read_and_validated() {
+    for (text, name) in [("ana\n", Some("ana")), ("ana\r\n", Some("ana")), ("\n", None), ("", None)] {
+        let path = file_with("desktop-user", text);
+        assert_eq!(read_desktop_user(&path).unwrap().as_deref(), name, "{text:?}");
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(read_desktop_user(Path::new("/no/such/file")).unwrap(), None);
+    for (number, text) in ["root\n", "ana b\n", "0\n"].into_iter().enumerate() {
+        let path = file_with(&format!("desktop-wrong-{number}"), text);
+        assert!(read_desktop_user(&path).is_err(), "{text:?}");
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn a_wrong_name_in_the_account_file_is_no_reason_to_take_another() {
     for (number, text) in ["user=root\n", "user=ana b\n", "user=0\n"].into_iter().enumerate() {
         let path = file_with(&format!("wrong-{number}"), text);

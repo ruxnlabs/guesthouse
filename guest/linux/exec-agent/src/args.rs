@@ -13,7 +13,7 @@ usage: guesthouse-exec-agent [--default-user NAME] [--cgroup-root PATH] [--max-s
 Runs commands for the host, which speaks on stdin and stdout, or on a port.
 
   --default-user NAME   whom a command without admin rights runs as
-                        (default: the user in /etc/nvfwd/account.conf, or desk)
+                        (default: /etc/nvfwd/account.conf, /etc/guesthouse/desktop-user, or desk)
   --cgroup-root PATH    the cgroup v2 folder to make each command's cgroup in
                         (default: the agent's own cgroup)
   --max-streams N       how many commands may run at once (default: 32)
