@@ -593,6 +593,148 @@ fn windows_legacy_large_scripts_stage_in_chunks_under_createprocess_limit() {
     srv.join().unwrap();
 }
 
+#[test]
+fn windows_legacy_detached_error_guards_and_staging_cleanup() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("agent.sock");
+
+    let decode_ps = |argv: &[serde_json::Value]| -> String {
+        let pos = argv.iter().position(|a| a == "-EncodedCommand").unwrap();
+        let b64 = argv[pos + 1].as_str().unwrap();
+        let raw = decode_base64(b64);
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        String::from_utf16(&units).unwrap()
+    };
+    let extract_quoted = |text: &str, marker: &str| -> String {
+        let start = text.find(marker).unwrap() + marker.len();
+        let end = text[start..].find('\'').unwrap() + start;
+        text[start..end].to_owned()
+    };
+
+    // 1. Detached winget inline fast path verifies BOM, ErrorActionPreference, null guards, and TOCTOU recheck.
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = thread::spawn(move || {
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(s1.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let start_ps = decode_ps(v1["argv"].as_array().unwrap());
+        assert!(start_ps.starts_with("$ErrorActionPreference = 'Stop';"), "{start_ps}");
+        assert!(start_ps.contains("-ErrorAction Stop") && start_ps.contains("$p.Id -le 0"));
+        let step_bytes = decode_base64(&extract_quoted(&start_ps, "FromBase64String('"));
+        assert!(step_bytes.starts_with(UTF8_BOM), "detached Windows script missing UTF-8 BOM");
+        let step_text = String::from_utf8(step_bytes[UTF8_BOM.len()..].to_vec()).unwrap();
+        assert!(step_text.contains("$ErrorActionPreference = 'Stop';"), "{step_text}");
+        assert!(step_text.contains("-ErrorAction Stop") && step_text.contains("$null -eq $p"));
+        let child_b64 = extract_quoted(&start_ps, "'-EncodedCommand','");
+        let child_raw = decode_base64(&child_b64);
+        let child_units: Vec<u16> =
+            child_raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let child_ps = String::from_utf16(&child_units).unwrap();
+        assert!(child_ps.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(child_ps.contains("$p") && child_ps.contains("$rc") && child_ps.contains("$_"));
+        assert!(child_ps.contains("$null -eq $p"));
+        assert!(child_ps.contains("Move-Item -LiteralPath $rcTmp -Destination $rcFile -Force"));
+        writeln!(s1, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#).unwrap();
+
+        let (mut s2, _) = listener.accept().unwrap();
+        line.clear();
+        BufReader::new(s2.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let poll_ps = decode_ps(v2["argv"].as_array().unwrap());
+        assert!(poll_ps.contains("$pidVal -gt 0"));
+        assert_eq!(poll_ps.matches("Test-Path -LiteralPath $rcFile").count(), 2);
+        writeln!(s2, r#"{{"ok":true,"exit_code":0,"stdout":"DONE:0\n","stderr":"","timed_out":false}}"#)
+            .unwrap();
+    });
+    legacy::run_windows_winget(
+        &sock,
+        &["install".into(), "Git.Git".into()],
+        Duration::from_secs(600),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    srv.join().unwrap();
+    let _ = fs::remove_file(&sock);
+
+    // 2. Mid-chunk staging failure cleans up the temporary directory and preserves the original error.
+    let big_script = format!("Write-Output '{}'\n", "y".repeat(32 * 1024));
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = thread::spawn(move || {
+        let mut saw_cleanup = false;
+        let mut count = 0;
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let decoded = decode_ps(v["argv"].as_array().unwrap());
+            count += 1;
+            if count == 2 {
+                writeln!(
+                    s,
+                    r#"{{"ok":true,"exit_code":1,"stdout":"","stderr":"disk full","timed_out":false}}"#
+                )
+                .unwrap();
+            } else if decoded.contains("Remove-Item") && decoded.contains("-Recurse") {
+                saw_cleanup = true;
+                writeln!(s, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#)
+                    .unwrap();
+                break;
+            } else {
+                writeln!(s, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#)
+                    .unwrap();
+            }
+        }
+        assert!(saw_cleanup, "expected staging failure cleanup");
+    });
+    let err =
+        legacy::run_windows_script(&sock, &big_script, Duration::from_secs(120), Duration::from_millis(1))
+            .unwrap_err();
+    assert_eq!(err, "disk full");
+    srv.join().unwrap();
+    let _ = fs::remove_file(&sock);
+
+    // 3. Non-zero poll exit triggers kill and fails even when stdout is non-empty.
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = thread::spawn(move || {
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(s1.try_clone().unwrap()).read_line(&mut line).unwrap();
+        writeln!(
+            s1,
+            r#"{{"ok":true,"exit_code":2,"stdout":"unexpected noise","stderr":"","timed_out":false}}"#
+        )
+        .unwrap();
+        let (mut s2, _) = listener.accept().unwrap();
+        line.clear();
+        BufReader::new(s2.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(v2["command"].as_str().unwrap().contains("kill -TERM"));
+        writeln!(s2, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#).unwrap();
+    });
+    let err = legacy::poll_detached_step(
+        &sock,
+        || ExecRequest {
+            argv: vec![],
+            command: Some("poll".into()),
+            cwd: None,
+            timeout: Duration::from_secs(5),
+        },
+        || ExecRequest {
+            argv: vec![],
+            command: Some("kill -TERM -1".into()),
+            cwd: None,
+            timeout: Duration::from_secs(5),
+        },
+        Duration::from_secs(5),
+        Duration::from_millis(1),
+    )
+    .unwrap_err();
+    assert_eq!(err, "unexpected noise");
+    srv.join().unwrap();
+}
+
 fn decode_base64(input: &str) -> Vec<u8> {
     let val = |b: u8| -> u8 {
         match b {

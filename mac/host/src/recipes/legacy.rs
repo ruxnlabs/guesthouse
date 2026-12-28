@@ -51,6 +51,9 @@ pub(super) fn run_ubuntu(
            rm -rf \"$d\"; printf 'DONE:%s\\n%s' \"$rc\" \"$err\"; \
          elif [ -f \"$d/pid\" ] && kill -0 \"$(cat \"$d/pid\")\" 2>/dev/null; then \
            printf 'RUNNING'; \
+         elif [ -f \"$d/rc\" ]; then \
+           rc=$(cat \"$d/rc\"); err=$(tail -c 4096 \"$d/err\" 2>/dev/null || true); \
+           rm -rf \"$d\"; printf 'DONE:%s\\n%s' \"$rc\" \"$err\"; \
          else \
            err=$(tail -c 4096 \"$d/err\" 2>/dev/null || true); \
            rm -rf \"$d\"; printf 'GONE\\n%s' \"$err\"; \
@@ -98,7 +101,10 @@ pub(super) fn run_windows_winget(
         return run_step_req(socket, &req);
     }
     let ps_cmd = format!(
-        "$p = Start-Process -FilePath 'winget' -ArgumentList @({}) -Wait -PassThru -NoNewWindow; exit [int]$p.ExitCode",
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Start-Process -FilePath 'winget' -ArgumentList @({}) -Wait -PassThru -NoNewWindow -ErrorAction Stop; \
+         if ($null -eq $p -or $null -eq $p.ExitCode) {{ exit 1 }}; \
+         exit [int]$p.ExitCode",
         args.iter().map(|a| ps_quote(a)).collect::<Vec<_>>().join(",")
     );
     run_windows_script(socket, &ps_cmd, timeout, poll_interval)
@@ -143,15 +149,16 @@ pub(super) fn run_windows_script(
     // Construct the child runner script with literal single-quoted paths so no PowerShell
     // variables (`$p`, `$rc`, `$_`) expand prematurely in the launcher process.
     let child_runner = format!(
-        "$d = {dir_q}\n\
+        "$ErrorActionPreference = 'Stop'\n\
+         $d = {dir_q}\n\
          $step = Join-Path $d 'step.ps1'\n\
          $stderr = Join-Path $d 'stderr.txt'\n\
          $rcTmp = Join-Path $d 'rc.tmp'\n\
          $rcFile = Join-Path $d 'rc.txt'\n\
          $rc = 1\n\
          try {{\n\
-           $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', $step) -Wait -PassThru -WindowStyle Hidden -RedirectStandardError $stderr\n\
-           $rc = [int]$p.ExitCode\n\
+           $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', $step) -Wait -PassThru -WindowStyle Hidden -RedirectStandardError $stderr -ErrorAction Stop\n\
+           if ($null -eq $p -or $null -eq $p.ExitCode) {{ $rc = 1 }} else {{ $rc = [int]$p.ExitCode }}\n\
          }} catch {{\n\
            $_ | Out-File -LiteralPath (Join-Path $d 'err.txt') -Encoding UTF8\n\
            $rc = 1\n\
@@ -163,16 +170,20 @@ pub(super) fn run_windows_script(
     let child_b64 = encode_utf16le_base64(&child_runner);
     let start_ps = if b64.len() <= WIN_STAGE_CHUNK_B64_CHARS {
         format!(
-            "$d = {dir_q}; New-Item -ItemType Directory -Path $d -Force | Out-Null; \
+            "$ErrorActionPreference = 'Stop'; \
+             $d = {dir_q}; New-Item -ItemType Directory -Path $d -Force | Out-Null; \
              [IO.File]::WriteAllBytes((Join-Path $d 'step.ps1'), [Convert]::FromBase64String('{b64}')); \
-             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{child_b64}') -WindowStyle Hidden -PassThru; \
+             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{child_b64}') -WindowStyle Hidden -PassThru -ErrorAction Stop; \
+             if ($null -eq $p -or $p.Id -le 0) {{ throw 'Failed to launch detached runner' }}; \
              Set-Content -LiteralPath (Join-Path $d 'pid.txt') -Value $p.Id -Encoding ASCII"
         )
     } else {
         stage_windows_script_file(socket, &dir_q, &b64)?;
         format!(
-            "$d = {dir_q}; \
-             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{child_b64}') -WindowStyle Hidden -PassThru; \
+            "$ErrorActionPreference = 'Stop'; \
+             $d = {dir_q}; \
+             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{child_b64}') -WindowStyle Hidden -PassThru -ErrorAction Stop; \
+             if ($null -eq $p -or $p.Id -le 0) {{ throw 'Failed to launch detached runner' }}; \
              Set-Content -LiteralPath (Join-Path $d 'pid.txt') -Value $p.Id -Encoding ASCII"
         )
     };
@@ -187,15 +198,22 @@ pub(super) fn run_windows_script(
          $pidFile = Join-Path $d 'pid.txt'; \
          $stderr = Join-Path $d 'stderr.txt'; \
          $errTxt = Join-Path $d 'err.txt'; \
-         if (Test-Path -LiteralPath $rcFile) {{ \
+         function Read-Done {{ \
            $rc = (Get-Content -LiteralPath $rcFile -Raw).Trim(); \
            $err = if (Test-Path -LiteralPath $stderr) {{ Get-Content -LiteralPath $stderr -Raw }} else {{ '' }}; \
            if (-not $err -and (Test-Path -LiteralPath $errTxt)) {{ $err = Get-Content -LiteralPath $errTxt -Raw }}; \
            Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; \
            Write-Output (\"DONE:\" + $rc + \"`n\" + $err) \
-         }} elseif ((Test-Path -LiteralPath $pidFile) -and (Get-Process -Id ([int](Get-Content -LiteralPath $pidFile -Raw).Trim()) -ErrorAction SilentlyContinue)) {{ \
+         }}; \
+         $pidVal = 0; \
+         if (Test-Path -LiteralPath $pidFile) {{ \
+           [void][int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(), [ref]$pidVal) \
+         }}; \
+         if (Test-Path -LiteralPath $rcFile) {{ Read-Done }} \
+         elseif ($pidVal -gt 0 -and (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)) {{ \
            Write-Output 'RUNNING' \
-         }} else {{ \
+         }} elseif (Test-Path -LiteralPath $rcFile) {{ Read-Done }} \
+         else {{ \
            $err = if (Test-Path -LiteralPath $stderr) {{ Get-Content -LiteralPath $stderr -Raw }} else {{ '' }}; \
            Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; \
            Write-Output (\"GONE`n\" + $err) \
@@ -203,8 +221,11 @@ pub(super) fn run_windows_script(
     );
     let kill_ps = format!(
         "$d = {dir_q}; $pidFile = Join-Path $d 'pid.txt'; \
+         $pidVal = 0; \
          if (Test-Path -LiteralPath $pidFile) {{ \
-           $pidVal = [int](Get-Content -LiteralPath $pidFile -Raw).Trim(); \
+           [void][int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(), [ref]$pidVal) \
+         }}; \
+         if ($pidVal -gt 0) {{ \
            Start-Process -FilePath 'taskkill.exe' -ArgumentList @('/T','/F','/PID',$pidVal) -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue \
          }}; \
          Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue"
@@ -263,9 +284,10 @@ pub(super) fn poll_detached_step(
                 detail.to_owned()
             });
         }
-        if poll.exit_code != 0 && out.is_empty() {
+        if poll.exit_code != 0 {
             let _ = guest_channel::exec(socket, &build_kill());
             let detail = poll.stderr.trim();
+            let detail = if detail.is_empty() { out.trim() } else { detail };
             return Err(if detail.is_empty() {
                 format!("Exited with status {}.", poll.exit_code)
             } else {
