@@ -2766,6 +2766,7 @@ dependencies = [
  "guesthouse-idle-core",
  "guesthouse-mcp-core",
  "guesthouse-recipes-core",
+ "guesthouse-relay",
  "guesthouse-remote-view-core",
  "guesthouse-report-core",
  "guesthouse-settings-core",
