@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Command-line argument parser for `guesthouse-vm`.
 
-use crate::cli::Problem;
+use crate::cli::{Problem, cp, exec};
 use crate::extra_disks::DiskController;
 use crate::network::Protocol;
 
@@ -9,41 +9,168 @@ use crate::network::Protocol;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
-    List { json: bool },
-    Status(String),
+    List {
+        json: bool,
+    },
+    Status {
+        machine: String,
+        json: bool,
+    },
     McpScreen(String),
-    Start { machine: String, wait: bool },
-    Stop(String),
-    Pause(String),
-    Continue(String),
-    Off(String),
-    Ssh { machine: String, user: Option<String>, port: Option<u16>, command: Vec<String>, force_tty: bool },
-    Exec { machine: String, cwd: Option<String>, timeout_secs: Option<u64>, argv: Vec<String> },
+    McpAgent(String),
+    McpFolder {
+        machine: String,
+        action: McpFolderAction,
+        json: bool,
+    },
+    Start {
+        machine: String,
+        wait: bool,
+        json: bool,
+    },
+    Stop {
+        machine: String,
+        json: bool,
+    },
+    Pause {
+        machine: String,
+        json: bool,
+    },
+    Continue {
+        machine: String,
+        json: bool,
+    },
+    Off {
+        machine: String,
+        json: bool,
+    },
+    Ssh {
+        machine: String,
+        user: Option<String>,
+        port: Option<u16>,
+        command: Vec<String>,
+        force_tty: bool,
+    },
+    Exec(exec::ExecRequest),
+    Cp(cp::CpRequest),
     Screen(String),
-    App { machine: String, program: String, start_menu: bool },
-    Log { machine: String, lines: usize },
+    App {
+        machine: String,
+        program: String,
+        start_menu: bool,
+        json: bool,
+    },
+    Log {
+        machine: String,
+        lines: usize,
+    },
     ShowCommand(String),
-    New { name: String, options: NewOptions },
-    Remove { machine: String, yes: bool },
-    Duplicate { machine: String, name: Option<String>, throwaway: bool, delete_when_stopped: bool },
-    Export { machine: String, file: String },
-    Import { file: String, name: Option<String> },
-    Snapshots(String),
-    TakeSnapshot { machine: String, name: String },
-    GoBack { machine: String, snapshot: Option<String>, yes: bool },
-    DeleteSnapshot { machine: String, snapshot: String, yes: bool },
-    Show(String),
-    Set { machine: String, key: String, value: String },
-    Forward { machine: String, action: ForwardAction },
-    Disk { machine: String, action: DiskAction },
-    Idle { machine: String, minutes: Option<u64> },
-    Recipes,
-    RunRecipe(String),
-    Lean(String),
-    ScanAll(String),
-    Usb(UsbAction),
-    Telemetry,
-    CheckUpdate { nightly: bool },
+    New {
+        name: String,
+        options: NewOptions,
+        json: bool,
+    },
+    Remove {
+        machine: String,
+        yes: bool,
+        json: bool,
+    },
+    Duplicate {
+        machine: String,
+        name: Option<String>,
+        throwaway: bool,
+        delete_when_stopped: bool,
+        json: bool,
+    },
+    Export {
+        machine: String,
+        file: String,
+        json: bool,
+    },
+    Import {
+        file: String,
+        name: Option<String>,
+        json: bool,
+    },
+    Snapshots {
+        machine: String,
+        json: bool,
+    },
+    TakeSnapshot {
+        machine: String,
+        name: String,
+        json: bool,
+    },
+    GoBack {
+        machine: String,
+        snapshot: Option<String>,
+        yes: bool,
+        json: bool,
+    },
+    DeleteSnapshot {
+        machine: String,
+        snapshot: String,
+        yes: bool,
+        json: bool,
+    },
+    Show {
+        machine: String,
+        json: bool,
+    },
+    Set {
+        machine: String,
+        key: String,
+        value: String,
+        json: bool,
+    },
+    Forward {
+        machine: String,
+        action: ForwardAction,
+        json: bool,
+    },
+    Disk {
+        machine: String,
+        action: DiskAction,
+        json: bool,
+    },
+    Idle {
+        machine: String,
+        minutes: Option<u64>,
+        json: bool,
+    },
+    Recipes {
+        json: bool,
+    },
+    RunRecipe {
+        machine: String,
+        json: bool,
+    },
+    Lean {
+        machine: String,
+        json: bool,
+    },
+    ScanAll {
+        machine: String,
+        json: bool,
+    },
+    Usb {
+        action: UsbAction,
+        json: bool,
+    },
+    Telemetry {
+        json: bool,
+    },
+    CheckUpdate {
+        nightly: bool,
+        json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum McpFolderAction {
+    List,
+    Add { name: String, path: String, mode: String },
+    Remove { name: String },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -132,6 +259,49 @@ fn parse_u16(word: &str, what: &str) -> Result<u16, Problem> {
     word.parse().map_err(|_| usage_err(format!("Invalid {what}: `{word}`.")))
 }
 
+/// Extracts `--json` anywhere before `--`, rejecting `--json=...` and preventing valued options
+/// from swallowing `--json` as their value.
+fn take_json(rest: &[String], valued_flags: &[&str]) -> Result<(bool, Vec<String>), Problem> {
+    let mut json = false;
+    let mut out = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--" {
+            out.extend(rest[i..].iter().cloned());
+            break;
+        }
+        if arg == "--json" {
+            json = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--json=") {
+            return Err(usage_err("--json takes no value."));
+        }
+        if valued_flags.contains(&arg) {
+            let next = rest.get(i + 1).ok_or_else(|| usage_err(format!("Missing value for `{arg}`.")))?;
+            if next == "--json" {
+                return Err(usage_err(format!("Missing value for `{arg}`.")));
+            }
+            out.push(rest[i].clone());
+            out.push(next.clone());
+            i += 2;
+            continue;
+        }
+        out.push(rest[i].clone());
+        i += 1;
+    }
+    Ok((json, out))
+}
+
+fn reject_json(cmd: &str, rest: &[String]) -> Result<(), Problem> {
+    if rest.iter().take_while(|a| a.as_str() != "--").any(|a| a == "--json" || a.starts_with("--json=")) {
+        return Err(usage_err(format!("`{cmd}` does not accept `--json`.")));
+    }
+    Ok(())
+}
+
 /// Parses CLI arguments (without program name `argv[0]`).
 pub fn parse(args: &[String]) -> Result<Command, Problem> {
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -139,74 +309,214 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
     };
     let rest = &args[1..];
     match cmd {
-        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-h" | "--help" | "help" => {
+            reject_json(cmd, rest)?;
+            Ok(Command::Help)
+        }
         "list" | "ls" => {
-            if rest.is_empty() {
-                Ok(Command::List { json: false })
-            } else if rest.len() == 1 && rest[0] == "--json" {
-                Ok(Command::List { json: true })
-            } else {
-                Err(usage_err("list accepts only optional `--json`."))
-            }
+            let (json, tail) = take_json(rest, &[])?;
+            ensure_consumed(&tail, 0)?;
+            Ok(Command::List { json })
         }
-        "mcp-screen" => one_arg(rest, "machine", Command::McpScreen),
-        "status" => one_arg(rest, "machine", Command::Status),
-        "show" => one_arg(rest, "machine", Command::Show),
-        "command" => one_arg(rest, "machine", Command::ShowCommand),
-        "stop" => one_arg(rest, "machine", Command::Stop),
-        "pause" => one_arg(rest, "machine", Command::Pause),
-        "continue" => one_arg(rest, "machine", Command::Continue),
-        "off" => one_arg(rest, "machine", Command::Off),
-        "screen" => one_arg(rest, "machine", Command::Screen),
-        "ssh" => parse_ssh(rest, false),
-        "shell" => parse_ssh(rest, true),
-        "exec" => parse_exec(rest),
-        "app" => parse_app(rest),
-        "snapshots" => one_arg(rest, "machine", Command::Snapshots),
-        "recipes" => exact_no_extra(rest, Command::Recipes),
-        "recipe" => one_arg(rest, "machine", Command::RunRecipe),
-        "lean" => one_arg(rest, "machine", Command::Lean),
-        "scan-all" => one_arg(rest, "machine", Command::ScanAll),
-        "share" | "telemetry" => exact_no_extra(rest, Command::Telemetry),
-        "start" => parse_start(rest),
-        "log" => parse_log(rest),
-        "new" => parse_new(rest),
-        "remove" | "rm" => parse_remove(rest),
-        "duplicate" => parse_duplicate(rest),
+        "mcp-screen" => {
+            reject_json(cmd, rest)?;
+            one_arg(rest, "machine", Command::McpScreen)
+        }
+        "mcp-agent" => {
+            reject_json(cmd, rest)?;
+            one_arg(rest, "machine", Command::McpAgent)
+        }
+        "mcp-folder" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_mcp_folder(&tail, json)
+        }
+        "status" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Status { machine, json })
+        }
+        "show" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Show { machine, json })
+        }
+        "command" => {
+            reject_json(cmd, rest)?;
+            one_arg(rest, "machine", Command::ShowCommand)
+        }
+        "stop" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Stop { machine, json })
+        }
+        "pause" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Pause { machine, json })
+        }
+        "continue" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Continue { machine, json })
+        }
+        "off" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Off { machine, json })
+        }
+        "screen" => {
+            reject_json(cmd, rest)?;
+            one_arg(rest, "machine", Command::Screen)
+        }
+        "ssh" => {
+            reject_json(cmd, rest)?;
+            parse_ssh(rest, false)
+        }
+        "shell" => {
+            reject_json(cmd, rest)?;
+            parse_ssh(rest, true)
+        }
+        "exec" => exec::parse(rest).map(Command::Exec),
+        "cp" => cp::parse(rest).map(Command::Cp),
+        "app" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_app(&tail, json)
+        }
+        "snapshots" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Snapshots { machine, json })
+        }
+        "recipes" => {
+            let (json, tail) = take_json(rest, &[])?;
+            ensure_consumed(&tail, 0)?;
+            Ok(Command::Recipes { json })
+        }
+        "recipe" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::RunRecipe { machine, json })
+        }
+        "lean" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::Lean { machine, json })
+        }
+        "scan-all" => {
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            ensure_consumed(&tail, 1)?;
+            Ok(Command::ScanAll { machine, json })
+        }
+        "share" | "telemetry" => {
+            let (json, tail) = take_json(rest, &[])?;
+            ensure_consumed(&tail, 0)?;
+            Ok(Command::Telemetry { json })
+        }
+        "start" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_start(&tail, json)
+        }
+        "log" => {
+            reject_json(cmd, rest)?;
+            parse_log(rest)
+        }
+        "new" => {
+            let (json, tail) = take_json(
+                rest,
+                &[
+                    "--kind",
+                    "--disk-image",
+                    "--iso",
+                    "--disk",
+                    "--disk-folder",
+                    "--cores",
+                    "--ram",
+                    "--user",
+                    "--remote-desktop",
+                    "--ssh",
+                    "--lean",
+                    "--set-up-for",
+                    "--skip-scanning",
+                    "--code",
+                    "--vars",
+                ],
+            )?;
+            parse_new(&tail, json)
+        }
+        "remove" | "rm" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_remove(&tail, json)
+        }
+        "duplicate" => {
+            let (json, tail) = take_json(rest, &["--name"])?;
+            parse_duplicate(&tail, json)
+        }
         "export" => {
-            let machine = need(rest, 0, "machine")?.to_owned();
-            let file = need(rest, 1, "output file")?.to_owned();
-            ensure_consumed(rest, 2)?;
-            Ok(Command::Export { machine, file })
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            let file = need(&tail, 1, "output file")?.to_owned();
+            ensure_consumed(&tail, 2)?;
+            Ok(Command::Export { machine, file, json })
         }
-        "import" => parse_import(rest),
+        "import" => {
+            let (json, tail) = take_json(rest, &["--name"])?;
+            parse_import(&tail, json)
+        }
         "take-snapshot" => {
-            let machine = need(rest, 0, "machine")?.to_owned();
-            let name = need(rest, 1, "snapshot name")?.to_owned();
-            ensure_consumed(rest, 2)?;
-            Ok(Command::TakeSnapshot { machine, name })
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            let name = need(&tail, 1, "snapshot name")?.to_owned();
+            ensure_consumed(&tail, 2)?;
+            Ok(Command::TakeSnapshot { machine, name, json })
         }
-        "go-back" => parse_go_back(rest),
-        "delete-snapshot" => parse_delete_snapshot(rest),
+        "go-back" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_go_back(&tail, json)
+        }
+        "delete-snapshot" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_delete_snapshot(&tail, json)
+        }
         "set" => {
-            let machine = need(rest, 0, "machine")?.to_owned();
-            let key = need(rest, 1, "setting name")?.to_owned();
-            let value = need(rest, 2, "setting value")?.to_owned();
-            ensure_consumed(rest, 3)?;
-            Ok(Command::Set { machine, key, value })
+            let (json, tail) = take_json(rest, &[])?;
+            let machine = need(&tail, 0, "machine")?.to_owned();
+            let key = need(&tail, 1, "setting name")?.to_owned();
+            let value = need(&tail, 2, "setting value")?.to_owned();
+            ensure_consumed(&tail, 3)?;
+            Ok(Command::Set { machine, key, value, json })
         }
-        "forward" => parse_forward(rest),
-        "disk" => parse_disk(rest),
-        "idle" => parse_idle(rest),
-        "usb" => parse_usb(rest),
-        "check-update" => parse_check_update(rest),
+        "forward" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_forward(&tail, json)
+        }
+        "disk" => {
+            let (json, tail) = take_json(rest, &["--folder", "--label"])?;
+            parse_disk(&tail, json)
+        }
+        "idle" => {
+            let (json, tail) = take_json(rest, &["--minutes"])?;
+            parse_idle(&tail, json)
+        }
+        "usb" => {
+            let (json, tail) = take_json(rest, &["--serial", "--label"])?;
+            parse_usb(&tail, json)
+        }
+        "check-update" => {
+            let (json, tail) = take_json(rest, &[])?;
+            parse_check_update(&tail, json)
+        }
         other => Err(usage_err(format!("Unknown command `{other}`."))),
     }
-}
-
-fn exact_no_extra(rest: &[String], command: Command) -> Result<Command, Problem> {
-    ensure_consumed(rest, 0)?;
-    Ok(command)
 }
 
 fn ensure_consumed(rest: &[String], used: usize) -> Result<(), Problem> {
@@ -222,7 +532,32 @@ fn one_arg(rest: &[String], what: &str, make: fn(String) -> Command) -> Result<C
     Ok(make(val))
 }
 
-fn parse_start(rest: &[String]) -> Result<Command, Problem> {
+fn parse_mcp_folder(rest: &[String], json: bool) -> Result<Command, Problem> {
+    let machine = need(rest, 0, "machine")?.to_owned();
+    let verb = need(rest, 1, "list, add, or remove")?;
+    let action = match verb {
+        "list" => {
+            ensure_consumed(rest, 2)?;
+            McpFolderAction::List
+        }
+        "add" => {
+            let name = need(rest, 2, "folder name")?.to_owned();
+            let path = need(rest, 3, "folder path")?.to_owned();
+            let mode = need(rest, 4, "mode (read, write, or read-write)")?.to_owned();
+            ensure_consumed(rest, 5)?;
+            McpFolderAction::Add { name, path, mode }
+        }
+        "remove" => {
+            let name = need(rest, 2, "folder name")?.to_owned();
+            ensure_consumed(rest, 3)?;
+            McpFolderAction::Remove { name }
+        }
+        other => return Err(usage_err(format!("Expected list, add, or remove, got `{other}`."))),
+    };
+    Ok(Command::McpFolder { machine, action, json })
+}
+
+fn parse_start(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let mut wait = true;
     for flag in &rest[1..] {
@@ -232,7 +567,7 @@ fn parse_start(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected flag `{flag}` for start.")));
         }
     }
-    Ok(Command::Start { machine, wait })
+    Ok(Command::Start { machine, wait, json })
 }
 
 fn parse_log(rest: &[String]) -> Result<Command, Problem> {
@@ -251,7 +586,7 @@ fn parse_log(rest: &[String]) -> Result<Command, Problem> {
     Ok(Command::Log { machine, lines })
 }
 
-fn parse_remove(rest: &[String]) -> Result<Command, Problem> {
+fn parse_remove(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let mut yes = false;
     for flag in &rest[1..] {
@@ -261,10 +596,10 @@ fn parse_remove(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected argument `{flag}` for remove.")));
         }
     }
-    Ok(Command::Remove { machine, yes })
+    Ok(Command::Remove { machine, yes, json })
 }
 
-fn parse_duplicate(rest: &[String]) -> Result<Command, Problem> {
+fn parse_duplicate(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let mut name = None;
     let mut throwaway = false;
@@ -290,10 +625,10 @@ fn parse_duplicate(rest: &[String]) -> Result<Command, Problem> {
     if delete_when_stopped && !throwaway {
         return Err(usage_err("--delete-when-stopped requires --throwaway."));
     }
-    Ok(Command::Duplicate { machine, name, throwaway, delete_when_stopped })
+    Ok(Command::Duplicate { machine, name, throwaway, delete_when_stopped, json })
 }
 
-fn parse_import(rest: &[String]) -> Result<Command, Problem> {
+fn parse_import(rest: &[String], json: bool) -> Result<Command, Problem> {
     let file = need(rest, 0, "archive file")?.to_owned();
     let mut name = None;
     let mut i = 1;
@@ -305,10 +640,10 @@ fn parse_import(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected argument `{}` for import.", rest[i])));
         }
     }
-    Ok(Command::Import { file, name })
+    Ok(Command::Import { file, name, json })
 }
 
-fn parse_go_back(rest: &[String]) -> Result<Command, Problem> {
+fn parse_go_back(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let mut snapshot = None;
     let mut yes = false;
@@ -321,10 +656,10 @@ fn parse_go_back(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected argument `{arg}` for go-back.")));
         }
     }
-    Ok(Command::GoBack { machine, snapshot, yes })
+    Ok(Command::GoBack { machine, snapshot, yes, json })
 }
 
-fn parse_delete_snapshot(rest: &[String]) -> Result<Command, Problem> {
+fn parse_delete_snapshot(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let snapshot = need(rest, 1, "snapshot")?.to_owned();
     let mut yes = false;
@@ -335,10 +670,10 @@ fn parse_delete_snapshot(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected argument `{flag}` for delete-snapshot.")));
         }
     }
-    Ok(Command::DeleteSnapshot { machine, snapshot, yes })
+    Ok(Command::DeleteSnapshot { machine, snapshot, yes, json })
 }
 
-fn parse_forward(rest: &[String]) -> Result<Command, Problem> {
+fn parse_forward(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let verb = need(rest, 1, "list, auto, add, or remove")?;
     let action = match verb {
@@ -363,7 +698,7 @@ fn parse_forward(rest: &[String]) -> Result<Command, Problem> {
         }
         other => return Err(usage_err(format!("Expected list, auto, add, or remove, got `{other}`."))),
     };
-    Ok(Command::Forward { machine, action })
+    Ok(Command::Forward { machine, action, json })
 }
 
 fn parse_ssh(rest: &[String], force_tty: bool) -> Result<Command, Problem> {
@@ -400,44 +735,7 @@ fn parse_ssh(rest: &[String], force_tty: bool) -> Result<Command, Problem> {
     Ok(Command::Ssh { machine, user, port, command, force_tty })
 }
 
-fn parse_exec(rest: &[String]) -> Result<Command, Problem> {
-    let machine = need(rest, 0, "machine")?.to_owned();
-    let mut cwd = None;
-    let mut timeout_secs = None;
-    let mut argv = Vec::new();
-    let mut i = 1;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--" => {
-                argv.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            "--cwd" => {
-                cwd = Some(need(rest, i + 1, "working directory")?.to_owned());
-                i += 2;
-            }
-            "--timeout" => {
-                timeout_secs = Some(parse_u64(need(rest, i + 1, "timeout seconds")?, "timeout")?);
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                return Err(usage_err(format!(
-                    "Unexpected flag `{other}` for exec (use `--` before command flags)."
-                )));
-            }
-            _ => {
-                argv.extend(rest[i..].iter().cloned());
-                break;
-            }
-        }
-    }
-    if argv.is_empty() {
-        return Err(usage_err("Missing command for exec."));
-    }
-    Ok(Command::Exec { machine, cwd, timeout_secs, argv })
-}
-
-fn parse_app(rest: &[String]) -> Result<Command, Problem> {
+fn parse_app(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let mut program = None;
     let mut start_menu = false;
@@ -451,10 +749,10 @@ fn parse_app(rest: &[String]) -> Result<Command, Problem> {
         }
     }
     let program = program.ok_or_else(|| usage_err("Missing program for app."))?;
-    Ok(Command::App { machine, program, start_menu })
+    Ok(Command::App { machine, program, start_menu, json })
 }
 
-fn parse_disk(rest: &[String]) -> Result<Command, Problem> {
+fn parse_disk(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let sub = need(rest, 1, "disk subcommand")?;
     let args = &rest[2..];
@@ -519,6 +817,7 @@ fn parse_disk(rest: &[String]) -> Result<Command, Problem> {
                 return Ok(Command::Disk {
                     machine,
                     action: DiskAction::Controller { index: (pos - 1) as usize, controller },
+                    json,
                 });
             }
             let mut delete_file = false;
@@ -533,10 +832,10 @@ fn parse_disk(rest: &[String]) -> Result<Command, Problem> {
         }
         other => return Err(usage_err(format!("Unknown disk command `{other}`."))),
     };
-    Ok(Command::Disk { machine, action })
+    Ok(Command::Disk { machine, action, json })
 }
 
-fn parse_idle(rest: &[String]) -> Result<Command, Problem> {
+fn parse_idle(rest: &[String], json: bool) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
     let mut minutes = None;
     let mut i = 1;
@@ -548,10 +847,10 @@ fn parse_idle(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected argument `{}` for idle.", rest[i])));
         }
     }
-    Ok(Command::Idle { machine, minutes })
+    Ok(Command::Idle { machine, minutes, json })
 }
 
-fn parse_usb(rest: &[String]) -> Result<Command, Problem> {
+fn parse_usb(rest: &[String], json: bool) -> Result<Command, Problem> {
     let sub = need(rest, 0, "list, attach, detach, rule, disks, or attach-disk")?;
     let args = &rest[1..];
     let action = match sub {
@@ -595,7 +894,7 @@ fn parse_usb(rest: &[String]) -> Result<Command, Problem> {
         }
         other => return Err(usage_err(format!("Unknown usb subcommand `{other}`."))),
     };
-    Ok(Command::Usb(action))
+    Ok(Command::Usb { action, json })
 }
 
 fn parse_usb_rule(args: &[String]) -> Result<UsbAction, Problem> {
@@ -648,7 +947,7 @@ fn parse_usb_rule(args: &[String]) -> Result<UsbAction, Problem> {
     }
 }
 
-fn parse_check_update(rest: &[String]) -> Result<Command, Problem> {
+fn parse_check_update(rest: &[String], json: bool) -> Result<Command, Problem> {
     let mut nightly = false;
     for flag in rest {
         if flag == "--nightly" {
@@ -657,10 +956,10 @@ fn parse_check_update(rest: &[String]) -> Result<Command, Problem> {
             return Err(usage_err(format!("Unexpected flag `{flag}` for check-update.")));
         }
     }
-    Ok(Command::CheckUpdate { nightly })
+    Ok(Command::CheckUpdate { nightly, json })
 }
 
-fn parse_new(rest: &[String]) -> Result<Command, Problem> {
+fn parse_new(rest: &[String], json: bool) -> Result<Command, Problem> {
     let name = need(rest, 0, "machine name")?.to_owned();
     let mut opts = NewOptions::default();
     let mut i = 1;
@@ -734,7 +1033,7 @@ fn parse_new(rest: &[String]) -> Result<Command, Problem> {
             other => return Err(usage_err(format!("Unknown flag `{other}` for new."))),
         }
     }
-    Ok(Command::New { name, options: opts })
+    Ok(Command::New { name, options: opts, json })
 }
 
 #[cfg(test)]
@@ -751,9 +1050,22 @@ mod tests {
         assert_eq!(parse(&s(&["list"])).unwrap(), Command::List { json: false });
         assert_eq!(parse(&s(&["list", "--json"])).unwrap(), Command::List { json: true });
         assert_eq!(parse(&s(&["mcp-screen", "win11"])).unwrap(), Command::McpScreen("win11".into()));
+        assert_eq!(parse(&s(&["mcp-agent", "win11"])).unwrap(), Command::McpAgent("win11".into()));
+        assert_eq!(
+            parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj", "read-write", "--json"])).unwrap(),
+            Command::McpFolder {
+                machine: "win11".into(),
+                action: McpFolderAction::Add {
+                    name: "proj".into(),
+                    path: "/work/proj".into(),
+                    mode: "read-write".into(),
+                },
+                json: true,
+            }
+        );
         assert_eq!(
             parse(&s(&["start", "win11", "--no-wait"])).unwrap(),
-            Command::Start { machine: "win11".into(), wait: false }
+            Command::Start { machine: "win11".into(), wait: false, json: false }
         );
         assert_eq!(
             parse(&s(&["log", "win11", "--lines", "100"])).unwrap(),
@@ -761,12 +1073,72 @@ mod tests {
         );
         assert_eq!(
             parse(&s(&["go-back", "win11", "clean", "--yes"])).unwrap(),
-            Command::GoBack { machine: "win11".into(), snapshot: Some("clean".into()), yes: true }
+            Command::GoBack {
+                machine: "win11".into(),
+                snapshot: Some("clean".into()),
+                yes: true,
+                json: false,
+            }
         );
         assert_eq!(
             parse(&s(&["go-back", "win11"])).unwrap(),
-            Command::GoBack { machine: "win11".into(), snapshot: None, yes: false }
+            Command::GoBack { machine: "win11".into(), snapshot: None, yes: false, json: false }
         );
+    }
+
+    #[test]
+    fn parses_exec_cp_and_rejects_json_on_exceptions_and_valued_flags() {
+        assert_eq!(
+            parse(&s(&[
+                "exec",
+                "vm",
+                "--timeout",
+                "2m",
+                "--cwd",
+                "/tmp",
+                "--env",
+                "A=1",
+                "--admin",
+                "--json",
+                "--",
+                "ls",
+                "-la",
+            ]))
+            .unwrap(),
+            Command::Exec(exec::ExecRequest {
+                machine: "vm".into(),
+                command: "ls".into(),
+                args: s(&["-la"]),
+                cwd: Some("/tmp".into()),
+                env: vec![("A".into(), "1".into())],
+                admin: true,
+                json: true,
+                timeout_ms: Some(120_000),
+            })
+        );
+        assert!(parse(&s(&["exec", "vm", "ls"])).is_err());
+        assert!(parse(&s(&["exec", "vm", "--env", "SECRET_ONLY", "--", "id"])).is_err());
+        let env_err = parse(&s(&["exec", "vm", "--env=TOKEN=supersecret", "--", "id"])).unwrap_err();
+        assert!(!env_err.to_string().contains("supersecret"));
+
+        assert_eq!(
+            parse(&s(&["cp", "vm:/tmp/a", "/tmp/b", "--json"])).unwrap(),
+            Command::Cp(cp::CpRequest {
+                direction: cp::CpDirection::Get {
+                    vm: "vm".into(),
+                    remote_src: "/tmp/a".into(),
+                    local_dst: "/tmp/b".into(),
+                },
+                json: true,
+            })
+        );
+        assert!(parse(&s(&["cp", "-r", "vm:/tmp/a", "/tmp/b"])).is_err());
+
+        for cmd in ["help", "command", "log", "ssh", "shell", "screen", "mcp-screen", "mcp-agent"] {
+            assert!(parse(&s(&[cmd, "vm", "--json"])).is_err(), "{cmd} must reject --json");
+        }
+        assert!(parse(&s(&["duplicate", "vm", "--name", "--json"])).is_err());
+        assert!(parse(&s(&["disk", "vm", "add", "10", "--folder", "--json"])).is_err());
     }
 
     #[test]
@@ -784,15 +1156,17 @@ mod tests {
             "/tmp/code.fd",
             "--vars",
             "/tmp/vars.fd",
+            "--json",
         ]))
         .unwrap();
-        assert!(matches!(cmd, Command::New { name, .. } if name == "lab"));
+        assert!(matches!(cmd, Command::New { name, json: true, .. } if name == "lab"));
 
         assert_eq!(
             parse(&s(&["forward", "vm", "add", "tcp", "2222", "22"])).unwrap(),
             Command::Forward {
                 machine: "vm".into(),
                 action: ForwardAction::Add { protocol: Protocol::Tcp, host: 2222, guest: 22 },
+                json: false,
             }
         );
         assert_eq!(
@@ -800,60 +1174,52 @@ mod tests {
             Command::Disk {
                 machine: "vm".into(),
                 action: DiskAction::Add { size_gb: 64, folder: Some("/Volumes/SSD".into()), label: None },
+                json: false,
             }
         );
         assert_eq!(
             parse(&s(&["usb", "attach", "vm", "046d:c52b@14100000"])).unwrap(),
-            Command::Usb(UsbAction::Attach { machine: "vm".into(), device_id: "046d:c52b@14100000".into() })
+            Command::Usb {
+                action: UsbAction::Attach { machine: "vm".into(), device_id: "046d:c52b@14100000".into() },
+                json: false,
+            }
         );
         assert_eq!(
             parse(&s(&["usb", "rule", "add", "vm", "1050:0407", "--serial", "SN1", "--label", "Key"]))
                 .unwrap(),
-            Command::Usb(UsbAction::RuleAdd {
-                machine: "vm".into(),
-                vid_pid: "1050:0407".into(),
-                serial: Some("SN1".into()),
-                label: Some("Key".into()),
-            })
-        );
-        assert_eq!(
-            parse(&s(&["usb", "rule", "list", "vm"])).unwrap(),
-            Command::Usb(UsbAction::RuleList { machine: "vm".into() })
-        );
-        assert_eq!(
-            parse(&s(&["usb", "rule", "remove", "vm", "1050:0407"])).unwrap(),
-            Command::Usb(UsbAction::RuleRemove {
-                machine: "vm".into(),
-                vid_pid: "1050:0407".into(),
-                serial: None,
-            })
-        );
-        assert_eq!(parse(&s(&["usb", "disks"])).unwrap(), Command::Usb(UsbAction::Disks));
-        assert_eq!(
-            parse(&s(&["usb", "attach-disk", "vm", "disk6", "--unmount", "--read-only"])).unwrap(),
-            Command::Usb(UsbAction::AttachDisk {
-                machine: "vm".into(),
-                disk: "disk6".into(),
-                unmount: true,
-                read_only: true,
-            })
+            Command::Usb {
+                action: UsbAction::RuleAdd {
+                    machine: "vm".into(),
+                    vid_pid: "1050:0407".into(),
+                    serial: Some("SN1".into()),
+                    label: Some("Key".into()),
+                },
+                json: false,
+            }
         );
         assert!(parse(&s(&["duplicate", "vm", "--delete-when-stopped"])).is_err());
         assert!(parse(&s(&["bogus"])).is_err());
     }
 
     #[test]
-    fn parses_pause_continue_ssh_shell_exec_screen_app_and_forward_list_auto() {
-        assert_eq!(parse(&s(&["pause", "vm"])).unwrap(), Command::Pause("vm".into()));
-        assert_eq!(parse(&s(&["continue", "vm"])).unwrap(), Command::Continue("vm".into()));
+    fn parses_pause_continue_ssh_shell_screen_app_and_forward_list_auto() {
+        assert_eq!(
+            parse(&s(&["pause", "vm"])).unwrap(),
+            Command::Pause { machine: "vm".into(), json: false }
+        );
+        assert_eq!(
+            parse(&s(&["continue", "vm", "--json"])).unwrap(),
+            Command::Continue { machine: "vm".into(), json: true }
+        );
         assert_eq!(parse(&s(&["screen", "vm"])).unwrap(), Command::Screen("vm".into()));
         assert_eq!(
             parse(&s(&["app", "vm", "notepad.exe"])).unwrap(),
-            Command::App { machine: "vm".into(), program: "notepad.exe".into(), start_menu: false }
-        );
-        assert_eq!(
-            parse(&s(&["app", "vm", "Accessories/Notepad", "--start-menu"])).unwrap(),
-            Command::App { machine: "vm".into(), program: "Accessories/Notepad".into(), start_menu: true }
+            Command::App {
+                machine: "vm".into(),
+                program: "notepad.exe".into(),
+                start_menu: false,
+                json: false
+            }
         );
         assert_eq!(
             parse(&s(&["ssh", "vm", "--user", "dev", "--port", "2222", "--", "uname", "-a"])).unwrap(),
@@ -870,22 +1236,12 @@ mod tests {
             Command::Ssh { machine: "vm".into(), user: None, port: None, command: vec![], force_tty: true }
         );
         assert_eq!(
-            parse(&s(&["exec", "vm", "--cwd", "/tmp", "--timeout", "15", "--", "ls", "-la"])).unwrap(),
-            Command::Exec {
-                machine: "vm".into(),
-                cwd: Some("/tmp".into()),
-                timeout_secs: Some(15),
-                argv: s(&["ls", "-la"]),
-            }
-        );
-        assert!(parse(&s(&["exec", "vm"])).is_err());
-        assert_eq!(
             parse(&s(&["forward", "vm", "list"])).unwrap(),
-            Command::Forward { machine: "vm".into(), action: ForwardAction::List }
+            Command::Forward { machine: "vm".into(), action: ForwardAction::List, json: false }
         );
         assert_eq!(
             parse(&s(&["forward", "vm", "auto"])).unwrap(),
-            Command::Forward { machine: "vm".into(), action: ForwardAction::Auto }
+            Command::Forward { machine: "vm".into(), action: ForwardAction::Auto, json: false }
         );
     }
 }

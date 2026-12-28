@@ -2,7 +2,13 @@
 //! `guesthouse-vm`: headless CLI for managing Guesthouse machines on macOS.
 
 pub mod args;
+pub mod cp;
+pub mod exec;
 mod interact;
+mod json_out;
+mod mcp_agent;
+mod mcp_files;
+mod mcp_folder;
 mod mcp_screen;
 mod ops;
 mod settings;
@@ -12,6 +18,8 @@ use crate::launch;
 use crate::store::{self, Machine};
 use crate::{telemetry, updates};
 use args::{Command, parse};
+use json_out::Output;
+use serde_json::json;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -22,89 +30,86 @@ const DEFAULT_LOG_LINES: usize = 40;
 pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
 
   list [--json]              list machines and current run states
-  status MACHINE             detailed state of one machine
-  start MACHINE [--no-wait]  start a machine via the agent or detached
-  stop MACHINE               ask guest to shut down and wait
-  pause MACHINE              pause a running machine
-  continue MACHINE           resume a paused machine
-  off MACHINE                power off (VMM quit + SIGTERM fallback)
+  status MACHINE [--json]    detailed state of one machine
+  start MACHINE [--no-wait] [--json]
+                             start a machine via the agent or detached
+  stop MACHINE [--json]      ask guest to shut down and wait
+  pause MACHINE [--json]     pause a running machine
+  continue MACHINE [--json]  resume a paused machine
+  off MACHINE [--json]       power off (VMM quit + SIGTERM fallback)
   ssh MACHINE [--user U] [--port P] [-- ARGS...]
                              connect to a running machine over SSH (auto-forwards port 22)
   shell MACHINE [--user U] [--port P] [-- ARGS...]
                              open an interactive shell in a running machine over SSH
-  exec MACHINE [--cwd DIR] [--timeout SECS] [--] COMMAND [ARGS...]
-                             run a command in a running guest over the guest channel
+  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K=V]... [--admin] [--json] -- CMD [ARGS...]
+                             run a command in a running guest over agent-v2.sock
+  cp SRC DST [--json]        copy one file to or from a running guest (MACHINE:PATH <-> local)
   screen MACHINE             open or focus the screen viewer for a running machine
-  app MACHINE PROGRAM [--start-menu]
+  app MACHINE PROGRAM [--start-menu] [--json]
                              open a program in a running guest
   log MACHINE [--lines N]    print VMM log tail
   command MACHINE            print the VMM command line
   new NAME --disk-image IMG --code CODE --vars VARS [--cores N] [--ram GIB]
                              [--disk-folder PATH] [--kind windows|linux]
-                             [--set-up-for RECIPE] [--skip-scanning on|off] [--yes]
-  recipes                    list available shipped and user recipes
-  recipe MACHINE             run a machine's chosen recipe on a running guest
-  remove MACHINE --yes       delete a stopped machine folder
-  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]]
-  export MACHINE FILE        export a stopped machine to .guesthouse archive
-  import FILE [--name NAME]  import a .guesthouse archive
+                             [--set-up-for RECIPE] [--skip-scanning on|off] [--yes] [--json]
+  recipes [--json]           list available shipped and user recipes
+  recipe MACHINE [--json]    run a machine's chosen recipe on a running guest
+  remove MACHINE --yes [--json]
+                             delete a stopped machine folder
+  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]] [--json]
+  export MACHINE FILE [--json]
+                             export a stopped machine to .guesthouse archive
+  import FILE [--name NAME] [--json]
+                             import a .guesthouse archive
 
-  snapshots MACHINE          list snapshots
-  take-snapshot MACHINE NAME take a new snapshot
-  go-back MACHINE [SNAP] --yes
+  snapshots MACHINE [--json] list snapshots
+  take-snapshot MACHINE NAME [--json]
+                             take a new snapshot
+  go-back MACHINE [SNAP] --yes [--json]
                              restore a snapshot (default: latest auto-snapshot)
-  delete-snapshot MACHINE SNAP --yes
+  delete-snapshot MACHINE SNAP --yes [--json]
 
-  show MACHINE               show saved settings
+  show MACHINE [--json]      show saved settings
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
-  set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
+  mcp-agent MACHINE          local stdio single-request exec/cp handler for ruxn-mcp
+  mcp-folder MACHINE list|add NAME PATH read|write|read-write|remove NAME [--json]
+                             manage host folders allowlisted for ruxn-mcp copies
+  set MACHINE KEY VALUE [--json]
+                             cores, ram, network, bridge, mac, sound, start-with-pc,
                              auto-snapshot, throwaway, share, share-read-only,
                              share-virtiofs, share-project-files, share-cache-ms,
                              system-disk-virtio, vmm, tpm, secure-boot,
                              remote-desktop, ssh, allow-mcp, allow-mcp-exec,
-                             disk-flush, pause-on-sleep
+                             allow-mcp-admin, mcp-cp-max-mib, disk-flush, pause-on-sleep
   set MACHINE tso on|off|auto
-                             a Linux or Windows VM's processors in x86's memory
-                             ordering, from its next start (auto is off)
   set MACHINE nested on|off|default
-                             opt-in nested virtualization for a Linux VM, from its
-                             next start (default is off)
   set MACHINE pause-on-sleep on|off
-                             pause on Mac sleep and resume on wake (default off)
   set MACHINE on-close default|keep|pause|shutdown
-  set MACHINE clipboard-to-guest off|command|automatic (default while sharing is on)
+  set MACHINE clipboard-to-guest off|command|automatic
   set MACHINE KEY on|off     clipboard, clipboard-to-mac, clipboard-plain-text,
                              clipboard-files-to-guest, clipboard-files-to-mac,
                              clipboard-drag-to-guest, clipboard-drag-to-mac
   set MACHINE disk-flush full|fsync|none
-                             default fsync. none ignores flushes and risks data loss
-  forward MACHINE list|auto|add|remove [tcp|udp HOST GUEST]
-  disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete]
-  disk MACHINE controller N nvme|virtio-blk|virtio-blk-iothread
-                             stopped Linux guest, extra disk number from disk list
+  forward MACHINE list|auto|add|remove [tcp|udp HOST GUEST] [--json]
+  disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete] [--json]
+  disk MACHINE controller N nvme|virtio-blk|virtio-blk-iothread [--json]
 
-  idle MACHINE               check guest CPU and session activity
-  lean MACHINE               apply Lean Windows debloat to a running guest
-  scan-all MACHINE           clear Defender folder exclusions
-  usb list [MACHINE]         list host USB devices and attachment state
-  usb attach|detach MACHINE ID
-  telemetry                  show host memory and the guest RAM each running VM holds
-  check-update [--nightly]   check for newer Guesthouse releases
+  idle MACHINE [--json]      check guest CPU and session activity
+  lean MACHINE [--json]      apply Lean Windows debloat to a running guest
+  scan-all MACHINE [--json]  clear Defender folder exclusions
+  usb list [MACHINE] [--json]
+  usb attach|detach MACHINE ID [--json]
+  telemetry [--json]         show host memory and the guest RAM each running VM holds
+  check-update [--nightly] [--json]
 
-For Linux VirtIO-FS, shut down, choose a share, set share-read-only on, then
-share-virtiofs on to enable directory-pinned write, project-file, and cache
-controls. Legacy Linux shares also run over VirtIO-FS automatically. Only set
-share-read-only off to allow changes and deletions in that folder. While shut
-down, set share-project-files on|off independently. Turning it on exposes all
-dotfiles, including .env and .git, to the guest. With write access the guest
-can change Git configuration, hooks, owner permissions and timestamps. Choosing
-a folder or turning share-virtiofs off restores Read Only and turns off Project
-Files.
+MACHINE may be a machine ID or name (case-insensitive).
 
-MACHINE may be a machine ID or name (case-insensitive).";
+Exit codes: 0 success, 1 failure/confirmation required, 2 usage error;
+exec/cp also return 0..=122 (pass-through), 123 (other), 124 (timeout),
+125 (not running/unreachable), 130 (cancelled).";
 
-/// CLI error distinguishing argument syntax problems from operational failures.
+/// CLI error distinguishing argument syntax problems (exit 2) from operational failures (exit 1).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Problem {
     Usage(String),
@@ -126,20 +131,187 @@ impl From<io::Error> for Problem {
     }
 }
 
-/// Executes a `guesthouse-vm` invocation against `machines`, writing output to `out`.
+/// Full CLI entrypoint returning the process exit code (installing signal handlers for exec/cp/mcp-agent).
+pub fn run_cli(machines: &Path, argv: &[String]) -> u8 {
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_cli_with_io(machines, argv, &mut stdout, &mut stderr, true)
+}
+
+/// Reports a startup error (e.g. unset `HOME`) honoring `--json` and `mcp-agent` framing.
+pub fn report_missing_machines_folder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let message = "No machines folder found (HOME is unset).";
+    if exec::wants_json(argv) {
+        let result =
+            guesthouse_guest_exec::ExecResult::failed(guesthouse_guest_exec::ExecError::StartFailed, message);
+        if let Ok(json) = serde_json::to_string(&result) {
+            let _ = writeln!(out, "{json}");
+            let _ = out.flush();
+        }
+        return guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code();
+    }
+    if cp::is_cp(argv) {
+        return cp::report_context_error(argv, message.to_owned(), out);
+    }
+    if matches!(parse(argv), Ok(Command::McpAgent(_))) {
+        return mcp_agent::report_context_error(out);
+    }
+    if wants_json_generic(argv) {
+        let _ = writeln!(
+            out,
+            "{}",
+            guesthouse_basics::json_text::compact(&json!({ "error": "failed", "message": message }))
+        );
+        let _ = out.flush();
+    }
+    let _ = writeln!(err, "{message}");
+    1
+}
+
+/// Testable CLI entrypoint writing stdout to `out` and diagnostics to `err`, returning exit code.
+pub fn run_cli_with_io(
+    machines: &Path,
+    argv: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    live_stdio: bool,
+) -> u8 {
+    if matches!(argv.first().map(String::as_str), Some("exec" | "cp" | "mcp-agent")) {
+        let _ = guesthouse_relay::signal::watch_for_end();
+    }
+    match run_with_exit(machines, argv, out, err, live_stdio) {
+        Ok(code) => code,
+        Err(problem @ Problem::Usage(_)) => {
+            if cp::is_cp(argv) && live_stdio {
+                cp::write_bounded_stderr(&problem.to_string());
+            } else {
+                let _ = writeln!(err, "{problem}");
+            }
+            2
+        }
+        Err(problem) => {
+            if cp::is_cp(argv) {
+                if live_stdio {
+                    cp::write_bounded_stderr(&problem.to_string());
+                } else {
+                    let _ = writeln!(err, "{problem}");
+                }
+                guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code()
+            } else {
+                let _ = writeln!(err, "{problem}");
+                1
+            }
+        }
+    }
+}
+
+/// Backwards-compatible wrapper used by existing unit tests.
 pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), Problem> {
-    match parse(argv)? {
-        Command::Help => writeln!(out, "{USAGE}")?,
-        Command::List { json } => list_machines(machines, json, out)?,
+    let mut err = io::sink();
+    match run_with_exit(machines, argv, out, &mut err, false)? {
+        0 => Ok(()),
+        code => Err(Problem::Failed(format!("Command exited with status {code}."))),
+    }
+}
+
+fn wants_json_generic(argv: &[String]) -> bool {
+    match parse(argv) {
+        Ok(cmd) => command_wants_json(&cmd),
+        Err(_) => false,
+    }
+}
+
+fn command_wants_json(cmd: &Command) -> bool {
+    match cmd {
+        Command::List { json }
+        | Command::Status { json, .. }
+        | Command::McpFolder { json, .. }
+        | Command::Start { json, .. }
+        | Command::Stop { json, .. }
+        | Command::Pause { json, .. }
+        | Command::Continue { json, .. }
+        | Command::Off { json, .. }
+        | Command::App { json, .. }
+        | Command::New { json, .. }
+        | Command::Remove { json, .. }
+        | Command::Duplicate { json, .. }
+        | Command::Export { json, .. }
+        | Command::Import { json, .. }
+        | Command::Snapshots { json, .. }
+        | Command::TakeSnapshot { json, .. }
+        | Command::GoBack { json, .. }
+        | Command::DeleteSnapshot { json, .. }
+        | Command::Show { json, .. }
+        | Command::Set { json, .. }
+        | Command::Forward { json, .. }
+        | Command::Disk { json, .. }
+        | Command::Idle { json, .. }
+        | Command::Recipes { json }
+        | Command::RunRecipe { json, .. }
+        | Command::Lean { json, .. }
+        | Command::ScanAll { json, .. }
+        | Command::Usb { json, .. }
+        | Command::Telemetry { json }
+        | Command::CheckUpdate { json, .. } => *json,
+        Command::Exec(req) => req.json,
+        Command::Cp(req) => req.json,
+        Command::Help
+        | Command::McpScreen(_)
+        | Command::McpAgent(_)
+        | Command::Ssh { .. }
+        | Command::Screen(_)
+        | Command::Log { .. }
+        | Command::ShowCommand(_) => false,
+    }
+}
+
+/// Dispatches a `guesthouse-vm` invocation and returns the exit code.
+pub fn run_with_exit(
+    machines: &Path,
+    argv: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    live_stdio: bool,
+) -> Result<u8, Problem> {
+    let command = parse(argv)?;
+    match &command {
+        Command::Exec(req) => return exec::run(machines, req, out, err, live_stdio),
+        Command::Cp(req) => return cp::run(machines, req, out, err, live_stdio),
+        Command::McpAgent(name) => {
+            mcp_agent::run(machines, name, out)?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+    let is_json = command_wants_json(&command);
+    let mut sink = Output::new(is_json, out, err);
+    let res = dispatch(machines, command, &mut sink);
+    if let Err(Problem::Failed(ref message)) = res {
+        sink.emit_failure_if_needed(message);
+    }
+    res.map(|()| 0)
+}
+
+fn dispatch(machines: &Path, command: Command, out: &mut Output<'_>) -> Result<(), Problem> {
+    match command {
+        Command::Exec(_) | Command::Cp(_) | Command::McpAgent(_) => unreachable!("handled above"),
+        Command::Help => writeln!(out.stdout(), "{USAGE}")?,
+        Command::List { .. } => list_machines(machines, out)?,
         Command::McpScreen(name) => mcp_screen::run(machines, &find_machine(machines, &name)?)?,
-        Command::Status(name) => show_status(machines, &find_machine(machines, &name)?, out)?,
-        Command::Start { machine, wait } => {
+        Command::McpFolder { machine, action, .. } => {
+            let m = find_machine(machines, &machine)?;
+            mcp_folder::run(machines, m, &action, out)?;
+        }
+        Command::Status { machine, .. } => show_status(machines, &find_machine(machines, &machine)?, out)?,
+        Command::Start { machine, wait, .. } => {
             ops::start(machines, &find_machine(machines, &machine)?, wait, out)?
         }
-        Command::Stop(name) => ops::stop(machines, &find_machine(machines, &name)?, false, out)?,
-        Command::Pause(name) => interact::pause(machines, &find_machine(machines, &name)?, out)?,
-        Command::Continue(name) => interact::cont(machines, &find_machine(machines, &name)?, out)?,
-        Command::Off(name) => ops::stop(machines, &find_machine(machines, &name)?, true, out)?,
+        Command::Stop { machine, .. } => ops::stop(machines, &find_machine(machines, &machine)?, false, out)?,
+        Command::Pause { machine, .. } => interact::pause(machines, &find_machine(machines, &machine)?, out)?,
+        Command::Continue { machine, .. } => {
+            interact::cont(machines, &find_machine(machines, &machine)?, out)?
+        }
+        Command::Off { machine, .. } => ops::stop(machines, &find_machine(machines, &machine)?, true, out)?,
         Command::Ssh { machine, user, port, command, force_tty } => {
             interact::ssh_cmd(
                 machines,
@@ -150,66 +322,62 @@ pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), 
                 &command,
             )?;
         }
-        Command::Exec { machine, cwd, timeout_secs, argv } => {
-            interact::exec_cmd(
-                machines,
-                &find_machine(machines, &machine)?,
-                &argv,
-                cwd.as_deref(),
-                timeout_secs,
-                out,
-            )?;
+        Command::Screen(name) => {
+            interact::screen_cmd(machines, &find_machine(machines, &name)?, out.stdout())?
         }
-        Command::Screen(name) => interact::screen_cmd(machines, &find_machine(machines, &name)?, out)?,
-        Command::App { machine, program, start_menu } => {
+        Command::App { machine, program, start_menu, .. } => {
             interact::app_cmd(machines, &find_machine(machines, &machine)?, &program, start_menu, out)?;
         }
         Command::Log { machine, lines } => {
-            show_log(machines, &find_machine(machines, &machine)?, lines, out)?
+            show_log(machines, &find_machine(machines, &machine)?, lines, out.stdout())?
         }
-        Command::ShowCommand(name) => show_command(machines, &find_machine(machines, &name)?, out)?,
-        Command::New { name, options } => settings::new_machine(machines, &name, &options, out)?,
-        Command::Remove { machine, yes } => {
+        Command::ShowCommand(name) => show_command(machines, &find_machine(machines, &name)?, out.stdout())?,
+        Command::New { name, options, .. } => settings::new_machine(machines, &name, &options, out)?,
+        Command::Remove { machine, yes, .. } => {
             ops::remove(machines, &find_machine(machines, &machine)?, yes, out)?
         }
-        Command::Duplicate { machine, name, throwaway, delete_when_stopped } => {
+        Command::Duplicate { machine, name, throwaway, delete_when_stopped, .. } => {
             let m = find_machine(machines, &machine)?;
             ops::duplicate_machine(machines, &m, name.as_deref(), throwaway, delete_when_stopped, out)?;
         }
-        Command::Export { machine, file } => {
-            ops::export_machine(machines, &find_machine(machines, &machine)?, &file, out)?;
+        Command::Export { machine, file, .. } => {
+            ops::export_machine(machines, &find_machine(machines, &machine)?, &file, out)?
         }
-        Command::Import { file, name } => ops::import_machine(machines, &file, name.as_deref(), out)?,
-        Command::Snapshots(name) => ops::list_snapshots(machines, &find_machine(machines, &name)?, out)?,
-        Command::TakeSnapshot { machine, name } => {
+        Command::Import { file, name, .. } => ops::import_machine(machines, &file, name.as_deref(), out)?,
+        Command::Snapshots { machine, .. } => {
+            ops::list_snapshots(machines, &find_machine(machines, &machine)?, out)?
+        }
+        Command::TakeSnapshot { machine, name, .. } => {
             ops::take_snapshot(machines, &find_machine(machines, &machine)?, &name, out)?;
         }
-        Command::GoBack { machine, snapshot, yes } => {
+        Command::GoBack { machine, snapshot, yes, .. } => {
             ops::go_back(machines, &find_machine(machines, &machine)?, snapshot.as_deref(), yes, out)?;
         }
-        Command::DeleteSnapshot { machine, snapshot, yes } => {
+        Command::DeleteSnapshot { machine, snapshot, yes, .. } => {
             ops::delete_snapshot(machines, &find_machine(machines, &machine)?, &snapshot, yes, out)?;
         }
-        Command::Show(name) => settings::show(&find_machine(machines, &name)?, out)?,
-        Command::Set { machine, key, value } => {
+        Command::Show { machine, .. } => settings::show(&find_machine(machines, &machine)?, out)?,
+        Command::Set { machine, key, value, .. } => {
             settings::set(machines, &find_machine(machines, &machine)?, &key, &value, out)?;
         }
-        Command::Forward { machine, action } => {
+        Command::Forward { machine, action, .. } => {
             settings::forward(machines, &find_machine(machines, &machine)?, &action, out)?;
         }
-        Command::Disk { machine, action } => {
+        Command::Disk { machine, action, .. } => {
             settings::disk(machines, &find_machine(machines, &machine)?, &action, out)?;
         }
-        Command::Idle { machine, minutes } => {
+        Command::Idle { machine, minutes, .. } => {
             ops::idle_check(machines, &find_machine(machines, &machine)?, minutes, out)?;
         }
-        Command::Recipes => settings::list_recipes(machines, out)?,
-        Command::RunRecipe(name) => settings::run_recipe(machines, &find_machine(machines, &name)?, out)?,
-        Command::Lean(name) => ops::lean_apply(machines, &find_machine(machines, &name)?, out)?,
-        Command::ScanAll(name) => ops::scan_all(machines, &find_machine(machines, &name)?, out)?,
-        Command::Usb(action) => ops::usb_cmd(machines, &action, out)?,
-        Command::Telemetry => telemetry_cmd(machines, out)?,
-        Command::CheckUpdate { nightly } => check_update(nightly, out)?,
+        Command::Recipes { .. } => settings::list_recipes(machines, out)?,
+        Command::RunRecipe { machine, .. } => {
+            settings::run_recipe(machines, &find_machine(machines, &machine)?, out)?
+        }
+        Command::Lean { machine, .. } => ops::lean_apply(machines, &find_machine(machines, &machine)?, out)?,
+        Command::ScanAll { machine, .. } => ops::scan_all(machines, &find_machine(machines, &machine)?, out)?,
+        Command::Usb { action, .. } => ops::usb_cmd(machines, &action, out)?,
+        Command::Telemetry { .. } => telemetry_cmd(machines, out)?,
+        Command::CheckUpdate { nightly, .. } => check_update(nightly, out)?,
     }
     Ok(())
 }
@@ -233,55 +401,74 @@ pub(crate) fn find_machine(machines: &Path, name_or_id: &str) -> Result<Machine,
     }
 }
 
-fn list_machines(machines: &Path, json: bool, out: &mut dyn Write) -> Result<(), Problem> {
+fn list_machines(machines: &Path, out: &mut Output<'_>) -> Result<(), Problem> {
     let listing = store::list(machines).map_err(|e| Problem::Failed(e.to_string()))?;
-    if json {
+    if out.is_json() {
         let items: Vec<serde_json::Value> = listing
             .machines
             .iter()
             .map(|m| {
                 let state = ops::status_state_label(machines, m);
-                let remote = m.remote_view.then(|| serde_json::json!({ "port": m.remote_port }));
-                serde_json::json!({
+                let remote = m.remote_view.then(|| json!({ "port": m.remote_port }));
+                json!({
                     "id": m.id,
                     "name": m.name,
                     "os": m.kind,
                     "running": state.state.eq_ignore_ascii_case("running"),
+                    "paused": state.state.eq_ignore_ascii_case("paused"),
                     "state": state.state,
                     "allow_mcp": m.allow_mcp,
                     "allow_mcp_exec": m.allow_mcp_exec,
+                    "allow_mcp_admin": m.allow_mcp_admin,
+                    "mcp_cp_max_mib": m.effective_mcp_cp_max_mib(),
+                    "mcp_folders": mcp_folder::without_paths(m),
                     "remote_view": remote,
                 })
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string(&items).map_err(|e| Problem::Failed(e.to_string()))?)?;
-        return Ok(());
+        return out.write_json(&serde_json::Value::Array(items));
     }
     if listing.machines.is_empty() {
-        writeln!(out, "No machines yet.")?;
+        writeln!(out.stdout(), "No machines yet.")?;
         return Ok(());
     }
     for m in &listing.machines {
         let state = ops::status_state_label(machines, m);
-        writeln!(out, "{:<24} {:<16} {:<10} {}", m.name, m.id, m.kind, state.state)?;
+        writeln!(out.stdout(), "{:<24} {:<16} {:<10} {}", m.name, m.id, m.kind, state.state)?;
     }
     for skipped in &listing.skipped {
-        writeln!(out, "Skipped {}: {}", skipped.folder, skipped.reason)?;
+        writeln!(out.stdout(), "Skipped {}: {}", skipped.folder, skipped.reason)?;
     }
     Ok(())
 }
 
-fn show_status(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+fn show_status(machines: &Path, machine: &Machine, out: &mut Output<'_>) -> Result<(), Problem> {
     let st = ops::status_state_label(machines, machine);
-    writeln!(out, "Name:     {}", machine.name)?;
-    writeln!(out, "ID:       {}", machine.id)?;
-    writeln!(out, "Kind:     {}", machine.kind)?;
-    writeln!(out, "State:    {}", st.state)?;
-    writeln!(out, "Folder:   {}", machine.folder)?;
-    writeln!(out, "Disk:     {}", machine.disk)?;
-    writeln!(out, "Cores:    {}", machine.cores)?;
-    writeln!(out, "RAM:      {} MiB", machine.memory_mb)?;
-    writeln!(out, "LocalDNS: {}", crate::local_dns::machine_hostname(&machine.name))?;
+    let dns = crate::local_dns::machine_hostname(&machine.name);
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "kind": machine.kind,
+            "state": st.state,
+            "running": st.state.eq_ignore_ascii_case("running"),
+            "paused": st.state.eq_ignore_ascii_case("paused"),
+            "folder": machine.folder,
+            "disk": machine.disk,
+            "cores": machine.cores,
+            "memory_mb": machine.memory_mb,
+            "local_dns": dns,
+        }));
+    }
+    writeln!(out.stdout(), "Name:     {}", machine.name)?;
+    writeln!(out.stdout(), "ID:       {}", machine.id)?;
+    writeln!(out.stdout(), "Kind:     {}", machine.kind)?;
+    writeln!(out.stdout(), "State:    {}", st.state)?;
+    writeln!(out.stdout(), "Folder:   {}", machine.folder)?;
+    writeln!(out.stdout(), "Disk:     {}", machine.disk)?;
+    writeln!(out.stdout(), "Cores:    {}", machine.cores)?;
+    writeln!(out.stdout(), "RAM:      {} MiB", machine.memory_mb)?;
+    writeln!(out.stdout(), "LocalDNS: {dns}")?;
     Ok(())
 }
 
@@ -359,7 +546,6 @@ fn populate_share_for_command(
     }
     let way = match launch.kind.as_str() {
         launch::LINUX => {
-            // Auto-promote legacy Linux 9p configurations to VirtIO-FS, matching the agent.
             let cache_ms = if machine.shared_folder_virtiofs {
                 machine.shared_folder_virtiofs_cache_ms
             } else {
@@ -377,7 +563,6 @@ fn populate_share_for_command(
         launch::WINDOWS => {
             let Some(program) = find_share_program() else { return Ok(()) };
             let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return Ok(()) };
-            // A standalone VMM command has no agent to run a socket server.
             launch::ShareWay::WebDav { program, key, socket: false, folders: vec![] }
         }
         _ => return Ok(()),
@@ -427,9 +612,37 @@ fn show_command(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Resu
     Ok(())
 }
 
-fn telemetry_cmd(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+fn telemetry_cmd(machines: &Path, out: &mut Output<'_>) -> Result<(), Problem> {
     let snap = telemetry::collect(machines).map_err(Problem::Failed)?;
-    write_telemetry(&snap, out)?;
+    if out.is_json() {
+        let machines_json: Vec<serde_json::Value> = snap
+            .machines
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "kind": m.kind,
+                    "running": m.running,
+                    "allocated_memory_mb": m.allocated_memory_mb,
+                    "guest_ram_resident_bytes": m.guest_ram_resident_bytes,
+                    "resident_memory_bytes": m.resident_memory_bytes,
+                    "phys_footprint_bytes": m.phys_footprint_bytes,
+                    "graphics_memory_bytes": m.graphics_memory_bytes,
+                    "frames_published": m.frames_published,
+                })
+            })
+            .collect();
+        return out.write_json(&json!({
+            "host_cpu_count": snap.host_cpu_count,
+            "host_total_memory_bytes": snap.host_total_memory_bytes,
+            "host_available_memory_bytes": snap.host_available_memory_bytes,
+            "total_guest_allocated_mb": snap.total_guest_allocated_mb,
+            "total_guest_resident_bytes": snap.total_guest_resident_bytes,
+            "machines": machines_json,
+        }));
+    }
+    write_telemetry(&snap, out.stdout())?;
     Ok(())
 }
 
@@ -481,8 +694,6 @@ fn write_telemetry(snap: &telemetry::TelemetrySnapshot, out: &mut dyn Write) -> 
     Ok(())
 }
 
-/// The version of the app this program is in (`Contents/Helpers/guesthouse-vm` in `Guesthouse.app`),
-/// from its `Info.plist`; this crate's own version when it runs outside an app.
 fn running_version() -> String {
     let plist = std::env::current_exe()
         .ok()
@@ -502,25 +713,35 @@ fn running_version() -> String {
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
 }
 
-fn check_update(nightly: bool, out: &mut dyn Write) -> Result<(), Problem> {
+fn check_update(nightly: bool, out: &mut Output<'_>) -> Result<(), Problem> {
     let version = running_version();
-    // A nightly looks for nightlies whether or not --nightly was given, as the app does.
     let nightly = nightly || updates::is_nightly_version(&version);
-    let json = updates::check(&version, nightly);
+    let json_text = updates::check(&version, nightly);
     let parsed: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| Problem::Failed(e.to_string()))?;
+        serde_json::from_str(&json_text).map_err(|e| Problem::Failed(e.to_string()))?;
+    if out.is_json() {
+        return out.write_json(&json!({
+            "current_version": version,
+            "nightly": nightly,
+            "state": parsed["state"],
+            "version": parsed["version"],
+            "where": parsed["where"],
+        }));
+    }
     match parsed["state"].as_str() {
         Some("newer") => writeln!(
-            out,
+            out.stdout(),
             "Update available: {} ({})",
             parsed["version"].as_str().unwrap_or(""),
             parsed["where"].as_str().unwrap_or(updates::WEBSITE)
         )?,
-        Some("latest") => writeln!(out, "Guesthouse {version} is up to date.")?,
-        _ => writeln!(out, "Could not determine whether a newer version is available.")?,
+        Some("latest") => writeln!(out.stdout(), "Guesthouse {version} is up to date.")?,
+        _ => writeln!(out.stdout(), "Could not determine whether a newer version is available.")?,
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod tests;
