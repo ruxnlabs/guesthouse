@@ -159,7 +159,7 @@ fn command_args_emits_full_linux_desktop_guesthouse_bus_pvg_balloon_and_ram_swap
     );
     assert_eq!(flag_values(&args, "--hostfwd"), ["tcp:2222:22", "udp:5353:5353"]);
     assert_eq!(
-        flag_values(&args, "--virtio-serial-port"),
+        flag_values(&args, "--virtio-serial-session-port"),
         ["com.ruxn.guesthouse.agent.v2=/s/Run/fed/agent-v2g.sock"]
     );
     assert_eq!(
@@ -323,7 +323,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     );
     assert_absent(&args, &["--smbios-oem", "--tpm-builtin", "--ram-swap-mb", "--fw-cfg"]);
     assert_eq!(
-        flag_values(&args, "--virtio-serial-port"),
+        flag_values(&args, "--virtio-serial-session-port"),
         ["com.ruxn.guesthouse.agent.v2=/s/Run/win11/agent-v2g.sock"]
     );
 
@@ -376,7 +376,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     assert_eq!(flag_values(&offline_args, "--no-net"), ["1"]);
     assert_eq!(flag_values(&offline_args, "--guesthouse-bus"), ["input+stream"]);
     assert_eq!(
-        flag_values(&offline_args, "--virtio-serial-port"),
+        flag_values(&offline_args, "--virtio-serial-session-port"),
         ["com.ruxn.guesthouse.agent.v2=/s/Run/win11/agent-v2g.sock"]
     );
     assert!(flag_values(&offline_args, "--mac").is_empty());

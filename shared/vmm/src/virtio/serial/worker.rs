@@ -19,15 +19,23 @@ const EVENTS: usize = 64;
 pub(super) struct Worker {
     shared: Arc<Shared>,
     sockets: Vec<PortSocket>,
+    hangup_on_close: Vec<bool>,
+    guest_was_open: Vec<bool>,
     poller: EventPoller,
     chunk: Box<[u8]>,
 }
 
 impl Worker {
-    pub fn new(shared: Arc<Shared>, sockets: Vec<PortSocket>) -> io::Result<Self> {
+    pub fn new(
+        shared: Arc<Shared>,
+        sockets: Vec<PortSocket>,
+        hangup_on_close: Vec<bool>,
+    ) -> io::Result<Self> {
         let poller = EventPoller::new()?;
         poller.register(shared.wake.read_raw(), WAKE, true, false)?;
-        let mut worker = Self { shared, sockets, poller, chunk: vec![0; CHUNK].into() };
+        let guest_was_open = vec![false; sockets.len()];
+        let mut worker =
+            Self { shared, sockets, hangup_on_close, guest_was_open, poller, chunk: vec![0; CHUNK].into() };
         worker.watch(|_| (false, false))?;
         Ok(worker)
     }
@@ -94,6 +102,14 @@ impl Worker {
         }
         for (at, socket) in self.sockets.iter_mut().enumerate() {
             let had_client = socket.has_client();
+            let guest_closed = match guest.as_mut() {
+                Some(guest) => guest.take_guest_closed(at),
+                None => self.guest_was_open[at],
+            };
+            self.guest_was_open[at] = guest.as_ref().is_some_and(|guest| guest.is_open(at));
+            if self.hangup_on_close[at] && guest_closed && socket.has_client() {
+                socket.hang_up(&self.poller);
+            }
             let has_old_input = guest.as_ref().is_none_or(|guest| guest.has_old_input(at));
             if has_old_input && !socket.drop_input(&mut self.chunk) {
                 // Before that is over the client hears nothing either, or what it answers would go the same way.

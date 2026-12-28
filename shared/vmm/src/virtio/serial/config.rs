@@ -16,6 +16,8 @@ pub struct SerialPortSpec {
     pub name: String,
     /// Its Unix socket, or on Windows its pipe, by its full name.
     pub socket: PathBuf,
+    /// Hang up the host client when the guest closes an opened port or resets the device.
+    pub hangup_on_close: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,7 +38,7 @@ impl VirtioSerialConfig {
         flag: &str,
         values: &mut dyn Iterator<Item = String>,
     ) -> Result<bool, String> {
-        if !matches!(flag, "--virtio-serial" | "--virtio-serial-port") {
+        if !matches!(flag, "--virtio-serial" | "--virtio-serial-port" | "--virtio-serial-session-port") {
             return Ok(false);
         }
         let value = values.next().ok_or_else(|| format!("missing value for {flag}"))?;
@@ -49,8 +51,12 @@ impl VirtioSerialConfig {
         } else {
             let (name, socket) = value
                 .split_once('=')
-                .ok_or_else(|| format!("invalid --virtio-serial-port '{value}' (expected name=socket)"))?;
-            self.ports.push(SerialPortSpec { name: name.to_owned(), socket: PathBuf::from(socket) });
+                .ok_or_else(|| format!("invalid {flag} '{value}' (expected name=socket)"))?;
+            self.ports.push(SerialPortSpec {
+                name: name.to_owned(),
+                socket: PathBuf::from(socket),
+                hangup_on_close: flag == "--virtio-serial-session-port",
+            });
         }
         Ok(true)
     }
@@ -128,10 +134,35 @@ mod tests {
         let ports = |count| VirtioSerialConfig {
             controller: false,
             ports: (0..count)
-                .map(|at| SerialPortSpec { name: format!("p{at}"), socket: format!("/s{at}").into() })
+                .map(|at| SerialPortSpec {
+                    name: format!("p{at}"),
+                    socket: format!("/s{at}").into(),
+                    hangup_on_close: false,
+                })
                 .collect(),
         };
         assert_eq!(ports(MOST_PORTS).validate().is_ok(), SERVED);
         assert!(ports(MOST_PORTS + 1).validate().is_err());
+    }
+
+    #[test]
+    fn session_port_flag_sets_hangup_on_close_and_shares_duplicate_checks() {
+        let regular = parsed(&["--virtio-serial-port", "a=/a.sock"]);
+        let session = parsed(&["--virtio-serial-session-port", "b=/b.sock"]);
+        if SERVED {
+            assert!(!regular.unwrap().ports[0].hangup_on_close);
+            assert!(session.unwrap().ports[0].hangup_on_close);
+            assert!(
+                parsed(&["--virtio-serial-port", "a=/a.sock", "--virtio-serial-session-port", "a=/b.sock"])
+                    .is_err()
+            );
+            assert!(
+                parsed(&["--virtio-serial-port", "a=/a.sock", "--virtio-serial-session-port", "b=/a.sock"])
+                    .is_err()
+            );
+        } else {
+            assert!(regular.is_err());
+            assert!(session.is_err());
+        }
     }
 }

@@ -432,7 +432,7 @@ pub(crate) fn command_args_with_env(
     if linux || windows {
         let guest_sock = run_dir.join(launch::AGENT_GUEST_SOCKET_NAME);
         push(
-            "--virtio-serial-port",
+            "--virtio-serial-session-port",
             format!("{}={}", guesthouse_guest_exec::v2::AGENT_V2_PORT_NAME, guest_sock.display()),
         );
     }

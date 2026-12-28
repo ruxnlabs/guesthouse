@@ -44,6 +44,10 @@ struct GuestPort {
     ready: bool,
     /// A program in the guest has it open.
     open: bool,
+    /// A program in the guest has opened it at least once since activation.
+    was_opened: bool,
+    /// The guest closed an opened port since the worker last checked.
+    guest_closed: bool,
     /// What the client has said so far isn't for the program that has it open, as it was said before that
     /// one came. Always so while none has.
     has_old_input: bool,
@@ -162,6 +166,8 @@ impl GuestSide {
             name: Arc::clone(name),
             ready: false,
             open: false,
+            was_opened: false,
+            guest_closed: false,
             has_old_input: true,
             sending: None,
             receiving: None,
@@ -185,6 +191,11 @@ impl GuestSide {
     /// Whether a program in the guest has the port open.
     pub fn is_open(&self, at: usize) -> bool {
         self.ports.get(at).is_some_and(|port| port.open)
+    }
+
+    /// Consumes whether the guest closed a previously opened port since the last check.
+    pub fn take_guest_closed(&mut self, at: usize) -> bool {
+        self.ports.get_mut(at).is_some_and(|port| std::mem::take(&mut port.guest_closed))
     }
 
     /// Whether what waits from the client of the named port at `at` was said before the program came that has
@@ -253,7 +264,13 @@ impl GuestSide {
                 }
             }
             PORT_OPEN => {
-                port.open = said.value != 0;
+                let open = said.value != 0;
+                if open {
+                    port.was_opened = true;
+                } else if port.was_opened {
+                    port.guest_closed = true;
+                }
+                port.open = open;
                 // Kept if it's opened again before anybody looks.
                 port.has_old_input |= !port.open;
             }

@@ -56,6 +56,10 @@ pub(super) fn queues(id: usize) -> (usize, usize) {
 
 impl Driver {
     pub(super) fn new(names: &[&str]) -> Self {
+        Self::with_hangup(names, false)
+    }
+
+    pub(super) fn with_hangup(names: &[&str], hangup_on_close: bool) -> Self {
         #[cfg(unix)]
         let folder = TempDir::new().unwrap();
         #[cfg(unix)]
@@ -63,8 +67,11 @@ impl Driver {
         #[cfg(windows)]
         let sockets: Vec<PathBuf> = names.iter().map(|_| new_name().into()).collect();
         let ports = names.iter().zip(&sockets);
-        let ports =
-            ports.map(|(name, socket)| SerialPortSpec { name: (*name).into(), socket: socket.clone() });
+        let ports = ports.map(|(name, socket)| SerialPortSpec {
+            name: (*name).into(),
+            socket: socket.clone(),
+            hangup_on_close,
+        });
         let config = VirtioSerialConfig { controller: true, ports: ports.collect() };
         let device = Arc::new(VirtioSerialDevice::bind(&config).unwrap());
         device.start_worker().unwrap();
@@ -88,6 +95,14 @@ impl Driver {
     /// A driver that has every port set up.
     pub(super) fn started(names: &[&str]) -> Self {
         let mut driver = Self::new(names);
+        driver.start(VIRTIO_CONSOLE_F_MULTIPORT);
+        driver.set_up();
+        driver
+    }
+
+    /// A driver with every port configured to hang up its host client on guest close or reset.
+    pub(super) fn started_session(names: &[&str]) -> Self {
+        let mut driver = Self::with_hangup(names, true);
         driver.start(VIRTIO_CONSOLE_F_MULTIPORT);
         driver.set_up();
         driver
