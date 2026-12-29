@@ -142,6 +142,8 @@ struct State {
     last_open: u32,
     /// Nothing new is begun.
     refuses: bool,
+    /// The agent ends, so the connection is over with the host still there.
+    leaves: bool,
     over: Option<Over>,
     /// The thread that writes has nothing more to do.
     closed: bool,
@@ -288,6 +290,7 @@ impl Link {
             was_connected: false,
             last_open: 0,
             refuses: false,
+            leaves: false,
             over: None,
             closed: false,
         };
@@ -466,6 +469,16 @@ impl Link {
         is_idle
     }
 
+    /// Ends the connection whatever runs for the host. It still hears all that waits to be written, so that
+    /// nothing which was refused is left in doubt.
+    pub fn end_now(&self) {
+        let mut state = self.state();
+        state.leaves = true;
+        state.over.get_or_insert_with(|| Err(io::Error::other("the agent ends")));
+        drop(state);
+        self.changed.notify_all();
+    }
+
     pub fn wait_for_end(&self) {
         let goes_on = |state: &mut State| state.over.is_none();
         drop(self.changed.wait_while(self.state(), goes_on).unwrap_or_else(PoisonError::into_inner));
@@ -481,7 +494,7 @@ impl Link {
             state.session.disconnect();
         }
         state = self.end_work(state);
-        if state.has_work(Phase::Stuck) || matches!(state.over, Some(Ok(()))) {
+        if state.has_work(Phase::Stuck) || state.leaves || matches!(state.over, Some(Ok(()))) {
             let unwritten = |state: &mut State| state.writing || !state.queue.is_empty();
             let waited = self.changed.wait_timeout_while(state, WRITE_OUT_FOR, unwritten);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
@@ -613,6 +626,12 @@ impl Ticket {
             work.deaf = true;
         }
         self.link.changed.notify_all();
+    }
+
+    /// Ends the stream with nothing begun, as the agent makes way.
+    pub fn refuse(self) {
+        let refused = self.failed(ExecError::AgentUnreachable, GIVES_WAY);
+        self.finish(&refused);
     }
 
     /// Ends the stream, whose work must be over. Its place is free once the RESULT is on its way.

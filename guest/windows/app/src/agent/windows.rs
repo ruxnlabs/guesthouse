@@ -1,11 +1,14 @@
 //! The agent in a guest: whether it may run here at all, and what it runs with.
 
 use super::door::{Door, End, LINE_TIME};
+use super::leave::end_when_asked;
 use super::shell::Shell;
 use super::turn::{Leaving, Turn, Way, turn_away};
 use super::{Options, Token, Watched};
+use crate::broker::append_log;
 use crate::controller;
 use crate::exec::{Served, spawn_serial_listener};
+use crate::stamp::now;
 use crate::viewer::windows::nonce;
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
@@ -17,7 +20,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
 /// How the agent ends. The service, which starts it again, tells them apart.
-const GAVE_WAY: i32 = 0;
+pub(super) const GAVE_WAY: i32 = 0;
 const CANT_LISTEN: i32 = 1;
 const NO_TOKEN: i32 = 2;
 const NO_CONTROLLER: i32 = 3;
@@ -65,6 +68,11 @@ pub fn run(options: &Options) -> i32 {
     let stop = Arc::new(AtomicBool::new(false));
     let served = Arc::new(Served::default());
     let listener = spawn_serial_listener(stop.clone(), served.clone());
+    if let Err(why) = end_when_asked(served.clone(), door.latch()) {
+        let log = options.token_file.with_file_name(crate::service::LOG_NAME);
+        let line = format!("{} the agent can't be asked to end, so it will be ended by force: {why}", now());
+        append_log(&log, &line);
+    }
     let end = door.serve(
         |script| shell.run(script),
         || {

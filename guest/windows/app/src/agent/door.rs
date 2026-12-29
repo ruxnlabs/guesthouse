@@ -86,9 +86,13 @@ struct Place {
 
 impl Place {
     /// Goes from waiting to asking in one step, so there is no moment in which the agent seems to have
-    /// nothing to do. `None` for a caller whose place was taken, whose connection is closed.
+    /// nothing to do. `None` for a caller whose place was taken, whose connection is closed, and for one that
+    /// comes too late.
     fn into_counted(self) -> Option<Counted> {
         let mut callers = self.shared.callers();
+        if callers.is_closed {
+            return None;
+        }
         let at = callers.waiting.iter().position(|(number, _)| *number == self.number)?;
         callers.waiting.remove(at);
         callers.requests += 1;
@@ -99,6 +103,16 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         self.shared.callers().waiting.retain(|(number, _)| *number != self.number);
+    }
+}
+
+/// Closes the door from another thread, for an agent that ends whoever is there.
+pub struct Latch(Shared);
+
+impl Latch {
+    /// Nobody is let in from now on, and whoever is in with a connection of frames begins nothing new there.
+    pub fn close(&self) {
+        self.0.callers().is_closed = true;
     }
 }
 
@@ -357,8 +371,13 @@ impl Door {
     /// Takes nobody in any more, if nobody waits and no request is under way, here or anywhere else.
     fn close_if_idle(&self, ends_the_rest: &mut impl FnMut() -> bool) -> bool {
         let mut callers = self.shared.callers();
-        callers.is_closed = callers.waiting.is_empty() && callers.requests == 0 && ends_the_rest();
-        callers.is_closed
+        let is_idle = callers.waiting.is_empty() && callers.requests == 0 && ends_the_rest();
+        callers.is_closed |= is_idle;
+        is_idle
+    }
+
+    pub fn latch(&self) -> Latch {
+        Latch(self.shared.clone())
     }
 }
 
@@ -391,6 +410,7 @@ fn run_beside(
 ///
 /// The host sends nothing after its line until it has the answer, so no frame is lost with the line.
 fn go_on_with_frames(stream: TcpStream, line: &Line, token: &Token, counted: Counted) {
+    let door = counted.0.clone();
     let _counted = counted;
     let mut answer = Timed { stream: &stream, until: Instant::now() + LINE_TIME };
     if !line.is_in_force(token) || answer.write_all(FRAMES_ANSWER).is_err() {
@@ -404,7 +424,7 @@ fn go_on_with_frames(stream: TcpStream, line: &Line, token: &Token, counted: Cou
         close(&stream);
         return;
     }
-    crate::exec::serve_stream(stream);
+    crate::exec::serve_stream(stream, move || door.callers().is_closed);
 }
 
 /// Reads a caller's line on a thread of its own and hands the request on, or serves it there if it is one

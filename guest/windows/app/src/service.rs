@@ -11,6 +11,7 @@
 //! the broker doesn't stop the agent, an agent that ends is started again, and when the program itself
 //! doesn't run the service's own copy does its work ([`turns`]).
 
+use crate::agent::leave::{LEAVES_WITHIN, ask};
 use crate::broker::append_log;
 use crate::broker::windows::{Broker, Log};
 use crate::stamp::now;
@@ -44,7 +45,8 @@ mod tests;
 mod turns;
 
 const NAME: &str = "GuesthouseAgent";
-const LOG_NAME: &str = "agent-service.log";
+/// Beside the token of the agent, which has a word for it too.
+pub const LOG_NAME: &str = "agent-service.log";
 const AGENT_WORDS: &str = "agent --restart-on-change";
 /// How long an agent that was ended has to be gone.
 const AGENT_GONE: Duration = Duration::from_secs(5);
@@ -379,9 +381,15 @@ impl<'a> Keeper<'a> {
         }
     }
 
-    /// Ends the agent there is. One that isn't gone in time is kept, for the next look to try again.
+    /// Ends the agent there is, after its last word for the host if it has one. One that isn't gone in time is
+    /// kept, for the next look to try again.
     fn end_agent(&mut self) {
         let Some(agent) = &self.agent else { return };
+        match ask(agent.process.id) {
+            Ok(()) if agent.process.is_gone(LEAVES_WITHIN) => {}
+            Ok(()) => self.service.log("the agent didn't end when it was asked to"),
+            Err(why) => self.service.log(&format!("the agent can't be asked to end: {why}")),
+        }
         match agent.process.end(AGENT_GONE) {
             Ok(()) => {
                 self.service.log("the agent was stopped");

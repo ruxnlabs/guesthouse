@@ -67,7 +67,7 @@ mod run;
 mod serial;
 mod settle;
 #[cfg(test)]
-mod test_host;
+pub(crate) mod test_host;
 #[cfg(test)]
 mod test_host_v2;
 #[cfg(test)]
@@ -113,10 +113,11 @@ impl Transport for TcpStream {
 }
 
 /// Serves the host on a connection it asked to have frames on, until that is over. No command of the
-/// connection runs any more then, unless Windows couldn't end one.
-pub fn serve_stream(stream: TcpStream) {
+/// connection runs any more then, unless Windows couldn't end one. While the agent `leaves`, nothing new is begun.
+pub fn serve_stream(stream: TcpStream, leaves: impl Fn() -> bool + Send + Sync + 'static) {
+    let run = move |ticket: Ticket, open| if leaves() { ticket.refuse() } else { run_command(ticket, open) };
     // What ended it is for nobody: the host has its own side of it, and the agent has no log.
-    let _ = serve(stream, Protocol::V1, DEFAULT_MAX_STREAMS, run_command);
+    let _ = serve(stream, Protocol::V1, DEFAULT_MAX_STREAMS, run);
 }
 
 #[cfg(windows)]

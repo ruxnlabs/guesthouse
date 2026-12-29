@@ -24,6 +24,9 @@ const LOOK: Duration = Duration::from_millis(2);
 /// From one agent's end to a session with the next, on a PC that is busy with other tests.
 const SOON: Duration = Duration::from_millis(2500);
 
+/// The number of a command that goes on until it is ended.
+const ENDLESS: usize = usize::MAX;
+
 /// How often each command was started, by its number.
 type Started = Arc<Mutex<BTreeMap<usize, usize>>>;
 
@@ -41,8 +44,12 @@ impl Agent {
         let (serving, stopped) = (served.clone(), stop.clone());
         let run = move |ticket: Ticket, open: OpenKind| {
             let OpenKind::Exec(ExecOpen { args, .. }) = open else { panic!("only commands are asked for") };
-            *started.lock().unwrap().entry(args[0].parse().unwrap()).or_default() += 1;
+            let number = args[0].parse().unwrap();
+            *started.lock().unwrap().entry(number).or_default() += 1;
             thread::sleep(LOOK);
+            while number == ENDLESS && ticket.control().stopped().is_none() {
+                thread::sleep(LOOK);
+            }
             let stopped = ticket.control().stopped().map(|stop| stop.error());
             let exit_code = stopped.is_none().then_some(0);
             let result = ExecResultPayload { exit_code, error: stopped, ..Default::default() };
@@ -211,6 +218,67 @@ fn while_agents_give_way_to_each_other_every_command_is_done_once_or_was_never_s
         }
     }
     assert_eq!(host.sessions(), 8);
+}
+
+/// As when Windows shuts down. The next agent only comes after the start, and nobody waits that long to hear what
+/// became of a command.
+#[test]
+fn an_agent_that_the_service_ends_leaves_no_command_in_doubt_that_it_did_not_start() {
+    for quiet_within in [0, 5, 50].map(Duration::from_millis) {
+        let (port, started, host) = (PretendPort::default(), Started::default(), Host::new("service-ends"));
+        let (numbers, is_over) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let agent = Agent::start(&port, &started);
+        let (endless, ended) = thread::scope(|scope| {
+            let ends = [&is_over, &host.stop];
+            let _guard = EndsWithTest(&ends);
+            scope.spawn(|| host.run(&port));
+            host.wait_for_session(1);
+            let endless = scope.spawn(|| ask(&host.clients, ENDLESS));
+            let asking: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut ended = Vec::new();
+                        while !is_over.load(Ordering::SeqCst) {
+                            let number = numbers.fetch_add(1, Ordering::SeqCst);
+                            ended.push((number, ask(&host.clients, number)));
+                        }
+                        ended
+                    })
+                })
+                .collect();
+            wait_until("nothing is started", || {
+                let started = started.lock().unwrap();
+                started.contains_key(&ENDLESS) && started.len() > 20
+            });
+            agent.served.leave(quiet_within, PATIENCE);
+            // No other agent is there to end the session.
+            let endless = endless.join().unwrap();
+            let had = numbers.load(Ordering::SeqCst);
+            // Some have to ask once nobody is left to answer.
+            wait_until("nobody asks", || numbers.load(Ordering::SeqCst) > had + 4);
+            is_over.store(true, Ordering::SeqCst);
+            (endless, asking.into_iter().flat_map(|asking| asking.join().unwrap()).collect::<Vec<_>>())
+        });
+        agent.stop();
+        assert_eq!(endless.unwrap().error, Some(ExecError::ConnectionLost));
+        let started = started.lock().unwrap();
+        assert!(started.values().all(|times| *times == 1));
+        let mut refused = 0;
+        for (number, result) in ended {
+            let (exit_code, error) = result.map_or((None, None), |result| (result.exit_code, result.error));
+            match (exit_code, error) {
+                (Some(0), None) | (None, Some(ExecError::ConnectionLost)) => {
+                    assert!(started.contains_key(&number), "{number} wasn't started, and nobody says so");
+                }
+                (None, None | Some(ExecError::AgentUnreachable)) => {
+                    assert!(!started.contains_key(&number), "{number} was started");
+                    refused += 1;
+                }
+                other => panic!("{number} ended with {other:?}"),
+            }
+        }
+        assert!(refused > 0, "nobody asked at the end");
+    }
 }
 
 /// Its successor finds no HELLO in the port then, and has to ask.

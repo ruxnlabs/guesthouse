@@ -4,6 +4,8 @@ use super::door::{Door, End};
 use super::tests::{Folder, TOKEN, rest};
 use super::turn::Way;
 use super::*;
+use crate::exec::test_host::{Host, exec_open};
+use guesthouse_guest_exec::{ExecError, OpenKind};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -98,4 +100,39 @@ fn an_agent_hears_of_a_hand_over_while_a_script_runs() {
     writeln!(asking, "{TOKEN} YQ==").unwrap();
     assert_eq!(rest(asking), "a", "it has its answer all the same");
     assert_eq!(serving.join().unwrap(), End::Changed);
+}
+
+/// The service has asked for the agent's end, which takes a while with something at work. Whatever began now would be
+/// cut off with it.
+#[test]
+fn an_agent_that_ends_begins_nothing_new_for_whoever_comes_over_the_network() {
+    let (door, address, _folder) = open_door();
+    let latch = door.latch();
+    spawn(move || door.serve(|script| Some(script.to_owned()), || Way::Stay, || false));
+    let connect = || {
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream
+    };
+    let mut known = connect();
+    writeln!(known, "{TOKEN} frames1").unwrap();
+    let mut answer = [0; 11];
+    known.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"OK frames1\n");
+    let mut host = Host::on(known, std::sync::mpsc::channel().1);
+    host.connect();
+    // This one was let in, and hasn't said what it wants.
+    let early = connect();
+    sleep(Duration::from_millis(100));
+    latch.close();
+    for mut stream in [early, connect()] {
+        // It may be closed before this is written.
+        let _ = writeln!(stream, "{TOKEN} frames1");
+        let mut said = Vec::new();
+        let _ = stream.read_to_end(&mut said);
+        assert_eq!(said, b"", "it was let in");
+    }
+    let stream = host.open(&OpenKind::Exec(exec_open("hostname", &[])));
+    let (_, result) = host.finish(stream);
+    assert_eq!(result.error(), Some(ExecError::AgentUnreachable), "it was begun");
 }

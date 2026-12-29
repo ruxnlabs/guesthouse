@@ -14,6 +14,10 @@
 //! An agent that gives way to another with nothing running says that as its last word to a host that has a session
 //! with it. Before that it refuses the commands that may just be on their way to it, so whoever sent them hears
 //! that nothing was started. A host without a session is left to the next agent, which asks it.
+//!
+//! An agent that the service ends does the same, only that it has no time to wait for what runs. Without its last
+//! word the host would go on sending commands until the next agent is there, and could tell of none of them
+//! whether it was started. What ran is lost to it either way.
 
 use super::control::lock;
 use super::link::{Link, Ticket};
@@ -35,6 +39,8 @@ pub const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(250);
 const MOST_LOOKS: u32 = 20;
 /// How long it takes at most to notice that the agent ends.
 pub const STOP_WITHIN: Duration = Duration::from_millis(200);
+/// Between two looks at whether an agent that is to end can.
+const LOOK: Duration = Duration::from_millis(10);
 
 /// The most that a port takes at once.
 pub const MOST_WRITTEN: usize = 4096;
@@ -59,7 +65,11 @@ pub struct Served(Mutex<ServedNow>);
 struct ServedNow {
     link: Option<Arc<Link>>,
     refuses: bool,
+    /// The agent ends in any case, so it refuses from now on.
+    leaves: bool,
     is_over: bool,
+    /// The last word is said, and the port let go.
+    is_done: bool,
 }
 
 impl Served {
@@ -75,10 +85,34 @@ impl Served {
     /// goes on to its end.
     pub fn refuse_new(&self, is_so: bool) {
         let mut now = lock(&self.0);
-        now.refuses = is_so;
+        now.refuses = is_so || now.leaves;
         if let Some(link) = &now.link {
-            link.refuse_new(is_so);
+            link.refuse_new(now.refuses);
         }
+    }
+
+    /// For an agent that has to end, whatever runs. What is new is refused, and what runs has `quiet_within` to
+    /// come to its own end and is ended then. Comes back once the host was told, or after `last_word` more.
+    pub fn leave(&self, quiet_within: Duration, last_word: Duration) {
+        lock(&self.0).leaves = true;
+        self.refuse_new(true);
+        let wait = |within: Duration, is_so: &dyn Fn() -> bool| {
+            let until = Instant::now() + within;
+            while !is_so() && Instant::now() < until {
+                thread::sleep(LOOK);
+            }
+        };
+        wait(quiet_within, &|| self.end_if_idle());
+        let link = {
+            let mut now = lock(&self.0);
+            now.is_over = true;
+            now.link.clone()
+        };
+        // One that ended by itself has nothing left to end.
+        if let Some(link) = link {
+            link.end_now();
+        }
+        wait(last_word, &|| lock(&self.0).is_done);
     }
 
     /// Whether it is served no more.
@@ -121,6 +155,7 @@ pub fn listen<P: Port>(
             pause(stop, pause_for);
         }
     }
+    lock(&served.0).is_done = true;
 }
 
 fn pause(stop: &AtomicBool, time: Duration) {

@@ -127,7 +127,8 @@ impl Process {
         ended.and(Err(io::ErrorKind::TimedOut.into()))
     }
 
-    fn is_gone(&self, within: Duration) -> bool {
+    /// Whether it is over, waiting for that for so long.
+    pub fn is_gone(&self, within: Duration) -> bool {
         // SAFETY: the handle is open.
         unsafe { WaitForSingleObject(self.handle(), within.as_millis() as u32) == WAIT_OBJECT_0 }
     }

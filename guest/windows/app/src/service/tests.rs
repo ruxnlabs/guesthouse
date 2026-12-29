@@ -1,6 +1,8 @@
 //! What the service needs of Windows, on a Windows with no service of ours.
 
+use super::ask;
 use super::process::{Job, Process};
+use crate::broker::windows::sys::Event;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
@@ -70,6 +72,25 @@ fn a_process_that_goes_on_is_ended() {
     assert_eq!(process.ended(), None);
     process.end(PATIENCE).unwrap();
     assert_eq!(process.ended(), Some(1));
+}
+
+#[test]
+fn what_makes_no_event_is_not_waited_for() {
+    let process = cmd("/c ping -n 60 127.0.0.1");
+    assert!(ask(process.id).is_err());
+    process.end(PATIENCE).unwrap();
+}
+
+/// Another program that had the name first could have the agent end.
+#[test]
+fn an_event_is_set_by_its_name_and_belongs_to_whoever_made_it() {
+    let name = format!(r"Global\guesthouse-service-test-{}", std::process::id());
+    assert!(Event::open(&name).is_err());
+    let event = Event::with_name(&name).unwrap();
+    assert!(Event::with_name(&name).is_err(), "it isn't anew");
+    assert!(!event.is_set());
+    Event::open(&name).unwrap().try_set().unwrap();
+    assert!(event.wait());
 }
 
 #[test]
