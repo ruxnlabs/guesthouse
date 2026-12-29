@@ -15,7 +15,7 @@ use crate::linux::{amd_says, guest_says};
 use crate::log::open_for_appending;
 use crate::machine::Machine;
 use crate::process_stat::{self, Seen};
-use crate::processes::{leftovers, memory_taken, running_machine, running_slots, still_running};
+use crate::processes::{MemoryState, running_machine, running_slots, slot_memory, still_running};
 use crate::render_cards::render_card;
 use crate::settings::write_json;
 use crate::setup::cards::{card_in_use_note, nvidia_card_note};
@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 pub const TASK_PROGRAM: &str = "guesthouse-task";
 const TASK_FILE: &str = "guesthouse-task.json";
@@ -38,17 +39,120 @@ const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 const SCREEN_TASKS: [&str; 6] =
     ["start", "restart", "install", "after_reboot", "install_display", "apply_display"];
 const TASK_DIED: &str = "The task stopped before it finished. The log has more.";
-/// How a machine is told it would be one too many.
-/// Why there's no slot. Slots and their shared memory are the whole PC's, so another user's or another
-/// install's VM really does take one, and it's only fair to say whose they are.
-pub fn no_slot_text(context: &Context) -> String {
-    let ours = running_slots(context).len();
+/// Tasks that only end a VM or tidy up after one. Once QEMU has gone, a launch that arrives while
+/// one of these is still finishing waits briefly for the slot to clear.
+const TEARDOWN_TASKS: [&str; 3] = ["stop", "force", "clean_up"];
+/// How long [`launch`] waits for a slot that is only clearing out after a VM ended: the daemon
+/// waits five seconds after QEMU disconnects before exiting on its own.
+const SLOT_CLEAR_WAIT: Duration = Duration::from_secs(8);
+const SLOT_CLEAR_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    RunningVm,
+    TaskInProgress { teardown: bool },
+    OtherUser,
+    ClearingMemory,
+    Leftovers,
+}
+
+enum SlotChoice {
+    Free(Slot),
+    Clearing(String),
+    Busy(String),
+}
+
+fn fixed_slot(context: &Context) -> Option<Slot> {
+    (context.slot.number() != slots::first().number()).then_some(context.slot)
+}
+
+fn slot_state(context: &Context, running: &BTreeMap<u8, u32>, slot: Slot) -> SlotState {
+    if running.contains_key(&slot.number()) {
+        return SlotState::RunningVm;
+    }
+    let task = read_task(context, Some(slot));
+    if task_alive(context, &task) {
+        let teardown = TEARDOWN_TASKS.contains(&task.action.as_str())
+            && slot_memory(context, slot) != MemoryState::TakenByOther;
+        return SlotState::TaskInProgress { teardown };
+    }
+    match slot_memory(context, slot) {
+        MemoryState::Free => SlotState::Free,
+        MemoryState::Releasing => SlotState::ClearingMemory,
+        MemoryState::TakenByOther => SlotState::OtherUser,
+        MemoryState::StaleFile => SlotState::Leftovers,
+    }
+}
+
+fn fixed_slot_text(slot: Slot, state: SlotState) -> String {
+    let number = slot.number();
+    match state {
+        SlotState::RunningVm => format!("Slot {number} already has a VM running."),
+        SlotState::TaskInProgress { .. } => format!("Slot {number} has a task in progress."),
+        SlotState::OtherUser => format!("Slot {number} is taken by another user or install on this PC."),
+        SlotState::ClearingMemory | SlotState::Leftovers => {
+            format!("Slot {number} is still cleaning up after the last VM.")
+        }
+        SlotState::Free => format!("Slot {number} is taken."),
+    }
+}
+
+fn all_slots_text(running_vms: usize, ours: usize) -> String {
+    if running_vms >= SLOTS as usize {
+        return format!("{SLOTS} VMs are running, which is as many as Guesthouse runs at once.");
+    }
     match (SLOTS as usize).saturating_sub(ours) {
-        0 => format!("{SLOTS} VMs are running, which is as many as Guesthouse runs at once."),
+        0 => format!("All {SLOTS} slots are busy."),
         others => {
             format!("All {SLOTS} slots are taken, {others} of them by another user or install on this PC.")
         }
     }
+}
+
+fn choose_free_slot(context: &Context, running: &BTreeMap<u8, u32>) -> SlotChoice {
+    if let Some(slot) = fixed_slot(context) {
+        let state = slot_state(context, running, slot);
+        return match state {
+            SlotState::Free => SlotChoice::Free(slot),
+            SlotState::TaskInProgress { teardown: true } | SlotState::ClearingMemory => {
+                SlotChoice::Clearing(fixed_slot_text(slot, state))
+            }
+            _ => SlotChoice::Busy(fixed_slot_text(slot, state)),
+        };
+    }
+    let mut clearing = false;
+    let mut ours = 0usize;
+    for slot in slots::all() {
+        match slot_state(context, running, slot) {
+            SlotState::Free => return SlotChoice::Free(slot),
+            SlotState::TaskInProgress { teardown: true } | SlotState::ClearingMemory => {
+                clearing = true;
+                ours += 1;
+            }
+            SlotState::RunningVm | SlotState::TaskInProgress { teardown: false } | SlotState::Leftovers => {
+                ours += 1;
+            }
+            SlotState::OtherUser => {}
+        }
+    }
+    let message = all_slots_text(running.len(), ours);
+    if clearing { SlotChoice::Clearing(message) } else { SlotChoice::Busy(message) }
+}
+
+/// Why there's no slot. When a fixed slot was named, this names that slot and the real reason it is
+/// unavailable; otherwise it counts how many of the PC's slots belong to another user or install.
+pub fn no_slot_text(context: &Context) -> String {
+    let running = running_slots(context);
+    if let Some(slot) = fixed_slot(context) {
+        return fixed_slot_text(slot, slot_state(context, &running, slot));
+    }
+    let ours = slots::all()
+        .filter(|slot| {
+            !matches!(slot_state(context, &running, *slot), SlotState::Free | SlotState::OtherUser)
+        })
+        .count();
+    all_slots_text(running.len(), ours)
 }
 
 /// Whether QEMU's word for the guest means it was left stopped.
@@ -174,15 +278,10 @@ pub fn slot_of(context: &Context, machine: &Machine) -> Option<Slot> {
 /// The lowest slot with no VM, no task, nothing left behind and no other VM on its memory.
 pub fn free_slot(context: &Context) -> Option<Slot> {
     let running = running_slots(context);
-    let is_free = |slot: &Slot| {
-        !running.contains_key(&slot.number())
-            && !task_alive(context, &read_task(context, Some(*slot)))
-            && !memory_taken(context, Some(*slot))
-            && leftovers(context, Some(*slot)).is_none()
-    };
+    let is_free = |slot: &Slot| slot_state(context, &running, *slot) == SlotState::Free;
     // A window started with a slot named keeps to it, so it can stay clear of the others.
-    if context.slot.number() != slots::first().number() {
-        return Some(context.slot).filter(is_free);
+    if let Some(slot) = fixed_slot(context) {
+        return Some(slot).filter(is_free);
     }
     slots::all().find(is_free)
 }
@@ -348,7 +447,8 @@ pub(crate) fn wait_for_launch(context: &Context) {
 }
 
 /// Starts a task that will outlive the app, and returns at once. It runs in the machine's slot, or
-/// the one named, or a free one. Everything it does follows from that.
+/// the one named, or a free one. If the only obstacle is a slot clearing out after a VM ended, this
+/// waits briefly (releasing the launch lock between polls) before refusing.
 pub fn launch(
     context: &Context,
     action: &str,
@@ -368,14 +468,30 @@ pub(crate) fn launch_if(
     slot: Option<Slot>,
     still: impl Fn() -> bool,
 ) -> Result<Child> {
-    let _alone = one_launch_at_a_time(context)?;
-    if !still() {
-        return Err(Failure::new(TOO_LATE));
-    }
-    let slot = slot
-        .or_else(|| slot_of(context, machine))
-        .or_else(|| if context.second_instance() { Some(context.slot) } else { free_slot(context) })
-        .ok_or_else(|| Failure(no_slot_text(context)))?;
+    let deadline = context.clock.now() + SLOT_CLEAR_WAIT;
+    let (_alone, slot) = loop {
+        let alone = one_launch_at_a_time(context)?;
+        if !still() {
+            return Err(Failure::new(TOO_LATE));
+        }
+        if let Some(chosen) = slot
+            .or_else(|| slot_of(context, machine))
+            .or_else(|| context.second_instance().then_some(context.slot))
+        {
+            break (alone, chosen);
+        }
+        let running = running_slots(context);
+        match choose_free_slot(context, &running) {
+            SlotChoice::Free(chosen) => break (alone, chosen),
+            SlotChoice::Clearing(_) if context.clock.now() < deadline => {
+                drop(alone);
+                context.clock.sleep(SLOT_CLEAR_POLL);
+            }
+            SlotChoice::Busy(message) | SlotChoice::Clearing(message) => {
+                return Err(Failure(message));
+            }
+        }
+    };
     let task = read_task(context, Some(slot));
     let mut arguments = arguments.to_vec();
     if task_alive(context, &task) {

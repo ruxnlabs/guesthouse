@@ -461,6 +461,56 @@ fn is_noted_for(word: &[u8], machine: &Machine) -> bool {
         .any(|mark| word.ends_with(format!(",opaque={mark}{}", qemu_value(&machine.disk)).as_bytes()))
 }
 
+/// What holds a slot's shared memory right now, if anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryState {
+    Free,
+    /// Only our own daemon (winding down after QEMU exited) or a process already on its way out
+    /// while the kernel unmaps the memory.
+    Releasing,
+    /// At least one live process of another user or install maps this slot's memory.
+    TakenByOther,
+    /// An unheld file left in shared memory by a version before memfds.
+    StaleFile,
+}
+
+/// Whether a process still listed in `/proc/<pid>/maps` is already exiting (zombie, ended, or its
+/// command line has already been cleared while the kernel tears down its address space).
+fn is_exiting_holder(context: &Context, pid: u32) -> bool {
+    let folder = context.memory_holders.join(pid.to_string());
+    let stat = fs::read_to_string(folder.join("stat")).ok();
+    if has_ended(stat.as_deref()) {
+        return true;
+    }
+    let cmdline = fs::read(folder.join("cmdline")).ok();
+    cmdline.is_none_or(|data| data.iter().all(|&byte| byte == 0))
+}
+
+/// Classifies what holds a slot's shared memory in one `/proc` scan.
+pub(crate) fn slot_memory(context: &Context, slot: Slot) -> MemoryState {
+    let found = holders(context, slot);
+    let second = context.second_instance();
+    let mut releasing = false;
+    for (pid, _) in found {
+        if is_own_daemon(context, &pid.to_string(), slot) {
+            if !second {
+                releasing = true;
+            }
+        } else if is_exiting_holder(context, pid) {
+            releasing = true;
+        } else {
+            return MemoryState::TakenByOther;
+        }
+    }
+    if releasing {
+        return MemoryState::Releasing;
+    }
+    if !second && fs::metadata(context.paths.shared_file(OLD_RAM_FILE, slot)).is_ok() {
+        return MemoryState::StaleFile;
+    }
+    MemoryState::Free
+}
+
 /// Whether another VM on this PC has a slot's memory. See [`crate::held_memory`]. A daemon of ours
 /// for this slot doesn't count, as it holds the memory until it's told to stop.
 pub fn memory_taken(context: &Context, slot: Option<Slot>) -> bool {
