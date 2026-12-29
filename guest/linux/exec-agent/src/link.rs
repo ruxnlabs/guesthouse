@@ -27,8 +27,8 @@ use crate::wire::{Event, Protocol, Wire};
 use guesthouse_guest_exec::frame::HEADER_LEN;
 use guesthouse_guest_exec::messages::is_eof_data;
 use guesthouse_guest_exec::{
-    CpResultPayload, CreditPayload, ExecError, Frame, FrameType, MAX_PAYLOAD_LEN, OpenKind, ResultPayload,
-    SessionError, encode_frame,
+    CpResultPayload, CreditPayload, ExecError, ExecResultPayload, Frame, FrameType, MAX_PAYLOAD_LEN,
+    OpenKind, ResultPayload, SessionError, encode_frame,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -228,6 +228,8 @@ struct State {
     writing: bool,
     /// The connection is over as soon as nothing runs any more.
     gives_way: bool,
+    /// The number of the session's last OPEN, or 0 before the first.
+    last_open: u32,
     over: Option<Over>,
     /// The thread that writes has nothing more to do.
     closed: bool,
@@ -381,6 +383,7 @@ impl Link {
             answers: 0,
             writing: false,
             gives_way: false,
+            last_open: 0,
             over: None,
             closed: false,
         };
@@ -416,13 +419,16 @@ impl Link {
             return Ok(None);
         }
         let cancelled = (frame.kind == FrameType::Cancel).then_some(frame.stream_id);
+        let opened = (frame.kind == FrameType::Open).then_some(frame.stream_id);
         let event = state.session.receive(frame).map_err(Broken::Session)?;
         if let Some(stream_id) = cancelled {
             state.cancel_refused(stream_id);
         }
+        state.last_open = opened.unwrap_or(state.last_open);
         match event {
             Event::Connected { answer } => {
                 state.was_connected = true;
+                state.last_open = 0;
                 state = self.end_work(state);
                 // Otherwise the last session's work isn't over, or the connection is.
                 if state.over.is_none() {
@@ -578,6 +584,26 @@ impl Link {
             state.over.is_none()
         };
         drop(self.changed.wait_while(self.state(), goes_on).unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The RESULTs that say of the next OPENs that nothing was started for them, as many as fit in `room` bytes.
+    /// For the last word of an agent that ends: its host may just have sent some, which nobody reads any more. The
+    /// host numbers its streams one after another, and a RESULT of a stream that it doesn't have ends the session,
+    /// as this agent's end does anyway.
+    pub fn parting_refusals(&self, room: usize) -> Vec<u8> {
+        let mut last = self.state().last_open;
+        // Without words of its own, so that there is one for each of the most streams a host has.
+        let error = Some(ExecError::AgentUnreachable);
+        let result = ResultPayload::Exec(ExecResultPayload { error, ..Default::default() });
+        let mut refusals = Vec::new();
+        loop {
+            last = last.checked_add(1).unwrap_or(1);
+            let next = self.protocol.result_frame(last, &result);
+            if refusals.len() + next.len() > room {
+                return refusals;
+            }
+            refusals.extend(next);
+        }
     }
 
     /// Ends all work, lets the last frames out, closes the connection, and says why it ended. It only

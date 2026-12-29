@@ -342,3 +342,23 @@ fn whoever_waits_hears_from_an_agent_that_is_stopped_that_its_command_is_lost() 
     assert_eq!(runs.finish().1, Some(ExecError::ConnectionLost));
     assert!(stopped.elapsed() < SOON, "after {:?}", stopped.elapsed());
 }
+
+/// As when the guest restarts. What is on its way to an agent as it is asked to end is read by nobody any more.
+#[test]
+fn what_an_agent_that_ends_never_read_was_not_started_and_is_safe_to_ask_again() {
+    let pc = Pc::new();
+    let agent = pc.start_agent();
+    pc.wait_for_session(1);
+    pc.assert_works();
+    let running = pc.ask("stay").hear(b"stay");
+    pc.is_deaf.store(true, Ordering::SeqCst);
+    let waiting: Vec<_> = (0..3).map(|_| pc.ask("hello")).collect();
+    // Those that are still with the broker by then would be safe in any case.
+    thread::sleep(LOOK * 10);
+    send("-TERM", &agent.0);
+    // No other agent is there to say anything.
+    for client in waiting {
+        assert_eq!(client.finish(), (Vec::new(), Some(ExecError::AgentUnreachable)));
+    }
+    assert_eq!(running.finish().1, Some(ExecError::ConnectionLost));
+}

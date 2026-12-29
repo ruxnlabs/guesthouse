@@ -49,6 +49,7 @@ pub struct Served {
     pub was_connected: bool,
     /// No command or copy is left, so the host can be served anew.
     pub is_idle: bool,
+    pub link: Arc<Link>,
 }
 
 /// The same for a connection that another can follow in this program, and of which `begun` was read already.
@@ -72,7 +73,7 @@ where
     // One that wasn't started ended the connection.
     link.wait_for_end();
     let why = link.close();
-    let served = Served { why, was_connected: link.was_connected(), is_idle: link.is_idle() };
+    let served = Served { why, was_connected: link.was_connected(), is_idle: link.is_idle(), link };
     if served.is_idle {
         for thread in threads? {
             // One that failed said so to the link.

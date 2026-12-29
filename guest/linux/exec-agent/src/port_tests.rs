@@ -6,9 +6,9 @@ use crate::test_host::{PATIENCE, exec_open};
 use crate::test_host_v2::HostV2;
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::start::HELLO_WITHIN;
-use guesthouse_guest_exec::v2::{HelloV2, NO_SESSION};
+use guesthouse_guest_exec::v2::{DEFAULT_MAX_STREAMS, HelloV2, NO_SESSION, decode_exec_result_v2};
 use guesthouse_guest_exec::{
-    CreditPayload, ExecResultPayload, FrameType, Hello, ResultPayload, encode_frame,
+    CreditPayload, ExecError, ExecResultPayload, FrameType, Hello, ResultPayload, encode_frame,
 };
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::symlink;
@@ -190,6 +190,24 @@ fn assert_asks_for_a_session(host: &mut HostV2) {
         assert_eq!((told.kind, told.stream_id), (FrameType::Hello, 0));
         assert_eq!(HelloV2::decode(&told.payload).unwrap().session, Some(NO_SESSION));
     }
+}
+
+#[test]
+fn an_agent_that_ends_refuses_as_many_commands_as_may_be_on_their_way() {
+    let (scratch, device) = (Scratch::new(), Device::new());
+    let agent = Agent::at(scratch.lead_to(&device.path));
+    let mut host = HostV2::on(device.host);
+    assert_serves(&mut host);
+    agent.stop();
+    for stream_id in 2..2 + DEFAULT_MAX_STREAMS {
+        let told = host.next();
+        assert_eq!((told.kind, told.stream_id), (FrameType::Result, stream_id));
+        let refused = decode_exec_result_v2(&told.payload).unwrap().payload;
+        assert_eq!((refused.error, refused.duration_ms), (Some(ExecError::AgentUnreachable), 0));
+    }
+    let told = std::iter::repeat_with(|| host.next()).find(|told| told.kind != FrameType::Result).unwrap();
+    assert_eq!((told.kind, told.stream_id), (FrameType::Hello, 0));
+    assert_eq!(HelloV2::decode(&told.payload).unwrap().session, Some(NO_SESSION));
 }
 
 /// The first times may be the rest of a frame that an earlier agent left half written.

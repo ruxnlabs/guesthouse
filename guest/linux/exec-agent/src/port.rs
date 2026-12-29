@@ -13,13 +13,14 @@
 //! session only starts by the rule of [`start`](guesthouse_guest_exec::start): this end takes a whole HELLO and
 //! nothing else, and a host that is there and doesn't come out with one is told what makes the broker begin
 //! anew. It is told again until it does: the first times may end up in a frame that the last agent left half
-//! written. An agent that ends says it as its last word.
+//! written. An agent that ends says it as its last word. Before that it refuses the commands that may just be on their
+//! way to it, so whoever sent them hears that nothing was started, and can ask the next agent.
 //!
 //! What goes wrong stays wrong for a while mostly, so it is only logged when it is something new.
 
-use crate::link::Ticket;
+use crate::link::{Link, Ticket};
 use crate::serve::{Served, serve_until};
-use crate::sys::{self, Asked};
+use crate::sys::{self, Asked, For};
 use crate::wire::Protocol;
 use guesthouse_guest_exec::start::{SessionStart, Step};
 use guesthouse_guest_exec::{MAX_PAYLOAD_LEN, OpenKind};
@@ -31,6 +32,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The most that the last word takes, which has to have room in the port at once.
+const LAST_WORD: usize = 4096;
+/// How long somebody has to take it.
+const LAST_WORD_WITHIN: Duration = Duration::from_millis(500);
 /// Between two looks at a port that isn't there, or that has nobody at its other end.
 const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(250);
 
@@ -192,7 +197,7 @@ where
                 }
             };
             let (input, output) = (Input(port.try_clone()?), port.try_clone()?);
-            let Served { why, was_connected, is_idle } =
+            let Served { why, was_connected, is_idle, link } =
                 serve_until(begun, input, output, self.protocol, self.max_streams, self.asked, &self.run)?;
             if !is_idle {
                 return Err(io::Error::other("some of a command or a copy can't be ended"));
@@ -202,7 +207,11 @@ where
             }
             if self.asked.to_end() {
                 // Whoever waited hears so now, and the broker is ready for the next agent.
-                self.ask_for_a_session(&port);
+                if was_connected {
+                    self.part(&port, &link);
+                } else {
+                    self.ask_for_a_session(&port);
+                }
                 return Ok(());
             }
             match why {
@@ -215,6 +224,25 @@ where
                     }
                     return Ok(());
                 }
+            }
+        }
+    }
+
+    /// The last word to a broker whose session ends with this agent.
+    fn part(&self, mut port: &File, link: &Link) {
+        let Some(no_session) = self.protocol.no_session(self.max_streams) else { return };
+        let mut words = link.parting_refusals(LAST_WORD - no_session.len());
+        words.extend(no_session);
+        let (mut left, until) = (&words[..], Instant::now() + LAST_WORD_WITHIN);
+        while !left.is_empty() {
+            match port.write(left) {
+                Ok(written @ 1..) => left = &left[written..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock
+                        && sys::wait_for(&[(port.as_fd(), For::Writing)], Some(until))[0] => {}
+                // Nobody takes it, so nobody is there to be told.
+                _ => return,
             }
         }
     }
