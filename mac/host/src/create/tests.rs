@@ -14,7 +14,7 @@ impl Drop for Scratch {
 impl Scratch {
     fn new() -> Scratch {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = Path::new("/tmp").join(format!(
             "gh-create-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

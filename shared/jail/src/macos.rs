@@ -66,6 +66,8 @@ pub enum Access {
     Stat,
     /// Write files, make them, and remove or rename them: not their metadata.
     Change,
+    /// Create a file or Unix socket node without writing file data or unlinking.
+    Create,
     /// Create or write file contents without unlinking.
     WriteFile,
     /// Change POSIX file or socket mode bits (`chmod`/`fchmod`).
@@ -92,6 +94,7 @@ impl Access {
             Self::Read => "file-read-data file-read-metadata",
             Self::Stat => "file-read-metadata",
             Self::Change => "file-write-data file-write-create file-write-unlink",
+            Self::Create => "file-write-create",
             Self::WriteFile => "file-write-data file-write-create",
             Self::WriteMode => "file-write-mode",
             Self::Unlink => "file-write-unlink",

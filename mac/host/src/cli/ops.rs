@@ -585,25 +585,24 @@ pub(super) fn duplicate_machine(
     machines: &Path,
     machine: &Machine,
     name: Option<&str>,
-    throwaway_copy: bool,
-    delete_when_stopped: bool,
+    throwaway: bool,
+    delete: bool,
     out: &mut Output<'_>,
 ) -> Result<(), Problem> {
     let default_name = format!("{} Copy", machine.name);
     let copy_name = name.unwrap_or(&default_name);
-    let new_id = duplicate::duplicate(machines, &machine.id, copy_name, throwaway_copy).map_err(fail)?;
-    if delete_when_stopped {
-        let marker = machines.join(&new_id).join(throwaway::DELETE_WHEN_STOPPED);
-        fs::write(&marker, b"").map_err(|e| fail(format!("Cannot mark delete-when-stopped: {e}")))?;
-    }
+    let effective_throwaway = throwaway || machine.throwaway;
+    let made =
+        duplicate::duplicate_with_options(machines, &machine.id, copy_name, effective_throwaway, delete);
+    let new_id = made.map_err(fail)?;
     if out.is_json() {
         return out.write_json(&json!({
             "source_id": machine.id,
             "source_name": machine.name,
             "copy_id": new_id,
             "copy_name": copy_name,
-            "throwaway": throwaway_copy,
-            "delete_when_stopped": delete_when_stopped,
+            "throwaway": effective_throwaway,
+            "delete_when_stopped": delete,
             "waited": true,
         }));
     }

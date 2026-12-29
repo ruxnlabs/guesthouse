@@ -124,7 +124,9 @@ You need Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The
 ./build.sh
 ```
 
-That runs `build-core.sh` (cargo builds the GPUI app, the viewer and the Rust core, `mac/host`, with its `guesthouse-share` and `guesthouse-vm`; it also builds `guesthouse-frame-snap` and `guesthouse-vdec`), `xcodegen generate` and `xcodebuild`. The app ends up in `build/dd/Build/Products/Release/Guesthouse.app`, signed ad hoc, or with your certificate if you set `GUESTHOUSE_SIGN_IDENTITY`.
+That runs `build-core.sh` (cargo builds the GPUI app, the viewer, `guesthouse-vdec`, `guesthouse-vmm` with `--virtio-serial-session-port`, `guesthouse-bus-helper` including `agent-broker`, and the Rust core `mac/host` with `guesthouse-share` and `guesthouse-vm`; it also builds `guesthouse-fsd` and `guesthouse-frame-snap`), `xcodegen generate` and `xcodebuild`. The app ends up in `build/dd/Build/Products/Release/Guesthouse.app`, signed ad hoc, or with your certificate if you set `GUESTHOUSE_SIGN_IDENTITY`.
+
+From a terminal, `guesthouse-vm duplicate NAME [--name COPY] [--throwaway]` copies a stopped machine using APFS copy-on-write cloning (`clonefile`) on the same APFS volume (falling back to a full byte copy across volumes or off APFS), and `guesthouse-vm set NAME network nat|none|off|bridged` switches guest networking (`none`/`off` keeps `agent-v2.sock` working via `agent-broker`).
 
 The core's tests run without a guest:
 
@@ -256,10 +258,10 @@ settings with `guesthouse-vm show NAME`.
 
 ## Where things are
 
-- `shared/vmm/` (`guesthouse-vmm`) is the native Rust VMM (Hypervisor.framework on Apple Silicon, KVM on Linux).
-- `mac/guesthouse-bus-host/` (`guesthouse-bus-helper`) runs the sandboxed networking, audio, and VirtIO-FS supervision helpers.
+- `shared/vmm/` (`guesthouse-vmm`) is the native Rust VMM (Hypervisor.framework on Apple Silicon, KVM on Linux), including `--virtio-serial-session-port` for the v2 agent channel.
+- `mac/guesthouse-bus-host/` (`guesthouse-bus-helper`) runs the sandboxed networking, audio, VirtIO-FS supervision, and `agent-broker` helpers.
 - `mac/fsd/` (`guesthouse-fsd`) is the Seatbelt-sandboxed VirtIO-FS file service for Linux shared folders.
-- `mac/host/` is the Rust core: machines, the agent, installs, reports, the rules of the app's pages. The agent's Swift shell calls it through `mac/host/include/guesthouse_core.h`.
+- `mac/host/` is the Rust core: machines, the agent, installs, reports, the rules of the app's pages, and the `guesthouse-vm` CLI. The agent's Swift shell calls it through `mac/host/include/guesthouse_core.h`.
 - `mac/helper/` (`guesthouse-helper-mac`) is what the helpers that serve a machine share: the guest's memory, helper IPC framing, the keeper, their sandboxes.
 - `mac/app/` is the GPUI desktop app (`shared/ui`), `mac/screen/` is the standalone Rust + AppKit/Metal screen viewer, `mac/vdec/` is the VideoToolbox decode helper, `mac/Agent/` is the background agent, `mac/Shared/` is what the bundled Swift targets share, and `mac/Launchd/` holds the agent's launchd plist.
 - `mac/Tests/` are the Swift tests of how the app and the agent hold each other to a code requirement. `mac/rmframes/` is how the graphics process hands the screen to the viewer as IOSurfaces, MIT. `mac/kosmfb/` is the MIT-licensed UEFI driver that gives a guest's firmware its screen on the graphics device. The helpers carry `kosmfb.rom`.

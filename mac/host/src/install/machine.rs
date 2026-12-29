@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn a_machine_is_made_with_the_files_it_will_have_and_its_name_is_kept_unique() {
-        let root = std::env::temp_dir().join(format!("gh-install-machine-{}", std::process::id()));
+        let root = Path::new("/tmp").join(format!("gh-install-machine-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let machines = root.join("Machines");
         fs::create_dir_all(&machines).unwrap();

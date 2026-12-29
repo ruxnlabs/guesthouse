@@ -368,7 +368,7 @@ mod tests {
     /// A machine the app starts, in a machines folder of its own, with `name` as its name and id:
     /// sizes are paced by id, so each test has its own.
     fn a_machine(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("gh-tell-{name}-{}", std::process::id()));
+        let root = Path::new("/tmp").join(format!("gh-tell-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let machines = root.join("Machines");
         std::fs::create_dir_all(&machines).unwrap();
