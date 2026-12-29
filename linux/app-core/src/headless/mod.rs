@@ -215,12 +215,12 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              backing-files, allow-mcp, allow-mcp-exec, allow-mcp-admin,
                              mcp-cp-max-mib, virtio-net, netvsp, virtio-disk, backend, on-close,
                              pause-on-sleep, idle-action, idle-minutes, system-drive
+                             ram takes a size in GiB or auto for installed Windows guests. profile
+                             sets cores, RAM and pinning together: light, balanced or gaming.
                              allow-mcp-exec lets ruxn-mcp run commands in the guest and
                              allow-mcp-admin lets them ask for administrator rights, both only with
                              allow-mcp on. mcp-cp-max-mib is the largest file it may copy, from 1 to
-                             512 MiB, or default for 64
-                             ram takes a size in GiB or auto for installed Windows guests. profile
-                             sets cores, RAM and pinning together: light, balanced or gaming.
+                             512 MiB, or default for 64.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. stream-clocks holds
                              an NVIDIA card's memory clock up during remote view: on or off.
