@@ -318,10 +318,12 @@ fn a_cancelled_copy_is_over_at_once_though_the_guest_takes_none_of_it() {
                 let cancelled = br#"{"bytes":0,"error":"cancelled","message":"The copy was cancelled."}"#;
                 guest.write_all(&encode_frame(FrameType::Result, sid, cancelled).unwrap()).unwrap();
                 let result = copying.join().unwrap();
-                // On the cut cases the client socket fills mid-DATA-frame, so v2_copy closes instead of
-                // sending CANCEL and the broker cancels on EOF; whole-frame CANCEL forwarding is checked
-                // strictly by the dedicated tests below.
+                // On the cut cases the client socket fills mid-DATA-frame, whose rest nobody takes, so v2_copy
+                // closes instead of sending CANCEL and the broker cancels on EOF; whole-frame CANCEL forwarding
+                // is checked strictly by the dedicated tests below.
                 assert_eq!(result.error, Some(ExecError::Cancelled));
+                let message = result.message.unwrap_or_default();
+                assert!(!message.contains("connection was lost"), "{length} bytes: {message}");
                 assert!(asked.elapsed() < Duration::from_secs(2), "{length} bytes: {:?}", asked.elapsed());
             });
         });
@@ -657,6 +659,75 @@ fn cancel_with_silent_guest_reports_unconfirmed_for_exec_and_cp() {
             assert!(message.contains("The guest didn't confirm that it ended."), "{message}");
             assert!(message.contains(PUT_UNCONFIRMED_CLEANUP_WARNING), "{message}");
             assert!(!message.contains("connection was lost"), "{message}");
+        });
+    });
+}
+
+/// As a guest's agent does that ends or gives way: the OPEN was on its way to it, and so was the CANCEL.
+#[test]
+fn a_copy_that_is_cancelled_and_refused_says_that_nothing_was_started() {
+    let refused = br#"{"exit_code":null,"error":"agent_unreachable","duration_ms":0}"#;
+    for is_put in [true, false] {
+        let vm = Vm::new();
+        let source = vm.scratch.write("file", "abc");
+        let target = vm.scratch.path("copy");
+        let options = cancel_cp(PATIENCE);
+        vm.with_broker(|| {
+            thread::scope(|scope| {
+                let copying = scope.spawn(|| {
+                    let connector = AgentSockConnector::for_socket(vm.client_socket(), GuestPathStyle::Posix);
+                    if is_put {
+                        run_cp_put(&connector, source.to_str().unwrap(), "/copy", &options)
+                    } else {
+                        run_cp_get(&connector, "/file", target.to_str().unwrap(), &options)
+                    }
+                });
+                let mut guest = vm.session();
+                let (_, stream_id, _) = read_frame(&mut guest);
+                options.cancel.store(true, Ordering::SeqCst);
+                while read_frame(&mut guest).0 != FrameType::Cancel as u8 {}
+                send_result(&mut guest, stream_id, refused);
+                let result = copying.join().unwrap();
+                assert_eq!(result.error, Some(ExecError::Cancelled));
+                let message = result.message.as_deref();
+                assert_eq!(message, Some("It was cancelled. Nothing was started."), "is_put: {is_put}");
+            });
+        });
+    }
+}
+
+/// The client's socket is full in the middle of a frame, as it often is with a big file.
+#[test]
+fn a_copy_that_is_cancelled_in_the_middle_of_a_frame_still_hears_the_guest() {
+    // More than all that is in between has room for. A socket rarely has that for a whole number of frames.
+    let length = 40 * MAX_PAYLOAD_LEN;
+    let vm = Vm::new();
+    let source = vm.scratch.write("file", "x".repeat(length));
+    let options = CpOptions { put_frame_wait: Some(PATIENCE), ..cancel_cp(PATIENCE) };
+    vm.with_broker(|| {
+        thread::scope(|scope| {
+            let copying = scope.spawn(|| {
+                let connector = AgentSockConnector::for_socket(vm.client_socket(), GuestPathStyle::Posix);
+                run_cp_put(&connector, source.to_str().unwrap(), "/copy", &options)
+            });
+            let mut guest = vm.session();
+            let (_, stream_id, _) = read_frame(&mut guest);
+            // Its window, and no credit until the client has seen the Ctrl+C.
+            for _ in 0..DEFAULT_INITIAL_WINDOW as usize / MAX_PAYLOAD_LEN {
+                assert_eq!(read_frame(&mut guest).0, FrameType::Data as u8);
+            }
+            thread::sleep(Duration::from_millis(300));
+            options.cancel.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(300));
+            let more = CreditPayload(DEFAULT_INITIAL_WINDOW).encode();
+            // The broker may have told of a CANCEL already, and takes no credit for that copy then.
+            let _ = guest.write_all(&encode_frame(FrameType::Credit, stream_id, &more).unwrap());
+            while read_frame(&mut guest).0 != FrameType::Cancel as u8 {}
+            let cancelled = br#"{"bytes":0,"error":"cancelled","message":"The copy was cancelled."}"#;
+            send_result(&mut guest, stream_id, cancelled);
+            let result = copying.join().unwrap();
+            assert_eq!(result.error, Some(ExecError::Cancelled));
+            assert_eq!(result.message.as_deref(), Some("The copy was cancelled."));
         });
     });
 }

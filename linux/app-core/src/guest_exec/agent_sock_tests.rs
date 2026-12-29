@@ -404,6 +404,7 @@ fn live_agent_mock_interop() {
         wait: None,
         each_try: None,
         put_cancel_wait: Some(Duration::from_secs(3)),
+        put_frame_wait: None,
     };
 
     // 1. exec: `echo hello` -> `"mock exec: echo hello\n"`, exit 0.
@@ -663,6 +664,7 @@ fn live_real_broker_interop() {
         wait: None,
         each_try: None,
         put_cancel_wait: Some(Duration::from_secs(8)),
+        put_frame_wait: None,
     };
     let exec_opts = |cancel: Arc<AtomicBool>| super::ExecOptions {
         cancel,

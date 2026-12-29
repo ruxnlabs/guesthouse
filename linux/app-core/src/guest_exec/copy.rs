@@ -52,6 +52,8 @@ pub struct CpOptions {
     pub(crate) each_try: Option<Duration>,
     /// Optional override for `CpPut` cancel-confirmation wait (defaults to [`CP_PUT_CANCEL_WAIT`]).
     pub(crate) put_cancel_wait: Option<Duration>,
+    /// The same for the rest of the frame that a cancelled copy over `agent.sock` was in the middle of.
+    pub(crate) put_frame_wait: Option<Duration>,
 }
 
 /// Copies one file from the guest (`remote_src`) to the host (`local_dst`) using anchored atomic

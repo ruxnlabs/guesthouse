@@ -35,6 +35,7 @@ pub(super) fn quick_cp() -> CpOptions {
         wait: None,
         each_try: None,
         put_cancel_wait: Some(Duration::from_millis(200)),
+        put_frame_wait: None,
     }
 }
 

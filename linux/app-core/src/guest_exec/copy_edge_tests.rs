@@ -37,6 +37,7 @@ fn fast_cp() -> CpOptions {
         wait: None,
         each_try: None,
         put_cancel_wait: None,
+        put_frame_wait: None,
     }
 }
 

@@ -1,6 +1,6 @@
 use super::agent_sock_tests::CancelOnFirstWriteSink;
 use super::connect::GuestStream;
-use super::copy::{run_cp_get, run_cp_get_to_sink, run_cp_put, run_cp_put_from_reader};
+use super::copy::{CpOptions, run_cp_get, run_cp_get_to_sink, run_cp_put, run_cp_put_from_reader};
 use super::copy_fs::{
     AnchoredDir, AnchoredFileSink, CommitError, CommitGate, CommitHooks, CpSink,
     PUT_UNCONFIRMED_CLEANUP_WARNING, StagedFileCleanup,
@@ -19,11 +19,14 @@ use guesthouse_guest_exec::{
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "v2_copy_cancel_tests.rs"]
+mod cancel;
 
 struct GateReader {
     release: Option<mpsc::Receiver<()>>,
@@ -791,130 +794,6 @@ fn v2_cp_out_cancel_on_broker_eof_and_commit_gate_races() {
         assert_eq!(res.bytes, 13);
         assert_eq!(fs::read(&dst).unwrap(), b"new-committed");
         assert_eq!(dir_entries(&dir), vec!["target.bin".to_owned()]);
-    }
-}
-
-#[test]
-fn v2_cp_in_concurrent_cancel_and_broker_fail_all_warns_about_unconfirmed_cleanup() {
-    let run_after_cancel = |reply: Vec<u8>, close_after: bool| {
-        let opts = quick_cp();
-        let cancel = opts.cancel.clone();
-        let (connector, mut broker) = MockV2BrokerEnd::pair();
-        let (first_tx, first_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let _ = broker.read_open();
-            let data = broker.next();
-            assert_eq!(data.kind, FrameType::Data);
-            assert!(!data.payload.is_empty());
-            let _ = first_tx.send(());
-            assert_eq!(broker.next().kind, FrameType::Cancel);
-            broker.send(FrameType::Result, &reply);
-            if close_after {
-                broker.close_immediately();
-            }
-        });
-        let worker = thread::spawn(move || {
-            let reader = GateReader { release: Some(release_rx), sent_first: false };
-            run_cp_put_from_reader(&connector, reader, "/guest/cancel-reply", Some(8192), &opts).0
-        });
-        first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        cancel.store(true, Ordering::Release);
-        let res = worker.join().unwrap();
-        let _ = release_tx.send(());
-        server.join().unwrap();
-        res
-    };
-
-    // 1. DATA sent + cancel sets self.ending + broker fail_all() -> Cancelled (130) + cleanup warning.
-    let res = run_after_cancel(fail_all_json(), true);
-    assert_eq!(res.error, Some(ExecError::Cancelled), "{res:?}");
-    assert_eq!(res.error.unwrap().cli_exit_code(), 130);
-    assert!(
-        res.message.as_deref().unwrap_or("").contains(PUT_UNCONFIRMED_CLEANUP_WARNING),
-        "broker fail_all() during cancelled cp_in must warn about unconfirmed cleanup: {res:?}"
-    );
-
-    // 2. DATA sent + concurrent cancel + immediate fail_all() (before CANCEL read) -> Cancelled + warning.
-    {
-        let opts = quick_cp();
-        let cancel = opts.cancel.clone();
-        let (connector, mut broker) = MockV2BrokerEnd::pair();
-        let (release_tx, release_rx) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let _ = broker.read_open();
-            let data = broker.next();
-            assert_eq!(data.kind, FrameType::Data);
-            assert!(!data.payload.is_empty());
-            cancel.store(true, Ordering::Release);
-            broker.send(FrameType::Result, &fail_all_json());
-            broker.close_immediately();
-        });
-        let reader = GateReader { release: Some(release_rx), sent_first: false };
-        let (res, _) =
-            run_cp_put_from_reader(&connector, reader, "/guest/cancel-race-fail-all", Some(8192), &opts);
-        let _ = release_tx.send(());
-        server.join().unwrap();
-        assert_eq!(res.error, Some(ExecError::Cancelled), "{res:?}");
-        assert_eq!(res.error.unwrap().cli_exit_code(), 130);
-        assert!(
-            res.message.as_deref().unwrap_or("").contains(PUT_UNCONFIRMED_CLEANUP_WARNING),
-            "racing cancel + fail_all() must warn about unconfirmed cleanup: {res:?}"
-        );
-    }
-
-    // 3. Real guest-confirmed Cancelled (clean cleanup) still wins without a false cleanup warning.
-    let confirmed = encode_cp_result_v2(&CpResultPayload {
-        error: Some(ExecError::Cancelled),
-        message: Some("The copy was cancelled.".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    let res = run_after_cancel(confirmed, false);
-    assert_eq!(res.error, Some(ExecError::Cancelled), "{res:?}");
-    assert_eq!(res.message.as_deref(), Some("The copy was cancelled."));
-    assert!(
-        !res.message.as_deref().unwrap_or("").contains(PUT_UNCONFIRMED_CLEANUP_WARNING),
-        "confirmed guest cancel must not emit unconfirmed cleanup warning: {res:?}"
-    );
-
-    // 4. Real guest ConnectionLost during cancel is preserved with or without a message (upload & download).
-    for reply in [
-        encode_cp_result_v2(&CpResultPayload {
-            error: Some(ExecError::ConnectionLost),
-            message: Some("guest cleanup timed out".into()),
-            ..Default::default()
-        })
-        .unwrap(),
-        br#"{"bytes":0,"error":"connection_lost"}"#.to_vec(),
-        br#"{"bytes":0,"error":"connection_lost","message":""}"#.to_vec(),
-    ] {
-        let res = run_after_cancel(reply.clone(), false);
-        assert_eq!(res.error, Some(ExecError::ConnectionLost), "{res:?}");
-        assert_eq!(res.error.unwrap().cli_exit_code(), 125);
-        let opts = quick_cp();
-        let cancel = opts.cancel.clone();
-        let (connector, mut broker) = MockV2BrokerEnd::pair();
-        let server = thread::spawn(move || {
-            let _ = broker.read_open();
-            broker.send(FrameType::Data, b"chunk");
-            assert_eq!(broker.next().kind, FrameType::Cancel);
-            broker.send(FrameType::Result, &reply);
-        });
-        let scratch = Scratch::new();
-        let dir = scratch.path("dl-dir");
-        fs::create_dir_all(&dir).unwrap();
-        let dst = dir.join("dl.bin");
-        let sink = CancelOnFirstWriteSink {
-            inner: AnchoredFileSink::new(AnchoredDir::open(&dir).unwrap(), "dl.bin".into()),
-            cancel,
-            triggered: false,
-        };
-        let (dl, _) = run_cp_get_to_sink(&connector, "/guest/dl", sink, &opts);
-        server.join().unwrap();
-        assert_eq!(dl.error, Some(ExecError::ConnectionLost), "{dl:?}");
-        assert_eq!(dl.error.unwrap().cli_exit_code(), 125);
-        assert!(!dst.exists());
     }
 }
 
