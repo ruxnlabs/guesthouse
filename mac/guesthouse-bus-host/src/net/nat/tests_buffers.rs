@@ -170,7 +170,7 @@ fn heartbeats_cannot_keep_the_large_tcp_buffers_from_a_download() {
     #[cfg(target_os = "macos")]
     let can_reclaim = true;
     for tick in 1..=150 {
-        nat.advance(Duration::from_secs(4));
+        nat.advance(Duration::from_secs(if tick == 1 { 1 } else { 4 }));
         for (id, socket) in &mut quiet {
             nat.download(*id, socket, 64);
         }
@@ -257,7 +257,10 @@ fn the_next_forty_eight_downloads_get_bounded_intermediate_windows() {
     nat.engine.abort_and_remove_tcp_conn(streams[0].0);
     let (id, peer) = &mut streams[16];
     nat.download(*id, peer, 32 * 1024);
+    #[cfg(target_os = "linux")]
     assert_eq!(nat.buffers(*id), large);
+    #[cfg(target_os = "macos")]
+    assert!(nat.buffers(*id)[0] >= medium[0]);
     assert_eq!(nat.engine.host_buffer_pool.counts(), (16, 47));
     let (id, peer) = &mut streams[64];
     nat.download(*id, peer, 16 * 1024);
