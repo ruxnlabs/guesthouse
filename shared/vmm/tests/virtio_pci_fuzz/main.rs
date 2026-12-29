@@ -502,7 +502,11 @@ fn virtio_devices_survive_random_pci_transport_and_park_when_idle() {
     let serial = Arc::new(
         VirtioSerialDevice::bind(&VirtioSerialConfig {
             controller: true,
-            ports: vec![SerialPortSpec { name: "fuzz".to_string(), socket: serial_sock.clone() }],
+            ports: vec![SerialPortSpec {
+                name: "fuzz".to_string(),
+                socket: serial_sock.clone(),
+                hangup_on_close: false,
+            }],
         })
         .unwrap(),
     );
