@@ -474,8 +474,9 @@ pub(crate) enum MemoryState {
     StaleFile,
 }
 
-/// Whether a process still listed in `/proc/<pid>/maps` is already exiting (zombie, ended, or its
-/// command line has already been cleared while the kernel tears down its address space).
+/// Whether a process still listed in `/proc/<pid>/maps` is already exiting: catches the race where
+/// a process vanishes, enters `Z`/`X`, or clears its command line between reading `maps` and reading
+/// `stat`/`cmdline` while the kernel tears down its address space.
 fn is_exiting_holder(context: &Context, pid: u32) -> bool {
     let folder = context.memory_holders.join(pid.to_string());
     let stat = fs::read_to_string(folder.join("stat")).ok();

@@ -15,7 +15,7 @@ use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
 use guesthouse_app_core::screen::thumbnail_file;
 use guesthouse_app_core::slots;
-use guesthouse_app_core::tasks::{State, Status, free_slot, status_looking};
+use guesthouse_app_core::tasks::{State, Status, no_slot_reason, status_looking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::{Mutex, PoisonError};
@@ -64,6 +64,8 @@ pub struct Report {
     pub vm_running: bool,
     /// The throwaway copies that were to go once they had run and stopped: which did, and which stay.
     pub finished: guesthouse_app_core::throwaway::Finished,
+    /// Why no slot is free at this look, if none is. Computed here so the UI thread never rescans `/proc`.
+    pub no_slot: Option<String>,
     /// Each picture written since the last look: when, and its PNG.
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
     /// This PC's memory, all of it and what is available, in bytes.
@@ -148,6 +150,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
             (machine.id.clone(), super::logs::tail_for_machine(context, machine, found))
         })
         .collect();
+    let no_slot = no_slot_reason(context);
     Report {
         ram: ram_now(context),
         counters: statuses.iter().filter_map(counted).collect(),
@@ -168,7 +171,8 @@ pub fn look(context: &Context, asked: Asked) -> Report {
             Default::default()
         },
         saved: load_all(context).0,
-        vm_running: free_slot(context).is_none(),
+        vm_running: no_slot.is_some(),
+        no_slot,
         checked,
         statuses,
         writes_at_look,

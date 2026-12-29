@@ -144,6 +144,8 @@ pub struct App {
     pub sign_in_shown: Option<String>,
     /// A VM runs in every slot, so no machine can start.
     pub vm_running: bool,
+    /// Why no slot was free at the last look, if none was.
+    pub no_slot: Option<String>,
     /// This PC's memory at the last look, all of it and what was available, in bytes.
     pub ram: Option<(u64, u64)>,
     pub watch: refresh::Watch,
@@ -222,6 +224,7 @@ impl App {
             question: None,
             sign_in_shown: None,
             vm_running: false,
+            no_slot: None,
             ram: None,
             watch: refresh::Watch::default(),
             writes: 0,

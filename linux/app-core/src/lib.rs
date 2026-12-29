@@ -134,6 +134,7 @@ mod startup_ram;
 pub mod stopped;
 pub mod system_drive;
 pub mod tasks;
+mod tasks_slot;
 #[cfg(test)]
 mod tasks_slot_tests;
 #[doc(hidden)]

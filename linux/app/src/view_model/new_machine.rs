@@ -56,8 +56,20 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
         kinds: dialog.pick.is_none().then(kinds),
         details: dialog.pick.map(|pick| details(dialog, pick)),
         note: (app.vm_running && dialog.pick.is_some()).then(|| {
-            let no_slot = dialog.facts.as_ref().map_or("", |facts| facts.no_slot.as_str());
-            format!("{no_slot} Shut one down first.").trim().to_owned()
+            let no_slot = app
+                .no_slot
+                .as_deref()
+                .or_else(|| dialog.facts.as_ref().map(|facts| facts.no_slot.as_str()))
+                .unwrap_or("");
+            let shut_down_helps = !no_slot.contains("cleaning up")
+                && !no_slot.contains("leftover memory")
+                && !no_slot.contains("task in progress")
+                && !no_slot.contains("another user or install");
+            if shut_down_helps {
+                format!("{no_slot} Shut one down first.").trim().to_owned()
+            } else {
+                no_slot.to_owned()
+            }
         }),
         can_create: ready(app, dialog),
         creating: dialog.creating,

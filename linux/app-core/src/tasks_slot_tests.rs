@@ -6,13 +6,15 @@ use crate::machine::Machine;
 use crate::processes::stand_in::fake_process;
 use crate::slots;
 use crate::start_checks::start_problems;
-use crate::tasks::{TASK_PROGRAM, TaskRecord, free_slot, launch, no_slot_text, write_task};
+use crate::tasks::{
+    TASK_PROGRAM, TaskRecord, free_slot, launch, no_slot_reason, no_slot_text, slot_taken_text, write_task,
+};
 use crate::testing::{Scratch, scratch_context};
 use guesthouse_daemon::handover::Part;
 use guesthouse_daemon::slot::{SLOTS, Slot};
 use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn machine(id: &str) -> Machine {
@@ -108,7 +110,7 @@ fn fixed_slot_no_slot_text_names_that_slot_and_the_real_reason() {
     let old_file = context.paths.shared_file("ram", slot);
     fs::write(&old_file, "").unwrap();
     assert_eq!(free_slot(&context), None);
-    assert_eq!(no_slot_text(&context), "Slot 5 is still cleaning up after the last VM.");
+    assert_eq!(no_slot_text(&context), "Slot 5 still has leftover memory from an earlier VM.");
     fs::remove_file(&old_file).unwrap();
 
     // 3. Another user or install holding this slot's memory.
@@ -252,8 +254,78 @@ fn launch_on_fixed_slot_refuses_immediately_for_non_clearing_obstacles() {
     let old_file = context.paths.shared_file("ram", slot);
     fs::write(&old_file, "").unwrap();
     let err = launch(&context, "start", &machine("win"), &[], None).unwrap_err();
-    assert_eq!(err.0, "Slot 5 is still cleaning up after the last VM.");
+    assert_eq!(err.0, "Slot 5 still has leftover memory from an earlier VM.");
     assert_eq!(clock.sleeps(), 0);
+}
+
+#[test]
+fn default_slot_with_free_slots_never_blames_another_user_and_slot_taken_names_slot_zero() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+
+    // Free slots must never be counted as "another user or install".
+    assert_eq!(no_slot_reason(&context), None);
+    assert_eq!(no_slot_text(&context), format!("All {SLOTS} slots are busy."));
+
+    put_running_qemu(&context, 550, slots::first(), "/vm0.qcow2");
+    assert_eq!(no_slot_reason(&context), None);
+    assert_eq!(no_slot_text(&context), format!("All {SLOTS} slots are busy."));
+    assert_eq!(slot_taken_text(&context, slots::first()), "Slot 0 already has a VM running.");
+}
+
+#[test]
+fn launch_on_fixed_slot_waits_when_clean_up_for_same_machine_arrives_mid_wait() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let slot = slots::number(5);
+    context.slot = slot;
+    put_own_daemon(&context, 560, slot);
+
+    let hook_context = context.clone();
+    let clock = Arc::new(HookClock::new(move |tick| match tick {
+        // Desktop app launches clean_up tagged with the same machine ID while daemon is still exiting.
+        1 => {
+            fake_process(
+                &hook_context,
+                561,
+                &["/usr/libexec/guesthouse/guesthouse-task", "clean_up", "win"],
+                &[],
+                "",
+            );
+            write_task(&hook_context, Some(slot), &task_record("win", "clean_up", 561)).unwrap();
+        }
+        // Daemon exits, clean_up is still finishing.
+        2 => {
+            let _ = fs::remove_dir_all(hook_context.processes.join("560"));
+        }
+        // clean_up finishes, slot 5 is now free.
+        3 => {
+            let _ = fs::remove_dir_all(hook_context.processes.join("561"));
+        }
+        _ => {}
+    }));
+    context.clock = clock.clone();
+
+    let mut child = launch(&context, "start", &machine("win"), &[], None).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(clock.sleeps(), 3);
+}
+
+#[test]
+fn running_vm_actions_never_wait_for_a_clearing_slot() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let slot = slots::number(5);
+    context.slot = slot;
+    put_own_daemon(&context, 570, slot);
+
+    for action in ["stop", "force", "pause", "continue", "resume", "force_restart"] {
+        let clock = Arc::new(HookClock::new(|_| {}));
+        context.clock = clock.clone();
+        let err = launch(&context, action, &machine("win"), &[], None).unwrap_err();
+        assert_eq!(err.0, "Slot 5 is still cleaning up after the last VM.", "action {action}");
+        assert_eq!(clock.sleeps(), 0, "action {action} must not sleep");
+    }
 }
 
 #[test]
@@ -326,10 +398,14 @@ fn launch_waiting_for_clearing_slot_releases_launch_lock_for_other_slots() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let daemon_dir = context.processes.join("901");
     let release_rx = std::sync::Mutex::new(release_rx);
+    let released_in_time = Arc::new(AtomicBool::new(false));
+    let released_flag = released_in_time.clone();
     let clock = Arc::new(HookClock::new(move |tick| {
         if tick == 1 {
             let _ = entered_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
+            if release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).is_ok() {
+                released_flag.store(true, Ordering::SeqCst);
+            }
             let _ = fs::remove_dir_all(&daemon_dir);
         }
     }));
@@ -343,12 +419,14 @@ fn launch_waiting_for_clearing_slot_releases_launch_lock_for_other_slots() {
 
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| launch(&waiting_ctx, "start", &machine("win"), &[], None));
-        entered_rx.recv().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("waiter reached sleep");
         // While slot 5 is sleeping between polls, slot 4 must acquire the launch lock and succeed.
-        let mut other = launch(&other_ctx, "start", &machine("lin"), &[], None).unwrap();
+        let other_result = launch(&other_ctx, "start", &machine("lin"), &[], None);
+        let _ = release_tx.send(());
+        let mut other = other_result.unwrap();
         assert!(other.wait().unwrap().success());
-        release_tx.send(()).unwrap();
         let mut waited = waiter.join().unwrap().unwrap();
         assert!(waited.wait().unwrap().success());
     });
+    assert!(released_in_time.load(Ordering::SeqCst), "other launch blocked until waiter timed out");
 }

@@ -22,7 +22,10 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     let refusal = if second {
         Some(("Can't start here", SECOND_INSTANCE_REFUSAL.to_owned()))
     } else {
-        blocked.then(|| ("Can't start now", no_slot_text(&app.context)))
+        blocked.then(|| {
+            let reason = app.no_slot.clone().unwrap_or_else(|| no_slot_text(&app.context));
+            ("Can't start now", reason)
+        })
     };
     // A paused machine keeps its screen, which shows the picture it stopped at.
     let has_screen =

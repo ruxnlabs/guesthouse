@@ -190,6 +190,7 @@ fn look_only_starts_nothing_by_itself_but_a_click_still_acts() {
         saved: Vec::new(),
         vm_running: false,
         finished: Default::default(),
+        no_slot: None,
         pictures: Default::default(),
         ram: None,
         counters: Default::default(),

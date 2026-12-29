@@ -18,7 +18,7 @@ use crate::setup::amd::amd_start_problems;
 use crate::setup::cards::{card_problem, nvidia_card_problem};
 use crate::setup::intel::intel_start_problems;
 use crate::setup::setup_done;
-use crate::tasks::no_slot_text;
+use crate::tasks::slot_taken_text;
 use guesthouse_start_checks_core::linux_host::{self, MachineFacts, StartFacts, judge};
 pub use guesthouse_start_checks_core::linux_host::{
     MEMORY_TAKEN, NO_SETUP, NO_TOKEN, SECOND_INSTANCE_REFUSAL, SHARE_REFUSAL, SharedFacts,
@@ -204,7 +204,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
             || (!machine.starts_from_drive()
                 && crate::processes::another_has_its_disk(context, machine, Some(context.slot)));
     let drive_problems = drive_problems(context, machine, &OtherMachines::from_running(&others));
-    let slot_taken = qemu_pid(context, None).is_some().then(|| no_slot_text(context));
+    let slot_taken = qemu_pid(context, None).is_some().then(|| slot_taken_text(context, context.slot));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);
     let shared = SharedFacts::read(context, machine)?;
     let network_problems = network_start_problems(context, machine, &others);

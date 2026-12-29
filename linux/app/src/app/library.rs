@@ -84,6 +84,7 @@ impl App {
                 entry.picture = Some((written, guesthouse_ui::png_image(png)));
             }
         }
+        self.no_slot = report.no_slot;
         self.watch.looked = true;
         self.tell_the_tray();
     }
