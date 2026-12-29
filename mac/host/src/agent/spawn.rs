@@ -213,6 +213,8 @@ impl Agent {
             &run_dir.join(bus_helpers::NET_CTL_SOCK),
             &run_dir.join(bus_helpers::USB_SUP_SOCK),
             &run_dir.join(bus_helpers::MIC_SOCK),
+            &run_dir.join(bus_helpers::AGENT_GUEST_SOCK),
+            &run_dir.join(bus_helpers::AGENT_V2_SOCKET_NAME),
         ] {
             let _ = fs::remove_file(stale);
         }

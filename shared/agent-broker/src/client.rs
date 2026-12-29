@@ -224,7 +224,9 @@ fn look_ahead(stream: &UnixStream) -> Waiting {
 
 /// Whether the client closed its end, whatever it left behind to be read.
 fn is_gone(stream: &UnixStream) -> bool {
-    let mut client = [PollFd::new(stream, PollFlags::empty())];
+    // On macOS, poll() only reports POLLHUP on Unix stream sockets when POLLIN is requested.
+    let events = if cfg!(target_os = "macos") { PollFlags::IN } else { PollFlags::empty() };
+    let mut client = [PollFd::new(stream, events)];
     let at_once = Timespec { tv_sec: 0, tv_nsec: 0 };
     poll(&mut client, Some(&at_once)).is_ok_and(|_| {
         let ends = PollFlags::HUP | PollFlags::ERR;

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 mod adopt;
 mod alpine;
-mod bus_helpers;
+pub(crate) mod bus_helpers;
 mod clear_up;
 mod clock;
 mod diagnostics;

@@ -30,6 +30,7 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
 pub const GUEST_AGENT_PORT: &str = crate::guest_channel::PORT_NAME;
 pub const VDEC_PORT: &str = "com.ruxn.guesthouse.vdec";
+pub(crate) use validate::AGENT_GUEST_SOCKET_NAME;
 
 /// The firmware config file a Linux guest reads its shared folder type and access mode from.
 pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";

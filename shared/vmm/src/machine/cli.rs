@@ -767,9 +767,12 @@ Options:
                                   --serial-sock still gets it
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
                                   on a pipe, by its full name, \\\\.\\pipe\\...
-  --virtio-serial <0|1>           Attach a virtio-serial-pci controller, also without a port (default: 0); not on a Mac
+  --virtio-serial <0|1>           Attach a virtio-serial-pci controller, also without a port (default: 0)
   --virtio-serial-port <name=sock> Named port on that controller, served on a Unix socket (0600; repeatable); on
-                                  Windows on a pipe, by its full name; not on a Mac
+                                  Windows on a pipe, by its full name
+  --virtio-serial-session-port <name=sock>
+                                  Same as --virtio-serial-port, but hangs up the host client when the guest
+                                  closes an opened port or resets the device
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
                                   full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)

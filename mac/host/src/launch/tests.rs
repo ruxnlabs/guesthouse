@@ -168,6 +168,8 @@ fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socke
         "mic.sock",
         "vdec.sock",
         "share.sock",
+        "agent-v2g.sock",
+        "agent-v2.sock",
     ] {
         assert!(
             validate::NATIVE_RUN_SOCKETS.contains(&required),

@@ -35,7 +35,7 @@ fn a_port_is_a_socket_of_this_users_that_goes_with_the_device() {
     let socket = folder.path().join("a.sock");
     let config = VirtioSerialConfig {
         controller: false,
-        ports: vec![SerialPortSpec { name: "a".into(), socket: socket.clone() }],
+        ports: vec![SerialPortSpec { name: "a".into(), socket: socket.clone(), hangup_on_close: false }],
     };
     symlink(folder.path().join("elsewhere"), &socket).unwrap();
     assert!(VirtioSerialDevice::bind(&config).is_err(), "a link is not followed or replaced");
@@ -380,4 +380,49 @@ fn the_sound_card_moves_no_other_device() {
     let plan = with(true);
     assert_eq!(plan.sound_bdf, Some(PciBdf::new(0, 0x1b, 0)));
     assert_eq!(PciSlotPlan { sound_bdf: None, ..plan }, with(false));
+}
+
+#[test]
+fn session_port_hangs_up_client_on_guest_close_and_accepts_reconnect() {
+    let mut driver = Driver::started_session(&["a"]);
+    let (rx, _) = queues(1);
+    let mut first = driver.connect(1);
+    driver.say(1, PORT_OPEN, 1);
+    driver.write_all(1, b"hello");
+    let mut buf = [0u8; 5];
+    first.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+
+    driver.say(1, PORT_OPEN, 0);
+    let mut eof = [0u8; 1];
+    assert_eq!(first.read(&mut eof).unwrap(), 0, "guest close hangs up session client");
+    assert_eq!(driver.heard(), (1, PORT_OPEN, 0, vec![]));
+
+    let mut second = driver.connect(1);
+    driver.say(1, PORT_OPEN, 1);
+    second.write_all(b"fresh").unwrap();
+    driver.offer_buffer(rx, 64);
+    assert_eq!(driver.received(rx), b"fresh");
+    driver.write_all(1, b"reply");
+    second.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"reply");
+}
+
+#[test]
+fn session_port_hangs_up_client_on_guest_reset_and_accepts_reconnect() {
+    let mut driver = Driver::started_session(&["a"]);
+    let (rx, _) = queues(1);
+    let mut first = driver.connect(1);
+    driver.say(1, PORT_OPEN, 1);
+    driver.pci.reset();
+    let mut eof = [0u8; 1];
+    assert_eq!(first.read(&mut eof).unwrap(), 0, "device reset hangs up session client");
+
+    driver.start(VIRTIO_CONSOLE_F_MULTIPORT);
+    driver.set_up();
+    let mut second = driver.connect(1);
+    driver.say(1, PORT_OPEN, 1);
+    second.write_all(b"after-reset").unwrap();
+    driver.offer_buffer(rx, 64);
+    assert_eq!(driver.received(rx), b"after-reset");
 }

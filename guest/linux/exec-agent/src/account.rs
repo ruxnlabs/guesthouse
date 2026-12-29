@@ -14,6 +14,8 @@ use std::path::Path;
 
 /// Written when the guest is installed, with a line `user=NAME`.
 pub const ACCOUNT_FILE: &str = "/etc/nvfwd/account.conf";
+/// Written by the Mac host's Linux installers, with the guest username on line 1.
+pub const MAC_ACCOUNT_FILE: &str = "/etc/guesthouse/desktop-user";
 /// What the user of a guest from before that file is called.
 const FALLBACK_USER: &str = "desk";
 const ROOT_UID: u32 = 0;
@@ -107,7 +109,13 @@ pub fn find(admin: bool, default_user: Option<&str>, account_file: &Path) -> Res
     }
     let named = match default_user {
         Some(name) => Some(name.to_owned()),
-        None => read_name(account_file)?,
+        None => match read_name(account_file)? {
+            Some(name) => Some(name),
+            None if account_file == Path::new(ACCOUNT_FILE) => {
+                read_desktop_user(Path::new(MAC_ACCOUNT_FILE))?
+            }
+            None => None,
+        },
     };
     if own_uid != ROOT_UID {
         return Ok(own_account(own_uid, named.as_deref())?);
@@ -173,6 +181,24 @@ fn read_name(account_file: &Path) -> Result<Option<String>, String> {
         "" => Ok(None),
         name if is_user_name(name) => Ok(Some(name.to_owned())),
         _ => Err(format!("{} names no user this agent runs commands as", account_file.display())),
+    }
+}
+
+/// The username on the first line of `/etc/guesthouse/desktop-user`, or `None` if absent or empty.
+fn read_desktop_user(path: &Path) -> Result<Option<String>, String> {
+    let unreadable = |error: io::Error| format!("{} can't be read: {error}", path.display());
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unreadable(error)),
+    };
+    let mut text = String::new();
+    file.take(MOST_ACCOUNT_FILE_BYTES).read_to_string(&mut text).map_err(unreadable)?;
+    let line = text.lines().next().unwrap_or("").trim_end_matches('\r');
+    match line {
+        "" => Ok(None),
+        name if is_user_name(name) => Ok(Some(name.to_owned())),
+        _ => Err(format!("{} names no user this agent runs commands as", path.display())),
     }
 }
 

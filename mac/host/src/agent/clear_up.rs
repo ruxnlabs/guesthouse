@@ -100,6 +100,8 @@ impl Agent {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
+            bus_helpers::AGENT_GUEST_SOCK,
+            bus_helpers::AGENT_V2_SOCKET_NAME,
             // The next run begins with its own size.
             crate::screen_size::LEFT_FILE,
         ] {
@@ -153,6 +155,8 @@ mod tests {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
+            "agent-v2g.sock",
+            "agent-v2.sock",
             "guesthouse-input.shm",
             "guesthouse-input.wake",
             "guesthouse-stream.shm",

@@ -43,6 +43,8 @@ guesthouse-share-core.workspace = true
 guesthouse-carry-core.workspace = true
 # Shared settings validation (MAC addresses, interface names).
 guesthouse-settings-core.workspace = true
+# Wire constants for agent.sock v2 virtio-serial port.
+guesthouse-guest-exec.workspace = true
 # Shared idle judging, Lean Windows definitions, and Windows exclusion rules.
 guesthouse-idle-core.workspace = true
 guesthouse-recipes-core.workspace = true

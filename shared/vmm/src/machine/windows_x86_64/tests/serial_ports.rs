@@ -28,7 +28,8 @@ fn a_machine_has_the_serial_ports_that_it_is_given() {
     assert_eq!(found(&WindowsMachine::new(&cfg).unwrap()), 0xffff_ffff);
 
     let name = new_name();
-    cfg.virtio_serial.ports = vec![SerialPortSpec { name: "a".into(), socket: name.clone().into() }];
+    cfg.virtio_serial.ports =
+        vec![SerialPortSpec { name: "a".into(), socket: name.clone().into(), hangup_on_close: false }];
     let machine = WindowsMachine::new(&cfg).unwrap();
     assert_eq!(found(&machine), 0x1043_1af4);
     let mut client = Client::connect(&name);

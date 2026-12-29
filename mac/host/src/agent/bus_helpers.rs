@@ -23,6 +23,8 @@ pub(super) const NET_SUP_SOCK: &str = "net-sup.sock";
 pub(super) const NET_CTL_SOCK: &str = crate::network::NET_CTL_SOCK;
 pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
+pub(super) const AGENT_GUEST_SOCK: &str = launch::AGENT_GUEST_SOCKET_NAME;
+pub(crate) const AGENT_V2_SOCKET_NAME: &str = "agent-v2.sock";
 const DNS_WATCH_SOCK: &str = "dns-watch.sock";
 const LOCAL_DNS_READY: &str = "local-dns.ready";
 
@@ -30,16 +32,20 @@ const FS_SUP_PID: &str = "fs-supervisor.pid";
 const AUDIO_SUP_PID: &str = "audio-helper.pid";
 const NET_SUP_PID: &str = "net-helper.pid";
 const USB_SUP_PID: &str = "usb-helper.pid";
+const AGENT_BROKER_PID: &str = "agent-broker.pid";
 const LOCAL_DNS_PID: &str = "local-dns.pid";
 
-const ALL_PID_FILES: [&str; 5] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID, LOCAL_DNS_PID];
-const ALL_SOCK_FILES: [&str; 8] = [
+const ALL_PID_FILES: [&str; 6] =
+    [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID, AGENT_BROKER_PID, LOCAL_DNS_PID];
+const ALL_SOCK_FILES: [&str; 10] = [
     FSD_SUP_SOCK,
     AUDIO_SUP_SOCK,
     NET_SUP_SOCK,
     NET_CTL_SOCK,
     USB_SUP_SOCK,
     MIC_SOCK,
+    AGENT_GUEST_SOCK,
+    AGENT_V2_SOCKET_NAME,
     DNS_WATCH_SOCK,
     LOCAL_DNS_READY,
 ];
@@ -491,6 +497,33 @@ impl BusHelperGuard {
             }
         }
 
+        if (launch.kind == launch::LINUX || launch.kind == launch::WINDOWS)
+            && let Some(helper_bin) = crate::tools::find_bus_helper(Some(vmm_bin), signed)
+        {
+            let guest_sock = run_dir.join(AGENT_GUEST_SOCK);
+            let client_sock = run_dir.join(AGENT_V2_SOCKET_NAME);
+            let pid_file = run_dir.join(AGENT_BROKER_PID);
+            let vmm_pid_file = run_dir.join(crate::vmm::NATIVE_PID_FILE);
+            let args = vec![
+                "agent-broker".to_owned(),
+                "--guest-socket".to_owned(),
+                guest_sock.display().to_string(),
+                "--client-socket".to_owned(),
+                client_sock.display().to_string(),
+                "--vmm-pid-file".to_owned(),
+                vmm_pid_file.display().to_string(),
+            ];
+            match spawn_background(&helper_bin, &args, run_dir, &client_sock, &pid_file, "agent-broker.log") {
+                Ok(child) => guard.children.push(ManagedHelper {
+                    name: "agent-broker",
+                    child,
+                    sockets: vec![client_sock],
+                    pid_file,
+                }),
+                Err(err) => eprintln!("guesthouse-agent: optional agent-broker did not start: {err}"),
+            }
+        }
+
         Ok(guard)
     }
 }
@@ -539,6 +572,33 @@ fn socket_ready(socket: &Path) -> bool {
     // All four macOS helpers treat an immediate unauthenticated EOF before HELLO as a no-op probe
     // without exiting single-session mode or rejecting the subsequent VMM session.
     socket.exists() && UnixStream::connect(socket).is_ok()
+}
+
+fn spawn_background(
+    helper_bin: &Path,
+    args: &[String],
+    run_dir: &Path,
+    socket: &Path,
+    pid_file: &Path,
+    log_name: &str,
+) -> Result<Child, String> {
+    let name = args.first().expect("helper arguments start with the subcommand");
+    let _ = fs::remove_file(socket);
+    let _ = fs::remove_file(pid_file);
+    let log = crate::agent_log::output(&run_dir.join(log_name), false)
+        .map_err(|e| format!("cannot write {log_name}: {e}"))?;
+    let mut cmd = crate::environment::Child::Tool.command(helper_bin);
+    cmd.args(args)
+        .current_dir(run_dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
+        .process_group(0);
+    let child = cmd.spawn().map_err(|e| format!("cannot start guesthouse-bus-helper {name}: {e}"))?;
+    let pid = crate::process::identify(child.id() as i32)
+        .unwrap_or(crate::process::Pid { pid: child.id() as i32, started: "0.000000".into() });
+    let _ = crate::process::write_file(pid_file, &pid);
+    Ok(child)
 }
 
 fn spawn_file_ready(

@@ -13,14 +13,13 @@
 
 mod config;
 mod control;
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod driver;
 mod guest;
 #[cfg_attr(windows, path = "serial/socket_windows.rs")]
 mod socket;
-// They work with Unix sockets, and the pipe's are beside it. A Mac has no such device, and its poller says
-// nothing of a client that hangs up unless it is watched for reading or writing, which these rely on.
-#[cfg(all(test, target_os = "linux"))]
+// They work with Unix sockets, and the pipe's are beside it.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 mod worker;
 
@@ -78,6 +77,7 @@ enum Service {
 
 pub struct VirtioSerialDevice {
     names: Vec<Arc<str>>,
+    hangup_on_close: Vec<bool>,
     shared: Arc<Shared>,
     service: Mutex<Service>,
 }
@@ -98,6 +98,7 @@ impl VirtioSerialDevice {
         };
         Ok(Self {
             names: config.ports.iter().map(|port| port.name.as_str().into()).collect(),
+            hangup_on_close: config.ports.iter().map(|port| port.hangup_on_close).collect(),
             shared: Arc::new(shared),
             service: Mutex::new(Service::Bound(sockets)),
         })
@@ -106,7 +107,8 @@ impl VirtioSerialDevice {
     pub fn start_worker(&self) -> io::Result<()> {
         let mut service = self.service.lock().unwrap_or_else(PoisonError::into_inner);
         let Service::Bound(sockets) = &mut *service else { return Ok(()) };
-        let worker = Worker::new(Arc::clone(&self.shared), std::mem::take(sockets))?;
+        let worker =
+            Worker::new(Arc::clone(&self.shared), std::mem::take(sockets), self.hangup_on_close.clone())?;
         let thread = thread::Builder::new().name("virtio-serial".into()).spawn(move || worker.run())?;
         *service = Service::Running(thread);
         Ok(())
