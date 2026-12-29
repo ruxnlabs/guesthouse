@@ -315,7 +315,17 @@ impl ExecAsk {
 
     fn into_open(self) -> ExecOpen {
         let Self { command, args, cwd, env, admin, timeout_ms } = self;
-        ExecOpen { command, args, cwd, env: env.into_iter().collect(), admin, timeout_ms: Some(timeout_ms) }
+        ExecOpen {
+            command,
+            args,
+            cwd,
+            env: env.into_iter().collect(),
+            admin,
+            unprivileged: false,
+            desktop: false,
+            stdin: false,
+            timeout_ms: Some(timeout_ms),
+        }
     }
 }
 

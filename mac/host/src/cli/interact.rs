@@ -10,7 +10,7 @@ use crate::guest_channel::{self, ExecRequest};
 use crate::network::Protocol;
 use crate::store::{self, Machine};
 use crate::{
-    app_windows, guest_channel, local_dns, network, tools,
+    app_windows, local_dns, network, tools,
     vmm::{self, VmmControl},
 };
 use guesthouse_helper_mac::lens_log::{
@@ -112,8 +112,9 @@ fn pause_with(
             let ctrl = vmm::NativeControl::new(vmm::control_socket_for_run_dir(&run_dir));
             let running_before = ctrl.is_running().ok().flatten();
             let had_stamp = lens::read_pause_stamp(&run_dir).is_some();
-            let (_stop, paused_confirmed) =
-                ctrl.stop_with_pause_state().map_err(|e| fail(format!("Cannot pause {}: {e}", machine.name)))?;
+            let (_stop, paused_confirmed) = ctrl
+                .stop_with_pause_state()
+                .map_err(|e| fail(format!("Cannot pause {}: {e}", machine.name)))?;
             already_paused = !running_before.unwrap_or(true);
             // Trust the VMM's reported running state; fall back to stamp absence only when unavailable.
             if paused_confirmed && running_before.unwrap_or(!had_stamp) {
@@ -513,7 +514,7 @@ mod tests {
     ) -> Result<(), Problem> {
         let mut err = Vec::new();
         let mut sink = Output::new(false, out, &mut err);
-        pause_plain(machines, machine, &mut sink, lens_enabled)
+        pause_with(machines, machine, &mut sink, lens_enabled)
     }
 
     fn cont_plain(
@@ -524,7 +525,7 @@ mod tests {
     ) -> Result<(), Problem> {
         let mut err = Vec::new();
         let mut sink = Output::new(false, out, &mut err);
-        cont_plain(machines, machine, &mut sink, lens_enabled)
+        cont_with(machines, machine, &mut sink, lens_enabled)
     }
 
     fn spawn_stateful_vmm(
@@ -573,7 +574,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Paused Dev."));
         assert!(text.contains("Continued Dev."));
-        assert_eq!(*ops.lock().unwrap(), vec!["stop", "cont"]);
+        assert_eq!(*ops.lock().unwrap(), vec!["status", "stop", "status", "cont"]);
     }
 
     #[test]
@@ -601,7 +602,7 @@ mod tests {
 
         assert_eq!(
             *ops.lock().unwrap(),
-            vec!["status", "stop", "status", "cont", "status", "cont", "stop", "status", "cont"]
+            vec!["status", "stop", "status", "cont", "status", "status", "stop", "status", "cont"]
         );
 
         let text =

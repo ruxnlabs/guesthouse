@@ -62,16 +62,17 @@ pub(crate) fn run_cp_get_with_async_sink<S: CpSink + Send + 'static>(
         let (returned, warning) = sink.close();
         return (merge_cleanup_warning(cp_cancelled_before_start(), warning), returned);
     }
-    let open = match encode_open_v2(&OpenKind::CpGet(CpOpen { path: remote_src.to_owned() })) {
-        Ok(open) => open,
-        Err(error) => {
-            let (returned, warning) = sink.close();
-            return (
-                merge_cleanup_warning(cp_failed(ExecError::StartFailed, error.to_string()), warning),
-                returned,
-            );
-        }
-    };
+    let open =
+        match encode_open_v2(&OpenKind::CpGet(CpOpen { path: remote_src.to_owned(), recursive: false })) {
+            Ok(open) => open,
+            Err(error) => {
+                let (returned, warning) = sink.close();
+                return (
+                    merge_cleanup_warning(cp_failed(ExecError::StartFailed, error.to_string()), warning),
+                    returned,
+                );
+            }
+        };
     let mut stream = match connector.connect() {
         Ok(stream) => stream,
         Err(error) => {
@@ -126,7 +127,7 @@ pub(crate) fn run_cp_put_with_async_source<R: Read + Send + 'static>(
         let returned = source.close();
         return (cp_cancelled_before_start(), returned);
     }
-    let put = CpPutOpen { path: remote_dst.to_owned(), size_hint, mode: None };
+    let put = CpPutOpen { path: remote_dst.to_owned(), size_hint, mode: None, recursive: false };
     let open = match encode_open_v2(&OpenKind::CpPut(put)) {
         Ok(open) => open,
         Err(error) => {

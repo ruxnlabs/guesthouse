@@ -201,6 +201,7 @@ impl MockBroker {
                 }
                 let payload = encode_cp_result_v2(&CpResultPayload {
                     error,
+                    failure_kind: None,
                     message,
                     files: u64::from(error.is_none()),
                     bytes: if error.is_none() { bytes.len() as u64 } else { 0 },
@@ -231,6 +232,7 @@ impl MockBroker {
                                 Ok(Some(f)) if f.kind == FrameType::Cancel => {
                                     let payload = encode_cp_result_v2(&CpResultPayload {
                                         error: Some(ExecError::Cancelled),
+                                        failure_kind: None,
                                         message: Some("upload cancelled".into()),
                                         files: 0,
                                         bytes: 0,
@@ -260,6 +262,7 @@ impl MockBroker {
                 self.received_uploads.lock().unwrap().push((remote_path, uploaded));
                 let payload = encode_cp_result_v2(&CpResultPayload {
                     error,
+                    failure_kind: None,
                     message,
                     files: u64::from(error.is_none()),
                     bytes: if error.is_none() { total } else { 0 },
@@ -285,6 +288,9 @@ pub(crate) fn dummy_exec(command: &str) -> ExecOpen {
         cwd: None,
         env: vec![],
         admin: false,
+        unprivileged: false,
+        desktop: false,
+        stdin: false,
         timeout_ms: Some(5_000),
     }
 }

@@ -62,6 +62,9 @@ impl ExecRequest {
             cwd: self.cwd.clone(),
             env: self.env.clone(),
             admin: self.admin,
+            unprivileged: false,
+            desktop: false,
+            stdin: false,
             timeout_ms: self.timeout_ms,
         }
     }
