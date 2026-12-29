@@ -2,8 +2,8 @@
 // The program's fence must never get its ordinary value for GPU work that is
 // not done: not without the queue's completer, not when the queue goes, not
 // when a wait fails. The driver's own queue code runs here against a small GPU,
-// runtime and kernel scheduler (fake_umd12.h). From ruxnwddm, run:
-//   cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Itests -I. -include tests/fake_umd12.h \
+// runtime and kernel scheduler (fake_umd12.h). From ruxnwddm, run as one line:
+//   cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Itests -I. -include tests/fake_umd12.h
 //      tests/queue_loss_test.c -o /tmp/queue-loss && /tmp/queue-loss
 // and once more with -fsanitize=thread. BEFORE builds it for older sources.
 #include <sys/wait.h>
