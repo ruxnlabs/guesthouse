@@ -29,6 +29,12 @@ const DROP_KEYS: &[&str] = &[
     "allow_remote_view",
     "remote_port",
     "start_with_pc",
+    // Preserve `allow_mcp` so throwaways made for `ruxn-mcp` remain usable, while stripping
+    // exec/admin/folder/size-limit opt-ins that must be granted per machine.
+    "allow_mcp_exec",
+    "allow_mcp_admin",
+    "mcp_folders",
+    "mcp_cp_max_mib",
     "installer",
     "installer_kernel",
     "installer_initrd",
@@ -277,6 +283,11 @@ mod tests {
                 "allow_remote_view": true,
                 "remote_port": 5990,
                 "start_with_pc": true,
+                "allow_mcp": true,
+                "allow_mcp_exec": true,
+                "allow_mcp_admin": true,
+                "mcp_cp_max_mib": 128,
+                "mcp_folders": [{"name": "proj", "path": root.0.join("Shared"), "mode": "read_write"}],
                 "network": { "mode": "nat", "mac": "52:54:00:11:22:33", "forwards": [{"protocol": "tcp", "host": 8080, "guest": 80}] }
             })
             .to_string(),
@@ -290,6 +301,11 @@ mod tests {
         assert_eq!(copy.remote_port, None);
         assert_eq!(copy.shared_folder, None);
         assert!(!copy.start_with_pc);
+        assert!(copy.allow_mcp);
+        assert!(!copy.allow_mcp_exec);
+        assert!(!copy.allow_mcp_admin);
+        assert!(copy.mcp_folders.is_empty());
+        assert_eq!(copy.mcp_cp_max_mib, None);
         assert!(!copy.throwaway);
         assert!(!copy.delete_when_stopped);
         assert!(!machines.join(&copy_id).join("Snapshots").exists());
@@ -307,6 +323,11 @@ mod tests {
         assert!(raw_copy.get("share_drive").is_none());
         assert!(raw_copy.get("share_quarantine").is_none());
         assert!(raw_copy.get("shared_folder_virtiofs_project").is_none());
+        assert_eq!(raw_copy["allow_mcp"], true);
+        assert!(raw_copy.get("allow_mcp_exec").is_none());
+        assert!(raw_copy.get("allow_mcp_admin").is_none());
+        assert!(raw_copy.get("mcp_folders").is_none());
+        assert!(raw_copy.get("mcp_cp_max_mib").is_none());
         assert_ne!(raw_copy["network"]["mac"].as_str(), Some("52:54:00:11:22:33"));
 
         let temp_id = duplicate(&machines, "win", "Temp Copy", true).unwrap();

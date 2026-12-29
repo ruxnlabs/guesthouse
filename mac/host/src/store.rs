@@ -3,7 +3,7 @@
 //! `machine.json` with the machine's settings. The store lists what is there and works out what
 //! starting a machine needs from it.
 
-use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, InstallerBoot, Launch};
+use crate::launch::{DEFAULT_SCALE, InstallerBoot, Launch};
 use guesthouse_state_core::common::State;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -269,6 +269,15 @@ struct Settings {
     /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest (`op: "exec"`).
     #[serde(default)]
     allow_mcp_exec: bool,
+    /// Opt-in gate allowing `ruxn-mcp` guest commands to request elevation (`admin: true`).
+    #[serde(default)]
+    allow_mcp_admin: bool,
+    /// Named host folders allowlisted for single-file MCP copies.
+    #[serde(default)]
+    mcp_folders: Vec<McpFolder>,
+    /// Optional per-VM maximum file size for MCP copies, in MiB (`1..=512`; default `64`).
+    #[serde(default)]
+    mcp_cp_max_mib: Option<u32>,
     /// Preferred VMM backend (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"` loads as `Auto`).
     #[serde(default)]
     vmm: crate::vmm::VmmPreference,
@@ -392,6 +401,15 @@ pub struct Machine {
     pub allow_mcp: bool,
     /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest.
     pub allow_mcp_exec: bool,
+    /// Opt-in gate allowing `ruxn-mcp` guest commands to request elevation.
+    #[serde(default)]
+    pub allow_mcp_admin: bool,
+    /// Named host folders allowlisted for single-file MCP copies.
+    #[serde(default)]
+    pub mcp_folders: Vec<McpFolder>,
+    /// Optional per-VM maximum file size for MCP copies, in MiB (`None` uses 64 MiB default).
+    #[serde(default)]
+    pub mcp_cp_max_mib: Option<u32>,
     /// Preferred VMM backend (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"` loads as `Auto`).
     #[serde(default)]
     pub vmm: crate::vmm::VmmPreference,
@@ -602,6 +620,9 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         secure_boot: settings.secure_boot,
         allow_mcp: settings.allow_mcp,
         allow_mcp_exec: settings.allow_mcp_exec,
+        allow_mcp_admin: settings.allow_mcp_admin,
+        mcp_folders: settings.mcp_folders,
+        mcp_cp_max_mib: settings.mcp_cp_max_mib,
         vmm: settings.vmm,
         require_confinement: settings.require_confinement,
         hdr: settings.hdr,
@@ -640,13 +661,13 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
     })
 }
 
-/// Opt-in gate allowing or forbidding `ruxn-mcp` guest command execution on machine `id`.
-pub fn set_allow_mcp_exec(machines: &Path, id: &str, on: bool) -> Result<(), String> {
-    update_settings_json(machines, id, |settings| {
-        settings["allow_mcp_exec"] = on.into();
-        Ok(())
-    })
-}
+mod mcp_settings;
+#[cfg(test)]
+pub use mcp_settings::set_mcp_folders;
+pub use mcp_settings::{
+    DEFAULT_MCP_CP_MAX_MIB, MAX_MCP_CP_MAX_MIB, McpFolder, McpFolderMode, add_mcp_folder, remove_mcp_folder,
+    set_allow_mcp_admin, set_allow_mcp_exec, set_mcp_cp_max_mib,
+};
 
 /// Returns the VMM backend preference configured in `machine.json` (`VmmPreference::Auto` when absent).
 pub fn vmm_preference(machines: &Path, id: &str) -> Result<crate::vmm::VmmPreference, String> {
@@ -767,104 +788,12 @@ fn installer_boot(folder: &Path, settings: &Settings) -> Option<InstallerBoot> {
     None
 }
 
-/// The file in a machine's folder that keeps the last mode its screen window had, which the
-/// graphics process took.
-pub const SCREEN_MODE_FILE: &str = "screen-mode";
-
-/// The modes of a machine whose file names none. Both Linux and Windows guests start at the
-/// size their screen window last had (`standard_modes_at`). With no size kept, run.sh's largest
-/// comes first (`1920x1080@60`), so the guest starts at a size worth showing before the window,
-/// if any, gives its own.
-fn default_modes(folder: &Path) -> Vec<String> {
-    let last = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).unwrap_or_default();
-    standard_modes_at(last.trim())
-        .unwrap_or_else(|| DEFAULT_MODES.iter().rev().map(|mode| mode.to_string()).collect())
-}
-
-/// The mode kept by `remember_screen_mode`, if there is one.
-pub(crate) fn last_screen_mode(folder: &Path) -> Option<String> {
-    let mode = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).ok()?.trim().to_string();
-    mode_size(&mode).is_some().then_some(mode)
-}
-
-/// The mode `first` with the standard sizes no larger behind it: a guest's driver or compositor
-/// may take the largest whatever the order, as pvg-host's own window knows. They have `first`'s
-/// refresh rate, since the Windows driver holds a full-screen program to its mode's rate. `None`
-/// when `first` is no mode.
-fn standard_modes_at(first: &str) -> Option<Vec<String>> {
-    use guesthouse_helper_mac::modes::parse;
-    let (width, height, hz) = parse(first)?;
-    let behind = DEFAULT_MODES
-        .iter()
-        .rev()
-        .filter_map(|mode| parse(mode))
-        .filter(|&(w, h, _)| w <= width && h <= height && (w, h) != (width, height))
-        .map(|(w, h, _)| format!("{w}x{h}@{hz}"));
-    Some(std::iter::once(first.to_string()).chain(behind).collect())
-}
-
-/// What the graphics process of the machine in `folder` is asked to offer when its screen window
-/// wants `mode`: what a start at that size offers, whatever size the machine started at. For a
-/// machine whose file names its modes, `mode` alone, which the graphics process puts before the
-/// named ones no larger.
-pub(crate) fn modes_for_window(folder: &Path, mode: &str) -> Vec<String> {
-    let names_none = read_settings(&folder.join(MACHINE_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|settings| settings["modes"].is_null());
-    names_none.then(|| standard_modes_at(mode)).flatten().unwrap_or_else(|| vec![mode.to_string()])
-}
-
-/// The width and height of `text` when it is a mode a guest can be given.
-fn mode_size(text: &str) -> Option<(u32, u32)> {
-    guesthouse_helper_mac::modes::parse(text).map(|(w, h, _)| (w.into(), h.into()))
-}
-
-/// Refuse excess entries as the list is decoded, before building the launch arguments.
-struct Modes(Vec<String>);
-
-impl<'de> Deserialize<'de> for Modes {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use guesthouse_helper_mac::modes::MAX_MODES;
-        use serde::de::{Error, SeqAccess, Visitor};
-        struct List;
-        impl<'de> Visitor<'de> for List {
-            type Value = Modes;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "1 to {MAX_MODES} display modes")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Modes, A::Error> {
-                let mut modes = Vec::new();
-                while let Some(mode) = seq.next_element::<String>()? {
-                    if modes.len() == MAX_MODES || mode_size(&mode).is_none() {
-                        return Err(Error::custom(format!(
-                            "expected up to {MAX_MODES} modes from 320x200 to 5120x2880 at 1 to 240 Hz"
-                        )));
-                    }
-                    modes.push(mode);
-                }
-                if modes.is_empty() {
-                    return Err(Error::custom("modes cannot be empty"));
-                }
-                Ok(Modes(modes))
-            }
-        }
-        deserializer.deserialize_seq(List)
-    }
-}
-
-/// Keeps `mode`, which the graphics process of the machine in `folder` took for its screen
-/// window, as the first mode of its next start. Nothing for a mode that is not one.
-pub fn remember_screen_mode(folder: &Path, _kind: &str, mode: &str) -> io::Result<()> {
-    if mode_size(mode).is_none() {
-        return Ok(());
-    }
-    // Through a file beside it renamed over it, so an agent starting the machine meanwhile reads
-    // the old mode or the new one, never half of one.
-    let next = folder.join(format!("{SCREEN_MODE_FILE}.new"));
-    fs::write(&next, format!("{mode}\n"))?;
-    fs::rename(&next, folder.join(SCREEN_MODE_FILE))
-}
+mod screen_modes;
+#[cfg(test)]
+use screen_modes::mode_size;
+use screen_modes::{Modes, default_modes};
+pub use screen_modes::{SCREEN_MODE_FILE, remember_screen_mode};
+pub(crate) use screen_modes::{last_screen_mode, modes_for_window};
 
 /// What starting needs, when the machine names its firmware files.
 fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {

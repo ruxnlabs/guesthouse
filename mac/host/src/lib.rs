@@ -28,6 +28,7 @@ pub mod extra_disks;
 mod file_lock;
 pub mod gamepad;
 pub mod guest_channel;
+pub mod guest_exec;
 pub mod guest_files;
 pub mod guest_manage;
 pub mod idle;

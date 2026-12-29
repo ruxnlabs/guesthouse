@@ -6,7 +6,6 @@
 
 use crate::cli::Problem;
 use crate::cli::ops;
-use crate::guest_channel::{DEFAULT_EXEC_TIMEOUT, ExecRequest};
 use crate::link::{HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, connect_long};
 use crate::screen_size::{self, Told, Wanted};
 use crate::store::{self, MACHINE_FILE, Machine};
@@ -16,8 +15,8 @@ use guesthouse_clipboard_core::{Arrival, Out, Session, read_line as read_clipboa
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
 use guesthouse_mcp_core::keys::{CoordSpace, EvdevStep, InputAction, to_evdev};
 use guesthouse_mcp_core::wire::{
-    CapturedFrame, ClipboardAsk, ExecAsk, ExecReply, InputAsk, LocalScreenBackend, ResizeAsk, RpcError,
-    ScreenshotAsk, serve_stdio,
+    CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
+    serve_stdio,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -56,11 +55,6 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
         .as_ref()
         .map(|l| l.host_control.clone())
         .unwrap_or_else(|| run_dir.join("control.sock"));
-    let guest_agent = machine
-        .guest_agent
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::guest_channel::socket_path(machines, &machine.id));
     let frames_service =
         machine.frames.clone().or_else(|| machine.launch.as_ref().map(|l| l.frame_name.clone()));
     let (width, height) = initial_dimensions(machine);
@@ -71,7 +65,6 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
         run_dir,
         control_socket,
         host_control,
-        guest_agent,
         clipboard: machine.clipboard.clone(),
         frames_service,
         snap_helper: find_snap_helper(),
@@ -97,7 +90,6 @@ struct MacScreenBackend {
     run_dir: PathBuf,
     control_socket: PathBuf,
     host_control: PathBuf,
-    guest_agent: PathBuf,
     clipboard: Option<String>,
     frames_service: Option<String>,
     snap_helper: Option<PathBuf>,
@@ -216,35 +208,6 @@ impl LocalScreenBackend for MacScreenBackend {
             .filter(|p| !p.is_empty())
             .ok_or_else(|| RpcError::unsupported("clipboard socket is not available"))?;
         read_guest_clipboard_text(Path::new(sock))
-    }
-
-    fn exec(&mut self, req: ExecAsk) -> Result<ExecReply, RpcError> {
-        let allowed = store::read_settings(&self.machine_folder.join(MACHINE_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| {
-                v["allow_mcp"].as_bool() == Some(true) && v["allow_mcp_exec"].as_bool() == Some(true)
-            });
-        if !allowed {
-            return Err(RpcError::unsupported(
-                "MCP guest exec is off for this machine. Enable it with `guesthouse-vm set <machine> allow-mcp-exec on`.",
-            ));
-        }
-        if req.argv.is_empty() && req.command.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            return Err(RpcError::invalid("exec requires non-empty argv or command"));
-        }
-        let timeout = req.timeout_ms.map(Duration::from_millis).unwrap_or(DEFAULT_EXEC_TIMEOUT);
-        let res = crate::guest_channel::exec(
-            &self.guest_agent,
-            &ExecRequest { argv: req.argv, command: req.command, cwd: req.cwd, timeout },
-        )
-        .map_err(RpcError::transport)?;
-        Ok(ExecReply {
-            exit_code: res.exit_code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timed_out: res.timed_out,
-        })
     }
 
     fn status(&mut self) -> Result<Value, RpcError> {
@@ -454,7 +417,7 @@ fn send_native_steps(socket: &Path, steps: &[NativeInputStep]) -> Result<usize, 
 }
 
 fn find_snap_helper() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
     let dir = exe.parent()?;
     [dir.join(SNAP_HELPER), dir.parent()?.join("Helpers").join(SNAP_HELPER)]
         .into_iter()
@@ -643,7 +606,6 @@ mod tests {
             run_dir: dir.path().to_path_buf(),
             control_socket: sock,
             host_control: dir.path().join("control.sock"),
-            guest_agent: dir.path().join("agent.sock"),
             clipboard: None,
             frames_service: None,
             snap_helper: None,
@@ -701,7 +663,6 @@ mod tests {
             run_dir: dir.path().to_path_buf(),
             control_socket: dir.path().join("vmm.sock"),
             host_control: control_sock,
-            guest_agent: dir.path().join("agent.sock"),
             clipboard: None,
             frames_service: None,
             snap_helper: None,
@@ -735,7 +696,6 @@ mod tests {
             run_dir: dir.path().to_path_buf(),
             control_socket: dir.path().join("vmm.sock"),
             host_control: dir.path().join("control.sock"),
-            guest_agent: dir.path().join("agent.sock"),
             clipboard: Some(clip_sock.display().to_string()),
             frames_service: None,
             snap_helper: None,
@@ -760,9 +720,10 @@ mod tests {
     }
 
     #[test]
-    fn mcp_exec_is_opt_in_gated_and_runs_over_guest_agent_when_enabled() {
+    fn mcp_screen_refuses_exec_even_when_allow_mcp_exec_and_admin_are_enabled() {
+        use guesthouse_mcp_core::wire::ExecAsk;
+
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let agent_sock = dir.path().join("agent.sock");
         let settings = dir.path().join(MACHINE_FILE);
         fs::write(
             &settings,
@@ -777,7 +738,6 @@ mod tests {
             run_dir: dir.path().to_path_buf(),
             control_socket: dir.path().join("vmm.sock"),
             host_control: dir.path().join("control.sock"),
-            guest_agent: agent_sock.clone(),
             clipboard: None,
             frames_service: None,
             snap_helper: None,
@@ -795,26 +755,19 @@ mod tests {
             r#"{"name":"M","kind":"linux","cores":2,"memory_mb":2048,"disk":"d","allow_mcp":true,"allow_mcp_exec":true}"#,
         )
         .unwrap();
-        let listener = UnixListener::bind(&agent_sock).unwrap();
-        let srv = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["op"], "exec");
-            writeln!(
-                stream,
-                r#"{{"ok":true,"exit_code":0,"stdout":"Linux\n","stderr":"","timed_out":false}}"#
-            )
-            .unwrap();
-        });
-
-        let reply = backend
+        let refused_exec_on = backend
             .exec(ExecAsk { argv: vec!["uname".into()], command: None, cwd: None, timeout_ms: Some(5000) })
-            .unwrap();
-        assert_eq!(reply.exit_code, 0);
-        assert_eq!(reply.stdout, "Linux\n");
-        assert!(!reply.timed_out);
-        srv.join().unwrap();
+            .unwrap_err();
+        assert_eq!(refused_exec_on.code, "unsupported");
+
+        fs::write(
+            &settings,
+            r#"{"name":"M","kind":"linux","cores":2,"memory_mb":2048,"disk":"d","allow_mcp":true,"allow_mcp_exec":true,"allow_mcp_admin":true}"#,
+        )
+        .unwrap();
+        let refused_admin_on = backend
+            .exec(ExecAsk { argv: vec!["uname".into()], command: None, cwd: None, timeout_ms: Some(5000) })
+            .unwrap_err();
+        assert_eq!(refused_admin_on.code, "unsupported");
     }
 }

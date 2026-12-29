@@ -747,3 +747,122 @@ fn set_network_off_alias_selects_none_mode() {
         serde_json::from_str(&fs::read_to_string(vm_dir.join("machine.json")).unwrap()).unwrap();
     assert_eq!(saved["network"]["mode"], "none");
 }
+
+#[test]
+fn stop_and_off_on_stopped_vm_succeed_with_already_off() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    let folder = machines.join("stopped");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join(store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Stopped", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for cmd in ["stop", "off"] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(&machines, &argv(&[cmd, "stopped"]), &mut out, &mut err, false);
+        assert_eq!(code, 0, "{cmd} text failed: {}", String::from_utf8_lossy(&err));
+        assert!(String::from_utf8_lossy(&out).contains("is already off."), "{cmd}: {:?}", out);
+
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        let code = run_cli_with_io(
+            &machines,
+            &argv(&[cmd, "stopped", "--json"]),
+            &mut json_out,
+            &mut json_err,
+            false,
+        );
+        assert_eq!(code, 0, "{cmd} json failed: {}", String::from_utf8_lossy(&json_err));
+        let val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(val["id"], "stopped");
+        assert_eq!(val["name"], "Stopped");
+        assert_eq!(val["state"], "off");
+        assert_eq!(val["forced"], cmd == "off");
+        assert_eq!(val["already_off"], true);
+        assert!(val["note"].is_null());
+    }
+}
+
+#[test]
+fn list_json_remote_view_reports_live_listener_and_null_when_stopped() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    for (id, rv, port) in [("plain", false, None), ("shared", true, Some(5900))] {
+        let folder = machines.join(id);
+        fs::create_dir_all(&folder).unwrap();
+        let mut cfg = serde_json::json!({
+            "name": id, "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "allow_remote_view": rv
+        });
+        if let Some(p) = port {
+            cfg["remote_port"] = p.into();
+        }
+        fs::write(folder.join(store::MACHINE_FILE), cfg.to_string()).unwrap();
+    }
+
+    let list_json = || -> serde_json::Value {
+        let text = run_str(&machines, &["list", "--json"]).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let find_item = |v: &serde_json::Value, id: &str| {
+        v.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone()
+    };
+
+    let initial = list_json();
+    assert!(find_item(&initial, "plain")["remote_view"].is_null());
+    assert_eq!(
+        find_item(&initial, "shared")["remote_view"],
+        serde_json::json!({ "port": 5900, "address": null, "fingerprint": null })
+    );
+
+    let run_dir = store::run_folder(&machines, "shared");
+    fs::create_dir_all(&run_dir).unwrap();
+    let me = crate::process::identify(std::process::id() as i32).unwrap();
+    crate::process::write_file(&run_dir.join(crate::remote::PID_FILE), &me).unwrap();
+    let fp = "ab".repeat(32);
+    fs::write(
+        run_dir.join(crate::remote::LOG_FILE),
+        format!(
+            "rmhost: remoteman host \"shared\" listening: 0.0.0.0:5907\t{fp} (address, fingerprint), pairing off\n"
+        ),
+    )
+    .unwrap();
+
+    let live = list_json();
+    let expected_addr = guesthouse_relay::lan_address().map(|ip| ip.to_string());
+    assert_eq!(
+        find_item(&live, "shared")["remote_view"],
+        serde_json::json!({ "port": 5907, "address": expected_addr, "fingerprint": fp })
+    );
+}
+
+#[test]
+fn missing_machines_folder_non_json_exec_returns_125() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_missing_machines_folder(&argv(&["exec", "vm", "--", "id"]), &mut out, &mut err);
+    assert_eq!(code, 125);
+    assert!(out.is_empty());
+
+    let mut json_out = Vec::new();
+    let mut json_err = Vec::new();
+    let code = report_missing_machines_folder(
+        &argv(&["exec", "--json", "vm", "--", "id"]),
+        &mut json_out,
+        &mut json_err,
+    );
+    assert_eq!(code, 125);
+    let val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(val["error"], "start_failed");
+    assert!(val["exit_code"].is_null());
+    assert!(val.get("timed_out").is_none());
+}
