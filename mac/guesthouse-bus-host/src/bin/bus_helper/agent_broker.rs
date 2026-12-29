@@ -86,8 +86,7 @@ fn run_bridge(guest_socket: &Path, client_socket: &Path, stop: &AtomicBool) {
             sleep_stop(stop, CONNECT_RETRY);
             continue;
         };
-        let cfg =
-            BrokerConfig { handshake_timeout: Some(HANDSHAKE_TIMEOUT), ..BrokerConfig::new(client_socket) };
+        let cfg = BrokerConfig { hello_wait: HANDSHAKE_TIMEOUT, ..BrokerConfig::new(client_socket) };
         let broker = match Broker::start_unix(cfg, conn) {
             Ok(handle) => handle,
             Err(_) => {
