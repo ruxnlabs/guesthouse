@@ -47,11 +47,21 @@ impl TryFrom<u8> for FrameType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
     pub frame_type: FrameType,
     pub stream_id: u32,
     pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("frame_type", &self.frame_type)
+            .field("stream_id", &self.stream_id)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 impl Frame {
@@ -269,5 +279,14 @@ mod tests {
             assert_eq!(kind as u8, raw);
             assert_eq!(FrameType::try_from(raw).unwrap(), kind);
         }
+    }
+
+    #[test]
+    fn frame_debug_reports_payload_length_without_dumping_bytes() {
+        let frame = Frame::new(FrameType::Data, 7, b"SECRET_PAYLOAD".to_vec());
+        let formatted = format!("{frame:?}");
+        assert!(formatted.contains("payload_len: 14"), "missing payload_len: {formatted}");
+        assert!(!formatted.contains("83, 69, 67"), "raw payload bytes leaked: {formatted}");
+        assert!(!formatted.contains("SECRET"), "payload text leaked: {formatted}");
     }
 }
