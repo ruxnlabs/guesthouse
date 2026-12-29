@@ -725,6 +725,9 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>)
         }
         State::Paused => return Err(Failure(format!("{name} is paused. continue lets it go on."))),
         State::Off => {}
+        // Once QEMU is gone, let `launch` wait briefly for a finishing `stop`/`force`/`clean_up`
+        // task rather than rejecting immediately.
+        State::Stopping if before.qemu.is_none() && !context.second_instance() => {}
         _ => {
             return Err(Failure(format!("{name} is {}.", before.state.name().to_lowercase())));
         }

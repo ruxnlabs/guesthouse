@@ -145,7 +145,7 @@ pub struct App {
     /// A VM runs in every slot, so no machine can start.
     pub vm_running: bool,
     /// Why no slot was free at the last look, if none was.
-    pub no_slot: Option<String>,
+    pub no_slot: Option<guesthouse_app_core::tasks::NoSlot>,
     /// This PC's memory at the last look, all of it and what was available, in bytes.
     pub ram: Option<(u64, u64)>,
     pub watch: refresh::Watch,

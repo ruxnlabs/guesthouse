@@ -2,12 +2,14 @@ use crate::clock::Clock;
 use crate::clock::stand_in::Ticking;
 use crate::context::Context;
 use crate::daemon::DAEMON_PROGRAM;
-use crate::machine::Machine;
+use crate::headless;
+use crate::machine::{Kind, Machine};
 use crate::processes::stand_in::fake_process;
 use crate::slots;
 use crate::start_checks::start_problems;
 use crate::tasks::{
-    TASK_PROGRAM, TaskRecord, free_slot, launch, no_slot_reason, no_slot_text, slot_taken_text, write_task,
+    NoSlot, TASK_PROGRAM, TaskRecord, free_slot, launch, no_slot_reason, no_slot_text, slot_taken_text,
+    write_task,
 };
 use crate::testing::{Scratch, scratch_context};
 use guesthouse_daemon::handover::Part;
@@ -309,6 +311,141 @@ fn launch_on_fixed_slot_waits_when_clean_up_for_same_machine_arrives_mid_wait() 
     let mut child = launch(&context, "start", &machine("win"), &[], None).unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(clock.sleeps(), 3);
+}
+
+#[test]
+fn launch_on_fixed_slot_names_the_slot_when_same_machine_clean_up_times_out() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let slot = slots::number(5);
+    context.slot = slot;
+    put_own_daemon(&context, 562, slot);
+
+    let hook_context = context.clone();
+    let clock = Arc::new(HookClock::new(move |tick| {
+        if tick == 1 {
+            fake_process(
+                &hook_context,
+                563,
+                &["/usr/libexec/guesthouse/guesthouse-task", "clean_up", "win"],
+                &[],
+                "",
+            );
+            write_task(&hook_context, Some(slot), &task_record("win", "clean_up", 563)).unwrap();
+        }
+    }));
+    context.clock = clock;
+
+    let err = launch(&context, "start", &machine("win"), &[], None).unwrap_err();
+    assert_eq!(err.0, "Slot 5 has a task in progress.");
+    assert!(context.clock.now() >= Duration::from_secs(8));
+}
+
+#[test]
+fn launch_does_not_reuse_another_slots_finished_teardown_task_over_fixed_slot() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let fixed = slots::number(5);
+    let other = slots::number(2);
+    context.slot = fixed;
+    put_other_install_holder(&context, 564, fixed);
+    fake_process(&context, 565, &["/usr/libexec/guesthouse/guesthouse-task", "clean_up", "win"], &[], "");
+    write_task(&context, Some(other), &task_record("win", "clean_up", 565)).unwrap();
+
+    let clean_up_dir = context.processes.join("565");
+    let clock = Arc::new(HookClock::new(move |tick| {
+        if tick == 1 {
+            let _ = fs::remove_dir_all(&clean_up_dir);
+        }
+    }));
+    context.clock = clock.clone();
+
+    let err = launch(&context, "start", &machine("win"), &[], None).unwrap_err();
+    assert_eq!(err.0, "Slot 5 is taken by another user or install on this PC.");
+    assert_eq!(clock.sleeps(), 1);
+}
+
+#[test]
+fn headless_start_waits_for_existing_clean_up_without_qemu_but_refuses_live_stop() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let slot = slots::number(5);
+    context.slot = slot;
+    let mut vm = machine("win");
+    vm.kind = Kind::Plain;
+    fs::create_dir_all(vm.folder(&context)).unwrap();
+    vm.save(&context).unwrap();
+
+    // 1. clean_up is already running with QEMU gone -> CLI start reaches launch() and waits.
+    fake_process(&context, 566, &["/usr/libexec/guesthouse/guesthouse-task", "clean_up", "win"], &[], "");
+    write_task(&context, Some(slot), &task_record("win", "clean_up", 566)).unwrap();
+    let clean_up_dir = context.processes.join("566");
+    let clock = Arc::new(HookClock::new(move |tick| {
+        if tick == 2 {
+            let _ = fs::remove_dir_all(&clean_up_dir);
+        }
+    }));
+    context.clock = clock.clone();
+    let mut out = Vec::new();
+    let args: Vec<String> = ["start", "win", "--no-wait"].into_iter().map(str::to_owned).collect();
+    headless::run(&context, &args, &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("Starting win."));
+    assert_eq!(clock.sleeps(), 2);
+
+    // 2. Stuck clean_up without QEMU -> times out with the slot message.
+    fake_process(&context, 567, &["/usr/libexec/guesthouse/guesthouse-task", "clean_up", "win"], &[], "");
+    write_task(&context, Some(slot), &task_record("win", "clean_up", 567)).unwrap();
+    context.clock = Arc::new(Ticking::default());
+    let mut out = Vec::new();
+    let err = headless::run(&context, &args, &mut out).unwrap_err();
+    assert_eq!(err.to_string(), "Slot 5 has a task in progress.");
+    fs::remove_dir_all(context.processes.join("567")).unwrap();
+
+    // 3. stop with QEMU still running -> rejected immediately as stopping (0 sleeps).
+    put_running_qemu(&context, 568, slot, &vm.disk);
+    fake_process(&context, 569, &["/usr/libexec/guesthouse/guesthouse-task", "stop", "win"], &[], "");
+    write_task(&context, Some(slot), &task_record("win", "stop", 569)).unwrap();
+    let clock = Arc::new(HookClock::new(|_| {}));
+    context.clock = clock.clone();
+    let mut out = Vec::new();
+    let err = headless::run(&context, &args, &mut out).unwrap_err();
+    assert_eq!(err.to_string(), "win is stopping.");
+    assert_eq!(clock.sleeps(), 0);
+}
+
+#[test]
+fn no_slot_reason_sets_has_running_vm_only_when_shutting_our_vm_down_frees_a_slot() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+
+    // All 16 slots held only by our own tasks / leftover daemons (zero running VMs).
+    for n in 0..SLOTS {
+        put_own_daemon(&context, 580 + u32::from(n), slots::number(n));
+    }
+    assert_eq!(
+        no_slot_reason(&context),
+        Some(NoSlot { text: format!("All {SLOTS} slots are busy."), has_running_vm: false })
+    );
+
+    // Fixed slot 5 held by daemon while slot 4 runs a VM -> shutting slot 4 down does not free slot 5.
+    fs::remove_dir_all(context.processes.join("584")).unwrap();
+    put_running_qemu(&context, 596, slots::number(4), "/vm4.qcow2");
+    context.slot = slots::number(5);
+    assert_eq!(
+        no_slot_reason(&context),
+        Some(NoSlot {
+            text: "Slot 5 is still cleaning up after the last VM.".to_owned(),
+            has_running_vm: false,
+        })
+    );
+
+    // Fixed slot 5 actually runs a VM -> shutting it down frees slot 5.
+    fs::remove_dir_all(context.processes.join("585")).unwrap();
+    put_running_qemu(&context, 597, slots::number(5), "/vm5.qcow2");
+    assert_eq!(
+        no_slot_reason(&context),
+        Some(NoSlot { text: "Slot 5 already has a VM running.".to_owned(), has_running_vm: true })
+    );
 }
 
 #[test]

@@ -32,6 +32,13 @@ pub(crate) enum SlotChoice {
     Busy(String),
 }
 
+/// Why no slot is available right now, and whether shutting one of our own VMs down would free one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoSlot {
+    pub text: String,
+    pub has_running_vm: bool,
+}
+
 fn fixed_slot(context: &Context) -> Option<Slot> {
     (context.slot.number() != slots::first().number()).then_some(context.slot)
 }
@@ -76,7 +83,7 @@ pub(crate) fn slot_state(context: &Context, running: &BTreeMap<u8, u32>, slot: S
     }
 }
 
-fn fixed_slot_text(slot: Slot, state: SlotState) -> String {
+pub(crate) fn fixed_slot_text(slot: Slot, state: SlotState) -> String {
     let number = slot.number();
     match state {
         SlotState::RunningVm => format!("Slot {number} already has a VM running."),
@@ -143,12 +150,20 @@ pub fn no_slot_text(context: &Context) -> String {
     all_slots_text(running.len(), other_users)
 }
 
-/// `None` when a slot is free right now, or the reason none is available, from one `/proc` scan.
-pub fn no_slot_reason(context: &Context) -> Option<String> {
+/// `None` when a slot is free right now, or why none is available (including whether shutting one
+/// of our own VMs down would free a slot). Computed once per background refresh so the UI thread
+/// does not scan `/proc`.
+pub fn no_slot_reason(context: &Context) -> Option<NoSlot> {
     let running = running_slots(context);
     match choose_free_slot(context, &running) {
         SlotChoice::Free(_) => None,
-        SlotChoice::Clearing(message) | SlotChoice::Busy(message) => Some(message),
+        SlotChoice::Clearing(text) | SlotChoice::Busy(text) => {
+            let has_running_vm = match fixed_slot(context) {
+                Some(slot) => running.contains_key(&slot.number()),
+                None => !running.is_empty(),
+            };
+            Some(NoSlot { text, has_running_vm })
+        }
     }
 }
 

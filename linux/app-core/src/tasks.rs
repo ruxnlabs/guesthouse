@@ -21,7 +21,7 @@ use crate::settings::write_json;
 use crate::setup::cards::{card_in_use_note, nvidia_card_note};
 use crate::slots;
 use crate::tasks_slot::{
-    SLOT_CLEAR_POLL, SLOT_CLEAR_WAIT, SlotChoice, SlotState, choose_free_slot, slot_state,
+    SLOT_CLEAR_POLL, SLOT_CLEAR_WAIT, SlotChoice, SlotState, choose_free_slot, fixed_slot_text, slot_state,
     waits_for_clearing_slot,
 };
 use guesthouse_daemon::gpu_note::read_note;
@@ -32,7 +32,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-pub use crate::tasks_slot::{free_slot, no_slot_reason, no_slot_text, slot_taken_text};
+pub use crate::tasks_slot::{NoSlot, free_slot, no_slot_reason, no_slot_text, slot_taken_text};
 
 pub const TASK_PROGRAM: &str = "guesthouse-task";
 const TASK_FILE: &str = "guesthouse-task.json";
@@ -357,20 +357,27 @@ pub(crate) fn launch_if(
         if let Some(explicit) = slot {
             break (alone, explicit);
         }
+        let existing = slot_of(context, machine);
         let running = running_slots(context);
-        if let Some(existing) = slot_of(context, machine) {
-            if waits
-                && matches!(
-                    slot_state(context, &running, existing),
-                    SlotState::TaskInProgress { teardown: true }
-                )
-                && context.clock.now() < deadline
-            {
-                drop(alone);
-                context.clock.sleep(SLOT_CLEAR_POLL);
-                continue;
+        if let Some(existing) = existing {
+            match slot_state(context, &running, existing) {
+                SlotState::RunningVm => break (alone, existing),
+                state @ SlotState::TaskInProgress { teardown: true } if waits => {
+                    if context.clock.now() < deadline {
+                        drop(alone);
+                        context.clock.sleep(SLOT_CLEAR_POLL);
+                        continue;
+                    }
+                    return Err(Failure(fixed_slot_text(existing, state)));
+                }
+                SlotState::TaskInProgress { .. } if action == "force" => break (alone, existing),
+                SlotState::TaskInProgress { .. } => return Err(Failure::new(STILL_BUSY)),
+                // The VM or task ended between `slot_of` and `slot_state`: fall through to normal
+                // slot selection so a fixed slot, clearing memory, leftovers, or another user are
+                // still respected instead of blindly reusing `existing`.
+                SlotState::Free | SlotState::ClearingMemory | SlotState::OtherUser | SlotState::Leftovers => {
+                }
             }
-            break (alone, existing);
         }
         if context.second_instance() {
             break (alone, context.slot);

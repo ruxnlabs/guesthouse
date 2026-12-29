@@ -15,7 +15,7 @@ use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
 use guesthouse_app_core::screen::thumbnail_file;
 use guesthouse_app_core::slots;
-use guesthouse_app_core::tasks::{State, Status, no_slot_reason, status_looking};
+use guesthouse_app_core::tasks::{NoSlot, State, Status, no_slot_reason, status_looking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::{Mutex, PoisonError};
@@ -65,7 +65,7 @@ pub struct Report {
     /// The throwaway copies that were to go once they had run and stopped: which did, and which stay.
     pub finished: guesthouse_app_core::throwaway::Finished,
     /// Why no slot is free at this look, if none is. Computed here so the UI thread never rescans `/proc`.
-    pub no_slot: Option<String>,
+    pub no_slot: Option<NoSlot>,
     /// Each picture written since the last look: when, and its PNG.
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
     /// This PC's memory, all of it and what is available, in bytes.

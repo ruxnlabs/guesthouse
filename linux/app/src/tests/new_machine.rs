@@ -361,6 +361,7 @@ fn all_settings_makes_the_machine_without_starting_it_and_shows_its_settings() {
 
 #[test]
 fn no_slot_note_adds_shut_down_hint_only_when_shutting_a_vm_down_helps() {
+    use guesthouse_app_core::tasks::NoSlot;
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     act(&mut app, UiAction::OpenNewMachine);
@@ -368,24 +369,25 @@ fn no_slot_note_adds_shut_down_hint_only_when_shutting_a_vm_down_helps() {
     act(&mut app, nm(NewMachineAction::Pick(3)));
     app.vm_running = true;
 
-    app.no_slot = Some("Slot 5 already has a VM running.".into());
-    assert_eq!(
-        dialog(&crate::view_model::build(&app)).note.as_deref(),
-        Some("Slot 5 already has a VM running. Shut one down first.")
-    );
-    app.no_slot = Some("16 VMs are running, which is as many as Guesthouse runs at once.".into());
-    assert_eq!(
-        dialog(&crate::view_model::build(&app)).note.as_deref(),
-        Some("16 VMs are running, which is as many as Guesthouse runs at once. Shut one down first.")
-    );
+    for text in [
+        "Slot 5 already has a VM running.",
+        "16 VMs are running, which is as many as Guesthouse runs at once.",
+    ] {
+        app.no_slot = Some(NoSlot { text: text.to_owned(), has_running_vm: true });
+        assert_eq!(
+            dialog(&crate::view_model::build(&app)).note.as_deref(),
+            Some(format!("{text} Shut one down first.").as_str())
+        );
+    }
 
-    for reason in [
+    for text in [
+        "All 16 slots are busy.",
         "Slot 5 is still cleaning up after the last VM.",
         "Slot 5 still has leftover memory from an earlier VM.",
         "Slot 5 has a task in progress.",
         "Slot 5 is taken by another user or install on this PC.",
     ] {
-        app.no_slot = Some(reason.to_owned());
-        assert_eq!(dialog(&crate::view_model::build(&app)).note.as_deref(), Some(reason));
+        app.no_slot = Some(NoSlot { text: text.to_owned(), has_running_vm: false });
+        assert_eq!(dialog(&crate::view_model::build(&app)).note.as_deref(), Some(text));
     }
 }

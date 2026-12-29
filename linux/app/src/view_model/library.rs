@@ -23,7 +23,11 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         Some(("Can't start here", SECOND_INSTANCE_REFUSAL.to_owned()))
     } else {
         blocked.then(|| {
-            let reason = app.no_slot.clone().unwrap_or_else(|| no_slot_text(&app.context));
+            let reason = app
+                .no_slot
+                .as_ref()
+                .map(|no_slot| no_slot.text.clone())
+                .unwrap_or_else(|| no_slot_text(&app.context));
             ("Can't start now", reason)
         })
     };
