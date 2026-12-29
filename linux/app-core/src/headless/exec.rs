@@ -9,8 +9,8 @@ use crate::context::Context;
 use crate::failure::Failure;
 use crate::guest_exec::connect::WAIT_FOR;
 use crate::guest_exec::{
-    AgentSockConnector, ConnectError, ExecOptions, GuestConnector, GuestStream, LiveWriter, Output,
-    SshExecConnector, TcpExecConnector, agent_sock, not_running_message, run_exec,
+    AgentOrFallback, AgentSockConnector, ConnectError, ExecOptions, GuestConnector, GuestStream, LiveWriter,
+    Output, SshExecConnector, TcpExecConnector, agent_sock, not_running_message, run_exec,
 };
 use crate::machine::{Kind, Machine};
 use crate::tasks::{State, status};
@@ -414,9 +414,19 @@ pub(super) fn connector_for(
     machine: Machine,
     cancel: Arc<AtomicBool>,
 ) -> Box<dyn GuestConnector> {
+    let fallback = fallback_connector(context.clone(), machine.clone(), cancel.clone());
     if agent_sock::leads_to_agent(&context, &machine) {
-        return Box::new(AgentSockConnector::new(context, machine).with_cancel(cancel));
+        let primary = AgentSockConnector::new(context, machine).with_cancel(cancel);
+        return Box::new(AgentOrFallback::new(primary, fallback));
     }
+    fallback
+}
+
+fn fallback_connector(
+    context: Context,
+    machine: Machine,
+    cancel: Arc<AtomicBool>,
+) -> Box<dyn GuestConnector> {
     match machine.kind {
         Kind::Windows => Box::new(TcpExecConnector::new(context, machine).with_cancel(cancel)),
         Kind::Linux => Box::new(SshExecConnector::new(context, machine).with_cancel(cancel)),

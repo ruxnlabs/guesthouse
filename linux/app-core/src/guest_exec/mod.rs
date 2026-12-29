@@ -65,7 +65,7 @@ mod v2_copy_tests;
 #[cfg(test)]
 mod wait_tests;
 
-pub use agent_sock::AgentSockConnector;
+pub use agent_sock::{AgentOrFallback, AgentSockConnector};
 pub use client::{ExecOptions, Output, Timing, run_exec};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 pub use copy::{CpOptions, run_cp_get, run_cp_put};

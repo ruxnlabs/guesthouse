@@ -5,7 +5,7 @@
 //! and speak wire protocol v2 (`WireMode::V2Broker`) regardless of whether the guest is Windows,
 //! Linux, or plain.
 
-use crate::agent_broker::{is_between_agents, may_say_something};
+use crate::agent_broker::{is_between_agents, is_running as is_broker_running, may_say_something};
 use crate::context::Context;
 use crate::guest_exec::connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 use crate::guest_exec::{ended_since, not_running_message};
@@ -180,32 +180,34 @@ impl AgentSockConnector {
         self.cancel.load(Ordering::Acquire)
     }
 
-    fn connect_bounded(&self, path: &Path) -> Result<UnixStream, ConnectError> {
+    fn connect_bounded(&self, path: &Path) -> Result<UnixStream, (ConnectError, bool)> {
         let deadline = Instant::now() + self.connect_timeout;
         let mut last_error: Option<std::io::Error> = None;
         loop {
             if self.is_cancelled() {
-                return Err(cancelled());
+                return Err((cancelled(), false));
             }
             if let Some(error) = last_error.as_ref()
                 && Instant::now() >= deadline
             {
-                return Err(unreachable(format!(
-                    "Timed out connecting to the guest's agent socket: {error}"
-                )));
+                return Err((
+                    unreachable(format!("Timed out connecting to the guest's agent socket: {error}")),
+                    false,
+                ));
             }
             match own_socket::connect_as(path, Full::Refuse, self.expected_uid) {
                 Ok((stream, _)) => return Ok(stream),
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     if self.is_cancelled() {
-                        return Err(cancelled());
+                        return Err((cancelled(), false));
                     }
                     let Some(remaining) =
                         deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
                     else {
-                        return Err(unreachable(format!(
-                            "Timed out connecting to the guest's agent socket: {error}"
-                        )));
+                        return Err((
+                            unreachable(format!("Timed out connecting to the guest's agent socket: {error}")),
+                            false,
+                        ));
                     };
                     let should_sleep = error.kind() == ErrorKind::WouldBlock;
                     last_error = Some(error);
@@ -219,13 +221,208 @@ impl AgentSockConnector {
                 }
                 Err(error) => {
                     if self.is_cancelled() {
-                        return Err(cancelled());
+                        return Err((cancelled(), false));
                     }
-                    return Err(unreachable(format!(
-                        "Could not connect to the guest's agent socket: {error}"
-                    )));
+                    let refused = error.kind() == ErrorKind::ConnectionRefused;
+                    return Err((
+                        unreachable(format!("Could not connect to the guest's agent socket: {error}")),
+                        refused,
+                    ));
                 }
             }
+        }
+    }
+
+    fn connect_or_dead(&self) -> Result<Box<dyn GuestStream>, SocketConnectError> {
+        if self.is_cancelled() {
+            return Err(SocketConnectError::Other(cancelled()));
+        }
+        let (path, before) = match &self.target {
+            Target::Machine(target) => {
+                let found = status_looking(&target.context, &target.machine, None, false);
+                #[cfg(test)]
+                if let Some(hook) = &self.after_status_hook {
+                    hook();
+                }
+                if self.is_cancelled() {
+                    return Err(SocketConnectError::Other(cancelled()));
+                }
+                let Some(slot_number) = found.slot.filter(|_| found.state == State::Running) else {
+                    return Err(SocketConnectError::Other(ConnectError {
+                        error: ExecError::VmNotRunning,
+                        message: not_running_message(&target.machine.name, found.state),
+                    }));
+                };
+                check(target, found.qemu).map_err(SocketConnectError::Other)?;
+                (socket_path(&target.context, slot_number), Some((target, slot_number)))
+            }
+            Target::Socket { path, .. } => (path.clone(), None),
+        };
+
+        let why_not = |error| match &before {
+            _ if self.is_cancelled() => cancelled(),
+            // It may have been turned off since.
+            Some((target, _)) => not_running(target).unwrap_or(error),
+            None => error,
+        };
+        check_socket_metadata(&path, self.expected_uid)
+            .map_err(|error| SocketConnectError::Other(why_not(error)))?;
+        if self.is_cancelled() {
+            return Err(SocketConnectError::Other(cancelled()));
+        }
+
+        let result = self.connect_bounded(&path);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_connect_hook {
+            hook();
+        }
+        if self.is_cancelled() {
+            if let Ok(stream) = result {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            return Err(SocketConnectError::Other(cancelled()));
+        }
+        let stream = match result {
+            Ok(stream) => stream,
+            Err((error, refused)) => {
+                if let Some((target, slot_number)) = before {
+                    let after = status_looking(&target.context, &target.machine, None, false);
+                    if self.is_cancelled() {
+                        return Err(SocketConnectError::Other(cancelled()));
+                    }
+                    if after.state != State::Running {
+                        return Err(SocketConnectError::Other(ConnectError {
+                            error: ExecError::VmNotRunning,
+                            message: not_running_message(&target.machine.name, after.state),
+                        }));
+                    }
+                    if let Err(changed) =
+                        check(target, after.qemu.filter(|_| after.slot == Some(slot_number)))
+                    {
+                        return Err(SocketConnectError::Other(changed));
+                    }
+                }
+                let is_dead = refused
+                    && !self.had_agent.load(Ordering::Acquire)
+                    && check_socket_metadata(&path, self.expected_uid).is_ok()
+                    && path.parent().is_none_or(|dir| !is_between_agents(dir) && !is_broker_running(dir));
+                return Err(if is_dead {
+                    SocketConnectError::DeadSocket(error)
+                } else {
+                    SocketConnectError::Other(error)
+                });
+            }
+        };
+
+        if let Some((target, slot_number)) = before {
+            let after = status_looking(&target.context, &target.machine, None, false);
+            if self.is_cancelled() {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(SocketConnectError::Other(cancelled()));
+            }
+            if after.state != State::Running {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(SocketConnectError::Other(ConnectError {
+                    error: ExecError::VmNotRunning,
+                    message: not_running_message(&target.machine.name, after.state),
+                }));
+            }
+            if let Err(error) = check(target, after.qemu.filter(|_| after.slot == Some(slot_number))) {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(SocketConnectError::Other(error));
+            }
+        }
+        self.had_agent.store(true, Ordering::Release);
+        Ok(Box::new(BrokerStream { stream, run_folder: path.parent().map(Path::to_owned) }))
+    }
+}
+
+enum SocketConnectError {
+    /// An owned Unix socket at `agent.sock` refused the connection with no live broker serving or
+    /// awaiting the next session: nobody listened and nothing was sent, so the fallback may be used.
+    DeadSocket(ConnectError),
+    Other(ConnectError),
+}
+
+impl SocketConnectError {
+    fn into_connect_error(self) -> ConnectError {
+        match self {
+            Self::DeadSocket(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+/// Tries [`AgentSockConnector`] first and falls back to `fallback` only when an owned `agent.sock`
+/// refuses the connection with no live broker serving it (so nothing was sent).
+pub struct AgentOrFallback {
+    primary: AgentSockConnector,
+    fallback: Box<dyn GuestConnector>,
+    use_fallback: AtomicBool,
+}
+
+impl AgentOrFallback {
+    pub fn new(primary: AgentSockConnector, fallback: Box<dyn GuestConnector>) -> Self {
+        Self { primary, fallback, use_fallback: AtomicBool::new(false) }
+    }
+
+    fn on_fallback(&self) -> bool {
+        self.use_fallback.load(Ordering::Acquire)
+    }
+
+    fn try_primary(&self, unprivileged: bool) -> Result<Box<dyn GuestStream>, ConnectError> {
+        let fallback_connect = || {
+            if unprivileged { self.fallback.connect_unprivileged() } else { self.fallback.connect() }
+        };
+        if self.on_fallback() {
+            return fallback_connect();
+        }
+        match self.primary.connect_or_dead() {
+            Ok(stream) => Ok(stream),
+            Err(SocketConnectError::DeadSocket(_)) => {
+                self.use_fallback.store(true, Ordering::Release);
+                fallback_connect()
+            }
+            Err(SocketConnectError::Other(error)) => Err(error),
+        }
+    }
+}
+
+impl GuestConnector for AgentOrFallback {
+    fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+        self.try_primary(false)
+    }
+
+    fn connect_unprivileged(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+        self.try_primary(true)
+    }
+
+    fn path_style(&self) -> GuestPathStyle {
+        if self.on_fallback() { self.fallback.path_style() } else { self.primary.path_style() }
+    }
+
+    fn wire_mode(&self) -> WireMode {
+        if self.on_fallback() { self.fallback.wire_mode() } else { self.primary.wire_mode() }
+    }
+
+    fn knows_desktop(&self) -> bool {
+        if self.on_fallback() { self.fallback.knows_desktop() } else { self.primary.knows_desktop() }
+    }
+
+    fn before_try(&self) {
+        self.use_fallback.store(false, Ordering::Release);
+        self.primary.before_try();
+        self.fallback.before_try();
+    }
+
+    fn may_come(&self, error: ExecError) -> bool {
+        if self.on_fallback() { self.fallback.may_come(error) } else { self.primary.may_come(error) }
+    }
+
+    fn may_ask_again(&self, since: Duration) -> bool {
+        if self.on_fallback() {
+            self.fallback.may_ask_again(since)
+        } else {
+            self.primary.may_ask_again(since)
         }
     }
 }
@@ -251,75 +448,7 @@ fn running_socket(context: &Context, machine: &Machine) -> Option<PathBuf> {
 
 impl GuestConnector for AgentSockConnector {
     fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
-        if self.is_cancelled() {
-            return Err(cancelled());
-        }
-        let (path, before) = match &self.target {
-            Target::Machine(target) => {
-                let found = status_looking(&target.context, &target.machine, None, false);
-                #[cfg(test)]
-                if let Some(hook) = &self.after_status_hook {
-                    hook();
-                }
-                if self.is_cancelled() {
-                    return Err(cancelled());
-                }
-                let Some(slot_number) = found.slot.filter(|_| found.state == State::Running) else {
-                    return Err(ConnectError {
-                        error: ExecError::VmNotRunning,
-                        message: not_running_message(&target.machine.name, found.state),
-                    });
-                };
-                check(target, found.qemu)?;
-                (socket_path(&target.context, slot_number), Some((target, slot_number)))
-            }
-            Target::Socket { path, .. } => (path.clone(), None),
-        };
-
-        let why_not = |error| match &before {
-            _ if self.is_cancelled() => cancelled(),
-            // It may have been turned off since.
-            Some((target, _)) => not_running(target).unwrap_or(error),
-            None => error,
-        };
-        check_socket_metadata(&path, self.expected_uid).map_err(why_not)?;
-        if self.is_cancelled() {
-            return Err(cancelled());
-        }
-
-        let result = self.connect_bounded(&path);
-        #[cfg(test)]
-        if let Some(hook) = &self.after_connect_hook {
-            hook();
-        }
-        if self.is_cancelled() {
-            if let Ok(stream) = result {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            return Err(cancelled());
-        }
-        let stream = result.map_err(why_not)?;
-
-        if let Some((target, slot_number)) = before {
-            let after = status_looking(&target.context, &target.machine, None, false);
-            if self.is_cancelled() {
-                let _ = stream.shutdown(Shutdown::Both);
-                return Err(cancelled());
-            }
-            if after.state != State::Running {
-                let _ = stream.shutdown(Shutdown::Both);
-                return Err(ConnectError {
-                    error: ExecError::VmNotRunning,
-                    message: not_running_message(&target.machine.name, after.state),
-                });
-            }
-            if let Err(error) = check(target, after.qemu.filter(|_| after.slot == Some(slot_number))) {
-                let _ = stream.shutdown(Shutdown::Both);
-                return Err(error);
-            }
-        }
-        self.had_agent.store(true, Ordering::Release);
-        Ok(Box::new(BrokerStream { stream, run_folder: path.parent().map(Path::to_owned) }))
+        self.connect_or_dead().map_err(SocketConnectError::into_connect_error)
     }
 
     fn connect_unprivileged(&self) -> Result<Box<dyn GuestStream>, ConnectError> {

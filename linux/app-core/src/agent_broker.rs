@@ -159,6 +159,12 @@ pub fn is_between_agents(run_folder: &Path) -> bool {
         && verified_noted_pid(Path::new(PROC), &note).is_some()
 }
 
+/// Whether the broker noted for `run_folder` is still running.
+pub fn is_running(run_folder: &Path) -> bool {
+    let pid_path = note_beside(run_folder);
+    verified_noted_pid(Path::new(PROC), &pid_path).is_some_and(|pid| is_broker_of(pid, run_folder))
+}
+
 /// Spawns `guesthouse-agent-broker` for a VM with the agent's port if the binary is among this app's own
 /// programs, or in the program folder. Those can be two folders, as with a package or a build's own.
 ///
@@ -515,6 +521,25 @@ mod tests {
         assert!(is_awaited && !is_between_agents(&run), "one that was killed has nobody wait");
         stop(&run);
         assert!(!away.0.exists());
+    }
+
+    #[test]
+    fn is_running_tracks_noted_broker_liveness_and_slot() {
+        let scratch = Scratch::new();
+        let (own, other) = (scratch.path("run"), scratch.path("run-1"));
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        assert!(!is_running(&own));
+
+        let mut broker = pretend_broker(&scratch, &own, "");
+        assert!(!is_running(&own), "not noted yet");
+        note(&own, &broker);
+        assert!(is_running(&own));
+        assert!(!is_running(&other));
+
+        broker.kill().unwrap();
+        broker.wait().unwrap();
+        assert!(!is_running(&own), "dead broker must not count as running");
     }
 
     #[test]

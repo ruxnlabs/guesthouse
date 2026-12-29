@@ -99,12 +99,12 @@ pub fn run_exec(
     let patience =
         Patience::of(options.wait, time.left().map_or(AGENT_BACK_WITHIN, |left| left.min(AGENT_BACK_WITHIN)));
     let mut result = ask_until_there(connector, &options.cancel, patience, || {
-        let wire_mode = connector.wire_mode();
+        let initial_mode = connector.wire_mode();
         // Before anything is sent, so a command that is too long never bothers the guest.
-        if let Err(error) = encode_open_for_mode(wire_mode, &whole) {
+        if let Err(error) = encode_open_for_mode(initial_mode, &whole) {
             return ExecResult::failed(ExecError::StartFailed, error.to_string());
         }
-        let mut this_try = match Try::start(&command, wire_mode, time, &options.cancel) {
+        let mut this_try = match Try::start(&command, initial_mode, time, &options.cancel) {
             Ok(this_try) => this_try,
             Err(result) => return result,
         };
@@ -113,6 +113,14 @@ pub fn run_exec(
             Ok(stream) => stream,
             Err(error) => return this_try.end(ExecResult::failed(error.error, error.message)),
         };
+        let wire_mode = connector.wire_mode();
+        if wire_mode != initial_mode {
+            if let Err(error) = encode_open_for_mode(wire_mode, &whole) {
+                let _ = stream.shutdown_both();
+                return this_try.end(ExecResult::failed(ExecError::StartFailed, error.to_string()));
+            }
+            this_try.set_mode(wire_mode);
+        }
         let result = match wire_mode {
             WireMode::V1Direct if promises.desktop && !connector.knows_desktop() => knows_no_desktop(),
             WireMode::V1Direct => Client::new(&mut *stream, &mut sink, options).run(&mut this_try),

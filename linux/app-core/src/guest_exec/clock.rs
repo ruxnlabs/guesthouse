@@ -100,6 +100,10 @@ impl<'a> Try<'a> {
         Ok(Self { command, mode, time, clock })
     }
 
+    pub(crate) fn set_mode(&mut self, mode: WireMode) {
+        self.mode = mode;
+    }
+
     /// The payload of the OPEN, which is to go out now, and the time in it.
     pub(crate) fn open(&mut self) -> Result<(Vec<u8>, Option<Duration>), ExecResult> {
         if self.clock.take().is_some_and(Clock::stop) {

@@ -142,8 +142,8 @@ pub(super) fn try_copy<T>(
     run_v1: impl FnOnce(&mut dyn GuestStream, &[u8], &mut T, &mut CopyWait) -> CpResult,
     run_v2: impl FnOnce(&mut dyn GuestStream, &[u8], &mut T) -> CpResult,
 ) -> CpResult {
-    let wire_mode = connector.wire_mode();
-    let open = match encode_open_for_mode(wire_mode, kind) {
+    let initial_mode = connector.wire_mode();
+    let mut open = match encode_open_for_mode(initial_mode, kind) {
         Ok(open) => open,
         Err(error) => return cp_failed(ExecError::StartFailed, error.to_string()),
     };
@@ -155,6 +155,16 @@ pub(super) fn try_copy<T>(
         Ok(stream) => stream,
         Err(error) => return wait_try.end(cp_failed(error.error, error.message)),
     };
+    let wire_mode = connector.wire_mode();
+    if wire_mode != initial_mode {
+        open = match encode_open_for_mode(wire_mode, kind) {
+            Ok(open) => open,
+            Err(error) => {
+                let _ = stream.shutdown_both();
+                return wait_try.end(cp_failed(ExecError::StartFailed, error.to_string()));
+            }
+        };
+    }
     let result = match wire_mode {
         WireMode::V1Direct => run_v1(&mut *stream, &open, state, &mut wait_try),
         WireMode::V2Broker => match wait_try.open() {
