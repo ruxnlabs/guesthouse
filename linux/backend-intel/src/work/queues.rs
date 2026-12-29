@@ -77,6 +77,7 @@ pub(super) struct Queue {
 /// its last run signals, and the number of its oldest run.
 #[derive(Debug)]
 pub(super) struct Closing {
+    pub space: SpaceId,
     pub queue: u32,
     pub done: u32,
     pub point: u64,
@@ -639,7 +640,13 @@ impl CardWork {
         match sent.as_ref().map_err(plan::exec_verdict) {
             Ok(()) => {
                 let prepared = self.prepared.remove(&doorbell).expect("found above");
-                let changes_before = self.spaces.get(&space).map_or(0, |held| held.changes_made);
+                let changes_before = match self.spaces.get_mut(&space) {
+                    Some(held) => {
+                        held.runs_sent += 1;
+                        held.changes_made
+                    }
+                    None => 0,
+                };
                 if let Some(queue) = self.queues.get_mut(&prepared.queue) {
                     if prepared.bind_point > queue.last_bind_waited {
                         queue.last_bind_waited = prepared.bind_point;
@@ -821,7 +828,7 @@ impl CardWork {
         let oldest = sent.clone().map(|run| run.number).min();
         let last = sent.map(|run| run.point).max();
         if let (Some(done), Some(number), Some(point)) = (done, oldest, last) {
-            self.closing.push(Closing { queue, done, point, number });
+            self.closing.push(Closing { space: gone.space, queue, done, point, number });
         } else if let Some(done) = done {
             self.destroy_timeline(queue, done);
         }

@@ -419,7 +419,7 @@ mod tests {
     fn a_file_that_is_no_card_refuses_every_call_and_nothing_breaks() {
         let mut card = XeCard::open(Path::new("/dev/null"), 0x56A5).unwrap();
         assert!(card.create_vm(0).is_err());
-        let buffer = NewBuffer { size: 0x1000, placement: 1, flags: 0, cpu_caching: 1 };
+        let buffer = NewBuffer { size: 0x1000, placement: 1, flags: 0, vm_id: 0, cpu_caching: 1 };
         assert!(card.create_buffer(&buffer).is_err());
         assert!(card.exec(1, 0x1000, &[Sync::Signal { timeline: 1, point: 1 }]).is_err());
         assert!(card.point_reached(1, 1, Duration::ZERO).is_err());

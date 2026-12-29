@@ -11,8 +11,12 @@
 //! copies happen.
 
 use super::CardWork;
+use super::blits::Blit;
+use crate::watch::PREFIX;
 use crate::xe::plan::Backing;
-use guesthouse_backend::{BackendError, SlotCopy, SpaceId, StagingCopy, SurfaceShape};
+use guesthouse_backend::{
+    BackendError, HostServices, SlotCopy, SpaceId, StagingCopy, StagingStart, Status, SurfaceShape,
+};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
@@ -228,6 +232,7 @@ impl CardWork {
     /// Hands a buffer out as a file a viewer on the same card can import. The guest's own pages
     /// are no buffer of the card's, so they can't be.
     pub fn export(&mut self, memory: guesthouse_backend::MemoryId) -> Result<OwnedFd, BackendError> {
+        self.make_shared(memory, "exported")?;
         match self.blocks.get(&memory).map(|block| block.backing) {
             Some(Backing::Buffer { handle, .. }) => self
                 .xe
@@ -319,6 +324,52 @@ impl CardWork {
             );
         }
         Ok(())
+    }
+}
+
+/// Starts a copy by the copy engine wherever the engine can be given it, as the CPU reads the
+/// card's memory slowly and the guest waits while it copies. A copy in rows at both ends (`rows`)
+/// that the engine can't be given is done by the CPU at once instead; one in tiles fails, which the
+/// log is told. An empty copy is done at once. `turn` names rows of the target whose red and blue
+/// change over once the copy is done.
+pub fn start_copy(
+    work: &mut CardWork,
+    host: &mut dyn HostServices,
+    space: SpaceId,
+    blit: Result<Blit, String>,
+    rows: Option<Rows>,
+    turn: Option<Area>,
+) -> StagingStart {
+    let started = match blit {
+        Ok(blit) if blit.is_empty() => return StagingStart::Finished(Status::SUCCESS),
+        Ok(blit) => work.start_blit(host, space, &blit),
+        Err(why) => Err(BackendError::new(format!("the copy engine isn't given this copy: {why}"))),
+    };
+    let error = match started {
+        Ok(()) => {
+            work.turn_after_blit(space, turn);
+            return StagingStart::Running;
+        }
+        Err(error) => error,
+    };
+    let Some(rows) = rows else {
+        work.note_blit_failure(&error);
+        return StagingStart::Finished(Status::UNSUCCESSFUL);
+    };
+    work.note_cpu_instead(&error);
+    // A large copy goes in steps, which the copy's polls take: see `work::cpu_copy`.
+    work.start_cpu_copy(space, Some(rows), turn)
+        .map_or(StagingStart::Running, |ended| StagingStart::Finished(copied(ended)))
+}
+
+/// A copy's result as the guest is told it, with the reason in the log.
+fn copied(result: Result<(), BackendError>) -> Status {
+    match result {
+        Ok(()) => Status::SUCCESS,
+        Err(error) => {
+            log::warn!("{PREFIX} a frame wasn't copied: {error}");
+            Status::UNSUCCESSFUL
+        }
     }
 }
 

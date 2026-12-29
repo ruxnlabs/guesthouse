@@ -295,6 +295,9 @@ impl CardWork {
             }
             return Err(xe_error("xe refused the copy engine's batch", &error));
         }
+        if let Some(held) = self.spaces.get_mut(&space) {
+            held.runs_sent += 1;
+        }
         let engine = self.blits.engine.as_mut().expect("made above");
         engine.sent = point;
         engine.running = Some((point, Instant::now()));

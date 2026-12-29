@@ -484,49 +484,22 @@ fn no_card() -> std::io::Result<Box<dyn Xe + Send>> {
     Err(std::io::Error::other("there is no card"))
 }
 
-/// Starts a copy by the copy engine wherever the engine can be given it, as the CPU reads the
-/// card's memory slowly and the guest waits while it copies. A copy in rows at both ends (`rows`)
-/// that the engine can't be given is done by the CPU at once instead; one in tiles fails, which the
-/// log is told. An empty copy is done at once. `turn` names rows of the target whose red and blue
-/// change over once the copy is done.
-fn start_copy(
-    work: &mut CardWork,
-    host: &mut dyn HostServices,
-    space: SpaceId,
-    blit: Result<Blit, String>,
-    rows: Option<Rows>,
-    turn: Option<Area>,
-) -> StagingStart {
-    let started = match blit {
-        Ok(blit) if blit.is_empty() => return StagingStart::Finished(Status::SUCCESS),
-        Ok(blit) => work.start_blit(host, space, &blit),
-        Err(why) => Err(BackendError::new(format!("the copy engine isn't given this copy: {why}"))),
-    };
-    let error = match started {
-        Ok(()) => {
-            work.turn_after_blit(space, turn);
-            return StagingStart::Running;
-        }
-        Err(error) => error,
-    };
-    let Some(rows) = rows else {
-        work.note_blit_failure(&error);
-        return StagingStart::Finished(Status::UNSUCCESSFUL);
-    };
-    work.note_cpu_instead(&error);
-    // A large copy goes in steps, which the copy's polls take: see `work::cpu_copy`.
-    work.start_cpu_copy(space, Some(rows), turn)
-        .map_or(StagingStart::Running, |ended| StagingStart::Finished(copied(ended)))
-}
-
-/// A copy's result as the guest is told it, with the reason in the log.
-fn copied(result: Result<(), BackendError>) -> Status {
-    match result {
-        Ok(()) => Status::SUCCESS,
-        Err(error) => {
-            log::warn!("{PREFIX} a frame wasn't copied: {error}");
-            Status::UNSUCCESSFUL
-        }
+impl IntelBackend {
+    fn video_memory_spec(&self, size: u64, kind: MemoryKind) -> (u64, BufferUse) {
+        // Intel's Windows UMD maps GPU virtual addresses in 64 KiB pages even when xe's VRAM
+        // min_page_size is 4 KiB; pad discrete-card allocations so MapGpuAddresses does not reach
+        // past the end after LockForCpu fixes the allocation's guest_address.
+        const VRAM_MAP_PAGE: u64 = 0x1_0000;
+        let size = if self.card.config.has_vram() { size.next_multiple_of(VRAM_MAP_PAGE) } else { size };
+        let compressed = kind.0 & protocol::allocation::COMPRESSED_KIND_BIT != 0 && self.compressed_card();
+        let usage = if compressed {
+            BufferUse::CompressedCard
+        } else if kind.0 & protocol::allocation::SCANOUT_KIND_BIT != 0 {
+            BufferUse::Scanout
+        } else {
+            BufferUse::Card
+        };
+        (size, usage)
     }
 }
 
@@ -620,21 +593,22 @@ impl Backend for IntelBackend {
         size: u64,
         kind: MemoryKind,
     ) -> Result<(MemoryId, u64), BackendError> {
-        // Intel's Windows UMD maps GPU virtual addresses in 64 KiB pages even when xe's VRAM
-        // min_page_size is 4 KiB; pad discrete-card allocations so MapGpuAddresses does not reach
-        // past the end after LockForCpu fixes the allocation's guest_address.
-        const VRAM_MAP_PAGE: u64 = 0x1_0000;
-        let size = if self.card.config.has_vram() { size.next_multiple_of(VRAM_MAP_PAGE) } else { size };
-        let compressed = kind.0 & protocol::allocation::COMPRESSED_KIND_BIT != 0 && self.compressed_card();
-        let usage = if compressed {
-            BufferUse::CompressedCard
-        } else if kind.0 & protocol::allocation::SCANOUT_KIND_BIT != 0 {
-            BufferUse::Scanout
-        } else {
-            BufferUse::Card
-        };
+        let (size, usage) = self.video_memory_spec(size, kind);
         match &mut self.work {
             Some(work) => work.allocate(size, usage),
+            None => Ok((self.books.new_memory(), size)),
+        }
+    }
+
+    fn allocate_video_memory_in(
+        &mut self,
+        size: u64,
+        kind: MemoryKind,
+        space: SpaceId,
+    ) -> Result<(MemoryId, u64), BackendError> {
+        let (size, usage) = self.video_memory_spec(size, kind);
+        match &mut self.work {
+            Some(work) => work.allocate_in(size, usage, space),
             None => Ok((self.books.new_memory(), size)),
         }
     }
@@ -956,7 +930,7 @@ impl Backend for IntelBackend {
     }
 
     /// By the copy engine, which [`Backend::poll_staging_copy`] waits for, or by the CPU at once
-    /// for a copy in rows the engine can't be given: see [`start_copy`]. While listening, what would
+    /// for a copy in rows the engine can't be given: see [`work::copies::start_copy`]. While listening, what would
     /// be copied was never drawn, so the copy is done by leaving the target as it is.
     fn start_staging_copy(&mut self, host: &mut dyn HostServices, copy: &StagingCopy) -> StagingStart {
         self.traffic.copy(if copy.is_screen { "screen" } else { "staging" });
@@ -965,14 +939,28 @@ impl Backend for IntelBackend {
             .then(|| Area::written_by(copy, COPY_PIXEL_BYTES))
             .flatten();
         let blit = Blit::of_staging(copy).map_err(|why| format!("{why}: {copy:?}"));
-        start_copy(work, host, copy.own_space, blit, Rows::of_staging(copy, COPY_PIXEL_BYTES), turn)
+        work::copies::start_copy(
+            work,
+            host,
+            copy.own_space,
+            blit,
+            Rows::of_staging(copy, COPY_PIXEL_BYTES),
+            turn,
+        )
     }
 
-    /// A whole frame into a viewer's slot, by the copy engine: see [`start_copy`].
+    /// A whole frame into a viewer's slot, by the copy engine: see [`work::copies::start_copy`].
     fn start_slot_copy(&mut self, host: &mut dyn HostServices, copy: &SlotCopy) -> StagingStart {
         let Some(work) = &mut self.work else { return StagingStart::Finished(Status::UNSUCCESSFUL) };
         let blit = Blit::of_slot(copy).map_err(|why| format!("{why}: {copy:?}"));
-        start_copy(work, host, copy.own_space, blit, Rows::of_slot(copy, COPY_PIXEL_BYTES), None)
+        work::copies::start_copy(
+            work,
+            host,
+            copy.own_space,
+            blit,
+            Rows::of_slot(copy, COPY_PIXEL_BYTES),
+            None,
+        )
     }
 
     /// A copy by the copy engine, or a large one by the CPU, which takes a step at each poll.

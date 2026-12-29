@@ -131,6 +131,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             // A vendor's size can be too small, and nothing is stored here yet. Growing is held to
             // the guest's video memory cap like any new allocation.
             let held = if allocation.spilled { 0 } else { allocation.size };
+            let alone = !self.global_shares.contains(&allocation.resource)
+                && !allocation.primary
+                && allocation.owner == process;
+            let kind = allocation.kind;
             if self.refuse_over_video_cap(needed - held) {
                 map_answer(0, Status::NO_VIDEO_MEMORY, out);
                 return Ok(());
@@ -138,8 +142,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.backend.release_memory(memory);
             let allocation = self.allocations.get_mut(&handle).expect("read above");
             allocation.memory = None;
-            let kind = allocation.kind;
-            let (grown, size, spilled) = self.card_or_spill_memory(needed, kind)?;
+            let (grown, size, spilled) =
+                self.card_or_spill_memory_in(needed, kind, alone.then_some(space))?;
             let allocation = self.allocations.get_mut(&handle).expect("read above");
             allocation.memory = Some(grown);
             allocation.size = size;

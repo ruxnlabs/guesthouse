@@ -82,6 +82,14 @@ impl Moves {
         };
         Self { copy, ..Self::default() }
     }
+
+    pub(super) fn copy_method(&self) -> Option<MoveCopy> {
+        self.copy.filter(|_| !self.stuck)
+    }
+
+    pub(super) fn mark_stuck(&mut self) {
+        self.stuck = true;
+    }
 }
 
 /// Where a piece of a move is: its offset in both blocks, and its length.
@@ -98,7 +106,8 @@ impl CardWork {
     }
 
     /// Moves `size` bytes from a buffer on the card to the guest's pages adopted as `to`, by the copy
-    /// engine in `own_space` where it can, and by the CPU where it can't.
+    /// engine in `own_space` (or in `from`'s owning space when `from` is VM-private) where it can,
+    /// and by the CPU where it can't.
     pub fn preserve(
         &mut self,
         host: &mut dyn HostServices,
@@ -107,8 +116,33 @@ impl CardWork {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
+        let from_owner = self.blocks.get(&from).and_then(|block| block.owner);
+        let to_owner = self.blocks.get(&to).and_then(|block| block.owner);
+        if let Some(owner) = to_owner
+            && Some(owner) != from_owner
+        {
+            self.make_shared(to, "target of a first lock's move")?;
+        }
         let started = Instant::now();
-        if let Some(copy) = self.moves.copy.filter(|_| !self.moves.stuck) {
+        if let Some(owner) = from_owner {
+            if self.moves.copy_method().is_some()
+                && let (Some(from_backing), Some(to_backing)) = (
+                    self.blocks.get(&from).map(|block| block.backing),
+                    self.blocks.get(&to).map(|block| block.backing),
+                )
+            {
+                let copied = self
+                    .drain_space(owner)
+                    .and_then(|()| self.copy_in_space(owner, from_backing, to_backing, size));
+                match copied {
+                    Ok(()) => {
+                        self.note_copy(CopyKind::MoveByEngine, started.elapsed());
+                        return Ok(());
+                    }
+                    Err(error) => self.note_move_by_cpu(&error),
+                }
+            }
+        } else if let Some(copy) = self.moves.copy_method() {
             match self.move_by_engine(host, own_space, copy, (from, to), size) {
                 Ok(()) => {
                     self.note_copy(CopyKind::MoveByEngine, started.elapsed());
@@ -217,7 +251,7 @@ fn window_mapping(
 }
 
 /// The instructions that copy `length` bytes from the window's source half to its target half.
-fn copy_instructions(
+pub(super) fn copy_instructions(
     copy: MoveCopy,
     (source, target): (u64, u64),
     length: u64,

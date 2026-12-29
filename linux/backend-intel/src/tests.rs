@@ -801,3 +801,32 @@ fn scanout_kind_allocates_with_scanout_flag_and_binds_with_pat_scanout() {
             if op.address == 0x1_0000_0000 && op.pat_index == xe::plan::pat::SCANOUT
     )));
 }
+
+#[test]
+fn allocate_video_memory_in_uses_private_vm_for_card_and_compressed_but_not_scanout() {
+    let mut backend = IntelBackend::from_card(card::tests::battlemage()).unwrap();
+    let xe = xe::fake::FakeXe::default();
+    backend.start_work_on_card(Stage::asked(None), || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>), None);
+    let space = backend.create_address_space(&guesthouse_backend::GPU_RANGES).unwrap();
+    let before = xe.calls_named("create_buffer").len();
+
+    backend.allocate_video_memory_in(0x1_0000, MemoryKind::PLAIN, space).unwrap();
+    backend
+        .allocate_video_memory_in(0x1_0000, MemoryKind(protocol::allocation::COMPRESSED_KIND_BIT), space)
+        .unwrap();
+    backend
+        .allocate_video_memory_in(0x1_0000, MemoryKind(protocol::allocation::SCANOUT_KIND_BIT), space)
+        .unwrap();
+
+    let vm_ids: Vec<u32> = xe.calls_named("create_buffer")[before..]
+        .iter()
+        .filter_map(|call| match call {
+            xe::fake::Call::CreateBuffer(new) => Some(new.vm_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vm_ids.len(), 3);
+    assert_ne!(vm_ids[0], 0, "plain card buffer is VM-private");
+    assert_eq!(vm_ids[1], vm_ids[0], "compressed card buffer shares the owning VM");
+    assert_eq!(vm_ids[2], 0, "scanout buffer stays shared and exportable");
+}

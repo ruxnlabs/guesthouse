@@ -130,17 +130,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Video memory for an allocation, or, when the card refuses, system memory the card reaches,
-    /// up to a share of the guest's RAM as Windows shares system memory with a card. Says which.
-    pub(super) fn card_or_spill_memory(
-        &mut self,
-        size: u64,
-        kind: MemoryKind,
-    ) -> Result<(MemoryId, u64, bool), BackendError> {
-        self.card_or_spill_memory_in(size, kind, None)
-    }
-
-    /// As [`Self::card_or_spill_memory`], telling the backend which space alone is
-    /// expected to use the memory, when one is.
+    /// up to a share of the guest's RAM as Windows shares system memory with a card. Tells the
+    /// backend which space alone is expected to use the memory, when one is. Says which.
     pub(super) fn card_or_spill_memory_in(
         &mut self,
         size: u64,

@@ -21,6 +21,7 @@ mod limits;
 pub mod marks;
 mod memory;
 mod moves;
+mod private;
 mod queues;
 #[cfg(test)]
 mod session_tests;
