@@ -41,6 +41,7 @@ targets:
     postBuildScripts:
       - name: Install Rust Guesthouse binary
         script: |
+          set -eu
           tmp="$TARGET_BUILD_DIR/$EXECUTABLE_PATH.tmp"
           cp "$SRCROOT/build/Guesthouse" "$tmp"
           chmod +x "$tmp"
@@ -69,18 +70,34 @@ targets:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/com.ruxn.guesthouse.agent.plist
       - name: Copy guesthouse-screen helper
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-screen"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-screen" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-screen
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-screen
       - name: Copy guesthouse-vmm helper
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-vmm"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vmm"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-vmm" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vmm"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vmm"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-vmm
         outputFiles:
@@ -89,58 +106,100 @@ targets:
         script: |
           set -eu
           src="$SRCROOT/build/guesthouse-bus-helper"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-bus-helper"
           if [ ! -f "$src" ]; then
             echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
             exit 1
           fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$src" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-bus-helper"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-bus-helper"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-bus-helper
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-bus-helper
       - name: Copy guesthouse-fsd helper
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-fsd"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-fsd"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-fsd" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-fsd"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-fsd"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-fsd
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-fsd
       - name: Copy guesthouse-share helper
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-share"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-share" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-share
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-share
       - name: Copy guesthouse-vdec helper
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-vdec"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vdec"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-vdec" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vdec"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vdec"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-vdec
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vdec
       - name: Copy guesthouse-vm CLI
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-vm"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vm"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-vm" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vm"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vm"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-vm
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vm
       - name: Copy guesthouse-frame-snap CLI
         script: |
+          set -eu
+          src="$SRCROOT/build/guesthouse-frame-snap"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-frame-snap"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
+          fi
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$SRCROOT/build/guesthouse-frame-snap" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-frame-snap"
-          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-frame-snap"
+          rm -f "$dst"
+          cp "$src" "$dst"
+          chmod +x "$dst"
         inputFiles:
           - $(SRCROOT)/build/guesthouse-frame-snap
         outputFiles:
@@ -154,11 +213,16 @@ targets:
             cp "$SRCROOT/build/GuesthouseOsmose.exe" "$dst"
           fi
       - name: Copy optional ruxn-mcp helper
+        basedOnDependencyAnalysis: false
         script: |
-          if [ -f "$SRCROOT/build/ruxn-mcp" ]; then
+          set -eu
+          src="$SRCROOT/build/ruxn-mcp"
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/ruxn-mcp"
+          rm -f "$dst"
+          if [ -f "$src" ]; then
             mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-            cp "$SRCROOT/build/ruxn-mcp" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/ruxn-mcp"
-            chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/ruxn-mcp"
+            cp "$src" "$dst"
+            chmod +x "$dst"
           fi
     settings:
       base:

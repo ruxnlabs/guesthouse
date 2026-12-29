@@ -355,17 +355,34 @@ fn is_executable_regular_file(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
 }
 
+/// Resolves `Contents/Helpers/<binary>` from a bundle executable (`Contents/MacOS/Guesthouse`,
+/// `Contents/MacOS/guesthouse-agent`, or `Contents/Helpers/guesthouse-vm`), following a symlinked
+/// `exe` (such as `/usr/local/bin/guesthouse-vm`) if needed while requiring the helper binary
+/// itself to be an executable regular file.
+pub(crate) fn bundle_helper_beside(exe: &Path, binary: &str) -> Option<PathBuf> {
+    if let Some(helpers) = helpers_beside(exe) {
+        let candidate = helpers.join(binary);
+        if is_executable_regular_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let canon = exe.canonicalize().ok()?;
+    let candidate = helpers_beside(&canon)?.join(binary);
+    is_executable_regular_file(&candidate).then_some(candidate)
+}
+
 /// Check the companion `guesthouse-fsd` next to the VMM executable (`guesthouse-vmm` or QEMU).
 pub fn has_virtiofs_helper(vmm_or_qemu: &Path) -> bool {
-    vmm_or_qemu
-        .canonicalize()
-        .is_ok_and(|path| is_executable_regular_file(&path.with_file_name("guesthouse-fsd")))
+    is_executable_regular_file(&vmm_or_qemu.with_file_name("guesthouse-fsd"))
+        || vmm_or_qemu
+            .canonicalize()
+            .is_ok_and(|path| is_executable_regular_file(&path.with_file_name("guesthouse-fsd")))
 }
 
 /// Check whether `guesthouse-fsd` exists in the `Contents/Helpers` of the app bundle `exe` belongs
 /// to, even when QEMU is absent.
 pub fn has_virtiofs_helper_in_bundle(exe: &Path) -> bool {
-    helpers_beside(exe).is_some_and(|helpers| is_executable_regular_file(&helpers.join("guesthouse-fsd")))
+    bundle_helper_beside(exe, "guesthouse-fsd").is_some()
 }
 
 /// Check whether `guesthouse-fsd` is available beside `guesthouse-vmm`, beside QEMU, or in the
@@ -410,11 +427,8 @@ pub fn find_bus_helper_in(
             }
         }
     }
-    if let Some(helpers) = current_exe.and_then(helpers_beside) {
-        let candidate = helpers.join(BUS_HELPER_BINARY);
-        if is_executable_regular_file(&candidate) {
-            return Some(candidate);
-        }
+    if let Some(candidate) = current_exe.and_then(|exe| bundle_helper_beside(exe, BUS_HELPER_BINARY)) {
+        return Some(candidate);
     }
     if allow_app_bundle {
         let bundled = PathBuf::from(BUNDLED_BUS_HELPER);
@@ -802,5 +816,46 @@ mod tests {
         let env_bus = dir.file("custom-bus-helper");
         fs::set_permissions(&env_bus, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(find_bus_helper_in(Some(&env_bus), Some(&vmm), Some(&exe), false), Some(env_bus));
+
+        // All three bundle entrypoints (Guesthouse, guesthouse-agent, guesthouse-vm) plus a
+        // symlinked guesthouse-vm resolve Contents/Helpers, and a missing sibling falls back cleanly.
+        let agent_exe = macos.join("guesthouse-agent");
+        let cli_exe = helpers.join("guesthouse-vm");
+        fs::write(&agent_exe, "").unwrap();
+        fs::write(&cli_exe, "").unwrap();
+        fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_dir = dir.0.join("bin");
+        fs::create_dir_all(&link_dir).unwrap();
+        let linked_cli = link_dir.join("guesthouse-vm");
+        std::os::unix::fs::symlink(&cli_exe, &linked_cli).unwrap();
+        let missing_sibling = dir.0.join("missing/guesthouse-vmm");
+        let real_bus = bus.canonicalize().unwrap();
+
+        for entry in [&exe, &agent_exe, &cli_exe, &linked_cli] {
+            assert_eq!(
+                find_bus_helper_in(None, None, Some(entry), false).unwrap().canonicalize().unwrap(),
+                real_bus
+            );
+            assert_eq!(
+                find_bus_helper_in(None, Some(&missing_sibling), Some(entry), false)
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                real_bus
+            );
+            assert!(has_virtiofs_helper_in_bundle(entry));
+        }
+
+        // Symlinked helper binaries themselves must still be rejected.
+        let sym_helpers = dir.0.join("Sym.app/Contents/Helpers");
+        let sym_macos = dir.0.join("Sym.app/Contents/MacOS");
+        fs::create_dir_all(&sym_helpers).unwrap();
+        fs::create_dir_all(&sym_macos).unwrap();
+        let sym_exe = sym_macos.join("Guesthouse");
+        fs::write(&sym_exe, "").unwrap();
+        std::os::unix::fs::symlink(&bus, sym_helpers.join(BUS_HELPER_BINARY)).unwrap();
+        std::os::unix::fs::symlink(&fsd, sym_helpers.join("guesthouse-fsd")).unwrap();
+        assert_eq!(find_bus_helper_in(None, None, Some(&sym_exe), false), None);
+        assert!(!has_virtiofs_helper_in_bundle(&sym_exe));
     }
 }

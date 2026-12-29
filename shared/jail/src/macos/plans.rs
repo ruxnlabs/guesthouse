@@ -144,10 +144,12 @@ pub fn usb_helper(unlink_paths: &[&Path], vmm_pid_file: Option<&Path>) -> io::Re
 ///
 /// Denies everything by default: zero TCP/UDP networking, zero fork/exec, zero Mach service
 /// lookups, and zero arbitrary filesystem access. Grants only:
-/// - `network-outbound` connect and `file-read-metadata` on resolved `guest_socket`;
+/// - `network-outbound` connect and `file-read-metadata` on resolved `guest_socket`, plus
+///   `file-read-metadata` on resolved `guest_socket`'s parent directory;
 /// - `file-read-metadata` on resolved `client_socket`'s parent directory;
-/// - `network-bind`, `network-inbound`, `file-write-data`, `file-write-create`,
-///   `file-write-mode`, `file-write-unlink`, and `file-read-metadata` on resolved `client_socket`;
+/// - `network-bind`, `network-inbound`, `file-write-create`, `file-write-mode`,
+///   `file-write-unlink`, and `file-read-metadata` on resolved `client_socket` (no
+///   `file-write-data`);
 /// - optional read-only access to resolved `vmm_pid_file` so `SignalRelay` can watch VMM exit.
 pub fn agent_broker(
     guest_socket: &Path,
@@ -156,16 +158,19 @@ pub fn agent_broker(
 ) -> io::Result<Plan> {
     let real_guest = super::resolve(guest_socket)?;
     let real_client = super::resolve(client_socket)?;
-    let mut rules = Vec::with_capacity(11);
+    let mut rules = Vec::with_capacity(12);
     push_unique(&mut rules, Rule::allow(Access::Connect, Place::Exactly(real_guest.clone())));
-    push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(real_guest)));
+    push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(real_guest.clone())));
+    if let Some(parent) = real_guest.parent() {
+        push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(parent.to_path_buf())));
+    }
     if let Some(parent) = real_client.parent() {
         push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(parent.to_path_buf())));
     }
     for access in [
         Access::BindUnix,
         Access::AcceptUnix,
-        Access::WriteFile,
+        Access::Create,
         Access::WriteMode,
         Access::Unlink,
         Access::Stat,
@@ -924,6 +929,8 @@ mod tests {
                 .text
                 .contains("(allow network-inbound (local unix-socket (literal (param \"PATH2\"))))\n")
         );
+        assert!(profile.text.contains("(allow file-write-create (literal (param \"PATH2\")))\n"));
+        assert!(!profile.text.contains("file-write-data"));
         assert!(profile.text.contains("(allow file-write-mode (literal (param \"PATH2\")))\n"));
         assert!(profile.text.contains("(allow file-write-unlink (literal (param \"PATH2\")))\n"));
         assert_eq!(
@@ -938,6 +945,15 @@ mod tests {
 
         let no_pid = agent_broker(&guest, &client, None).unwrap();
         assert_eq!(no_pid.rules.len(), plan.rules.len() - 1);
+
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let real_other = std::fs::canonicalize(&other_dir).unwrap();
+        let split_plan = agent_broker(&other_dir.join("guest.sock"), &client, None).unwrap();
+        assert_eq!(split_plan.rules.len(), no_pid.rules.len() + 1);
+        assert!(split_plan.rules.contains(&Rule::allow(Access::Stat, Place::Exactly(real_other))));
+        assert!(split_plan.rules.contains(&Rule::allow(Access::Stat, Place::Exactly(real_dir))));
+
         assert!(agent_broker(Path::new("rel/guest.sock"), &client, None).is_err());
         assert!(agent_broker(&guest, Path::new("rel/client.sock"), None).is_err());
         assert!(agent_broker(&guest, &client, Some(Path::new("rel/vmm.pid"))).is_err());

@@ -8,18 +8,22 @@
 # It checks that
 #   - Contents/Helpers has guesthouse-vmm, guesthouse-bus-helper, guesthouse-fsd,
 #     guesthouse-pvg-host with libkosm_host.dylib beside it, rmhost, guesthouse-screen,
-#     guesthouse-vdec and guesthouse-share (and no qemu-system-aarch64), and
-#     Contents/Resources/firmware has the EDK2 firmware and
+#     guesthouse-vdec, guesthouse-share, guesthouse-vm and guesthouse-frame-snap (and no
+#     qemu-system-aarch64), and Contents/Resources/firmware has the EDK2 firmware and
 #     kosmfb.rom;
 #   - codesign --verify --deep --strict passes, every Mach-O file has the hardened runtime and all have
 #     the identity the app has (the Team ID, or ad hoc together), so library validation lets helpers
 #     load their bundled libraries;
 #   - guesthouse-vmm has the hypervisor entitlement and nothing else, carries identifier
 #     com.ruxn.guesthouse.vmm, guesthouse-bus-helper carries identifier
-#     com.ruxn.guesthouse.bus-helper with hardened runtime and zero entitlements, and the graphics
-#     process, guesthouse-fsd, rmhost, guesthouse-vdec and guesthouse-share have no entitlements;
-#   - guesthouse-vmm prints its version, and the graphics process says --frames and carries its own
-#     identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
+#     com.ruxn.guesthouse.bus-helper with hardened runtime and zero entitlements, guesthouse-vm
+#     carries identifier com.ruxn.guesthouse.vm with zero entitlements, guesthouse-fsd carries
+#     identifier com.ruxn.guesthouse.fsd with zero entitlements, and the graphics process, rmhost,
+#     guesthouse-vdec, guesthouse-share and guesthouse-frame-snap have no entitlements;
+#   - guesthouse-vmm prints its version and exposes --virtio-serial-session-port,
+#     guesthouse-bus-helper exposes agent-broker, guesthouse-vm prints its usage on --help, and the
+#     graphics process says --frames and carries its own identity (mac/pvg-host/Info.plist), by which
+#     Metal keeps its cache;
 #   - guesthouse-vdec is the decoder that confines itself (mac/vdec), not the plain one vdec/build.sh
 #     makes: it says the plain one's usage line, and, given a socket that listens, connects to it from
 #     inside its sandbox even with GUESTHOUSE_JAIL=off. Nothing is decoded;
@@ -65,11 +69,11 @@ if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
     check "Osmose matches the Windows build" cmp "$GUESTHOUSE_WINDOWS_APP_HELPER" "$osmose"
 fi
 
-for program in guesthouse-vmm guesthouse-bus-helper guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
+for program in guesthouse-vmm guesthouse-bus-helper guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share guesthouse-vm guesthouse-frame-snap; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"
 done
 check "qemu-system-aarch64 is not bundled in Contents/Helpers" test ! -e "$helpers/qemu-system-aarch64"
-for program in guesthouse-vmm guesthouse-bus-helper guesthouse-fsd guesthouse-vdec guesthouse-share; do
+for program in guesthouse-vmm guesthouse-bus-helper guesthouse-fsd guesthouse-vdec guesthouse-share guesthouse-vm guesthouse-frame-snap; do
     check "$program is an arm64 Mach-O" sh -c 'file -b "$1" | grep -q "Mach-O.*arm64"' sh "$helpers/$program"
 done
 # The graphics process loads Kosmodrom from beside itself and serves no machine without it.
@@ -159,7 +163,7 @@ if [ -z "$(entitlements_of "$helpers/rmhost" | grep -o '<key>[^<]*</key>' || tru
 else
     echo "FAIL: rmhost has entitlements"; failed=1
 fi
-for program in guesthouse-fsd guesthouse-vdec guesthouse-share; do
+for program in guesthouse-fsd guesthouse-vdec guesthouse-share guesthouse-vm guesthouse-frame-snap; do
     if [ ! -e "$helpers/$program" ]; then
         echo "FAIL: $program is not there to look at its entitlements"; failed=1
     elif [ -z "$(entitlements_of "$helpers/$program" | grep -o '<key>[^<]*</key>' || true)" ]; then
@@ -168,6 +172,10 @@ for program in guesthouse-fsd guesthouse-vdec guesthouse-share; do
         echo "FAIL: $program has entitlements"; failed=1
     fi
 done
+check "guesthouse-fsd has its own identity" \
+    sh -c 'codesign -dv "$1" 2>&1 | grep -Fqx "Identifier=com.ruxn.guesthouse.fsd"' sh "$helpers/guesthouse-fsd"
+check "guesthouse-vm has its own identity" \
+    sh -c 'codesign -dv "$1" 2>&1 | grep -Fqx "Identifier=com.ruxn.guesthouse.vm"' sh "$helpers/guesthouse-vm"
 screen_ent=$(entitlements_of "$helpers/guesthouse-screen")
 case "$screen_ent" in
     *'<key>com.apple.security.device.audio-input</key><true/>'*) ;;
@@ -183,12 +191,15 @@ check "the app describes microphone access" plutil -extract NSMicrophoneUsageDes
 check "the screen viewer describes microphone access" sh -c 'launchctl plist __TEXT,__info_plist "$1" | grep -q NSMicrophoneUsageDescription' sh "$helpers/guesthouse-screen"
 check "the app describes camera access" plutil -extract NSCameraUsageDescription raw -o /dev/null "$app/Contents/Info.plist"
 check "the screen viewer describes camera access" sh -c 'launchctl plist __TEXT,__info_plist "$1" | grep -q NSCameraUsageDescription' sh "$helpers/guesthouse-screen"
-[ "$(echo "$screen_ent" | grep -o '<key>[^<]*</key>' | wc -l)" -eq 2 ] || {
+[ "$(printf '%s\n' "$screen_ent" | grep -o '<key>[^<]*</key>' | wc -l | tr -d ' ')" -eq 2 ] || {
     echo "FAIL: guesthouse-screen has unexpected entitlements"; failed=1;
 }
 check "guesthouse-screen has its own identity" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.screen$"' sh "$helpers/guesthouse-screen"
 
-check "guesthouse-vmm says its version" sh -c '"$1" --version | grep -q "^guesthouse-vmm "' sh "$vmm"
+check "guesthouse-vmm says its version" sh -c 'out=$("$1" --version) && printf "%s\n" "$out" | grep -q "^guesthouse-vmm "' sh "$vmm"
+check "guesthouse-vmm exposes --virtio-serial-session-port" sh -c 'out=$("$1" --help 2>&1) && printf "%s\n" "$out" | grep -q -- "--virtio-serial-session-port"' sh "$vmm"
+check "guesthouse-bus-helper exposes agent-broker" sh -c 'out=$("$1" --help 2>&1) && printf "%s\n" "$out" | grep -q "agent-broker"' sh "$bus_helper"
+check "guesthouse-vm prints its usage on --help" sh -c 'out=$("$1" --help 2>&1) && printf "%s\n" "$out" | grep -q "^usage: guesthouse-vm "' sh "$helpers/guesthouse-vm"
 check "the graphics process says --frames" sh -c '"$1" 2>&1 | grep -q -- --frames' sh "$helpers/guesthouse-pvg-host"
 check "the graphics process has its own identity (Info.plist in the program)" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.pvg-host$"' sh "$helpers/guesthouse-pvg-host"
 check "guesthouse-vdec says the decoder's usage line, byte for byte" sh -c '
@@ -254,21 +265,24 @@ if [ -e "$helpers/swtpm" ]; then
             fi
             ;;
     esac
-    check "swtpm prints its version" sh -c '"$1" --version | grep -qi "TPM emulator"' sh "$helpers/swtpm"
+    check "swtpm prints its version" sh -c 'out=$("$1" --version) && printf "%s\n" "$out" | grep -qi "TPM emulator"' sh "$helpers/swtpm"
     check "swtpm bundled dylibs resolve inside Contents/Frameworks" sh -c '
         app_fw="$2"
         missing=0
-        for ref in $(otool -L "$1" | tail -n +2 | awk "{print \$1}"); do
+        otool -L "$1" | tail -n +2 | awk "{print \$1}" | while IFS= read -r ref; do
             case "$ref" in
                 @rpath/*)
                     lib="${ref#@rpath/}"
-                    [ -f "$app_fw/$lib" ] || { echo "missing $app_fw/$lib" >&2; missing=1; }
+                    if [ ! -f "$app_fw/$lib" ]; then
+                        echo "missing $app_fw/$lib" >&2
+                        exit 1
+                    fi
                     ;;
             esac
-        done
+        done || missing=1
         exit "$missing"
     ' sh "$helpers/swtpm" "$app/Contents/Frameworks"
-    check "guesthouse-bus-helper exposes swtpm-jail" sh -c '"$1" --help 2>&1 | grep -q "swtpm-jail"' sh "$helpers/guesthouse-bus-helper"
+    check "guesthouse-bus-helper exposes swtpm-jail" sh -c 'out=$("$1" --help 2>&1) && printf "%s\n" "$out" | grep -q "swtpm-jail"' sh "$helpers/guesthouse-bus-helper"
 fi
 if [ -e "$helpers/ruxn-mcp" ]; then
     if [ -z "$(entitlements_of "$helpers/ruxn-mcp" | grep -o '<key>[^<]*</key>' || true)" ]; then
@@ -276,7 +290,7 @@ if [ -e "$helpers/ruxn-mcp" ]; then
     else
         echo "FAIL: ruxn-mcp has entitlements"; failed=1
     fi
-    check "ruxn-mcp says its version" sh -c '"$1" --version | grep -q "^ruxn-mcp "' sh "$helpers/ruxn-mcp"
+    check "ruxn-mcp says its version" sh -c 'out=$("$1" --version) && printf "%s\n" "$out" | grep -q "^ruxn-mcp "' sh "$helpers/ruxn-mcp"
 fi
 
 if [ "$lookup" = yes ]; then
