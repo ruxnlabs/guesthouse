@@ -2489,6 +2489,7 @@ dependencies = [
 name = "guesthouse-bus-host"
 version = "0.26.0"
 dependencies = [
+ "guesthouse-agent-broker",
  "guesthouse-bus-proto",
  "guesthouse-jail",
  "libc",
@@ -2758,6 +2759,7 @@ dependencies = [
  "guesthouse-carry-core",
  "guesthouse-catalog-core",
  "guesthouse-clipboard-core",
+ "guesthouse-guest-exec",
  "guesthouse-guest-names-core",
  "guesthouse-helper-mac",
  "guesthouse-idle-core",
