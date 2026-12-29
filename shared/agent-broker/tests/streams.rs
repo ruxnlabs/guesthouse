@@ -4,15 +4,17 @@
 
 mod support;
 
+use guesthouse_agent_broker::BrokerConfig;
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, ExecResult, Frame, FrameType, MAX_PAYLOAD, OpenRequest, STREAM_CONTROL, write_frame,
+    CLIENT_STREAM_ID, ExecError, ExecResult, FailureReason, Frame, FrameType, MAX_PAYLOAD, OpenRequest,
+    STREAM_CONTROL, write_frame,
 };
 use std::io::ErrorKind;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use support::{End, PATIENCE, QUIET, WINDOW, cp_in, exec, start};
+use support::{End, PATIENCE, QUIET, WINDOW, cp_in, exec, start, start_with, temp_socket};
 
 /// Sends DATA until nobody takes any for a while, and says how many bytes went out.
 fn send_until_stuck(client: &mut End, most: usize) -> usize {
@@ -360,4 +362,98 @@ fn what_a_guest_said_before_it_left_is_heard() {
         assert_eq!(client.result()["exit_code"], 0);
         broker.shutdown();
     }
+}
+
+#[test]
+fn a_cancelled_stream_forwards_the_guests_result_and_drops_trailing_output() {
+    let (broker, mut guest) = start("cancel-result");
+    let mut client = End::asking(&broker, &exec());
+    let command = guest.next_open();
+    client.write(&Frame::cancel(CLIENT_STREAM_ID));
+    let cancel = guest.next();
+    assert_eq!((cancel.frame_type, cancel.stream_id), (FrameType::Cancel, command));
+    guest.send(FrameType::Stdout, command, b"after-cancel");
+    guest.send(FrameType::Stderr, command, b"after-cancel-err");
+    let cancelled = ExecResult {
+        reason: Some(FailureReason::Cancelled),
+        message: Some("stopped".into()),
+        duration_ms: 7,
+        ..ExecResult::failed(ExecError::StartFailed, 7)
+    };
+    guest.write(&Frame::json(FrameType::Result, command, &cancelled).unwrap());
+    let result = client.result();
+    assert_eq!(result["reason"], "cancelled");
+    assert_eq!(result["message"], "stopped");
+    assert_eq!(result["duration_ms"], 7);
+    assert!(client.is_over());
+    broker.shutdown();
+}
+
+#[test]
+fn a_cancel_behind_queued_data_still_forwards_the_guests_result() {
+    let (broker, mut guest) = start("cancel-data-result");
+    let mut client = End::asking(&broker, &cp_in());
+    let copy = guest.next_open();
+    let sending = send_all(&client, file(9));
+    assert_eq!(guest.until_quiet().len(), WINDOW / MAX_PAYLOAD);
+    sending.join().unwrap();
+    client.write(&Frame::cancel(CLIENT_STREAM_ID));
+    let cancel = guest.next();
+    assert_eq!((cancel.frame_type, cancel.stream_id), (FrameType::Cancel, copy));
+    guest.send(
+        FrameType::Result,
+        copy,
+        br#"{"bytes":0,"error":"cancelled","message":"The copy was cancelled."}"#,
+    );
+    let result = client.result();
+    assert_eq!(result["error"], "cancelled");
+    assert_eq!(result["message"], "The copy was cancelled.");
+    assert!(client.is_over());
+    broker.shutdown();
+}
+
+#[test]
+fn a_cancelled_stream_whose_open_never_left_reports_nothing_started() {
+    let (broker, mut guest) = start("cancel-before-open");
+    // Fill the guest socket so the next OPEN remains queued inside the broker.
+    let mut copy = End::asking(&broker, &cp_in());
+    let stream = guest.next_open();
+    guest.write(&Frame::credit(stream, 64 * 1024 * 1024));
+    send_until_stuck(&mut copy, 64 * 1024 * 1024);
+    let mut waiting = End::asking(&broker, &exec());
+    thread::sleep(QUIET);
+    waiting.write(&Frame::cancel(CLIENT_STREAM_ID));
+    let result = waiting.result();
+    assert_eq!(result["error"], "start_failed");
+    assert_eq!(result["reason"], "cancelled");
+    assert_eq!(result["message"], "Nothing was started.");
+    assert!(waiting.is_over());
+    drop(guest);
+    broker.shutdown();
+}
+
+#[test]
+fn a_cancelled_stream_does_not_hang_on_silent_guest_or_second_cancel() {
+    let config = BrokerConfig { cancel_wait: QUIET, ..BrokerConfig::new(temp_socket("cancel-silent")) };
+    let (broker, mut guest) = start_with(config);
+    let mut client = End::asking(&broker, &exec());
+    let command = guest.next_open();
+    client.write(&Frame::cancel(CLIENT_STREAM_ID));
+    assert_eq!(guest.next(), Frame::cancel(command));
+    client.write(&Frame::cancel(CLIENT_STREAM_ID));
+    assert!(client.is_over());
+    assert_eq!(guest.until_quiet(), []);
+    broker.shutdown();
+}
+
+#[test]
+fn a_cancelled_stream_closes_without_connection_lost_when_guest_dies() {
+    let (broker, mut guest) = start("cancel-guest-lost");
+    let mut client = End::asking(&broker, &exec());
+    let command = guest.next_open();
+    client.write(&Frame::cancel(CLIENT_STREAM_ID));
+    assert_eq!(guest.next(), Frame::cancel(command));
+    drop(guest);
+    assert!(client.is_over());
+    broker.shutdown();
 }

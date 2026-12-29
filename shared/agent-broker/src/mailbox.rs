@@ -1,6 +1,7 @@
 use guesthouse_agent_proto::{Frame, FrameType, HEADER_LEN, MAX_PAYLOAD, write_frame};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 /// No piece is longer, which is a frame of the biggest size.
 const MOST_IN_PIECE: usize = HEADER_LEN + MAX_PAYLOAD;
@@ -28,6 +29,8 @@ struct ClientMailbox {
 pub(crate) struct ClientSink {
     mailbox: Mutex<ClientMailbox>,
     wake: Condvar,
+    /// By when the client has to have read all of it. Without it, it may take its time.
+    read_by: OnceLock<Instant>,
 }
 
 impl ClientSink {
@@ -68,6 +71,19 @@ impl ClientSink {
         let mut guard = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         self.wake.notify_one();
+    }
+
+    /// Gives the client until then to read what is left and what still comes.
+    pub(crate) fn has_to_be_read_by(&self, until: Instant) {
+        let _ = self.read_by.set(until);
+    }
+
+    pub(crate) fn is_overdue(&self) -> bool {
+        self.read_by.get().is_some_and(|until| Instant::now() >= *until)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     pub(crate) fn pop_wait(&self) -> Option<Piece> {

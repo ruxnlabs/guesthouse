@@ -5,7 +5,7 @@
 //! streams 64 KiB `DATA` chunks directly on `cp_in` without waiting for client `CREDIT` frames.
 
 use crate::guest_exec::connect::GuestStream;
-use crate::guest_exec::copy::{CP_PUT_CANCEL_WAIT, CpOptions, SOURCE_WAIT_CAP};
+use crate::guest_exec::copy::{CpOptions, SOURCE_WAIT_CAP};
 use crate::guest_exec::copy_fs::{
     CpSink, PUT_UNCONFIRMED_CLEANUP_WARNING, cp_cancelled_before_start, cp_failed, cp_finish_ending,
     cp_unconfirmed_end_message,
@@ -26,6 +26,11 @@ const LOOK_FOR_BROKER: Duration = Duration::from_millis(1);
 
 /// How often it is looked whether the guest runs, in the time that it has to take something.
 const LOOKS_AT_GUEST: u32 = 5;
+
+/// Wait budget after `CANCEL` on v2 `CpPut`. Stays above the guest agents' `HEARD_AFTER_CANCEL` (4 s) and
+/// below the broker's default `cancel_wait` / `tombstone_ttl` (5 s) so a silent guest reports that it did not
+/// confirm rather than looking like a lost connection.
+pub(crate) const V2_CP_PUT_CANCEL_WAIT: Duration = Duration::from_millis(4500);
 
 /// A time in which the guest takes nothing of what waits for it. Only what it could have used counts, so a pause of
 /// its VM, or of this program, is none of it.
@@ -131,7 +136,7 @@ impl<'a> V2CpClient<'a> {
 
     fn cancel_wait(&self) -> Duration {
         if self.is_put {
-            self.options.put_cancel_wait.unwrap_or(CP_PUT_CANCEL_WAIT)
+            self.options.put_cancel_wait.unwrap_or(V2_CP_PUT_CANCEL_WAIT)
         } else {
             self.options.timing.after_cancel
         }

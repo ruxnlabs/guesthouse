@@ -69,10 +69,14 @@ pub use agent_sock::AgentSockConnector;
 pub use client::{ExecOptions, Output, Timing, run_exec};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 pub use copy::{CpOptions, run_cp_get, run_cp_put};
+#[cfg(test)]
+pub(crate) use copy_fs::PUT_UNCONFIRMED_CLEANUP_WARNING;
 pub(crate) use copy_fs::{AnchoredDir, OpenedLocalSource, RESOLVE_CONFINED, walk};
 pub use live::LiveWriter;
 pub use ssh::{SshExecConnector, SshStream};
 pub use tcp::{TcpExecConnector, TcpGuestStream};
+#[cfg(test)]
+pub(crate) use v2_copy::V2_CP_PUT_CANCEL_WAIT;
 
 /// For what was asked of a machine that has ended since, or of a run of it. Whatever runs under its name or at its
 /// place now is not to hear of it.

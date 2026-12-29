@@ -48,6 +48,45 @@ fn a_client_too_many_hears_that_and_a_place_is_free_once_one_leaves() {
     broker.shutdown();
 }
 
+/// As one whose process stands still. The guest has confirmed the end, so nothing is waited for but the client.
+#[test]
+fn a_client_that_cancels_and_reads_nothing_gives_its_place_back() {
+    let socket = temp_socket("cancel-unread");
+    let config = BrokerConfig { most_clients: 1, cancel_wait: QUIET, ..BrokerConfig::new(socket) };
+    let (broker, mut guest) = start_with(config);
+    let mut stuck = End::asking(&broker, &exec());
+    let command = guest.next_open();
+    // Until no credit comes back for it, as the client's socket is full.
+    let block = vec![b'x'; MAX_PAYLOAD / 2];
+    let mut window = WINDOW;
+    loop {
+        while window >= block.len() {
+            guest.send(FrameType::Stdout, command, &block);
+            window -= block.len();
+        }
+        let credit: usize =
+            guest.frames_until_quiet().iter().map(|frame| frame.credit_bytes().unwrap() as usize).sum();
+        if credit == 0 {
+            break;
+        }
+        window += credit;
+    }
+    stuck.write(&Frame::cancel(CLIENT_STREAM_ID));
+    assert_eq!(guest.next(), Frame::cancel(command));
+    guest.finish(command);
+    let until = Instant::now() + PATIENCE;
+    loop {
+        let mut next = End::asking(&broker, &exec());
+        // Whoever has no place hears so at once.
+        if next.until_quiet().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < until, "it keeps its place");
+    }
+    drop(stuck);
+    broker.shutdown();
+}
+
 #[test]
 fn the_one_stream_there_is_can_be_had_again_as_soon_as_its_result_is_here() {
     let config = BrokerConfig { max_streams: 1, ..BrokerConfig::new(temp_socket("one-stream")) };

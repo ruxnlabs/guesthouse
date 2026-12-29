@@ -6,9 +6,8 @@
 //!
 //! - The client sends `OPEN` (encoded via [`encode_open_v2`]) immediately on stream `1`.
 //! - Any incoming `CREDIT` frame is ignored cleanly.
-//! - On `CANCEL`, the broker closes its client sink immediately without forwarding the guest's
-//!   `RESULT`; socket EOF after sending `CANCEL` reports the pending cancellation/timeout outcome
-//!   rather than `ConnectionLost`.
+//! - On `CANCEL`, the broker forwards the guest's `RESULT` within its fixed cancel wait; socket EOF
+//!   after sending `CANCEL` means the connection was lost or the wait expired before confirmation.
 //!
 //! Single-file copy (`cp_in` and `cp_out`) over v2 lives in [`super::v2_copy`].
 
