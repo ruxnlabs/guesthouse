@@ -17,5 +17,8 @@ serde_json = "1"
 # that without reading it, and for closing a listener that others still use.
 rustix = { version = "1", features = ["event", "net"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

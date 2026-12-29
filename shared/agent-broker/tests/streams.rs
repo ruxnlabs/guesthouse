@@ -173,7 +173,11 @@ fn nothing_of_a_client_goes_to_the_guest_after_its_result() {
     guest.finish(copy);
     assert_eq!(client.result()["exit_code"], 0);
     // It has nothing more to say to this client, so there is no use in going on.
-    client.0.set_write_timeout(Some(PATIENCE)).unwrap();
+    if let Err(err) = client.0.set_write_timeout(Some(PATIENCE))
+        && !(cfg!(target_os = "macos") && err.kind() == ErrorKind::InvalidInput)
+    {
+        panic!("set_write_timeout: {err}");
+    }
     let data = Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![7; MAX_PAYLOAD]);
     let refused = (0..64).any(|_| write_frame(&mut client.0, &data).is_err());
     assert_eq!(guest.until_quiet(), [], "the guest gets more of a stream that is over");

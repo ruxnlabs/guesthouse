@@ -108,6 +108,28 @@ pub struct End(pub UnixStream);
 
 impl End {
     pub fn new(stream: UnixStream) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let size: libc::c_int = 256 * 1024;
+            // Match the broker's socket buffer size; Darwin defaults Unix sockets to 8 KiB.
+            unsafe {
+                let _ = libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.set_write_timeout(Some(PATIENCE)).unwrap();
         Self(stream)
@@ -164,9 +186,19 @@ impl End {
     }
 
     pub fn frames_until_quiet(&mut self) -> Vec<Frame> {
-        self.0.set_read_timeout(Some(QUIET)).unwrap();
+        let timed = match self.0.set_read_timeout(Some(QUIET)) {
+            Ok(()) => true,
+            // On macOS, `setsockopt(SO_RCVTIMEO)` returns EINVAL after the peer has closed.
+            Err(err) if cfg!(target_os = "macos") && err.kind() == ErrorKind::InvalidInput => false,
+            Err(err) => panic!("set_read_timeout(QUIET): {err}"),
+        };
         let frames = std::iter::from_fn(|| read_frame(&mut self.0).ok()).collect();
-        self.0.set_read_timeout(Some(PATIENCE)).unwrap();
+        if timed
+            && let Err(err) = self.0.set_read_timeout(Some(PATIENCE))
+            && !(cfg!(target_os = "macos") && err.kind() == ErrorKind::InvalidInput)
+        {
+            panic!("set_read_timeout(PATIENCE): {err}");
+        }
         frames
     }
 

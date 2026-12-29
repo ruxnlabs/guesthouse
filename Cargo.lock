@@ -2287,6 +2287,7 @@ version = "0.26.0"
 dependencies = [
  "guesthouse-agent-proto",
  "guesthouse-guest-exec",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

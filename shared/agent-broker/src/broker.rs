@@ -54,6 +54,74 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// it has. That much may be too much each time that the VM is paused, and its agent stops a second earlier.
 const SILENCE_THAT_COUNTS: u32 = 20;
 const OWNER_ONLY_SOCKET_MODE: u32 = 0o600;
+#[cfg(target_os = "macos")]
+const MACOS_UNIX_SOCKET_BUF: libc::c_int = 256 * 1024;
+
+#[cfg(target_os = "macos")]
+fn set_nosigpipe(stream: &UnixStream) {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: `stream` owns a valid Unix socket descriptor and `on` is a valid `c_int`.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Raises Darwin's 8 KiB default Unix-socket buffer so full 64 KiB v2 frames fit in flight and
+/// one-frame read-ahead can unblock `CANCEL` when a guest stops granting credit.
+#[cfg(target_os = "macos")]
+fn tune_socket_buffers(stream: &UnixStream) {
+    use std::os::fd::AsRawFd;
+    let size = MACOS_UNIX_SOCKET_BUF;
+    // SAFETY: `stream` owns a valid Unix socket descriptor and `size` is a valid `c_int`.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_is_same_euid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `stream` owns a valid Unix socket descriptor and `uid`/`gid` are valid out-params.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) } != 0 {
+        return false;
+    }
+    // SAFETY: `geteuid` takes no pointers and cannot fail.
+    uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_nosigpipe(_stream: &UnixStream) {}
+
+#[cfg(not(target_os = "macos"))]
+fn tune_socket_buffers(_stream: &UnixStream) {}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_is_same_euid(_stream: &UnixStream) -> bool {
+    true
+}
+
 /// What the broker knows of. A session has those of them that its guest names too.
 const FEATURES: &[&str] = &[
     "exec",
@@ -174,6 +242,9 @@ impl BrokerState {
 }
 
 pub(crate) struct Shared {
+    #[cfg(target_os = "macos")]
+    listener: Mutex<Option<UnixListener>>,
+    #[cfg(not(target_os = "macos"))]
     listener: UnixListener,
     state: Mutex<BrokerState>,
     upstream: Mutex<Upstream>,
@@ -425,6 +496,15 @@ impl Shared {
         self.alive.store(false, Ordering::SeqCst);
         // Before anybody hears of the end: whoever asks again right then is turned away at the door, and not left
         // to wonder what became of its command.
+        #[cfg(target_os = "macos")]
+        if let Some(listener) = self.listener.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Drain connections already queued before closing so macOS returns ECONNREFUSED on new connects.
+            while let Ok((mut stream, _)) = listener.accept() {
+                refuse(&mut stream, &ExecResult::failed(ExecError::AgentUnreachable, 0));
+            }
+            drop(listener);
+        }
+        #[cfg(not(target_os = "macos"))]
         let _ = rustix::net::shutdown(&self.listener, rustix::net::Shutdown::Both);
         self.over.get_or_init(Instant::now);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,6 +600,8 @@ impl Broker {
         guest_conn: UnixStream,
         stop: &AtomicBool,
     ) -> io::Result<BrokerHandle> {
+        set_nosigpipe(&guest_conn);
+        tune_socket_buffers(&guest_conn);
         let (from_guest, mut writer) = (guest_conn.try_clone()?, guest_conn.try_clone()?);
         let until = Cell::new(Instant::now() + config.hello_wait);
         let is_wanted = || Instant::now() < until.get() && !stop.load(Ordering::SeqCst);
@@ -581,6 +663,9 @@ impl Broker {
         let socket_file = file_at(&config.socket_path)?;
 
         let shared = Arc::new(Shared {
+            #[cfg(target_os = "macos")]
+            listener: Mutex::new(Some(listener)),
+            #[cfg(not(target_os = "macos"))]
             listener,
             state: Mutex::new(BrokerState {
                 next_key: 1,
@@ -840,8 +925,23 @@ fn guest_read_loop(shared: Arc<Shared>, mut next_frame: NextFrame) {
 
 fn accept_loop(shared: Arc<Shared>) {
     while !shared.is_stopping() {
-        match shared.listener.accept() {
-            Ok((stream, _)) => handle_client(&shared, stream),
+        #[cfg(target_os = "macos")]
+        let accepted = {
+            let guard = shared.listener.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(listener) = guard.as_ref() else { break };
+            listener.accept()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let accepted = shared.listener.accept();
+        match accepted {
+            Ok((stream, _)) => {
+                set_nosigpipe(&stream);
+                tune_socket_buffers(&stream);
+                if !peer_is_same_euid(&stream) {
+                    continue;
+                }
+                handle_client(&shared, stream);
+            }
             Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL_INTERVAL),
             Err(_) => {
                 if !shared.is_stopping() {
@@ -852,6 +952,7 @@ fn accept_loop(shared: Arc<Shared>) {
         }
     }
     // These knocked before the door was shut, and nothing of theirs was read.
+    #[cfg(not(target_os = "macos"))]
     while let Ok((mut stream, _)) = shared.listener.accept() {
         refuse(&mut stream, &ExecResult::failed(ExecError::AgentUnreachable, 0));
     }
