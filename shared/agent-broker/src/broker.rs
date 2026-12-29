@@ -15,7 +15,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -519,9 +519,21 @@ impl Broker {
         guest_writer: Box<dyn Write + Send>,
         guest_shutdown: Option<Box<dyn FnOnce() + Send>>,
     ) -> io::Result<BrokerHandle> {
-        match fs::remove_file(&config.socket_path) {
-            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-            _ => {}
+        match fs::symlink_metadata(&config.socket_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("refusing to replace non-socket path {}", config.socket_path.display()),
+                    ));
+                }
+                match fs::remove_file(&config.socket_path) {
+                    Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+                    _ => {}
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         if let Some(parent) = config.socket_path.parent()
             && !parent.as_os_str().is_empty()

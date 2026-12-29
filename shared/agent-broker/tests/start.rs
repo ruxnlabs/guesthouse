@@ -205,3 +205,68 @@ fn a_client_never_hears_the_number() {
     assert!(!String::from_utf8(answer.payload).unwrap().contains("session"));
     broker.shutdown();
 }
+
+#[test]
+fn a_broker_never_replaces_a_symlink_or_regular_file_at_socket_path() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let dir = temp_socket("socket-type").parent().unwrap().join(format!(
+        "socket-type-check-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let start_at = |path: &std::path::Path| {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let config = BrokerConfig { frame_wait: QUIET, ..BrokerConfig::new(path) };
+        let starting = thread::spawn(move || Broker::start_unix(config, host));
+        let mut guest = End::new(guest);
+        let session = next_hello(&mut guest.0);
+        guest.write(&hello_of(&NEW_FEATURES, Some(session)));
+        (starting.join().unwrap(), guest)
+    };
+
+    // 1. Symlink pointing to a regular file: must refuse with AlreadyExists and leave both intact.
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, b"keep-me").unwrap();
+    let sym_to_file = dir.join("sym-file.sock");
+    symlink(&victim, &sym_to_file).unwrap();
+    let (res, _guest) = start_at(&sym_to_file);
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+    assert!(fs::symlink_metadata(&sym_to_file).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+
+    // 2. Symlink pointing to a real socket: still a symlink, must refuse and leave symlink intact.
+    let real_sock = dir.join("real.sock");
+    let _listener = UnixListener::bind(&real_sock).unwrap();
+    let sym_to_sock = dir.join("sym-sock.sock");
+    symlink(&real_sock, &sym_to_sock).unwrap();
+    let (res, _guest) = start_at(&sym_to_sock);
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+    assert!(fs::symlink_metadata(&sym_to_sock).unwrap().file_type().is_symlink());
+
+    // 3. Dangling symlink: must also refuse with AlreadyExists and leave the link intact.
+    let sym_dangling = dir.join("sym-dangling.sock");
+    symlink(dir.join("does-not-exist"), &sym_dangling).unwrap();
+    let (res, _guest) = start_at(&sym_dangling);
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+    assert!(fs::symlink_metadata(&sym_dangling).unwrap().file_type().is_symlink());
+
+    // 4. Regular file at socket_path: must refuse with AlreadyExists and keep its contents.
+    let regular = dir.join("regular.sock");
+    fs::write(&regular, b"do-not-delete").unwrap();
+    let (res, _guest) = start_at(&regular);
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&regular).unwrap(), b"do-not-delete");
+
+    // 5. Stale Unix socket at socket_path: removed and replaced normally.
+    let stale = dir.join("stale.sock");
+    drop(UnixListener::bind(&stale).unwrap());
+    let (res, _guest) = start_at(&stale);
+    let broker = res.expect("stale Unix socket should be replaced");
+    broker.shutdown();
+
+    let _ = fs::remove_dir_all(&dir);
+}
