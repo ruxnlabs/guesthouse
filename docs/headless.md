@@ -434,7 +434,7 @@ guesthouse-vm exec NAME --wait --desktop -- konsole
 - The wait doesn't count as the command's time: `--timeout` begins once the command is on its way. A try that is under way when the wait is over still goes on for a moment, as it may be the one that comes through.
 - With `--desktop` it goes on until the desktop session is there too. On Windows it always does, as each command runs in that session.
 - `--wait` starts no machine. One that is off, or is turned off once it ran, ends with `vm_not_running` at once, and a plain machine without the Linux GPU, which has no agent, with `agent_unreachable`.
-- Only what is sure not to have started is asked again: no agent, no session, or no VM yet. When the time is over, you get the last of these.
+- Only what is sure not to have started is asked again: no agent, no session, or no VM yet, or an agent that is `busy` with as many commands and copies as it takes at once, as when many waited for it. When the time is over, you get the last of these.
 - A restart of the guest is waited out from its first moment on, also while it signs its user out and shuts down. What already ran by then ends with `connection_lost` and isn't asked again. In a Windows guest with older Guesthouse Tools that is also what you may get for a command that was asked for while Windows shut down.
 - Ctrl+C ends the wait.
 

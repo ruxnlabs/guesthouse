@@ -1,6 +1,6 @@
 //! Commands for the desktop session, and waiting for a guest that isn't there yet.
 
-use super::connect::ConnectError;
+use super::connect::{ConnectError, is_worth_the_wait};
 use super::copy::{run_cp_get, run_cp_put};
 use super::copy_fs::{AnchoredDir, OpenedLocalSource};
 use super::copy_mcp::{CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_put_opened};
@@ -183,7 +183,7 @@ impl GuestConnector for Rising {
     }
 
     fn may_come(&self, error: ExecError) -> bool {
-        matches!(error, ExecError::AgentUnreachable | ExecError::NoDesktopSession | ExecError::VmNotRunning)
+        is_worth_the_wait(error) || error == ExecError::VmNotRunning
     }
 }
 
@@ -227,13 +227,9 @@ fn a_copy_waits_as_a_command_does() {
 /// Whatever may have run isn't asked for again, however long there would be time for that.
 #[test]
 fn only_what_was_not_started_is_asked_again() {
-    for error in [
-        ExecError::StartFailed,
-        ExecError::PermissionDenied,
-        ExecError::ConnectionLost,
-        ExecError::Timeout,
-        ExecError::Busy,
-    ] {
+    for error in
+        [ExecError::StartFailed, ExecError::PermissionDenied, ExecError::ConnectionLost, ExecError::Timeout]
+    {
         let rising = Rising::new([Try::Says(error)]);
         let result = run_kept(&rising, command("a", &[]), &waiting(Duration::from_secs(30)));
         assert_eq!((result.error(), rising.looks.get()), (Some(error), 1), "{result:?}");
@@ -295,6 +291,18 @@ fn a_try_that_is_under_way_when_the_wait_is_over_ends_soon_after() {
     assert!(message.contains("Nothing was started"), "{message}");
     let took = begun.elapsed();
     assert!((Duration::from_millis(300)..Duration::from_secs(8)).contains(&took), "{took:?}");
+}
+
+/// The next agent has as many places as the last one, and everybody who waited for it comes at once.
+#[test]
+fn whoever_waits_also_waits_for_a_place_in_the_guest() {
+    let busy = || Rising::new([Try::Says(ExecError::Busy), Try::Says(ExecError::Busy)]);
+    let rising = busy();
+    let result = run_kept(&rising, command("a", &[]), &waiting(Duration::from_secs(30)));
+    assert_eq!((result.exit_code(), result.error(), rising.looks.get()), (Some(0), None, 3), "{result:?}");
+    let rising = busy();
+    let result = run_kept(&rising, command("a", &[]), &quick());
+    assert_eq!((result.error(), rising.looks.get()), (Some(ExecError::Busy), 1), "{result:?}");
 }
 
 /// Without a wait there is only the one for the next agent, and a desktop that isn't there is said at once.

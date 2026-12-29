@@ -5,7 +5,9 @@
 //! that was asked for: to the one with its folder, and once its VM runs to no other run of it.
 
 use crate::context::Context;
-use crate::guest_exec::connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
+use crate::guest_exec::connect::{
+    ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode, is_worth_the_wait,
+};
 use crate::guest_exec::ended_since;
 use crate::machine::{Kind, Machine};
 use crate::process_stat::Seen;
@@ -97,10 +99,7 @@ impl GuestConnector for AwaitedConnector<'_> {
 
     /// With a start under way the VM may have come up since the try. Once it ran, its end is the end of the wait.
     fn may_come(&self, error: ExecError) -> bool {
-        let is_worth_it = matches!(
-            error,
-            ExecError::AgentUnreachable | ExecError::NoDesktopSession | ExecError::VmNotRunning
-        );
+        let is_worth_it = is_worth_the_wait(error) || error == ExecError::VmNotRunning;
         is_worth_it && self.can_have_agent() && matches!(self.state(), Some(State::Starting | State::Running))
     }
 }

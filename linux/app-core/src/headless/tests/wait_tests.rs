@@ -170,6 +170,24 @@ fn a_machine_that_starts_is_waited_for_until_its_agent_is_there() {
     starts.join().unwrap();
 }
 
+/// As after a restart, when all who waited for the agent come at once.
+#[test]
+fn a_guest_with_no_place_left_is_asked_again() {
+    let scratch = Scratch::new();
+    let (context, machine) = machine_of(&scratch, |machine| machine.linux_gpu = true);
+    mark_running(&context, &machine);
+    let listener = UnixListener::bind(context.run_folder(None).join(AGENT_SOCKET_NAME)).unwrap();
+    thread::spawn(move || {
+        let busy = ExecResultPayload { error: Some(ExecError::Busy), ..Default::default() };
+        let done = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+        for said in [busy, done] {
+            Guest::new(move |peer, _| peer.exited(said.clone())).talk(listener.accept().unwrap().0);
+        }
+    });
+    let (said, _) = exec(&context, &machine, LONG);
+    assert_eq!((&said["error"], &said["exit_code"]), (&Value::Null, &json!(0)), "{said}");
+}
+
 #[test]
 fn a_machine_that_is_turned_off_meanwhile_ends_the_wait() {
     let scratch = Scratch::new();

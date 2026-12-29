@@ -115,6 +115,12 @@ pub enum GuestPathStyle {
     Windows,
 }
 
+/// Whether what a running machine lacks by this `error` may be there in a while. All who wait for one agent ask it at
+/// the same moment, and it may not have a place for each.
+pub(crate) fn is_worth_the_wait(error: ExecError) -> bool {
+    matches!(error, ExecError::AgentUnreachable | ExecError::NoDesktopSession | ExecError::Busy)
+}
+
 /// Makes a connection to one machine's agent.
 pub trait GuestConnector {
     fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError>;
@@ -148,7 +154,7 @@ pub trait GuestConnector {
     /// Whether a try that ended with this `error`, and so with nothing started, may go better in a while, for
     /// whoever waits for that.
     fn may_come(&self, error: ExecError) -> bool {
-        matches!(error, ExecError::AgentUnreachable | ExecError::NoDesktopSession)
+        is_worth_the_wait(error)
     }
 
     /// Whether the guest's agent may be there again in a moment, `since` the first try. It is asked after a try
@@ -202,9 +208,9 @@ impl Patience {
 }
 
 /// Asks again for as long as `patience` says. Only an error that says that nothing was started and that another try
-/// may do better is no reason to stop: [`ExecError::AgentUnreachable`], and for whoever waits also a session or a
-/// machine that isn't there yet. All else that `ask` comes to is final. Each try is a whole one, on a connection of
-/// its own.
+/// may do better is no reason to stop: [`ExecError::AgentUnreachable`], and for whoever waits also a session, a
+/// machine or a place in the guest that isn't there yet. All else that `ask` comes to is final. Each try is a
+/// whole one, on a connection of its own.
 pub(crate) fn ask_until_there<R: Ended>(
     connector: &dyn GuestConnector,
     cancel: &AtomicBool,
