@@ -188,7 +188,13 @@ fn a_snapshot_another_machine_has_as_a_disk_is_not_deleted() {
     let link = scratch.path("link.raw");
     std::os::unix::fs::symlink(&kept, &link).unwrap();
     let extra_disks = vec![ExtraDisk::attached(link.display().to_string())];
-    let other = Machine { id: "other".into(), name: "Other".into(), extra_disks, ..machine.clone() };
+    let other = Machine {
+        id: "other".into(),
+        name: "Other".into(),
+        extra_disks,
+        read_from: crate::which_machine::ReadFrom::default(),
+        ..machine.clone()
+    };
     other.save(&context).unwrap();
     let refused = delete_snapshot(&mut task, &tag).unwrap_err().0;
     assert!(refused.contains("Other needs "), "{refused}");
