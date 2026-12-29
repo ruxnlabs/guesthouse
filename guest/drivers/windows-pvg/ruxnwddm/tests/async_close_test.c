@@ -363,6 +363,7 @@ int main(int argc, char **argv)
 {
 	int scene = argc > 1 ? atoi(argv[1]) : 0;
 	UMD_DEVICE *dev;
+	void *runtime;
 	double t;
 
 	log_out = getenv("SHOW_LOG") != NULL;
@@ -451,16 +452,18 @@ int main(int argc, char **argv)
 	case 11:
 		// Not to be cured here: the runtime's own callback is under way
 		// when the device has to go. No longer than 0.4.6 waited, and the
-		// driver's memory is not touched. The runtime's part is not freed
-		// in this scene, as 0.4.6 left it to luck as well.
+		// driver's memory is not touched. The runtime's part stays until
+		// its callback is over, as 0.4.6 left it to luck as well.
 		no_second_device = true;
 		gpu_open = true;
 		dev = open_device();
 		callback_ms = 40000;
 		present(dev);
 		keep_runtime = true;
+		runtime = dev->runtime.handle;
 		t = close_device(dev);
 		result("a callback of the runtime takes 40 s", t, 14, 1);
+		free(runtime);
 		break;
 	}
 	return failed != 0;
