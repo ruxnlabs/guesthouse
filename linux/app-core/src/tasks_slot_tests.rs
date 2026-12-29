@@ -8,8 +8,8 @@ use crate::processes::stand_in::fake_process;
 use crate::slots;
 use crate::start_checks::start_problems;
 use crate::tasks::{
-    NoSlot, TASK_PROGRAM, TaskRecord, free_slot, launch, no_slot_reason, no_slot_text, slot_taken_text,
-    write_task,
+    NoSlot, TASK_PROGRAM, TaskRecord, free_slot, launch, launch_if, no_slot_reason, no_slot_text, read_task,
+    slot_taken_text, write_task,
 };
 use crate::testing::{Scratch, scratch_context};
 use guesthouse_daemon::handover::Part;
@@ -411,6 +411,69 @@ fn headless_start_waits_for_existing_clean_up_without_qemu_but_refuses_live_stop
     let err = headless::run(&context, &args, &mut out).unwrap_err();
     assert_eq!(err.to_string(), "win is stopping.");
     assert_eq!(clock.sleeps(), 0);
+}
+
+#[test]
+fn a_launch_no_longer_wanted_while_its_slot_clears_starts_nothing() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let slot = slots::number(5);
+    context.slot = slot;
+    put_own_daemon(&context, 401, slot);
+
+    let daemon_dir = context.processes.join("401");
+    let wanted = Arc::new(AtomicBool::new(true));
+    let still = wanted.clone();
+    let clock = Arc::new(HookClock::new(move |tick| {
+        if tick == 2 {
+            wanted.store(false, Ordering::SeqCst);
+            let _ = fs::remove_dir_all(&daemon_dir);
+        }
+    }));
+    context.clock = clock.clone();
+
+    let still = || still.load(Ordering::SeqCst);
+    let error = launch_if(&context, "start", &machine("win"), &[], None, still).unwrap_err();
+    assert_eq!(error.0, "It was no longer wanted once it could start.");
+    assert_eq!(clock.sleeps(), 2);
+    assert_eq!(
+        read_task(&context, Some(slot)),
+        TaskRecord::default(),
+        "the slot was free, and nothing took it"
+    );
+}
+
+/// The old note is in a lower slot, which counted first before.
+#[test]
+fn headless_start_waits_for_a_clean_up_beside_an_old_note_in_another_slot() {
+    let scratch = Scratch::new();
+    let mut context = with_fake_task_program(&scratch);
+    let slot = slots::number(5);
+    context.slot = slot;
+    let mut vm = machine("win");
+    vm.kind = Kind::Plain;
+    fs::create_dir_all(vm.folder(&context)).unwrap();
+    vm.save(&context).unwrap();
+    write_task(
+        &context,
+        Some(slots::number(2)),
+        &TaskRecord { error: "It broke.".to_owned(), ..task_record("win", "start", 0) },
+    )
+    .unwrap();
+    fake_process(&context, 566, &["/usr/libexec/guesthouse/guesthouse-task", "clean_up", "win"], &[], "");
+    write_task(&context, Some(slot), &task_record("win", "clean_up", 566)).unwrap();
+
+    let clean_up_dir = context.processes.join("566");
+    let clock = Arc::new(HookClock::new(move |tick| {
+        if tick == 2 {
+            let _ = fs::remove_dir_all(&clean_up_dir);
+        }
+    }));
+    context.clock = clock.clone();
+    let args: Vec<String> = ["start", "win", "--no-wait"].into_iter().map(str::to_owned).collect();
+    headless::run(&context, &args, &mut Vec::new()).unwrap();
+    assert_eq!(clock.sleeps(), 2);
+    assert_eq!(read_task(&context, Some(slot)).action, "start", "in the slot that was named");
 }
 
 #[test]
