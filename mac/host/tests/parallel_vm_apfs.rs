@@ -531,6 +531,9 @@ fn a_command_gets_to_a_machine_without_a_network() {
                 cwd: None,
                 env: Vec::new(),
                 admin: false,
+                unprivileged: false,
+                desktop: false,
+                stdin: false,
                 timeout_ms: Some(10_000),
             };
             let kept = Output::Kept { limit: 1024 };
