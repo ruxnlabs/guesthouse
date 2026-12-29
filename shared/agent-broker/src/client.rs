@@ -11,6 +11,7 @@
 use crate::broker::{LOOK_FOR_CLIENT, Place, Shared};
 use crate::mailbox::ClientSink;
 use crate::patient::{Patient, write_all};
+use crate::scheduler::StreamKey;
 use guesthouse_agent_proto::{
     CLIENT_STREAM_ID, ExecError, ExecResult, Frame, FrameType, STREAM_CONTROL, read_frame, write_frame,
 };
@@ -44,26 +45,26 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, place: Place) {
         return;
     };
     let Ok(writer) = stream.try_clone() else { return refuse(&mut stream, &unreachable) };
-    let (guest_sid, sink) = match shared.open_stream(open) {
+    let (key, sink) = match shared.open_stream(open) {
         Ok(opened) => opened,
         Err(result) => return refuse(&mut stream, &result),
     };
     let (writer_shared, writer_sink) = (Arc::clone(shared), Arc::clone(&sink));
     let writing = thread::Builder::new().spawn(move || {
-        pass_to_client(&writer_shared, guest_sid, &writer_sink, writer);
+        pass_to_client(&writer_shared, key, &writer_sink, writer);
         // The connection is closed now, with which the other thread ends as well.
         drop(place);
     });
-    let end = if writing.is_ok() { pass_to_guest(shared, guest_sid, &stream) } else { ClientEnd::Dropped };
+    let end = if writing.is_ok() { pass_to_guest(shared, key, &stream) } else { ClientEnd::Dropped };
     if end == ClientEnd::Cancelled {
         // Also for a RESULT that is here already: one that doesn't read it would keep its place for ever.
         let until = Instant::now() + shared.cancel_wait;
         sink.has_to_be_read_by(until);
-        if shared.cancel_stream_waiting(guest_sid) {
-            wait_for_cancel_end(shared, guest_sid, &sink, &stream, until);
+        if let Some(number) = shared.cancel_stream_waiting(key) {
+            wait_for_cancel_end(shared, number, &sink, &stream, until);
         }
     } else {
-        shared.cancel_stream(guest_sid);
+        shared.cancel_stream(key);
     }
 }
 
@@ -76,9 +77,9 @@ enum ClientEnd {
     Dropped,
 }
 
-fn wait_for_cancel_end(
+pub(crate) fn wait_for_cancel_end(
     shared: &Shared,
-    guest_sid: u32,
+    number: u32,
     sink: &ClientSink,
     stream: &UnixStream,
     until: Instant,
@@ -86,7 +87,7 @@ fn wait_for_cancel_end(
     while !sink.is_closed() {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() || shared.is_stopping() || is_gone(stream) {
-            if shared.stop_waiting(guest_sid) {
+            if shared.stop_waiting(number) {
                 let _ = stream.shutdown(Shutdown::Both);
             }
             return;
@@ -96,6 +97,9 @@ fn wait_for_cancel_end(
             let _ = poll(&mut client, Some(&time));
         }
     }
+    // Without a RESULT its writer closed it, as the client is gone. All that still waits for that one goes too, and
+    // not only once the guest says something.
+    shared.stop_waiting(number);
 }
 
 /// `None` if the client has something else to say, takes too long or left, or the broker ends. It may say HELLO
@@ -121,21 +125,23 @@ pub(crate) fn refuse(stream: &mut UnixStream, result: &ExecResult) {
 /// Closes the connection once the stream is over and all of it is with the client. A client that would still
 /// send something finds that out by itself then, and nobody goes on reading what it has to say. One that doesn't
 /// read has no hold on any of this once the session is over, or its time to do so after a CANCEL.
-fn pass_to_client(shared: &Shared, guest_sid: u32, sink: &ClientSink, stream: UnixStream) {
+fn pass_to_client(shared: &Shared, key: StreamKey, sink: &ClientSink, stream: UnixStream) {
     while let Some(piece) = sink.pop_wait() {
         if write_all(&stream, &piece.bytes, || shared.may_read_on() && !sink.is_overdue()).is_err() {
-            shared.cancel_stream(guest_sid);
+            shared.cancel_stream(key);
+            // It may wait for the RESULT of a stream that was cancelled before.
+            sink.close();
             break;
         }
         if piece.credit > 0 {
-            shared.grant(guest_sid, piece.credit);
+            shared.grant(key, piece.credit);
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// Comes back when the stream is over, or its client left, asked for the end or broke the rules.
-fn pass_to_guest(shared: &Shared, guest_sid: u32, stream: &UnixStream) -> ClientEnd {
+fn pass_to_guest(shared: &Shared, key: StreamKey, stream: &UnixStream) -> ClientEnd {
     let mut early = None;
     let mut saw_cancel = false;
     while let Some(frame) = early.take().or_else(|| read_frame(&mut &*stream).ok()) {
@@ -152,9 +158,7 @@ fn pass_to_guest(shared: &Shared, guest_sid: u32, stream: &UnixStream) -> Client
             }
             matches!(waiting, Waiting::Cancel | Waiting::End) || is_gone(stream)
         };
-        if frame.frame_type == FrameType::Data
-            && !shared.enqueue_upstream(frame.with_stream_id(guest_sid), is_over)
-        {
+        if frame.frame_type == FrameType::Data && !shared.enqueue_upstream(key, frame, is_over) {
             return if saw_cancel { ClientEnd::Cancelled } else { ClientEnd::Dropped };
         }
     }

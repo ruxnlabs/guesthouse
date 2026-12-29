@@ -10,9 +10,11 @@
 //!   the numbers that hold for both. A second HELLO is the host starting over.
 //! - A stream starts with the window that was agreed on and not always with
 //!   [`INITIAL_CREDIT`](crate::credit::INITIAL_CREDIT).
-//! - A stream's number says nothing about its place among the others. The broker gives it to a client
-//!   that connects, so the clients' OPENs come in any order, and for one that left before its OPEN
-//!   there is only a CANCEL. A number may be used again once its stream is over.
+//! - A guest takes a stream's number in any order, a CANCEL for one that it never heard of, and a
+//!   number again once its stream is over. The broker of today makes use of none of that: it numbers
+//!   the streams from 1 on as their OPENs go out, and begins a new session before it gives a number
+//!   twice. An agent that ends says of the numbers after the highest one that came that nothing was
+//!   started for them.
 //! - A CREDIT may come long after its stream is over, however many others ended since: the broker holds
 //!   on to it for a client that is slow to read. So one for a stream that isn't open is dropped.
 //! - A RESULT doesn't say its kind. Whoever sent the OPEN knows it, and reads the RESULT with

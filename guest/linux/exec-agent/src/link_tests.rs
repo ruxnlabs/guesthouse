@@ -309,3 +309,30 @@ fn nothing_is_left_to_be_written_once_the_host_of_a_port_is_gone() {
     assert_eq!(link.close().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     assert!(link.is_idle());
 }
+
+/// Whatever is refused in an agent's last word is asked for again, so none of it may be a stream that is here.
+#[test]
+fn an_agent_that_ends_refuses_no_number_that_it_may_have() {
+    const ROOM: usize = 4096;
+    let last_word = |opened: &[u32]| {
+        let link = link_of(Protocol::V2);
+        for stream_id in opened {
+            assert!(open(&link, *stream_id).unwrap().is_some());
+        }
+        let words = link.parting_refusals(ROOM);
+        let mut left = &words[..];
+        let mut refused = Vec::new();
+        let mut decoder = guesthouse_guest_exec::v2::V2FrameDecoder::new();
+        while let Some(frame) = decoder.next_frame(&mut left).unwrap() {
+            assert_eq!(frame.kind, FrameType::Result);
+            refused.push(frame.stream_id);
+        }
+        refused
+    };
+    // In any order, as the protocol leaves that to the host.
+    assert_eq!(last_word(&[2, 1])[..2], [3, 4]);
+    // There is no number after the last one, and an older host begins at the first again.
+    assert_eq!(last_word(&[1, u32::MAX - 2]), [u32::MAX - 1, u32::MAX]);
+    assert!(last_word(&[1, u32::MAX]).is_empty());
+    assert!(last_word(&[u32::MAX, 1]).is_empty());
+}

@@ -138,7 +138,7 @@ struct State {
     writing: bool,
     /// The host ever began a session.
     was_connected: bool,
-    /// The number of the session's last OPEN, or 0 before the first.
+    /// The highest number of an OPEN in this session, or 0 before the first.
     last_open: u32,
     /// Nothing new is begun.
     refuses: bool,
@@ -318,7 +318,7 @@ impl Link {
         if let Some(stream_id) = cancelled {
             state.cancel_refused(stream_id);
         }
-        state.last_open = opened.unwrap_or(state.last_open);
+        state.last_open = state.last_open.max(opened.unwrap_or(0));
         match event {
             Event::Connected { answer } => {
                 state = self.end_work(state);
@@ -445,14 +445,16 @@ impl Link {
         let error = Some(ExecError::AgentUnreachable);
         let result = ResultPayload::Exec(ExecResultPayload { error, ..Default::default() });
         let mut refusals = Vec::new();
-        loop {
-            last = last.checked_add(1).unwrap_or(1);
-            let next = self.protocol.result_frame(last, &result);
+        // There is none after the last number. An older host begins at the first one again, whose stream may be here.
+        while let Some(stream_id) = last.checked_add(1) {
+            let next = self.protocol.result_frame(stream_id, &result);
             if refusals.len() + next.len() > room {
-                return refusals;
+                break;
             }
             refusals.extend(next);
+            last = stream_id;
         }
+        refusals
     }
 
     /// Ends the connection if nothing runs for the host and all that it is to hear is written. Whatever it

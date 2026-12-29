@@ -6,8 +6,8 @@ mod support;
 
 use guesthouse_agent_broker::BrokerConfig;
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, ExecError, ExecResult, FailureReason, Frame, FrameType, MAX_PAYLOAD, OpenRequest,
-    STREAM_CONTROL, write_frame,
+    CLIENT_STREAM_ID, DEFAULT_MAX_STREAMS, ExecError, ExecResult, FailureReason, Frame, FrameType,
+    MAX_PAYLOAD, OpenRequest, STREAM_CONTROL, write_frame,
 };
 use std::io::ErrorKind;
 use std::io::Write;
@@ -430,6 +430,72 @@ fn a_cancelled_stream_whose_open_never_left_reports_nothing_started() {
     assert!(waiting.is_over());
     drop(guest);
     broker.shutdown();
+}
+
+/// An agent that ends refuses the numbers after the last one that it knows, and has room for a few more than there may be
+/// streams. So none may be left out for a command that was cancelled before it went out.
+#[test]
+fn an_agent_that_ends_refuses_all_that_is_on_its_way_whatever_was_cancelled_before_it_went_out() {
+    const REFUSED: u32 = DEFAULT_MAX_STREAMS + 2;
+    let (broker, mut guest) = start("gaps");
+    let mut copy = End::asking(&broker, &cp_in());
+    let known = guest.next_open();
+    guest.write(&Frame::credit(known, 64 * 1024 * 1024));
+    send_until_stuck(&mut copy, 64 * 1024 * 1024);
+    for _ in 0..4 {
+        let mut hasty = End::asking(&broker, &exec());
+        hasty.write(&Frame::cancel(CLIENT_STREAM_ID));
+        assert_eq!(hasty.result()["message"], "Nothing was started.");
+    }
+    let mut waiting: Vec<_> = (1..DEFAULT_MAX_STREAMS).map(|_| End::asking(&broker, &exec())).collect();
+    let on_their_way: Vec<_> = waiting
+        .iter()
+        .map(|_| {
+            loop {
+                let frame = guest.next();
+                if frame.frame_type == FrameType::Open {
+                    break frame.stream_id;
+                }
+            }
+        })
+        .collect();
+    assert!(on_their_way.iter().copied().eq(known + 1..known + DEFAULT_MAX_STREAMS), "{on_their_way:?}");
+    let refused = ExecResult::failed(ExecError::AgentUnreachable, 0);
+    for stream in known + 1..=known + REFUSED {
+        guest.write(&Frame::json(FrameType::Result, stream, &refused).unwrap());
+    }
+    for client in &mut waiting {
+        let result = client.result();
+        assert_eq!((&result["error"], result.get("reason")), (&"agent_unreachable".into(), None));
+    }
+    // The first number that nobody was given ends the session.
+    assert_eq!(copy.result()["reason"], "connection_lost");
+    broker.shutdown();
+}
+
+/// There is no such number, whatever is said of it.
+#[test]
+fn whatever_is_said_of_a_command_that_was_cancelled_before_it_went_out_ends_the_session() {
+    let refused = serde_json::to_vec(&ExecResult::failed(ExecError::AgentUnreachable, 0)).unwrap();
+    let said = [
+        (FrameType::Stdout, &b"x"[..]),
+        (FrameType::Result, b"{}"),
+        (FrameType::Result, br#"{"exit_code":0}"#),
+        (FrameType::Result, &refused),
+    ];
+    for (kind, payload) in said {
+        let (broker, mut guest) = start("no-number");
+        let mut copy = End::asking(&broker, &cp_in());
+        let known = guest.next_open();
+        guest.write(&Frame::credit(known, 64 * 1024 * 1024));
+        send_until_stuck(&mut copy, 64 * 1024 * 1024);
+        let mut hasty = End::asking(&broker, &exec());
+        hasty.write(&Frame::cancel(CLIENT_STREAM_ID));
+        assert_eq!(hasty.result()["message"], "Nothing was started.");
+        guest.send(kind, known + 1, payload);
+        assert_eq!(copy.result()["reason"], "connection_lost");
+        broker.shutdown();
+    }
 }
 
 #[test]
