@@ -60,7 +60,6 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::{PciIdentity, read_state};
 use crate::gpu_maker::GpuMaker;
 use crate::host::{GIB, cpu_list, fits_now, smaller_start};
-use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
 use crate::machine::{Kind, Machine};
@@ -978,17 +977,7 @@ pub fn run_task_for(
     result
 }
 
-/// Once a VM has ended, its logs are copied where a reboot leaves them. A run that ended unseen is
-/// kept at the next start in its slot instead.
-fn keep_ended_run(context: &Context, action: &str) {
-    let ending = matches!(action, "stop" | "force" | "clean_up");
-    if ending
-        && qemu_pid(context, None).is_none()
-        && let Err(error) = kept_logs::keep_run(context, &context.run_folder(None))
-    {
-        let _ = write_log(context, &format!("{action}: the run's logs could not be kept: {error}"));
-    }
-}
+use slot_cleanup::keep_ended_run;
 
 #[cfg(test)]
 mod automatic_ram_tests;

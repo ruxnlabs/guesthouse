@@ -34,6 +34,19 @@ pub(super) fn clear_leftover_helpers(context: &Context) {
     crate::vm_host::end_helpers(context);
 }
 
+/// Once a VM has ended, its logs are copied where a reboot leaves them. A run that ended unseen is
+/// kept at the next start in its slot instead.
+pub(super) fn keep_ended_run(context: &Context, action: &str) {
+    let ending = matches!(action, "stop" | "force" | "clean_up");
+    if ending
+        && crate::processes::qemu_pid(context, None).is_none()
+        && let Err(error) = crate::kept_logs::keep_run(context, &context.run_folder(None))
+    {
+        let _ =
+            crate::log::write_log(context, &format!("{action}: the run's logs could not be kept: {error}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::actions::run_task;

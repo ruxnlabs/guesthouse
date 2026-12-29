@@ -90,7 +90,16 @@ pub(super) fn go_on(
     let before = status(context, machine);
     if before.waits_under_a_task() && !automatic {
         if crate::pause::go_on_from_full_disk(context, machine, &before)? {
-            return Ok(writeln!(out, "{name} goes on, and so does what was under way.")?);
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "state": State::Running,
+                    "already_running": false,
+                    "resumed_under_task": true,
+                }));
+            }
+            return Ok(writeln!(out.plain(), "{name} goes on, and so does what was under way.")?);
         }
         let why = "no longer waits for room on the host's disk, so nothing was done";
         return Err(Failure(format!("{name} {why}. status shows where it stands.")));

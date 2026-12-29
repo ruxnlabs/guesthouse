@@ -155,7 +155,6 @@ pub(super) fn has_sound(machine: &Machine) -> bool {
         || (machine.kind == Kind::Plain && crate::vmm_backend::runs_native(machine))
 }
 
-
 fn only_for_windows(machine: &Machine, key: &str) -> Result<()> {
     match machine.kind {
         Kind::Windows => Ok(()),

@@ -12,8 +12,8 @@ use crate::tasks::{State, status};
 use crate::vmm_backend::{find_native_vmm_binaries, runs_native};
 use std::io::Write;
 
-pub(super) const VIRTIO_NET: &str = "virtio-net";
-pub(super) const NETVSP: &str = "netvsp";
+pub(in crate::headless) const VIRTIO_NET: &str = "virtio-net";
+pub(in crate::headless) const NETVSP: &str = "netvsp";
 const VIRTIO_NET_IS_PLAIN: &str = "virtio-net is for a plain machine, whose guest has the driver. \
     Windows has none built in. On Windows, virtio-net only takes retry.";
 
@@ -370,7 +370,11 @@ pub(super) fn retry_virtio_net(context: &Context, machine: &Machine, out: &mut d
     Ok(())
 }
 
-pub(super) fn show_plain(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+pub(in crate::headless) fn show_plain(
+    context: &Context,
+    machine: &Machine,
+    out: &mut dyn Write,
+) -> Result<()> {
     if machine.netvsp {
         line(out, NETVSP, &"on")?;
     }
@@ -383,7 +387,11 @@ pub(super) fn show_plain(context: &Context, machine: &Machine, out: &mut dyn Wri
     Ok(())
 }
 
-pub(super) fn show_refused_note(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+pub(in crate::headless) fn show_refused_note(
+    context: &Context,
+    machine: &Machine,
+    out: &mut dyn Write,
+) -> Result<()> {
     let active_native_netvsp = runs_native(machine)
         && machine.netvsp
         && crate::native_vmm::card_problem(context, machine, false).is_none();

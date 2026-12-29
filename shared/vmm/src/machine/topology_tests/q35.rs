@@ -344,6 +344,13 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
     }
 
     // Oversized X-PciMmio64Mb override fails during Q35Plan::new.
+    use crate::arch::x86_64::{NoopSmiInjector, NoopSmmMemoryController};
+    use crate::gic::FakeIrqSink;
+    use crate::machine::linux_x86_64::assemble_q35_platform;
+    use crate::mem::{FakeStage2Mapper, GuestMemory};
+    use crate::traits::FakeIoeventRegistry;
+    use std::sync::Arc;
+
     let mut bad_cfg = MachineConfig {
         hyperv: HypervMode::On,
         vmbus_mmio_base: 256 * GIB,

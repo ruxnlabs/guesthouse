@@ -477,10 +477,7 @@ pub(super) fn new_machine(
     if machine.vmm_backend == VmmBackend::Native {
         writeln!(plain, "It runs on the native backend, with a raw disk.")?;
         if machine.kind == Kind::Linux {
-            writeln!(
-                plain,
-                "Ubuntu installs and starts with UEFI. To use QEMU, make a new Ubuntu machine."
-            )?;
+            writeln!(plain, "Ubuntu installs and starts with UEFI. To use QEMU, make a new Ubuntu machine.")?;
         }
         if machine.netvsp {
             writeln!(
@@ -490,7 +487,10 @@ pub(super) fn new_machine(
         }
     }
     if is_made_for_native(context, &machine) {
-        writeln!(plain, "Windows installs on QEMU and then tries the native backend with the same raw disk.")?;
+        writeln!(
+            plain,
+            "Windows installs on QEMU and then tries the native backend with the same raw disk."
+        )?;
     }
     if windows {
         writeln!(plain, "{}", access_text(&new.access))?;
