@@ -5,19 +5,21 @@
 //! for its OPEN, as both the session with the guest and all connections to clients end together.
 //!
 //! What it sends waits in its socket while the guest has no room for more, and so would its CANCEL. That is
-//! looked for there without reading the rest. A client that is stuck in the middle of a frame can only close
-//! the connection, which says the same.
+//! looked for there without reading the rest, reading at most one complete leading frame when needed so room
+//! opens up for a waiting or partial trailing frame.
 
 use crate::broker::{LOOK_FOR_CLIENT, Place, Shared};
 use crate::mailbox::ClientSink;
 use crate::patient::{Patient, write_all};
 use crate::scheduler::StreamKey;
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, ExecError, ExecResult, Frame, FrameType, STREAM_CONTROL, read_frame, write_frame,
+    CLIENT_STREAM_ID, ExecError, ExecResult, Frame, FrameType, STREAM_CONTROL, WireError, read_frame,
+    write_frame,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::ioctl_fionread;
 use rustix::net::{RecvFlags, recv};
+use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
@@ -176,16 +178,21 @@ fn ends_stream(frame: &Frame) -> bool {
 }
 
 /// What a client's socket holds that nobody has read yet.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Waiting {
     /// A valid CANCEL frame is among what waits.
     Cancel,
     /// Another frame that ends the stream is among it.
     End,
-    /// The client may be stuck before the first byte of its next frame, which can be a CANCEL. Reading one of
-    /// these makes room for that. In the middle of a frame there is no way to send one.
+    /// At least one complete frame is waiting ahead, optionally followed by a partial trailing frame. Reading
+    /// one leading frame is safe and makes room for the rest of a blocked write or a following CANCEL.
     WholeFrames,
     Other,
+}
+
+fn is_incomplete_frame(err: &WireError) -> bool {
+    matches!(err, WireError::Eof)
+        || matches!(err, WireError::Io(io_err) if io_err.kind() == ErrorKind::UnexpectedEof)
 }
 
 /// Looks at that and leaves all of it there.
@@ -199,16 +206,20 @@ fn look_ahead(stream: &UnixStream) -> Waiting {
         return Waiting::Other;
     };
     let mut left = &ahead[..read];
+    let mut saw_whole_frame = false;
     while !left.is_empty() {
         match read_frame(&mut left) {
             Ok(frame) if ends_stream(&frame) => {
                 return if is_cancel(&frame) { Waiting::Cancel } else { Waiting::End };
             }
-            Ok(_) => {}
+            Ok(_) => saw_whole_frame = true,
+            Err(ref err) if is_incomplete_frame(err) => {
+                return if saw_whole_frame { Waiting::WholeFrames } else { Waiting::Other };
+            }
             Err(_) => return Waiting::Other,
         }
     }
-    if read > 0 { Waiting::WholeFrames } else { Waiting::Other }
+    if saw_whole_frame { Waiting::WholeFrames } else { Waiting::Other }
 }
 
 /// Whether the client closed its end, whatever it left behind to be read.
@@ -219,4 +230,70 @@ fn is_gone(stream: &UnixStream) -> bool {
         let ends = PollFlags::HUP | PollFlags::ERR;
         client[0].revents().intersects(ends)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guesthouse_agent_proto::HEADER_LEN;
+    use std::io::Write;
+
+    #[test]
+    fn look_ahead_allows_read_ahead_with_partial_trailing_header_for_all_lengths() {
+        let mut cancel_raw = Vec::new();
+        write_frame(&mut cancel_raw, &Frame::cancel(CLIENT_STREAM_ID)).unwrap();
+        assert_eq!(cancel_raw.len(), HEADER_LEN);
+
+        // Complete DATA frame followed by 1..=8 bytes of a partial trailing CANCEL header:
+        // reading one leading frame is safe and makes room for the rest of CANCEL.
+        for partial_len in 1..HEADER_LEN {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            write_frame(&mut writer, &Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'a'; 64])).unwrap();
+            writer.write_all(&cancel_raw[..partial_len]).unwrap();
+            assert_eq!(
+                look_ahead(&reader),
+                Waiting::WholeFrames,
+                "expected WholeFrames for partial_len={partial_len}"
+            );
+        }
+
+        // Complete DATA frame followed by a truncated DATA payload (header complete, body partial):
+        // also incomplete, still has a whole leading frame.
+        {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            write_frame(&mut writer, &Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'a'; 64])).unwrap();
+            let mut partial_data = Vec::new();
+            write_frame(&mut partial_data, &Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'b'; 64]))
+                .unwrap();
+            writer.write_all(&partial_data[..HEADER_LEN + 10]).unwrap();
+            assert_eq!(look_ahead(&reader), Waiting::WholeFrames);
+        }
+
+        // Only a partial header with no complete leading frame must NOT trigger read-ahead.
+        for partial_len in 1..HEADER_LEN {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            writer.write_all(&cancel_raw[..partial_len]).unwrap();
+            assert_eq!(
+                look_ahead(&reader),
+                Waiting::Other,
+                "no whole frame ahead for partial_len={partial_len}"
+            );
+        }
+
+        // Complete DATA followed by a malformed frame header (unknown type 0xFF) stays Other.
+        {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            write_frame(&mut writer, &Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'a'; 32])).unwrap();
+            writer.write_all(&[0, 0, 0, 0, 0xFF, 1, 0, 0, 0]).unwrap();
+            assert_eq!(look_ahead(&reader), Waiting::Other);
+        }
+
+        // Complete DATA followed by a complete CANCEL still reports Cancel immediately.
+        {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            write_frame(&mut writer, &Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'a'; 32])).unwrap();
+            writer.write_all(&cancel_raw).unwrap();
+            assert_eq!(look_ahead(&reader), Waiting::Cancel);
+        }
+    }
 }

@@ -81,6 +81,14 @@ impl GuestStream for BrokerStream {
         self.stream.has_readable()
     }
 
+    fn is_writable(&self) -> bool {
+        self.stream.is_writable()
+    }
+
+    fn wait_ready(&self, want_read: bool, want_write: bool, timeout: Duration) -> bool {
+        self.stream.wait_ready(want_read, want_write, timeout)
+    }
+
     fn is_all_taken(&self) -> bool {
         self.stream.is_all_taken()
     }

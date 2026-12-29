@@ -209,10 +209,22 @@ impl<'a> V2CpClient<'a> {
                         self.cancel_put();
                         continue;
                     }
-                    if !self.is_ending_over()
-                        && let Some(result) = self.read_once(Self::handle_put)
-                    {
-                        return result;
+                    if !self.is_ending_over() {
+                        let wait = self.ending.as_ref().map_or(self.options.timing.look, |ending| {
+                            ending
+                                .until
+                                .saturating_duration_since(Instant::now())
+                                .min(self.options.timing.look)
+                        });
+                        if self.stream.wait_ready(true, true, wait) {
+                            if self.stream.has_readable()
+                                && let Some(result) = self.read_once(Self::handle_put)
+                            {
+                                return result;
+                            }
+                        } else if let Some(result) = self.read_once(Self::handle_put) {
+                            return result;
+                        }
                     }
                     continue;
                 }
@@ -420,6 +432,13 @@ impl<'a> V2CpClient<'a> {
         while self.out_pos < self.out_buf.len() {
             // However much of it goes out each time, it may be too little.
             if self.is_ending_over() || self.cancelled() && self.ending.is_none() {
+                return false;
+            }
+            if !self.stream.is_writable() {
+                if self.stall.is_over(self.options.timing.write, || self.stream.guest_runs()) {
+                    self.mark_deaf("Timed out writing to the guest.".into());
+                    return true;
+                }
                 return false;
             }
             match self.stream.write(&self.out_buf[self.out_pos..]) {

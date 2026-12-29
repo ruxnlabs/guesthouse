@@ -219,3 +219,185 @@ fn a_file_that_began_to_come_after_the_cancel_was_started_whatever_the_guest_say
         assert!(!target.exists());
     }
 }
+
+#[test]
+fn v2_cp_in_waits_for_writable_socket_so_cancel_sends_cleanly_on_backpressure() {
+    let mut opts = quick_cp();
+    opts.timing.write = Duration::from_secs(2);
+    opts.put_frame_wait = Some(Duration::from_millis(300));
+    opts.put_cancel_wait = Some(Duration::from_secs(5));
+    let cancel = opts.cancel.clone();
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let connector = V2Connector::new(client_stream);
+    let mut broker = MockV2BrokerEnd::from_stream(server_stream);
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (cancelled_tx, cancelled_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let _ = broker.read_open();
+        // Wait deterministically until the client has queued at least one DATA frame into the socket,
+        // then give it a brief moment to hit backpressure (`!is_writable()`) without draining anything.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !broker.stream.has_readable() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(broker.stream.has_readable(), "client should write DATA after OPEN");
+        thread::sleep(Duration::from_millis(80));
+        let _ = ready_tx.send(());
+
+        // Wait until cancel has had time to write CANCEL into the free headroom of the socket
+        // without draining any DATA frames first.
+        cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(120));
+
+        // Now read all bytes already buffered in the socket non-blocking and verify they end cleanly
+        // with a complete FrameType::Cancel (no torn mid-frame DATA stall).
+        let mut raw = Vec::new();
+        broker.stream.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 65_536];
+        loop {
+            match broker.stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        broker.stream.set_nonblocking(false).unwrap();
+
+        let mut decoder = guesthouse_guest_exec::v2::V2FrameDecoder::new();
+        let mut slice = raw.as_slice();
+        let mut saw_data = false;
+        let mut saw_cancel = false;
+        while let Some(frame) = decoder.next_frame(&mut slice).unwrap() {
+            match frame.kind {
+                FrameType::Data => saw_data = true,
+                FrameType::Cancel => {
+                    saw_cancel = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_data, "client should have sent at least one DATA frame before backpressure");
+        assert!(
+            saw_cancel,
+            "CANCEL frame must already sit cleanly in the socket under backpressure (held_len={})",
+            decoder.held_len()
+        );
+        assert_eq!(decoder.held_len(), 0, "no torn partial DATA frame may block CANCEL");
+
+        let reply = encode_cp_result_v2(&CpResultPayload {
+            error: Some(ExecError::Cancelled),
+            message: Some("The copy was cancelled.".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        broker.send(FrameType::Result, &reply);
+    });
+
+    let worker = thread::spawn(move || {
+        let data = io::Cursor::new(vec![b'A'; 1024 * 1024]);
+        run_cp_put_from_reader(&connector, data, "/guest/backpressure-cancel", Some(1024 * 1024), &opts).0
+    });
+
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    cancel.store(true, Ordering::Release);
+    let _ = cancelled_tx.send(());
+
+    let res = worker.join().unwrap();
+    server.join().unwrap();
+    assert_eq!(res.error, Some(ExecError::Cancelled), "{res:?}");
+    assert_eq!(res.message.as_deref(), Some("The copy was cancelled."));
+}
+
+#[test]
+fn v2_cp_in_times_out_without_writing_when_socket_stays_unwritable() {
+    struct UnwritableAfterOpen {
+        inner: UnixStream,
+        open_done: AtomicBool,
+        data_write_attempted: Arc<AtomicBool>,
+    }
+
+    impl Read for UnwritableAfterOpen {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(into)
+        }
+    }
+
+    impl Write for UnwritableAfterOpen {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.open_done.load(Ordering::Acquire) {
+                self.data_write_attempted.store(true, Ordering::Release);
+            }
+            let written = self.inner.write(bytes)?;
+            // OPEN goes out in one bounded write without checking is_writable(); mark unwritable right after.
+            self.open_done.store(true, Ordering::Release);
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl GuestStream for UnwritableAfterOpen {
+        fn set_timeouts(&self, read: Duration, write: Duration) -> io::Result<()> {
+            self.inner.set_timeouts(read, write)
+        }
+
+        fn shutdown_both(&self) -> io::Result<()> {
+            self.inner.shutdown_both()
+        }
+
+        fn has_readable(&self) -> bool {
+            self.inner.has_readable()
+        }
+
+        fn is_writable(&self) -> bool {
+            !self.open_done.load(Ordering::Acquire)
+        }
+
+        fn is_all_taken(&self) -> bool {
+            self.inner.is_all_taken()
+        }
+    }
+
+    let mut opts = quick_cp();
+    opts.timing.look = Duration::from_millis(15);
+    opts.timing.write = Duration::from_millis(80);
+    opts.timing.after_cancel = Duration::from_millis(80);
+
+    let data_write_attempted = Arc::new(AtomicBool::new(false));
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let stream = UnwritableAfterOpen {
+        inner: client_stream,
+        open_done: AtomicBool::new(false),
+        data_write_attempted: data_write_attempted.clone(),
+    };
+    let connector = V2Connector::new(stream);
+    let mut broker = MockV2BrokerEnd::from_stream(server_stream);
+
+    let server = thread::spawn(move || {
+        let _ = broker.read_open();
+        // Stay silent while client times out on unwritable socket, then drain EOF on close.
+        while broker.try_next().is_some() {}
+    });
+
+    let (res, _) = run_cp_put_from_reader(
+        &connector,
+        io::Cursor::new(vec![b'Z'; 1024]),
+        "/guest/unwritable",
+        Some(1024),
+        &opts,
+    );
+    drop(connector);
+    server.join().unwrap();
+
+    assert!(
+        !data_write_attempted.load(Ordering::Acquire),
+        "must not call write() while is_writable() is false"
+    );
+    assert_eq!(res.error, Some(ExecError::ConnectionLost), "{res:?}");
+    assert!(res.message.as_deref().unwrap_or("").contains("Timed out writing to the guest."), "{res:?}");
+}

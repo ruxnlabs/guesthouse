@@ -51,6 +51,19 @@ pub trait GuestStream: Read + Write + Send {
         false
     }
 
+    /// Non-blocking probe for whether the stream can accept outgoing bytes without waiting for the
+    /// write timeout. Streams without zero-wait probing return `true`.
+    fn is_writable(&self) -> bool {
+        true
+    }
+
+    /// Waits up to `timeout` until the stream is readable (when `want_read` is true) or writable
+    /// (when `want_write` is true). Returns `true` if a poll was performed; streams without poll
+    /// support return `false` so callers fall back to a timed read or short sleep.
+    fn wait_ready(&self, _want_read: bool, _want_write: bool, _timeout: Duration) -> bool {
+        false
+    }
+
     /// Whether the other end has read all that was written, as far as that can be known.
     fn is_all_taken(&self) -> bool {
         true
@@ -81,6 +94,30 @@ impl GuestStream for UnixStream {
             Ok(n) if n > 0 => fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
             _ => false,
         }
+    }
+
+    fn is_writable(&self) -> bool {
+        let mut fds = [PollFd::new(self, PollFlags::OUT)];
+        let immediate = Timespec { tv_sec: 0, tv_nsec: 0 };
+        match poll(&mut fds, Some(&immediate)) {
+            Ok(n) if n > 0 => fds[0].revents().intersects(PollFlags::OUT | PollFlags::HUP | PollFlags::ERR),
+            _ => false,
+        }
+    }
+
+    fn wait_ready(&self, want_read: bool, want_write: bool, timeout: Duration) -> bool {
+        let mut flags = PollFlags::empty();
+        if want_read {
+            flags |= PollFlags::IN;
+        }
+        if want_write {
+            flags |= PollFlags::OUT;
+        }
+        let mut fds = [PollFd::new(self, flags)];
+        let clamped = timeout.min(Duration::from_secs(60));
+        let ts = Timespec { tv_sec: clamped.as_secs() as i64, tv_nsec: i64::from(clamped.subsec_nanos()) };
+        let _ = poll(&mut fds, Some(&ts));
+        true
     }
 
     fn is_all_taken(&self) -> bool {
