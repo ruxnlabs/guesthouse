@@ -38,7 +38,7 @@ use crate::render_cards::render_cards;
 use crate::settings::{max_vram_gib_for, write_json};
 use crate::token_change::plan_token_change_at;
 use crate::vmm_backend::VmmBackend;
-use crate::which_machine::FolderId;
+use crate::which_machine::{FolderId, ReadFrom};
 use guesthouse_snapshot_core::linux_host::is_snapshot_tag;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -365,7 +365,7 @@ pub fn import(
     let made = make(context, &mut reader, &carried, &machine, &staging, &mut notes, step);
     staging.take_away(context);
     made?;
-    machine.folder_id = FolderId::of(&machine.folder(context));
+    machine.read_from = ReadFrom(FolderId::of(&machine.folder(context)));
     let _ = write_log(context, &format!("{} was imported from {}", machine.id, file.display()));
     Ok(Imported { machine, notes })
 }

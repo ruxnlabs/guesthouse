@@ -148,6 +148,9 @@ pub(super) fn take(lock: File, file: &Path) -> Option<Lock> {
 /// stays: by now it can hold disks of the user's or of another machine, and nothing in there says whose they
 /// are. So does anything that a machine needs, a program has open, or that can't be told apart from that.
 pub fn sweep_abandoned(context: &Context) {
+    if let Err(why) = crate::library::put_back_undecided(context) {
+        let _ = write_log(context, &why.0);
+    }
     let root = staging_root(context);
     for id in sorted_names(&root) {
         let place = root.join(&id);

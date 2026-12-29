@@ -13,7 +13,7 @@ use crate::token_change::next_token_file;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
 use rustix::fs::{FlockOperation, flock};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Child, Stdio};
 
 fn qemu_io(disk: &str, command: &str) -> bool {

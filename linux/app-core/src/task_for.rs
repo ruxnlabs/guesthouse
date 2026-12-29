@@ -25,7 +25,7 @@ pub struct TaskFor {
 
 impl TaskFor {
     pub(crate) fn new(machine: &Machine, vm: Option<Seen>) -> Self {
-        Self { folder: machine.folder_id, vm }
+        Self { folder: machine.read_from.0, vm }
     }
 
     /// What this process was told.

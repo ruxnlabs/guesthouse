@@ -477,7 +477,13 @@ fn disks_elsewhere_are_written_beside_what_they_are_and_all_stay() {
     let extra_disks = vec![ExtraDisk::attached(name(&shared))];
     let machine = Machine { disk: name(&link), extra_disks: extra_disks.clone(), ..machine };
     machine.save(&context).unwrap();
-    let other = Machine { id: "other".into(), name: "Other".into(), disk: name(&shared), ..machine.clone() };
+    let other = Machine {
+        id: "other".into(),
+        name: "Other".into(),
+        disk: name(&shared),
+        read_from: crate::which_machine::ReadFrom::default(),
+        ..machine.clone()
+    };
     Machine { extra_disks: Vec::new(), ..other }.save(&context).unwrap();
     // Somebody's file has the name the new disk would get.
     let theirs = scratch.write("big drive/system.raw", "somebody's");

@@ -482,7 +482,15 @@ fn a_setting_changes_nothing_else_the_file_has_got_since_the_command_read_it() {
         .unwrap();
     let mut out = Vec::new();
     for (key, value) in [("start-snapshots", "2"), ("network", "none"), ("cores", "3")] {
-        super::super::change::set(&context, read.clone(), key, value, &mut out).unwrap();
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut out),
+        )
+        .unwrap();
     }
     for host in [2222, 2223] {
         let item = Forward::new(Protocol::Tcp, host, 22);
@@ -516,7 +524,14 @@ fn a_command_sets_all_it_says_whatever_the_machine_was_when_it_was_read() {
     };
     crate::machine_save::change_saved(&context, &read.which(), later).unwrap();
     let set = |key: &str, value: &str| {
-        super::super::change::set(&context, read.clone(), key, value, &mut Vec::new())
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut Vec::new()),
+        )
     };
     // Each is what the command read, and not what the file has.
     set("ram", "6").unwrap();
@@ -538,7 +553,16 @@ fn what_a_machine_must_be_for_a_setting_is_asked_of_the_file_and_not_of_the_copy
     };
     crate::machine_save::change_saved(&context, &read.which(), to_native).unwrap();
     let set = |key: &str, value: &str| {
-        super::super::change::set(&context, read.clone(), key, value, &mut Vec::new()).unwrap_err().0
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut Vec::new()),
+        )
+        .unwrap_err()
+        .0
     };
     crate::machine_save::change_saved(&context, &read.which(), |machine| {
         machine.kind = Kind::Plain;
@@ -860,7 +884,15 @@ fn the_files_a_disk_is_built_on_are_read_before_the_settings_are_held() {
     held.lock().unwrap();
     let began = std::time::Instant::now();
     let missing = scratch.path("missing.qcow2").display().to_string();
-    super::super::change::set(&context, machine, "backing-files", &missing, &mut Vec::new()).unwrap_err();
+    super::super::change::set(
+        &context,
+        machine,
+        "backing-files",
+        &missing,
+        None,
+        &mut super::super::json_out::Output::text(&mut Vec::new()),
+    )
+    .unwrap_err();
     assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
 }
 
@@ -884,7 +916,14 @@ fn the_files_a_disk_is_built_on_are_kept_only_for_the_disk_they_were_read_from()
     held.lock().unwrap();
     std::thread::scope(|scope| {
         let set = scope.spawn(|| {
-            super::super::change::set(&context, machine.clone(), "backing-files", base_path, &mut Vec::new())
+            super::super::change::set(
+                &context,
+                machine.clone(),
+                "backing-files",
+                base_path,
+                None,
+                &mut super::super::json_out::Output::text(&mut Vec::new()),
+            )
         });
         // It has read them by then, and waits. Where it is slower it reads the other disk, and refuses too.
         std::thread::sleep(std::time::Duration::from_millis(500));

@@ -3,6 +3,7 @@ use crate::process_stat::stand_in;
 use crate::processes::stand_in::fake_process;
 use crate::testing::{Scratch, scratch_context};
 use guesthouse_daemon::gpu_note::write_note;
+use guesthouse_daemon::slot::SLOTS;
 
 fn machine() -> Machine {
     Machine::new("sample", "Sample", "/d", "/v")
@@ -22,7 +23,8 @@ fn with_real_tasks(scratch: &Scratch, script: &str) -> Context {
 fn tasks_launched_at_the_same_moment_get_a_slot_each() {
     let scratch = Scratch::new();
     let context = with_real_tasks(&scratch, "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
-    let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+    let mut ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+    ids.sort();
     let together = std::sync::Barrier::new(ids.len());
     let start_one = |id: &String| {
         let machine = Machine::new(id, id, "/d", "/v");
@@ -53,7 +55,8 @@ fn a_task_has_its_slot_while_its_name_cannot_be_seen() {
     let scratch = Scratch::new();
     let context = with_real_tasks(&scratch, "#!/bin/sh\nexec sleep 60\n");
     let start = |id: &str| launch(&context, "start", &Machine::new(id, id, "/d", "/v"), &[], None);
-    let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+    let mut ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+    ids.sort();
     let mut started = Vec::new();
     for id in &ids {
         let task = start(id).unwrap();

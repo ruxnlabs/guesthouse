@@ -21,7 +21,7 @@ use crate::machine::{
     Kind, MACHINE_FILE, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, is_inside, load_all, load_known,
     sorted_names,
 };
-use crate::machine_save::{Held, lock_known};
+use crate::machine_save::Held;
 use crate::network;
 use crate::new_folder;
 use crate::own_files::{self, FileId, Stamp};
@@ -34,7 +34,7 @@ use crate::snapshots::{damaged_note, has_files, read_snapshots, snapshots_folder
 use crate::tasks::{State, slot_of, status};
 use crate::vm_control::vm_in_slot;
 use crate::vmm_backend::VmmBackend;
-use crate::which_machine::WhichMachine;
+use crate::which_machine::{ReadFrom, WhichMachine};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -75,7 +75,7 @@ pub fn import_existing(context: &Context) -> Result<Option<Machine>> {
         Machine::new(EXISTING_ID, "Windows 11", &disk.to_string_lossy(), &firmware.to_string_lossy());
     // Another program that starts for the first time too can have been quicker.
     let Some(folder_id) = new_folder::make(context, EXISTING_ID)? else { return Ok(None) };
-    machine.folder_id = Some(folder_id);
+    machine.read_from = ReadFrom(Some(folder_id));
     // An empty folder would stop this from ever being tried again.
     machine.save(context).inspect_err(|_| {
         let _ = fs::remove_dir(machine.folder(context));

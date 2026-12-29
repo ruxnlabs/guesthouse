@@ -137,38 +137,45 @@ fn wait_for_run_lock(context: &Context, machine: &Machine) -> Result<File> {
 /// Makes the machine a throwaway or an ordinary machine again. What's on its disk now is the
 /// clean state.
 pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Result<()> {
-    if machine.throwaway == on {
+    let mut held = crate::machine_save::Held::of(context, &machine.which())?;
+    let now = &held.machine;
+    if now.throwaway == on {
+        *machine = held.release();
         return Ok(());
     }
-    needs_image(machine, "Throwaway can't be changed")?;
-    let found = status(context, machine);
+    needs_image(now, "Throwaway can't be changed")?;
+    let found = status(context, now);
     if found.state != State::Off || found.busy {
         return Err(Failure::new(SHUT_DOWN_FIRST));
     }
-    if machine.installing {
+    if now.installing {
         return Err(Failure::new("It has not finished installing. Make it a throwaway once it has."));
     }
-    let clean = clean_folder(context, machine);
+    if let Some(problem) = crate::actions::clean_state::cut_short(context, now)? {
+        return Err(problem);
+    }
+    let clean = clean_folder(context, now);
     if on {
-        keep_notes(&machine.folder(context))?;
+        keep_notes(&now.folder(context))?;
     } else if clean.is_dir() {
         // The disk is the clean state, and the notes beside the settings are what the last run left.
-        restore_notes(context, machine)?;
+        restore_notes(context, now)?;
     }
     // Turned back into an ordinary machine, it's one to keep, and stays one if it is a throwaway again later:
     // the save sees to that.
-    machine.throwaway = on;
-    if let Err(failure) = machine.save(context) {
-        machine.throwaway = !on;
+    held.machine.throwaway = on;
+    if let Err(failure) = held.save() {
         if on {
             let _ = fs::remove_dir_all(&clean);
         }
         return Err(failure);
     }
+    let saved = held.release();
     if !on {
         let _ = fs::remove_dir_all(&clean);
-        let _ = fs::remove_dir_all(run_folder(context, machine));
+        let _ = fs::remove_dir_all(run_folder(context, &saved));
     }
+    *machine = saved;
     Ok(())
 }
 

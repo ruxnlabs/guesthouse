@@ -902,7 +902,10 @@ pub fn run_task_for(
 ) -> Result<()> {
     wait_for_launch(context);
     let id = crate::machine::id_from_argument(context, machine_id);
-    let machine = id.and_then(|id| crate::lease::for_task(context, &id, action, arguments));
+    let machine = id.and_then(|id| {
+        meant.machine(context, action, &id)?;
+        crate::lease::for_task(context, &id, action, arguments)
+    });
     let (machine, _held) = match machine {
         Ok(found) => found,
         Err(error) => {
@@ -917,7 +920,6 @@ pub fn run_task_for(
             return Err(error);
         }
     };
-    let _ = meant.machine(context, action, &machine.id);
     let mut task = Task::new(context, host, action, machine);
     let lock = if action == "force" { Ok(None) } else { take_lock(context).map(Some) };
     let result = lock.and_then(|_lock| {

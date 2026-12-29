@@ -1,4 +1,4 @@
-use super::super::{NewMachine, create, delete};
+use super::super::{NewMachine, Removal, create, delete};
 use super::*;
 use crate::duplicate::sweep_abandoned;
 use crate::machine::{Kind, Machine, load, sorted_names};
@@ -33,16 +33,17 @@ fn a_removal_cut_short_anywhere_leaves_a_whole_machine_or_none() {
         let machine = mine(&context, &scratch);
         let folder = machine.folder(&context);
         let files = sorted_names(&folder);
-        if crate::cut::run_cut_at(points, || delete(&context, &machine)).is_some() {
+        if crate::cut::run_cut_at(points, || delete(&context, &Removal::of(&context, &machine))).is_some() {
             assert!(points > 1 && !folder.exists());
             return;
         }
         // Until that is decided it can be out of the library.
         put_back_undecided(&context).unwrap();
-        let left = sorted_names(&folder);
+        let mut left = sorted_names(&folder);
+        left.retain(|name| name != crate::reserved::LOCK_FILE);
         assert!(left.is_empty() || left == files, "{points}: {left:?}");
         if !left.is_empty() {
-            delete(&context, &machine).unwrap();
+            delete(&context, &Removal::of(&context, &machine)).unwrap();
         }
         // The rest goes with the next look at the library.
         sweep_abandoned(&context);

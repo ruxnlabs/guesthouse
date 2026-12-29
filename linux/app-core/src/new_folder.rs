@@ -12,7 +12,7 @@ use crate::duplicate::{Staging, staging_root, sweep_abandoned};
 use crate::failure::{Failure, Result};
 use crate::machine::{MACHINE_FILE, Machine};
 use crate::settings::write_json;
-use crate::which_machine::FolderId;
+use crate::which_machine::{FolderId, ReadFrom};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -54,7 +54,7 @@ pub(crate) fn make_new(
         .and_then(|()| staging.put_in_place(context, &machine));
     staging.take_away(context);
     made?;
-    Ok(Machine { folder_id: FolderId::of(&machine.folder(context)), ..machine })
+    Ok(Machine { read_from: ReadFrom(FolderId::of(&machine.folder(context))), ..machine })
 }
 
 /// Makes the folder of machine `id`, unless somebody has one of that name.
