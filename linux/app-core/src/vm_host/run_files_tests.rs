@@ -141,8 +141,10 @@ fn stop_and_release_clean_strict_vmm_runtime_files_only_when_inode_matches() {
     kill_pid_file(&vmm_pid_record);
 
     // Replace `serial.sock` with a brand-new inode (simulating a newer run's file).
-    fs::remove_file(run.join(SERIAL_SOCKET)).unwrap();
-    fs::write(run.join(SERIAL_SOCKET), "newer-run").unwrap();
+    // Rename over the old file so the filesystem cannot reuse the just-freed inode.
+    let newer_serial = run.join("serial.sock.new");
+    fs::write(&newer_serial, "newer-run").unwrap();
+    fs::rename(&newer_serial, run.join(SERIAL_SOCKET)).unwrap();
 
     // Replace `input.sock` with a symlink to an external victim file.
     let victim = scratch.write("victim.txt", "keep-victim");
