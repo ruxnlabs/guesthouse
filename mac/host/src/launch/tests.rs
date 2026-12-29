@@ -155,6 +155,14 @@ fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socke
     assert_eq!(run_88.as_os_str().len(), 88);
     assert_eq!(make_for_run_dir(&run_88).problem(), None);
 
+    // Symlinked parent expansion (`/tmp` -> `/private/tmp`, +8 bytes) must be caught by launch
+    // validation before `agent-broker` canonicalizes and rejects it.
+    let tmp_run = PathBuf::from(format!("/tmp/{}", "a".repeat(83)));
+    assert_eq!(tmp_run.join("agent-v2g.sock").as_os_str().len(), 103);
+    let tmp_problem =
+        make_for_run_dir(&tmp_run).problem().expect("canonicalized /private/tmp socket > 103 B must fail");
+    assert!(tmp_problem.contains("too long"), "{tmp_problem}");
+
     // Every required native socket name is present in the validated list.
     for required in [
         "audio-sup.sock",

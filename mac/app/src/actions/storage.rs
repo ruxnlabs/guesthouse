@@ -266,9 +266,12 @@ pub fn act(app: &mut App, action: StorageAction) {
                 id,
                 StorageAsk::Duplicate {
                     name: format!("{} Copy", entry.machine.name),
-                    cost: Some("Uses APFS clone (minimal extra disk space initially).".into()),
-                    throwaway: false,
-                    throwaway_locked: false,
+                    cost: Some(
+                        "Uses an APFS clone on the same volume (minimal extra disk space initially), or a full copy across volumes."
+                            .into(),
+                    ),
+                    throwaway: entry.machine.throwaway,
+                    throwaway_locked: entry.machine.throwaway,
                     delete: false,
                 },
             ));
@@ -276,7 +279,10 @@ pub fn act(app: &mut App, action: StorageAction) {
             app.page_to_end += 1;
         }
         StorageAction::ToggleCopyThrowaway => {
-            if let Some((_, StorageAsk::Duplicate { throwaway, .. })) = &mut app.areas.storage.asking {
+            if let Some((_, StorageAsk::Duplicate { throwaway, throwaway_locked, .. })) =
+                &mut app.areas.storage.asking
+                && !*throwaway_locked
+            {
                 *throwaway = !*throwaway;
             }
         }
@@ -417,14 +423,23 @@ fn confirm_ask(app: &mut App, id: &str) {
                 );
             }
         }
-        StorageAsk::Duplicate { name, throwaway, .. } => {
+        StorageAsk::Duplicate { name, throwaway, throwaway_locked, delete, .. } => {
             work::run(
                 app,
                 Key::Machine(machine_id.clone()),
                 Kind::Duplicate,
                 move || {
-                    duplicate::duplicate(&machines_dir, &machine_id, &name, throwaway)
-                        .map(|new_id| Some(format!("Duplicated as '{new_id}'")))
+                    // The box for deleting it keeps its tick while the one for a throwaway is off.
+                    let effective_throwaway = throwaway || throwaway_locked;
+                    let delete = effective_throwaway && delete;
+                    duplicate::duplicate_with_options(
+                        &machines_dir,
+                        &machine_id,
+                        &name,
+                        effective_throwaway,
+                        delete,
+                    )
+                    .map(|new_id| Some(format!("Duplicated as '{new_id}'")))
                 },
                 |app, res| work::report(app, "Duplicate", res),
             );

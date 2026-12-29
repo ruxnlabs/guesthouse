@@ -453,6 +453,8 @@ A command in a Linux guest has the user's rights, but none of what a program of 
 - On Windows every command runs in the desktop session, so there it changes nothing.
 - The guest needs up-to-date Guesthouse Tools. An older one is never asked to run the command without the desktop: the error is `start_failed`, and the message says what to update.
 
+On macOS, `exec` and `cp` use only the owner-only (`0600`) `<run_dir>/agent-v2.sock` served by `guesthouse-bus-helper agent-broker` from `guesthouse-vmm`'s `--virtio-serial-session-port com.ruxn.guesthouse.agent.v2=<run_dir>/agent-v2g.sock`, with no TCP or SSH fallback (exiting `125` when unavailable). Because it travels over virtio-serial rather than guest networking, it keeps working when the machine runs with `network none` / `off`.
+
 ## Commands and files for ruxn-mcp
 
 `ruxn-mcp` can run commands in a guest, and copy files or directory trees between the guest and folders of this PC that you name. Both are off for every machine until you turn them on, and both need `allow-mcp`:

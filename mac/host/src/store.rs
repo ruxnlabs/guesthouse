@@ -255,7 +255,7 @@ struct Settings {
     #[serde(default)]
     extra_disks: Vec<crate::extra_disks::ExtraDisk>,
     /// Networking mode, port forwards, and optional custom MAC.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_if_null")]
     network: crate::network::NetworkSettings,
     /// Virtual TPM 2.0 (`swtpm`) enabled for this machine.
     #[serde(default)]
@@ -287,6 +287,14 @@ struct Settings {
     /// Per-VM HDR override (`None` follows Mac display, `Some(true)` forces on, `Some(false)` forces off).
     #[serde(default)]
     hdr: Option<bool>,
+}
+
+fn default_if_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Settings {

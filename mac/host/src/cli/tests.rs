@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
+use crate::network::NetworkMode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Scratch(std::path::PathBuf);
@@ -256,6 +257,62 @@ fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
     assert!(share_show.contains(&format!("Shared folder:   {}", shared.0.display())), "{share_show}");
     let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
     assert!(share_cmd.contains("guesthouse-vmm"), "{share_cmd}");
+}
+
+#[test]
+fn duplicate_flags_and_network_off() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    let folder = machines.join("vm");
+    fs::create_dir_all(&folder).unwrap();
+    for file in ["disk.img", "code.fd", "vars.fd"] {
+        fs::write(folder.join(file), b"x").unwrap();
+    }
+    let settings = serde_json::json!({
+        "name": "vm", "kind": "linux", "cores": 2, "memory_mb": 2048,
+        "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+    });
+    fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+
+    let flags: [(&str, &[&str]); 3] =
+        [("plain", &[]), ("kept", &["--throwaway"]), ("gone", &["--throwaway", "--delete-when-stopped"])];
+    for (name, flags) in flags {
+        let words = [&["duplicate", "vm", "--name", name], flags, &["--json"]].concat();
+        let said: serde_json::Value = serde_json::from_str(&run_str(&machines, &words).unwrap()).unwrap();
+        let copy = store::find(&machines, said["copy_id"].as_str().unwrap()).unwrap();
+        assert_eq!((copy.throwaway, copy.delete_when_stopped), (name != "plain", name == "gone"), "{name}");
+        assert_eq!(said["throwaway"], copy.throwaway);
+        assert_eq!(said["delete_when_stopped"], copy.delete_when_stopped);
+    }
+
+    // Duplicating a throwaway machine without --throwaway still inherits throwaway=true and reports it.
+    let inherited: serde_json::Value = serde_json::from_str(
+        &run_str(&machines, &["duplicate", "kept", "--name", "kept-copy", "--json"]).unwrap(),
+    )
+    .unwrap();
+    let inherited_copy = store::find(&machines, inherited["copy_id"].as_str().unwrap()).unwrap();
+    assert!(inherited_copy.throwaway);
+    assert!(!inherited_copy.delete_when_stopped);
+    assert_eq!(inherited["throwaway"], true);
+    assert_eq!(inherited["delete_when_stopped"], false);
+
+    let mode = || store::find(&machines, "vm").unwrap().network.mode;
+    for word in ["off", "none"] {
+        run_str(&machines, &["set", "vm", "network", "nat"]).unwrap();
+        run_str(&machines, &["forward", "vm", "add", "tcp", "48222", "22"]).unwrap();
+        // Refuses to silently discard saved NAT forwards; user must remove them explicitly first.
+        let blocked = run_str(&machines, &["set", "vm", "network", word]).unwrap_err();
+        assert!(matches!(blocked, Problem::Failed(msg) if msg.contains("Port forwarding")));
+        assert_eq!(mode(), NetworkMode::Nat);
+        assert_eq!(store::find(&machines, "vm").unwrap().network.forwards.len(), 1);
+
+        run_str(&machines, &["forward", "vm", "remove", "tcp", "48222", "22"]).unwrap();
+        run_str(&machines, &["set", "vm", "network", word]).unwrap();
+        assert_eq!(mode(), NetworkMode::None);
+    }
+    let refused = run_str(&machines, &["set", "vm", "network", "sideways"]).unwrap_err();
+    assert!(matches!(refused, Problem::Usage(said) if said == "network expects nat, none, or bridged."));
+    assert_eq!(mode(), NetworkMode::None);
 }
 
 #[test]

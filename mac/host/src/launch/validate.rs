@@ -26,11 +26,46 @@ pub(crate) const NATIVE_RUN_SOCKETS: [&str; 13] = [
     WEBDAV_SOCKET,
 ];
 
-/// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
+/// Resolves the deepest existing ancestor of `path` via `fs::canonicalize` and rejoins the
+/// remaining components so symlink prefixes like `/tmp` -> `/private/tmp` are accounted for when
+/// checking macOS `sun_path` limits before `agent-broker` or Seatbelt canonicalizes the parent.
+fn resolved_socket_path(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        if parent.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        cur = parent;
+    }
+}
+
+/// Why a socket cannot live at one of `sockets`, if one is too long for a socket address (either
+/// as given or after resolving symlinked parent directories such as `/tmp` -> `/private/tmp`).
 pub fn socket_problem(sockets: &[&Path]) -> Option<String> {
-    sockets.iter().find(|socket| socket.as_os_str().len() > MAX_SOCKET_PATH).map(|socket| {
-        format!("{} is too long for a socket; give the machine's folder a shorter name", socket.display())
-    })
+    sockets
+        .iter()
+        .find(|socket| {
+            socket.as_os_str().as_encoded_bytes().len() > MAX_SOCKET_PATH
+                || resolved_socket_path(socket).as_os_str().as_encoded_bytes().len() > MAX_SOCKET_PATH
+        })
+        .map(|socket| {
+            format!("{} is too long for a socket; give the machine's folder a shorter name", socket.display())
+        })
 }
 
 impl Launch {
