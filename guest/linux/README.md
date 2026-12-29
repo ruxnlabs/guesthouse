@@ -238,6 +238,6 @@ QEMU still opens `/dev/nvidia*` itself, and its filter doesn't look at ioctl num
 
 `python3 -m unittest discover -s guest/linux/setup/tests -p 'test_*.py'` needs Python and bash.
 
-`make -C guest/linux/tests/device QEMU=/path/to/patched/qemu BUILD=/somewhere` runs the device's checks with no GPU and no VM, under ASan and UBSan. It needs `libasan`, `libubsan` and glib's headers. `make -C guest/linux/tests/module BUILD=/somewhere check` does the same for the guest module's bookkeeping of UVM's addresses, and needs no headers.
+`make -C guest/linux/tests/device QEMU=/path/to/patched/qemu BUILD=/somewhere` runs the device's checks with no GPU and no VM, under ASan and UBSan. It needs `libasan`, `libubsan` and glib's headers. `make -C guest/linux/tests/module BUILD=/somewhere check` does the same for what the guest module has the host map, UVM's addresses above all, and needs no headers.
 
 `tests/` has small programs for CUDA, Vulkan and OpenGL, and `sensorrate`, which shows that sensor calls wait for the call rate. The CUDA and Vulkan ones count wrong values, `cudawait` whether work that takes seconds is done when CUDA says so, and `glbench` writes an image to compare with a run on the host. `cudavec` goes through CUDA's driver API and `cudartcheck` through the CUDA runtime, which is what a program built with `nvcc` uses and which asks the driver for more as it starts. The runtime comes with a CUDA toolkit, not the driver, so on a guest without one `nvfwd-check` skips it and says so.

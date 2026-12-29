@@ -125,6 +125,7 @@ long uvm_ioctl(struct nvf_file *nf, unsigned int cmd, unsigned long arg);
 int uvm_process_join(struct nvf_file *nf);
 void uvm_addresses_take(u64 at, u64 len);
 void uvm_addresses_give(u64 at, u64 len);
+void uvm_unmap(struct nvf_map *m);
 void uvm_map_closed(struct vm_area_struct *vma, struct nvf_map *m);
 int uvm_file_opened(struct nvf_file *nf);
 void uvm_file_closed(struct nvf_file *nf);
