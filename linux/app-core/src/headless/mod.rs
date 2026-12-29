@@ -50,7 +50,7 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::log::read_log;
 use crate::machine::{Kind, Machine, load_all};
-use crate::network;
+use crate::network::{self, InUse};
 use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
@@ -705,7 +705,7 @@ fn run_task_if(
     let pid = task.id();
     let ended = || !matches!(task.try_wait(), Ok(None)) || !still_working(context, pid);
     let mut progress = out.progress();
-    follow(context, machine, &mut steps, &mut progress, ended)?;
+    follow(context, &mut steps, &mut progress, ended)?;
     Ok(Some(status_after(context, machine, slot)))
 }
 

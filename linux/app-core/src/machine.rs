@@ -10,7 +10,6 @@ use crate::network::{self, Forward, Mode};
 use crate::which_machine::{FolderId, ReadFrom};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 mod drive;

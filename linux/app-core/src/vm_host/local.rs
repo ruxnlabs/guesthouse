@@ -28,8 +28,8 @@ use crate::native_vmm::{
 };
 use crate::pci::OpenPciDevices;
 use crate::processes::{
-    SLOT_CLEAR_WAIT, any_vm_in_slot, bus_helper_pids, bus_helper_processes, memory_taken, passt_pid,
-    passt_seen, qemu_pid, wait_slot_clear,
+    SLOT_CLEAR_WAIT, any_vm_in_slot, bus_helper_processes, memory_taken, passt_seen, qemu_pid,
+    wait_slot_clear,
 };
 use crate::run_files::GUEST_SERIAL;
 use crate::setup::swtpm_profile::{self, missing_rules};

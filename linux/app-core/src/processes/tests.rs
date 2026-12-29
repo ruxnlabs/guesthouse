@@ -557,6 +557,8 @@ fn a_vm_is_only_the_machines_whose_disk_it_starts_from() {
         assert_eq!(crate::backend_switch::check_off(&context, &lent).unwrap_err().0, DISK_IN_USE);
         let problems = crate::start_checks::start_problems(&context, &lent).unwrap();
         assert!(problems.iter().any(|problem| problem.contains("This machine is running.")), "{problems:?}");
+    }
+}
 
 #[test]
 fn leftovers_detects_lingering_native_helpers_for_all_machine_kinds() {

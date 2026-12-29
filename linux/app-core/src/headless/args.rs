@@ -542,11 +542,11 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             Ok(with_json(Command::DeleteSnapshot { name, snapshot, yes: split.has(YES) }, &split))
         }
         "backend" => {
-            let split = Split::new(command, rest, &[], &[KEEP_OLD])?;
+            let split = Split::new(command, rest, &[], &[KEEP_OLD, JSON])?;
             let keep_old = split.has(KEEP_OLD);
             match *split.words.as_slice() {
-                [name] if !keep_old => Ok(Command::Backend { name, to: None, keep_old }),
-                [name, to] => Ok(Command::Backend { name, to: Some(to), keep_old }),
+                [name] if !keep_old => Ok(with_json(Command::Backend { name, to: None, keep_old }, &split)),
+                [name, to] => Ok(with_json(Command::Backend { name, to: Some(to), keep_old }, &split)),
                 _ => Err(mistake("Use backend MACHINE [native|qemu [--keep-old]].")),
             }
         }

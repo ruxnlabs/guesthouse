@@ -184,7 +184,7 @@ pub(super) fn refresh_clean(context: &Context, machine: &Machine, out: &mut Outp
 pub(super) fn take(context: &Context, machine: &Machine, name: &str, out: &mut Output<'_>) -> Result<()> {
     can_change(context, machine)?;
     if let Some(cost) = crate::snapshots::raw_cost(machine) {
-        writeln!(out, "{cost}")?;
+        writeln!(out.progress(), "{cost}")?;
     }
     run(context, machine, "take_snapshot", name, out)?;
     let trimmed = name.trim();

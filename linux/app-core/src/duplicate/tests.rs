@@ -915,6 +915,7 @@ fn copy_with_cp_and_shares_blocks_handle_mixed_nocow_directories() {
         OpenOptions::new().write(true).open(&dst_path).unwrap().write_all_at(&overwrite, 0).unwrap();
         assert_eq!(fs::read(src_path).unwrap(), expected_bytes, "src mutated after writing {name}");
     }
+}
 
 /// As on a drive of another PC that has gone away.
 #[test]

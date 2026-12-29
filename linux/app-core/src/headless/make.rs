@@ -475,7 +475,10 @@ pub(super) fn new_machine(
     if machine.vmm_backend == VmmBackend::Native {
         writeln!(plain, "It runs on the native backend, with a raw disk.")?;
         if machine.netvsp {
-            writeln!(plain, "Windows installs directly on the native backend with the Hyper-V network card.")?;
+            writeln!(
+                plain,
+                "Windows installs directly on the native backend with the Hyper-V network card."
+            )?;
         }
     }
     if is_made_for_native(context, &machine) {

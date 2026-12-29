@@ -36,8 +36,8 @@ pub use crate::tasks_slot::{NoSlot, free_slot, no_slot_reason, no_slot_text, slo
 
 pub const TASK_PROGRAM: &str = "guesthouse-task";
 const TASK_FILE: &str = "guesthouse-task.json";
-const TOO_LATE: &str = "It was no longer wanted once it could start.";
 const STILL_BUSY: &str = "Something else is still in progress.";
+const TOO_LATE: &str = "It was no longer wanted once it could start.";
 const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 /// The tasks that set the guest's screen to the size in the machine's settings: the ones that end
 /// with Windows' desktop up, and a change to the display's settings.
@@ -169,7 +169,6 @@ pub fn slot_of(context: &Context, machine: &Machine) -> Option<Slot> {
         })
     })
 }
-
 
 /// What a guest on an AMD card said of its GPU, which is also kept for its next start: see
 /// [`amd_says::learn`]. Before it says anything, a machine on Venus says why it is.
@@ -360,8 +359,6 @@ fn what_is_running(
         ..Status::default()
     }
 }
-
-const TOO_LATE: &str = "It was no longer wanted once it could start.";
 
 /// Held from the look for a free slot until the task's record says that it is taken. Two commands at the
 /// same moment would find the same slot free, and the second's record would be written over the first's.

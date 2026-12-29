@@ -765,12 +765,12 @@ fn backend_shows_the_format_and_only_an_explicit_option_keeps_a_copy() {
     assert_eq!(said(&context, "backend work"), ("qemu (qcow2)\n".into(), Ok(())));
     for input in ["backend work native --keep-old", "set work backend native --keep-old"] {
         assert!(matches!(
-            parse(&words(input)),
+            parse(&words(input)).map(|parsed| parsed.command),
             Ok(Command::Backend { name: "work", to: Some("native"), keep_old: true })
         ));
     }
     assert!(matches!(
-        parse(&words("backend work qemu")),
+        parse(&words("backend work qemu")).map(|parsed| parsed.command),
         Ok(Command::Backend { name: "work", to: Some("qemu"), keep_old: false })
     ));
     for input in ["backend work --keep-old", "set work cores 1 --keep-old", "backend work qemu --copy"] {
