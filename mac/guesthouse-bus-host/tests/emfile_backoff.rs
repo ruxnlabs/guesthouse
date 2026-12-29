@@ -336,6 +336,12 @@ fn hostfwd_tcp_backs_off_on_emfile_and_recovers() {
     assert_no_emfile_spin("net-hostfwd-tcp");
     ex.release_all();
     drop(ex);
+    // macOS closes a connection that accept had no descriptor for, Linux keeps it in the queue.
+    #[cfg(target_os = "macos")]
+    let queued = {
+        drop(queued);
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect TCP peer after EMFILE")
+    };
 
     // After descriptors return and the backoff expires, the queued forward must be accepted
     // and trigger an outbound TCP SYN to guest port 80.
