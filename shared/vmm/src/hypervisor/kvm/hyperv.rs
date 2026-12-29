@@ -158,8 +158,8 @@ impl SynicOps for SynicRouterOps {
         self.router.install_sint_routes(sints)
     }
 
-    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), VmmError> {
-        <VmFd as SynicOps>::set_irq_line(&self.vm, gsi, level)
+    fn raise_irq_line(&self, gsi: u32) -> Result<(), VmmError> {
+        <VmFd as SynicOps>::raise_irq_line(&self.vm, gsi)
     }
 
     fn register_irqfd_resample(&self, irqfd: RawFd, resamplefd: RawFd, gsi: u32) -> Result<(), VmmError> {
