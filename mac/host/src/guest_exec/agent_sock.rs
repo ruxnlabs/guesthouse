@@ -3,7 +3,9 @@
 //!
 //! Uses `<run_dir>/agent-v2.sock` (or `GUESTHOUSE_AGENT_V2_SOCK` in development/testing) to avoid
 //! colliding with the existing Channel-0 JSON-line `<run_dir>/agent.sock`. Strictly refuses
-//! symlinks, non-sockets, and sockets owned or served by a different user.
+//! symlinks, non-sockets, and sockets owned or served by a different user. Also enforces the
+//! dead-socket and restart rules: a stale socket left by a dead broker is treated as absent/dead,
+//! and a connector pinned to one VM run never crosses over to a later run after a restart.
 
 use crate::guest_exec::connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream};
 use crate::launch::MAX_SOCKET_PATH;
@@ -17,13 +19,15 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Socket filename in `<run_dir>` for the macOS v2 broker (distinct from Channel-0 `agent.sock`).
 pub const AGENT_V2_SOCKET_NAME: &str = "agent-v2.sock";
+/// PID file written by `bus_helpers` for the managed Seatbelt `agent-broker` helper.
+pub(crate) const AGENT_BROKER_PID_FILE: &str = "agent-broker.pid";
 /// Optional development/test override pointing directly at a v2 broker socket.
 pub const AGENT_V2_SOCKET_ENV: &str = "GUESTHOUSE_AGENT_V2_SOCK";
 
@@ -43,7 +47,7 @@ enum Target {
     Socket { path: PathBuf, path_style: GuestPathStyle },
 }
 
-/// Returns the effective effective UID of the calling process.
+/// Returns the effective UID of the calling process.
 pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
@@ -59,10 +63,23 @@ pub fn socket_path(machines: &Path, id: &str) -> PathBuf {
     store::run_folder(machines, id).join(AGENT_V2_SOCKET_NAME)
 }
 
+/// Returns `true` when `run_dir/agent-broker.pid` exists and names a live process.
+pub(crate) fn is_broker_running(run_dir: &Path) -> bool {
+    process::read_file(&run_dir.join(AGENT_BROKER_PID_FILE)).is_some_and(|pid| process::is_running(&pid))
+}
+
+/// Returns `true` when `run_dir/agent-broker.pid` exists on disk but the noted broker process is no
+/// longer running (meaning any leftover `agent-v2.sock` is stale/dead).
+pub(crate) fn is_broker_dead(run_dir: &Path) -> bool {
+    let pid_file = run_dir.join(AGENT_BROKER_PID_FILE);
+    fs::symlink_metadata(&pid_file).is_ok() && !is_broker_running(run_dir)
+}
+
 /// Result of probing whether a machine's dedicated `agent-v2.sock` broker is usable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentV2Status {
-    /// Machine is running and unpaused, and `<run_dir>/agent-v2.sock` does not exist.
+    /// Machine is running and unpaused, and `<run_dir>/agent-v2.sock` is absent (or left behind by
+    /// a dead broker).
     Absent,
     /// Machine is running and unpaused, and `<run_dir>/agent-v2.sock` is a valid owner-matched socket.
     Ready,
@@ -94,6 +111,7 @@ pub(crate) fn probe_for_uid(machines: &Path, machine: &Machine, expected_uid: u3
             AgentV2Status::Refused(format!("Could not inspect the guest's v2 agent socket: {error}"))
         }
         Ok(_) => match check_socket_metadata(&path, expected_uid) {
+            Ok(()) if is_broker_dead(&run_dir) => AgentV2Status::Absent,
             Ok(()) => AgentV2Status::Ready,
             Err(error) => AgentV2Status::Refused(error.message),
         },
@@ -106,6 +124,9 @@ pub struct AgentSockConnector {
     cancel: Arc<AtomicBool>,
     expected_uid: u32,
     connect_timeout: Duration,
+    /// First observed VMM process identity for this connector; later retries never cross into a
+    /// restarted VM run.
+    run_pid: Mutex<Option<process::Pid>>,
 }
 
 impl AgentSockConnector {
@@ -115,6 +136,7 @@ impl AgentSockConnector {
             cancel: Arc::new(AtomicBool::new(false)),
             expected_uid: current_euid(),
             connect_timeout: CONNECT_TIMEOUT,
+            run_pid: Mutex::new(None),
         }
     }
 
@@ -124,6 +146,7 @@ impl AgentSockConnector {
             cancel: Arc::new(AtomicBool::new(false)),
             expected_uid: current_euid(),
             connect_timeout: CONNECT_TIMEOUT,
+            run_pid: Mutex::new(None),
         }
     }
 
@@ -142,7 +165,23 @@ impl AgentSockConnector {
         self.cancel.load(Ordering::Acquire)
     }
 
-    fn connect_bounded(&self, path: &Path) -> Result<UnixStream, ConnectError> {
+    /// Checks that the machine is still running in the very same VM run first seen by this connector.
+    fn check_same_run(&self, run_dir: &Path, machine_name: &str) -> Result<process::Pid, ConnectError> {
+        let pid = check_running(run_dir, machine_name)?;
+        let mut recorded = self.run_pid.lock().unwrap_or_else(|e| e.into_inner());
+        match recorded.as_ref() {
+            Some(first) if *first != pid => {
+                Err(unreachable("The machine restarted while connecting to its v2 agent socket."))
+            }
+            Some(_) => Ok(pid),
+            None => {
+                *recorded = Some(pid.clone());
+                Ok(pid)
+            }
+        }
+    }
+
+    fn connect_bounded(&self, path: &Path, run_dir: Option<&Path>) -> Result<UnixStream, ConnectError> {
         if path.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(unreachable(format!(
                 "Agent v2 socket path exceeds macOS limit ({MAX_SOCKET_PATH} bytes)."
@@ -173,34 +212,41 @@ impl AgentSockConnector {
                     verify_peer_uid(&stream, self.expected_uid).inspect_err(|_| {
                         let _ = stream.shutdown(Shutdown::Both);
                     })?;
+                    tune_socket_buffers(&stream);
                     return Ok(stream);
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionRefused
-                    ) =>
-                {
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
                     if self.is_cancelled() {
                         return Err(cancelled());
                     }
-                    let cap = if error.kind() == ErrorKind::ConnectionRefused {
-                        refused_deadline
-                    } else {
-                        deadline
-                    };
-                    let Some(remaining) =
-                        cap.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+                    if run_dir.is_some_and(is_broker_dead) {
+                        return Err(unreachable(
+                            "The guest's v2 agent socket is not accepting connections (agent-broker is not running).",
+                        ));
+                    }
+                    let Some(remaining) = refused_deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|left| !left.is_zero())
                     else {
-                        let detail = if error.kind() == ErrorKind::ConnectionRefused {
-                            format!("Could not connect to the guest's v2 agent socket: {error}")
-                        } else {
-                            format!("Timed out connecting to the guest's v2 agent socket: {error}")
-                        };
-                        return Err(unreachable(detail));
+                        return Err(unreachable(format!(
+                            "Could not connect to the guest's v2 agent socket: {error}"
+                        )));
                     };
-                    let should_sleep =
-                        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused);
+                    last_error = Some(error);
+                    thread::sleep(remaining.min(CONNECT_RETRY_SLICE));
+                }
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled());
+                    }
+                    let Some(remaining) =
+                        deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+                    else {
+                        return Err(unreachable(format!(
+                            "Timed out connecting to the guest's v2 agent socket: {error}"
+                        )));
+                    };
+                    let should_sleep = error.kind() == ErrorKind::WouldBlock;
                     last_error = Some(error);
                     if should_sleep {
                         thread::sleep(remaining.min(CONNECT_RETRY_SLICE));
@@ -243,40 +289,53 @@ impl GuestConnector for AgentSockConnector {
         let (path, before) = match &self.target {
             Target::Machine(target) => {
                 let run_dir = store::run_folder(&target.machines, &target.machine.id);
-                let pid = check_running(&run_dir, &target.machine.name)?;
+                self.check_same_run(&run_dir, &target.machine.name)?;
                 let path = socket_path(&target.machines, &target.machine.id);
-                (path, Some((target, run_dir, pid)))
+                (path, Some((target, run_dir)))
             }
             Target::Socket { path, .. } => (path.clone(), None),
         };
 
+        let refine_error = |error: ConnectError| -> ConnectError {
+            if self.is_cancelled() {
+                return cancelled();
+            }
+            if let Some((target, run_dir)) = &before
+                && let Err(run_err) = self.check_same_run(run_dir, &target.machine.name)
+            {
+                return run_err;
+            }
+            error
+        };
+
         if let Err(error) = check_socket_metadata(&path, self.expected_uid) {
-            return Err(if self.is_cancelled() { cancelled() } else { error });
+            return Err(refine_error(error));
         }
         if self.is_cancelled() {
             return Err(cancelled());
         }
 
-        let result = self.connect_bounded(&path);
+        let run_dir_ref = before.as_ref().map(|(_, dir)| dir.as_path());
+        let result = self.connect_bounded(&path, run_dir_ref);
         if self.is_cancelled() {
             if let Ok(stream) = result {
                 let _ = stream.shutdown(Shutdown::Both);
             }
             return Err(cancelled());
         }
-        let stream = result?;
+        let stream = match result {
+            Ok(stream) => stream,
+            Err(error) => return Err(refine_error(error)),
+        };
 
-        if let Some((target, run_dir, pid_before)) = before {
-            let pid_after = check_running(&run_dir, &target.machine.name).inspect_err(|_| {
+        if let Some((target, run_dir)) = before {
+            if let Err(error) = self.check_same_run(&run_dir, &target.machine.name) {
                 let _ = stream.shutdown(Shutdown::Both);
-            })?;
+                return Err(error);
+            }
             if self.is_cancelled() {
                 let _ = stream.shutdown(Shutdown::Both);
                 return Err(cancelled());
-            }
-            if pid_after != pid_before {
-                let _ = stream.shutdown(Shutdown::Both);
-                return Err(unreachable("The machine restarted while connecting to its v2 agent socket."));
             }
         }
         Ok(Box::new(stream))
@@ -310,6 +369,27 @@ fn check_socket_metadata(path: &Path, expected_uid: u32) -> Result<(), ConnectEr
         return Err(unreachable("Refusing to use guest v2 agent socket: socket belongs to another user."));
     }
     Ok(())
+}
+
+fn tune_socket_buffers(stream: &UnixStream) {
+    let size: libc::c_int = 256 * 1024;
+    // SAFETY: `stream` owns a valid Unix socket descriptor and `size` is a valid `c_int`.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
 }
 
 fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), ConnectError> {

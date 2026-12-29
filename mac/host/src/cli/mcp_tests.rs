@@ -276,11 +276,12 @@ fn cp_cli_single_file_rejections_and_json_contract() {
     let link = dir.path().join("link.txt");
     symlink(&src, &link).unwrap();
 
-    // Recursive flags rejected with exit 2.
+    // Recursive flags require a folder (regular file rejected with 125) and take no value (exit 2).
     for flag in ["-r", "-R", "--recursive"] {
         let (code, _, _) = call_cli(&machines, &["cp", flag, src.to_str().unwrap(), "box1:/tmp/a"]);
-        assert_eq!(code, 2, "{flag} should return 2");
+        assert_eq!(code, 125, "{flag} on a regular file should return 125");
     }
+    assert_eq!(call_cli(&machines, &["cp", "--recursive=1", src.to_str().unwrap(), "box1:/tmp/a"]).0, 2);
 
     // Upload succeeds with JSON payload.
     let (code, out, _) = call_cli(&machines, &["cp", src.to_str().unwrap(), "box1:/tmp/a", "--json"]);
@@ -357,7 +358,7 @@ fn json_output_across_commands_confirmations_and_exceptions() {
     assert_eq!(list[0]["allow_mcp_exec"], true);
     assert_eq!(list[0]["allow_mcp_admin"], true);
     assert_eq!(list[0]["mcp_cp_max_mib"], 128);
-    assert_eq!(list[0]["mcp_folders"], json!([{ "name": "work", "mode": "read_write" }]));
+    assert_eq!(list[0]["mcp_folders"], json!([{ "name": "work", "mode": "read_write", "hidden": false }]));
     assert!(!out.contains(&shared_real.display().to_string()), "list --json leaked host path: {out}");
 
     // Warning goes to stderr when --json is active (disk-flush none).
@@ -605,6 +606,7 @@ fn mcp_agent_gates_caps_confinement_and_stdin_eof_cancel() {
             name: "ro".into(),
             path: folder_real.display().to_string(),
             mode: McpFolderMode::Read,
+            hidden: false,
         }],
     )
     .unwrap();
@@ -627,6 +629,7 @@ fn mcp_agent_gates_caps_confinement_and_stdin_eof_cancel() {
             name: "ro".into(),
             path: folder_real.display().to_string(),
             mode: McpFolderMode::ReadWrite,
+            hidden: false,
         }],
     )
     .unwrap();

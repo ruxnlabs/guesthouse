@@ -20,10 +20,75 @@ fn parses_lifecycle_and_snapshot_commands() {
                 name: "proj".into(),
                 path: "/work/proj".into(),
                 mode: "read-write".into(),
+                hidden: false,
             },
             json: true,
         }
     );
+    assert_eq!(
+        parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj", "read-write", "--hidden"])).unwrap(),
+        Command::McpFolder {
+            machine: "win11".into(),
+            action: McpFolderAction::Add {
+                name: "proj".into(),
+                path: "/work/proj".into(),
+                mode: "read-write".into(),
+                hidden: true,
+            },
+            json: false,
+        }
+    );
+    assert_eq!(
+        parse(&s(&["mcp-folder", "win11", "add", "--hidden", "proj", "/work/proj", "read-write", "--json"]))
+            .unwrap(),
+        Command::McpFolder {
+            machine: "win11".into(),
+            action: McpFolderAction::Add {
+                name: "proj".into(),
+                path: "/work/proj".into(),
+                mode: "read-write".into(),
+                hidden: true,
+            },
+            json: true,
+        }
+    );
+    assert_eq!(
+        parse(&s(&["mcp-folder", "win11", "add", "proj", "--hidden", "/work/proj", "read-write"])).unwrap(),
+        Command::McpFolder {
+            machine: "win11".into(),
+            action: McpFolderAction::Add {
+                name: "proj".into(),
+                path: "/work/proj".into(),
+                mode: "read-write".into(),
+                hidden: true,
+            },
+            json: false,
+        }
+    );
+    assert_eq!(
+        parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj", "--hidden", "read-write"])).unwrap(),
+        Command::McpFolder {
+            machine: "win11".into(),
+            action: McpFolderAction::Add {
+                name: "proj".into(),
+                path: "/work/proj".into(),
+                mode: "read-write".into(),
+                hidden: true,
+            },
+            json: false,
+        }
+    );
+    assert!(parse(&s(&["mcp-folder", "win11", "list", "--hidden"])).is_err());
+    assert!(parse(&s(&["mcp-folder", "win11", "remove", "proj", "--hidden"])).is_err());
+    assert!(
+        parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj", "read-write", "--hidden=yes"]))
+            .is_err()
+    );
+    assert!(
+        parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj", "read-write", "--bogus"])).is_err()
+    );
+    assert!(parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj"])).is_err());
+    assert!(parse(&s(&["mcp-folder", "win11", "add", "proj", "/work/proj", "read-write", "extra"])).is_err());
     assert_eq!(
         parse(&s(&["start", "win11", "--no-wait"])).unwrap(),
         Command::Start { machine: "win11".into(), wait: false, json: false }
@@ -68,6 +133,7 @@ fn parses_exec_cp_and_rejects_json_on_exceptions_and_valued_flags() {
             cwd: Some("/tmp".into()),
             env: vec![("A".into(), "1".into())],
             admin: true,
+            stdin: false,
             json: true,
             timeout_ms: Some(120_000),
         })
@@ -85,10 +151,10 @@ fn parses_exec_cp_and_rejects_json_on_exceptions_and_valued_flags() {
                 remote_src: "/tmp/a".into(),
                 local_dst: "/tmp/b".into(),
             },
+            recursive: false,
             json: true,
         })
     );
-    assert!(parse(&s(&["cp", "-r", "vm:/tmp/a", "/tmp/b"])).is_err());
 
     for cmd in ["help", "command", "log", "ssh", "shell", "screen", "mcp-screen", "mcp-agent"] {
         assert!(parse(&s(&[cmd, "vm", "--json"])).is_err(), "{cmd} must reject --json");

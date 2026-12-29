@@ -32,7 +32,7 @@ const CLEANUP_LOCK_WAIT: Duration = Duration::from_millis(100);
 const CLEANUP_LOCK_POLL: Duration = Duration::from_millis(1);
 
 pub(crate) const FOLDER_UNSUPPORTED_MESSAGE: &str =
-    "Folder copy is not supported yet until the folder entry format is confirmed.";
+    "The source is a folder. Use -r or --recursive to copy it.";
 pub(crate) const PUT_UNCONFIRMED_CLEANUP_WARNING: &str =
     "Guest cleanup was not confirmed; an unfinished temporary file (.gh-cp-*) may still remain on the guest.";
 pub(crate) const STAGING_CREATION_IN_PROGRESS_WARNING: &str = "Staging file creation was still in progress when cancelled; an unfinished staging file (whose name starts with .gh-cp-) may still be there.";
@@ -213,6 +213,125 @@ impl AnchoredDir {
         Self { fd: Arc::new(fd) }
     }
 
+    pub(crate) fn dev_ino(&self) -> io::Result<(u64, u64)> {
+        let st = fstat_fd(&self.fd)?;
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    /// Returns `true` when this directory sits on a case-insensitive filesystem (e.g. default APFS).
+    pub(crate) fn is_case_insensitive(&self) -> bool {
+        // SAFETY: `self.fd` is a valid open directory fd and `_PC_CASE_SENSITIVE` is a valid Darwin pathconf key.
+        let val = unsafe { libc::fpathconf(self.fd.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+        val == 0
+    }
+
+    /// Reopens this directory handle with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` for `fdopendir`,
+    /// cross-checking `(st_dev, st_ino)` against the original handle.
+    pub(crate) fn open_dir_read_self(&self) -> io::Result<OwnedFd> {
+        let expected = self.dev_ino()?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid directory fd and `c"."` is NUL-terminated.
+        let raw = unsafe { libc::openat(self.fd.as_raw_fd(), c".".as_ptr(), flags) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly acquired, unique file descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        let st = fstat_fd(&owned)?;
+        if (st.st_dev as u64, st.st_ino as u64) != expected {
+            return Err(io::Error::new(ErrorKind::NotFound, "The folder was moved or replaced."));
+        }
+        Ok(owned)
+    }
+
+    pub(crate) fn fstat_self(&self) -> io::Result<libc::stat> {
+        fstat_fd(&self.fd)
+    }
+
+    /// Opens a child directory component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    pub(crate) fn open_sub_dir_read_nofollow(&self, component: &str) -> io::Result<OwnedFd> {
+        validate_single_component(component)?;
+        let c_name = cstring_component(component)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid open directory fd and `c_name` is NUL-terminated.
+        let raw = unsafe { libc::openat(self.fd.as_raw_fd(), c_name.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly acquired, unique file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    /// Creates a new regular file exclusively beneath this handle without following symlinks.
+    pub(crate) fn open_file_create_excl_nofollow(&self, component: &str, mode: u32) -> io::Result<OwnedFd> {
+        validate_single_component(component)?;
+        let c_name = cstring_component(component)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid open directory fd and `c_name` is NUL-terminated.
+        let raw = unsafe {
+            libc::openat(self.fd.as_raw_fd(), c_name.as_ptr(), flags, (mode & 0o777) as libc::c_uint)
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly acquired, unique file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    pub(crate) fn mkdirat_in(&self, component: &str, mode: u32) -> io::Result<()> {
+        validate_single_component(component)?;
+        let c_name = cstring_component(component)?;
+        // SAFETY: `self.fd` is a valid directory fd and `c_name` is NUL-terminated.
+        let rc =
+            unsafe { libc::mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), (mode & 0o777) as libc::mode_t) };
+        if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    pub(crate) fn unlinkat_flags(&self, component: &str, flags: libc::c_int) -> io::Result<()> {
+        validate_single_component(component)?;
+        let c_name = cstring_component(component)?;
+        // SAFETY: `self.fd` is a valid directory fd and `c_name` is NUL-terminated.
+        let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), flags) };
+        if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Atomically moves `from` inside `src_dir` to `to` inside `self`, refusing to replace an
+    /// existing entry via Darwin `renameatx_np(..., RENAME_EXCL)`. Never falls back to an
+    /// overwrite-capable `renameat`.
+    pub(crate) fn rename_from_dir_excl(&self, src_dir: &AnchoredDir, from: &str, to: &str) -> io::Result<()> {
+        validate_single_component(from)?;
+        validate_single_component(to)?;
+        let c_from = cstring_component(from)?;
+        let c_to = cstring_component(to)?;
+        // SAFETY: both directory fds are valid and both names are NUL-terminated.
+        let rc = unsafe {
+            libc::renameatx_np(
+                src_dir.fd.as_raw_fd(),
+                c_from.as_ptr(),
+                self.fd.as_raw_fd(),
+                c_to.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// Sets a child's permissions by name (`AT_SYMLINK_NOFOLLOW`), for a folder that can't be opened:
+    /// `O_SEARCH` needs its `x`, even for its owner.
+    pub(crate) fn chmod_child_nofollow(&self, component: &str, mode: u32) -> io::Result<()> {
+        validate_single_component(component)?;
+        let c_name = cstring_component(component)?;
+        let mode = (mode & 0o777) as libc::mode_t;
+        // SAFETY: `self.fd` is a valid directory fd and `c_name` is NUL-terminated.
+        let rc =
+            unsafe { libc::fchmodat(self.fd.as_raw_fd(), c_name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    pub(crate) fn fchmod_self(&self, mode: u32) -> io::Result<()> {
+        fchmod_fd(&self.fd, mode)
+    }
+
     /// Opens a directory allowing symlinks along ancestor components (used for CLI `cp` parents,
     /// where macOS paths commonly traverse `/tmp -> /private/tmp`).
     pub(crate) fn open(folder: &Path) -> io::Result<Self> {
@@ -335,6 +454,12 @@ pub(crate) fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
+pub(crate) fn fchmod_fd(fd: &OwnedFd, mode: u32) -> io::Result<()> {
+    // SAFETY: `fd` is a live open descriptor.
+    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), (mode & 0o777) as libc::mode_t) };
+    if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 pub(crate) fn clear_nonblock(fd: &OwnedFd) {
     // SAFETY: `F_GETFL` reads descriptor status flags without pointers.
     let current = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
@@ -350,11 +475,11 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(text).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL byte"))
 }
 
-fn cstring_component(name: &str) -> io::Result<CString> {
+pub(crate) fn cstring_component(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path component contains NUL"))
 }
 
-fn validate_single_component(component: &str) -> io::Result<()> {
+pub(crate) fn validate_single_component(component: &str) -> io::Result<()> {
     if component.is_empty() || component == "." || component == ".." || component.contains(['/', '\0']) {
         return Err(io::Error::new(ErrorKind::InvalidInput, "invalid path component"));
     }
@@ -392,7 +517,7 @@ fn renameat_in(dir: &AnchoredDir, from: &str, to: &str) -> io::Result<()> {
     if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-fn random_hex(bytes_len: usize) -> io::Result<String> {
+pub(crate) fn random_hex(bytes_len: usize) -> io::Result<String> {
     let mut raw = vec![0u8; bytes_len];
     File::open("/dev/urandom")?.read_exact(&mut raw)?;
     let mut out = String::with_capacity(bytes_len * 2);
@@ -415,7 +540,7 @@ pub(crate) fn check_target_entry(dir: &AnchoredDir, name: &str) -> Result<(), St
     }
 }
 
-fn validate_local_entry_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_local_entry_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err("Destination must name a file inside the target directory.".into());
     }
@@ -432,7 +557,7 @@ pub(crate) fn validate_untrusted_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn remote_basename(remote_src: &str, path_style: GuestPathStyle) -> Result<&str, String> {
+pub(crate) fn remote_basename(remote_src: &str, path_style: GuestPathStyle) -> Result<&str, String> {
     if remote_src.is_empty() {
         return Err("The remote source path cannot be empty.".into());
     }
@@ -450,17 +575,17 @@ fn remote_basename(remote_src: &str, path_style: GuestPathStyle) -> Result<&str,
     Ok(name)
 }
 
-fn strip_trailing_slashes(path: &str) -> &str {
+pub(crate) fn strip_trailing_slashes(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() { "/" } else { trimmed }
 }
 
-enum AnchoredPath<'a> {
+pub(crate) enum AnchoredPath<'a> {
     DirSelf(&'a str),
     Child { parent: &'a str, name: &'a str },
 }
 
-fn split_path_for_anchor(trimmed: &str) -> AnchoredPath<'_> {
+pub(crate) fn split_path_for_anchor(trimmed: &str) -> AnchoredPath<'_> {
     if matches!(trimmed, "/" | "." | "..") {
         return AnchoredPath::DirSelf(trimmed);
     }

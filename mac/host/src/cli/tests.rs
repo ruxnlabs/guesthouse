@@ -180,6 +180,27 @@ fn virtiofs_writes_are_explicit_and_limited_to_the_selected_folder() {
 }
 
 #[test]
+fn set_network_accepts_off_as_alias_for_none() {
+    let dir = scratch();
+    let machines = dir.0.join("Support/Machines");
+    let vm = machines.join("netvm");
+    fs::create_dir_all(&vm).unwrap();
+    fs::write(
+        vm.join(store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "netvm", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_str(&machines, &["set", "netvm", "network", "off"]).unwrap();
+    assert_eq!(store::find(&machines, "netvm").unwrap().network.mode, crate::network::NetworkMode::None);
+    let err = run_str(&machines, &["set", "netvm", "network", "bogus"]).unwrap_err();
+    assert!(err.to_string().contains("nat, none, off, or bridged"), "{err}");
+}
+
+#[test]
 fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
     let dir = scratch();
     let machines = dir.0.join("Machines");
@@ -311,7 +332,7 @@ fn duplicate_flags_and_network_off() {
         assert_eq!(mode(), NetworkMode::None);
     }
     let refused = run_str(&machines, &["set", "vm", "network", "sideways"]).unwrap_err();
-    assert!(matches!(refused, Problem::Usage(said) if said == "network expects nat, none, or bridged."));
+    assert!(matches!(refused, Problem::Usage(said) if said == "network expects nat, none, off, or bridged."));
     assert_eq!(mode(), NetworkMode::None);
 }
 

@@ -31,11 +31,25 @@ pub(super) fn parse_mcp_folder(rest: &[String], json: bool) -> Result<Command, P
             McpFolderAction::List
         }
         "add" => {
-            let name = need(rest, 2, "folder name")?.to_owned();
-            let path = need(rest, 3, "folder path")?.to_owned();
-            let mode = need(rest, 4, "mode (read, write, or read-write)")?.to_owned();
-            ensure_consumed(rest, 5)?;
-            McpFolderAction::Add { name, path, mode }
+            let mut hidden = false;
+            let mut positional = Vec::with_capacity(3);
+            for arg in &rest[2..] {
+                match arg.as_str() {
+                    "--hidden" => hidden = true,
+                    other if other.starts_with("--hidden=") => {
+                        return Err(usage_err("--hidden takes no value."));
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(usage_err(format!("Unknown flag `{other}` for mcp-folder add.")));
+                    }
+                    _ => positional.push(arg.clone()),
+                }
+            }
+            let name = need(&positional, 0, "folder name")?.to_owned();
+            let path = need(&positional, 1, "folder path")?.to_owned();
+            let mode = need(&positional, 2, "mode (read, write, or read-write)")?.to_owned();
+            ensure_consumed(&positional, 3)?;
+            McpFolderAction::Add { name, path, mode, hidden }
         }
         "remove" => {
             let name = need(rest, 2, "folder name")?.to_owned();

@@ -2,7 +2,9 @@
 //! `guesthouse-vm exec`: runs one command in a running guest strictly over `agent-v2.sock`.
 
 use crate::cli::{Problem, find_machine};
-use crate::guest_exec::{AgentSockConnector, ExecOptions, LiveWriter, Output, run_exec};
+use crate::guest_exec::{
+    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, run_exec_with_stdin,
+};
 use guesthouse_basics::text::shown;
 use guesthouse_guest_exec::result::{CLI_OTHER_EXIT_CODE, DEFAULT_JSON_STREAM_LIMIT};
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, map_cli_exit_code};
@@ -19,6 +21,7 @@ const TIMEOUT: &str = "--timeout";
 const CWD: &str = "--cwd";
 const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
+const STDIN: &str = "--stdin";
 const JSON: &str = "--json";
 const SEPARATOR: &str = "--";
 const SIGNAL_POLL: Duration = Duration::from_millis(10);
@@ -34,6 +37,7 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub admin: bool,
+    pub stdin: bool,
     pub json: bool,
     pub timeout_ms: Option<u64>,
 }
@@ -48,6 +52,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("cwd", &self.cwd)
             .field("env", &env)
             .field("admin", &self.admin)
+            .field("stdin", &self.stdin)
             .field("json", &self.json)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
@@ -55,7 +60,7 @@ impl std::fmt::Debug for ExecRequest {
 }
 
 impl ExecRequest {
-    pub(super) fn to_open(&self) -> ExecOpen {
+    pub(crate) fn to_open(&self) -> ExecOpen {
         ExecOpen {
             command: self.command.clone(),
             args: self.args.clone(),
@@ -85,13 +90,14 @@ pub fn wants_json(arguments: &[String]) -> bool {
 
 /// Parses `exec` arguments, preserving `--` separation, repeatable `--env`, and verbatim args.
 /// Never echoes `--env` values in parse errors.
-pub(super) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
+pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     let mut machine: Option<&str> = None;
     let mut extra_before_sep = false;
     let mut timeout_ms: Option<u64> = None;
     let mut cwd: Option<&str> = None;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut admin = false;
+    let mut stdin = false;
     let mut json = false;
     let mut command_words: Option<&[String]> = None;
 
@@ -105,6 +111,10 @@ pub(super) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
             }
             ADMIN => {
                 admin = true;
+                index += 1;
+            }
+            STDIN => {
+                stdin = true;
                 index += 1;
             }
             JSON => {
@@ -144,7 +154,7 @@ pub(super) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     ENV => "exec takes --env KEY=VALUE, not --env=...".to_owned(),
                     TIMEOUT => "exec takes --timeout DURATION, not --timeout=...".to_owned(),
                     CWD => "exec takes --cwd DIR, not --cwd=...".to_owned(),
-                    ADMIN | JSON if other.contains('=') => format!("{option} takes no value."),
+                    ADMIN | STDIN | JSON if other.contains('=') => format!("{option} takes no value."),
                     _ => format!("exec has no option {option}."),
                 };
                 return Err(Problem::Usage(message));
@@ -183,6 +193,7 @@ pub(super) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
         cwd: cwd.map(str::to_owned),
         env,
         admin,
+        stdin,
         json,
         timeout_ms,
     })
@@ -271,14 +282,31 @@ pub(super) fn run(
         Ok(machine) => machine,
         Err(error) => return report_early_failure(error.to_string(), request.json, live_stdio, out, err),
     };
+    let stdin = if request.stdin {
+        match dup_cloexec(&io::stdin()) {
+            Ok(fd) => StdinSource::Reader(Box::new(File::from(fd))),
+            Err(error) => {
+                return report_early_failure(
+                    format!("Could not duplicate stdin: {error}."),
+                    request.json,
+                    live_stdio,
+                    out,
+                    err,
+                );
+            }
+        }
+    } else {
+        StdinSource::None
+    };
     let options = ExecOptions::default();
     let _signals = SignalRelay::start(options.cancel.clone());
     let connector =
         AgentSockConnector::new(machines.to_path_buf(), machine).with_cancel(options.cancel.clone());
     if request.json {
-        let result = run_exec(
+        let result = run_exec_with_stdin(
             &connector,
             request.to_open(),
+            stdin,
             Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
             &options,
         );
@@ -297,11 +325,22 @@ pub(super) fn run(
             Ok(writer) => writer,
             Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
-        let result = run_exec(&connector, request.to_open(), Output::Live { stdout, stderr }, &options);
+        let result = run_exec_with_stdin(
+            &connector,
+            request.to_open(),
+            stdin,
+            Output::Live { stdout, stderr },
+            &options,
+        );
         return Ok(finish_live(&result, &mut diagnostics));
     }
-    let result =
-        run_exec(&connector, request.to_open(), Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT }, &options);
+    let result = run_exec_with_stdin(
+        &connector,
+        request.to_open(),
+        stdin,
+        Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
+        &options,
+    );
     if !result.stdout.is_empty() {
         out.write_all(result.stdout.as_bytes())?;
         out.flush()?;

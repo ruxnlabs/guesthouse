@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 const SOURCE_POOL_BUFFERS: usize = 4;
 pub(crate) const MAX_IO_WORKERS: usize = 4;
-const WORKER_JOIN_GRACE: Duration = Duration::from_millis(50);
+pub(crate) const WORKER_JOIN_GRACE: Duration = Duration::from_millis(50);
 const SLOT_WAIT_BUDGET: Duration = Duration::from_millis(250);
 pub(crate) const TOO_MANY_STALLED_IO_MESSAGE: &str =
     "Too many stalled local file operations are still pending.";
@@ -35,7 +35,7 @@ struct WorkerPool {
 static WORKER_POOL: WorkerPool =
     WorkerPool { state: Mutex::new(WorkerPoolState { active: 0, detached: 0 }), cond: Condvar::new() };
 
-struct WorkerSlot {
+pub(crate) struct WorkerSlot {
     released: bool,
 }
 
@@ -56,7 +56,7 @@ impl Drop for WorkerSlot {
     }
 }
 
-fn reserve_slot(cancel: &AtomicBool, look: Duration) -> Result<WorkerSlot, CpResult> {
+pub(crate) fn reserve_slot(cancel: &AtomicBool, look: Duration) -> Result<WorkerSlot, CpResult> {
     if cancel.load(Ordering::Acquire) {
         return Err(cp_failed(ExecError::Cancelled, "Nothing was started."));
     }
@@ -90,24 +90,24 @@ struct WorkerExitState {
     detached: bool,
 }
 
-struct WorkerTracker {
+pub(crate) struct WorkerTracker {
     state: Mutex<WorkerExitState>,
     cond: Condvar,
 }
 
 impl WorkerTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: Mutex::new(WorkerExitState { exited: false, detached: false }), cond: Condvar::new() }
     }
 }
 
-struct WorkerExitGuard {
+pub(crate) struct WorkerExitGuard {
     tracker: Arc<WorkerTracker>,
     slot: WorkerSlot,
 }
 
 impl WorkerExitGuard {
-    fn new(tracker: Arc<WorkerTracker>, slot: WorkerSlot) -> Self {
+    pub(crate) fn new(tracker: Arc<WorkerTracker>, slot: WorkerSlot) -> Self {
         Self { tracker, slot }
     }
 }
@@ -131,21 +131,21 @@ impl Drop for WorkerExitGuard {
     }
 }
 
-struct ManagedWorker<T> {
+pub(crate) struct ManagedWorker<T> {
     tracker: Arc<WorkerTracker>,
     thread: Option<JoinHandle<Option<T>>>,
 }
 
 impl<T> ManagedWorker<T> {
-    fn new(tracker: Arc<WorkerTracker>, thread: JoinHandle<Option<T>>) -> Self {
+    pub(crate) fn new(tracker: Arc<WorkerTracker>, thread: JoinHandle<Option<T>>) -> Self {
         Self { tracker, thread: Some(thread) }
     }
 
-    fn join(mut self) -> Option<T> {
+    pub(crate) fn join(mut self) -> Option<T> {
         self.thread.take().and_then(|handle| handle.join().ok().flatten())
     }
 
-    fn finish(mut self, grace: Duration) -> Option<T> {
+    pub(crate) fn finish(mut self, grace: Duration) -> Option<T> {
         let handle = self.thread.take()?;
         finish_or_detach(&self.tracker, handle, grace)
     }

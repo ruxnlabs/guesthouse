@@ -52,13 +52,19 @@ impl McpFolderMode {
     }
 }
 
-/// Named host folder allowlisted for single-file MCP copies. Only `name` and `mode` are exposed in
-/// `list --json`; `path` stays local to the Mac host.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Named host folder allowlisted for MCP file and folder copies. Only `name`, `mode`, and `hidden`
+/// are exposed in `list --json`; `path` stays local to the Mac host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpFolder {
     pub name: String,
     pub path: String,
     pub mode: McpFolderMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 impl Machine {
@@ -189,13 +195,22 @@ mod tests {
         )
         .unwrap();
 
-        let b = McpFolder { name: "b".into(), path: "/tmp/b".into(), mode: McpFolderMode::Write };
+        let b =
+            McpFolder { name: "b".into(), path: "/tmp/b".into(), mode: McpFolderMode::Write, hidden: false };
         add_mcp_folder(&machines, "dev", &b).unwrap();
         assert!(add_mcp_folder(&machines, "dev", &b).unwrap_err().contains("Already has"));
 
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved["mcp_folders"][0]["future"], "keep");
         assert_eq!(saved["mcp_folders"][1]["name"], "b");
+        assert!(saved["mcp_folders"][1].get("hidden").is_none());
+
+        let h =
+            McpFolder { name: "h".into(), path: "/tmp/h".into(), mode: McpFolderMode::Read, hidden: true };
+        add_mcp_folder(&machines, "dev", &h).unwrap();
+        let saved_h: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved_h["mcp_folders"][2]["hidden"], true);
+        assert_eq!(remove_mcp_folder(&machines, "dev", "h").unwrap(), h);
 
         let removed = remove_mcp_folder(&machines, "dev", "b").unwrap();
         assert_eq!(removed, b);

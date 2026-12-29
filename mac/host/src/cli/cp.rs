@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! `guesthouse-vm cp`: copies one file to or from a running guest strictly over `agent-v2.sock`.
+//! `guesthouse-vm cp`: copies a file or folder to or from a running guest strictly over `agent-v2.sock`.
 
 use crate::cli::exec::{DIAGNOSTIC_WRITE_TIMEOUT, SignalRelay, dup_bounded_writer};
 use crate::cli::{Problem, find_machine};
-use crate::guest_exec::{AgentSockConnector, CpOptions, run_cp_get, run_cp_put};
+use crate::guest_exec::{
+    AgentSockConnector, CpOptions, run_cp_dir_get, run_cp_dir_put, run_cp_get, run_cp_put,
+};
 use guesthouse_basics::text::shown;
 use guesthouse_guest_exec::paths::{CpEndpoint, parse_cp_args};
 use guesthouse_guest_exec::{CpResult, ExecError};
@@ -11,6 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 const JSON: &str = "--json";
+const RECURSIVE: &str = "--recursive";
 const SEPARATOR: &str = "--";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +25,7 @@ pub enum CpDirection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpRequest {
     pub direction: CpDirection,
+    pub recursive: bool,
     pub json: bool,
 }
 
@@ -72,9 +76,10 @@ pub fn report_context_error(arguments: &[String], message: String, out: &mut dyn
     cp_exit_code(&result)
 }
 
-/// Parses `guesthouse-vm cp <src> <dst> [--json]`.
+/// Parses `guesthouse-vm cp [-r|-R|--recursive] <src> <dst> [--json]`.
 pub(super) fn parse(rest: &[String]) -> Result<CpRequest, Problem> {
     let mut json = false;
+    let mut recursive = false;
     let mut words: Vec<&str> = Vec::new();
     let mut after_sep = false;
 
@@ -89,14 +94,16 @@ pub(super) fn parse(rest: &[String]) -> Result<CpRequest, Problem> {
                 json = true;
                 continue;
             }
+            if matches!(word, "-r" | "-R" | RECURSIVE) {
+                recursive = true;
+                continue;
+            }
             if word.starts_with('-') {
                 let option = word.split_once('=').map_or(word, |(name, _)| name);
                 let message = match option {
                     JSON if word.contains('=') => "--json takes no value.".to_owned(),
-                    "-r" | "-R" | "--recursive" => {
-                        "cp does not support recursive folder copy yet; only single files are supported."
-                            .to_owned()
-                    }
+                    RECURSIVE if word.contains('=') => "--recursive takes no value.".to_owned(),
+                    "-r" | "-R" if word.contains('=') => format!("{option} takes no value."),
                     _ => format!("cp has no option {option}."),
                 };
                 return Err(Problem::Usage(message));
@@ -129,7 +136,7 @@ pub(super) fn parse(rest: &[String]) -> Result<CpRequest, Problem> {
         }
     };
 
-    Ok(CpRequest { direction, json })
+    Ok(CpRequest { direction, recursive, json })
 }
 
 pub(super) fn run(
@@ -147,12 +154,18 @@ pub(super) fn run(
     let _signals = SignalRelay::start(options.cancel.clone());
     let connector =
         AgentSockConnector::new(machines.to_path_buf(), machine).with_cancel(options.cancel.clone());
-    let result = match &request.direction {
-        CpDirection::Get { remote_src, local_dst, .. } => {
+    let result = match (&request.direction, request.recursive) {
+        (CpDirection::Get { remote_src, local_dst, .. }, false) => {
             run_cp_get(&connector, remote_src, local_dst, &options)
         }
-        CpDirection::Put { local_src, remote_dst, .. } => {
+        (CpDirection::Put { local_src, remote_dst, .. }, false) => {
             run_cp_put(&connector, local_src, remote_dst, &options)
+        }
+        (CpDirection::Get { remote_src, local_dst, .. }, true) => {
+            run_cp_dir_get(&connector, remote_src, local_dst, &options)
+        }
+        (CpDirection::Put { local_src, remote_dst, .. }, true) => {
+            run_cp_dir_put(&connector, local_src, remote_dst, &options)
         }
     };
     if request.json {
