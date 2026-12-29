@@ -233,6 +233,13 @@ impl AgentSockConnector {
         }
     }
 
+    /// Refuses unless the machine still runs, and in the run that it was in when it was first asked for.
+    fn check_run(&self) -> Result<(), ConnectError> {
+        let Target::Machine(target) = &self.target else { return Ok(()) };
+        not_running(target).map_or(Ok(()), Err)?;
+        check(target, status_looking(&target.context, &target.machine, None, false).qemu)
+    }
+
     fn connect_or_dead(&self) -> Result<Box<dyn GuestStream>, SocketConnectError> {
         if self.is_cancelled() {
             return Err(SocketConnectError::Other(cancelled()));
@@ -369,18 +376,32 @@ impl AgentOrFallback {
         self.use_fallback.load(Ordering::Acquire)
     }
 
+    /// The fallback finds the machine by itself, and that takes its time. So whoever answered there may be the
+    /// guest of a later run, which nothing was sent to yet. If nobody did, that may be since the run is over.
+    fn connect_fallback(&self, unprivileged: bool) -> Result<Box<dyn GuestStream>, ConnectError> {
+        let answer =
+            if unprivileged { self.fallback.connect_unprivileged() } else { self.fallback.connect() };
+        let was_cancelled = answer.as_ref().is_err_and(|error| error.error == ExecError::Cancelled);
+        let Err(changed) = self.primary.check_run() else { return answer };
+        if let Ok(stream) = &answer {
+            let _ = stream.shutdown_both();
+        }
+        match answer {
+            Err(error) if was_cancelled => Err(error),
+            _ if self.primary.is_cancelled() => Err(cancelled()),
+            _ => Err(changed),
+        }
+    }
+
     fn try_primary(&self, unprivileged: bool) -> Result<Box<dyn GuestStream>, ConnectError> {
-        let fallback_connect = || {
-            if unprivileged { self.fallback.connect_unprivileged() } else { self.fallback.connect() }
-        };
         if self.on_fallback() {
-            return fallback_connect();
+            return self.connect_fallback(unprivileged);
         }
         match self.primary.connect_or_dead() {
             Ok(stream) => Ok(stream),
             Err(SocketConnectError::DeadSocket(_)) => {
                 self.use_fallback.store(true, Ordering::Release);
-                fallback_connect()
+                self.connect_fallback(unprivileged)
             }
             Err(SocketConnectError::Other(error)) => Err(error),
         }
