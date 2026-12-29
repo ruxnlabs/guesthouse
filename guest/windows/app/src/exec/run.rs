@@ -5,6 +5,7 @@
 //! output then. It runs as the user though, who can stop or change it. So the agent has a later limit of
 //! its own, and its own job object around the worker, which ends all of it.
 
+use super::command::not_connected;
 use super::control::Stop;
 use super::copy_run;
 use super::frames::{Frames, window_frame};
@@ -26,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess,
     PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, WaitForSingleObject,
 };
 
@@ -358,8 +359,8 @@ impl Running {
                     }
                     asked = Some(Instant::now());
                 } else if now >= connect_by || !self.is_alive() {
-                    let why = "the command's worker didn't connect to the agent";
-                    return Outcome::Over(ExecError::StartFailed, why.to_owned());
+                    let (error, why) = not_connected("command", self.ended_with());
+                    return Outcome::Over(error, why);
                 } else {
                     let look = now + LOOK;
                     control.wake.wait(Some(time_up.map_or(look, |time_up| time_up.min(look))));
@@ -430,6 +431,14 @@ impl Running {
     pub fn is_alive(&self) -> bool {
         // SAFETY: the handle is open.
         unsafe { WaitForSingleObject(self.process.raw(), 0) != WAIT_OBJECT_0 }
+    }
+
+    /// What the worker's process ended with, or `None` while it is there.
+    pub fn ended_with(&self) -> Option<u32> {
+        let mut code = 0;
+        // SAFETY: the handle is open, and the number is written during the call.
+        let is_known = !self.is_alive() && unsafe { GetExitCodeProcess(self.process.raw(), &mut code) } != 0;
+        is_known.then_some(code)
     }
 
     /// Makes sure that all of the command is gone, and gives what to tell the host. The error is for when

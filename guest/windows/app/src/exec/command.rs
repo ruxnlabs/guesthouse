@@ -2,8 +2,8 @@
 //! of it is text, so it is tested on any system.
 
 use crate::broker::{SYSTEM_SID, SessionEntry, target};
-use guesthouse_guest_exec::ExecOpen;
 use guesthouse_guest_exec::windows_cmd::{BATCH_HINT, DEFAULT_PATHEXT, ProgramError};
+use guesthouse_guest_exec::{ExecError, ExecOpen};
 
 /// What a private pipe's name starts with, before 32 hexadecimal digits that nobody can guess.
 const PIPE_PREFIX: &str = "guesthouse-exec-";
@@ -26,6 +26,20 @@ pub fn is_pipe_name(name: &str) -> bool {
 pub fn desktop_session(mut entries: Vec<SessionEntry>, console: i32) -> Option<u32> {
     entries.retain(|entry| entry.id > 0);
     u32::try_from(target("console", &entries, console)).ok().filter(|&session| session != 0)
+}
+
+/// What a process ends with that Windows made while its session is being signed out of, as at the start of a
+/// restart (`STATUS_DLL_INIT_FAILED_LOGOFF`). Windows ends it before its first instruction.
+const SIGNED_OUT: u32 = 0xC000_026B;
+
+/// Why a worker that never connected did nothing of what it was for, by what its process ended with, if it did.
+/// `whose` is what it was for. A session that is being signed out of is as good as none, though Windows still
+/// calls it active: whoever waits for a session has to hear that there may be another.
+pub fn not_connected(whose: &str, ended_with: Option<u32>) -> (ExecError, String) {
+    if ended_with == Some(SIGNED_OUT) {
+        return (ExecError::NoDesktopSession, "the desktop session is being signed out of".to_owned());
+    }
+    (ExecError::StartFailed, format!("the {whose}'s worker didn't connect to the agent"))
 }
 
 /// The kinds of a `TOKEN_ELEVATION_TYPE`: the usual one, and two for a user whose rights Windows split, which

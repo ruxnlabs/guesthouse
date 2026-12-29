@@ -43,6 +43,18 @@ fn a_command_goes_to_a_desktop_and_never_to_session_0() {
     assert_eq!(desktop_session(Vec::new(), 1), None);
 }
 
+/// Whoever waits for a session asks again after the one error and not after the other.
+#[test]
+fn a_worker_that_a_sign_out_ended_had_no_session() {
+    assert_eq!(not_connected("command", Some(0xC000_026B)).0, ExecError::NoDesktopSession);
+    // One that is still there, one that ended by itself, and one that couldn't be started with no sign-out.
+    for ended_with in [None, Some(1), Some(0xC000_0142)] {
+        let (error, why) = not_connected("copy", ended_with);
+        assert_eq!(error, ExecError::StartFailed);
+        assert_eq!(why, "the copy's worker didn't connect to the agent");
+    }
+}
+
 #[test]
 fn admin_rights_come_from_the_user_or_not_at_all() {
     assert_eq!(admin_token(2, true), Some(AdminToken::Own));

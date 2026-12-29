@@ -10,6 +10,7 @@
 //! handle of the file's folder from before there is a file, and gives that to the worker that cleans up.
 
 use super::Handed;
+use super::command::not_connected;
 use super::control::{Input, Stop, Wake, lock};
 use super::copy::{CANCELLED, temporary_name};
 use super::frames::{Asked, Frames, window_frame};
@@ -256,8 +257,8 @@ fn pass_on(
                 }
                 asked = true;
             } else if now >= connect_by || !running.is_alive() {
-                let why = "the copy's worker didn't connect to the agent";
-                return failure(ExecError::StartFailed, why);
+                let (error, why) = not_connected("copy", running.ended_with());
+                return failure(error, why);
             } else {
                 control.wake.wait(Some(now + LOOK));
             }
