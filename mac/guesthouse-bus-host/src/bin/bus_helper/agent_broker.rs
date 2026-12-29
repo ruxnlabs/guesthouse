@@ -304,7 +304,7 @@ mod tests {
         let mut last_err = None;
         let (broker_end, _silent_guest) = UnixStream::pair().expect("UnixStream::pair");
         let cfg = BrokerConfig {
-            handshake_timeout: Some(Duration::from_millis(50)),
+            hello_wait: Duration::from_millis(50),
             ..BrokerConfig::new("/tmp/gh-ab-unused.sock")
         };
         let timeout_err = match Broker::start_unix(cfg, broker_end) {
