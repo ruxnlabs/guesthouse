@@ -23,6 +23,8 @@ pub struct CpOptions {
     pub cancel: Arc<AtomicBool>,
     pub timing: Timing,
     pub(crate) put_cancel_wait: Option<Duration>,
+    /// Optional override for draining the rest of an in-flight `DATA` frame after mid-frame cancel.
+    pub(crate) put_frame_wait: Option<Duration>,
 }
 
 /// Downloads one file from `remote_src` on the guest to `local_dst` on the Mac host.

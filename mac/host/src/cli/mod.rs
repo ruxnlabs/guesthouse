@@ -12,6 +12,7 @@ mod mcp_folder;
 mod mcp_screen;
 mod ops;
 mod settings;
+mod stdin_base64;
 mod xpc;
 
 use crate::launch;
@@ -41,9 +42,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              connect to a running machine over SSH (auto-forwards port 22)
   shell MACHINE [--user U] [--port P] [-- ARGS...]
                              open an interactive shell in a running machine over SSH
-  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K=V]... [--admin] [--json] -- CMD [ARGS...]
+  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K=V]... [--admin] [--stdin] [--json] -- CMD [ARGS...]
                              run a command in a running guest over agent-v2.sock
-  cp SRC DST [--json]        copy one file to or from a running guest (MACHINE:PATH <-> local)
+  cp [-r|--recursive] SRC DST [--json]  copy a file or folder to or from a running guest (MACHINE:PATH <-> local)
   screen MACHINE             open or focus the screen viewer for a running machine
   app MACHINE PROGRAM [--start-menu] [--json]
                              open a program in a running guest
@@ -73,7 +74,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   mcp-agent MACHINE          local stdio single-request exec/cp handler for ruxn-mcp
-  mcp-folder MACHINE list|add NAME PATH read|write|read-write|remove NAME [--json]
+  mcp-folder MACHINE list|add NAME PATH read|write|read-write [--hidden]|remove NAME [--json]
                              manage host folders allowlisted for ruxn-mcp copies
   set MACHINE KEY VALUE [--json]
                              cores, ram, network, bridge, mac, sound, start-with-pc,
@@ -774,6 +775,8 @@ fn check_update(nightly: bool, out: &mut Output<'_>) -> Result<(), Problem> {
     Ok(())
 }
 
+#[cfg(test)]
+mod mcp_stdin_folder_tests;
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]

@@ -7,10 +7,18 @@
 //! `{"ok":false,"code":...,"message":...}` with exit code 0 in both cases (2 only on bad CLI args).
 
 use crate::cli::exec::SignalRelay;
-use crate::cli::mcp_files::{LONGEST_PATH, open_source, open_target};
+use crate::cli::mcp_files::{LONGEST_PATH, open_source, open_source_dir, open_target, open_target_dir};
+use crate::cli::stdin_base64::{
+    INVALID_BASE64_MESSAGE, RedactedStdin, StdinBase64Error, decode_stdin_base64,
+};
 use crate::cli::{Problem, find_machine};
-use crate::guest_exec::copy_mcp::{CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_put_opened};
-use crate::guest_exec::{AgentSockConnector, CpOptions, ExecOptions, GuestConnector, Output, run_exec};
+use crate::guest_exec::copy_dir::{DirCopyOutcome, has_concrete_leaf};
+use crate::guest_exec::copy_mcp::{
+    CopyLimits, LimitedCopy, run_cp_dir_get_mcp, run_cp_dir_put_mcp, run_cp_get_anchored, run_cp_put_opened,
+};
+use crate::guest_exec::{
+    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, Output, StdinSource, run_exec_with_stdin,
+};
 use crate::store::{Machine, McpFolder};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_basics::json_text::compact;
@@ -266,6 +274,17 @@ impl Fields {
         }
     }
 
+    fn stdin_base64(&mut self) -> Result<Option<RedactedStdin>, Refusal> {
+        match self.take("stdin_base64") {
+            None => Ok(None),
+            Some(Value::String(raw)) => decode_stdin_base64(&raw).map(Some).map_err(|err| match err {
+                StdinBase64Error::InvalidBase64 => Refusal::invalid(err.message()),
+                StdinBase64Error::TooLarge => Refusal::new(Code::SizeLimitExceeded, err.message()),
+            }),
+            Some(_) => Err(Refusal::invalid(INVALID_BASE64_MESSAGE)),
+        }
+    }
+
     fn end(self) -> Result<(), Refusal> {
         if self.0.is_empty() {
             Ok(())
@@ -282,6 +301,7 @@ struct ExecAsk {
     cwd: Option<String>,
     env: BTreeMap<String, String>,
     admin: bool,
+    stdin_base64: Option<RedactedStdin>,
     timeout_ms: u64,
 }
 
@@ -294,6 +314,7 @@ impl fmt::Debug for ExecAsk {
             .field("cwd", &self.cwd)
             .field("env", &env)
             .field("admin", &self.admin)
+            .field("stdin_base64", &self.stdin_base64)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
@@ -307,25 +328,34 @@ impl ExecAsk {
             cwd: fields.text_if_any("cwd")?,
             env: fields.env()?,
             admin: fields.flag("admin")?,
+            stdin_base64: fields.stdin_base64()?,
             timeout_ms: fields.timeout_ms(EXEC_TIMEOUT_MS)?,
         };
         fields.end()?;
         Ok(ask)
     }
 
-    fn into_open(self) -> ExecOpen {
-        let Self { command, args, cwd, env, admin, timeout_ms } = self;
-        ExecOpen {
-            command,
-            args,
-            cwd,
-            env: env.into_iter().collect(),
-            admin,
-            unprivileged: false,
-            desktop: false,
-            stdin: false,
-            timeout_ms: Some(timeout_ms),
-        }
+    fn into_open_and_stdin(self) -> (ExecOpen, StdinSource) {
+        let Self { command, args, cwd, env, admin, stdin_base64, timeout_ms } = self;
+        let has_stdin = stdin_base64.is_some();
+        let stdin = match stdin_base64 {
+            Some(bytes) => StdinSource::Bytes(bytes.into_bytes()),
+            None => StdinSource::None,
+        };
+        (
+            ExecOpen {
+                command,
+                args,
+                cwd,
+                env: env.into_iter().collect(),
+                admin,
+                unprivileged: false,
+                desktop: false,
+                stdin: has_stdin,
+                timeout_ms: Some(timeout_ms),
+            },
+            stdin,
+        )
     }
 }
 
@@ -334,6 +364,7 @@ struct CopyAsk {
     folder: String,
     host_path: String,
     guest_path: String,
+    recursive: bool,
     timeout_ms: u64,
 }
 
@@ -343,6 +374,7 @@ impl CopyAsk {
             folder: fields.text("folder")?,
             host_path: fields.raw_text("host_path")?,
             guest_path: fields.text("guest_path")?,
+            recursive: fields.flag("recursive")?,
             timeout_ms: fields.timeout_ms(COPY_TIMEOUT_MS)?,
         };
         fields.end()?;
@@ -393,12 +425,14 @@ impl Work<'_> {
         let options = ExecOptions { cancel: self.cancel.clone(), ..ExecOptions::default() };
         let connector = (self.connect)(machine, self.cancel.clone());
         let kept = Output::Kept { limit: MCP_STREAM_LIMIT };
-        exec_answer(&run_exec(connector.as_ref(), ask.into_open(), kept, &options))
+        let (open, stdin) = ask.into_open_and_stdin();
+        exec_answer(&run_exec_with_stdin(connector.as_ref(), open, stdin, kept, &options))
     }
 
     fn copy(&self, machine: Machine, fields: Fields, direction: Direction) -> Answer {
         let ask = CopyAsk::of(fields)?;
         let folder = allowed_folder(&machine, &ask.folder, direction)?;
+        let allow_hidden = folder.hidden;
         let max_bytes = machine.effective_mcp_cp_max_bytes();
         let deadline = Instant::now() + Duration::from_millis(ask.timeout_ms);
         let limits_left = || {
@@ -406,6 +440,57 @@ impl Work<'_> {
             (!timeout.is_zero()).then_some(CopyLimits { max_bytes, timeout })
         };
         let options = CpOptions { cancel: self.cancel.clone(), ..CpOptions::default() };
+        if ask.recursive {
+            let outcome = match direction {
+                Direction::In => {
+                    if ask.host_path == "." && !has_concrete_leaf(&ask.guest_path) {
+                        return Err(Refusal::invalid(
+                            "guest_path has to name a destination folder when host_path is '.'.",
+                        ));
+                    }
+                    let source_dir = open_source_dir(self.machines, folder, &ask.host_path)?;
+                    let connector = (self.connect)(machine, self.cancel.clone());
+                    let Some(limits) = limits_left() else { return time_was_up() };
+                    run_cp_dir_put_mcp(
+                        connector.as_ref(),
+                        source_dir,
+                        &ask.guest_path,
+                        allow_hidden,
+                        limits,
+                        &options,
+                    )
+                }
+                Direction::Out => {
+                    let target = open_target_dir(self.machines, folder, &ask.host_path)?;
+                    let connector = (self.connect)(machine, self.cancel.clone());
+                    let Some(limits) = limits_left() else { return time_was_up() };
+                    run_cp_dir_get_mcp(
+                        connector.as_ref(),
+                        &ask.guest_path,
+                        target.dir,
+                        &target.name,
+                        allow_hidden,
+                        limits,
+                        &options,
+                    )
+                }
+            };
+            return match outcome {
+                DirCopyOutcome::Ended(result) => copy_answer(&result),
+                DirCopyOutcome::TooLarge(message) => Err(Refusal::new(Code::SizeLimitExceeded, message)),
+                DirCopyOutcome::PermissionDenied(message) | DirCopyOutcome::PolicyRefused { message, .. } => {
+                    Err(Refusal::denied(message))
+                }
+                DirCopyOutcome::GuestFailure { kind, mcp_message, .. } => match kind {
+                    guesthouse_guest_exec::CpFailureKind::ByteLimit
+                    | guesthouse_guest_exec::CpFailureKind::EntryLimit => {
+                        Err(Refusal::new(Code::SizeLimitExceeded, mcp_message))
+                    }
+                    guesthouse_guest_exec::CpFailureKind::PolicyDenied => Err(Refusal::denied(mcp_message)),
+                },
+                DirCopyOutcome::Invalid(message) => Err(Refusal::invalid(message)),
+            };
+        }
         let copied = match direction {
             Direction::In => {
                 let source = open_source(self.machines, folder, &ask.host_path)?;

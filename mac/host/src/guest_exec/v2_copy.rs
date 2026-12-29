@@ -15,6 +15,8 @@ use std::io::{self, ErrorKind, Read};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+const FRAME_WAIT: Duration = Duration::from_millis(500);
+
 pub(crate) fn run_cp_get_v2<S: CpSink + Send + 'static>(
     stream: &mut dyn GuestStream,
     open: &[u8],
@@ -42,11 +44,13 @@ struct V2CpClient<'a> {
     read_buf: Vec<u8>,
     open_sent: bool,
     ending: Option<Ending>,
+    /// Cancelled mid-frame; the remaining bytes of the current frame drain before `CANCEL` is sent.
+    cancels_after_frame: bool,
     deaf: Option<(String, Instant)>,
+    saw_data: bool,
     saw_eof: bool,
     eof_queued: bool,
     eof_sent: bool,
-    data_written: bool,
     bytes_transferred: u64,
     queued_data_len: u64,
     out_buf: Vec<u8>,
@@ -65,11 +69,12 @@ impl<'a> V2CpClient<'a> {
             read_buf: vec![0; READ_PIECE],
             open_sent: false,
             ending: None,
+            cancels_after_frame: false,
             deaf: None,
+            saw_data: false,
             saw_eof: false,
             eof_queued: false,
             eof_sent: false,
-            data_written: false,
             bytes_transferred: 0,
             queued_data_len: 0,
             out_buf: Vec::new(),
@@ -140,14 +145,38 @@ impl<'a> V2CpClient<'a> {
                         self.cancel_put();
                         continue;
                     }
-                    if let Some(result) = self.read_once(Self::handle_put) {
-                        return result;
+                    if !self.is_ending_over() {
+                        let wait = self.ending.as_ref().map_or(self.options.timing.look, |ending| {
+                            ending
+                                .until
+                                .saturating_duration_since(Instant::now())
+                                .min(self.options.timing.look)
+                        });
+                        if self.stream.wait_ready(true, true, wait) {
+                            if self.stream.has_readable()
+                                && let Some(result) = self.read_once(Self::handle_put)
+                            {
+                                return result;
+                            }
+                        } else if let Some(result) = self.read_once(Self::handle_put) {
+                            return result;
+                        }
                     }
+                    continue;
+                }
+                if self.is_ending_over() {
                     continue;
                 }
                 if self.eof_queued && self.deaf.is_none() {
                     self.eof_sent = true;
                     let _ = self.stream.flush();
+                }
+                if self.deaf.is_none() && std::mem::take(&mut self.cancels_after_frame) {
+                    let until = Instant::now() + self.cancel_wait();
+                    if let Some(ending) = self.ending.as_mut() {
+                        ending.until = until;
+                    }
+                    self.tell_cancel();
                 }
             }
             if self.ending.is_none() && self.deaf.is_none() && !self.eof_queued {
@@ -198,8 +227,14 @@ impl<'a> V2CpClient<'a> {
         }
     }
 
+    fn is_ending_over(&self) -> bool {
+        self.ending.as_ref().is_some_and(|ending| Instant::now() >= ending.until)
+    }
+
     fn check_deadlines(&mut self) -> Option<CpResult> {
-        if let Some(ending) = self.ending.as_ref().filter(|ending| Instant::now() >= ending.until) {
+        if self.is_ending_over()
+            && let Some(ending) = &self.ending
+        {
             let message = cp_unconfirmed_end_message(self.is_put, ending.error, &ending.message, false);
             return Some(cp_failed(ending.error, message));
         }
@@ -272,18 +307,18 @@ impl<'a> V2CpClient<'a> {
     }
 
     fn cancel_put(&mut self) {
-        self.eof_queued = false;
-        self.queued_data_len = 0;
         if self.out_pos == 0 {
+            self.eof_queued = false;
+            self.queued_data_len = 0;
             self.out_buf.clear();
             self.end(ExecError::Cancelled, "It was cancelled.".into());
         } else {
-            self.out_buf.clear();
-            self.out_pos = 0;
-            let until = Instant::now() + self.cancel_wait();
+            // Cannot inject CANCEL mid-frame; give the remainder of the current frame a short
+            // budget to drain so CANCEL can follow cleanly and the guest can confirm cleanup.
+            let until = Instant::now() + self.options.put_frame_wait.unwrap_or(FRAME_WAIT);
             self.ending =
                 Some(Ending { error: ExecError::Cancelled, message: "It was cancelled.".into(), until });
-            self.deaf = Some(("Write stalled during cancellation.".into(), Instant::now()));
+            self.cancels_after_frame = true;
         }
     }
 
@@ -306,7 +341,15 @@ impl<'a> V2CpClient<'a> {
 
     fn try_write_outgoing(&mut self) -> bool {
         while self.out_pos < self.out_buf.len() {
-            if self.cancelled() && self.ending.is_none() {
+            if self.is_ending_over() || (self.cancelled() && self.ending.is_none()) {
+                return false;
+            }
+            if !self.stream.is_writable() {
+                let since = *self.write_stall_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= self.options.timing.write {
+                    self.mark_deaf("Timed out writing to the guest.".into());
+                    return true;
+                }
                 return false;
             }
             match self.stream.write(&self.out_buf[self.out_pos..]) {
@@ -319,7 +362,6 @@ impl<'a> V2CpClient<'a> {
                 }
                 Ok(written) => {
                     self.out_pos += written;
-                    self.data_written = true;
                     self.write_stall_since = None;
                     if self.out_pos < self.out_buf.len() && self.cancelled() && self.ending.is_none() {
                         return false;
@@ -451,6 +493,7 @@ impl<'a> V2CpClient<'a> {
         let look = self.options.timing.look;
         match frame.kind {
             FrameType::Data => {
+                self.saw_data = true;
                 let bytes = frame.payload;
                 let len = bytes.len();
                 if self.ending.is_none() && self.cancelled() {
@@ -487,26 +530,19 @@ impl<'a> V2CpClient<'a> {
                     Ok(said) => said,
                     Err(error) => return Some(self.lost(error.to_string())),
                 };
-                let broker_unreachable = said.error == Some(ExecError::AgentUnreachable);
-                if broker_unreachable && (self.bytes_transferred > 0 || self.saw_eof) {
+                let is_refusal = said.error == Some(ExecError::AgentUnreachable);
+                if is_refusal && self.saw_data {
                     said.error = Some(ExecError::ConnectionLost);
                 }
                 if let Some(ending) = self.ending.take() {
-                    if broker_unreachable {
-                        let message = cp_unconfirmed_end_message(false, ending.error, &ending.message, true);
-                        return Some(cp_failed(ending.error, message));
+                    if is_refusal {
+                        return Some(self.ended_before_start(ending.error, &ending.message));
                     }
                     return Some(cp_finish_ending(ending.error, ending.message, said));
                 }
                 if self.cancelled() {
-                    if broker_unreachable {
-                        let message = cp_unconfirmed_end_message(
-                            false,
-                            ExecError::Cancelled,
-                            "It was cancelled.",
-                            true,
-                        );
-                        return Some(cp_failed(ExecError::Cancelled, message));
+                    if is_refusal {
+                        return Some(self.ended_before_start(ExecError::Cancelled, "It was cancelled."));
                     }
                     return Some(cp_finish_ending(ExecError::Cancelled, "It was cancelled.".into(), said));
                 }
@@ -572,14 +608,13 @@ impl<'a> V2CpClient<'a> {
         match frame.kind {
             FrameType::Credit => None,
             FrameType::Result => {
-                let mut said = match decode_cp_result_v2(&frame.payload) {
+                let said = match decode_cp_result_v2(&frame.payload) {
                     Ok(said) => said,
                     Err(error) => return Some(self.lost(error.to_string())),
                 };
-                let broker_unreachable = said.error == Some(ExecError::AgentUnreachable);
-                if broker_unreachable && (self.bytes_transferred > 0 || self.eof_sent || self.data_written) {
-                    said.error = Some(ExecError::ConnectionLost);
-                }
+                // However much was written locally: an explicit `AgentUnreachable` refusal from the
+                // broker or guest means the stream was never started.
+                let is_refusal = said.error == Some(ExecError::AgentUnreachable);
                 let confirmed_success = self.eof_sent
                     && said.error.is_none()
                     && said.files == 1
@@ -594,16 +629,13 @@ impl<'a> V2CpClient<'a> {
                             skipped: said.skipped,
                         });
                     }
-                    if broker_unreachable {
-                        let message = cp_unconfirmed_end_message(true, ending.error, &ending.message, true);
-                        return Some(cp_failed(ending.error, message));
+                    if is_refusal {
+                        return Some(self.ended_before_start(ending.error, &ending.message));
                     }
                     return Some(cp_finish_ending(ending.error, ending.message, said));
                 }
-                if self.cancelled() && broker_unreachable {
-                    let message =
-                        cp_unconfirmed_end_message(true, ExecError::Cancelled, "It was cancelled.", true);
-                    return Some(cp_failed(ExecError::Cancelled, message));
+                if self.cancelled() && is_refusal {
+                    return Some(self.ended_before_start(ExecError::Cancelled, "It was cancelled."));
                 }
                 if said.error.is_some() {
                     return Some(CpResult::from(said));
@@ -647,6 +679,13 @@ impl<'a> V2CpClient<'a> {
                 Some(self.lost(format!("Unexpected {:?} frame on v2 copy upload.", frame.kind)))
             }
         }
+    }
+
+    fn ended_before_start(&self, error: ExecError, base: &str) -> CpResult {
+        if self.saw_data {
+            return cp_failed(error, cp_unconfirmed_end_message(false, error, base, true));
+        }
+        cp_failed(error, format!("{base} Nothing was started."))
     }
 
     fn lost(&mut self, message: String) -> CpResult {

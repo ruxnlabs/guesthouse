@@ -169,7 +169,7 @@ pub enum Command {
 #[derive(Debug, PartialEq, Eq)]
 pub enum McpFolderAction {
     List,
-    Add { name: String, path: String, mode: String },
+    Add { name: String, path: String, mode: String, hidden: bool },
     Remove { name: String },
 }
 
@@ -354,7 +354,7 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
             one_arg(rest, "machine", Command::McpAgent)
         }
         "mcp-folder" => {
-            let (json, tail) = take_json(rest, &[], &[])?;
+            let (json, tail) = take_json(rest, &[], &["--hidden"])?;
             parse_mcp_folder(&tail, json)
         }
         "status" => {

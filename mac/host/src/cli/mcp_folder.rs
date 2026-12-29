@@ -94,16 +94,24 @@ fn check_name(name: &str) -> Result<(), Problem> {
 }
 
 fn described(folder: &McpFolder) -> Value {
-    json!({ "name": folder.name, "mode": folder.mode, "path": folder.path })
+    json!({ "name": folder.name, "mode": folder.mode, "path": folder.path, "hidden": folder.hidden })
 }
 
 /// Folder metadata exposed in `list --json`: NEVER includes host paths.
 pub(super) fn without_paths(machine: &Machine) -> Vec<Value> {
-    machine.mcp_folders.iter().map(|folder| json!({ "name": folder.name, "mode": folder.mode })).collect()
+    machine
+        .mcp_folders
+        .iter()
+        .map(|folder| json!({ "name": folder.name, "mode": folder.mode, "hidden": folder.hidden }))
+        .collect()
 }
 
 fn as_text(folder: &McpFolder) -> String {
-    format!("{} ({}): {}", folder.name, folder.mode.word(), folder.path)
+    if folder.hidden {
+        format!("{} ({}, hidden): {}", folder.name, folder.mode.word(), folder.path)
+    } else {
+        format!("{} ({}): {}", folder.name, folder.mode.word(), folder.path)
+    }
 }
 
 pub(super) fn summary(machine: &Machine) -> String {
@@ -127,18 +135,35 @@ pub(super) fn run(
                 writeln!(out.stdout(), "{} has no MCP folders.", machine.name)?;
                 return Ok(());
             }
+            let any_hidden = machine.mcp_folders.iter().any(|folder| folder.hidden);
             for folder in &machine.mcp_folders {
-                writeln!(out.stdout(), "{:<16} {:<10} {}", folder.name, folder.mode.word(), folder.path)?;
+                if any_hidden {
+                    let hidden = if folder.hidden { "[hidden]" } else { "" };
+                    writeln!(
+                        out.stdout(),
+                        "{:<16} {:<10} {:<8} {}",
+                        folder.name,
+                        folder.mode.word(),
+                        hidden,
+                        folder.path
+                    )?;
+                } else {
+                    writeln!(out.stdout(), "{:<16} {:<10} {}", folder.name, folder.mode.word(), folder.path)?;
+                }
             }
             Ok(())
         }
-        McpFolderAction::Add { name, path, mode } => {
+        McpFolderAction::Add { name, path, mode, hidden } => {
             check_name(name)?;
             let parsed_mode = McpFolderMode::named(mode)
                 .ok_or_else(|| Problem::Failed("A folder's mode is read, write or read-write.".into()))?;
             let (_, real) = open_folder(machines, path).map_err(|why| Problem::Failed(why.text().into()))?;
-            let folder =
-                McpFolder { name: name.clone(), path: real.display().to_string(), mode: parsed_mode };
+            let folder = McpFolder {
+                name: name.clone(),
+                path: real.display().to_string(),
+                mode: parsed_mode,
+                hidden: *hidden,
+            };
             store::add_mcp_folder(machines, &machine.id, &folder).map_err(|err| {
                 if err.starts_with("Already has") {
                     Problem::Failed(format!("{} already has an MCP folder called {name}.", machine.name))

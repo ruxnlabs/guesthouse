@@ -3,11 +3,16 @@
 
 use crate::guest_exec::connect::GuestConnector;
 use crate::guest_exec::copy::{CpOptions, run_cp_get_with_async_sink, run_cp_put_with_async_source};
+use crate::guest_exec::copy_dir::{
+    DirCopyOutcome, has_concrete_leaf, run_cp_dir_get_anchored, run_cp_dir_put_opened,
+};
+use crate::guest_exec::copy_dir_fs::OpenedLocalDir;
 use crate::guest_exec::copy_fs::{
     AnchoredDir, AnchoredFileSink, CommitError, CommitGate, CpSink, OpenedLocalSource, StagedFileCleanup,
     cp_cancelled_before_start, cp_failed, resolve_remote_dst,
 };
 use crate::guest_exec::copy_io::{AsyncCpSink, AsyncCpSource};
+use guesthouse_guest_exec::pax::PaxLimits;
 use guesthouse_guest_exec::{CpResult, ExecError};
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -81,6 +86,74 @@ pub(crate) fn run_cp_get_anchored(
             Err(result) => result,
         }
     })
+}
+
+/// Uploads a handle-confined MCP source folder recursively with strict entry/byte/hidden/timeout limits.
+pub(crate) fn run_cp_dir_put_mcp(
+    connector: &dyn GuestConnector,
+    opened: OpenedLocalDir,
+    remote_dst: &str,
+    allow_hidden: bool,
+    limits: CopyLimits,
+    options: &CpOptions,
+) -> DirCopyOutcome {
+    let effective_dst = match &opened.basename {
+        Some(base) => match resolve_remote_dst(remote_dst, base, connector.path_style()) {
+            Ok(path) => path,
+            Err(message) => return DirCopyOutcome::Invalid(message),
+        },
+        None => {
+            if !has_concrete_leaf(remote_dst) {
+                return DirCopyOutcome::Invalid(
+                    "guest_path has to name a destination folder when host_path is '.'.".into(),
+                );
+            }
+            remote_dst.to_owned()
+        }
+    };
+    let pax_limits = PaxLimits::for_mcp(limits.max_bytes, allow_hidden);
+    within_dir(limits, options, || {
+        run_cp_dir_put_opened(connector, opened, &effective_dst, pax_limits, true, options)
+    })
+}
+
+/// Downloads a guest folder recursively into a handle-anchored MCP parent folder with strict limits.
+pub(crate) fn run_cp_dir_get_mcp(
+    connector: &dyn GuestConnector,
+    remote_src: &str,
+    dir: AnchoredDir,
+    name: &str,
+    allow_hidden: bool,
+    limits: CopyLimits,
+    options: &CpOptions,
+) -> DirCopyOutcome {
+    if remote_src.is_empty() {
+        return DirCopyOutcome::Invalid("The remote source path cannot be empty.".into());
+    }
+    let pax_limits = PaxLimits::for_mcp(limits.max_bytes, allow_hidden);
+    within_dir(limits, options, || {
+        run_cp_dir_get_anchored(connector, remote_src, dir, name, pax_limits, options)
+    })
+}
+
+fn within_dir(
+    limits: CopyLimits,
+    options: &CpOptions,
+    copy: impl FnOnce() -> DirCopyOutcome,
+) -> DirCopyOutcome {
+    if options.cancel.load(Ordering::Acquire) {
+        return DirCopyOutcome::Ended(cp_cancelled_before_start());
+    }
+    let clock = match Watchdog::start(limits.timeout, options.cancel.clone()) {
+        Ok(clock) => clock,
+        Err(error) => return DirCopyOutcome::Ended(cp_failed(ExecError::StartFailed, error.to_string())),
+    };
+    let outcome = copy();
+    let time_was_up = clock.stop();
+    match outcome {
+        DirCopyOutcome::Ended(result) if time_was_up => DirCopyOutcome::Ended(as_timeout(result)),
+        other => other,
+    }
 }
 
 fn within(

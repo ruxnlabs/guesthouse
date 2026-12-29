@@ -318,3 +318,68 @@ fn agent_sock_path_limit_omits_host_path_and_retries_econnrefused() {
     assert_eq!(err.error, ExecError::AgentUnreachable);
     assert!(start.elapsed() < Duration::from_secs(2), "retry exceeded bound: {:?}", start.elapsed());
 }
+
+#[test]
+fn dead_agent_v2_socket_with_exited_broker_pid_is_absent_and_fails_fast() {
+    use super::agent_sock::AGENT_BROKER_PID_FILE;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let vm = seed_running_vm(&machines, "deadbroker", "linux");
+    let run_dir = store::run_folder(&machines, "deadbroker");
+    let sock = run_dir.join(AGENT_V2_SOCKET_NAME);
+
+    // Leave a stale socket on disk alongside a PID file naming an already-exited broker process.
+    let listener = UnixListener::bind(&sock).unwrap();
+    drop(listener);
+    let mut dead_child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let dead_pid = process::Pid { pid: dead_child.id() as i32, started: "1.000000".into() };
+    let _ = dead_child.wait();
+    process::write_file(&run_dir.join(AGENT_BROKER_PID_FILE), &dead_pid).unwrap();
+
+    // Probe treats a dead agent-v2.sock as absent (as good as none).
+    assert_eq!(probe_for_uid(&machines, &vm, current_euid()), AgentV2Status::Absent);
+
+    // Connector fails fast without burning the 500ms backlog retry window.
+    let start = std::time::Instant::now();
+    let conn = AgentSockConnector::new(machines.clone(), store::find(&machines, "deadbroker").unwrap());
+    let err = conn.connect().err().expect("dead broker socket must refuse");
+    assert_eq!(err.error, ExecError::AgentUnreachable);
+    assert!(err.message.contains("agent-broker is not running"), "unexpected msg: {}", err.message);
+    assert!(start.elapsed() < Duration::from_millis(250), "did not fail fast: {:?}", start.elapsed());
+}
+
+#[test]
+fn connector_refuses_restarted_vm_run_and_reports_stopped_vm_on_missing_socket() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let _vm = seed_running_vm(&machines, "restartvm", "linux");
+    let run_dir = store::run_folder(&machines, "restartvm");
+    let sock = run_dir.join(AGENT_V2_SOCKET_NAME);
+    let _listener = UnixListener::bind(&sock).unwrap();
+
+    // First connect pins the connector to run 1 (our own PID).
+    let conn = AgentSockConnector::new(machines.clone(), store::find(&machines, "restartvm").unwrap());
+    assert!(conn.connect().is_ok());
+
+    // Simulate the VM restarting under a different live child PID (run 2).
+    let mut run2 = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+    let pid2 = process::identify(run2.id() as i32).unwrap();
+    process::write_file(&run_dir.join(crate::agent::PID_FILE), &pid2).unwrap();
+
+    let err = conn.connect().err().expect("connector must never cross into a later VM run");
+    let _ = run2.kill();
+    let _ = run2.wait();
+    assert_eq!(err.error, ExecError::AgentUnreachable);
+    assert!(err.message.contains("restarted"), "unexpected msg: {}", err.message);
+
+    // A fresh connector whose VM stops while socket is missing reports VmNotRunning.
+    fs::remove_file(&sock).unwrap();
+    fs::remove_file(run_dir.join(crate::agent::PID_FILE)).unwrap();
+    let conn2 = AgentSockConnector::new(machines.clone(), store::find(&machines, "restartvm").unwrap());
+    let err = conn2.connect().err().expect("stopped VM must report VmNotRunning");
+    assert_eq!(err.error, ExecError::VmNotRunning);
+}

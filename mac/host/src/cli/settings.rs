@@ -77,7 +77,7 @@ pub(super) fn show(machine: &Machine, out: &mut Output<'_>) -> Result<(), Proble
         let mcp_folders: Vec<Value> = machine
             .mcp_folders
             .iter()
-            .map(|f| json!({ "name": f.name, "mode": f.mode, "path": f.path }))
+            .map(|f| json!({ "name": f.name, "mode": f.mode, "path": f.path, "hidden": f.hidden }))
             .collect();
         let mut body = Map::new();
         body.insert("id".into(), json!(machine.id));
