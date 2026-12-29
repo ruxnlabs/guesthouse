@@ -860,8 +860,13 @@ fn sealed_entry_serves_sealed_requests_and_refuses_legacy() {
 
     let is_other = Arc::new(AtomicBool::new(false));
     let other = Arc::clone(&is_other);
-    let serving =
-        spawn(move || door.serve(|script| Some(format!("hv:{script}")), || other.load(Ordering::Relaxed)));
+    let serving = spawn(move || {
+        door.serve(
+            |script| Some(format!("hv:{script}")),
+            || if other.load(Ordering::Relaxed) { Way::Now } else { Way::Stay },
+            || true,
+        )
+    });
 
     // 1. Sealed request through the second entry succeeds.
     let mut stream = TcpStream::connect(second_addr).unwrap();

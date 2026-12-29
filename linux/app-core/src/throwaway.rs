@@ -321,10 +321,15 @@ pub(crate) fn restore_notes(context: &Context, machine: &Machine) -> Result<()> 
     if !clean.is_dir() {
         return Err(Failure::new("Its clean state is missing. Turn Throwaway off and on again."));
     }
+    let folder = machine.folder(context);
     for name in GUEST_NOTES {
-        let (kept, note) = (clean.join(name), machine.folder(context).join(name));
+        let (kept, note) = (clean.join(name), folder.join(name));
         if kept.is_file() {
-            fs::copy(kept, note)?;
+            if name == crate::agent_link::MARK_FILE {
+                crate::agent_link::write_mark_in(&folder)?;
+            } else {
+                fs::copy(kept, note)?;
+            }
         } else if note.exists() {
             fs::remove_file(note)?;
         }

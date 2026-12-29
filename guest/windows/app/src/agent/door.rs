@@ -2,9 +2,9 @@
 //! the token is known has a limit: the time for a line, its length, and how many callers may be waiting
 //! to send one. Each is read on a thread of its own, so a silent one holds up nobody.
 
+use super::Token;
 use super::sealed::{self, SealedRequest};
 use super::turn::Way;
-use super::Token;
 use guesthouse_agent_link_core::{MAX_HEAD_BYTES, PREFIX as SEALED_PREFIX, Sealer, same};
 use guesthouse_basics::text::base64_decode;
 use std::collections::VecDeque;
@@ -282,12 +282,13 @@ impl Line {
     }
 }
 
-/// Reads one legacy line and gives it if its token is right.
+/// Reads one legacy line and gives it if its token is right. Of a line with another nothing is
+/// kept, so nobody fills the memory without the token.
 #[cfg(test)]
 pub fn read_line(stream: &mut impl Read, token: &Token) -> Option<Line> {
-    match read_first(stream, token, Accepted::Any)? {
-        First::Legacy(line) => Some(line),
-        First::Sealed(_) => None,
+    match read_first(stream, token, Accepted::Any) {
+        Some(First::Legacy(line)) => Some(line),
+        _ => None,
     }
 }
 
@@ -391,16 +392,6 @@ pub(super) fn read_first(stream: &mut impl Read, token: &Token, accepted: Accept
                 }
             }
         }
-    }
-}
-
-/// Reads one legacy line and gives it if its token is right. Of a line with another nothing is
-/// kept, so nobody fills the memory without the token.
-#[cfg(test)]
-pub fn read_line(stream: &mut impl Read, token: &Token) -> Option<Line> {
-    match read_first(stream, token, Accepted::Any) {
-        Some(First::Legacy(line)) => Some(line),
-        _ => None,
     }
 }
 
@@ -650,10 +641,12 @@ fn let_in(
                 Some(First::Legacy(line)) => {
                     place.into_counted().map(|counted| (RequestKind::Legacy(line), counted))
                 }
-                Some(First::Sealed(host_line)) => sealed::receive(&mut timed, &token, &host_line, place, nonce)
-                    .map(|SealedRequest { token, script, answer, counted }| {
-                        (RequestKind::Sealed { token, script, answer }, counted)
-                    }),
+                Some(First::Sealed(host_line)) => sealed::receive(
+                    &mut timed, &token, &host_line, place, nonce,
+                )
+                .map(|SealedRequest { token, script, answer, counted }| {
+                    (RequestKind::Sealed { token, script, answer }, counted)
+                }),
                 None => None,
             }
         };

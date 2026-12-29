@@ -18,7 +18,7 @@ fn open_door() -> (Door, SocketAddr, Folder) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let here = Ipv4Addr::LOCALHOST.into();
-    let door = Door::open(listener, here, folder.token(), Duration::from_secs(5)).unwrap();
+    let door = Door::open(listener, here, folder.token(), Duration::from_secs(5), || None).unwrap();
     (door, address, folder)
 }
 
