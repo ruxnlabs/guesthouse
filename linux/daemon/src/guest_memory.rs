@@ -60,6 +60,16 @@ fn unmap_host_buffer(address: u64, size: u64) {
     unsafe { libc::munmap(address as *mut libc::c_void, size as usize) };
 }
 
+/// The most memory mappings Linux lets a process have, if it can be read.
+pub fn most_mappings() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/sys/vm/max_map_count");
+    let most = text.ok().and_then(|text| text.trim().parse().ok());
+    if most.is_none() {
+        log::warn!("can't read how many memory mappings a process may have, so it's taken for the usual");
+    }
+    most
+}
+
 /// The window mapped here, and the RAM ready to map from.
 pub struct SharedMemory {
     window: *mut u8,
@@ -364,6 +374,11 @@ mod tests {
     /// The window in this file, with RAM that's only there to have one.
     fn window_only(window: &Path) -> SharedMemory {
         SharedMemory::new(&open(window), open(window)).unwrap()
+    }
+
+    #[test]
+    fn this_system_says_how_many_mappings_a_process_may_have() {
+        assert!(most_mappings().is_some_and(|most| most > 1000));
     }
 
     #[test]

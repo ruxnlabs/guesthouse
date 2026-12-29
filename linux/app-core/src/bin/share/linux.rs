@@ -66,8 +66,8 @@ fn serve_beside(target: &OsString, channel: bool, program: &OsString, arguments:
         server.arg(target).stdin(Stdio::null());
         None
     };
-    // Keep only stdin/stdout/stderr so inherited descriptors meant for `program` never reach the
-    // confined share server.
+    // Keep only stdin/stdout/stderr so inherited descriptors meant for `program` (such as
+    // net-helper's cut file) never reach the confined share server.
     guesthouse_jail::launch::keep_only(&mut server, None);
     let mut child = server.arg(std::process::id().to_string()).stdout(Stdio::piped()).spawn()?;
     drop(server);

@@ -216,8 +216,9 @@ fn produce_capture_frames_formats_wrap_and_three_way_security_gate() {
     let mut cap_state = CaptureRingState { head: wrap_start, ..CaptureRingState::default() };
 
     // Gate check 1: viewer connected + enable_capture=true, but guest capture_active == 0 -> exact +0!
+    let kq = crate::os_poll::Poller::new().unwrap();
     let mut viewer = UnixStream::connect(&mic_path).unwrap();
-    assert!(mic.on_listener_readable().is_some());
+    assert!(mic.on_listener_readable(&kq).is_some());
     let samples_in = [16384i16, -16384i16, 8192i16, -8192i16];
     let bytes_in: Vec<u8> = samples_in.iter().flat_map(|s| s.to_le_bytes()).collect();
     viewer.write_all(&bytes_in).unwrap();

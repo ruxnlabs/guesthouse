@@ -106,6 +106,8 @@ pub struct Ged {
     release_thread: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     no_more_threads: AtomicBool,
+    #[cfg(test)]
+    release_delay: Duration,
 }
 
 impl Ged {
@@ -118,6 +120,8 @@ impl Ged {
             release_thread: Mutex::new(None),
             #[cfg(test)]
             no_more_threads: AtomicBool::new(false),
+            #[cfg(test)]
+            release_delay: Duration::from_millis(100),
         }
     }
 
@@ -148,10 +152,14 @@ impl Ged {
         if let Some(prev) = slot.take() {
             let _ = prev.join();
         }
+        #[cfg(test)]
+        let release_delay = self.release_delay;
+        #[cfg(not(test))]
+        let release_delay = Duration::from_millis(100);
         match self.spawn(move || {
             let (mu, cv) = &*shutdown_sync;
             let guard = mu.lock().unwrap();
-            let (guard, _) = cv.wait_timeout_while(guard, Duration::from_millis(100), |s| !*s).unwrap();
+            let (guard, _) = cv.wait_timeout_while(guard, release_delay, |s| !*s).unwrap();
             let aborted = *guard;
             drop(guard);
             if !aborted && let Ok(mut st) = state.lock() {
@@ -339,12 +347,17 @@ mod tests {
     #[test]
     fn pl061_ged_debounces_powerdown_and_cancels_cleanly_on_shutdown() {
         let irq = Arc::new(FakeIrqSink::new());
-        let ged = Ged::new(irq);
+        let mut ged = Ged::new(irq);
+        // Use a multi-second hold in the test so CPU load cannot race a 100 ms timer,
+        // while shutdown still proves it cancels the pending wait immediately.
+        ged.release_delay = Duration::from_secs(5);
+        let bit3 = u64::from(1u8 << POWER_BUTTON_PIN);
         let start = std::time::Instant::now();
         for _ in 0..10 {
             ged.trigger_powerdown();
         }
         ged.shutdown();
-        assert!(start.elapsed() < Duration::from_millis(80), "shutdown must cancel 100ms release promptly");
+        assert!(start.elapsed() < Duration::from_secs(2), "shutdown must cancel pending release promptly");
+        assert_eq!(ged.read(bit3 << 2, 4), bit3, "cancelled shutdown must not run the release action");
     }
 }

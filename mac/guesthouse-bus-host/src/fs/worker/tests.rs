@@ -41,7 +41,7 @@ fn make_supervised_worker() -> (FsWorker, UnixStream, OwnedFd, OwnedFd) {
     let doorbells = Arc::new([Doorbell::new().unwrap(), Doorbell::new().unwrap()]);
     let stop_pipe = Arc::new(PipePair::new().unwrap());
     let inval_pipe = Arc::new(PipePair::new().unwrap());
-    let reset_pending = Arc::new(AtomicBool::new(false));
+    let reset_pending = Arc::new(AtomicU8::new(NO_RESET));
     let telemetry = FsWorkerTelemetry {
         fsd_epoch: Arc::new(AtomicU64::new(1)),
         current_fsd_pid: Arc::new(AtomicI32::new(1234)),
@@ -384,4 +384,56 @@ fn atomic_shm_descriptors_and_error_headers_roundtrip() {
     assert_eq!(i32::from_ne_bytes(notify_raw[12..16].try_into().unwrap()), 3);
     assert_eq!(u16::from_ne_bytes(notify_raw[16..18].try_into().unwrap()), 2);
     assert_eq!(u16::from_ne_bytes(notify_raw[18..20].try_into().unwrap()), 1);
+}
+
+/// Leaves in the rings' guest-written fields what no driver would.
+fn overwrite_guest_indices(worker: &FsWorker) {
+    let ring = |offset| worker.shm.ring_hdr_at(offset);
+    ring(GH_FS_REQ_RING_OFF).head.store(u64::MAX / 3, Ordering::Release);
+    ring(GH_FS_REP_RING_OFF).tail.store(u64::MAX / 5, Ordering::Release);
+    ring(GH_FS_NOTIFY_RING_OFF).tail.store(u64::MAX / 7, Ordering::Release);
+}
+
+fn cursors(worker: &FsWorker) -> [(u64, u64); 3] {
+    [GH_FS_REQ_RING_OFF, GH_FS_REP_RING_OFF, GH_FS_NOTIFY_RING_OFF].map(|offset| {
+        let ring = worker.shm.ring_hdr_at(offset);
+        (ring.head.load(Ordering::Acquire), ring.tail.load(Ordering::Acquire))
+    })
+}
+
+#[test]
+fn a_machine_reset_leaves_the_next_guest_empty_rings() {
+    let (mut worker, _sup_peer, _req_rx, _rep_tx) = make_supervised_worker();
+    (worker.req_tail, worker.rep_head, worker.notify_head) = (70, 68, 5);
+    worker.in_flight[3] = Some(InFlightSlot { token: 1, jumbo: true, forget: false });
+    worker.jumbo_busy = true;
+    overwrite_guest_indices(&worker);
+    // A service reset at the same time takes nothing from the machine's.
+    worker.reset_pending.fetch_max(RESET_MACHINE, Ordering::Release);
+    worker.reset_pending.fetch_max(RESET_SERVICE, Ordering::Release);
+    worker.handle_pending_reset();
+    assert_eq!(cursors(&worker), [(70, 70), (68, 68), (5, 5)], "with no answer for the last guest either");
+    assert!(worker.in_flight.iter().all(Option::is_none) && !worker.jumbo_busy);
+    let req = worker.shm.ring_hdr_at(GH_FS_REQ_RING_OFF);
+    assert_eq!(req.cons_sleeping.load(Ordering::Acquire), 1, "the next guest's first request rings");
+    assert_eq!(worker.reset_pending.load(Ordering::Acquire), NO_RESET);
+}
+
+#[test]
+fn a_reset_the_guest_asked_for_keeps_what_it_has_queued() {
+    let (mut worker, _sup_peer, _req_rx, _rep_tx) = make_supervised_worker();
+    worker.req_tail = 70;
+    worker.shm.ring_hdr_at(GH_FS_REQ_RING_OFF).head.store(72, Ordering::Release);
+    worker.reset_pending.fetch_max(RESET_SERVICE, Ordering::Release);
+    worker.handle_pending_reset();
+    assert_eq!(cursors(&worker)[0], (72, 70));
+}
+
+#[test]
+fn a_helper_that_ended_leaves_the_running_guests_indices_alone() {
+    let (mut worker, _sup_peer, _req_rx, _rep_tx) = make_supervised_worker();
+    worker.req_tail = 70;
+    worker.shm.ring_hdr_at(GH_FS_REQ_RING_OFF).head.store(72, Ordering::Release);
+    worker.handle_fsd_crash();
+    assert_eq!(cursors(&worker)[0], (72, 70));
 }

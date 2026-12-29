@@ -31,7 +31,9 @@ use crate::machine::linux_control_target::{LinuxControlTarget, LinuxSignalWatche
 use crate::machine::q35::boot::{DirectLinuxBoot, X86Boot};
 use crate::machine::q35::reset::log_exit;
 use crate::machine::q35::{Q35Board, Q35Builder, Q35Host, Q35Plan, build_x86_acpi_config, ovmf_gpa_limit};
-use crate::machine::{MachineConfig, net_cards, resolve_smm_enabled, validate_or_create_run_dir};
+use crate::machine::{
+    MachineConfig, NetCard, hvsock, net_cards, resolve_smm_enabled, validate_or_create_run_dir,
+};
 use crate::mem::GuestMemory;
 use crate::pci::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
@@ -140,12 +142,15 @@ pub(crate) struct AssembledQ35Platform {
     pub(crate) sound: Option<Arc<HdaPci>>,
     pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) net_cards: Vec<Arc<HelperNetCard>>,
+    pub(crate) netvsp: Vec<net_cards::netvsp::Card>,
+    pub(crate) hvsock: Option<Arc<hvsock::Hub>>,
     pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) vmbus: Option<Arc<VmbusBridge>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
     pub(crate) gpupv_window: Option<Arc<GpupvIomemWindow>>,
     pub(crate) gpupv_global: Option<Arc<GpupvChannelDevice>>,
     pub(crate) gpupv_vgpu: Option<Arc<GpupvChannelDevice>>,
+    pub(crate) gpupv_error: Arc<OnceLock<String>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gpupv_render: Option<Arc<GpupvRenderPci>>,
     pub(crate) nvfwd: Option<Arc<NvfwdProxyPci>>,
@@ -169,6 +174,12 @@ impl AssembledQ35Platform {
     pub(crate) fn start_hyperv_workers(&self) -> Result<(), String> {
         if let Some(ref vmbus) = self.vmbus {
             vmbus.start_workers().map_err(|e| format!("start VMBus workers: {e}"))?;
+        }
+        if let Some(hub) = &self.hvsock {
+            hub.start().map_err(|e| format!("start hvsock worker: {e}"))?;
+        }
+        for card in &self.netvsp {
+            card.start().map_err(|e| format!("start netvsp worker: {e}"))?;
         }
         if let Some(ref ts) = self.timesync {
             ts.start_worker().map_err(|e| format!("start HvTimeSync worker: {e}"))?;
@@ -217,6 +228,9 @@ impl AssembledQ35Platform {
         let has_gpupv = self.gpupv_global.is_some() || self.gpupv_vgpu.is_some();
         if let Some(ref vmbus) = self.vmbus {
             vmbus.shutdown();
+        }
+        if let Some(hub) = &self.hvsock {
+            hub.shutdown();
         }
         if let Some(ref ts) = self.timesync {
             ts.shutdown();
@@ -406,7 +420,12 @@ impl Machine {
         let hyperv_enabled = cfg.hyperv_enabled();
         let hv_caps = KvmSynicBackend::probe_caps(vm.kvm());
         let hyperv_cfg = if hyperv_enabled {
-            HypervConfig::windows_default(cfg.tpm_enabled() || smm_enabled)
+            // Linux prefers the secondary KVM signature to Hyper-V and then
+            // never probes the VMBus hosting its network card.
+            HypervConfig {
+                expose_kvm: !(cfg.net_card == NetCard::HyperV && cfg.guest == super::GuestOs::Linux),
+                ..HypervConfig::windows_default(cfg.tpm_enabled() || smm_enabled)
+            }
         } else {
             HypervConfig::disabled()
         };
@@ -795,6 +814,9 @@ impl Machine {
             usb_helper: usb_helper.clone(),
             guesthouse_bus: platform.guesthouse_bus.clone(),
             timesync: platform.timesync.clone(),
+            netvsp: platform.netvsp.iter().map(|card| card.control()).collect(),
+            net_cards: platform.net_cards.clone(),
+            hvsock: platform.hvsock.clone(),
             link_bus: platform.link_bus.clone(),
             ramfb: platform.ramfb.clone(),
             input: MachineInputRouter::with_com1(
@@ -804,6 +826,7 @@ impl Machine {
             ),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             sandbox_report,
+            gpupv_error: Arc::clone(&platform.gpupv_error),
         });
         let mut input_socket = None;
         let started = bound_control
@@ -925,6 +948,9 @@ fn collect_strict_unlink_paths(
     }
     paths.extend(cfg.input_sock.iter().chain(&cfg.frame_sock).cloned());
     paths.extend(cfg.virtio_serial.socket_paths().map(Path::to_path_buf));
+    if cfg.hvsock {
+        paths.extend(hvsock::paths(&cfg.run_dir));
+    }
     if !cfg.run_dir.as_os_str().is_empty() {
         if (bus_svc_mask & GH_BUS_HOST_SVC_INPUT) != 0 {
             paths.push(cfg.run_dir.join(GH_INPUT_SHM_FILE));

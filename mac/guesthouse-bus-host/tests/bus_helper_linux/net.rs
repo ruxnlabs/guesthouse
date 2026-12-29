@@ -706,7 +706,7 @@ fn net_helper_guestfwd_requires_existing_socket_and_jails_cleanly_when_present()
     let _target_listener = UnixListener::bind(&target).expect("bind guestfwd target");
 
     // Landlock can grant one Unix socket only from ABI 9. An older kernel gets a refusal.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if guesthouse_jail::Support::probe().landlock_abi < 9 {
         let refused = Command::new(HELPER_BIN)
             .args(["net-helper", "--socket", sock.to_str().unwrap(), "--guestfwd"])

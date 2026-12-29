@@ -134,6 +134,11 @@ impl NetHelperServer {
     }
 
     #[cfg(test)]
+    pub(crate) fn clock_stopped(&self) -> bool {
+        self.shared.active_stats.lock().unwrap().as_ref().unwrap().clock_stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn reset_count(&self) -> u64 {
         self.shared.reset_count.load(Ordering::Acquire)
     }

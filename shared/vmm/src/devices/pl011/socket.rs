@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::{MAX_CLIENT_TX_BUF, MAX_SERIAL_CLIENTS, Pl011};
+use crate::devices::accept_backoff::{AcceptBackoff, is_accept_retryable_now};
 use crate::os::{
     EventPoller, PollEvent, create_nonblocking_pipe, disable_sigpipe, drain_raw_fd, get_random_bytes,
     verify_peer_euid, wake_raw_fd,
@@ -322,11 +323,14 @@ fn serial_socket_loop(
     let mut writable_fds = Vec::new();
     let mut client_fds = Vec::new();
     let wake_token = wake_read.as_raw_fd() as u64;
-    let listener_token = listener.as_raw_fd() as u64;
+    let listener_fd = listener.as_raw_fd();
+    let listener_token = listener_fd as u64;
+    let mut accept_backoff = AcceptBackoff::new(true);
 
     while !stop.load(Ordering::Acquire) {
+        let timeout = accept_backoff.sync_timeout(&poller, listener_fd, listener_token, true, None);
         // Block with `timeout = None` -> 0 idle wakeups/s.
-        let n = match poller.wait(&mut events, None) {
+        let n = match poller.wait(&mut events, timeout) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -387,7 +391,7 @@ fn serial_socket_loop(
         }
 
         if accept_ready {
-            accept_new_clients(&poller, &listener, &mut clients, &hub);
+            accept_new_clients(&poller, &listener, &mut accept_backoff, &mut clients, &hub);
         }
     }
 
@@ -401,6 +405,7 @@ fn serial_socket_loop(
 fn accept_new_clients(
     poller: &EventPoller,
     listener: &UnixListener,
+    accept_backoff: &mut AcceptBackoff,
     clients: &mut BTreeMap<RawFd, SerialClient>,
     hub: &SerialTxHub,
 ) {
@@ -425,8 +430,11 @@ fn accept_new_clients(
                 hub.set_active_clients(clients.len());
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) if is_accept_retryable_now(&e) => continue,
+            Err(_) => {
+                accept_backoff.arm(poller, listener.as_raw_fd());
+                break;
+            }
         }
     }
 }

@@ -1,12 +1,13 @@
 //! Handlers for allocations and resources.
 
+use super::first_lock::FirstLock;
 use super::{Handled, Session, answer_status};
 use crate::deferred::{DeferredAction, FreedAllocation};
 use crate::gpu_addresses::ADDRESSES_END;
 use crate::tables::Allocation;
 use guesthouse_backend::{
-    AllocationShape, Backend, BackendError, GuestMemory, MapRequest, MemoryId, MemoryKind, SurfaceShape,
-    UnmapRequest,
+    AllocationShape, Backend, BackendError, GuestMemory, MapRequest, MemoryId, MemoryKind, SpaceId,
+    SurfaceShape, UnmapRequest,
 };
 use guesthouse_messages::address::PAGE_SIZE;
 use guesthouse_messages::allocation::{
@@ -136,7 +137,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         &mut self,
         size: u64,
         kind: MemoryKind,
-        space: Option<guesthouse_backend::SpaceId>,
+        space: Option<SpaceId>,
     ) -> Result<(MemoryId, u64, bool), BackendError> {
         if self.eats_card_reserve(size)
             && let Some(spilled) = self.spill_memory(size, kind, &"it is down to what is kept free", false)
@@ -212,7 +213,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// number takes room here, so the list can't be left to grow with what a message says.
     fn over_guest_memory(&self, wanted: u64) -> bool {
         let waiting = self.allocations.values().filter(|allocation| allocation.pending_pages.is_some());
-        let waiting = waiting.map(|allocation| allocation.size);
+        let waiting = waiting.map(|allocation| whole_pages(allocation.size));
         waiting.fold(wanted, u64::saturating_add) > self.config.limits.system_budget
     }
 
@@ -223,7 +224,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             if shapes.iter().any(|shape| shape.exact_size == 0) {
                 return Some(Status::INVALID_PARAMETER);
             }
-            let wanted = shapes.iter().map(|shape| shape.exact_size).fold(0, u64::saturating_add);
+            let wanted = shapes.iter().map(|shape| whole_pages(shape.exact_size));
+            let wanted = wanted.fold(0, u64::saturating_add);
             return self.over_guest_memory(wanted).then_some(Status::NO_MEMORY);
         }
         let wanted = shapes.iter().map(|shape| shape.size).fold(0, u64::saturating_add);
@@ -254,6 +256,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let request = CreateAllocation::parse(message)?;
         let guest_backed = request.guest_backed();
         CreateAllocationAnswer::begin(request.count, out);
+        if !self.resource_allowed(request.count) {
+            CreateAllocationAnswer::fail(Status::NO_MEMORY, out);
+            return Ok(());
+        }
         let shapes: Vec<AllocationShape> =
             request.entries().map(|entry| self.shape_of(entry.private)).collect();
         // All of it or none, as nothing has been made yet that would need taking back.
@@ -286,7 +292,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.global_shares.insert(resource);
         }
         for (index, (entry, shape)) in request.entries().zip(shapes).enumerate() {
-            let handle = self.take_handle()?;
+            let handle = self.take_handle().inspect_err(|_| self.take_back_resource(resource, owner))?;
             let mut allocation = Allocation {
                 owner,
                 resource,
@@ -308,7 +314,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 // Only a space the process already has: making one here would change what a new
                 // process's first allocation does.
                 let space = if alone { self.spaces.get(&owner).copied() } else { None };
-                let (memory, size, spilled) = self.card_or_spill_memory_in(shape.size, shape.kind, space)?;
+                let (memory, size, spilled) = self
+                    .card_or_spill_memory_in(shape.size, shape.kind, space)
+                    .inspect_err(|_| self.take_back_resource(resource, owner))?;
                 allocation.memory = Some(memory);
                 allocation.size = size;
                 allocation.spilled = spilled;
@@ -361,8 +369,23 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 }
             }
         }
+        self.note_held();
         CreateAllocationAnswer::finish(out);
         Ok(())
+    }
+
+    /// Takes back a resource that couldn't be made whole. The guest hears of none of it, so it would
+    /// never destroy what was made of it.
+    fn take_back_resource(&mut self, resource: u32, owner: u32) {
+        let made = self.resources.remove(&resource).unwrap_or_default();
+        self.global_shares.remove(&resource);
+        if self.described_surfaces.get(&owner).is_some_and(|(handle, _)| made.contains(handle)) {
+            self.described_surfaces.remove(&owner);
+        }
+        if self.newest_description.is_some_and(|(_, handle, _)| made.contains(&handle)) {
+            self.newest_description = None;
+        }
+        self.free_allocations(made);
     }
 
     pub(super) fn destroy_allocation(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
@@ -590,8 +613,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return self.lock_in_vram(handle, memory, size, out);
         }
         let preserve = self.work_started > 0 && !allocation.mappings.is_empty();
-        if preserve && !self.first_locks_waited.remove(&handle) && self.wait_for_first_lock(handle, message) {
-            return Ok(());
+        if preserve && !self.first_locks_waited.remove(&handle) {
+            match self.wait_for_first_lock(handle, message) {
+                FirstLock::Ready => {}
+                FirstLock::Held => return Ok(()),
+                FirstLock::NoRoom => {
+                    lock_answer(Status::NO_MEMORY, 0, out);
+                    return Ok(());
+                }
+            }
         }
         if preserve && !self.copies.is_empty() {
             // The vendor's copies run in order, and this one needs them finished.
@@ -606,15 +636,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         // Video memory nothing has written holds zeroes, and so do zeroed pages, without the copy.
         let untouched = preserve && self.backend.new_video_memory_is_zero() && self.never_written(handle);
         let started = Instant::now();
-        if used_before || untouched {
-            // Another allocation's data must not reach this one.
-            self.memory.zero(address, size)?;
-        }
-        let pages_size = align_up(size, PAGE_SIZE);
-        let host_address = self.memory.host_address(address, pages_size)?;
-        let shared = self.adopt_guest_pages(host_address, pages_size)?;
         let has_mappings = !self.allocations[&handle].mappings.is_empty();
-        let own = if has_mappings { Some(self.own_space()?) } else { None };
+        let (shared, own) = self
+            .shared_pages(address, size, used_before || untouched, has_mappings)
+            .inspect_err(|_| self.guest_ranges.release(address, size))?;
         if let (true, false, Some(own)) = (preserve, untouched, own) {
             let host = &mut super::services!(self);
             if let Err(error) = self.backend.preserve_contents(host, own, memory, shared, size) {
@@ -671,6 +696,25 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
+    /// The pages of a range of the window as memory the card reaches, for a first lock, and the
+    /// daemon's own space if the allocation is mapped. The range stays the caller's if this fails.
+    fn shared_pages(
+        &mut self,
+        address: u64,
+        size: u64,
+        zeroed: bool,
+        mapped: bool,
+    ) -> Result<(MemoryId, Option<SpaceId>), BackendError> {
+        if zeroed {
+            // Another allocation's data must not reach this one.
+            self.memory.zero(address, size)?;
+        }
+        let own = if mapped { Some(self.own_space()?) } else { None };
+        let pages_size = align_up(size, PAGE_SIZE);
+        let host_address = self.memory.host_address(address, pages_size)?;
+        Ok((self.adopt_guest_pages(host_address, pages_size)?, own))
+    }
+
     /// Long lists come in several messages, and the allocation is ready after the last.
     pub(super) fn set_guest_pages(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = SetGuestPages::parse(message)?;
@@ -715,6 +759,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
 /// Windows lets a card use up to half the system's memory.
 const SPILL_SHARE: u64 = 2;
+
+/// The bytes of the guest's pages behind this many, which it gives whole.
+fn whole_pages(size: u64) -> u64 {
+    checked_align_up(size, PAGE_SIZE).unwrap_or(u64::MAX)
+}
 
 /// Whether an allocation holds memory of its own, rather than the guest's pages or a lock's.
 fn holds_memory(allocation: &Allocation) -> bool {

@@ -347,6 +347,34 @@ impl MachineConfig {
         if self.tpm_socket.is_some() && self.tpm_builtin {
             return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
         }
+        if self.hvsock {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || self.guest != GuestOs::Windows {
+                return Err("--hvsock 1 needs a Windows guest on an x86_64 Linux host".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--hvsock 1 conflicts with --hyperv off".to_string());
+            }
+            if self.run_dir.as_os_str().is_empty() {
+                return Err("--hvsock 1 requires --run-dir".to_string());
+            }
+        }
+        if self.net_card == NetCard::HyperV && cfg!(target_os = "linux") {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("--net-card netvsp needs an x86_64 Linux host".to_string());
+            }
+            if self.no_net || self.bus_net_active() {
+                return Err("--net-card netvsp conflicts with --no-net 1 or Guesthouse-Net".to_string());
+            }
+            if self.net_helper_sock.is_none() {
+                return Err("--net-card netvsp requires --net-helper-sock".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--net-card netvsp conflicts with --hyperv off".to_string());
+            }
+            if self.mtu > 1500 {
+                return Err("--net-card netvsp requires --mtu at most 1500".to_string());
+            }
+        }
         if self.net_restrict && !cfg!(windows) {
             return Err(
                 "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
@@ -426,7 +454,7 @@ impl MachineConfig {
                 return Err(format!("--{what}-port is on Hyper-V's VMBus, and needs --hyperv on"));
             }
         }
-        if self.net_card == NetCard::HyperV {
+        if self.net_card == NetCard::HyperV && !cfg!(target_os = "linux") {
             if !cfg!(windows) {
                 return Err("--net-card hyperv is only there on Windows yet".to_string());
             }

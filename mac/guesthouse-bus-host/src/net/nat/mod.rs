@@ -6,9 +6,11 @@
 mod awake;
 #[cfg(windows)]
 mod carried;
+mod cut;
 mod dispatch;
 mod dns_tcp;
 mod dns_udp;
+mod environment;
 mod fragments;
 #[cfg(unix)]
 mod fwd_ctl;
@@ -16,10 +18,13 @@ mod fwd_ctl;
 pub(super) mod given;
 mod held;
 #[cfg(unix)]
+mod host_buffers;
+#[cfg(unix)]
 mod ping;
 #[cfg(windows)]
 #[path = "ping/windows.rs"]
 mod ping;
+mod resolver;
 mod smol;
 #[cfg(unix)]
 mod sockets;
@@ -32,6 +37,8 @@ mod tcp;
 mod tests_forwards;
 #[cfg(test)]
 mod tests_many;
+#[cfg(all(test, unix))]
+mod tests_rx_full;
 #[cfg(all(test, windows))]
 mod tests_sleep;
 #[cfg(test)]
@@ -40,7 +47,9 @@ mod thrown;
 mod udp_icmp;
 mod window;
 
+use self::dns_tcp::DnsTcpFilter;
 use self::dns_udp::{DNS_IDLE_TIMEOUT, DNS_PATIENCE, DnsUdpEntry, Silence, dns_in_file};
+pub(super) use self::environment::NetEnvironment;
 use self::fragments::Fragments;
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
@@ -100,14 +109,6 @@ const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a guest that always has more to send can keep the host waiting between batches.
 const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(1);
-/// What a socket held to an interface gets once that has gone. Windows holds none to one.
-#[cfg(target_os = "macos")]
-const INTERFACE_GONE_ERRNOS: &[i32] = &[libc::ENODEV, libc::ENXIO];
-#[cfg(all(unix, not(target_os = "macos")))]
-const INTERFACE_GONE_ERRNOS: &[i32] = &[libc::ENODEV];
-#[cfg(windows)]
-const INTERFACE_GONE_ERRNOS: &[i32] = &[windows_sys::Win32::Foundation::ERROR_DEV_NOT_EXIST as i32];
-
 /// Shared diagnostic counters observable by tests and monitoring.
 #[derive(Default)]
 pub(crate) struct NetStats {
@@ -119,6 +120,8 @@ pub(crate) struct NetStats {
     pub(crate) udp_spoof_dropped: AtomicU64,
     pub(crate) tcp_pumps: AtomicU64,
     pub(crate) smol_polls: AtomicU64,
+    #[cfg(all(unix, test))]
+    pub(crate) clock_stopped: AtomicBool,
 }
 
 /// Pre-bound `hostfwd` TCP listeners and UDP sockets opened before Seatbelt entry so
@@ -213,86 +216,6 @@ impl PreboundHostFwds {
     }
 }
 
-/// Captured before sandbox entry and reused for every authenticated session.
-/// Keep the addresses independent of the effective loopback policy negotiated in HELLO.
-#[derive(Clone)]
-pub(super) struct NetEnvironment {
-    host_ips: HostIpSnapshot,
-    upstream_dns: Vec<SocketAddr>,
-    split_dns: Vec<SplitDnsRule>,
-    nofile: usize,
-    refresh: bool,
-    reach: Reach,
-    #[cfg(target_os = "linux")]
-    pub(super) share: Option<ShareChannel>,
-    #[cfg(any(target_os = "linux", windows))]
-    watch: Option<Arc<AddressWatch>>,
-    #[cfg(unix)]
-    dns_watch: Option<Arc<Mutex<Option<DnsWatchReceiver>>>>,
-}
-
-impl NetEnvironment {
-    fn capture(dns: DnsSnapshot, refresh: bool) -> Self {
-        Self {
-            host_ips: snapshot_host_ips(),
-            upstream_dns: dns.global,
-            split_dns: dns.split,
-            nofile: current_nofile_limit(),
-            refresh,
-            reach: Reach::Anywhere,
-            #[cfg(target_os = "linux")]
-            share: None,
-            #[cfg(any(target_os = "linux", windows))]
-            watch: None,
-            #[cfg(unix)]
-            dns_watch: None,
-        }
-    }
-
-    pub(super) fn for_helper(reach: Reach, bridged: bool) -> io::Result<Self> {
-        let environment = match &reach {
-            // Seatbelt permits periodic discovery, and on macOS an unsandboxed watcher can also
-            // push live SCDynamicStore updates over a pipe.
-            Reach::Anywhere => {
-                Self::capture(snapshot_helper_dns_full(), cfg!(any(target_os = "macos", windows)))
-            }
-            // The host's own name servers are never asked for these, so they aren't looked up, and
-            // no refresh may bring them in later.
-            Reach::HostOnly => Self::capture(DnsSnapshot::default(), false),
-            Reach::OnlyThrough(only) => Self::capture(
-                DnsSnapshot { global: vec![SocketAddr::new(only.dns, DNS_PORT)], split: Vec::new() },
-                false,
-            ),
-        };
-        // A guest that could reach an address the host only got later would have every service there
-        // that listens on all of them. A bridge hands each frame on, whomever it is for.
-        #[cfg(any(target_os = "linux", windows))]
-        let watch =
-            (!bridged && reach != Reach::HostOnly).then(|| AddressWatch::open().map(Arc::new)).transpose()?;
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let _ = bridged;
-        Ok(Self {
-            reach,
-            #[cfg(any(target_os = "linux", windows))]
-            watch,
-            ..environment
-        })
-    }
-
-    #[cfg(unix)]
-    pub(super) fn attach_dns_watch(&mut self, rx: DnsWatchReceiver) {
-        if self.reach == Reach::Anywhere {
-            self.dns_watch = Some(Arc::new(Mutex::new(Some(rx))));
-        }
-    }
-
-    #[cfg(unix)]
-    pub(super) fn uses_loopback_dns(&self) -> bool {
-        self.upstream_dns.iter().any(|sa| sa.ip().is_loopback())
-            || self.split_dns.iter().any(|r| r.servers.iter().any(|sa| sa.ip().is_loopback()))
-    }
-}
-
 /// Startup result returned synchronously from binding `host_fwds` before spawning the worker.
 pub(crate) struct PreparedNetEngine {
     pub(crate) engine: NetEngine,
@@ -324,11 +247,18 @@ pub(crate) struct NetEngine {
     start_time: ConnectionInstant,
     /// While the guest is held.
     held: Option<held::Held>,
+    /// On Unix only the VMM can stop this clock. The rings themselves are writable by the guest.
+    #[cfg(unix)]
+    pub(super) paused: Arc<AtomicBool>,
     ip_id: u16,
     next_id: usize,
     next_ephemeral_port: u16,
     last_neighbor_refresh: Option<Instant>,
     last_dns_refresh: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    dns_file: Option<Arc<std::fs::File>>,
+    #[cfg(target_os = "linux")]
+    cut_fd: Option<Arc<OwnedFd>>,
     upstream_dns: Vec<SocketAddr>,
     split_dns: Vec<SplitDnsRule>,
     /// What the resolver file said last. The servers above may come from the system itself.
@@ -356,11 +286,16 @@ pub(crate) struct NetEngine {
     carried: Option<carried::Carried>,
     /// The TCP forwards wait for a slot, see `pause_forwards`.
     forwards_paused: bool,
+    /// When `accept_tcp` hit a resource error (e.g. EMFILE/ENFILE/ENOMEM), re-arm after this time.
+    retry_accept: Option<Instant>,
     hostfwd_bound_ports: Vec<(u16, bool)>,
 
     tcp_conns: HashMap<usize, TcpConn>,
     tcp_tuples: HashMap<TcpFourTuple, usize>,
     tcp_buf_bytes: usize,
+    active_tcp_forwards: usize,
+    #[cfg(unix)]
+    host_buffer_pool: host_buffers::Pool,
     ready_tcp_ids: Vec<usize>,
     pump_scratch_ids: Vec<usize>,
     reap_tcp_scratch: Vec<(usize, bool)>,
@@ -505,6 +440,9 @@ impl NetEngine {
         };
         let budget = NatBudget::for_rlimit(environment.nofile);
 
+        let dns_refresh = environment.refresh;
+        #[cfg(target_os = "linux")]
+        let dns_refresh = dns_refresh || environment.dns_file.is_some();
         let mut engine = Self {
             kq,
             stop_pipe,
@@ -525,13 +463,21 @@ impl NetEngine {
             share: environment.share,
             start_time: ConnectionInstant::now(),
             held: None,
+            #[cfg(unix)]
+            paused: Arc::default(),
             ip_id: 1,
             next_id: 1,
             next_ephemeral_port: 49_152,
             last_neighbor_refresh: None,
-            last_dns_refresh: environment.refresh.then_some(now),
+            last_dns_refresh: dns_refresh.then_some(now),
+            #[cfg(target_os = "linux")]
+            dns_file: environment.dns_file,
+            #[cfg(target_os = "linux")]
+            cut_fd: environment.cut_fd,
             dns_in_file: if environment.refresh {
                 dns_in_file(&environment.upstream_dns)
+            } else if dns_refresh {
+                environment.upstream_dns.clone()
             } else {
                 Vec::new()
             },
@@ -557,10 +503,14 @@ impl NetEngine {
             #[cfg(windows)]
             carried: None,
             forwards_paused: false,
+            retry_accept: None,
             hostfwd_bound_ports,
             tcp_conns: HashMap::new(),
             tcp_tuples: HashMap::new(),
             tcp_buf_bytes: 0,
+            active_tcp_forwards: 0,
+            #[cfg(unix)]
+            host_buffer_pool: host_buffers::Pool::default(),
             ready_tcp_ids: Vec::with_capacity(64),
             pump_scratch_ids: Vec::with_capacity(64),
             reap_tcp_scratch: Vec::with_capacity(32),
@@ -616,25 +566,22 @@ impl NetEngine {
         }
     }
 
-    /// Says once in the log that the interface the guest is held to has gone. The kernel refuses its
-    /// sockets by itself, and without this nothing would say why the guest is offline.
-    pub(super) fn note_if_cut(&mut self, err: &io::Error) {
-        if self.told_cut || !err.raw_os_error().is_some_and(|e| INTERFACE_GONE_ERRNOS.contains(&e)) {
-            return;
-        }
-        if let Some(interface) = self.reach.interface() {
-            eprintln!(
-                "guesthouse-bus-helper net-helper: {} went away, so this machine's network is cut until the machine is \
-                 started again",
-                interface.name()
-            );
-            self.told_cut = true;
-        }
-    }
-
     #[inline]
     pub(super) fn total_nat_sockets(&self) -> usize {
         self.tcp_conns.len() + self.udp_by_id.len() + self.dns_pending.len() + self.icmp_by_id.len()
+    }
+
+    /// A guest must not be able to take the agent's or SSH's handles with datagrams either.
+    fn reserved_forwards(&self) -> usize {
+        const RESERVED: usize = 16;
+        if cfg!(windows) || self.hostfwd_tcp.is_empty() {
+            return 0;
+        }
+        RESERVED.min(self.budget.max_tcp / 4).saturating_sub(self.active_tcp_forwards)
+    }
+
+    fn guest_sockets_full(&self) -> bool {
+        self.total_nat_sockets() + self.reserved_forwards() >= self.budget.total_sockets
     }
 
     #[inline]
@@ -774,6 +721,17 @@ impl NetEngine {
                 continue;
             }
 
+            if self.retry_accept.is_some_and(|at| now_std >= at) {
+                self.retry_accept = None;
+                if !self.forwards_paused {
+                    for listener in &self.hostfwd_tcp {
+                        let tag = make_tag(TAG_HOSTFWD_TCP, listener.id);
+                        if self.kq.add_read(listener.fd.as_raw_fd(), tag).is_err() {
+                            self.retry_accept = Some(now_std + REAP_INTERVAL);
+                        }
+                    }
+                }
+            }
             self.resume_forwards();
             next_poll = now_std + BUSY_POLL_INTERVAL;
             let timeout = if busy { Some(Duration::ZERO) } else { self.compute_wait_timeout() };
@@ -864,7 +822,7 @@ impl NetEngine {
             // The VMM rings when the guest goes on.
             return None;
         }
-        let mut timeout: Option<Duration> = None;
+        let mut timeout = self.retry_accept.map(|at| at.saturating_duration_since(Instant::now()));
 
         // smoltcp TCP timers (retransmit, keepalive, close, etc.)
         let now = self.smol_now();
@@ -889,7 +847,8 @@ impl NetEngine {
                 let rem = p.deadline.saturating_duration_since(now_awake);
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             } else if conn.needs_half_open_timer(&self.sockets) {
-                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(conn.last_activity.elapsed());
+                let limit = conn.dns_filter.as_ref().map_or(TCP_HALF_OPEN_TIMEOUT, DnsTcpFilter::timeout);
+                let rem = limit.saturating_sub(conn.last_activity.elapsed());
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             }
         }
@@ -917,8 +876,10 @@ impl NetEngine {
         self.dev.clear_ingress();
         self.dev.tx_sink.clear_deferred();
         self.fragments.clear();
-        self.tx_rings.as_mut().expect("tx_rings present").reset_all();
+        let tx_rings = self.tx_rings.as_mut().expect("tx_rings present");
+        tx_rings.reset_all();
         self.dev.tx_sink.rings.reset_all();
+        tx_rings.restore_header(self.mtu, self.guest_mac.0, self.egress.host_loopback());
         let now = self.smol_now();
         self.iface = build_smoltcp_iface(&mut self.dev, now);
         self.refresh_guest_neighbor(true);
@@ -937,6 +898,11 @@ impl NetEngine {
         self.dev.tx_sink.repeats.clear();
         self.tcp_tuples.clear();
         self.tcp_buf_bytes = 0;
+        self.active_tcp_forwards = 0;
+        #[cfg(unix)]
+        {
+            self.host_buffer_pool = host_buffers::Pool::default();
+        }
         self.ready_tcp_ids.clear();
         self.pump_scratch_ids.clear();
         self.tcp_reap_needed = false;

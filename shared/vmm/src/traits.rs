@@ -295,6 +295,11 @@ pub trait VmControlTarget: Send + Sync {
         ("unknown", Vec::new())
     }
 
+    /// Reported once if an attached GPU-PV daemon connection ended unexpectedly.
+    fn gpupv_error(&self) -> Option<String> {
+        None
+    }
+
     /// Optional removable disc media change (`disc_change` RPC).
     fn change_disc(&self, _path: Option<&str>, _force: bool) -> Result<(), String> {
         Err("disc drive is not attached".to_string())
@@ -323,7 +328,13 @@ pub trait VmControlTarget: Send + Sync {
     }
 
     /// Hot-plug a host USB device via `usb-helper` (`usb_attach` RPC).
-    fn usb_attach(&self, _device_id: &str, _vendor_id: u16, _product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        _device_id: &str,
+        _vendor_id: u16,
+        _product_id: u16,
+        #[cfg(target_os = "linux")] _device: std::os::fd::OwnedFd,
+    ) -> Result<(), String> {
         Err("USB passthrough is not enabled on this machine.".to_string())
     }
 

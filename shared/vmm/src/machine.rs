@@ -9,6 +9,8 @@ mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
 mod disks;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hvsock;
 #[cfg_attr(
     not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -267,22 +269,23 @@ fn parse_pci_place(option: &str, v: &str) -> Result<PciBdf, String> {
     place.ok_or_else(|| format!("invalid {option} '{v}' (expected a place on the PCI bus such as 0b:00.0)"))
 }
 
-/// The network card of a guest without Guesthouse-Net (`--net-card <virtio|hyperv>`).
+/// The network card of a guest without Guesthouse-Net (`--net-card <virtio|hyperv|netvsp>`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum NetCard {
     #[default]
     Virtio,
-    /// The one on Hyper-V's VMBus, which Windows brings a driver along for. On a Windows host alone.
+    /// The one on Hyper-V's VMBus, which Windows brings a driver along for. On Linux it uses the network helper.
     HyperV,
 }
 
 impl NetCard {
-    /// Parse a `--net-card` value (`"virtio"` or `"hyperv"`).
+    /// The two hosts use different Hyper-V adapters and launch options.
     pub fn parse(v: &str) -> Result<Self, String> {
         match v.trim().to_ascii_lowercase().as_str() {
             "virtio" => Ok(Self::Virtio),
-            "hyperv" => Ok(Self::HyperV),
-            other => Err(format!("invalid --net-card '{other}' (expected virtio or hyperv)")),
+            "netvsp" if cfg!(target_os = "linux") => Ok(Self::HyperV),
+            "hyperv" if cfg!(windows) => Ok(Self::HyperV),
+            other => Err(format!("invalid --net-card {other} on this host")),
         }
     }
 }
@@ -382,6 +385,8 @@ pub struct MachineConfig {
     pub disk_nocache: bool,
     pub ram_swap_mb: u64,
     pub no_net: bool,
+    /// Bind the private Hyper-V service sockets for this Windows guest.
+    pub hvsock: bool,
     pub net_card: NetCard,
     pub mac: [u8; 6],
     pub hostfwds: Vec<NetHostFwd>,
@@ -573,6 +578,7 @@ impl Default for MachineConfig {
             disk_nocache: false,
             ram_swap_mb: 0,
             no_net: false,
+            hvsock: false,
             net_card: NetCard::default(),
             mac: DEFAULT_GUEST_MAC,
             hostfwds: Vec::new(),
@@ -749,6 +755,7 @@ impl MachineConfig {
                 matches!(self.guest, GuestOs::Windows)
                     || self.has_any_gpupv_option()
                     || self.gpu_card.is_some()
+                    || (cfg!(target_os = "linux") && self.net_card == NetCard::HyperV)
             }
         }
     }

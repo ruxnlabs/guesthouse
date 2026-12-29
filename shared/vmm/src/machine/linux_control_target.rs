@@ -60,11 +60,15 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) usb_helper: Option<Arc<guesthouse_bus_host::UsbHelperClient>>,
     pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
+    pub(crate) netvsp: Vec<super::net_cards::netvsp::Control>,
+    pub(crate) net_cards: Vec<Arc<crate::virtio::HelperNetCard>>,
+    pub(crate) hvsock: Option<Arc<super::hvsock::Hub>>,
     pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) ramfb: Option<Arc<RamFb>>,
     pub(crate) input: MachineInputRouter,
     pub(crate) mixer: Mutex<(u8, bool)>,
     pub(crate) sandbox_report: Arc<OnceLock<SandboxReport>>,
+    pub(crate) gpupv_error: Arc<OnceLock<String>>,
 }
 
 pub(crate) fn last_saves(
@@ -82,6 +86,18 @@ pub(crate) fn last_saves(
 }
 
 impl LinuxControlTarget {
+    fn pause_network(&self, paused: bool) {
+        for card in &self.netvsp {
+            card.set_paused(paused);
+        }
+        for card in &self.net_cards {
+            card.set_paused(paused);
+        }
+        for hub in self.guesthouse_bus.iter().chain(&self.link_bus) {
+            hub.host().set_network_paused(paused);
+        }
+    }
+
     /// Returns `true` when `ramfb` is installed and has an active guest framebuffer configuration.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ramfb_active(&self) -> bool {
@@ -113,6 +129,10 @@ impl VmControlTarget for LinuxControlTarget {
         self.coord.stop().map_err(|e| e.to_string())?;
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
+        }
+        self.pause_network(true);
+        if let Some(hub) = &self.hvsock {
+            hub.set_paused(true);
         }
         // 2. Flush all block devices and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
@@ -149,6 +169,10 @@ impl VmControlTarget for LinuxControlTarget {
         }
         if let Some(sound) = &self.sound {
             sound.set_paused(false);
+        }
+        self.pause_network(false);
+        if let Some(hub) = &self.hvsock {
+            hub.set_paused(false);
         }
         // 3. The guest's wall clock is behind now. A `cont` on a running VM must not touch it.
         if was_paused && let Some(ref timesync) = self.timesync {
@@ -253,11 +277,17 @@ impl VmControlTarget for LinuxControlTarget {
         self.xhci.as_ref().map(|x| x.usb_list()).unwrap_or_default()
     }
 
-    fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: OwnedFd,
+    ) -> Result<(), String> {
         let (Some(xhci), Some(client)) = (self.xhci.as_ref(), self.usb_helper.as_ref()) else {
             return Err("USB passthrough is not enabled on this machine.".to_string());
         };
-        xhci.attach_passthrough(client, device_id, vendor_id, product_id).map(|_| ())
+        xhci.attach_passthrough_with_fd(client, device_id, vendor_id, product_id, Some(device)).map(|_| ())
     }
 
     fn usb_detach(&self, device_id: &str) -> Result<(), String> {
@@ -297,6 +327,10 @@ impl VmControlTarget for LinuxControlTarget {
             Some(r) => (r.state, r.reasons.iter().map(|s| (*s).to_string()).collect()),
             None => ("unknown", Vec::new()),
         }
+    }
+
+    fn gpupv_error(&self) -> Option<String> {
+        self.gpupv_error.get().cloned()
     }
 }
 
@@ -602,11 +636,15 @@ mod tests {
             usb_helper: None,
             guesthouse_bus: None,
             timesync: None,
+            netvsp: Vec::new(),
+            net_cards: Vec::new(),
+            hvsock: None,
             link_bus: None,
             ramfb: Some(Arc::clone(&ramfb)),
             input: MachineInputRouter::with_com1(None, None, Arc::clone(&com1)),
             mixer: Mutex::new((204, false)),
             sandbox_report,
+            gpupv_error: Arc::new(OnceLock::new()),
         };
 
         // 1. Status & sandbox RPC check.
@@ -619,6 +657,11 @@ mod tests {
         assert_eq!(st_json["cpus"], 2);
         assert_eq!(st_json["tso"], true);
         assert_eq!(st_json["sandbox"], "applied");
+        assert!(st_json.get("gpupv_error").is_none());
+
+        let _ = target.gpupv_error.set("gpupv-vgpu relay stopped: broken pipe".to_string());
+        let (st_err, _) = dispatch_rpc(&json!({"op": "status"}), &target);
+        assert_eq!(st_err["gpupv_error"], "gpupv-vgpu relay stopped: broken pipe");
 
         // 2. Configure ramfb framebuffer -> becomes active and publishes initial frame.
         let fb_gpa = 0x1_0000u64;
@@ -725,7 +768,20 @@ mod tests {
         struct MockUsbBackend(Mutex<Vec<u32>>);
 
         impl UsbHostBackend for MockUsbBackend {
-            fn open(&self, _id: &str, vid: u16, pid: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+            fn open(&self, _: &str, _: u16, _: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+                Err("missing descriptor".into())
+            }
+
+            fn open_fd(
+                &self,
+                _id: &str,
+                vid: u16,
+                pid: u16,
+                fd: OwnedFd,
+            ) -> Result<(u32, UsbDeviceSpeed), String> {
+                use std::os::unix::fs::MetadataExt;
+                let handed = std::fs::File::from(fd).metadata().unwrap();
+                assert_eq!(handed.rdev(), std::fs::metadata("/dev/null").unwrap().rdev());
                 assert_eq!((vid, pid), (0x1050, 0x0407));
                 Ok((7, UsbDeviceSpeed::High))
             }
@@ -803,39 +859,64 @@ mod tests {
             usb_helper: Some(Arc::clone(&client)),
             guesthouse_bus: None,
             timesync: None,
+            netvsp: Vec::new(),
+            net_cards: Vec::new(),
+            hvsock: None,
             link_bus: None,
             ramfb: None,
             input: MachineInputRouter::with_com1(None, Some(Arc::clone(&xhci)), com1),
             mixer: Mutex::new((204, false)),
             sandbox_report: Arc::new(OnceLock::new()),
+            gpupv_error: Arc::new(OnceLock::new()),
         };
 
         // Initially empty.
         let (list0, _) = dispatch_rpc(&json!({"op": "usb_list"}), &target);
         assert_eq!(list0, json!({"ok": true, "devices": []}));
 
-        // Attach via JSON RPC.
-        let (attach_rep, _) = dispatch_rpc(
-            &json!({"op": "usb_attach", "device_id": "usb-1-2", "vendor_id": 0x1050, "product_id": 0x0407}),
-            &target,
-        );
-        assert_eq!(attach_rep["ok"], true);
+        let request = json!({
+            "op": "usb_attach", "device_id": "usb-1-2", "vendor_id": 0x1050, "product_id": 0x0407,
+            "use_fd": true
+        });
+        assert_eq!(dispatch_rpc(&request, &target).0["ok"], false, "an address is no device");
+        assert!(target.usb_list().is_empty());
+        // Include both socket hops and the worker queue between them.
+        let control = dir.path().join("vmm.sock");
+        let target = Arc::new(target);
+        let mut server = crate::control::ControlServer::start(control.clone(), target.clone()).unwrap();
+        let mut socket = std::os::unix::net::UnixStream::connect(&control).unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let chosen = std::fs::File::open("/dev/null").unwrap();
+        crate::control::send_with_fds(
+            socket.as_raw_fd(),
+            format!("{request}\n").as_bytes(),
+            &[chosen.as_raw_fd()],
+        )
+        .unwrap();
+        drop(chosen);
+        let mut reply = [0; 12];
+        std::io::Read::read_exact(&mut socket, &mut reply).unwrap();
+        assert_eq!(&reply, b"{\"ok\":true}\n");
+        server.shutdown();
         assert_eq!(target.usb_list(), vec!["usb-1-2"]);
 
-        let (list1, _) = dispatch_rpc(&json!({"op": "usb_list"}), &target);
+        let (list1, _) = dispatch_rpc(&json!({"op": "usb_list"}), target.as_ref());
         assert_eq!(list1, json!({"ok": true, "devices": ["usb-1-2"]}));
 
         // Duplicate attach fails cleanly.
-        assert!(target.usb_attach("usb-1-2", 0x1050, 0x0407).is_err());
+        let other = std::fs::File::open("/dev/null").unwrap();
+        assert!(target.usb_attach("usb-1-2", 0x1050, 0x0407, other.into()).is_err());
 
         // Detach via JSON RPC closes backend handle.
-        let (detach_rep, _) = dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-1-2"}), &target);
+        let (detach_rep, _) =
+            dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-1-2"}), target.as_ref());
         assert_eq!(detach_rep["ok"], true);
         assert!(target.usb_list().is_empty());
         assert_eq!(*backend.0.lock().unwrap(), vec![7]);
 
         // Detaching unknown device fails cleanly.
-        let (detach_err, _) = dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), &target);
+        let (detach_err, _) =
+            dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), target.as_ref());
         assert_eq!(detach_err["ok"], false);
 
         // stop() flushes X86PFlash cleanly.

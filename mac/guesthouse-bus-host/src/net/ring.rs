@@ -15,11 +15,14 @@ use crate::shm::{ShmRegion, shm_read_bytes, shm_write_bytes};
 use guesthouse_bus_proto::{
     GH_BUS_MSIX_NET_RX_BASE, GH_BUS_MSIX_NET_TX_BASE, GH_BUS_RING_F_GUEST_TO_HOST,
     GH_BUS_RING_F_HOST_TO_GUEST, GH_BUS_RING_F_IRQ_COALESCE, GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION,
-    GH_BUS_SVC_NET, GH_IRQ_ALWAYS, GH_NET_ARENA_ALIGN, GH_NET_ARENAS_BASE_OFF, GH_NET_DESC_F_DATA_VALID,
-    GH_NET_DESC_F_WRAPPED, GH_NET_MAX_MTU, GH_NET_MIN_FRAME_LEN, GH_NET_RING_CTRL_OFF, GH_NET_RING_DESC_OFF,
-    GH_NET_RING_ENTRIES, GH_NET_RING_REGION_SIZE, GhNetDesc, GhNetHeader, GhNetRingCtrl, GhRingHdr,
-    RingGeometry, dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset,
-    irq_try_fire, net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
+    GH_BUS_SVC_NET, GH_IRQ_ALWAYS, GH_NET_ARENA_ALIGN, GH_NET_ARENAS_BASE_OFF, GH_NET_DEFAULT_DNS_IPV4,
+    GH_NET_DEFAULT_GUEST_IPV4, GH_NET_DEFAULT_GW_IPV4, GH_NET_DEFAULT_MASK_IPV4, GH_NET_DESC_F_DATA_VALID,
+    GH_NET_DESC_F_WRAPPED, GH_NET_F_CSUM, GH_NET_F_GRO, GH_NET_F_HOST_LOOPBACK_OFF, GH_NET_F_MTU,
+    GH_NET_F_TSO4, GH_NET_F_TSO6, GH_NET_LINK_UP, GH_NET_MAGIC, GH_NET_MAX_MTU, GH_NET_MIN_FRAME_LEN,
+    GH_NET_RING_CTRL_OFF, GH_NET_RING_DESC_OFF, GH_NET_RING_ENTRIES, GH_NET_RING_REGION_SIZE,
+    GH_NET_RINGS_BASE_OFF, GH_NET_VERSION, GhNetDesc, GhNetHeader, GhNetRingCtrl, GhRingHdr, RingGeometry,
+    dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
+    net_arena_size_for_queues, net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
 };
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::Arc;
@@ -162,6 +165,46 @@ pub(crate) fn align_arena_len(len: usize) -> Option<u32> {
     let align = GH_NET_ARENA_ALIGN as usize;
     let rounded = len.checked_add(align - 1)? & !(align - 1);
     u32::try_from(rounded).ok()
+}
+
+/// Publishes all host-authoritative Page 0 `GhNetHeader` fields without disturbing
+/// `_reserved[0]` (Windows `held` state).
+pub(crate) fn write_net_header(
+    hdr: &GhNetHeader,
+    num_queues: u16,
+    mtu: u32,
+    mac: [u8; 6],
+    arena_size: u32,
+    host_loopback: bool,
+) {
+    let mut features = GH_NET_F_CSUM | GH_NET_F_TSO4 | GH_NET_F_TSO6 | GH_NET_F_GRO | GH_NET_F_MTU;
+    if !host_loopback {
+        features |= GH_NET_F_HOST_LOOPBACK_OFF;
+    }
+    hdr.version.store(GH_NET_VERSION, Ordering::Relaxed);
+    hdr.features.store(features, Ordering::Relaxed);
+    hdr.link_state.store(GH_NET_LINK_UP, Ordering::Relaxed);
+    hdr.mtu.store(mtu, Ordering::Relaxed);
+    hdr.num_queues.store(num_queues, Ordering::Relaxed);
+    hdr.ring_entries.store(GH_NET_RING_ENTRIES, Ordering::Relaxed);
+    hdr.set_mac(mac);
+    hdr.tx_arena_size.store(arena_size, Ordering::Relaxed);
+    hdr.rx_arena_size.store(arena_size, Ordering::Relaxed);
+    hdr.guest_ipv4.store(GH_NET_DEFAULT_GUEST_IPV4, Ordering::Relaxed);
+    hdr.gw_ipv4.store(GH_NET_DEFAULT_GW_IPV4, Ordering::Relaxed);
+    hdr.dns_ipv4.store(GH_NET_DEFAULT_DNS_IPV4, Ordering::Relaxed);
+    hdr.mask_ipv4.store(GH_NET_DEFAULT_MASK_IPV4, Ordering::Relaxed);
+    for q in 0..u32::from(num_queues) {
+        let tx_ring = net_tx_ring_offset(q).unwrap_or(GH_NET_RINGS_BASE_OFF);
+        let rx_ring = net_rx_ring_offset(q).unwrap_or(GH_NET_RINGS_BASE_OFF);
+        let tx_arena = GH_NET_ARENAS_BASE_OFF + q * arena_size;
+        let rx_arena = GH_NET_ARENAS_BASE_OFF + (u32::from(num_queues) + q) * arena_size;
+        hdr.tx_ring_off[q as usize].store(tx_ring, Ordering::Relaxed);
+        hdr.rx_ring_off[q as usize].store(rx_ring, Ordering::Relaxed);
+        hdr.tx_arena_off[q as usize].store(tx_arena, Ordering::Relaxed);
+        hdr.rx_arena_off[q as usize].store(rx_arena, Ordering::Relaxed);
+    }
+    hdr.magic.store(GH_NET_MAGIC, Ordering::Release);
 }
 
 fn init_net_ring_headers(
@@ -400,8 +443,9 @@ impl NetTxRings {
 
     /// Whether the guest is held, which then neither sends nor answers. Only Windows' VMM says so. On the other
     /// hosts a guest can write to this memory, and it isn't for the guest to stop this clock.
+    #[cfg(windows)]
     pub(crate) fn guest_is_held(&self) -> bool {
-        cfg!(windows) && self.shm.net_header().held().load(Ordering::Acquire) != 0
+        self.shm.net_header().held().load(Ordering::Acquire) != 0
     }
 
     /// Clears `cons_sleeping` on all TX rings before draining.
@@ -452,6 +496,14 @@ impl NetTxRings {
                 true,
             );
             self.tx_hdr(q).epoch.store(next_tx_epoch, Ordering::Release);
+        }
+    }
+
+    /// Re-publishes Page 0 `GhNetHeader` from host-authoritative state after a reset.
+    pub(crate) fn restore_header(&self, mtu: u32, mac: [u8; 6], host_loopback: bool) {
+        let num_queues = self.tx.len() as u16;
+        if let Some(arena_size) = net_arena_size_for_queues(num_queues) {
+            write_net_header(self.shm.net_header(), num_queues, mtu, mac, arena_size, host_loopback);
         }
     }
 

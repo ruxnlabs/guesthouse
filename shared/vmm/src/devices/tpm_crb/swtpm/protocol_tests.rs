@@ -69,6 +69,36 @@ fn recv_cmd_with_fd(ctrl: &mut UnixStream) -> io::Result<(u32, UnixStream)> {
 }
 
 #[test]
+fn the_whole_swtpm_handshake_shares_one_startup_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swtpm.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = thread::spawn(move || -> io::Result<()> {
+        let (mut ctrl, _) = listener.accept()?;
+        let delay = Duration::from_millis(200);
+        assert_eq!(swtpm_read_u32_be(&mut ctrl)?, CMD_GET_CAPABILITY);
+        thread::sleep(delay);
+        ctrl.write_all(&[0u32.to_be_bytes(), SWTPM_REQUIRED_CAPS.to_be_bytes()].concat())?;
+        let (cmd, _data) = recv_cmd_with_fd(&mut ctrl)?;
+        assert_eq!(cmd, CMD_SET_DATAFD);
+        thread::sleep(delay);
+        ctrl.write_all(&0u32.to_be_bytes())?;
+        assert_eq!(swtpm_read_u32_be(&mut ctrl)?, CMD_SET_BUFFERSIZE);
+        assert_eq!(swtpm_read_u32_be(&mut ctrl)?, SWTPM_REQUESTED_BUFFER_SIZE);
+        thread::sleep(delay);
+        ctrl.write_all(&[0u32, 4096, 1024, 4096].map(u32::to_be_bytes).concat())?;
+        assert_eq!(swtpm_read_u32_be(&mut ctrl)?, CMD_INIT);
+        assert_eq!(swtpm_read_u32_be(&mut ctrl)?, 0);
+        thread::sleep(delay);
+        ctrl.write_all(&0u32.to_be_bytes())
+    });
+    let limits = super::tests::limits(Duration::from_millis(700));
+    let result = SwtpmBackend::connect_within(&path, limits);
+    let _ = server.join().unwrap(); // The VMM may close the socket before the last answer.
+    assert!(result.as_ref().is_err_and(is_late), "each step got a fresh deadline");
+}
+
+#[test]
 fn swtpm_backend_full_protocol_handshake_and_crb_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let sock_path = dir.path().join("swtpm.sock");
@@ -300,6 +330,27 @@ fn t_teardown_1_unresponsive_swtpm_peer_returns_rc_failure_and_clamps_buffer_siz
 
     let _ = done_tx.send(());
     hang_server.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_swtpm_listen_queue_cannot_outlast_the_handshake_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swtpm.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    // SAFETY: this live listening socket is ours. Linux still queues one connection.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _pending = UnixStream::connect(&path).unwrap();
+    let (done, waited) = mpsc::channel();
+    let starter = thread::spawn(move || {
+        let limits = super::tests::limits(Duration::from_millis(100));
+        let result = SwtpmBackend::connect_within(&path, limits);
+        done.send(result.as_ref().is_err_and(is_late)).unwrap();
+    });
+    let outcome = waited.recv_timeout(Duration::from_secs(2));
+    drop(listener);
+    starter.join().unwrap();
+    assert!(outcome.unwrap());
 }
 
 #[test]

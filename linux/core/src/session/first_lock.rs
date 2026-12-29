@@ -13,19 +13,31 @@ use crate::pending::{QueueAction, Target};
 use guesthouse_backend::{Backend, GuestMemory, SpaceId};
 use std::time::Instant;
 
+/// What a first lock does about the work that may be using the allocation.
+pub(super) enum FirstLock {
+    /// None is, so the lock goes ahead.
+    Ready,
+    /// The message is held, and handled again once that work has ended.
+    Held,
+    /// It would have to wait, and too much waits already.
+    NoRoom,
+}
+
 impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Holds a first lock until work that may be using the allocation has ended, if any hasn't.
-    pub(super) fn wait_for_first_lock(&mut self, handle: u32, message: &[u8]) -> bool {
+    pub(super) fn wait_for_first_lock(&mut self, handle: u32, message: &[u8]) -> FirstLock {
         let targets = self.first_lock_targets(handle);
         if self.targets_reached(&targets) {
-            return false;
+            return FirstLock::Ready;
         }
-        self.first_locks_waited.insert(handle);
         let action =
             QueueAction::Retry { message: message.to_vec(), ticket: self.ticket, started: Instant::now() };
-        self.after_targets(targets, action);
+        if self.after_targets(targets, action).is_err() {
+            return FirstLock::NoRoom;
+        }
+        self.first_locks_waited.insert(handle);
         self.hold_reply();
-        true
+        FirstLock::Held
     }
 
     /// Where the fence of each queue that may be using the allocation is once that work ends: a

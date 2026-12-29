@@ -535,3 +535,41 @@ fn serial_and_control_pause_power_and_resume_the_assembled_machine() {
     });
     assert_eq!(exit, ExitReason::Quit);
 }
+
+#[test]
+fn the_console_log_has_everything_at_a_pause_and_at_the_end() {
+    for started in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        crate::machine::validate_or_create_run_dir(&run).unwrap();
+        let kernel = dir.path().join("Image");
+        fs::write(&kernel, image()).unwrap();
+        let cfg = MachineConfig {
+            cpus: 1,
+            memory_mb: 64,
+            kernel: Some(kernel),
+            run_dir: run.clone(),
+            no_net: true,
+            ..Default::default()
+        };
+        let plan = plan_arm64_kvm_platform(&cfg, 48, 4096).unwrap();
+        let mapper = Arc::new(FakeStage2Mapper::with_ipa_limit(1 << 48));
+        let platform =
+            assemble_arm64_kvm_platform(&cfg, plan, deps(mapper, Arc::new(FakeIrqSink::new()))).unwrap();
+        if started {
+            platform.start_workers().unwrap();
+        }
+        let say =
+            |text: &str| text.bytes().for_each(|b| assert!(platform.mmio.write(PL011_BASE, 4, u64::from(b))));
+        let log = || fs::read_to_string(run.join("console.log")).unwrap();
+        say("first line\nlogin: ");
+        platform.flush().unwrap();
+        assert!(log().ends_with("first line\nlogin: "), "{started}: {:?}", log());
+        for i in 0..20000 {
+            say(&format!("line {i}\n"));
+        }
+        say("the very end");
+        drop(platform);
+        assert!(log().ends_with("line 19999\nthe very end"), "{started}");
+    }
+}

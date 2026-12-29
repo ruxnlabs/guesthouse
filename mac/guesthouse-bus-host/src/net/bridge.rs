@@ -435,8 +435,15 @@ impl NetHelperFrameBridge {
     /// Tells the helper that the guest is held, or goes on. The time of its connections stands still meanwhile, so
     /// none is given up because a paused guest doesn't answer.
     pub fn hold_guest(&self, held: bool) {
-        self.shm.net_header().held().store(u8::from(held), Ordering::Release);
-        kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
+        #[cfg(unix)]
+        if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            client.set_paused(held);
+        }
+        #[cfg(windows)]
+        {
+            self.shm.net_header().held().store(u8::from(held), Ordering::Release);
+            kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
+        }
     }
 
     /// This side's part of a reset, with both rings locked.

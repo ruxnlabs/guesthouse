@@ -86,9 +86,10 @@ fn pending_names(item: &Pending, handle: u32) -> bool {
         }
         Pending::AfterQueues { queues, .. } => queues.contains(&handle),
         Pending::CpuWait { signals, .. } => signals.iter().any(|&(sync, _)| sync == handle),
-        Pending::Gate { queue } | Pending::RingRoom { queue, .. } | Pending::Watch { queue, .. } => {
-            *queue == handle
-        }
+        Pending::Gate { queue }
+        | Pending::StandIn { queue, .. }
+        | Pending::RingRoom { queue, .. }
+        | Pending::Watch { queue, .. } => *queue == handle,
         Pending::Update { fence, .. } => *fence == handle,
         _ => false,
     }

@@ -39,33 +39,9 @@ pub(super) fn run_bus_usb_helper_child(real_dir: &Path) {
     let unconn = unsafe { OwnedFd::from_raw_fd(raw_unconn) };
     let (target_sa, target_len) = make_unix_sockaddr(&sock_path);
     let (bind_sa, bind_len) = make_unix_sockaddr(&real_dir.join("usb-new-bind.sock"));
-    let has_usb_bus = Path::new("/dev/bus/usb").is_dir();
-    let readable_usb_node: Option<PathBuf> = if has_usb_bus {
-        fs::read_dir("/dev/bus/usb").ok().and_then(|buses| {
-            for bus in buses.flatten() {
-                if let Ok(devs) = fs::read_dir(bus.path()) {
-                    for dev in devs.flatten() {
-                        let p = dev.path();
-                        if File::open(&p).is_ok() {
-                            return Some(p);
-                        }
-                    }
-                }
-            }
-            None
-        })
-    } else {
-        None
-    };
-
     if support.landlock_abi >= 4 {
-        let mut plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
-        if let Ok(real_usb) = fs::canonicalize("/dev/bus/usb")
-            && real_usb.is_dir()
-        {
-            plan.grant(guesthouse_jail::Grant::Device, &real_usb);
-        }
-        guesthouse_jail::landlock::apply(&plan).expect("apply usb-helper Landlock plan");
+        guesthouse_jail::landlock::apply(&guesthouse_jail::Plan::default())
+            .expect("apply usb-helper Landlock plan");
     }
 
     let filter = guesthouse_jail::filters::bus_usb_helper();
@@ -174,30 +150,10 @@ pub(super) fn run_bus_usb_helper_child(real_dir: &Path) {
         "bus_usb_helper must allow self prlimit64(pid=0)"
     );
 
-    // 5. Landlock confines `openat` strictly to `/dev/bus/usb` (zero `run_dir` / `/etc` / `/dev/null`).
-    if support.landlock_abi >= 4 {
-        for denied in [Path::new("/etc/passwd"), Path::new("/dev/null"), probe_path.as_path()] {
-            match File::open(denied) {
-                Ok(_) => panic!("bus_usb_helper Landlock must deny open({})", denied.display()),
-                Err(err) => assert_denied(&err, &format!("bus_usb_helper open({})", denied.display())),
-            }
-        }
-        if has_usb_bus {
-            let err = fs::read_dir("/dev/bus/usb")
-                .expect_err("bus_usb_helper must deny listing /dev/bus/usb without Grant::List");
-            assert_denied(&err, "bus_usb_helper read_dir(/dev/bus/usb)");
-        }
-        if let Some(ref usb_node) = readable_usb_node {
-            let mut dev = File::open(usb_node).unwrap_or_else(|e| {
-                panic!(
-                    "bus_usb_helper Landlock must allow opening {} beneath /dev/bus/usb: {e}",
-                    usb_node.display()
-                )
-            });
-            let mut desc = [0u8; 18];
-            let n = dev.read(&mut desc).expect("read USB device descriptor under Landlock");
-            assert!(n > 0, "expected non-empty USB descriptor read from {}", usb_node.display());
-        }
+    // Even without Landlock the helper may only use the open file.
+    for denied in [Path::new("/dev/null"), probe_path.as_path()] {
+        let err = File::open(denied).expect_err("usb-helper must not open paths");
+        assert_eperm(&err, "bus_usb_helper open");
     }
 
     // 6. W^X defense-in-depth (`PROT_EXEC` -> `EPERM`, normal RW/RO allowed).

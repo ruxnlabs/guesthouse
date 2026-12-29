@@ -637,6 +637,52 @@ fn nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
 }
 
 #[test]
+fn netvsp_is_explicit_and_needs_a_helper_and_hyperv() {
+    let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--run-dir", "/vm"];
+    let parse = |extra: &[&str]| MachineConfig::parse_args(base.iter().chain(extra).copied());
+    let CliParseOutcome::Run(ordinary) = parse(&[]).unwrap() else { panic!() };
+    assert_eq!(ordinary.net_card, crate::machine::NetCard::Virtio);
+    assert!(!ordinary.hyperv_enabled());
+    assert!(parse(&["--net-card", "unknown"]).is_err());
+    assert!(parse(&["--net-card", "netvsp"]).is_err());
+    let card = ["--net-card", "netvsp", "--net-helper-sock", "/vm/network"];
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let CliParseOutcome::Run(enabled) = parse(&card).unwrap() else { panic!() };
+        assert!(enabled.net_card == crate::machine::NetCard::HyperV && enabled.hyperv_enabled());
+        assert!(!enabled.has_any_gpupv_option());
+        assert_eq!(enabled.mtu, 1500);
+        for conflict in
+            [["--hyperv", "off"], ["--no-net", "1"], ["--guesthouse-bus", "net"], ["--mtu", "9000"]]
+        {
+            assert!(parse(&[card.as_slice(), &conflict].concat()).is_err(), "{conflict:?}");
+        }
+    } else {
+        assert!(parse(&card).is_err());
+    }
+}
+
+#[test]
+fn hvsock_requires_an_explicit_windows_run_folder_and_hyperv_but_no_network() {
+    let parse = |extra: &[&str]| {
+        let base = ["--guest", "windows", "--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--no-net", "1"];
+        MachineConfig::parse_args(base.into_iter().chain(extra.iter().copied()))
+    };
+    let CliParseOutcome::Run(cfg) = parse(&[]).unwrap() else { panic!() };
+    assert!(!cfg.hvsock);
+    assert!(parse(&["--hvsock", "1"]).is_err());
+    assert!(parse(&["--run-dir", "/run/vm", "--hvsock", "maybe"]).is_err());
+    assert!(parse(&["--run-dir", "/run/vm", "--hvsock", "1", "--hyperv", "off"]).is_err());
+    assert!(parse(&["--run-dir", "/run/vm", "--hvsock", "1", "--guest", "linux"]).is_err());
+    let enabled = parse(&["--run-dir", "/run/vm", "--hvsock", "1"]);
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let CliParseOutcome::Run(cfg) = enabled.unwrap() else { panic!() };
+        assert!(cfg.no_net && cfg.hvsock && cfg.hyperv_enabled());
+    } else {
+        assert!(enabled.is_err());
+    }
+}
+
+#[test]
 fn a_guest_with_vms_of_its_own_has_no_vmbus() {
     // What every host takes.
     let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];

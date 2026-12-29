@@ -242,6 +242,26 @@ fn a_command_past_the_end_or_past_its_memory_touches_nothing() {
 }
 
 #[test]
+fn a_failed_flush_leaves_the_write_cache_on() {
+    let disk = Disk::new();
+    let harness = started(&disk);
+    *disk.fails.lock().unwrap() = "flush".into();
+    let off = feature(ATA_CMD_SET_FEATURES, 0x82, 0);
+    assert_ne!(harness.submit_cmd(0, 0, &off, None, &[]).0 & PXIS_TFES, 0);
+    harness.stop_port(0);
+    harness.start_port(0, true);
+    disk.fails.lock().unwrap().clear();
+    let sector = [(DATA_BASE_P0, 512, false)];
+    let identify = command(ATA_CMD_IDENTIFY, 0, 0);
+    assert_eq!(harness.submit_cmd(0, 0, &identify, None, &sector).0 & PXIS_TFES, 0);
+    let mut page = [0; 512];
+    harness.mem.read_bytes(DATA_BASE_P0, &mut page).unwrap();
+    assert_ne!(word(&page, 85) & (1 << 5), 0);
+    harness.submit_cmd(0, 0, &command(WRITE_DMA_EXT, 1, 1), None, &sector);
+    assert_eq!(disk.asked(), ["flush", "write 512"]);
+}
+
+#[test]
 fn what_the_guest_was_told_is_kept_reaches_the_hosts_disk() {
     let disk = Disk::new();
     let harness = started(&disk);

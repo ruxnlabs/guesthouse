@@ -8,6 +8,7 @@
 //! A machine has more than one socket for input, each with a thread of its own. What is owed is the machine's
 //! and not the socket's, or a key let go late for one client would be let go under the finger of another.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -154,11 +155,13 @@ pub struct InputOrder(Mutex<Owed>);
 pub(super) struct InputTarget<'a> {
     pub(super) vm: &'a dyn VmControlTarget,
     order: Arc<InputOrder>,
+    /// The connection that plugged each gamepad in last. An earlier one that ends must not take it away.
+    pub(super) pads: [Cell<Option<u64>>; 4],
 }
 
 impl<'a> InputTarget<'a> {
     pub(super) fn new(vm: &'a dyn VmControlTarget) -> Self {
-        Self { vm, order: vm.input_order().unwrap_or_default() }
+        Self { vm, order: vm.input_order().unwrap_or_default(), pads: Default::default() }
     }
 
     fn owed(&self) -> MutexGuard<'_, Owed> {

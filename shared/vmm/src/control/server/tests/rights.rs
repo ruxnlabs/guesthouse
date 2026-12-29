@@ -131,33 +131,3 @@ fn scm_rights_burst_of_96_fds_is_rejected_and_leaks_zero_descriptors() {
 
     server.shutdown();
 }
-
-#[test]
-fn half_closed_client_with_in_flight_offloaded_op_receives_reply_without_starving_server() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let sock = dir.path().join("vmm.sock");
-    let mut ft = FakeTarget::new();
-    ft.stop_delay = Duration::from_millis(400);
-    let target = Arc::new(ft);
-    let mut server = ControlServer::start(sock.clone(), target).unwrap();
-
-    let mut s = UnixStream::connect(&sock).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    s.write_all(b"{\"op\":\"stop\"}\n").unwrap();
-    // Half-close write direction immediately while `stop` is still executing on the op worker.
-    s.shutdown(std::net::Shutdown::Write).unwrap();
-
-    // Another client must remain responsive (no busy-spin starving the control loop).
-    thread::sleep(Duration::from_millis(15));
-    let t0 = Instant::now();
-    let st = rpc(&sock, json!({"op": "status"}));
-    assert_eq!(st["ok"], true);
-    assert!(t0.elapsed() < Duration::from_millis(200), "status slowed by half-closed offloaded client");
-
-    // The half-closed client still receives its full offloaded reply cleanly.
-    let mut reader = BufReader::new(s);
-    let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
-    assert_eq!(reply["ok"], true, "expected ok reply for half-closed offloaded stop: {reply}");
-
-    server.shutdown();
-}

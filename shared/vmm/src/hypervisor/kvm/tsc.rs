@@ -150,6 +150,7 @@ struct PausedTsc {
     /// Offsets as they were at the pause, in registration order. New ones are always derived from
     /// these, so that a `cont` that failed halfway can be repeated without shifting a vCPU twice.
     offsets: Vec<u64>,
+    shifted: bool,
 }
 
 /// Freezes kvmclock and the TSC of all registered vCPUs together.
@@ -202,7 +203,7 @@ impl<V: TscOffsetOps> GuestTsc<V> {
         if !self.unsupported && !self.vcpus.is_empty() {
             if let Some(host_tsc) = host_tsc {
                 let offsets = self.vcpus.iter().map(V::offset).collect::<Result<_, _>>()?;
-                self.paused = Some(PausedTsc { guest_ns, host_tsc, offsets });
+                self.paused = Some(PausedTsc { guest_ns, host_tsc, offsets, shifted: false });
             } else {
                 self.report("KVM has no host TSC for its clock (does the host keep time by the TSC?)");
             }
@@ -218,7 +219,7 @@ impl<V: TscOffsetOps> GuestTsc<V> {
     pub fn resume(&mut self, vm: &impl KvmClockOps, paused_at: u64) -> Result<u64, VmmError> {
         vm.write_clock(paused_at)?;
         let host_ns = host_counter_ticks();
-        if let Some(paused) = self.paused.as_ref().filter(|p| p.guest_ns == paused_at) {
+        if let Some(paused) = self.paused.as_mut().filter(|p| p.guest_ns == paused_at) {
             // The clock runs again since the write above, so the host TSC that belongs to
             // `paused_at` is already in the past. A second reading yields a pair that does match.
             let now = vm.read_clock()?;
@@ -230,8 +231,15 @@ impl<V: TscOffsetOps> GuestTsc<V> {
                 );
                 for (vcpu, offset) in self.vcpus.iter().zip(&paused.offsets) {
                     vcpu.set_offset(offset.wrapping_add(change))?;
+                    paused.shifted = true;
                 }
             } else {
+                // Undo a previous attempt before leaving all the TSCs running together.
+                if paused.shifted {
+                    for (vcpu, &offset) in self.vcpus.iter().zip(&paused.offsets) {
+                        vcpu.set_offset(offset)?;
+                    }
+                }
                 // The host gave up on its TSC during the pause. KVM compensates on its own then.
                 self.report("the host stopped keeping time by its TSC during the pause");
             }
@@ -412,6 +420,22 @@ mod tests {
             assert!(host.guest_tsc(vcpu).wrapping_sub(before) < 100_000);
             assert_eq!(host.guest_tsc(vcpu), host.guest_tsc(0));
         }
+    }
+
+    #[test]
+    fn a_retry_without_a_host_tsc_never_releases_partly_shifted_vcpus() {
+        let host = Host::new(&[5, 42]);
+        let mut tsc = host.guest();
+        let paused_at = tsc.pause(&host).unwrap();
+        host.pass(1_000_000_000);
+        host.fail_write_of.set(Some(1));
+        tsc.resume(&host, paused_at).unwrap_err();
+        assert_ne!(host.offsets.borrow()[0], 5);
+        host.tsc_clocksource.set(false);
+        tsc.resume(&host, paused_at).unwrap_err();
+        host.fail_write_of.set(None);
+        tsc.resume(&host, paused_at).unwrap();
+        assert_eq!(*host.offsets.borrow(), [5, 42]);
     }
 
     #[test]

@@ -120,6 +120,52 @@ fn wait_host_conn(hdr: &GhRingHdr, expected: u32) {
 }
 
 #[test]
+fn a_tx_wakeup_covers_the_whole_burst_even_when_the_socket_fills() {
+    let dir = ScratchDir::new("tx");
+    let svc = StreamService::prepare(&dir.0, Arc::new(HostCallbacks::default())).unwrap();
+    let (writer, _reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let kq = Poller::new().unwrap();
+    let listener = UnixStreamListener::bind(dir.0.join("test.sock")).unwrap();
+    let mut bc = BridgedChannel {
+        ch: GH_STREAM_CH_AGENT,
+        layout: STREAM_CHANNEL_LAYOUTS[GH_STREAM_CH_AGENT as usize],
+        listener: AcceptListener::new(listener, TAG_LISTENER_BASE),
+        client: Some(writer.into()),
+        read_paused: false,
+        write_armed: false,
+        tx_tail: 0,
+        rx_head: 0,
+        tx_cons_batches: 0,
+        tx_cons_irqs: 0,
+        rx_prod_kicks: 0,
+        rx_prod_full: 0,
+        rx_cons_irqs: 0,
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tails = Arc::clone(&seen);
+    let shm = Arc::clone(&svc.shm);
+    let off = GH_STREAM_AGENT_TX_OFFSET as usize;
+    let callbacks = HostCallbacks {
+        raise_msix: crate::RaiseMsixHandler::Rust(Arc::new(move |_| {
+            tails.lock().unwrap().push(shm.ring_hdr_at(off).tail.load(Ordering::Acquire));
+        })),
+        ..HostCallbacks::default()
+    };
+    let hdr = svc.shm.ring_hdr_at(off);
+    for bytes in [32, GH_STREAM_AGENT_TX_DATA_SIZE] {
+        let start = bc.tx_tail;
+        hdr.head.store(start + u64::from(bytes), Ordering::Release);
+        dekker_mark_sleeping(&hdr.prod_sleeping);
+        pump_tx(&kq, &mut bc, &svc.epochs, &svc.shm, &mut [0; 8], &callbacks);
+        assert!(bc.tx_tail > start + 8);
+        assert_eq!(*seen.lock().unwrap(), [bc.tx_tail]);
+        seen.lock().unwrap().clear();
+        assert_eq!(bc.write_armed, bc.tx_tail < start + u64::from(bytes));
+    }
+}
+
+#[test]
 fn reset_finishes_on_the_caller_when_the_worker_stops_during_the_wait() {
     let dir = ScratchDir::new("stopped");
     let svc = StreamService::prepare(&dir.0, Arc::new(HostCallbacks::default())).unwrap();

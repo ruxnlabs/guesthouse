@@ -384,6 +384,27 @@ fn full_guest_ring_pauses_even_the_next_window_event_until_notify() {
     assert_eq!(bridge.guest.guest_notify_count(), 3);
 }
 
+/// The relay takes a closed channel's backlog in batches of 64 frames.
+#[test]
+fn a_channel_reopens_whatever_number_of_old_frames_is_left() {
+    for left in [63, 64, 65, 128] {
+        for _ in 0..10 {
+            let mut bridge = Bridge::open(4, None);
+            // The first fills the guest's ring and the second waits for room there.
+            let old = frame(FrameKind::Inband, 0, 0, b"old!").repeat(2 + left);
+            bridge.daemon.write_all(&old).unwrap();
+            while bridge.guest.guest_notify_count() == 0 {
+                thread::yield_now();
+            }
+            bridge.device.on_close();
+            let guest = InMemoryVmbusChannel::new(1, 4);
+            bridge.device.on_open(guest.handle(), &[0; 120]).unwrap();
+            assert_event(&bridge.daemon, FrameKind::ChannelClosed, 0, &[]);
+            assert_event(&bridge.daemon, FrameKind::ChannelOpened, ASKS, &[]);
+        }
+    }
+}
+
 #[test]
 fn one_guest_kick_survives_socket_backpressure_and_multiple_batches() {
     let bridge = Bridge::open(4096, None);

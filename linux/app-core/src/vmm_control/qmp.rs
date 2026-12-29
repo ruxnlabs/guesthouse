@@ -256,18 +256,6 @@ fn ask_client(
                 Ok(json!({"return": items}))
             })
         }
-        "device_add" if command.arguments.get("driver").and_then(Value::as_str) == Some("usb-host") => {
-            let device_id = native_usb_id(&command.arguments)?;
-            let (vendor_id, product_id) = resolve_usb_ids(&command.arguments, None)?;
-            let req = json!({
-                "op": "usb_attach",
-                "device_id": device_id,
-                "vendor_id": vendor_id,
-                "product_id": product_id,
-            });
-            client
-                .exchange_qmp_with_peer(&req, client.timeout.max(STOP_TIMEOUT), |_| Ok(json!({"return": {}})))
-        }
         "device_del" => {
             let device_id = native_usb_id(&command.arguments)?;
             client.exchange_qmp_with_peer(
@@ -329,10 +317,10 @@ fn handle_usb_attach_handing(
 ) -> Result<(), String> {
     let device_id = native_usb_id(arguments)
         .ok_or_else(|| "device_add usb-host is missing a device address".to_owned())?;
-    let (vendor_id, product_id) = resolve_usb_ids(arguments, Some(file)).ok_or_else(|| {
+    let (vendor_id, product_id) = read_usb_descriptor_ids(file).ok_or_else(|| {
         "could not resolve USB vendor_id/product_id for native guesthouse-vmm usb_attach".to_owned()
     })?;
-    client.usb_attach(&device_id, vendor_id, product_id).map_err(|err| err.to_string())
+    client.usb_attach(&device_id, vendor_id, product_id, file).map_err(|err| err.to_string())
 }
 
 fn usb_host_address(arguments: &Value) -> Option<(u32, u32)> {
@@ -341,7 +329,7 @@ fn usb_host_address(arguments: &Value) -> Option<(u32, u32)> {
     ((1..=255).contains(&bus) && (1..=127).contains(&addr)).then_some((bus, addr))
 }
 
-/// usbfs opens `bus:addr`. QMP's `device_del` only supplies the name from `UsbDevice::qemu_id`.
+/// The native monitor names devices by `bus:addr`. QMP's `device_del` only supplies the name from `UsbDevice::qemu_id`.
 fn native_usb_id(arguments: &Value) -> Option<String> {
     if arguments.get("hostbus").is_some() || arguments.get("hostaddr").is_some() {
         let (bus, addr) = usb_host_address(arguments)?;
@@ -361,16 +349,6 @@ fn qmp_usb_id(id: &str) -> String {
     }
 }
 
-fn parse_u16_json(val: Option<&Value>) -> Option<u16> {
-    let val = val?;
-    if let Some(n) = val.as_u64() {
-        return u16::try_from(n).ok();
-    }
-    let s = val.as_str()?.trim();
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    u16::from_str_radix(hex, 16).ok()
-}
-
 fn read_usb_descriptor_ids(file: BorrowedFd<'_>) -> Option<(u16, u16)> {
     // USB 2.0/3.0 device descriptor header is 18 bytes: bLength >= 18, bDescriptorType == 0x01,
     // idVendor at [8..10] LE, idProduct at [10..12] LE.
@@ -381,42 +359,7 @@ fn read_usb_descriptor_ids(file: BorrowedFd<'_>) -> Option<(u16, u16)> {
     }
     let vendor_id = u16::from_le_bytes([desc[8], desc[9]]);
     let product_id = u16::from_le_bytes([desc[10], desc[11]]);
-    (vendor_id != 0).then_some((vendor_id, product_id))
-}
-
-fn lookup_sysfs_usb_ids(bus: u32, addr: u32) -> Option<(u16, u16)> {
-    let root = Path::new("/sys/bus/usb/devices");
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().contains(':') {
-            continue;
-        }
-        let dir = entry.path();
-        let read = |field: &str| std::fs::read_to_string(dir.join(field)).ok();
-        let entry_bus = read("busnum").and_then(|s| s.trim().parse::<u32>().ok());
-        let entry_addr = read("devnum").and_then(|s| s.trim().parse::<u32>().ok());
-        if entry_bus == Some(bus) && entry_addr == Some(addr) {
-            let vid = read("idVendor").and_then(|s| u16::from_str_radix(s.trim(), 16).ok())?;
-            let pid = read("idProduct").and_then(|s| u16::from_str_radix(s.trim(), 16).ok())?;
-            return Some((vid, pid));
-        }
-    }
-    None
-}
-
-fn resolve_usb_ids(arguments: &Value, file: Option<BorrowedFd<'_>>) -> Option<(u16, u16)> {
-    let explicit_vid = parse_u16_json(arguments.get("vendor_id").or_else(|| arguments.get("vendorid")));
-    let explicit_pid = parse_u16_json(arguments.get("product_id").or_else(|| arguments.get("productid")));
-    if let (Some(vid), Some(pid)) = (explicit_vid, explicit_pid) {
-        return Some((vid, pid));
-    }
-    if let Some(fd) = file
-        && let Some(ids) = read_usb_descriptor_ids(fd)
-    {
-        return Some(ids);
-    }
-    let (bus, addr) = usb_host_address(arguments)?;
-    lookup_sysfs_usb_ids(bus, addr)
+    Some((vendor_id, product_id))
 }
 
 fn qmp_error(desc: &str) -> Value {

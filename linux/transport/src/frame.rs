@@ -6,6 +6,12 @@ pub const HEADER_SIZE: usize = 16;
 /// The largest payload QEMU accepts from us. Past this it drops everything it has buffered.
 pub const MAX_OUTGOING_PAYLOAD: usize = 4 << 20;
 
+/// How big the window of guest memory is that the daemon shares with the guest: 64 GiB.
+pub const WINDOW_SIZE: u64 = 64 << 30;
+/// The smallest part of the window that is handed out by itself. The peer answers each restore of
+/// one, and keeps room for as many answers as the window has of these.
+pub const WINDOW_RANGE_GRAIN: u64 = 64 << 10;
+
 const PACKET_INBAND: u16 = 0x6;
 const PACKET_GPA_DIRECT: u16 = 0x9;
 const PACKET_COMPLETION: u16 = 0xB;

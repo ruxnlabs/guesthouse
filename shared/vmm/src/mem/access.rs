@@ -31,6 +31,7 @@ impl Deref for GuestU16<'_> {
 ///
 /// # Safety
 /// `src` must be valid for atomic access to `dst.len()` bytes and must not overlap `dst`.
+#[inline]
 pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]) {
     let mut dst_ptr = dst.as_mut_ptr();
     let mut rem = dst.len();
@@ -42,6 +43,26 @@ pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]
             dst_ptr = dst_ptr.add(1);
         }
         rem -= 1;
+    }
+    while rem >= 32 {
+        // SAFETY: `src` is 4-byte aligned and valid for 32 bytes; `dst_ptr` may be unaligned.
+        unsafe {
+            let a = src.cast_mut().cast::<u32>();
+            let words = [
+                AtomicU32::from_ptr(a).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(1)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(2)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(3)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(4)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(5)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(6)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(7)).load(Ordering::Relaxed),
+            ];
+            core::ptr::write_unaligned(dst_ptr.cast::<[u32; 8]>(), words);
+            src = src.add(32);
+            dst_ptr = dst_ptr.add(32);
+        }
+        rem -= 32;
     }
     while rem >= 4 {
         // SAFETY: `src` is 4-byte aligned and valid for 4 bytes; `dst_ptr` may be unaligned.
@@ -68,6 +89,7 @@ pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]
 ///
 /// # Safety
 /// `dst` must be valid for atomic access to `src.len()` bytes and must not overlap `src`.
+#[inline]
 pub(crate) unsafe fn volatile_copy_to_guest(src: &[u8], mut dst: *mut u8) {
     let mut src_ptr = src.as_ptr();
     let mut rem = src.len();
@@ -79,6 +101,24 @@ pub(crate) unsafe fn volatile_copy_to_guest(src: &[u8], mut dst: *mut u8) {
             dst = dst.add(1);
         }
         rem -= 1;
+    }
+    while rem >= 32 {
+        // SAFETY: `dst` is 4-byte aligned and valid for 32 bytes; `src_ptr` may be unaligned.
+        unsafe {
+            let words = core::ptr::read_unaligned(src_ptr.cast::<[u32; 8]>());
+            let a = dst.cast::<u32>();
+            AtomicU32::from_ptr(a).store(words[0], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(1)).store(words[1], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(2)).store(words[2], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(3)).store(words[3], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(4)).store(words[4], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(5)).store(words[5], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(6)).store(words[6], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(7)).store(words[7], Ordering::Relaxed);
+            src_ptr = src_ptr.add(32);
+            dst = dst.add(32);
+        }
+        rem -= 32;
     }
     while rem >= 4 {
         // SAFETY: `dst` is 4-byte aligned and valid for 4 bytes; `src_ptr` may be unaligned.

@@ -15,6 +15,7 @@ use crate::native_vmm::{
 };
 use crate::vm_args::{PASST_PID_FILE, REMOTE_VIEW_PORT_FILE, VmPlan};
 use crate::vmm_control::VMM_CONTROL_SOCKET;
+use std::os::unix::fs::FileTypeExt;
 
 pub(super) const TPM_SOCKET: &str = "tpm.sock";
 /// These can only be left by an earlier run, and a stale socket would pass for a ready daemon.
@@ -118,10 +119,21 @@ pub(super) const STALE_NATIVE_NOTES: [&str; 15] = [
     VMM_NOTE_FILE,
 ];
 
-/// Clears the run folder of the plan's machine of [`STALE_NATIVE_FILES`] and of what is in the place of
-/// its serial ports' sockets, before `guesthouse-vmm` starts there.
+/// Hyper-V sockets created by `guesthouse-vmm` when Hyper-V is active; only unlinked if socket.
+const HV_SOCKETS: [&str; 4] = ["hv-agent.sock", "hv-clipboard.sock", "hv-session.sock", "hv-share.sock"];
+
+/// Clears the run folder of the plan's machine of [`STALE_NATIVE_FILES`] and of what is
+/// in the place of its serial ports' sockets, before `guesthouse-vmm` starts there.
 pub(super) fn remove_native_files(plan: &VmPlan) {
     remove_native_files_in(&plan.run_folder, serial_ports::sockets(plan));
+    // A previous VMM may have run with Hyper-V sockets and no unlink
+    // rights. Preserve other files even when this launch opts out.
+    for name in HV_SOCKETS {
+        let path = plan.run_folder.join(name);
+        if path.symlink_metadata().is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn remove_native_files_in(run_folder: &std::path::Path, extra: impl IntoIterator<Item = String>) {

@@ -4,29 +4,6 @@
 use super::*;
 
 #[test]
-fn without_signal_scoping_the_optional_fs_service_does_not_cost_the_guest_its_jail() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    let bins = fake_binaries(&scratch);
-    let machine = Machine {
-        kind: Kind::Windows,
-        share: "/home/user/share".into(),
-        ..Machine::new("win", "Windows", "/vm/disk.raw", "/vm/vars.fd")
-    };
-    let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
-    for abi in [4, 5, 6, 8, 9] {
-        let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap();
-        assert!(native.require_sandbox);
-        assert!(native.helpers.iter().any(|h| flag_value(&h.args, "--channel") == Some("10.0.2.4:80")));
-        assert_eq!(native.helpers.iter().any(|h| h.kind == NativeHelperKind::Fs), abi >= 6);
-        assert_eq!(flag_value(&native.args, "--fs-supervisor-sock").is_some(), abi >= 6);
-        assert_eq!(flag_value(&native.args, "--fs-path"), None);
-        let services = flag_value(&native.args, "--guesthouse-bus").unwrap();
-        assert_eq!(services.split('+').any(|s| s == "fs"), abi >= 6);
-    }
-}
-
-#[test]
 fn every_helper_gets_the_same_choice_of_jail_as_the_vmm() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -46,6 +23,29 @@ fn every_helper_gets_the_same_choice_of_jail_as_the_vmm() {
             let flags = flag_values(&helper.args, "--require-sandbox");
             assert_eq!(flags, [if start_without_jail { "0" } else { "1" }], "{:?}", helper.kind);
         }
+    }
+}
+
+#[test]
+fn without_signal_scoping_the_optional_fs_service_does_not_cost_the_guest_its_jail() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let bins = fake_binaries(&scratch);
+    let machine = Machine {
+        kind: Kind::Windows,
+        share: "/home/user/share".into(),
+        ..Machine::new("win", "Windows", "/vm/disk.raw", "/vm/vars.fd")
+    };
+    let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
+    for abi in [4, 5, 6, 8, 9] {
+        let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap();
+        assert!(native.require_sandbox);
+        assert!(native.helpers.iter().any(|h| flag_value(&h.args, "--channel") == Some("10.0.2.4:80")));
+        assert_eq!(native.helpers.iter().any(|h| h.kind == NativeHelperKind::Fs), abi >= 6);
+        assert_eq!(flag_value(&native.args, "--fs-supervisor-sock").is_some(), abi >= 6);
+        assert_eq!(flag_value(&native.args, "--fs-path"), None);
+        let services = flag_value(&native.args, "--guesthouse-bus").unwrap();
+        assert_eq!(services.split('+').any(|s| s == "fs"), abi >= 6);
     }
 }
 
@@ -188,34 +188,25 @@ fn start_without_a_jail_takes_the_jail_from_nothing_that_the_kernel_can_jail() {
     }
 }
 
-/// Over the private channel the network helper stays jailed on Landlock ABI 4..=8 even when
-/// serving a shared folder, so the row has no unjailed-helper warning.
 #[test]
-fn a_shared_folder_keeps_the_network_helper_jailed_below_abi_9() {
+fn a_shared_folder_over_the_private_channel_does_not_change_the_jail_note() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let bins = fake_binaries(&scratch);
-    let folder = "/home/user/share";
-    for start_without_jail in [false, true] {
+    let note = |share: &str, start_without_jail, abi| {
         let machine = Machine {
             kind: Kind::Windows,
             sound: false,
-            share: folder.into(),
+            share: share.into(),
             start_without_jail,
             ..Machine::new("win", "Windows", "/vm/disk.raw", "/vm/vars.fd")
         };
         let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
-        for abi in [4, 5, 6, 8, 9] {
-            let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap();
-            let net = native.helpers.iter().find(|h| h.kind == NativeHelperKind::Net).unwrap();
-            assert_eq!(flag_value(&net.args, "--channel"), Some("10.0.2.4:80"), "ABI {abi}");
-            assert_eq!(flag_value(&net.args, "--guestfwd"), None, "ABI {abi}");
-            let expected_note = if abi < SIGNAL_SCOPE_ABI {
-                "Jailed. This kernel's Landlock can't hold back abstract sockets and signals."
-            } else {
-                ""
-            };
-            assert_eq!(native.jail_note, expected_note, "ABI {abi}, start_without_jail={start_without_jail}");
+        NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap().jail_note
+    };
+    for abi in [4, 5, 6, 8, 9] {
+        for allowed in [false, true] {
+            assert_eq!(note("/home/user/share", allowed, abi), note("", allowed, abi), "ABI {abi}");
         }
     }
 }

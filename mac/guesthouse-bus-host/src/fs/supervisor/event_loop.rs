@@ -48,7 +48,7 @@ impl ActiveSession {
 
 pub(super) struct SupervisorLoop {
     pub(super) kq: Poller,
-    pub(super) listener: UnixStreamListener,
+    pub(super) listener: AcceptListener,
     pub(super) stop_pipe: Arc<PipePair>,
     pub(super) inval_pipe: Arc<PipePair>,
     pub(super) inval_queue: Arc<Mutex<InvalQueue>>,
@@ -75,7 +75,8 @@ impl SupervisorLoop {
         let mut events = [crate::os_poll::Event::default(); 16];
 
         loop {
-            let wait_budget = self.next_respawn_timeout();
+            let respawn = self.next_respawn_timeout();
+            let wait_budget = self.listener.sync_timeout(&self.kq, respawn);
             if self.should_exit {
                 break;
             }
@@ -146,7 +147,7 @@ impl SupervisorLoop {
     }
 
     fn accept_clients(&mut self) {
-        while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+        while let Some(peer_fd) = self.listener.accept(&self.kq) {
             // Drop already-closed readiness probes immediately so they never occupy `self.active`
             // ahead of a real VMM connection queued in the same accept backlog.
             if is_peer_eof(peer_fd.as_raw_fd()) {

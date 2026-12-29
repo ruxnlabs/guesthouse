@@ -67,19 +67,16 @@ impl NetEngine {
                 return;
             }
         } else {
-            if self.udp_by_id.len() >= self.budget.max_udp
-                || self.total_nat_sockets() >= self.budget.total_sockets
-            {
+            if self.udp_by_id.len() >= self.budget.max_udp || self.guest_sockets_full() {
                 self.reap_expired_dgrams();
-                if (self.udp_by_id.len() >= self.budget.max_udp
-                    || self.total_nat_sockets() >= self.budget.total_sockets)
+                if (self.udp_by_id.len() >= self.budget.max_udp || self.guest_sockets_full())
                     && let Some(oldest_id) = self.udp_by_id.values().min_by_key(|e| e.last_used).map(|e| e.id)
                     && let Some(old) = self.udp_by_id.remove(&oldest_id)
                 {
                     self.kq.delete_read(old.fd.as_raw_fd());
                     self.udp_by_key.remove(&old.key);
                 }
-                if self.total_nat_sockets() >= self.budget.total_sockets {
+                if self.guest_sockets_full() {
                     return;
                 }
             }

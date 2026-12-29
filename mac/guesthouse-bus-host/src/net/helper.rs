@@ -9,13 +9,15 @@
 #[cfg(target_os = "linux")]
 pub(super) mod share;
 
+mod clock;
+
 use super::bridged::{BridgedBackend, BridgedNetEngine, ExitKick};
 use super::dns_watch::DnsWatchReceiver;
 use super::fwd_ctl::{NetEngineCmd, bind_ctl_listener, serve_ctl_peer};
 use super::helper_proto::{
-    NET_HELLO_F_TCP_TX_CSUM, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES,
-    NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path,
-    send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
+    NET_HELLO_CLOCK, NET_HELLO_F_TCP_TX_CSUM, NET_REQ_CLOCK, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET,
+    NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES, NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds,
+    reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
 };
 use super::helper_server::{HelperSharedState, IrqPipeSender};
 pub use super::helper_server::{NetHelperConfig, NetHelperServer, NetHelperStopHandle};
@@ -26,7 +28,7 @@ use super::ring::{MappedNetShm, NetRingSet};
 use super::tap::TapBridgedBackend;
 #[cfg(target_os = "macos")]
 use super::vmnet::VmnetBridgedBackend;
-use crate::os_poll::Poller;
+use crate::os_poll::{AcceptListener, Poller};
 use crate::shm::{
     Doorbell, PipePair, UnixStreamListener, drain_pipe_fd, is_peer_eof, set_cloexec, set_nonblock,
     set_nosigpipe,
@@ -61,9 +63,9 @@ pub struct BoundNetHelper {
     socket_path: PathBuf,
     ctl_socket_path: Option<PathBuf>,
     cfg: NetHelperConfig,
-    listener: UnixStreamListener,
-    ctl_listener: Option<UnixStreamListener>,
-    environment: NetEnvironment,
+    listener: AcceptListener,
+    ctl_listener: Option<AcceptListener>,
+    pub(super) environment: NetEnvironment,
     prebound_hostfwds: PreboundHostFwds,
     prebound_bridged: Option<Box<dyn BridgedBackend>>,
     bound_hostfwd_ports: Vec<(u16, bool)>,
@@ -173,10 +175,9 @@ impl BoundNetHelper {
         let stop_pipe = Arc::new(PipePair::new()?);
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
-        kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
-        if let Some(ref ctl) = ctl_listener {
-            kq.add_read(ctl.as_raw_fd(), TAG_CTL_LISTENER)?;
-        }
+        let listener = AcceptListener::register(listener, &kq, TAG_LISTENER)?;
+        let ctl_listener =
+            ctl_listener.map(|ctl| AcceptListener::register(ctl, &kq, TAG_CTL_LISTENER)).transpose()?;
         #[cfg(target_os = "macos")]
         {
             let _ = kq.add_signal(libc::SIGTERM, TAG_SIGNAL);
@@ -240,9 +241,9 @@ impl BoundNetHelper {
         self.bound_hostfwd_ports.clone()
     }
 
-    /// Keeps the TCP forwards for the rest of the process, whatever becomes of the thread that serves them. The
-    /// app gives the agent's token to whoever answers there while the process lives.
-    pub fn with_forwards_until_exit(self) -> io::Result<Self> {
+    /// Reserve handles and keep the listeners: the app trusts their answers while the process lives.
+    pub fn with_forwards_until_exit(mut self) -> io::Result<Self> {
+        self.environment.nofile = super::egress::helper_nofile_limit();
         std::mem::forget(self.prebound_hostfwds.tcp_listeners()?);
         Ok(self)
     }
@@ -333,6 +334,7 @@ struct ActiveNetSession {
     engine_stop: Option<Arc<PipePair>>,
     engine_stop_flag: Option<Arc<AtomicBool>>,
     engine_exit: Option<Arc<PipePair>>,
+    paused: Option<Arc<AtomicBool>>,
     engine_fwd_tx: Option<std::sync::mpsc::Sender<NetEngineCmd>>,
     engine_fwd_pipe: Option<Arc<PipePair>>,
     reset_flag: Option<Arc<AtomicBool>>,
@@ -353,6 +355,7 @@ impl ActiveNetSession {
             engine_stop: None,
             engine_stop_flag: None,
             engine_exit: None,
+            paused: None,
             engine_fwd_tx: None,
             engine_fwd_pipe: None,
             reset_flag: None,
@@ -363,8 +366,8 @@ impl ActiveNetSession {
 
 struct HelperLoop {
     cfg: NetHelperConfig,
-    listener: UnixStreamListener,
-    ctl_listener: Option<UnixStreamListener>,
+    listener: AcceptListener,
+    ctl_listener: Option<AcceptListener>,
     environment: NetEnvironment,
     prebound_hostfwds: Option<PreboundHostFwds>,
     prebound_bridged: Option<Box<dyn BridgedBackend>>,
@@ -380,7 +383,10 @@ impl HelperLoop {
         let mut events = [crate::os_poll::Event::default(); 16];
 
         loop {
-            let timeout = self.pre_hello_wait_timeout();
+            let mut timeout = self.listener.sync_timeout(&self.kq, self.pre_hello_wait_timeout());
+            if let Some(ctl) = self.ctl_listener.as_mut() {
+                timeout = ctl.sync_timeout(&self.kq, timeout);
+            }
             let n = self.kq.wait(&mut events, timeout)?;
 
             if n == 0 {
@@ -457,10 +463,10 @@ impl HelperLoop {
     }
 
     fn accept_ctl_peers(&mut self) {
-        let Some(ref ctl) = self.ctl_listener else {
+        let Some(ctl) = self.ctl_listener.as_mut() else {
             return;
         };
-        while let Ok(Some(peer_fd)) = ctl.accept_nonblocking() {
+        while let Some(peer_fd) = ctl.accept(&self.kq) {
             let engine_tx = self
                 .active
                 .as_ref()
@@ -475,7 +481,7 @@ impl HelperLoop {
     }
 
     fn accept_clients(&mut self) {
-        while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+        while let Some(peer_fd) = self.listener.accept(&self.kq) {
             // Drop already-closed readiness probes immediately so they never occupy `self.active`
             // ahead of a real VMM connection queued in the same accept backlog.
             if is_peer_eof(peer_fd.as_raw_fd()) {
@@ -559,6 +565,7 @@ impl HelperLoop {
         }
         match req.op {
             NET_REQ_HELLO => self.handle_hello(req, req_fds),
+            NET_REQ_CLOCK => req_fds.is_empty() && self.set_clock(req.flags),
             NET_REQ_RESET => {
                 if !req_fds.is_empty() {
                     let _ = send_frame_timeout(
@@ -752,7 +759,7 @@ impl HelperLoop {
                     Arc::clone(&reset_flag),
                     Arc::clone(&stats),
                     backend,
-                    bridged_mtu,
+                    (bridged_mtu, mac_bytes, effective_cfg.host_loopback),
                 ) {
                     Ok(e) => e,
                     Err((returned, err)) => {
@@ -816,6 +823,7 @@ impl HelperLoop {
                 }
 
                 let mut engine = prepared.engine;
+                sess.paused = Some(engine.paused.clone());
                 if self.ctl_listener.is_some() {
                     let Ok(fwd_pipe) = PipePair::new().map(Arc::new) else {
                         self.prebound_hostfwds = Some(engine.into_prebound());
@@ -875,45 +883,9 @@ impl HelperLoop {
         sess.engine_worker = Some(worker);
         sess.hello_done = true;
 
-        let ok_rep = NetHelperRep::ok(NET_REQ_HELLO, 0, u64::from(req.num_queues)).to_bytes();
+        let clock = if sess.paused.is_some() { NET_HELLO_CLOCK } else { 0 };
+        let ok_rep = NetHelperRep::ok(NET_REQ_HELLO, 0, clock | u64::from(req.num_queues)).to_bytes();
         send_frame_timeout(sock_fd, &ok_rep, &[], REPLY_TIMEOUT).is_ok()
-    }
-
-    fn handle_reset(&mut self, seq: u64) -> bool {
-        let Some(ref sess) = self.active else {
-            return false;
-        };
-        let sock_fd = sess.sock.as_raw_fd();
-        if !sess.hello_done {
-            let _ = send_frame_timeout(
-                sock_fd,
-                &NetHelperRep::err(NET_REQ_RESET, seq, libc::EINVAL).to_bytes(),
-                &[],
-                REPLY_TIMEOUT,
-            );
-            return false;
-        }
-        if let Some(ref flag) = sess.reset_flag {
-            flag.store(true, Ordering::Release);
-        }
-        if let Some(ref dbs) = sess.engine_doorbells
-            && let Some(Some(db0)) = dbs.first()
-        {
-            db0.kick();
-        }
-        self.shared.reset_count.fetch_add(1, Ordering::AcqRel);
-        send_frame_timeout(sock_fd, &NetHelperRep::ok(NET_REQ_RESET, seq, 0).to_bytes(), &[], REPLY_TIMEOUT)
-            .is_ok()
-    }
-
-    fn handle_ping(&mut self, seq: u64) -> bool {
-        let Some(ref sess) = self.active else {
-            return false;
-        };
-        let sock_fd = sess.sock.as_raw_fd();
-        let aux = u64::from(sess.hello_done);
-        send_frame_timeout(sock_fd, &NetHelperRep::ok(NET_REQ_PING, seq, aux).to_bytes(), &[], REPLY_TIMEOUT)
-            .is_ok()
     }
 
     /// Relays a VMM doorbell pipe wakeup into `NetEngine`'s internal `PipePair`.

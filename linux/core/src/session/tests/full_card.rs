@@ -17,6 +17,43 @@ fn a_full_card_puts_the_allocation_in_system_memory() {
 }
 
 #[test]
+fn a_resource_the_card_has_no_room_for_whole_leaves_nothing_behind() {
+    let mut session = session();
+    let blocks = session.backend().live_memory_blocks();
+    session.backend_mut().video_room = Some(0x20000);
+    let mut request = create_message(2, &[private(0x10000), private(0x40000)]);
+    for _ in 0..3 {
+        assert_eq!(send(&mut session, &request), Status::UNSUCCESSFUL.0.to_le_bytes());
+        assert!(session.allocations.is_empty() && session.resources.is_empty());
+        assert!(session.global_shares.is_empty());
+        assert_eq!(session.backend().live_memory_blocks(), blocks, "the first part went as well");
+    }
+    request = create_message(2, &[private(0x10000), private(0x10000)]);
+    assert_eq!(status_of(&send(&mut session, &request)), SUCCESS, "its room is free again");
+}
+
+/// Memory of a failed resource may only go where a destroyed one's would.
+#[test]
+fn a_resource_that_failed_goes_once_the_card_is_done_with_its_work() {
+    let mut session = session();
+    session.backend_mut().run_work = true;
+    let context = create_context(&mut session, 0);
+    let (queue, _, _) = create_queue(&mut session, context);
+    submit(&mut session, queue, 1);
+    session.backend_mut().runs_ended = Some(0);
+    session.backend_mut().video_room = Some(0x20000);
+    let blocks = session.backend().live_memory_blocks();
+    send(&mut session, &create_message(0, &[private(0x10000), private(0x40000)]));
+    assert!(session.allocations.is_empty());
+    assert_eq!(session.backend().live_memory_blocks(), blocks + 1);
+    session.backend_mut().runs_ended = None;
+    let fence = session.queues[&queue].fence;
+    session.memory_mut().write_u64(fence, 1).unwrap();
+    session.run_deferred();
+    assert_eq!(session.backend().live_memory_blocks(), blocks);
+}
+
+#[test]
 fn system_memory_for_a_full_card_stops_at_half_the_guest_s_ram() {
     // The test guest has 16 GiB, so 8 GiB can go to system memory.
     let mut session = session();

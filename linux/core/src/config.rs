@@ -68,6 +68,19 @@ pub enum CopyOrder {
     Held,
 }
 
+/// The most memory mappings a process may have, where Linux doesn't say: its own default.
+const USUAL_MOST_MAPPINGS: usize = 65_530;
+/// A range of the window with video memory in it is a mapping, and splits the window around it into
+/// another, here and in the VMM alike. That is half of what each may have, and the rest is for the
+/// guest's pages here and for everything else in the VMM.
+const MAPPINGS_PER_WINDOW_LOCK: usize = 2 * 2;
+
+/// How many ranges of the window may hold video memory at once, where a process may have
+/// `most_mappings`. The daemon could go on past that, but the VMM would lose the whole window.
+pub fn window_locks_within(most_mappings: Option<usize>) -> usize {
+    most_mappings.unwrap_or(USUAL_MOST_MAPPINGS) / MAPPINGS_PER_WINDOW_LOCK
+}
+
 /// Settings for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -77,6 +90,8 @@ pub struct Config {
     /// A CPU lock leaves an allocation the driver asked to have in CPU-visible video memory there,
     /// laid into the window, when QEMU can do that. See `session/window_lock.rs`.
     pub vram_lock: bool,
+    /// The most ranges of the window that may hold video memory at once: see [`window_locks_within`].
+    pub window_locks: usize,
     /// Tell the guest to keep a locked allocation's CPU view until the allocation is destroyed.
     /// A lock's address never changes here, so this costs the host nothing.
     pub keep_cpu_views: bool,
@@ -97,6 +112,7 @@ impl Config {
             limits,
             async_messages: false,
             vram_lock: false,
+            window_locks: window_locks_within(None),
             keep_cpu_views: true,
             frame_wait: Self::FRAME_WAIT,
             copy_order: CopyOrder::Blocking,
@@ -108,6 +124,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_takes_at_most_half_of_the_mappings_a_process_may_have() {
+        assert_eq!(window_locks_within(None), 16_382);
+        assert_eq!(window_locks_within(Some(65_530)), 16_382);
+        // What newer systems allow has room for every allocation a guest may have.
+        assert_eq!(window_locks_within(Some(1 << 20)), crate::session::MOST_ALLOCATIONS);
+        assert_eq!(window_locks_within(Some(0)), 0);
+    }
 
     #[test]
     fn a_big_card_keeps_an_eighth_for_the_host() {

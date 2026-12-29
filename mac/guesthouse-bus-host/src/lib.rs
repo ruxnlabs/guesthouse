@@ -622,7 +622,7 @@ impl GuesthouseBusHost {
         if let Ok(mut guard) = self.mmio.lock() {
             guard.reset();
         }
-        self.reset_service_backends(None);
+        self.reset_service_backends(None, true);
     }
 
     /// Updates VM running/paused state, refreshing the Admin Page clock seqlock and
@@ -663,8 +663,8 @@ impl GuesthouseBusHost {
 
         match action {
             MmioWriteAction::None => {}
-            MmioWriteAction::ResetDevice => self.reset_service_backends(None),
-            MmioWriteAction::ResetService(svc) => self.reset_service_backends(Some(svc)),
+            MmioWriteAction::ResetDevice => self.reset_service_backends(None, false),
+            MmioWriteAction::ResetService(svc) => self.reset_service_backends(Some(svc), false),
         }
     }
 
@@ -714,7 +714,8 @@ impl GuesthouseBusHost {
         &self.doorbells
     }
 
-    fn reset_service_backends(&self, target_svc: Option<u32>) {
+    /// `machine` says that the guest is gone, and hasn't asked for the reset itself.
+    fn reset_service_backends(&self, target_svc: Option<u32>, machine: bool) {
         if (target_svc.is_none() || target_svc == Some(GH_BUS_SVC_INPUT))
             && let Some(ref inp) = self.input
         {
@@ -723,7 +724,11 @@ impl GuesthouseBusHost {
         if (target_svc.is_none() || target_svc == Some(GH_BUS_SVC_FS))
             && let Some(ref fs_svc) = self.fs
         {
-            fs_svc.reset();
+            if machine {
+                fs_svc.reset_machine();
+            } else {
+                fs_svc.reset();
+            }
         }
         if (target_svc.is_none() || target_svc == Some(GH_BUS_SVC_STREAM))
             && let Some(ref st) = self.stream

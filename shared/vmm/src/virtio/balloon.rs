@@ -265,7 +265,11 @@ impl VirtioDevice for VirtioBalloonDevice {
         let worker_interrupt = Arc::clone(&ctx.interrupt);
         let counters = Arc::clone(&self.counters);
         let reporting_enabled = (ctx.features & VIRTIO_BALLOON_F_FREE_PAGE_REPORTING) != 0;
-        let queues = ctx.queues;
+        let mut queues = ctx.queues;
+        if !reporting_enabled && let Some(q) = queues.get_mut(usize::from(QUEUE_REPORTING)) {
+            // Keep wait_for_work from polling an unnegotiated reporting queue forever.
+            q.ready = false;
+        }
 
         match thread::Builder::new().name("balloon-worker".to_string()).spawn(move || {
             balloon_worker(queues, worker_wake, mem, worker_interrupt, counters, reporting_enabled);
@@ -914,5 +918,53 @@ mod tests {
         let discarded = handle_free_page_reporting(&chain, &mem, &mut scratch, &wake);
         assert_eq!(discarded, host_page_size());
         assert_eq!(scratch, vec![(page2, page2 + hp)]);
+    }
+
+    #[test]
+    fn reporting_queue_without_its_feature_does_not_keep_the_worker_busy() {
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 32 * host_page_size()).unwrap());
+        let balloon = Arc::new(VirtioBalloonDevice::new());
+        let bdf = PciBdf::new(0, 6, 0);
+        let pci =
+            Arc::new(VirtioPciDevice::new(bdf, balloon.clone(), mem.clone(), Arc::new(FakeIrqSink::new())));
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(pci).unwrap();
+        bus.ecam_device().write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+        let mmio64 = bus.mmio64_device();
+        let bar4 = bus.mapped_bar_ipa(bdf, 4).unwrap() - PCIE_MMIO64_BASE;
+        mmio64.write(bar4 + 0x14, 1, 0x03);
+        mmio64.write(bar4 + 0x08, 4, 1);
+        mmio64.write(bar4 + 0x0c, 4, 1);
+        mmio64.write(bar4 + 0x14, 1, 0x0b);
+        let mut q2 = TestQueueLayout::new(RAM_BASE + 0x8000, 16);
+        mmio64.write(bar4 + 0x16, 2, u64::from(QUEUE_REPORTING));
+        mmio64.write(bar4 + 0x18, 2, u64::from(q2.size));
+        mmio64.write(bar4 + 0x20, 8, q2.desc);
+        mmio64.write(bar4 + 0x28, 8, q2.avail);
+        mmio64.write(bar4 + 0x30, 8, q2.used);
+        mmio64.write(bar4 + 0x1c, 2, 1);
+        mmio64.write(bar4 + 0x14, 1, 0x0f);
+        let wait_parked = |what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                {
+                    let _g = balloon.wake.mu.lock().unwrap();
+                    if balloon.wake.kicked_mask.load(Ordering::Acquire) == 0
+                        && balloon.wake.sleeping.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                }
+                assert!(Instant::now() < deadline, "balloon worker did not park {what}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_parked("before reporting queue entry");
+        q2.push_single(&mem, RAM_BASE + 0x1_0000, 4096, VRING_DESC_F_WRITE);
+        balloon.notify_queue(QUEUE_REPORTING);
+        wait_parked("after reporting queue entry without feature");
+        assert_eq!(q2.used_idx(&mem), 0);
+        assert_eq!(balloon.reported_bytes(), 0);
+        bus.reset_all();
     }
 }

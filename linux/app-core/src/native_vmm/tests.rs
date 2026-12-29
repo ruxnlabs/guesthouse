@@ -46,7 +46,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     };
     let boot = Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r/reason".into() });
     let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
-    let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+    let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, 6).unwrap();
     let run = &plan.run_folder;
 
     assert_eq!(native.program, bins.vmm);
@@ -166,7 +166,7 @@ fn windows_11_gpupv_launch_plan_wires_tpm_smm_fds_identity_and_all_helpers() {
     .unwrap();
 
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::number(1), 8);
-    let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+    let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, 6).unwrap();
     let run = &plan.run_folder;
 
     // Guest, firmware, TPM, and SMM.
@@ -788,4 +788,43 @@ fn bwrap_wrapper_isolates_namespaces_binds_paths_and_sets_no_namespaces_for_inne
     assert_eq!(after[0], bins.vmm.display().to_string());
     assert_eq!(flag_value(after, "--no-namespaces"), Some("1"));
     assert_eq!(flag_value(after, "--require-sandbox"), Some("1"));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn hvsock_is_a_windows_only_opt_in_that_leaves_the_existing_transports_in_place() {
+    const FLAG: &str = "GUESTHOUSE_VMM_HVSOCK";
+    const CHILD: &str = "GUESTHOUSE_TEST_HVSOCK";
+    if std::env::var_os(CHILD).is_none() {
+        for value in [None, Some("0"), Some("1")] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env_remove(FLAG);
+            if let Some(value) = value {
+                command.env(FLAG, value);
+            }
+            let run = command.output().unwrap();
+            let output = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && output.contains("1 passed"), "{output}");
+        }
+        return;
+    }
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let bins = fake_binaries(&scratch);
+    for (kind, boot) in [(Kind::Windows, Boot::Gpu), (Kind::Plain, Boot::Plain { iso: String::new() })] {
+        let machine = Machine { kind, sound: false, ..Machine::new("m", "M", "/vm/disk.raw", "/vm/vars.fd") };
+        let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
+        let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+        let windows = kind == Kind::Windows;
+        let enabled = windows && std::env::var(FLAG).as_deref() == Ok("1");
+        assert_eq!(flag_value(&native.args, "--hvsock"), enabled.then_some("1"));
+        assert_eq!(flag_value(&native.args, "--run-dir"), plan.run_folder.to_str());
+        if windows {
+            assert_eq!(flag_value(&native.args, "--virtio-serial"), Some("1"));
+            assert!(native.forwards.iter().any(|f| f.guest_port == GUEST_AGENT_PORT));
+        }
+    }
 }

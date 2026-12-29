@@ -70,6 +70,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let process = MessageHeader::process_of(message)?;
         self.end_process(process);
         self.note_window_counts(&format!("as process {process:#x} ended"));
+        self.say_most_held();
         answer_status(Status::SUCCESS, out);
         Ok(())
     }
@@ -113,6 +114,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.spaces.keys().chain(self.guest_pids.keys()).chain(self.programs.keys()).copied().collect();
         processes.sort_unstable();
         processes.dedup();
+        // Not only with something to free: a resource can be empty, and share its table's limit.
+        self.resources.clear();
+        self.global_shares.clear();
+        self.resource_users.clear();
+        self.opened_surfaces.clear();
+        self.shared_objects.clear();
         if handles.is_empty() && processes.is_empty() {
             return;
         }
@@ -123,11 +130,6 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         );
         self.run_deferred();
         self.free_allocations(handles);
-        self.resources.clear();
-        self.global_shares.clear();
-        self.resource_users.clear();
-        self.opened_surfaces.clear();
-        self.shared_objects.clear();
         processes.into_iter().for_each(|process| self.end_process(process));
         self.run_deferred();
     }
@@ -344,16 +346,21 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
-    pub(crate) fn close_queue(&mut self, handle: u32) {
-        let closed = self.queues.remove(&handle);
-        self.rings_not_before.remove(&handle);
-        for step in self.gates.remove(&handle).unwrap_or_default() {
+    /// Lets go of all a queue held back, which will not run.
+    pub(super) fn drop_gate(&mut self, queue: u32) {
+        self.rings_not_before.remove(&queue);
+        for step in self.gates.remove(&queue).unwrap_or_default() {
             match step {
                 GateStep::Wait { signals, id, .. } => self.leave_wait(id, &signals, false),
                 GateStep::Pass { barrier } => self.pass_barrier(barrier),
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn close_queue(&mut self, handle: u32) {
+        let closed = self.queues.remove(&handle);
+        self.drop_gate(handle);
         for queues in self.context_queues.values_mut() {
             queues.retain(|&queue| queue != handle);
         }
@@ -384,12 +391,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             value,
         ) {
             GpuTook::Work(work) => self.hold_if_ring_is_full(request.queue, value, work),
-            GpuTook::NoRoom => {
-                self.retry_later(message);
-                return Ok(());
-            }
-            took @ (GpuTook::Nothing | GpuTook::Dropped) => {
-                if let Some(queue) = self.queues.get(&request.queue) {
+            GpuTook::NoRoom if self.retry_later(request.queue, message) => return Ok(()),
+            took @ (GpuTook::Nothing | GpuTook::Dropped | GpuTook::NoRoom) => {
+                if !matches!(took, GpuTook::Nothing) {
+                    self.stand_in(request.queue, value);
+                } else if let Some(queue) = self.queues.get(&request.queue) {
                     // Nothing ran, so stand in for the GPU where the guest would notice.
                     self.memory.write_u64(queue.fence, value)?;
                 }
@@ -429,15 +435,16 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         match self.start_on_gpu(queue, WorkSource::Context, request.private, commands, value) {
             GpuTook::Work(_) => {}
-            GpuTook::NoRoom => {
-                self.retry_later(message);
-                return Ok(());
-            }
-            took @ (GpuTook::Nothing | GpuTook::Dropped) => {
+            GpuTook::NoRoom if self.retry_later(queue, message) => return Ok(()),
+            took @ (GpuTook::Nothing | GpuTook::Dropped | GpuTook::NoRoom) => {
                 if runs_commands && let Some(record) = self.queues.get_mut(&queue) {
                     record.last_fence = Some(value);
                 }
-                self.memory.write_u64(fence, value)?;
+                if matches!(took, GpuTook::Nothing) {
+                    self.memory.write_u64(fence, value)?;
+                } else {
+                    self.stand_in(queue, value);
+                }
                 answer_status(took.status(), out);
                 return Ok(());
             }

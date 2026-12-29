@@ -195,7 +195,10 @@ fn usbfs_endpoint_recipients_use_the_composite_owner_and_never_default_to_zero()
 
 #[test]
 fn readiness_probes_leave_both_usb_server_modes_ready_for_the_first_rpc() {
-    for one_session in [false, true] {
+    // On Linux, `run_one_session` treats every accepted same-UID connection as the VMM's session
+    // (readiness is signaled over stdin rather than socket probes).
+    let modes: &[bool] = if cfg!(target_os = "linux") { &[false] } else { &[false, true] };
+    for &one_session in modes {
         let dir = TestDir::new();
         let socket_path = dir.0.join("usb.sock");
         let bound = BoundUsbHelper::bind(UsbHelperConfig {
@@ -226,6 +229,35 @@ fn readiness_probes_leave_both_usb_server_modes_ready_for_the_first_rpc() {
         stop.stop();
         worker.join().unwrap();
         result.expect("helper did not exit after its session").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn one_session_exits_after_idle_client_disconnects_on_linux() {
+    for hold_ms in [0u64, 30] {
+        let dir = TestDir::new();
+        let socket_path = dir.0.join("usb-idle.sock");
+        let bound = BoundUsbHelper::bind(UsbHelperConfig {
+            socket_path: socket_path.clone(),
+            backend: Arc::new(MockBackend::new()),
+        })
+        .unwrap();
+        let stop = bound.stop_handle();
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = bound.run_one_session();
+            done.send(result).unwrap();
+        });
+        let client = UsbHelperClient::connect(&socket_path).unwrap();
+        if hold_ms > 0 {
+            std::thread::sleep(Duration::from_millis(hold_ms));
+        }
+        drop(client);
+        let result = finished.recv_timeout(Duration::from_secs(2));
+        stop.stop();
+        worker.join().unwrap();
+        result.expect("one-session USB helper did not exit after idle client disconnected").unwrap();
     }
 }
 

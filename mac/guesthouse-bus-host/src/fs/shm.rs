@@ -624,6 +624,23 @@ pub(super) fn restore_fs_ring_headers(shm: &PshmRegion, req_tail: u64, rep_head:
     notify_hdr.publish_geometry(&notify_geom);
 }
 
+/// Empties the rings at the host's cursors for a guest that starts anew. The last guest may have left
+/// anything in its own indices, and the next guest's driver goes on from what it finds there. Only
+/// once the last guest is gone, as what it had queued is dropped.
+pub(super) fn empty_fs_rings(shm: &PshmRegion, req_tail: u64, rep_head: u64, notify_head: u64) {
+    let empty = |offset: u32, cursor: u64, cons_sleeping: u32, irq_state: u32| {
+        let hdr = shm.ring_hdr_at(offset);
+        hdr.cons_sleeping.store(cons_sleeping, Ordering::Relaxed);
+        hdr.irq_state.store(irq_state, Ordering::Relaxed);
+        // Whoever finds a ring empty finds the rest of it, and the rings before it, as they are here.
+        hdr.head.store(cursor, Ordering::Release);
+        hdr.tail.store(cursor, Ordering::Release);
+    };
+    empty(GH_FS_REQ_RING_OFF, req_tail, 1, GH_IRQ_ARMED);
+    empty(GH_FS_REP_RING_OFF, rep_head, 0, GH_IRQ_ALWAYS);
+    empty(GH_FS_NOTIFY_RING_OFF, notify_head, 0, GH_IRQ_ALWAYS);
+}
+
 fn init_one_fs_ring(hdr: &GhRingHdr, geom: RingGeometry, cons_sleeping: u32, irq_state: u32) {
     debug_assert_eq!(geom.validate_in_slice(GH_BUS_BAR4_FS_SIZE), Ok(()));
     hdr.head.store(0, Ordering::Relaxed);

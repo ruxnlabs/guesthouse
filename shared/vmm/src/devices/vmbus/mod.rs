@@ -2,6 +2,8 @@
 //! Native Rust Hyper-V VMBus bus, channel transport traits, and Integration Services devices.
 
 mod channel;
+mod data;
+mod dynamic;
 mod gpadl;
 #[cfg(windows)]
 pub mod hvsock;
@@ -28,6 +30,8 @@ use crate::error::VmmError;
 use crate::mem::GuestMemory;
 
 use channel::{Binding, Late, Offer, Worker};
+pub use data::{DataBuffer, Transfer};
+pub use dynamic::{MAX_DYNAMIC_CHANNELS, SocketProvider};
 use gpadl::Gpadls;
 pub use gpadl::GuestBuffer;
 use proto::{Contact, MAX_PENDING};
@@ -53,8 +57,12 @@ pub const VMBUS_DEFAULT_IRQ: u8 = 7;
 
 /// VMBus channel offer flag: expose device interface to PnP / guest drivers.
 pub const VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE: u16 = 0x2000;
+/// Route this offer to the Hyper-V socket transport.
+pub const VMBUS_CHANNEL_TLNPI_PROVIDER: u16 = 0x2000;
 /// VMBus channel offer flag: named pipe mode (used by Integration Services such as `hv-timesync`).
 pub const VMBUS_CHANNEL_NAMED_PIPE_MODE: u16 = 0x0010;
+/// On the wire, bit zero requests enumeration and bit 13 identifies a socket.
+pub const VMBUS_SOCKET_FLAGS: u16 = VMBUS_CHANNEL_TLNPI_PROVIDER | VMBUS_CHANNEL_NAMED_PIPE_MODE | 1;
 /// `user_data[0..4]` pipe mode value for message-oriented named pipe channels.
 pub const VMBUS_PIPE_MODE_MESSAGE: u32 = 0x0004;
 
@@ -179,6 +187,18 @@ pub trait VmbusChannelTransport: Send + Sync {
     fn open_id(&self) -> u32;
     fn is_open(&self) -> bool;
     fn can_send(&self, payload_len: usize) -> bool;
+    /// A byte pipe must leave the last data and FIN readable before rescinding.
+    fn guest_drained(&self) -> bool {
+        false
+    }
+    /// Unread bytes currently queued in the guest-to-host ring.
+    fn guest_pending_bytes(&self) -> usize {
+        0
+    }
+    /// Data capacity in bytes of the host-to-guest ring, if known.
+    fn send_ring_capacity(&self) -> usize {
+        0
+    }
     fn send_packet(
         &self,
         kind: VmbusPacketKind,
@@ -186,6 +206,18 @@ pub trait VmbusChannelTransport: Send + Sync {
         transaction_id: u64,
         payload: &[u8],
     ) -> Result<bool, VmmError>;
+    fn data_buffer(&self, _handle: u32) -> Result<DataBuffer, VmmError> {
+        Err(VmmError::NoDevice)
+    }
+    fn read_buffer(&self, _buffer: &DataBuffer, _offset: usize, _dst: &mut [u8]) -> Result<(), VmmError> {
+        Err(VmmError::NoDevice)
+    }
+    fn read_direct(&self, _ranges: &[GpaRange], _dst: &mut [u8]) -> Result<(), VmmError> {
+        Err(VmmError::NoDevice)
+    }
+    fn send_transfer(&self, _transfer: Transfer<'_>) -> Result<bool, VmmError> {
+        Err(VmmError::NoDevice)
+    }
     /// Sends a packet about data in the guest's buffer that it has given the number `buffer`.
     fn send_transfer_pages(
         &self,
@@ -203,6 +235,13 @@ pub trait VmbusChannelTransport: Send + Sync {
     fn try_recv_packet(&self) -> Result<Option<VmbusPacket>, VmmError>;
     fn notify_guest(&self) -> Result<(), VmmError>;
     fn set_host_interrupt_mask(&self, masked: bool);
+    /// Close an open channel from the device side, releasing its rings and eventfd
+    /// without revoking the offer.
+    fn close(&self) {}
+    /// Permanently take the channel out of service and rescind its offer to the guest.
+    fn rescind(&self) {
+        self.close();
+    }
 }
 
 /// Cloneable handle to an open VMBus channel passed to [`VmbusDevice::on_open`].
@@ -237,6 +276,18 @@ impl VmbusChannelHandle {
     #[inline]
     pub fn can_send(&self, payload_len: usize) -> bool {
         self.0.can_send(payload_len)
+    }
+
+    pub fn guest_drained(&self) -> bool {
+        self.0.guest_drained()
+    }
+
+    pub fn guest_pending_bytes(&self) -> usize {
+        self.0.guest_pending_bytes()
+    }
+
+    pub fn send_ring_capacity(&self) -> usize {
+        self.0.send_ring_capacity()
     }
 
     /// Write a VMBus packet into the host->guest ring. Returns `Ok(true)` if enqueued or
@@ -304,6 +355,16 @@ impl VmbusChannelHandle {
     pub fn set_host_interrupt_mask(&self, masked: bool) {
         self.0.set_host_interrupt_mask(masked);
     }
+
+    #[inline]
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    #[inline]
+    pub fn rescind(&self) {
+        self.0.rescind();
+    }
 }
 
 /// Device endpoint attached to [`VmbusBridge`] (e.g. `gpupv-global`, `gpupv-vgpu`, `hv-timesync`).
@@ -311,6 +372,9 @@ pub trait VmbusDevice: Send + Sync {
     fn name(&self) -> &'static str;
     fn config(&self) -> VmbusChannelConfig;
     fn on_open(&self, channel: VmbusChannelHandle, user_data: &[u8; 120]) -> Result<(), VmmError>;
+    /// A guest may close a dynamic channel immediately after writing its
+    /// reply. Take a bounded copy before on_close invalidates the rings.
+    fn on_guest_closing(&self) {}
     fn on_close(&self);
     fn on_notify(&self, channel: &VmbusChannelHandle);
     fn on_reset(&self) {
@@ -334,6 +398,7 @@ pub struct InMemoryVmbusChannel {
     connection_id: u32,
     open_id: u32,
     open: AtomicBool,
+    rescinded: AtomicBool,
     host_masked: AtomicBool,
     max_host_to_guest_bytes: usize,
     guest_to_host: Mutex<VecDeque<VmbusPacket>>,
@@ -350,6 +415,7 @@ impl InMemoryVmbusChannel {
             connection_id: channel_id,
             open_id: 1,
             open: AtomicBool::new(true),
+            rescinded: AtomicBool::new(false),
             host_masked: AtomicBool::new(false),
             max_host_to_guest_bytes,
             guest_to_host: Mutex::new(VecDeque::new()),
@@ -384,6 +450,10 @@ impl InMemoryVmbusChannel {
         self.open.store(open, Ordering::Release);
     }
 
+    pub fn is_rescinded(&self) -> bool {
+        self.rescinded.load(Ordering::Acquire)
+    }
+
     pub fn guest_notify_count(&self) -> u64 {
         *self.guest_notifies.lock().unwrap()
     }
@@ -408,6 +478,19 @@ impl VmbusChannelTransport for InMemoryVmbusChannel {
 
     fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+
+    fn guest_drained(&self) -> bool {
+        self.host_to_guest.lock().unwrap().is_empty()
+    }
+
+    fn guest_pending_bytes(&self) -> usize {
+        // Descriptor (16) + padded payload + index footer (8) per ring packet.
+        self.guest_to_host.lock().unwrap().iter().map(|pkt| 24 + pkt.payload.len()).sum()
+    }
+
+    fn send_ring_capacity(&self) -> usize {
+        self.max_host_to_guest_bytes
     }
 
     fn can_send(&self, payload_len: usize) -> bool {
@@ -454,6 +537,15 @@ impl VmbusChannelTransport for InMemoryVmbusChannel {
     fn set_host_interrupt_mask(&self, masked: bool) {
         self.host_masked.store(masked, Ordering::Release);
     }
+
+    fn close(&self) {
+        self.open.store(false, Ordering::Release);
+    }
+
+    fn rescind(&self) {
+        self.open.store(false, Ordering::Release);
+        self.rescinded.store(true, Ordering::Release);
+    }
 }
 
 /// Control operations from all vCPUs are serialized. Ring I/O and device
@@ -463,6 +555,7 @@ struct Bus {
     observed_vcpus: u32,
     contact: Option<Contact>,
     offers: Vec<Offer>,
+    dynamic: dynamic::Dynamic,
     gpadls: Gpadls,
     pending: VecDeque<(u32, Vec<u8>)>,
     worker: Option<Worker>,
@@ -480,19 +573,59 @@ impl Bus {
     }
 
     fn binding(&self, relid: u32) -> Option<Arc<Binding>> {
-        self.offers.get(relid.checked_sub(1)? as usize)?.open.clone()
+        self.offer(relid)?.open.clone()
     }
 
     fn close(&mut self, relid: u32) {
-        if let Some(offer) = self.offers.get_mut(relid.wrapping_sub(1) as usize)
+        if relid >= dynamic::FIRST {
+            self.revoke(relid);
+        } else if let Some(offer) = self.offers.get_mut(relid.wrapping_sub(1) as usize)
             && let Some(binding) = offer.open.take()
         {
             binding.close(self.worker.as_ref(), false);
         }
     }
 
+    fn close_from_device(&mut self, relid: u32, channel: *const channel::Channel) {
+        if let Some(offer) = self.offer_mut(relid)
+            && offer.open.as_ref().is_some_and(|b| b.is_channel(channel))
+            && let Some(binding) = offer.open.take()
+        {
+            binding.close_from_device(self.worker.as_ref());
+        }
+    }
+
+    fn rescind_from_device(
+        &mut self,
+        relid: u32,
+        channel: *const channel::Channel,
+        synic: &dyn SynicBackend,
+    ) {
+        if relid >= dynamic::FIRST {
+            if self.binding(relid).is_some_and(|b| b.is_channel(channel)) {
+                self.revoke(relid);
+                if self.drain(synic) {
+                    self.late.ask();
+                }
+            }
+            return;
+        }
+        self.close_from_device(relid, channel);
+        if !self.stopped
+            && self.offered(relid)
+            && let Some(contact) = self.contact
+            && self.pending.len() < MAX_PENDING
+        {
+            self.pending.push_back((contact.target, proto::rescind(relid)));
+            if self.drain(synic) {
+                self.late.ask();
+            }
+        }
+    }
+
     fn disconnect(&mut self, reset: bool) {
         self.pending.clear();
+        self.dynamic.disconnect(self.worker.as_ref());
         for offer in &mut self.offers {
             offer.offered = false;
             offer.rescinded = false;
@@ -551,7 +684,8 @@ impl VmbusBridge {
         }
         if bus.worker.is_none() {
             let (weak, late) = (Arc::downgrade(&self.bus), bus.late.clone());
-            bus.worker = Some(Worker::start(weak, self.synic.clone(), &bus.offers, late)?);
+            let offers = bus.offers.iter().chain(bus.dynamic.active());
+            bus.worker = Some(Worker::start(weak, self.synic.clone(), offers, late)?);
         }
         Ok(())
     }
@@ -568,7 +702,8 @@ impl VmbusBridge {
     fn give_again(bus: &Mutex<Bus>, synic: &dyn SynicBackend) -> bool {
         let mut bus = bus.lock().unwrap();
         let mut owes = bus.drain(synic);
-        let open: Vec<_> = bus.offers.iter().filter_map(|offer| offer.open.clone()).collect();
+        let open: Vec<_> =
+            bus.offers.iter().chain(bus.dynamic.active()).filter_map(|offer| offer.open.clone()).collect();
         // A device can hold a channel's rings for a while, and the guest's calls need the bus meanwhile.
         drop(bus);
         for binding in open {

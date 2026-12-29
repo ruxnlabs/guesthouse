@@ -28,6 +28,7 @@ use super::client::{self, CLIENT_IDLE_TIMEOUT, append_checked_input, process_buf
 use super::held::InputTarget;
 use super::worker::{OpSender, PendingReply, spawn_op_worker};
 use super::{MAX_CLIENTS, scm};
+use crate::devices::accept_backoff::{AcceptBackoff, is_accept_retryable_now};
 use crate::os::{
     EventPoller, PollEvent, create_nonblocking_pipe, disable_sigpipe, drain_raw_fd, get_random_bytes,
     verify_peer_euid, wake_raw_fd,
@@ -444,12 +445,15 @@ fn control_loop(
     let mut clients: BTreeMap<RawFd, ClientConn> = BTreeMap::new();
     let mut next_client_id = 1u64;
     let wake_token = wake_read.as_raw_fd() as u64;
-    let listener_token = listener.as_raw_fd() as u64;
+    let listener_fd = listener.as_raw_fd();
+    let listener_token = listener_fd as u64;
+    let mut accept_backoff = AcceptBackoff::new(true);
 
     while !stop.load(Ordering::Acquire) {
         reap_idle_clients(&poller, &mut clients, &target, idle_timeout);
         target.settle();
         let timeout = next_idle_timeout(&clients, idle_timeout).into_iter().chain(target.next_try()).min();
+        let timeout = accept_backoff.sync_timeout(&poller, listener_fd, listener_token, true, timeout);
 
         // Sleep with `timeout = None` when no idle-tracked clients exist -> 0 idle wakeups/s!
         let n = match poller.wait(&mut events, timeout) {
@@ -488,7 +492,15 @@ fn control_loop(
         }
 
         if accept_ready {
-            accept_new_clients(&poller, &listener, &mut clients, &mut next_client_id, &target, idle_timeout);
+            accept_new_clients(
+                &poller,
+                &listener,
+                &mut accept_backoff,
+                &mut clients,
+                &mut next_client_id,
+                &target,
+                idle_timeout,
+            );
         }
 
         for fd in readable_fds {
@@ -544,6 +556,7 @@ fn next_idle_timeout(clients: &BTreeMap<RawFd, ClientConn>, idle_timeout: Durati
 fn accept_new_clients(
     poller: &EventPoller,
     listener: &UnixListener,
+    accept_backoff: &mut AcceptBackoff,
     clients: &mut BTreeMap<RawFd, ClientConn>,
     next_client_id: &mut u64,
     target: &InputTarget<'_>,
@@ -573,7 +586,11 @@ fn accept_new_clients(
                 clients.insert(fd, ClientConn::new(id, stream));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => break,
+            Err(e) if is_accept_retryable_now(&e) => continue,
+            Err(_) => {
+                accept_backoff.arm(poller, listener.as_raw_fd());
+                break;
+            }
         }
     }
 }

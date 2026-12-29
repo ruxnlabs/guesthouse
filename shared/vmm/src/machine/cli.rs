@@ -152,6 +152,10 @@ impl MachineConfig {
                     let v = next_val("--ram-swap-mb", &mut iter)?;
                     cfg.ram_swap_mb = v.parse::<u64>().map_err(|_| format!("invalid --ram-swap-mb '{v}'"))?;
                 }
+                "--hvsock" => {
+                    let v = next_val("--hvsock", &mut iter)?;
+                    cfg.hvsock = parse_bool_flag("--hvsock", &v)?;
+                }
                 "--no-net" => {
                     let v = next_val("--no-net", &mut iter)?;
                     cfg.no_net = parse_bool_flag("--no-net", &v)?;
@@ -701,9 +705,11 @@ Options:
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
+  --hvsock <0|1>                  Private Hyper-V sockets in --run-dir (Windows on Linux x86_64, default 0)
   --no-net <0|1>                  Disable networking (omit 00:01.0 virtio-net-pci; default: 0)
-  --net-card <virtio|hyperv>      The guest's network card. Windows brings a driver along for hyperv, which is on
-                                  the VMBus and needs --hyperv (Windows, default: virtio)
+  --net-card <virtio|hyperv|netvsp>
+                                  Guest network card (default: virtio). Hyper-V Ethernet uses hyperv with
+                                  --hyperv on Windows or netvsp with --net-helper-sock on Linux x86_64
   --mac <xx:xx:xx:xx:xx:xx>       Guest MAC address
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
   --mtu <bytes>                   NIC MTU (default: 32768 with Guesthouse-Net, else 1500)

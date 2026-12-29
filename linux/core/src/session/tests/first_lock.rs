@@ -133,6 +133,22 @@ fn a_lock_leaves_video_memory_in_place_and_its_range_comes_back_once_qemu_restor
 }
 
 #[test]
+fn video_memory_holds_only_so_many_ranges_and_one_on_its_way_back_counts() {
+    let mut session = in_video_session(true);
+    session.config.window_locks = 2;
+    let made = [(); 3].map(|_| entry_flags(&mut session));
+    let locked = [made[0].1, made[1].1].map(|handle| lock(&mut session, handle));
+    assert_eq!(locked.map(|(status, _)| status), [SUCCESS; 2]);
+    assert_eq!(lock(&mut session, made[2].1), (Status::NO_MEMORY.0, 0));
+    assert_eq!(lock(&mut session, made[0].1), locked[0], "one that has its range keeps it");
+    destroy(&mut session, made[0].0, &[]);
+    assert_eq!(lock(&mut session, made[2].1), (Status::NO_MEMORY.0, 0));
+    assert_eq!(session.take_window_events().len(), 3, "a refusal asks nothing of QEMU");
+    session.window_restored(locked[0].1);
+    assert_eq!(lock(&mut session, made[2].1).0, SUCCESS);
+}
+
+#[test]
 fn without_a_qemu_that_knows_the_events_a_lock_moves_to_guest_pages_as_before() {
     let mut session = in_video_session(false);
     let (_, handle, flags) = entry_flags(&mut session);
@@ -178,4 +194,34 @@ fn a_failed_lock_copy_keeps_the_source_and_gives_back_the_window() {
     assert_eq!(lock(&mut session, handle), (SUCCESS, IO_SPACE + FENCE_AREA));
     assert_eq!(session.backend().live_memory_blocks(), 2);
     assert_eq!(session.backend().preserved.len(), 1);
+}
+
+#[test]
+fn a_lock_that_fails_gives_its_part_of_the_window_back() {
+    let mut session = session();
+    let (_, handle) = allocate(&mut session, private(0x10000));
+    let blocks = session.backend().live_memory_blocks();
+    for _ in 0..3 {
+        session.backend_mut().fail_next_adoption = true;
+        let mut request = message(Command::LockForCpu, 0x20);
+        set_u32(&mut request, 0x1C, handle);
+        assert_eq!(send(&mut session, &request), Status::UNSUCCESSFUL.0.to_le_bytes());
+        assert_eq!(session.backend().live_memory_blocks(), blocks);
+    }
+    assert_eq!(lock(&mut session, handle), (SUCCESS, IO_SPACE + FENCE_AREA), "the first range of the window");
+}
+
+#[test]
+fn a_lock_in_video_memory_that_fails_gives_its_part_of_the_window_back() {
+    let mut session = in_video_session(true);
+    let (_, handle, _) = entry_flags(&mut session);
+    session.backend_mut().refuse_exports = true;
+    let mut request = message(Command::LockForCpu, 0x20);
+    set_u32(&mut request, 0x1C, handle);
+    for _ in 0..3 {
+        assert_eq!(send(&mut session, &request), Status::UNSUCCESSFUL.0.to_le_bytes());
+    }
+    assert!(session.take_window_events().is_empty());
+    session.backend_mut().refuse_exports = false;
+    assert_eq!(lock(&mut session, handle), (SUCCESS, IO_SPACE + FENCE_AREA), "the first range of the window");
 }

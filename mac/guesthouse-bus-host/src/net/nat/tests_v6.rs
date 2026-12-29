@@ -22,7 +22,7 @@ const SYN_ACK: u8 = 0x12;
 
 pub(super) struct Nat {
     pub(super) engine: NetEngine,
-    shm: Arc<ShmRegion>,
+    pub(super) shm: Arc<ShmRegion>,
     stats: Arc<NetStats>,
     arena_size: u32,
     read: u64,
@@ -37,7 +37,7 @@ impl Nat {
         Self { engine, shm, stats, arena_size, read: 0, _dir: dir }
     }
 
-    fn syn(&mut self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
+    fn syn_frame(&self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
         let mut frame = vec![0u8; TRANSPORT + 20];
         frame[..6].copy_from_slice(&GW_MAC.0);
         frame[6..12].copy_from_slice(&self.engine.guest_mac.0);
@@ -52,6 +52,11 @@ impl Nat {
         frame[TRANSPORT + 2..TRANSPORT + 4].copy_from_slice(&port.to_be_bytes());
         frame[TRANSPORT + 12] = 0x50;
         frame[TCP_FLAGS] = 0x02;
+        frame
+    }
+
+    fn syn(&mut self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
+        let frame = self.syn_frame(to, port, from_port);
         self.engine.process_guest_frame(&frame);
         frame
     }
@@ -277,6 +282,9 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
         nat.engine.tcp_conns.insert(
             new_id,
             TcpConn {
+                unacked_to_guest: 0,
+                #[cfg(unix)]
+                host_buffers: None,
                 smol_handle: sh,
                 host_fd: None,
                 tuple,
@@ -401,6 +409,9 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
         nat.engine.tcp_conns.insert(
             id,
             TcpConn {
+                unacked_to_guest: 0,
+                #[cfg(unix)]
+                host_buffers: None,
                 smol_handle: sh,
                 host_fd: None,
                 tuple,
@@ -452,13 +463,14 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
     let (hostfwd_id, hostfwd_sh) = establish(&mut nat, 22, 45_000, true);
     let (normal_id, normal_sh) = establish(&mut nat, 8080, 45_001, false);
     let (quietest_id, _) = establish(&mut nat, 8080, 45_002, false);
+    let expected_keep_alive = smoltcp::time::Duration::from_secs(if cfg!(windows) { 30 } else { 120 });
     assert_eq!(
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).keep_alive(),
-        Some(smoltcp::time::Duration::from_secs(30))
+        Some(expected_keep_alive)
     );
     assert_eq!(
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(normal_sh).keep_alive(),
-        Some(smoltcp::time::Duration::from_secs(30))
+        Some(expected_keep_alive)
     );
 
     // Not every clock has a time before the PC's start.
@@ -572,3 +584,7 @@ fn a_guest_that_makes_room_for_one_frame_at_a_time_gets_each_download() {
     ports.sort_unstable();
     assert_eq!(ports, (40_000..40_000 + DOWNLOADS).collect::<Vec<_>>());
 }
+
+#[cfg(unix)]
+#[path = "tests_buffers.rs"]
+mod buffers;

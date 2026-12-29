@@ -3,7 +3,7 @@
 use super::{Handled, Session, answer_status};
 use crate::deferred::{DeferredAction, FreedAllocation};
 use crate::gpu_addresses::{ADDRESSES_END, ALLOCATION_ALIGN, AddressUse, LARGE_ALIGN, Window};
-use crate::pending::{MOST_WAITING, MOST_WAITING_UPDATE_BYTES, Pending};
+use crate::pending::{MOST_WAITING, MOST_WAITING_BYTES, Pending};
 use crate::tables::{Allocation, Mapping};
 use guesthouse_backend::{Backend, BackendError, GuestMemory, MapRequest, MemoryId, SpaceId, UnmapRequest};
 use guesthouse_messages::address::{
@@ -581,19 +581,25 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// addresses are there. Its commands are already on the GPU behind the update's fence, so holding
     /// the fence down only lasts until a queue times out and that raises it. Closing the channels
     /// first means nothing of this process can run, so its fences can go up, and the guest isn't left
-    /// waiting. The app draws nothing from here on, and other processes carry on. It hears of this at
-    /// its next submission, which fails. A failed update isn't a fault, so it doesn't count towards
-    /// stopping all work.
+    /// waiting. Where the card finishes what it has all the same, they go up after that. The app draws
+    /// nothing from here on, and other processes carry on. It hears of this at its next submission,
+    /// which fails. A failed update isn't a fault, so it doesn't count towards stopping all work.
     pub(crate) fn stop_space(&mut self, space: SpaceId) {
         let in_space = self.queues.iter().filter(|(_, queue)| queue.space == space);
         let handles: Vec<u32> = in_space.map(|(&handle, _)| handle).collect();
+        let runs_go_on = self.runs_on_card().is_some();
         for handle in handles {
             self.backend.close_queue(handle);
+            self.drop_gate(handle);
             let queue = self.queues.get_mut(&handle).expect("just found");
             queue.failed = true;
             if let Some(value) = queue.last_fence {
                 let fence = queue.fence;
-                self.store_fence(fence, value);
+                if runs_go_on {
+                    self.stand_in(handle, value);
+                } else {
+                    self.raise_fence(fence, value);
+                }
             }
         }
     }
@@ -629,7 +635,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         } else {
             let bytes = request.raw_operations().len();
             if self.fence_waits() >= MOST_WAITING
-                || self.waiting_update_bytes().saturating_add(bytes) > MOST_WAITING_UPDATE_BYTES
+                || self.fence_wait_bytes().saturating_add(bytes) > MOST_WAITING_BYTES
             {
                 log::warn!("refused an address update, as too many are waiting for their fences already");
                 answer_status(Status::NO_MEMORY, out);

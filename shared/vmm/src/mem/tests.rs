@@ -451,3 +451,27 @@ fn a_place_that_is_watched_shows_what_is_written_and_its_memory_is_not_closed_me
     mem.set_smm_dma_exclusions(false, None);
     assert!(mem.u16_at(7).is_none() && mem.u16_at(page as u64).is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn smram_closed_between_two_pieces_of_a_discard_is_left_alone() {
+    let piece = access::DISCARD_PIECE;
+    let mem = GuestMemory::new_split(0, 3 * piece, 1 << 32, 3 * piece + host_page_size()).unwrap();
+    let tseg = (2 * piece as u64 + (8 << 20), 1u64 << 20);
+    mem.write_u32_le(tseg.0, 0x5a5a_1234).unwrap();
+    mem.write_u32_le(16, 7).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let stopped = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 3 {
+            mem.set_smm_dma_exclusions(false, Some(tseg));
+        }
+        false
+    };
+    assert_eq!(mem.discard_range_until(0, 3 * piece, stopped), Some(2 * piece));
+    mem.set_smm_dma_exclusions(false, None);
+    assert_eq!(mem.read_u32_le(tseg.0), Some(0x5a5a_1234));
+    // macOS takes the pages back later, so they can still have what was in them.
+    #[cfg(target_os = "linux")]
+    assert_eq!(mem.read_u32_le(16), Some(0));
+}

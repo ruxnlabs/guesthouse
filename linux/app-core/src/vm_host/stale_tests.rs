@@ -26,6 +26,10 @@ fn a_native_start_takes_nothing_another_machines_guest_left_for_its_own() {
     let run = &plan.run_folder;
     fs::create_dir_all(run).unwrap();
     plant_note(run, MACHINE_NOTE, "other");
+    let share = run.join("hv-share.sock");
+    drop(std::os::unix::net::UnixListener::bind(&share).unwrap());
+    let other = run.join("hv-agent.sock");
+    fs::write(&other, "keep").unwrap();
     let said = "guesthouse-amd failed no such card\n";
     fs::write(run.join(GUEST_SERIAL), said).unwrap();
     note_passt_remote_view_port(run, Some(40124)).unwrap();
@@ -35,6 +39,8 @@ fn a_native_start_takes_nothing_another_machines_guest_left_for_its_own() {
     let vmm = scratch.program("bin/ends-at-once", "#!/bin/sh\nexit 1\n");
     let binaries = NativeVmmBinaries { vmm, bus_helper: None, nvfwd_worker: None, virgl_worker: None };
     LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(binaries)).unwrap_err();
+    assert!(!share.exists());
+    assert_eq!(fs::read_to_string(other).unwrap(), "keep");
     assert_eq!(amd_says::read(run), None);
     assert_eq!(passt_remote_view_port(run), None);
     let kept = fs::read_to_string(kept_folder(&context, "other").join(GUEST_SERIAL)).unwrap();

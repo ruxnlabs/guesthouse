@@ -317,8 +317,14 @@ pub(super) fn new_smoltcp_tcp_socket(buf_size: usize) -> tcp::Socket<'static> {
     let mut sock = tcp::Socket::new(rx, tx);
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
-    sock.set_timeout(Some(SmolDuration::from_secs(120)));
-    sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
+    // Keep RFC 5382's two hours and four minutes on Unix. Older VMMs never tell the NAT
+    // the guest is paused, so they still need the longer timeout.
+    #[cfg(windows)]
+    let (timeout, keep_alive) = (120, 30);
+    #[cfg(unix)]
+    let (timeout, keep_alive) = (124 * 60, 120);
+    sock.set_timeout(Some(SmolDuration::from_secs(timeout)));
+    sock.set_keep_alive(Some(SmolDuration::from_secs(keep_alive)));
     sock
 }
 

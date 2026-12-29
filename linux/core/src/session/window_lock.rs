@@ -87,6 +87,8 @@ pub(crate) struct WindowLocks {
     /// Locks and restores so far, for the log.
     locks: u64,
     restores: u64,
+    /// The log has said that no more ranges may hold video memory, which it says once.
+    said_full: bool,
 }
 
 /// How often the log says how many ranges video memory holds.
@@ -169,13 +171,28 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         size: u64,
         out: &mut Vec<u8>,
     ) -> Handled {
+        // One on its way back still is a mapping of QEMU's.
+        if self.window.kept.len() + self.window.returning.len() >= self.config.window_locks {
+            if !std::mem::replace(&mut self.window.said_full, true) {
+                log::warn!(
+                    "refused a CPU lock in video memory, as {} are there already, the most this system's \
+                     limit on memory mappings (vm.max_map_count) leaves room for",
+                    self.config.window_locks
+                );
+            }
+            lock_answer(Status::NO_MEMORY, 0, out);
+            return Ok(());
+        }
         let length = align_up(size, PAGE_SIZE);
         let (fresh, limit) = (self.placed_io_space()?.after_fences(), self.memory.window()?.end);
         let Some((address, _)) = self.guest_ranges.take(length, fresh, limit) else {
             lock_answer(Status::NO_MEMORY, 0, out);
             return Ok(());
         };
-        let file = self.backend.export_memory(memory, size)?;
+        let file = self
+            .backend
+            .export_memory(memory, size)
+            .inspect_err(|_| self.guest_ranges.release(address, length))?;
         if let Err(error) = self.memory.overlay_window(address, length, file.as_fd()) {
             log::warn!(
                 "CPU lock of {handle:#x} in video memory: laying it over the daemon's window: {error}"

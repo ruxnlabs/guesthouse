@@ -119,6 +119,7 @@ pub(super) struct UsbMassStorageCdrom {
     in_buf: Vec<u8>,
     in_pos: usize,
     pending_zlp: bool,
+    pending_out: usize,
     pending_csw: Option<[u8; 13]>,
 }
 
@@ -132,6 +133,7 @@ impl UsbMassStorageCdrom {
             in_buf: Vec::new(),
             in_pos: 0,
             pending_zlp: false,
+            pending_out: 0,
             pending_csw: None,
         }
     }
@@ -161,6 +163,7 @@ impl UsbMassStorageCdrom {
         self.in_buf.clear();
         self.in_pos = 0;
         self.pending_zlp = false;
+        self.pending_out = 0;
         self.pending_csw = None;
     }
 
@@ -182,6 +185,7 @@ impl UsbMassStorageCdrom {
             self.in_buf.clear();
             self.in_pos = 0;
             self.pending_zlp = dir_in && data_len > 0;
+            self.pending_out = if dir_in { 0 } else { data_len };
             self.pending_csw = Some(build_csw(tag, data_len as u32, 0x02));
             return TransferResult::Complete(Vec::new());
         }
@@ -224,6 +228,7 @@ impl UsbMassStorageCdrom {
             self.pending_zlp = dir_in && data_len > 0;
         }
         let residue = data_len.saturating_sub(sent_len) as u32;
+        self.pending_out = if dir_in { 0 } else { data_len };
         self.pending_csw = Some(build_csw(tag, residue, status));
         TransferResult::Complete(Vec::new())
     }
@@ -312,6 +317,15 @@ impl UsbDevice for UsbMassStorageCdrom {
     fn handle_transfer(&mut self, ep_addr: u8, data_out: &[u8], max_in_len: usize) -> TransferResult {
         match ep_addr {
             0x02 => {
+                if self.pending_out > 0 {
+                    self.pending_out = self.pending_out.saturating_sub(data_out.len());
+                    return TransferResult::Complete(Vec::new());
+                }
+                // USB BOT allows only one command in flight; reject a new CBW until the
+                // previous CSW is collected or BOT Mass Storage Reset clears the state.
+                if self.pending_csw.is_some() {
+                    return TransferResult::Stall;
+                }
                 // Bulk OUT: CBW (31 bytes) or ignored host-to-device data phase for read-only drive.
                 if data_out.len() == 31
                     && u32::from_le_bytes([data_out[0], data_out[1], data_out[2], data_out[3]]) == CBW_SIG
@@ -338,6 +352,7 @@ impl UsbDevice for UsbMassStorageCdrom {
                     return TransferResult::Complete(Vec::new());
                 }
                 if let Some(csw) = self.pending_csw.take() {
+                    self.pending_out = 0;
                     let n = csw.len().min(max_in_len.max(1));
                     return TransferResult::Complete(csw[..n].to_vec());
                 }

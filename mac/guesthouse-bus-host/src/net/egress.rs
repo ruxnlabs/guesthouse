@@ -79,15 +79,39 @@ pub struct NatBudget {
     pub max_icmp: usize,
 }
 
+// A thousand guest streams, the host's forwards and the full UDP, DNS and ICMP allowances.
+const MAX_TCP_SOCKETS: usize = if cfg!(windows) { 256 } else { 1088 };
+const MAX_NAT_SOCKETS: usize = if cfg!(windows) { 512 } else { MAX_TCP_SOCKETS + 256 + 128 + 64 };
+const OTHER_FILES: usize = 128;
+
+/// Only the dedicated helper can raise a process-wide limit. A desktop session may start it
+/// with just 1024 handles. Leave the hard limit alone and budget for what we actually got.
+#[cfg(unix)]
+pub(super) fn helper_nofile_limit() -> usize {
+    nofile_limit((MAX_NAT_SOCKETS + OTHER_FILES) as libc::rlim_t)
+}
+
 #[cfg(unix)]
 pub(super) fn current_nofile_limit() -> usize {
-    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: `rl` is a valid mutable `libc::rlimit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
-        usize::try_from(rl.rlim_cur).unwrap_or(usize::MAX)
-    } else {
-        256
+    nofile_limit(0)
+}
+
+#[cfg(unix)]
+fn nofile_limit(wanted: libc::rlim_t) -> usize {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `limit` is a valid mutable rlimit for this process.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 256;
     }
+    let current = limit.rlim_cur;
+    limit.rlim_cur = wanted.min(limit.rlim_max);
+    // SAFETY: The hard limit came from getrlimit and is unchanged.
+    let actual = if current < limit.rlim_cur && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+        limit.rlim_cur
+    } else {
+        current
+    };
+    usize::try_from(actual).unwrap_or(usize::MAX)
 }
 
 impl NatBudget {
@@ -99,20 +123,20 @@ impl NatBudget {
 
     /// Build the Guesthouse-Net budget from a previously captured soft `RLIMIT_NOFILE`.
     pub fn for_rlimit(nofile: usize) -> Self {
-        Self::with_limit(nofile, 512)
+        Self::with_limit(nofile, MAX_NAT_SOCKETS)
     }
 
     fn with_limit(nofile: usize, desired_total: usize) -> Self {
         // Reserve at least 128 FDs for non-network subsystems when the soft limit
         // allows, or half the soft limit for small limits.
-        let safe_cap = if nofile >= 256 { nofile - 128 } else { nofile / 2 };
-        Self::from_total(desired_total.min(safe_cap).min(512))
+        let safe_cap = if nofile >= 2 * OTHER_FILES { nofile - OTHER_FILES } else { nofile / 2 };
+        Self::from_total(desired_total.min(safe_cap).min(MAX_NAT_SOCKETS))
     }
 
     /// Constructs proportional per-protocol caps bounded by `total_sockets`.
     pub fn from_total(total_sockets: usize) -> Self {
         let total = total_sockets.max(16);
-        let max_tcp = total.min(256);
+        let max_tcp = total.min(MAX_TCP_SOCKETS);
         let max_udp = (total / 2).clamp(16, 256);
         let max_dns = (total / 4).clamp(16, 128);
         let max_icmp = (total / 8).clamp(8, 64);
@@ -813,6 +837,15 @@ pub(super) fn add_dns_server(servers: &mut Vec<SocketAddr>, ip: IpAddr) {
 /// addresses. Loopback entries (`127.0.0.1`/`::1`) are permitted only on port 53 because all
 /// DNS proxy paths strictly validate DNS wire queries and responses before forwarding.
 pub fn parse_resolv_conf_servers(contents: &str) -> Vec<SocketAddr> {
+    let mut servers = configured_dns_servers(contents);
+    if servers.is_empty() {
+        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT));
+        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT));
+    }
+    servers
+}
+
+pub(super) fn configured_dns_servers(contents: &str) -> Vec<SocketAddr> {
     let mut servers = Vec::new();
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -832,10 +865,6 @@ pub fn parse_resolv_conf_servers(contents: &str) -> Vec<SocketAddr> {
             };
             add_dns_server(&mut servers, ip);
         }
-    }
-    if servers.is_empty() {
-        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT));
-        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT));
     }
     servers
 }
@@ -894,7 +923,10 @@ mod tests {
 
         assert_eq!(NatBudget::for_rlimit(96).total_sockets, 48);
         assert_eq!(NatBudget::for_rlimit(384), NatBudget::from_total(256));
-        assert_eq!(NatBudget::for_rlimit(usize::MAX).total_sockets, 512);
-        assert_eq!(NatBudget::for_rlimit(current_nofile_limit()), NatBudget::for_current_rlimit(512));
+        assert_eq!(NatBudget::for_rlimit(usize::MAX).total_sockets, MAX_NAT_SOCKETS);
+        assert_eq!(
+            NatBudget::for_rlimit(current_nofile_limit()),
+            NatBudget::for_current_rlimit(MAX_NAT_SOCKETS)
+        );
     }
 }

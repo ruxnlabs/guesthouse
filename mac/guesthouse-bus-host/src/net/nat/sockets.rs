@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unprivileged non-blocking BSD socket creation, configuration, and datagram I/O helpers.
 
+use super::host_buffers::HostBuffers;
 use crate::net::reach::OutboundInterface;
 pub(super) use crate::shm::verify_peer_uid;
 use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe};
@@ -12,9 +13,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub(super) use libc::uid_t as PeerUid;
-
-/// Host BSD socket SO_SNDBUF / SO_RCVBUF hint (1 MiB).
-const HOST_SOCK_BUF_BYTES: libc::c_int = 1024 * 1024;
 
 pub(super) enum TcpTarget {
     V4(Ipv4Addr, u16),
@@ -38,18 +36,12 @@ pub(super) fn configure_tcp_stream_fd(fd: RawFd) -> io::Result<()> {
             (&one as *const libc::c_int).cast(),
             size_of::<libc::c_int>() as libc::socklen_t,
         );
+        // The guest's probes only reach smoltcp. The kernel has to probe the other leg itself.
         let _ = libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&HOST_SOCK_BUF_BYTES as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&HOST_SOCK_BUF_BYTES as *const libc::c_int).cast(),
+            libc::SO_KEEPALIVE,
+            (&one as *const libc::c_int).cast(),
             size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
@@ -106,12 +98,7 @@ pub(super) fn open_tcp_client(
                     size_of::<libc::sockaddr_in>() as libc::socklen_t,
                 )
             };
-            if rc == 0 {
-                Ok((fd, false))
-            } else {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINPROGRESS) { Ok((fd, true)) } else { Err(err) }
-            }
+            connected(fd, rc)
         }
         TcpTarget::V6(address) => {
             let fd = open_outbound(libc::AF_INET6, libc::SOCK_STREAM, 0, only_through)?;
@@ -136,17 +123,25 @@ pub(super) fn open_tcp_client(
                     size_of::<libc::sockaddr_in6>() as libc::socklen_t,
                 )
             };
-            if rc == 0 {
-                Ok((fd, false))
-            } else {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINPROGRESS) { Ok((fd, true)) } else { Err(err) }
-            }
+            connected(fd, rc)
         }
         TcpTarget::Unix(path) => open_unix_client(&path),
         #[cfg(target_os = "linux")]
         TcpTarget::Share(channel) => channel.take().map(|fd| (fd, false)),
     }
+}
+
+fn connected(fd: OwnedFd, rc: libc::c_int) -> io::Result<(OwnedFd, bool)> {
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+    }
+    // Let connect negotiate window scaling first. A small SO_RCVBUF before the SYN can
+    // permanently limit the advertised window even if the buffer is increased later.
+    HostBuffers::start(fd.as_raw_fd())?;
+    Ok((fd, rc != 0))
 }
 
 fn open_unix_client(path: &Path) -> io::Result<(OwnedFd, bool)> {

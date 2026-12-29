@@ -491,7 +491,7 @@ impl NativeVmmLaunchPlan {
             ));
         }
 
-        let share_problem = share::problem(plan, &guest_reach, binaries.bus_helper.is_some());
+        let share_problem = share::problem(plan, binaries.bus_helper.is_some());
         // Windows' agent says itself that the folder didn't come, and an install needs none.
         if let Some(problem) = share_problem.as_ref().filter(|_| !is_windows && !machine.installing) {
             return Err(Failure::new(problem));
@@ -541,7 +541,8 @@ impl NativeVmmLaunchPlan {
             && (!audio_enabled || audio_sock.is_some())
             && (!fs_enabled || fs_sock.is_some());
         // "Start without a jail" is for a kernel that can't jail the machine. On any other it is jailed all
-        // the same, as with QEMU: each program then goes by what the kernel can do.
+        // the same, as with QEMU: each program then goes by what the kernel can do. Only the network helper
+        // may go without where there is a shared folder, and the row says so.
         let jail_off = machine.start_without_jail && (host.landlock_abi < JAIL_ABI || !host.seccomp);
         let jailed = helpers_cover_all && !jail_off;
         let require_sandbox = jailed && !machine.start_without_jail;
@@ -611,6 +612,12 @@ impl NativeVmmLaunchPlan {
         push("--acpi", bool01(is_windows));
         push("--smbios", "1".to_owned());
         push("--run-dir", run_dir.display().to_string());
+        if cfg!(target_arch = "x86_64")
+            && is_windows
+            && std::env::var("GUESTHOUSE_VMM_HVSOCK").as_deref() == Ok("1")
+        {
+            push("--hvsock", "1".to_owned());
+        }
         push("--cpus", plan.cores.to_string());
         push("--memory-mb", memory_mb(plan, machine).to_string());
 

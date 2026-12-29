@@ -148,64 +148,26 @@ fn interface_claims_include_vendor_requests_in_both_directions() {
 }
 
 #[test]
-fn usbfs_paths_only_accept_bus_and_device_numbers() {
-    for (id, path) in [
-        ("1:4", "/dev/bus/usb/001/004"),
-        ("001:004", "/dev/bus/usb/001/004"),
-        ("002:015", "/dev/bus/usb/002/015"),
-        ("/dev/bus/usb/001/004", "/dev/bus/usb/001/004"),
-        ("255:127", "/dev/bus/usb/255/127"),
-    ] {
-        assert_eq!(parse_usbfs_device_path(id).unwrap(), Path::new(path));
-    }
-    for id in [
-        "",
-        "../etc/passwd",
-        "/dev/null",
-        "0:1",
-        "1:0",
-        "1:128",
-        "256:1",
-        "+1:4",
-        "1:+4",
-        "1:4 ",
-        "１:4",
-        "1:4\0",
-        "1:4:5",
-        "dev/bus/usb/001/004",
-        "/dev/bus/usb/1/4",
-        "/dev/bus/usb/001/004/extra",
-        "/dev/bus/usb/001/004/",
-        "/dev/bus/usb/001/../004",
-        "/dev/bus/usb/001//004",
-        "/dev/bus/usb/000/004",
-        "/dev/bus/usb/001/128",
-    ] {
-        assert!(parse_usbfs_device_path(id).is_err(), "accepted {id:?}");
-    }
+fn only_a_usb_device_at_the_selected_address_matches() {
+    assert!(matches_usb_device("1:1", libc::makedev(189, 0)));
+    assert!(matches_usb_device("2:9", libc::makedev(189, 136)));
+    assert!(!matches_usb_device("1:9", libc::makedev(189, 136)));
+    assert!(!matches_usb_device("2:9", libc::makedev(180, 136)));
+    assert!(!matches_usb_device("2:128", libc::makedev(189, 255)));
+    assert!(!matches_usb_device("002:009", libc::makedev(189, 136)));
 }
 
 #[test]
-fn opens_only_character_devices_without_following_symlinks() {
+fn the_usb_helper_never_opens_a_name_or_accepts_an_unrelated_file() {
     let dir = crate::usb::tests::TestDir::new();
     let file = dir.0.join("004");
     std::fs::write(&file, [18, 1, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-    let err = OpenUsbDevice::open(&file, 1, 2).err().unwrap();
-    assert!(err.contains("character device"), "{err}");
-    let link = dir.0.join("005");
-    std::os::unix::fs::symlink(&file, &link).unwrap();
-    let err = OpenUsbDevice::open(&link, 1, 2).err().unwrap();
-    assert!(err.starts_with("open "), "{err}");
-    let fifo = dir.0.join("006");
-    let name = crate::shm::c_path(&fifo).unwrap();
-    // SAFETY: name points to a NUL-terminated path in the private test directory.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    assert!(OpenUsbDevice::open(&fifo, 1, 2).err().unwrap().contains("character device"));
-    let socket = dir.0.join("007");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    assert!(OpenUsbDevice::open(&socket, 1, 2).is_err());
-    // A character device that cannot supply a complete descriptor fails before GET_SPEED.
-    assert!(OpenUsbDevice::open(Path::new("/dev/null"), 0, 0).is_err());
+    let backend = UsbFsBackend::new();
+    assert!(backend.open("1:4", 1, 2).unwrap_err().contains("hand over"));
+    for other in [File::open(file).unwrap(), File::open("/dev/null").unwrap()] {
+        let err = backend.open_fd("1:4", 1, 2, other.into()).unwrap_err();
+        assert!(err.contains("not the selected USB device"), "{err}");
+    }
 }
 
 #[test]

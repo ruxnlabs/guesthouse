@@ -400,6 +400,9 @@ pub(crate) struct BridgedNetEngine {
     tx_rings: NetTxRings,
     rx_rings: NetRxRings,
     backend: Box<dyn BridgedBackend>,
+    mtu: u32,
+    guest_mac: [u8; 6],
+    host_loopback: bool,
     max_frame_len: usize,
     tx_scratch: Vec<u8>,
     seg_scratch: Vec<u8>,
@@ -419,8 +422,9 @@ impl BridgedNetEngine {
         reset_flag: Arc<AtomicBool>,
         stats: Arc<NetStats>,
         backend: Box<dyn BridgedBackend>,
-        mtu: u32,
+        header: (u32, [u8; 6], bool),
     ) -> Result<Self, (Box<dyn BridgedBackend>, io::Error)> {
+        let (mtu, guest_mac, host_loopback) = header;
         let kq = match Poller::new() {
             Ok(k) => k,
             Err(e) => return Err((backend, e)),
@@ -455,6 +459,9 @@ impl BridgedNetEngine {
             tx_rings,
             rx_rings,
             backend,
+            mtu,
+            guest_mac,
+            host_loopback,
             max_frame_len,
             tx_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
             seg_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
@@ -478,6 +485,7 @@ impl BridgedNetEngine {
                 break;
             }
             if self.reset_flag.swap(false, Ordering::AcqRel) {
+                self.tx_rings.restore_header(self.mtu, self.guest_mac, self.host_loopback);
                 self.tx_rings.reset_all();
                 self.rx_rings.reset_all();
             }
@@ -572,7 +580,7 @@ impl BridgedNetEngine {
                     tx_batch.flush(backend);
                 }
                 // Snapshot directly from guest SHM into the TX batch slab and complete L3/L4
-                // checksums in place with zero extra frame copy.
+                // checksums in place — zero extra frame copy.
                 let dst = tx_batch.alloc_frame(len);
                 read_into(dst);
                 if needs_csum {

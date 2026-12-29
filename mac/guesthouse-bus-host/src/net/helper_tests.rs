@@ -43,6 +43,47 @@ const SUBPROC_SOCK_ENV: &str = "GH_KNET_HELPER_SUBPROC_SOCK";
 const JAILED_HELPER_SOCK_ENV: &str = "GH_KNET_JAILED_HELPER_SOCK";
 
 #[test]
+fn the_vmm_stops_and_restarts_the_helpers_clock_on_both_kinds_of_card() {
+    for bridge in [true, false] {
+        let dir = TempDir::new("clock");
+        let socket_path = dir.path().join("net.sock");
+        let net = NetConfig::default();
+        let helper = NetHelperServer::start(NetHelperConfig {
+            socket_path: socket_path.clone(),
+            net: net.clone(),
+            bridge_interface: None,
+        })
+        .unwrap();
+        let check = |pause: &dyn Fn(bool)| {
+            for held in [true, true, false] {
+                pause(held);
+                wait_until("helper clock did not follow the guest", Duration::from_secs(2), || {
+                    helper.clock_stopped() == held
+                });
+            }
+        };
+        if bridge {
+            let card =
+                NetHelperFrameBridge::connect_unwatched(dir.path(), &socket_path, net.mac, net.mtu, false)
+                    .unwrap();
+            check(&|held| card.hold_guest(held));
+        } else {
+            let service = NetService::start_with_helper(
+                dir.path(),
+                &net,
+                &socket_path,
+                Arc::new(HostCallbacks::default()),
+            )
+            .unwrap();
+            service.ping_helper().unwrap();
+            assert!(!helper.clock_stopped());
+            check(&|held| service.set_paused(held));
+            service.ping_helper().unwrap();
+        }
+    }
+}
+
+#[test]
 fn helper_e2e_dhcpv4_max_queues_ping_reset_and_clean_teardown() {
     let dir = TempDir::new("e2e_dhcp");
     let sock_path = dir.path().join("net-sup.sock");
