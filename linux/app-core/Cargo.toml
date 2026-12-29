@@ -130,7 +130,7 @@ sha2 = "0.11"
 # Safe calls for statvfs, flock, kill, access, getxattr, poll and a send that never waits, which keeps `unsafe` out of this crate.
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "process"] }
 # The helper's mDNS responder, which announces a shared machine as remoteman's viewers look for it.
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 # Reads Intel's driver installer, which keeps its files in a RAR5 archive inside an exe.
 rar-rs = "0.17"
 # The session bus, to ask whether this session's systemd is there and to place a task in its scope.
