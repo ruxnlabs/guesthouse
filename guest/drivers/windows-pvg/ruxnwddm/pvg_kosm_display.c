@@ -107,10 +107,15 @@ NTSTATUS kosm_surface_commit_escape(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx,
 	if (!NT_SUCCESS(st))
 		return st;
 	ruxnwddm_lock(&pvg->surfaces_lock);
-	surface->kosm_commit_ctx = ctx->index;
-	surface->kosm_commit_serial = ctx->open_serial;
-	surface->kosm_commit_queue = req->queue;
-	surface->kosm_commit_no = req->commit_no;
+	if (!(surface->kosm_commit_ctx == ctx->index &&
+	      surface->kosm_commit_serial == ctx->open_serial &&
+	      surface->kosm_commit_queue == req->queue &&
+	      req->commit_no <= surface->kosm_commit_no)) {
+		surface->kosm_commit_ctx = ctx->index;
+		surface->kosm_commit_serial = ctx->open_serial;
+		surface->kosm_commit_queue = req->queue;
+		surface->kosm_commit_no = req->commit_no;
+	}
 	ruxnwddm_unlock(&pvg->surfaces_lock);
 	pvg_surface_drop(pvg, surface);
 	return STATUS_SUCCESS;

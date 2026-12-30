@@ -160,11 +160,133 @@ static void test_multi_cl_d3d12_frame(void)
 	assert(app.gpu_holds == 0 && app.gpu_committed == 0);
 }
 
+struct show_cache {
+	uint64_t token;
+	uint32_t serial, epoch;
+	uint64_t commit;
+};
+
+struct kernel_surface_commit {
+	uint32_t ctx, serial, queue;
+	uint64_t commit_no;
+	uint32_t escape_calls;
+};
+
+static int sim_publish_tuple(struct surfsync_slot_abi *s, int is_write,
+			     uint32_t ctx, uint32_t queue, uint32_t serial,
+			     uint32_t epoch, uint64_t cno, uint32_t now_ms)
+{
+	uint32_t ectx = is_write ? s->write_ctx : s->read_ctx;
+	uint32_t equeue = is_write ? s->write_queue : s->read_queue;
+	uint32_t eserial = is_write ? s->write_serial : s->read_serial;
+	uint32_t eepoch = is_write ? s->write_epoch : s->read_epoch;
+	uint64_t ecno = is_write ? s->write_commit : s->read_commit;
+
+	if (ecno != 0 && eserial != 0 &&
+	    ectx == ctx && equeue == queue && eserial == serial && eepoch == epoch && cno <= ecno) {
+		s->last_ms = now_ms ? now_ms : 1u;
+		return 1;
+	}
+	if (is_write) {
+		s->write_ctx = ctx;
+		s->write_queue = queue;
+		s->write_serial = serial;
+		s->write_epoch = epoch;
+		s->write_commit = cno;
+	} else {
+		s->read_ctx = ctx;
+		s->read_queue = queue;
+		s->read_serial = serial;
+		s->read_epoch = epoch;
+		s->read_commit = cno;
+	}
+	s->last_ms = now_ms ? now_ms : 1u;
+	return 0;
+}
+
+static void sim_kernel_commit_escape(struct kernel_surface_commit *k, uint32_t ctx,
+				     uint32_t serial, uint32_t queue, uint64_t cno)
+{
+	k->escape_calls++;
+	if (!(k->ctx == ctx && k->serial == serial && k->queue == queue && cno <= k->commit_no)) {
+		k->ctx = ctx;
+		k->serial = serial;
+		k->queue = queue;
+		k->commit_no = cno;
+	}
+}
+
+static int sim_mark_dedup(struct show_cache *c, struct kernel_surface_commit *k,
+			  uint64_t token, uint32_t ctx, uint32_t serial, uint32_t epoch,
+			  uint64_t cno, int slot_unchanged)
+{
+	if (slot_unchanged &&
+	    c->token == token && c->serial == serial && c->epoch == epoch && cno <= c->commit)
+		return 0;
+	sim_kernel_commit_escape(k, ctx, serial, 0, cno);
+	if (c->token != token || c->serial != serial || c->epoch != epoch || cno > c->commit) {
+		c->token = token;
+		c->serial = serial;
+		c->epoch = epoch;
+		c->commit = cno;
+	}
+	return 1;
+}
+
+static void test_cross_process_writer_switch_and_liveness(void)
+{
+	struct surfsync_slot_abi s;
+	struct show_cache cache_a = {0}, cache_b = {0};
+	struct kernel_surface_commit kern = {0};
+	const uint64_t tok = 0x12345678ull;
+	int unchanged;
+
+	memset(&s, 0, sizeof(s));
+	s.token = (int64_t)tok;
+
+	// Process A publishes commit 100 at t=1000.
+	unchanged = sim_publish_tuple(&s, 1, 1, 0, 10, 1, 100, 1000);
+	assert(!unchanged && s.last_ms == 1000);
+	assert(sim_mark_dedup(&cache_a, &kern, tok, 1, 10, 1, 100, unchanged) == 1);
+	assert(kern.ctx == 1 && kern.serial == 10 && kern.commit_no == 100 && kern.escape_calls == 1);
+
+	// Same process re-publishes commit 100 at t=2500: slot_unchanged=1, last_ms refreshed,
+	// and kernel escape is deduplicated.
+	unchanged = sim_publish_tuple(&s, 1, 1, 0, 10, 1, 100, 2500);
+	assert(unchanged && s.last_ms == 2500);
+	assert(sim_mark_dedup(&cache_a, &kern, tok, 1, 10, 1, 100, unchanged) == 0);
+	assert(kern.escape_calls == 1);
+
+	// Process B takes over the surface with a smaller commit_no (5) at t=2600.
+	unchanged = sim_publish_tuple(&s, 1, 2, 0, 20, 1, 5, 2600);
+	assert(!unchanged && s.last_ms == 2600);
+	assert(sim_mark_dedup(&cache_b, &kern, tok, 2, 20, 1, 5, unchanged) == 1);
+	assert(kern.ctx == 2 && kern.serial == 20 && kern.commit_no == 5 && kern.escape_calls == 2);
+
+	// Process A re-publishes commit 100 (same as its local cache_a) at t=2700:
+	// because Process B overwrote the shared slot, slot_unchanged must be 0 and
+	// Process A must NOT skip updating the kernel's writer tuple back to A!
+	unchanged = sim_publish_tuple(&s, 1, 1, 0, 10, 1, 100, 2700);
+	assert(!unchanged && s.last_ms == 2700);
+	assert(sim_mark_dedup(&cache_a, &kern, tok, 1, 10, 1, 100, unchanged) == 1);
+	assert(kern.ctx == 1 && kern.serial == 10 && kern.commit_no == 100 && kern.escape_calls == 3);
+
+	// Out-of-order same-process kernel escape with commit_no <= 100 must NOT regress.
+	sim_kernel_commit_escape(&kern, 1, 10, 0, 99);
+	assert(kern.ctx == 1 && kern.serial == 10 && kern.commit_no == 100);
+	sim_kernel_commit_escape(&kern, 1, 10, 0, 100);
+	assert(kern.ctx == 1 && kern.serial == 10 && kern.commit_no == 100);
+	// Higher same-process commit_no advances cleanly.
+	sim_kernel_commit_escape(&kern, 1, 10, 0, 101);
+	assert(kern.ctx == 1 && kern.serial == 10 && kern.commit_no == 101);
+}
+
 int main(void)
 {
 	test_pipelined_frames();
 	test_noop_frame_cleanup();
 	test_multi_cl_d3d12_frame();
+	test_cross_process_writer_switch_and_liveness();
 	printf("surfsync_commit_test: PASS\n");
 	return 0;
 }

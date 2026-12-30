@@ -43,26 +43,56 @@ void umd12_cl_note_transition(UMD12_COMMAND_LIST *cl, const UMD12_RESOURCE *r,
 		umd12_cl_note_release(cl, r->surface_token);
 }
 
+static void surf_rtv_publish_locked(UMD12_DEVICE *dev)
+{
+	LONG i, n = dev->surf_rtv_count;
+	uintptr_t min_ptr = 0, max_ptr = 0;
+
+	if (n > 0) {
+		min_ptr = max_ptr = (uintptr_t)dev->surf_rtvs[0].cpu_ptr;
+		for (i = 1; i < n; i++) {
+			uintptr_t p = (uintptr_t)dev->surf_rtvs[i].cpu_ptr;
+
+			if (p < min_ptr)
+				min_ptr = p;
+			if (p > max_ptr)
+				max_ptr = p;
+		}
+	}
+	umd12_surf_rtv_bounds_publish(&dev->surf_rtv_bounds, (uint32_t)n, min_ptr, max_ptr, dev->rtv_inc);
+}
+
 void umd12_surf_rtv_set(UMD12_DEVICE *dev, SIZE_T cpu_ptr, ULONG64 token)
 {
 	LONG i, n;
+	BOOL inc_changed = FALSE;
 
 	if (!dev || !cpu_ptr)
 		return;
-	if (!token && !dev->surf_rtv_count)
-		return;
+	if (!token) {
+		struct umd12_surf_rtv_snap snap;
+
+		umd12_surf_rtv_bounds_read(&dev->surf_rtv_bounds, &snap);
+		if (!umd12_surf_rtv_may_hit(&snap, (uintptr_t)cpu_ptr))
+			return;
+	}
 	AcquireSRWLockExclusive(&dev->surf_rtv_lock);
-	if (!dev->rtv_inc && dev->inner)
+	if (!dev->rtv_inc && dev->inner) {
 		dev->rtv_inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev->inner,
 									     D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		inc_changed = dev->rtv_inc != 0;
+	}
 	n = dev->surf_rtv_count;
 	for (i = 0; i < n; i++) {
 		if (dev->surf_rtvs[i].cpu_ptr == cpu_ptr) {
 			if (token) {
 				dev->surf_rtvs[i].token = token;
+				if (inc_changed)
+					surf_rtv_publish_locked(dev);
 			} else {
 				dev->surf_rtvs[i] = dev->surf_rtvs[--n];
 				dev->surf_rtv_count = n;
+				surf_rtv_publish_locked(dev);
 			}
 			ReleaseSRWLockExclusive(&dev->surf_rtv_lock);
 			return;
@@ -72,45 +102,76 @@ void umd12_surf_rtv_set(UMD12_DEVICE *dev, SIZE_T cpu_ptr, ULONG64 token)
 		dev->surf_rtvs[n].cpu_ptr = cpu_ptr;
 		dev->surf_rtvs[n].token = token;
 		dev->surf_rtv_count = n + 1;
+		surf_rtv_publish_locked(dev);
+	} else if (inc_changed) {
+		surf_rtv_publish_locked(dev);
 	}
 	ReleaseSRWLockExclusive(&dev->surf_rtv_lock);
 }
 
 void umd12_surf_rtv_copy_simple(UMD12_DEVICE *dev, SIZE_T dst, SIZE_T src, UINT count)
 {
-	UINT i;
-	UINT inc;
+	struct umd12_surf_rtv_snap snap;
+	struct umd12_surf_rtv matched[UMD12_SURF_RTV_MAX];
+	uintptr_t src_last;
+	int overflow = 0;
+	UINT i, inc, m = 0;
+	LONG j;
 
-	if (!dev || !count || !dev->surf_rtv_count)
+	if (!dev || !count)
 		return;
-	inc = dev->rtv_inc;
-	if (!inc)
+	umd12_surf_rtv_bounds_read(&dev->surf_rtv_bounds, &snap);
+	inc = snap.rtv_inc;
+	if (!inc || !umd12_surf_rtv_range_may_hit(&snap, (uintptr_t)src, count, inc, &src_last, &overflow))
 		return;
-	for (i = 0; i < count; i++) {
-		SIZE_T s = src + (SIZE_T)i * inc;
-		ULONG64 tok = 0;
-		LONG j;
+	if (overflow) {
+		for (i = 0; i < count; i++) {
+			SIZE_T s = src + (SIZE_T)i * inc;
+			ULONG64 tok = 0;
 
-		AcquireSRWLockShared(&dev->surf_rtv_lock);
-		for (j = 0; j < dev->surf_rtv_count; j++) {
-			if (dev->surf_rtvs[j].cpu_ptr == s) {
-				tok = dev->surf_rtvs[j].token;
-				break;
+			AcquireSRWLockShared(&dev->surf_rtv_lock);
+			for (j = 0; j < dev->surf_rtv_count; j++) {
+				if (dev->surf_rtvs[j].cpu_ptr == s) {
+					tok = dev->surf_rtvs[j].token;
+					break;
+				}
+			}
+			ReleaseSRWLockShared(&dev->surf_rtv_lock);
+			if (tok)
+				umd12_surf_rtv_set(dev, dst + (SIZE_T)i * inc, tok);
+		}
+		return;
+	}
+	AcquireSRWLockShared(&dev->surf_rtv_lock);
+	for (j = 0; j < dev->surf_rtv_count && m < UMD12_SURF_RTV_MAX; j++) {
+		SIZE_T p = dev->surf_rtvs[j].cpu_ptr;
+
+		if (p >= src && p <= (SIZE_T)src_last) {
+			SIZE_T off = p - src;
+
+			if (off % inc == 0) {
+				matched[m].cpu_ptr = dst + off;
+				matched[m].token = dev->surf_rtvs[j].token;
+				m++;
 			}
 		}
-		ReleaseSRWLockShared(&dev->surf_rtv_lock);
-		if (tok)
-			umd12_surf_rtv_set(dev, dst + (SIZE_T)i * inc, tok);
 	}
+	ReleaseSRWLockShared(&dev->surf_rtv_lock);
+	for (i = 0; i < m; i++)
+		umd12_surf_rtv_set(dev, matched[i].cpu_ptr, matched[i].token);
 }
 
 void umd12_cl_note_rtv(UMD12_COMMAND_LIST *cl, SIZE_T cpu_ptr)
 {
 	UMD12_DEVICE *dev;
+	struct umd12_surf_rtv_snap snap;
 	ULONG64 tok = 0;
 	LONG i;
 
-	if (!cl || !cpu_ptr || !(dev = cl->dev) || !dev->surf_rtv_count)
+	if (!cl || !cpu_ptr || !(dev = cl->dev))
+		return;
+	umd12_surf_rtv_bounds_read(&dev->surf_rtv_bounds, &snap);
+	if (!umd12_surf_rtv_may_hit(&snap, (uintptr_t)cpu_ptr))
 		return;
 	AcquireSRWLockShared(&dev->surf_rtv_lock);
 	for (i = 0; i < dev->surf_rtv_count; i++) {
@@ -127,18 +188,64 @@ void umd12_cl_note_rtv(UMD12_COMMAND_LIST *cl, SIZE_T cpu_ptr)
 void umd12_cl_note_rtvs(UMD12_COMMAND_LIST *cl, UINT count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *rtvs,
 			BOOL single_handle)
 {
+	UMD12_DEVICE *dev;
+	struct umd12_surf_rtv_snap snap;
 	UINT i;
+	LONG j;
 
-	if (!cl || !count || !rtvs || !cl->dev || !cl->dev->surf_rtv_count)
+	if (!cl || !count || !rtvs || !(dev = cl->dev))
+		return;
+	umd12_surf_rtv_bounds_read(&dev->surf_rtv_bounds, &snap);
+	if (!snap.count)
 		return;
 	if (single_handle) {
-		UINT inc = cl->dev->rtv_inc;
+		SIZE_T first = (SIZE_T)rtvs[0].ptr;
+		uintptr_t last;
+		int overflow = 0;
+		UINT inc = snap.rtv_inc;
 
-		for (i = 0; i < count; i++)
-			umd12_cl_note_rtv(cl, (SIZE_T)rtvs[0].ptr + (SIZE_T)i * inc);
+		if (!first ||
+		    !umd12_surf_rtv_range_may_hit(&snap, (uintptr_t)first, count, inc, &last, &overflow))
+			return;
+		if (overflow) {
+			for (i = 0; i < count; i++)
+				umd12_cl_note_rtv(cl, first + (SIZE_T)i * inc);
+			return;
+		}
+		AcquireSRWLockShared(&dev->surf_rtv_lock);
+		for (j = 0; j < dev->surf_rtv_count; j++) {
+			SIZE_T p = dev->surf_rtvs[j].cpu_ptr;
+
+			if (p >= first && p <= (SIZE_T)last &&
+			    (count == 1 || (inc ? ((p - first) % inc == 0) : (p == first))))
+				umd12_cl_note_write(cl, dev->surf_rtvs[j].token);
+		}
+		ReleaseSRWLockShared(&dev->surf_rtv_lock);
 	} else {
-		for (i = 0; i < count; i++)
-			umd12_cl_note_rtv(cl, (SIZE_T)rtvs[i].ptr);
+		BOOL any = FALSE;
+
+		for (i = 0; i < count; i++) {
+			if (umd12_surf_rtv_may_hit(&snap, (uintptr_t)rtvs[i].ptr)) {
+				any = TRUE;
+				break;
+			}
+		}
+		if (!any)
+			return;
+		AcquireSRWLockShared(&dev->surf_rtv_lock);
+		for (i = 0; i < count; i++) {
+			SIZE_T p = (SIZE_T)rtvs[i].ptr;
+
+			if (!p)
+				continue;
+			for (j = 0; j < dev->surf_rtv_count; j++) {
+				if (dev->surf_rtvs[j].cpu_ptr == p) {
+					umd12_cl_note_write(cl, dev->surf_rtvs[j].token);
+					break;
+				}
+			}
+		}
+		ReleaseSRWLockShared(&dev->surf_rtv_lock);
 	}
 }
 
@@ -214,6 +321,7 @@ BOOL umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 		return TRUE;
 	if (umd12_stats_on)
 		QueryPerformanceCounter(&start);
+	InterlockedExchange(&q->unmarked_wait, 0);
 	v = ++q->internal_value;
 	done = SUCCEEDED(ID3D12CommandQueue_Signal(q->inner, q->internal_fence, v)) &&
 	       umd12_async_wait(q, v, q->internal_event);
@@ -291,7 +399,7 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 			break;
 		}
 	}
-	if (!presents)
+	if (!presents && __atomic_load_n(&q->frame_cap.owed, __ATOMIC_ACQUIRE))
 		umd_frame_cap_turn(&q->frame_cap);
 	for (i = 0; i < count; i++) {
 		UMD12_COMMAND_LIST *cl = lists[i].pDrvPrivate;
@@ -347,35 +455,171 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 	umd12_tell_removed(q->dev);
 }
 
+static ID3D12Fence *fence_ensure_inner(UMD12_COMMAND_QUEUE *q, UMD12_FENCE *f)
+{
+	UMD12_DEVICE *dev;
+	ID3D12Fence *inner;
+
+	if (!f)
+		return NULL;
+	inner = __atomic_load_n(&f->inner, __ATOMIC_ACQUIRE);
+	if (inner)
+		return inner;
+	dev = f->dev ? f->dev : (q ? q->dev : NULL);
+	if (!dev || !dev->inner)
+		return NULL;
+	umd12_lock(dev);
+	inner = __atomic_load_n(&f->inner, __ATOMIC_RELAXED);
+	if (!inner) {
+		ID3D12Fence *made = NULL;
+
+		if (SUCCEEDED(ID3D12Device_CreateFence(dev->inner, 0, D3D12_FENCE_FLAG_NONE,
+						       &IID_ID3D12Fence, (void **)&made)) && made) {
+			__atomic_store_n(&f->inner, made, __ATOMIC_RELEASE);
+			inner = made;
+		}
+	}
+	umd12_unlock(dev);
+	return inner;
+}
+
+static BOOL fence_cpu_wait(ID3D12Fence *inner, UINT64 value)
+{
+	HANDLE ev;
+	ULONGLONG start;
+	HRESULT hr;
+
+	if (ID3D12Fence_GetCompletedValue(inner) >= value)
+		return TRUE;
+	ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!ev)
+		return ID3D12Fence_GetCompletedValue(inner) >= value;
+	hr = ID3D12Fence_SetEventOnCompletion(inner, value, ev);
+	if (SUCCEEDED(hr)) {
+		start = GetTickCount64();
+		while (ID3D12Fence_GetCompletedValue(inner) < value) {
+			ULONGLONG elapsed = GetTickCount64() - start;
+
+			if (elapsed >= 5000u)
+				break;
+			if (WaitForSingleObject(ev, (DWORD)(5000u - elapsed)) != WAIT_OBJECT_0)
+				break;
+		}
+	}
+	CloseHandle(ev);
+	return SUCCEEDED(hr) && ID3D12Fence_GetCompletedValue(inner) >= value;
+}
+
+// The D3D12 runtime serializes command-queue DDI calls per queue, so q->inner,
+// q->internal_value, and q->unmarked_wait do not race on a single queue.
+// Different queues may signal or wait on the same UMD12_FENCE concurrently:
+// f->inner uses acquire/release publication and f->inner_lock guards the
+// GPU-signalled value ring and min/max bounds.
 static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
 {
 	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
+	UMD12_FENCE *f = op ? op->Fence.pDrvPrivate : NULL;
+	BOOL same_dev = (q && f && (!f->dev || f->dev == q->dev));
+	ID3D12Fence *inner = NULL;
+	BOOL inner_ok = FALSE;
+	enum umd12_fence_signal_action act;
 
 	umd12_count(UMD12_ST_SIGNALS, 1);
-	umd12_queue_drain(q);
-	umd12_tell_removed(q->dev);
-	if (op) {
-		UMD12_FENCE *f = op->Fence.pDrvPrivate;
-
-		if (f)
-			f->last_value = op->Value;
+	if (op)
 		op->PhysicalAdapterMask = 1;
+	if (q && q->inner && q->async && op && same_dev) {
+		inner = fence_ensure_inner(q, f);
+		if (inner && SUCCEEDED(ID3D12CommandQueue_Signal(q->inner, inner, op->Value))) {
+			AcquireSRWLockExclusive(&f->inner_lock);
+			umd12_fence_ring_record(f->inner_values, &f->inner_value_head,
+						&f->inner_value_count, &f->inner_min_signalled,
+						&f->inner_evicted_max, &f->inner_signalled,
+						op->Value);
+			f->last_value = op->Value;
+			ReleaseSRWLockExclusive(&f->inner_lock);
+			inner_ok = TRUE;
+		}
+	}
+	act = umd12_fence_choose_signal(q && q->async != NULL, inner_ok,
+					q && InterlockedCompareExchange(&q->unmarked_wait, 0, 0) != 0);
+	if (act == UMD12_FSIG_ASYNC_DONE) {
+		if (q)
+			umd12_tell_removed(q->dev);
+		return;
+	}
+	if (act == UMD12_FSIG_ASYNC_MARK && umd12_async_mark(q)) {
+		umd12_tell_removed(q->dev);
+		return;
+	}
+	umd12_queue_drain(q);
+	if (q)
+		umd12_tell_removed(q->dev);
+	if (f && op) {
+		AcquireSRWLockExclusive(&f->inner_lock);
+		f->last_value = op->Value;
+		ReleaseSRWLockExclusive(&f->inner_lock);
 	}
 }
 
-// Nothing to wait for: all queues of a process share one Metal queue, which
-// runs their work in the order of the calls. That meets every wait whose
-// signal was handed over first. A wait for a signal still to come is NOT held:
-// the runtime keeps it in the queue's kernel context, which the work here does
-// not pass through, so work behind it runs too early.
-// Whoever holds it back here: DXMT's queue then may no longer wait for the GPU
-// in ExecuteCommandLists, as it does for ray tracing (d3d12_command_queue_rays.inc).
 static void APIENTRY q_wait_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
 {
-	UNREFERENCED_PARAMETER(hq);
+	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
+	UMD12_FENCE *f = op ? op->Fence.pDrvPrivate : NULL;
+	BOOL same_dev;
+	ID3D12Fence *inner = NULL;
+	BOOL gpu_signalled = FALSE;
+	uint64_t completed = 0;
+	enum umd12_fence_wait_action act;
+
 	umd12_count(UMD12_ST_WAITS, 1);
-	if (op)
-		op->PhysicalAdapterMask = 1;
+	if (!op)
+		return;
+	op->PhysicalAdapterMask = 1;
+	if (!q || !q->inner)
+		return;
+	same_dev = (!f || !f->dev || f->dev == q->dev);
+	if (same_dev && f) {
+		inner = __atomic_load_n(&f->inner, __ATOMIC_ACQUIRE);
+		if (inner && op->Value) {
+			uint64_t values[UMD12_FENCE_RING_SIZE];
+			uint32_t count, n;
+			uint64_t min_sig, evicted_max, max_sig;
+
+			AcquireSRWLockShared(&f->inner_lock);
+			count = f->inner_value_count;
+			min_sig = f->inner_min_signalled;
+			evicted_max = f->inner_evicted_max;
+			max_sig = umd12_fence_load_u64(&f->inner_signalled);
+			n = count < UMD12_FENCE_RING_SIZE ? count : UMD12_FENCE_RING_SIZE;
+			if (n)
+				umd_copy(values, f->inner_values, (SIZE_T)n * sizeof(values[0]));
+			ReleaseSRWLockShared(&f->inner_lock);
+			if (count)
+				gpu_signalled = umd12_fence_value_gpu_signalled(values, count,
+										min_sig, evicted_max,
+										max_sig,
+										op->Value) != 0;
+		}
+	}
+	if (same_dev && inner && op->Value && gpu_signalled)
+		completed = ID3D12Fence_GetCompletedValue(inner);
+	act = umd12_fence_choose_wait(q->async != NULL, same_dev, inner != NULL,
+				      op->Value, gpu_signalled, completed);
+	if (act == UMD12_FWAIT_NOOP) {
+		umd12_tell_removed(q->dev);
+		return;
+	}
+	if (act == UMD12_FWAIT_GPU && SUCCEEDED(ID3D12CommandQueue_Wait(q->inner, inner, op->Value))) {
+		InterlockedExchange(&q->unmarked_wait, 1);
+		umd12_tell_removed(q->dev);
+		return;
+	}
+	if (act == UMD12_FWAIT_CPU_WAIT && fence_cpu_wait(inner, op->Value)) {
+		umd12_tell_removed(q->dev);
+		return;
+	}
+	umd12_queue_drain(q);
+	umd12_tell_removed(q->dev);
 }
 
 void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f)

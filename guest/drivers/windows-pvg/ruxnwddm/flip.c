@@ -108,7 +108,7 @@ static void vsync_tick(RUXNWDDM_ADAPTER *a)
 		return;
 	// A new surface to show, or a new frame in the one shown.
 	if (shown != a->flip.swapped || (ULONG64)a->flip.flips != a->flip.flips_seen)
-		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+		KeSetEvent(&a->flip.copy_wake, IO_VIDEO_INCREMENT, FALSE);
 }
 
 // The interrupt-time tick can be longer than a frame. Use the same
@@ -160,7 +160,11 @@ static void vsync_arm(RUXNWDDM_ADAPTER *a, BOOLEAN resume)
 		wait = catch_up;
 	a->flip.vsync_armed = TRUE;
 	if (a->flip.high_res_timer) {
-		ExSetTimer(a->flip.high_res_timer, -wait, 0, NULL);
+		EXT_SET_PARAMETERS params;
+
+		ExInitializeSetTimerParameters(&params);
+		params.NoWakeTolerance = 0;
+		ExSetTimer(a->flip.high_res_timer, -wait, 0, &params);
 	} else {
 		LARGE_INTEGER due;
 		LONGLONG tick = KeQueryTimeIncrement();
@@ -214,7 +218,7 @@ void ruxnwddm_flip_arm_resize(RUXNWDDM_ADAPTER *a)
 	if (!a->flip.running || a->flip.stopping || !a->flip.powered)
 		return;
 	InterlockedExchange64(&a->flip.resize_deadline, KeQueryInterruptTime() + RESIZE_HANDOVER_MS * TICKS_PER_MS);
-	KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	KeSetEvent(&a->flip.copy_wake, IO_VIDEO_INCREMENT, FALSE);
 }
 
 static void vsync_expired(RUXNWDDM_ADAPTER *a)
@@ -444,6 +448,10 @@ static void copy_thread(PVOID context)
 	RUXNWDDM_ADAPTER *a = context;
 	struct late_show late = {0};
 
+	// Priority 15: top dynamic priority, outranking normal threads without
+	// entering the real-time range (keeping IO_VIDEO_INCREMENT meaningful and
+	// avoiding starving normal threads during standard-primary snapshots).
+	KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 1);
 	while (!a->flip.stopping) {
 		RUXNWDDM_ALLOCATION *al;
 		ULONG64 flips;
@@ -473,9 +481,15 @@ static void copy_thread(PVOID context)
 			}
 			late.seq = 0;
 		} else {
-			if (deadline)
-				wait.QuadPart = min(0LL, (LONG64)KeQueryInterruptTime() - deadline);
-			KeWaitForSingleObject(&a->flip.copy_wake, Executive, KernelMode, FALSE, deadline ? &wait : NULL);
+			BOOLEAN flip_pending = a->flip.shown && !a->flip.failures && a->flip.powered &&
+				(ULONG64)InterlockedCompareExchange64(&a->flip.flips, 0, 0) != a->flip.flips_seen;
+
+			if (!flip_pending) {
+				if (deadline)
+					wait.QuadPart = min(0LL, (LONG64)KeQueryInterruptTime() - deadline);
+				KeWaitForSingleObject(&a->flip.copy_wake, Executive, KernelMode, FALSE,
+						      deadline ? &wait : NULL);
+			}
 		}
 		if (a->flip.stopping)
 			break;
@@ -645,7 +659,7 @@ static NTSTATUS set_primary(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADD
 	InterlockedIncrement64(&a->flip.flips);
 	if (al) {
 		if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+			KeSetEvent(&a->flip.copy_wake, IO_VIDEO_INCREMENT, FALSE);
 		} else {
 			InterlockedExchange(&a->flip.immediate_pending, 1);
 			a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);

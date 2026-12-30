@@ -206,32 +206,7 @@ static HRESULT APIENTRY retrieve_shader_comment12(D3D12DDI_HDEVICE h, D3D12DDI_H
 }
 
 // --- Fences ---
-
-static SIZE_T APIENTRY calc_fence_size12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_FENCE *args)
-{
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(args);
-	return sizeof(UMD12_FENCE);
-}
-
-static HRESULT APIENTRY create_fence12(D3D12DDI_HDEVICE h, D3D12DDI_HFENCE hf,
-				       const D3D12DDIARG_CREATE_FENCE *args)
-{
-	UMD12_FENCE *f = hf.pDrvPrivate;
-
-	UNREFERENCED_PARAMETER(h);
-	if (!f || !args || !args->FenceCount || !args->Fences)
-		return umd12_ret("CreateFence", E_INVALIDARG);
-	umd_zero(f, sizeof(*f));
-	f->ddi = args->Fences[0];
-	return S_OK;
-}
-
-static void APIENTRY destroy_fence12(D3D12DDI_HDEVICE h, D3D12DDI_HFENCE hf)
-{
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(hf);
-}
+#include "umd12_device_fences.inc"
 
 // --- Command Queues ---
 
