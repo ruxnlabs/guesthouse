@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UP_BEFORE_START: &str = "The time was up. Nothing was started.";
 
@@ -79,6 +79,7 @@ pub(crate) struct Try<'a> {
     mode: WireMode,
     time: Time,
     clock: Option<Clock>,
+    drop_lens: bool,
 }
 
 impl<'a> Try<'a> {
@@ -97,11 +98,15 @@ impl<'a> Try<'a> {
         };
         let clock = left.map(|left| Clock::start(left, cancel.clone())).transpose();
         let clock = clock.map_err(|error| ExecResult::failed(ExecError::StartFailed, error.to_string()))?;
-        Ok(Self { command, mode, time, clock })
+        Ok(Self { command, mode, time, clock, drop_lens: false })
     }
 
     pub(crate) fn set_mode(&mut self, mode: WireMode) {
         self.mode = mode;
+    }
+
+    pub(crate) fn clear_lens(&mut self) {
+        self.drop_lens = true;
     }
 
     /// The payload of the OPEN, which is to go out now, and the time in it.
@@ -114,7 +119,19 @@ impl<'a> Try<'a> {
         if timeout_ms == Some(0) {
             return Err(up_before_start());
         }
-        let open = OpenKind::Exec(ExecOpen { timeout_ms, ..self.command.clone() });
+        let mut command = ExecOpen { timeout_ms, ..self.command.clone() };
+        if self.drop_lens {
+            command.lens = None;
+        } else if let Some(lens) = command.lens.as_mut()
+            && lens.host_t0_ns.is_none()
+        {
+            lens.host_t0_ns = Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
+            );
+        }
+        let open = OpenKind::Exec(command);
         let open = encode_open_for_mode(self.mode, &open)
             .map_err(|error| ExecResult::failed(ExecError::StartFailed, error.to_string()))?;
         Ok((open, timeout_ms.map(Duration::from_millis)))

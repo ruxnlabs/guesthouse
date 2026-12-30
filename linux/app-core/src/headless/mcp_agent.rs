@@ -19,13 +19,16 @@ use crate::guest_exec::copy_mcp::{
     CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_get_dir_anchored_limited, run_cp_put_dir_opened,
     run_cp_put_opened,
 };
-use crate::guest_exec::{CpOptions, ExecOptions, GuestConnector, Output, StdinSource, run_exec_with_stdin};
+use crate::guest_exec::{
+    CpOptions, ExecOptions, GuestConnector, Output, StdinSource, mark_guest_events, run_exec_with_stdin,
+};
 use crate::machine::{Machine, McpFolder};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_basics::json_text::compact;
 use guesthouse_basics::text::shown;
 use guesthouse_guest_exec::result::MCP_STREAM_LIMIT;
-use guesthouse_guest_exec::{CpResult, ExecError, ExecOpen, ExecResult};
+use guesthouse_guest_exec::{CpResult, ExecError, ExecOpen, ExecResult, LensMode, LensOpen};
+use guesthouse_lens_capture::validate_pdb_paths;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -310,6 +313,24 @@ impl Fields {
         given.map(Some).ok_or_else(|| wrong(name, &format!("a whole number from 1 to {longest}")))
     }
 
+    fn lens_mode(&mut self) -> Result<Option<LensMode>, Refusal> {
+        let Some(raw) = self.text_if_any("lens")? else { return Ok(None) };
+        match raw.as_str() {
+            "auto" => Ok(Some(LensMode::Auto)),
+            "on" => Ok(Some(LensMode::On)),
+            "off" => Ok(Some(LensMode::Off)),
+            _ => Err(wrong("lens", "auto, on, or off")),
+        }
+    }
+
+    fn lens_pdb_paths(&mut self) -> Result<Vec<String>, Refusal> {
+        let raw = self.texts("lens_pdb_paths")?;
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        validate_pdb_paths(&raw).map_err(|error| Refusal::invalid(format!("lens_pdb_paths: {error}.")))
+    }
+
     /// Nothing may be left, so a field misspelt isn't taken for one left out.
     fn end(self) -> Result<(), Refusal> {
         if self.0.is_empty() {
@@ -329,6 +350,8 @@ struct ExecAsk {
     admin: bool,
     desktop: bool,
     stdin: Option<Vec<u8>>,
+    lens: Option<LensMode>,
+    lens_pdb_paths: Vec<String>,
     timeout_ms: u64,
     wait: Option<Duration>,
 }
@@ -346,6 +369,8 @@ impl fmt::Debug for ExecAsk {
             .field("admin", &self.admin)
             .field("desktop", &self.desktop)
             .field("stdin_bytes", &stdin_bytes)
+            .field("lens", &self.lens)
+            .field("lens_pdb_paths", &format_args!("<{} redacted>", self.lens_pdb_paths.len()))
             .field("timeout_ms", &self.timeout_ms)
             .field("wait", &self.wait)
             .finish()
@@ -354,6 +379,8 @@ impl fmt::Debug for ExecAsk {
 
 impl ExecAsk {
     fn of(mut fields: Fields) -> Result<Self, Refusal> {
+        let mut lens = fields.lens_mode()?;
+        let lens_pdb_paths = fields.lens_pdb_paths()?;
         let ask = Self {
             command: fields.text("command")?,
             args: fields.texts("args")?,
@@ -362,6 +389,16 @@ impl ExecAsk {
             admin: fields.flag("admin")?,
             desktop: fields.flag("desktop")?,
             stdin: fields.stdin_base64()?,
+            lens: {
+                if !lens_pdb_paths.is_empty() {
+                    if lens == Some(LensMode::Off) {
+                        return Err(Refusal::invalid("lens_pdb_paths cannot be used when lens is off."));
+                    }
+                    lens.get_or_insert(LensMode::Auto);
+                }
+                lens
+            },
+            lens_pdb_paths,
             timeout_ms: fields.timeout_ms(EXEC_TIMEOUT_MS)?,
             wait: fields.wait()?,
         };
@@ -376,12 +413,28 @@ impl ExecAsk {
 
     /// Without `admin` the command must not have admin rights either way, as where Windows doesn't split them.
     fn into_open_and_stdin(self) -> (ExecOpen, StdinSource) {
-        let Self { command, args, cwd, env, admin, desktop, stdin, timeout_ms, wait: _ } = self;
+        let Self {
+            command,
+            args,
+            cwd,
+            env,
+            admin,
+            desktop,
+            stdin,
+            lens,
+            lens_pdb_paths,
+            timeout_ms,
+            wait: _,
+        } = self;
         let (env, timeout_ms) = (env.into_iter().collect(), Some(timeout_ms));
         let has_stdin = stdin.is_some();
         let stdin_source = match stdin {
             Some(bytes) => StdinSource::Bytes(Arc::from(bytes)),
             None => StdinSource::None,
+        };
+        let lens = match lens {
+            None | Some(LensMode::Off) => None,
+            Some(mode) => Some(LensOpen { mode, pdb_paths: lens_pdb_paths, ..LensOpen::default() }),
         };
         let open = ExecOpen {
             command,
@@ -393,7 +446,7 @@ impl ExecAsk {
             desktop,
             stdin: has_stdin,
             timeout_ms,
-            lens: None,
+            lens,
         };
         (open, stdin_source)
     }
@@ -558,17 +611,19 @@ impl Work<'_> {
             wait: ask.wait,
             ..ExecOptions::default()
         };
+        let vm_name = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() };
         let allows = |now: &Machine| may_run(now, admin);
         let connector = self.each_try(machine, ask.wait, &allows);
         let kept = Output::Kept { limit: MCP_STREAM_LIMIT };
         let (open, stdin) = ask.into_open_and_stdin();
-        let result = run_exec_with_stdin(&connector, open, stdin, kept, &options);
+        let mut result = run_exec_with_stdin(&connector, open, stdin, kept, &options);
         if let Some(refusal) = connector.refused.take() {
             return Err(refusal);
         }
         if result.error() == Some(ExecError::PermissionDenied) {
             return Err(Refusal::denied(why_denied(&result)));
         }
+        mark_guest_events(&mut result, &vm_name);
         exec_answer(&result)
     }
 
@@ -721,7 +776,10 @@ fn answer_of(result: &impl Serialize, extras: &[&str]) -> Answer {
 }
 
 fn exec_answer(result: &ExecResult) -> Answer {
-    answer_of(result, &["message", "killed_children"])
+    answer_of(
+        result,
+        &["message", "killed_children", "clock_sync", "lens_digest", "lens_events", "lens_events_dropped"],
+    )
 }
 
 /// Why a command didn't run that would have had admin rights. It may be in the guest's own words.

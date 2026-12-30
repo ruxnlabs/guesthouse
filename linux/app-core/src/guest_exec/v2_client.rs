@@ -863,6 +863,7 @@ impl<'a> V2ExecClient<'a> {
                 result.duration_ms = said.duration_ms;
                 result.killed_children = said.killed_children;
                 result.truncated |= said.truncated;
+                result.take_lens_from(&mut said);
                 Some(result)
             }
             FrameType::Hello | FrameType::Open | FrameType::Data | FrameType::Cancel => {

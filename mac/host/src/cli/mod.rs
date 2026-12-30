@@ -42,8 +42,11 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              connect to a running machine over SSH (auto-forwards port 22)
   shell MACHINE [--user U] [--port P] [-- ARGS...]
                              open an interactive shell in a running machine over SSH
-  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K=V]... [--admin] [--stdin] [--json] -- CMD [ARGS...]
-                             run a command in a running guest over agent-v2.sock
+  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K=V]... [--admin] [--stdin]
+       [--lens [auto|on|off]] [--lens-pdb-path PATH]... [--json] -- CMD [ARGS...]
+                             run a command in a running guest over agent-v2.sock. --lens has a Windows
+                             guest say why the command crashed, hung or drew slowly, with names from
+                             the .pdb files that --lens-pdb-path names
   cp [-r|--recursive] SRC DST [--json]  copy a file or folder to or from a running guest (MACHINE:PATH <-> local)
   screen MACHINE             open or focus the screen viewer for a running machine
   app MACHINE PROGRAM [--start-menu] [--json]

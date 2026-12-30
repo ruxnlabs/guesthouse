@@ -3,13 +3,12 @@
 
 use crate::guest_exec::connect::{BackpressureEvent, GuestConnector, GuestStream, scan_backpressured_peer};
 use crate::guest_exec::live::{LiveWriter, NotWritten, Sink};
-use crate::guest_exec::promise::{BrokerFeatureError, exec_no_stdin_result, negotiate_feature};
+use crate::guest_exec::promise::{ExecNegotiation, negotiate_exec_features};
 use crate::guest_exec::stdin::{AsyncStdinReader, StdinPoll, StdinSource, StdinState};
-use guesthouse_guest_exec::v2::{
-    CLIENT_STREAM_ID, FEATURE_EXEC_STDIN, V2FrameDecoder, decode_exec_result_v2, encode_open_v2,
-};
+use guesthouse_guest_exec::v2::{CLIENT_STREAM_ID, V2FrameDecoder, decode_exec_result_v2, encode_open_v2};
 use guesthouse_guest_exec::{
-    CreditPayload, ExecError, ExecOpen, ExecResult, Frame, FrameType, MAX_PAYLOAD_LEN, OpenKind, encode_frame,
+    CreditPayload, ExecError, ExecOpen, ExecResult, Frame, FrameType, LensMode, LensOpen, MAX_PAYLOAD_LEN,
+    OpenKind, encode_frame,
 };
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
@@ -72,10 +71,12 @@ pub fn run_exec_with_stdin(
     let timeout = command.timeout_ms.map(Duration::from_millis);
     let mut command = command;
     command.stdin = stdin.is_enabled();
-    let open = match encode_open_v2(&OpenKind::Exec(command)) {
-        Ok(open) => open,
-        Err(error) => return ExecResult::failed(ExecError::StartFailed, error.to_string()),
-    };
+    if matches!(command.lens, Some(LensOpen { mode: LensMode::Off, .. })) {
+        command.lens = None;
+    }
+    if let Err(error) = encode_open_v2(&OpenKind::Exec(command.clone())) {
+        return ExecResult::failed(ExecError::StartFailed, error.to_string());
+    }
     let mut sink = match output {
         Output::Live { stdout, stderr } => match Sink::live(stdout, stderr, options.cancel.clone()) {
             Ok(sink) => sink,
@@ -87,7 +88,34 @@ pub fn run_exec_with_stdin(
         Ok(stream) => stream,
         Err(error) => return ExecResult::failed(error.error, error.message),
     };
-    let result = V2ExecClient::new(&mut *stream, &mut sink, options).run(&open, timeout, stdin);
+    if let Err(error) = stream.set_timeouts(options.timing.look, options.timing.look) {
+        let _ = stream.shutdown_both();
+        return ExecResult::failed(ExecError::AgentUnreachable, error.to_string());
+    }
+    let negotiated = negotiate_exec_features(&mut *stream, &mut command, &options.cancel, options.timing);
+    let result = match negotiated {
+        Ok(ExecNegotiation::Proceed) => match encode_open_v2(&OpenKind::Exec(command)) {
+            Ok(open) => V2ExecClient::new(&mut *stream, &mut sink, options).run(&open, timeout, stdin),
+            Err(error) => ExecResult::failed(ExecError::StartFailed, error.to_string()),
+        },
+        Ok(ExecNegotiation::OldBrokerDropLens) => {
+            let _ = stream.shutdown_both();
+            match connector.connect() {
+                Ok(mut fresh) => {
+                    let res = match encode_open_v2(&OpenKind::Exec(command)) {
+                        Ok(open) => {
+                            V2ExecClient::new(&mut *fresh, &mut sink, options).run(&open, timeout, stdin)
+                        }
+                        Err(error) => ExecResult::failed(ExecError::StartFailed, error.to_string()),
+                    };
+                    let _ = fresh.shutdown_both();
+                    res
+                }
+                Err(error) => ExecResult::failed(error.error, error.message),
+            }
+        }
+        Err(result) => result,
+    };
     let _ = stream.shutdown_both();
     match sink {
         Sink::Live(output) => {
@@ -280,24 +308,6 @@ impl<'a> V2ExecClient<'a> {
         let look = self.options.timing.look;
         self.stream.set_timeouts(look, look).map_err(|error| self.before_open_error(error))?;
         let use_stdin = stdin.is_enabled();
-        if use_stdin {
-            match negotiate_feature(
-                self.stream,
-                FEATURE_EXEC_STDIN,
-                &self.options.cancel,
-                self.options.timing,
-            ) {
-                Ok(_) => {}
-                Err(BrokerFeatureError::Cancelled) => return Err(exec_cancelled_before_start()),
-                Err(BrokerFeatureError::Unsupported | BrokerFeatureError::OldBroker) => {
-                    return Err(exec_no_stdin_result());
-                }
-                Err(BrokerFeatureError::BrokerResult(result)) => return Err(result),
-                Err(BrokerFeatureError::Unreachable(msg)) => {
-                    return Err(ExecResult::failed(ExecError::AgentUnreachable, msg));
-                }
-            }
-        }
         self.send_open(open)?;
         if use_stdin {
             if self.cancelled() {
@@ -866,6 +876,7 @@ impl<'a> V2ExecClient<'a> {
                 result.duration_ms = said.duration_ms;
                 result.killed_children = said.killed_children;
                 result.truncated |= said.truncated;
+                result.take_lens_from(&mut said);
                 Some(result)
             }
             FrameType::Hello | FrameType::Open | FrameType::Data | FrameType::Cancel => {

@@ -107,3 +107,19 @@ pub(crate) fn not_running_message(name: &str, state: crate::tasks::State) -> Str
         other => format!("{name} is {}.", other.name().to_lowercase()),
     }
 }
+
+/// Marks the Lens events of a command's result as those of the machine it ran in, as a guest can send any.
+pub(crate) fn mark_guest_events(result: &mut guesthouse_guest_exec::ExecResult, vm_name: &str) {
+    let Some(lens) = &mut result.lens else { return };
+    let primary_id = lens.lens_digest.as_mut().and_then(|digest| digest.primary_id.as_mut());
+    guesthouse_lens_l0::mark_guest_events(&mut lens.lens_events, primary_id, vm_name);
+}
+
+/// What Lens saw while a command ran, in one line for a terminal. It is the guest's word.
+pub(crate) fn lens_line(result: &guesthouse_guest_exec::ExecResult) -> Option<String> {
+    /// More than a digest of a guest that keeps to its limit has.
+    const LONGEST: usize = 600;
+    let digest = serde_json::to_value(result.lens.as_ref()?.lens_digest.as_ref()?).ok()?;
+    let line = guesthouse_lens_l0::digest_line(&digest)?;
+    Some(guesthouse_basics::text::shown_short(&line, LONGEST))
+}

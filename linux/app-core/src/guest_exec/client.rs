@@ -11,14 +11,17 @@ use crate::guest_exec::connect::{
     AGENT_BACK_WITHIN, GuestConnector, GuestPathStyle, GuestStream, Patience, WireMode, ask_until_there,
 };
 use crate::guest_exec::live::{LiveOutput, LiveWriter, NotWritten};
-use crate::guest_exec::promise::{NO_STDIN_SOCKET, Promises, ask_broker, knows_no_desktop, no_stdin_socket};
+use crate::guest_exec::promise::{
+    BrokerPromiseOutcome, NO_LENS_SOCKET, NO_STDIN_SOCKET, Promises, ask_broker, knows_no_desktop,
+    no_lens_socket, no_stdin_socket,
+};
 use crate::guest_exec::stdin::{StdinPump, StdinSource};
-use crate::guest_exec::v2_client::{encode_open_for_mode, run_exec_v2};
+use crate::guest_exec::v2_client::{NOT_TAKEN, encode_open_for_mode, run_exec_v2};
 use crate::random::random_bytes;
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::{
     BoundedStream, ClientEvent, ClientSession, CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResult,
-    FrameDecoder, FrameType, Hello, LostStream, OpenKind, ResultPayload, encode_frame,
+    FrameDecoder, FrameType, Hello, LensMode, LensOpen, LostStream, OpenKind, ResultPayload, encode_frame,
 };
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
@@ -106,6 +109,9 @@ pub fn run_exec_with_stdin(
         StdinSource::None => {}
         StdinSource::Bytes(_) | StdinSource::Fd(_) | StdinSource::Stream(_) => command.stdin = true,
     }
+    if matches!(command.lens, Some(LensOpen { mode: LensMode::Off, .. })) {
+        command.lens = None;
+    }
     let mut stdin_pump = StdinPump::new(stdin);
     // Every command has it there, whatever the agent knows of the field.
     command.desktop &= connector.path_style() != GuestPathStyle::Windows;
@@ -140,6 +146,8 @@ pub fn run_exec_with_stdin(
             connector.connect_unprivileged()
         } else if promises.stdin {
             connector.connect_v2(NO_STDIN_SOCKET)
+        } else if promises.lens_on {
+            connector.connect_v2(NO_LENS_SOCKET)
         } else {
             connector.connect()
         };
@@ -158,14 +166,63 @@ pub fn run_exec_with_stdin(
         let result = match wire_mode {
             WireMode::V1Direct if promises.desktop && !connector.knows_desktop() => knows_no_desktop(),
             WireMode::V1Direct if promises.stdin => no_stdin_socket(),
-            WireMode::V1Direct => Client::new(&mut *stream, &mut sink, options).run(&mut this_try),
+            WireMode::V1Direct if promises.lens_on => no_lens_socket(),
+            WireMode::V1Direct => {
+                if promises.lens_auto {
+                    this_try.clear_lens();
+                }
+                Client::new(&mut *stream, &mut sink, options).run(&mut this_try)
+            }
             WireMode::V2Broker => {
                 // The word of an agent before this one is worth nothing.
-                let promised =
-                    if promises.is_any() { ask_broker(&mut *stream, promises, options) } else { Ok(()) };
-                match promised.and_then(|()| this_try.open()) {
-                    Ok((open, timeout)) => {
-                        run_exec_v2(&mut *stream, &open, timeout, &mut stdin_pump, &mut sink, options)
+                let promised = if promises.is_any() {
+                    ask_broker(&mut *stream, promises, options)
+                } else {
+                    Ok(BrokerPromiseOutcome::Ready)
+                };
+                match promised {
+                    Ok(BrokerPromiseOutcome::Ready) => match this_try.open() {
+                        Ok((open, timeout)) => {
+                            run_exec_v2(&mut *stream, &open, timeout, &mut stdin_pump, &mut sink, options)
+                        }
+                        Err(result) => result,
+                    },
+                    Ok(BrokerPromiseOutcome::DropLens) => {
+                        this_try.clear_lens();
+                        match this_try.open() {
+                            Ok((open, timeout)) => {
+                                run_exec_v2(&mut *stream, &open, timeout, &mut stdin_pump, &mut sink, options)
+                            }
+                            Err(result) => result,
+                        }
+                    }
+                    Ok(BrokerPromiseOutcome::OldBrokerDropLens) => {
+                        let _ = stream.shutdown_both();
+                        this_try.clear_lens();
+                        match connector.connect() {
+                            // The broker ended meanwhile, and whoever answers in its place speaks another
+                            // protocol. Nothing was sent, so a later try can ask it.
+                            Ok(fresh) if connector.wire_mode() != WireMode::V2Broker => {
+                                let _ = fresh.shutdown_both();
+                                ExecResult::failed(ExecError::AgentUnreachable, NOT_TAKEN)
+                            }
+                            Ok(mut fresh) => {
+                                let res = match this_try.open() {
+                                    Ok((open, timeout)) => run_exec_v2(
+                                        &mut *fresh,
+                                        &open,
+                                        timeout,
+                                        &mut stdin_pump,
+                                        &mut sink,
+                                        options,
+                                    ),
+                                    Err(result) => result,
+                                };
+                                let _ = fresh.shutdown_both();
+                                res
+                            }
+                            Err(error) => ExecResult::failed(error.error, error.message),
+                        }
                     }
                     Err(result) => result,
                 }
@@ -181,6 +238,12 @@ pub fn run_exec_with_stdin(
         && result.message.as_deref() == Some(NO_STDIN_SOCKET)
     {
         result = no_stdin_socket();
+    }
+    if promises.lens_on
+        && result.error() == Some(ExecError::AgentUnreachable)
+        && result.message.as_deref() == Some(NO_LENS_SOCKET)
+    {
+        result = no_lens_socket();
     }
     // Its last try may have ended right before the clock.
     if result.error() == Some(ExecError::AgentUnreachable) && time.left().is_some_and(|left| left.is_zero()) {
@@ -525,8 +588,10 @@ impl<'a> Client<'a> {
                     return Some(said);
                 }
                 // Asked to end, however it did, which may have been just before.
+                let mut said = said;
                 let mut result = ExecResult::failed(ending.error, ending.message);
                 (result.duration_ms, result.killed_children) = (said.duration_ms, said.killed_children);
+                result.take_lens_from(&mut said);
                 Some(result)
             }
             ClientEvent::Result { result: ResultPayload::Cp(_), .. } => {

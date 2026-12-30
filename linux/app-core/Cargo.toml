@@ -98,6 +98,10 @@ guesthouse-remote-view-core.workspace = true
 guesthouse-report-core.workspace = true
 # How a command runs in a guest: the frames, a session's rules and what a result means.
 guesthouse-guest-exec.workspace = true
+# Portable Lens capture policy and correlation primitives (PDB path validation).
+guesthouse-lens-capture.workspace = true
+# Marks a guest's Lens events as the guest's, and says its digest in a line.
+guesthouse-lens-l0.workspace = true
 # The rules for a Windows guest's file names and the folders Defender may leave out.
 guesthouse-guest-names-core.workspace = true
 # Whether a running machine looks idle: the verdict, the reading of the guest's answer and the words.

@@ -106,13 +106,16 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   log MACHINE                where the log is, and the end of it
   command MACHINE            what would start it beside your own QEMU or libvirt, printed
   exec MACHINE [--timeout DUR] [--cwd DIR] [--env K|K=V]... [--admin|--desktop]
-       [--stdin] [--wait [DUR]] [--json] -- CMD [ARGS...]
+       [--stdin] [--lens [auto|on|off]] [--lens-pdb-path PATH]... [--wait [DUR]] [--json]
+       -- CMD [ARGS...]
                              run a command in a running guest without a shell, streaming its output
                              or returning one JSON object with --json. --stdin streams standard input
                              to the command (without it, the command gets immediate EOF). Pass --env K
                              to take the value from this environment (use this for secrets). --desktop
                              runs it as a program of the user's desktop, and --wait waits for the
-                             agent of a machine that is starting, for 2 minutes at most unless told
+                             agent of a machine that is starting, for 2 minutes at most unless told.
+                             --lens has a Windows guest say why the command crashed, hung or drew
+                             slowly, with names from the .pdb files that --lens-pdb-path names
   cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]
                              copy one file, or with -r a directory tree over agent.sock v2, to or
                              from a running guest (MACHINE:PATH on one side, a path on this PC on
