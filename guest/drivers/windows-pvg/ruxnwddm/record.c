@@ -18,6 +18,10 @@ static const WCHAR parameters_suffix[] = L"\\Parameters";
 static HANDLE display_key;
 static UNICODE_STRING mode_name = RTL_CONSTANT_STRING(L"ResizeMode");
 
+// Volatile per-boot state under Parameters\Runtime survives RemoveDevice ->
+// AddDevice and full driver unload/reload, and disappears on VM reboot.
+static HANDLE runtime_key;
+
 static void open_display_key(void)
 {
 	UNICODE_STRING display = RTL_CONSTANT_STRING(L"Display");
@@ -30,6 +34,24 @@ static void open_display_key(void)
 	InitializeObjectAttributes(&attrs, &display, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parent, NULL);
 	if (NT_SUCCESS(ZwCreateKey(&display_key, KEY_SET_VALUE, &attrs, 0, NULL, REG_OPTION_VOLATILE, NULL)))
 		ZwDeleteValueKey(display_key, &mode_name);
+	ZwClose(parent);
+}
+
+static void open_runtime_key(void)
+{
+	UNICODE_STRING runtime = RTL_CONSTANT_STRING(L"Runtime");
+	OBJECT_ATTRIBUTES attrs;
+	HANDLE parent;
+
+	if (runtime_key || !parameters.Buffer)
+		return;
+	InitializeObjectAttributes(&attrs, &parameters, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+	if (!NT_SUCCESS(ZwOpenKey(&parent, KEY_CREATE_SUB_KEY, &attrs)))
+		return;
+	InitializeObjectAttributes(&attrs, &runtime, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parent, NULL);
+	if (!NT_SUCCESS(ZwCreateKey(&runtime_key, KEY_QUERY_VALUE | KEY_SET_VALUE, &attrs, 0, NULL,
+				    REG_OPTION_VOLATILE, NULL)))
+		runtime_key = NULL;
 	ZwClose(parent);
 }
 
@@ -46,11 +68,16 @@ NTSTATUS ruxnwddm_record_init(PUNICODE_STRING registry_path)
 	RtlAppendUnicodeToString(&parameters, parameters_suffix);
 	RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, parameters.Buffer);
 	open_display_key();
+	open_runtime_key();
 	return STATUS_SUCCESS;
 }
 
 void ruxnwddm_record_free(void)
 {
+	if (runtime_key) {
+		ZwClose(runtime_key);
+		runtime_key = NULL;
+	}
 	if (display_key) {
 		ZwClose(display_key);
 		display_key = NULL;
@@ -105,6 +132,40 @@ ULONG ruxnwddm_record_read_default(PCWSTR name, ULONG fallback)
 ULONG ruxnwddm_record_read(PCWSTR name)
 {
 	return ruxnwddm_record_read_default(name, 0);
+}
+
+// Writes a per-boot volatile DWORD under Parameters\Runtime. PASSIVE_LEVEL only.
+void ruxnwddm_volatile_set(PCWSTR name, ULONG value)
+{
+	UNICODE_STRING value_name;
+
+	if (!runtime_key || !name || KeGetCurrentIrql() != PASSIVE_LEVEL)
+		return;
+	RtlInitUnicodeString(&value_name, name);
+	ZwSetValueKey(runtime_key, &value_name, 0, REG_DWORD, &value, sizeof(value));
+}
+
+// Reads a per-boot volatile DWORD under Parameters\Runtime; 0 if missing or on error.
+ULONG ruxnwddm_volatile_read(PCWSTR name)
+{
+	UNICODE_STRING value_name;
+	union {
+		KEY_VALUE_PARTIAL_INFORMATION info;
+		UCHAR raw[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+	} buf;
+	ULONG result_len = 0, value = 0;
+
+	if (!runtime_key || !name || KeGetCurrentIrql() != PASSIVE_LEVEL)
+		return 0;
+	RtlInitUnicodeString(&value_name, name);
+	if (!NT_SUCCESS(ZwQueryValueKey(runtime_key, &value_name, KeyValuePartialInformation,
+					&buf, sizeof(buf), &result_len)))
+		return 0;
+	if (buf.info.Type != REG_DWORD || buf.info.DataLength != sizeof(ULONG))
+		return 0;
+	RtlCopyMemory(&value, buf.raw + FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data),
+		      sizeof(value));
+	return value;
 }
 
 // Adds one to a counter kept across starts and boots and returns it. A

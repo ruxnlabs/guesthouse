@@ -131,6 +131,7 @@ struct _RUXNWDDM_KOSM_CTX {
 	LIST_ENTRY waiter_list;
 	ULONG index;
 	ULONG open_serial;
+	ULONG64 owner_id;
 	ULONG queues;
 	ULONG events_count;
 	ULONG events_offset;
@@ -190,6 +191,8 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 hostmem_chunks;
 	ULONG64 hostmem_bytes;
 	ULONG64 hostmem_fallbacks;
+	ULONG64 hostmem_zero_skipped;
+	ULONG64 hostmem_zeroed;
 } RUXNWDDM_KOSM_COUNTS;
 
 struct _RUXNWDDM_KOSM {
@@ -207,6 +210,7 @@ struct _RUXNWDDM_KOSM {
 	BOOLEAN irq_armed;
 	ULONG open_serial;
 	ULONG region_serial;
+	ULONG64 hostmem_owner_seq;
 	volatile LONG gone;
 	volatile LONG stopping;
 	volatile LONG irq_pending;
@@ -265,12 +269,17 @@ struct _RUXNWDDM_KOSM {
 
 	// PCI BAR 2 host-memory window (pvg_kosm_hostmem.c).
 	BOOLEAN hostmem_on;
+	BOOLEAN hostmem_unclean_start;
+	BOOLEAN hostmem_idle_init;
+	ULONG hostmem_zeroing;
+	KEVENT hostmem_idle;
 	PHYSICAL_ADDRESS hostmem_phys;
 	ULONG64 hostmem_size;
 	PVOID hostmem_va;
 	ULONG hostmem_total_chunks;
 	ULONG *hostmem_used_buf;
 	ULONG *hostmem_dirty_buf;
+	ULONG64 *hostmem_owner;
 	RTL_BITMAP hostmem_used;
 	RTL_BITMAP hostmem_dirty;
 	KSPIN_LOCK hostmem_lock;
@@ -334,11 +343,12 @@ NTSTATUS kosm_event_bind_escape(RUXNWDDM_KOSM_CTX *ctx,
 void kosm_hostmem_init(RUXNWDDM_KOSM *kosm);
 void kosm_hostmem_stop(RUXNWDDM_KOSM *kosm);
 BOOLEAN kosm_hostmem_enabled(const RUXNWDDM_KOSM *kosm);
-NTSTATUS kosm_hostmem_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size,
+NTSTATUS kosm_hostmem_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size, ULONG64 owner_id,
 			    ULONG *chunk_out, ULONG *chunks_out);
 NTSTATUS kosm_hostmem_map_user(const RUXNWDDM_KOSM *kosm, ULONG chunk, SIZE_T bytes,
 			       PMDL *mdl_out, PVOID *user_out);
-void kosm_hostmem_free(RUXNWDDM_KOSM *kosm, ULONG chunk, ULONG chunks, BOOLEAN discard);
+void kosm_hostmem_free(RUXNWDDM_KOSM *kosm, ULONG chunk, ULONG chunks,
+		       BOOLEAN discard, ULONG64 owner_id);
 
 // pvg_kosm_pages.c
 NTSTATUS kosm_pages_table(PMDL mdl, ULONG64 size, RUXNWDDM_PAGES *table, ULONG *pieces);

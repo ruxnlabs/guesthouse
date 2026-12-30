@@ -9,6 +9,9 @@
 typedef struct _KOSM_WAITER {
 	LIST_ENTRY link;
 	KEVENT event;
+	ULONG what;
+	ULONG index;
+	ULONG64 value;
 } KOSM_WAITER;
 
 static const ULONG wait_kinds[KOSM_WAIT_KINDS] = {
@@ -38,7 +41,7 @@ static LONG check_cond(RUXNWDDM_KOSM_CTX *ctx, ULONG what, ULONG index,
 {
 	ULONG kstate;
 
-	if (kosm_helper_gone(ctx->kosm))
+	if (*(volatile BOOLEAN *)&ctx->closed || kosm_helper_gone(ctx->kosm))
 		return -1;
 	kstate = *(volatile ULONG *)&ctx->kctx->state;
 	if (kstate == KOSM_STATE_REFUSED || kstate == KOSM_STATE_LOST ||
@@ -106,8 +109,10 @@ void kosm_ctx_wake(RUXNWDDM_KOSM_CTX *ctx, BOOLEAN force_error)
 		kosm_ctx_wait_bits_locked(ctx);
 	for (link = ctx->waiter_list.Flink; link != &ctx->waiter_list; link = link->Flink) {
 		KOSM_WAITER *w = CONTAINING_RECORD(link, KOSM_WAITER, link);
+		ULONG64 seen = 0;
 
-		KeSetEvent(&w->event, IO_NO_INCREMENT, FALSE);
+		if (force_error || check_cond(ctx, w->what, w->index, w->value, &seen) != 0)
+			KeSetEvent(&w->event, IO_NO_INCREMENT, FALSE);
 	}
 	KeReleaseSpinLock(&ctx->wait_lock, irql);
 }
@@ -144,6 +149,9 @@ NTSTATUS kosm_wait_escape(RUXNWDDM_KOSM_CTX *ctx, struct ruxnwddm_escape_kosm_wa
 	end_100ns = (LONGLONG)KeQueryInterruptTime() + ticks;
 
 	KeInitializeEvent(&waiter.event, NotificationEvent, FALSE);
+	waiter.what = req->what;
+	waiter.index = req->index;
+	waiter.value = req->value;
 	KeAcquireSpinLock(&ctx->wait_lock, &irql);
 	ctx->waiters[slot]++;
 	InsertTailList(&ctx->waiter_list, &waiter.link);
@@ -157,8 +165,8 @@ NTSTATUS kosm_wait_escape(RUXNWDDM_KOSM_CTX *ctx, struct ruxnwddm_escape_kosm_wa
 		KeClearEvent(&waiter.event);
 		KeMemoryBarrier();
 		r = check_cond(ctx, req->what, req->index, req->value, &seen);
-		if (r != 0 || ctx->closed) {
-			if (r == 0 && ctx->closed)
+		if (r != 0 || *(volatile BOOLEAN *)&ctx->closed) {
+			if (r == 0 && *(volatile BOOLEAN *)&ctx->closed)
 				r = -1;
 			break;
 		}

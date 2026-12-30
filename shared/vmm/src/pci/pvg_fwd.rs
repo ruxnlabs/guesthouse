@@ -744,10 +744,17 @@ impl PciDevice for PvgFwdPci {
     }
 
     fn reset(&self) {
-        if !self.shared.shutting_down.load(Ordering::Acquire) {
+        let shutting_down = self.shared.shutting_down.load(Ordering::Acquire);
+        if !shutting_down {
             let _ = self.call(PvgFwdMessage { kind: PVG_FWD_RESET, ..Default::default() });
         }
         if let Some(ref hm) = self.hostmem {
+            // Zero resident/paged-out pages before discard on guest reboot so no
+            // stale BAR 2 bytes survive when MADV_FREE_REUSABLE keeps a page.
+            if !shutting_down {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let _ = hm.zero_resident();
+            }
             let _ = hm.discard_range(0, hm.size());
         }
         {

@@ -71,10 +71,18 @@ BOOLEAN kosm_helper_gone(RUXNWDDM_KOSM *kosm)
 
 void kosm_ring_doorbell(RUXNWDDM_KOSM *kosm)
 {
+	volatile struct kosm_device_page *dp;
 	KIRQL irql;
 
+	if (!kosm)
+		return;
+	dp = kosm->dev;
+	// Dekker pair with kosm_host_ring.c: only suppress BAR 4 Page 0 MMIO
+	// when the device page is live (magic == KOSM_MAGIC) and helper_sleeping == 0.
 	KeMemoryBarrier();
-	if (!kosm->dev->helper_sleeping)
+	if (dp &&
+	    *(volatile ULONG *)&dp->magic == KOSM_MAGIC &&
+	    *(volatile ULONG *)&dp->helper_sleeping == 0)
 		return;
 	KeAcquireSpinLock(&kosm->counts_lock, &irql);
 	if (kosm->bar) {
@@ -243,13 +251,19 @@ NTSTATUS kosm_pool_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size, INT *slab_idx,
 	*first_page = 0;
 	*pages = 0;
 	RtlZeroMemory(direct, sizeof(*direct));
+	if (!need)
+		return STATUS_INVALID_PARAMETER;
 
 	ruxnwddm_lock(&kosm->pool_lock);
+	if (InterlockedCompareExchange(&kosm->stopping, 0, 0)) {
+		ruxnwddm_unlock(&kosm->pool_lock);
+		return STATUS_DEVICE_REMOVED;
+	}
 	for (i = 0; i < kosm->slab_count; i++) {
 		RUXNWDDM_KOSM_SLAB *s = &kosm->slabs[i];
 		ULONG run = 0, p;
 
-		if (s->free_pages < need)
+		if (!s->mem.va || s->free_pages < need)
 			continue;
 		for (p = 0; p < s->pages; p++) {
 			run = slab_bit(s, p) ? 0 : (run + 1u);
@@ -264,8 +278,8 @@ NTSTATUS kosm_pool_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size, INT *slab_idx,
 				*pages = need;
 				*va_out = (PUCHAR)s->mem.va + off;
 				phys_out->QuadPart = s->mem.phys.QuadPart + (LONGLONG)off;
-				RtlZeroMemory(*va_out, (SIZE_T)size);
 				ruxnwddm_unlock(&kosm->pool_lock);
+				RtlZeroMemory(*va_out, (SIZE_T)size);
 				return STATUS_SUCCESS;
 			}
 		}
@@ -745,8 +759,18 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 	if (bar)
 		MmUnmapIoSpace(bar, KOSM_BAR_BYTES);
 	for (i = 0; i < kosm->slab_count; i++) {
-		if (kosm->slabs[i].free_pages == kosm->slabs[i].pages)
-			ruxnwddm_free_pages(&kosm->slabs[i].mem);
+		RUXNWDDM_PAGES mem = { 0 };
+
+		ruxnwddm_lock(&kosm->pool_lock);
+		if (kosm->slabs[i].free_pages == kosm->slabs[i].pages && kosm->slabs[i].mem.va) {
+			mem = kosm->slabs[i].mem;
+			RtlZeroMemory(&kosm->slabs[i].mem, sizeof(kosm->slabs[i].mem));
+			kosm->slabs[i].pages = 0;
+			kosm->slabs[i].free_pages = 0;
+		}
+		ruxnwddm_unlock(&kosm->pool_lock);
+		if (mem.va)
+			ruxnwddm_free_pages(&mem);
 	}
 }
 

@@ -39,7 +39,7 @@ pub(crate) use linux::{
     FreeMemory, Gathered, can_gather_huge_pages, gather_huge_page, huge_pages_fit, next_data_range,
 };
 #[cfg(target_os = "macos")]
-pub(crate) use macos::clone_unlinked;
+pub(crate) use macos::{clone_unlinked, zero_resident_guest_ram};
 #[cfg(unix)]
 pub use unix::*;
 #[cfg(all(test, windows))]

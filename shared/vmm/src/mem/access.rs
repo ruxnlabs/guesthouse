@@ -381,6 +381,26 @@ impl GuestMemory {
         zeroed
     }
 
+    /// Overwrite resident or paged-out pages of guest memory with zeros without faulting
+    /// untouched pages, returning how many bytes were zeroed.
+    ///
+    /// On macOS, `MADV_FREE_REUSABLE` does not guarantee zeroed pages on reuse, so BAR 2
+    /// hostmem reset zeroes resident/paged-out pages before calling [`Self::discard_range`]
+    /// to prevent cross-boot leaks without allocating untouched host pages.
+    #[cfg(target_os = "macos")]
+    pub fn zero_resident(&self) -> usize {
+        self.drain_inflight_dma();
+        // SAFETY: `self.ptr..self.ptr + self.size` is a valid shared mapping owned by `self`,
+        // and only raw pointers access it.
+        unsafe { crate::os::zero_resident_guest_ram(self.ptr.as_ptr(), self.size) }
+    }
+
+    /// Overwrite only allocated data ranges with zeros without allocating holes.
+    #[cfg(target_os = "linux")]
+    pub fn zero_resident(&self) -> usize {
+        self.zero_all()
+    }
+
     /// The same on Windows, which doesn't say what was never touched. So all of it is written.
     #[cfg(windows)]
     pub fn zero_all(&self) -> usize {

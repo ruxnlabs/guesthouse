@@ -193,7 +193,8 @@ void kosm_region_drop(RUXNWDDM_KOSM_REGION *region)
 		pvg_surface_drop(kosm->adapter->pvg, region->surface);
 	} else if (region->kind == KOSM_REGION_WINDOW) {
 		if (!region->user_va)
-			kosm_hostmem_free(kosm, region->hostmem_chunk, region->hostmem_chunks, TRUE);
+			kosm_hostmem_free(kosm, region->hostmem_chunk, region->hostmem_chunks,
+					  TRUE, ctx->owner_id);
 		kosm_count_add(kosm, &kosm->counts.region_bytes, -(LONG64)region->size);
 	} else if (region->kind == KOSM_REGION_PAGES) {
 		kosm_pages_free(&region->pages_mdl, &region->pieces_table,
@@ -331,6 +332,9 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	}
 	kosm->used[idx / 32u] |= (1u << (idx % 32u));
 	ctx->open_serial = ++kosm->open_serial ? kosm->open_serial : ++kosm->open_serial;
+	if (++kosm->hostmem_owner_seq == 0 || kosm->hostmem_owner_seq == MAXULONG64)
+		kosm->hostmem_owner_seq = 1;
+	ctx->owner_id = kosm->hostmem_owner_seq;
 	ruxnwddm_unlock(&kosm->lock);
 
 	ctx->index = idx;
@@ -586,7 +590,7 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	// Tier 3: contiguous guest RAM / slab pool (KOSM_REGION_GUEST).
 	cache = (req->flags & KOSM_REGION_WRITE_COMBINED) ? MmWriteCombined : MmCached;
 	if (kosm_hostmem_enabled(kosm) && req->size >= KOSM_HOSTMEM_CHUNK) {
-		if (NT_SUCCESS(kosm_hostmem_alloc(kosm, req->size,
+		if (NT_SUCCESS(kosm_hostmem_alloc(kosm, req->size, ctx->owner_id,
 						  &region->hostmem_chunk,
 						  &region->hostmem_chunks))) {
 			st = kosm_hostmem_map_user(kosm, region->hostmem_chunk,
@@ -596,7 +600,7 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 				region->kind = KOSM_REGION_WINDOW;
 			} else {
 				kosm_hostmem_free(kosm, region->hostmem_chunk,
-						  region->hostmem_chunks, FALSE);
+						  region->hostmem_chunks, FALSE, ctx->owner_id);
 				region->hostmem_chunks = 0;
 				kosm_count_add(kosm, &kosm->counts.hostmem_fallbacks, 1);
 			}
@@ -653,7 +657,7 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 			unmap_user(&region->mdl, &region->user_va, ctx->process);
 			if (!region->user_va)
 				kosm_hostmem_free(kosm, region->hostmem_chunk,
-						  region->hostmem_chunks, FALSE);
+						  region->hostmem_chunks, FALSE, ctx->owner_id);
 		} else if (region->kind == KOSM_REGION_PAGES) {
 			kosm_pages_unmap_user(region->pages_mdl, &region->user_va, ctx->process);
 			kosm_pages_free(&region->pages_mdl, &region->pieces_table,

@@ -88,11 +88,16 @@ bool kosm_helper_gone(struct pvg_kosm *kosm)
 	return false;
 }
 
-/* The doorbell, for the kernel ring: only when the helper says it sleeps. */
+/* The doorbell, for the kernel ring: Dekker pair with kosm_host_ring.c.
+ * Skip the BAR 4 Page 0 MMIO exit only when the device page is live
+ * (magic == KOSM_MAGIC) and helper_sleeping reads 0 after a full barrier. */
 void kosm_ring_doorbell(struct pvg_kosm *kosm)
 {
+	struct kosm_device_page *dp = READ_ONCE(kosm->dev);
+
 	smp_mb();
-	if (READ_ONCE(kosm->dev->helper_sleeping)) {
+	if (!dp || READ_ONCE(dp->magic) != KOSM_MAGIC ||
+	    READ_ONCE(dp->helper_sleeping)) {
 		writel(1, kosm->bar);
 		kosm_count(kosm, &kosm->counts.doorbells, 1);
 	}
@@ -788,6 +793,7 @@ void pvg_kosm_remove(struct pvg_device *pvg)
 	cancel_work_sync(&kosm->doorbell_work);
 #endif
 	pvg_kosm_display_exit(kosm);
+	pvg_kosm_hostmem_fini(kosm);
 	/*
 	 * Files are closed by now (DRM keeps the module while one is open).
 	 * What the helper still held stays: it may write it.
@@ -922,13 +928,15 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   (u64)atomic64_read(&kosm->counts.regions_now),
 		   (u64)atomic64_read(&kosm->counts.reaping_regions),
 		   (u64)atomic64_read(&kosm->counts.reaping_bytes));
-	seq_printf(m, "kosm: hostmem %s size %llu hostmem_bytes %llu hostmem_chunks %llu/%u hostmem_fallbacks %llu\n",
+	seq_printf(m, "kosm: hostmem %s size %llu hostmem_bytes %llu hostmem_chunks %llu/%u hostmem_fallbacks %llu hostmem_zero_skipped %llu hostmem_zeroed %llu\n",
 		   pvg_kosm_hostmem_enabled(kosm) ? "on" : "off",
 		   kosm->hostmem_size,
 		   (u64)atomic64_read(&kosm->counts.hostmem_bytes),
 		   (u64)atomic64_read(&kosm->counts.hostmem_chunks),
 		   kosm->hostmem_total_chunks,
-		   (u64)atomic64_read(&kosm->counts.hostmem_fallbacks));
+		   (u64)atomic64_read(&kosm->counts.hostmem_fallbacks),
+		   (u64)atomic64_read(&kosm->counts.hostmem_zero_skipped),
+		   (u64)atomic64_read(&kosm->counts.hostmem_zeroed));
 	seq_printf(m, "kosm: the Mac holds %llu bytes for all contexts, %llu of them private\n",
 		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
 	pvg_kosm_display_debug(m, kosm);
