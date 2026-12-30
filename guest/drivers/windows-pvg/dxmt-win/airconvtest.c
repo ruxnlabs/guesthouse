@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "airconv_public.h"
+#include "pvg_dxr_pipeline.h"
 
 static void *read_file(const char *path, size_t *size) {
   FILE *f = fopen(path, "rb");
@@ -77,11 +78,25 @@ static bool print_export(void *unused, const char *name) {
   return puts(name) >= 0;
 }
 
+extern bool pvg_dxr_library_facts(const void *, uint32_t, void *, bool (*)(void *, const struct pvg_dxr_facts *));
+
+static bool print_facts(void *unused, const struct pvg_dxr_facts *f) {
+  (void)unused;
+  return printf("%u %u %u\n", f->selector, f->stage, f->runs) >= 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--dxr-exports")) {
     size_t size;
     void *lib = read_file(argv[2], &size);
     bool ok = lib && size <= UINT32_MAX && pvg_dxr_library_exports(lib, (uint32_t)size, NULL, print_export);
+    free(lib);
+    return ok ? 0 : 1;
+  }
+  if (argc == 3 && !strcmp(argv[1], "--dxr-facts")) {
+    size_t size;
+    void *lib = read_file(argv[2], &size);
+    bool ok = lib && size <= UINT32_MAX && pvg_dxr_library_facts(lib, (uint32_t)size, NULL, print_facts);
     free(lib);
     return ok ? 0 : 1;
   }

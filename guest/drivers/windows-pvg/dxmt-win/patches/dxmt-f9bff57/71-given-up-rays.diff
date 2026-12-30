@@ -1,0 +1,42 @@
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index baf65eb..8b33207 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -593,8 +593,12 @@ public:
+         case EncoderType::Compute: {
+           auto data = static_cast<ComputeEncoderData *>(current);
+           if (data->rays) {
+-            EncodeRays(scope, *data, visibility_buffer);
+-            break;
++            if (EncodeRays(scope, *data, visibility_buffer))
++              break;
++            // The device is given up. Nothing after this may run.
++            if (visibility_buffer)
++              scope.inflight->visibility_buffers.push_back(std::move(visibility_buffer));
++            return;
+           }
+           auto encoder = cmdbuf.computeCommandEncoder(false);
+           encoder.waitForFence(fence_);
+diff --git a/src/d3d12/d3d12_command_queue_rays.inc b/src/d3d12/d3d12_command_queue_rays.inc
+index 3318e01..7a6d06a 100644
+--- a/src/d3d12/d3d12_command_queue_rays.inc
++++ b/src/d3d12/d3d12_command_queue_rays.inc
+@@ -177,12 +177,15 @@
+     }
+   };
+ 
+-  void
++  // False: a launch cannot be made, and the device is given up.
++  bool
+   EncodeRays(CommittingScope &scope, ComputeEncoderData &data, WMT::Reference<WMT::Buffer> &visibility_buffer) {
+     RayOps ops{*this, scope, visibility_buffer};
+     ops.begin();
+     ops.encoder.encodeCommands(&data.cmd_head);
+-    if (!EncodeRayLaunches<RayKernel>(data.rays, ops))
+-      RuxnKosmGiveUp("ray tracing work cannot be done");
++    bool done = EncodeRayLaunches<RayKernel>(data.rays, ops);
+     ops.end();
++    if (!done)
++      RuxnKosmGiveUp("ray tracing work cannot be done");
++    return done;
+   }

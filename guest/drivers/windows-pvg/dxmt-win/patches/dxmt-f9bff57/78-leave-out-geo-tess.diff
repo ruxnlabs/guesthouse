@@ -1,0 +1,53 @@
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 9c61eab..3e40257 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1313,6 +1313,38 @@ public:
+   }
+ };
+ 
++#ifdef DXMT_PVG
++// For the laboratory, with RUXN_LEAVE_OUT_GEO_TESS=1: tessellation and a
++// geometry shader together, which nothing here can draw. The program gets a
++// pipeline without a Metal one, and PreDraw leaves its draws out. Clears and
++// everything else of the pass stay. Without the switch such a pipeline is an
++// error, as it has to be.
++static bool
++LeavesOutGeometryAndTessellation() {
++  static const bool on = [] {
++    char value[2] = {};
++    return GetEnvironmentVariableA("RUXN_LEAVE_OUT_GEO_TESS", value, sizeof(value)) == 1 && value[0] == '1';
++  }();
++  return on;
++}
++
++class MTLD3D12LeftOutPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
++public:
++  MTLD3D12LeftOutPipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {}
++
++  virtual HRESULT
++  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    static std::once_flag said;
++    std::call_once(said, [] {
++      WARN("CreatePipelineState: tessellation with a geometry shader: LEFT OUT, its draws do nothing (RUXN_LEAVE_OUT_GEO_TESS)");
++    });
++    slot_mask = 0;
++    InitializeRasterizerState(pDesc);
++    return S_OK;
++  }
++};
++#endif
++
+ HRESULT
+ CreateGraphicsPipelineState(
+     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
+@@ -1320,6 +1352,9 @@ CreateGraphicsPipelineState(
+   InitReturnPtr(ppPipelineState);
+   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
+ #ifdef DXMT_PVG
++  if (pDesc->GS.pShaderBytecode && pDesc->HS.pShaderBytecode && LeavesOutGeometryAndTessellation())
++    pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12LeftOutPipelineStateImpl(pDevice));
++  else
+   if (pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON)
+     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12ConservativePipelineStateImpl(pDevice));
+   else

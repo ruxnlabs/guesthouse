@@ -81,6 +81,11 @@ extern "C" {
 #endif
 WINEMETAL_API bool RuxnKosmHasRaytracing(void);
 WINEMETAL_API bool RuxnDXRLibraryExports(const void *, uint32_t, void *, bool (*)(void *, const char *));
+struct pvg_dxr_facts;
+WINEMETAL_API bool RuxnDXRLibraryFacts(const void *, uint32_t, void *, bool (*)(void *, const struct pvg_dxr_facts *));
+// The device's work cannot go on as the program wants it: nothing more is handed
+// over, and the driver reports the device removed.
+WINEMETAL_API void RuxnKosmGiveUp(const char *why);
 WINEMETAL_API bool RuxnKosmQueryAs2(const struct pvg_rt_inputs *, struct pvg_rt_sizes *);
 #ifdef __cplusplus
 }

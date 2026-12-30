@@ -19,7 +19,7 @@ root, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 here = Path(__file__).resolve().parent
 given = [Path(p).resolve() for p in sys.argv[3:5]]
 out.mkdir(parents=True, exist_ok=True)
-MISSING = re.compile('descriptor for resource|root signature|TLAS binding')  # this signature lacks something the shader reads
+MISSING = re.compile('descriptor for (resource|(64-bit )?atomic operation)|root signature|TLAS binding')  # this signature lacks something the shader reads
 mac, llvm = root / '.tools/airconv-mac', root / '.tools/llvm15-mac/lib'
 build = (here.parent / 'airconv-build.sh').read_text()
 libraries = re.search(r'LLVM_LIBS="(.*?)"', build, re.S)[1].split()

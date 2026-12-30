@@ -16,12 +16,17 @@ for name in plan wire rdat association; do
         -I"$tests/.." -I"$tests/../../ruxnwddm" "$tests/dxr_${name}_test.c" -o "$out/$name"
     "$out/$name"
 done
-"$cxx" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
-    "$tests/dxr_prepare_test.cpp" -o "$out/prepare"
-"$out/prepare"
+for name in prepare kernels; do
+    "$cxx" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+        "$tests/dxr_${name}_test.cpp" -o "$out/$name"
+    "$out/$name"
+done
 "$cc" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
     "$tests/../../ruxnwddm/tests/fl12_2_caps_test.c" -o "$out/caps"
 "$out/caps"
+dxmt=$root/build/dxmt-win/src
+[ -d "$dxmt" ] || dxmt=
+python3 "$tests/ray-launch.py" "$root/.tools" "$out/launch" ${dxmt:+"$dxmt"}
 sh "$tests/rayquery/check.sh" "$root" "$out/query"
 
 if [ "${RUN_GPU:-0}" = 1 ]; then

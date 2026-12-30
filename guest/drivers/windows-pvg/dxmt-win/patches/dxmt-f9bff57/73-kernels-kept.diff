@@ -1,0 +1,196 @@
+diff --git a/src/d3d12/d3d12_command_list_rays.inc b/src/d3d12/d3d12_command_list_rays.inc
+index d7b0d9d..ca3c636 100644
+--- a/src/d3d12/d3d12_command_list_rays.inc
++++ b/src/d3d12/d3d12_command_list_rays.inc
+@@ -13,7 +13,7 @@
+   void
+   SetRayVariant(Com<MTLD3D12StateObject> state) {
+     auto *variant = state ? state->Variant(rootsig_compute_.ptr()) : nullptr;
+-    SetPipelineState(variant && variant->only ? variant->only->pipeline.ptr() : nullptr);
++    SetPipelineState(variant && variant->only ? variant->pipeline.ptr() : nullptr);
+     ray_state_ = std::move(state);
+     ray_variant_ = variant;
+   }
+diff --git a/src/d3d12/d3d12_command_queue_rays.inc b/src/d3d12/d3d12_command_queue_rays.inc
+index a202bef..a7aecb0 100644
+--- a/src/d3d12/d3d12_command_queue_rays.inc
++++ b/src/d3d12/d3d12_command_queue_rays.inc
+@@ -174,11 +174,10 @@
+ 
+     void
+     launch(RaySegment &segment, RayKernel &kernel) {
+-      auto *pipeline = static_cast<MTLD3D12ComputePipelineState *>(kernel->pipeline.ptr());
+       wmtcmd_compute_setpso pso{};
+       pso.type = WMTComputeCommandSetPSO;
+-      pso.pso = pipeline->pso;
+-      pso.threadgroup_size = pipeline->threadgroup_size;
++      pso.pso = kernel->pipeline.pso;
++      pso.threadgroup_size = kernel->pipeline.threadgroup_size;
+       pso.next.set(segment.launch.next.ptr);
+       encoder.encodeCommands(reinterpret_cast<wmtcmd_compute_nop *>(&pso));
+     }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 3b75dbe..67e9984 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -62,7 +62,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   std::map<std::string, WMT::Reference<WMT::ComputePipelineState>> helper_kernels_;
+   uint64_t lock_table_address_ = 0;
+   WMTMetalVersion metal_version_ = WMTMetal310;
+-  DXRKernels<Com<ID3D12PipelineState>> ray_kernels_;
++  DXRKernels<RayPipeline> ray_kernels_;
+   dxmt::shared_mutex hand_over_mutex_;
+ 
+ public:
+@@ -70,7 +70,8 @@ public:
+       adapter_(adapter),
+       command_library(adapter_->GetMTLDevice()),
+       min_feature_level_(min_feature_level),
+-      ray_kernels_([this](auto &kernel) { return BuildDXRKernel(this, kernel); }, ReadDXRLibrary) {}
++      ray_kernels_([this](auto &kernel) { return BuildDXRKernel(this, kernel); }, ReadDXRLibrary,
++                   RuxnKosmGpuLost) {}
+ 
+   ~MTLD3D12DeviceImpl() {}
+ 
+@@ -166,7 +167,7 @@ public:
+     return hand_over_mutex_;
+   }
+ 
+-  DXRKernels<Com<ID3D12PipelineState>> &
++  DXRKernels<RayPipeline> &
+   GetRayKernels() {
+     return ray_kernels_;
+   }
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 53dd834..e99c6cc 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -244,6 +244,13 @@ public:
+   virtual void ReleasePrivate() = 0;
+ };
+ 
++// What a ray tracing launch needs of its kernel. The device keeps these, so they
++// must not hold it, as a pipeline state object does.
++struct RayPipeline {
++  WMT::Reference<WMT::ComputePipelineState> pso;
++  WMTSize threadgroup_size{};
++};
++
+ class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
+ public:
+   WMT::Reference<WMT::ComputePipelineState> pso;
+@@ -301,7 +308,7 @@ public:
+   virtual WMT::ComputePipelineState GetDispatchGuardPipeline() = 0; // helpers/dxmt_dispatch_guard.ll
+ 
+   // Ray tracing kernels, shared by the state objects.
+-  virtual DXRKernels<Com<ID3D12PipelineState>> &GetRayKernels() = 0;
++  virtual DXRKernels<RayPipeline> &GetRayKernels() = 0;
+   // Shared by every queue that hands over a command buffer, held alone by one
+   // whose next must follow at once.
+   virtual dxmt::shared_mutex &GetHandOverMutex() = 0;
+@@ -384,6 +391,8 @@ CreateComputePipelineState(
+     MTLD3D12Device *pDevice, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
+ );
+ 
++Com<MTLD3D12ComputePipelineState> WrapRayPipeline(MTLD3D12Device *pDevice, const RayPipeline &pipeline);
++
+ HRESULT
+ CreateSwapChain(
+     IDXGIFactory1 *pFactory, MTLD3D12Device *pDevice, MTLD3D12CommandQueue *pQueue, HWND hWnd,
+diff --git a/src/d3d12/d3d12_dxr.hpp b/src/d3d12/d3d12_dxr.hpp
+index f08212f..5420e72 100644
+--- a/src/d3d12/d3d12_dxr.hpp
++++ b/src/d3d12/d3d12_dxr.hpp
+@@ -108,7 +108,7 @@ DXRPrebuild(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+ } // namespace dxmt
+ 
+ namespace dxmt {
+-using RayKernel = DXRKernelUse<Com<ID3D12PipelineState>>;
++using RayKernel = DXRKernelUse<RayPipeline>;
+ 
+ // The ray generation shaders of a state object that share a global root
+ // signature. One alone has its kernel from the start. Of several each has its
+@@ -116,6 +116,7 @@ using RayKernel = DXRKernelUse<Com<ID3D12PipelineState>>;
+ struct RayVariant {
+   Com<MTLD3D12RootSignature, false> root;
+   RayKernel only;
++  Com<MTLD3D12ComputePipelineState> pipeline; // of only, for the command list
+   std::map<uint32_t, RayKernel> each;
+ };
+ 
+@@ -124,7 +125,7 @@ public:
+   virtual RayVariant *Variant(ID3D12RootSignature *root) = 0;
+   virtual ID3D12RootSignature *ImplicitRoot() = 0;
+ };
+-bool BuildDXRKernel(MTLD3D12Device *, DXRKernel<Com<ID3D12PipelineState>> &);
++bool BuildDXRKernel(MTLD3D12Device *, DXRKernel<RayPipeline> &);
+ bool ReadDXRLibrary(DXRLibrary &);
+ HRESULT CreateDXRStateObject(MTLD3D12Device *, const D3D12_STATE_OBJECT_DESC *, ID3D12StateObject *, REFIID, void **);
+ } // namespace dxmt
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 9bb42e6..a9d8af0 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -35,6 +35,12 @@ public:
+     IsComputePipelineState = 1;
+   }
+ 
++  MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice, const RayPipeline &pipeline) :
++      MTLD3D12ComputePipelineStateImpl(pDevice) {
++    pso = pipeline.pso;
++    threadgroup_size = pipeline.threadgroup_size;
++  }
++
+   HRESULT
+   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
+ 
+@@ -144,4 +150,9 @@ CreateComputePipelineState(
+   return pso->QueryInterface(riid, ppPipelineState);
+ };
+ 
++Com<MTLD3D12ComputePipelineState>
++WrapRayPipeline(MTLD3D12Device *pDevice, const RayPipeline &pipeline) {
++  return new MTLD3D12ComputePipelineStateImpl(pDevice, pipeline);
++}
++
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index fcd5e00..f7a03d4 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -594,7 +594,10 @@ public:
+     }
+     if (generators.size() < 2) {
+       variant.only = kernels.kernel(parts, 0, root, size);
+-      return variant.only && kernels.build(variant.only) ? S_OK : E_FAIL;
++      if (!variant.only || !kernels.build(variant.only))
++        return E_FAIL;
++      variant.pipeline = WrapRayPipeline(device_, variant.only->pipeline);
++      return S_OK;
+     }
+     std::vector<RayKernel> all;
+     for (auto id : generators) {
+@@ -670,7 +673,7 @@ public:
+ } // namespace
+ 
+ bool
+-BuildDXRKernel(MTLD3D12Device *device, DXRKernel<Com<ID3D12PipelineState>> &kernel) {
++BuildDXRKernel(MTLD3D12Device *device, DXRKernel<RayPipeline> &kernel) {
+   Com<ID3D12RootSignature> root;
+   if (FAILED(device->CreateRootSignature(0, kernel.root.data(), kernel.root.size(), IID_PPV_ARGS(&root))))
+     return false;
+@@ -678,7 +681,12 @@ BuildDXRKernel(MTLD3D12Device *device, DXRKernel<Com<ID3D12PipelineState>> &kern
+   D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
+   cs.CS = {bytes.data(), bytes.size()};
+   cs.pRootSignature = root.ptr();
+-  return SUCCEEDED(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&kernel.pipeline)));
++  Com<ID3D12PipelineState> made;
++  if (FAILED(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&made))))
++    return false;
++  auto *state = static_cast<MTLD3D12ComputePipelineState *>(made.ptr());
++  kernel.pipeline = {state->pso, state->threadgroup_size};
++  return true;
+ }
+ 
+ // A library may hold no shader at all, as long as none is asked of it.

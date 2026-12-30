@@ -350,3 +350,19 @@ packet = words(0x52585650, 1, 1, 0, 1, 1, 3, 0) + words(0, rg, rg) + local + wor
 static = words(rg, 0, 0, 0x10, 0, 2) + words(rg, 0, 0, 0x211, 0, 1) + words(rg, 0, 0, 5, 0x200, 1)
 packet = words(0x52585650, 1, 1, 0, 1, 1, 3, 0) + words(0, rg, rg) + static + words(len(lib)) + lib
 (out / 'static.rt').write_bytes(packet)
+
+# One state object for seven ray generation shaders (raygen.py).
+shader('raygen', 0x60063, Path(__file__).with_name('raygen.ll').read_text())
+
+# Shaders of a library that share a static (globals.py), and one that leaves it
+# to a function it calls.
+globals_ = Path(__file__).with_name('globals.ll').read_text()
+shader('globals', 0x60063, globals_)
+helper = """define internal i32 @Helper() noinline {
+  %v = load i32, i32* getelementptr inbounds (%State, %State* @state, i32 0, i32 0)
+  ret i32 %v
+}
+
+define void @Outer("""
+shader('globals-called', 0x60063, globals_.replace('define void @Outer(', helper).replace(
+    '%sixty = load i32, i32* getelementptr inbounds (%State, %State* @state, i32 0, i32 0)', '%sixty = call i32 @Helper()'))

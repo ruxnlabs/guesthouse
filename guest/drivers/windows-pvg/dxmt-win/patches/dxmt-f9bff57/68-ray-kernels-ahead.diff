@@ -1,0 +1,23 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 92b7e9a..fcd5e00 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -596,10 +596,15 @@ public:
+       variant.only = kernels.kernel(parts, 0, root, size);
+       return variant.only && kernels.build(variant.only) ? S_OK : E_FAIL;
+     }
+-    for (auto id : generators)
+-      if (!(variant.each[id] = kernels.kernel(parts, id, root, size)))
++    std::vector<RayKernel> all;
++    for (auto id : generators) {
++      all.push_back(variant.each[id] = kernels.kernel(parts, id, root, size));
++      if (!all.back())
+         return E_FAIL;
+-    return S_OK;
++    }
++    // The others wait for their first launch: a game's object can hold a
++    // hundred that it never uses.
++    return kernels.buildLaunched(all) ? S_OK : E_FAIL;
+   }
+ 
+   ID3D12RootSignature *ImplicitRoot() override { return implicit_root.ptr(); }

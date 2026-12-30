@@ -1,0 +1,779 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 51c56ff..8535f05 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -2,242 +2,19 @@
+ // Generate ordinary DXIL control flow for a state object's entry points. A
+ // continuation is the split block after TraceRay or CallShader. Every call
+ // site has a statically bounded set of callees and private payload storage.
+-#include "dxil_rt.hpp"
++#include "dxil_rt_kernel.hpp"
+ #include "nt/dxil_converter_base.hpp"
+ #include "llvm/Analysis/LoopInfo.h"
+-#include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/Verifier.h"
+ #include "llvm/Passes/PassBuilder.h"
+-#include "llvm/Support/KnownBits.h"
+ #include "llvm/Transforms/Scalar/SROA.h"
+ #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+ #include "llvm/Transforms/Scalar/DCE.h"
+ #include "llvm/Transforms/Utils/Cloning.h"
+ #include "llvm/Transforms/Utils/Local.h"
+-#include <array>
+-#include <map>
+ 
+ namespace dxmt::dxil::rt {
+-namespace {
+-// A dynamic selector can name any callable, including its caller. All
+-// siblings share the next level's switch and return through a site index.
+-struct CallableLevel {
+-  BasicBlock *entry = nullptr;
+-  PHINode *record = nullptr, *payload = nullptr, *site = nullptr;
+-  SwitchInst *resume = nullptr;
+-};
+-
+-struct Frame {
+-  unsigned depth = 0, callableDepth = 0;
+-  CallableLevel *nested = nullptr;
+-  bool candidate = false, anyHit = false;
+-  Value *query = nullptr, *record = nullptr, *payload = nullptr, *attributes = nullptr;
+-  Value *contribution = nullptr, *multiplier = nullptr, *kind = nullptr, *tmax = nullptr;
+-  Value *decision = nullptr, *reported = nullptr, *reportedKind = nullptr;
+-  Value *proceduralT = nullptr;
+-};
+-
+-struct Kernel {
+-  Pipeline &P;
+-  Module &M;
+-  LLVMContext &C;
+-  IRBuilder<> B;
+-  Type *I32, *F32, *I64, *Void;
+-  Function *Main;
+-  Value *Dispatch;
+-  Value *Thread[3], *Extent[3];
+-  struct Target {
+-    const Export *shader;
+-    SmallVector<unsigned, 1> keys;
+-  };
+-  SmallVector<Target, 16> targets;
+-  std::map<unsigned, SmallVector<const pvg_dxr_binding *, 4>> roots;
+-  unsigned copies = 0;
+-  size_t instructions = 0;
+-  bool sharedCalls = false;
+-  std::string failure;
+-
+-  Kernel(Pipeline &Pipe, Module &Mod)
+-      : P(Pipe), M(Mod), C(M.getContext()), B(C), I32(B.getInt32Ty()), F32(B.getFloatTy()),
+-        I64(B.getInt64Ty()), Void(B.getVoidTy()),
+-        Main(Function::Create(FunctionType::get(Void, false), Function::ExternalLinkage, "pvg.rt.main", M)) {}
+-
+-  BasicBlock *block() { return BasicBlock::Create(C, "", Main); }
+-  ConstantInt *u(unsigned V) { return B.getInt32(V); }
+-  Value *slot(Type *T) {
+-    IRBuilder<> Entry(&Main->getEntryBlock(), Main->getEntryBlock().getFirstInsertionPt());
+-    return Entry.CreateAlloca(T);
+-  }
+-  Value *load(Value *Address, unsigned Offset, Type *T) {
+-    auto *A = B.CreateAdd(Address, B.getInt64(Offset));
+-    return B.CreateAlignedLoad(T, B.CreateIntToPtr(A, T->getPointerTo(1)), Align(4));
+-  }
+-  Value *op(unsigned Id, Type *T, ArrayRef<Value *> Args) {
+-    SmallVector<Value *, 16> A{u(Id)};
+-    A.append(Args.begin(), Args.end());
+-    SmallVector<Type *, 16> Types;
+-    for (auto *V : A)
+-      Types.push_back(V->getType());
+-    auto Name = "dx.op.pvg." + std::to_string(Id) + "." + std::to_string(Args.size());
+-    auto Fn = M.getOrInsertFunction(Name, FunctionType::get(T, Types, false));
+-    return B.CreateCall(Fn, A);
+-  }
+-  Value *state(Frame &R, unsigned Id, Type *T) { return op(Id, T, {R.query}); }
+-  Value *element(Frame &R, unsigned Id, unsigned Axis) {
+-    return op(Id, F32, {R.query, B.getInt8(Axis)});
+-  }
+-  // Only visit the captured vertices on an apparent duplicate. Equal
+-  // distances, even in one geometry, do not imply a shared edge.
+-  Value *sharedEdge(Frame &R, Value *Instance, Value *Geometry, Value *First, Value *Second) {
+-    auto offset = [&](Value *Base, Value *Index, unsigned Stride) {
+-      return B.CreateAdd(Base, B.CreateMul(B.CreateZExt(Index, I64), B.getInt64(Stride)));
+-    };
+-    auto *Scene = state(R, kOpPvgSceneAddress, I64);
+-    auto *Instances = B.CreateAdd(Scene, load(Scene, 32, I64));
+-    auto *Blas = load(offset(Instances, Instance, 64), 56, I64);
+-    auto *Desc = offset(Blas, Geometry, 56);
+-    auto *Vertices = B.CreateAdd(Blas, load(Desc, 64 + 40, I64));
+-    auto *Stride = load(Desc, 64 + 48, I64);
+-    auto point = [&](Value *Index) {
+-      return B.CreateAdd(Vertices, B.CreateMul(B.CreateZExt(Index, I64), Stride));
+-    };
+-    auto end = [&](Value *Begin) {
+-      return B.CreateSelect(B.CreateICmpEQ(B.CreateURem(Begin, u(3)), u(2)),
+-                            B.CreateSub(Begin, u(2)), B.CreateAdd(Begin, u(1)));
+-    };
+-    auto same = [&](Value *A, Value *D) {
+-      auto *X = point(A), *Y = point(D);
+-      Value *Equal = B.getTrue();
+-      for (unsigned i = 0; i != 12; i += 4)
+-        Equal = B.CreateAnd(Equal, B.CreateICmpEQ(load(X, i, I32), load(Y, i, I32)));
+-      return Equal;
+-    };
+-    return B.CreateAnd(same(First, end(Second)), same(end(First), Second));
+-  }
+-  Value *current(Frame &R) {
+-    if (R.proceduralT)
+-      return R.proceduralT;
+-    auto *T = state(R, kOpRayQuery_CommittedRayT, F32);
+-    return B.CreateSelect(B.CreateICmpEQ(state(R, kOpRayQuery_CommittedStatus, I32), u(0)), R.tmax, T);
+-  }
+-  Value *record(unsigned Offset, Value *Index) {
+-    auto *Base = load(Dispatch, Offset, I64);
+-    auto *Size = load(Dispatch, Offset + 8, I64);
+-    Value *Delta = B.getInt64(0);
+-    if (Index)
+-      Delta = B.CreateMul(B.CreateZExt(Index, I64), load(Dispatch, Offset + 16, I64));
+-    auto *Valid = B.CreateAnd(B.CreateICmpUGE(Size, B.getInt64(32)),
+-                              B.CreateICmpULE(Delta, B.CreateSub(Size, B.getInt64(32))));
+-    return B.CreateSelect(Valid, B.CreateAdd(Base, Delta), B.getInt64(0));
+-  }
+-  Value *hitRecord(Frame &R) {
+-    Value *Geometry = state(R, R.candidate ? kOpRayQuery_CandidateGeometryIndex : kOpRayQuery_CommittedGeometryIndex, I32);
+-    auto *Base = state(R, R.candidate ? kOpRayQuery_CandidateInstanceContributionToHitGroupIndex :
+-                                        kOpRayQuery_CommittedInstanceContributionToHitGroupIndex, I32);
+-    auto *Index = B.CreateAdd(Base, B.CreateAdd(R.contribution, B.CreateMul(R.multiplier, Geometry)));
+-    return record(40, Index);
+-  }
+-  Value *triangle(Frame &R) {
+-    auto *V2 = FixedVectorType::get(F32, 2);
+-    auto *Attr = slot(V2);
+-    unsigned Id = R.candidate ? kOpRayQuery_CandidateTriangleBarycentrics : kOpRayQuery_CommittedTriangleBarycentrics;
+-    Value *V = B.CreateInsertElement(PoisonValue::get(V2), element(R, Id, 0), uint64_t(0));
+-    B.CreateStore(B.CreateInsertElement(V, element(R, Id, 1), 1), Attr);
+-    return Attr;
+-  }
+-  bool has(unsigned Stage) {
+-    for (auto &E : P.shaders)
+-      if (E.stage == Stage)
+-        return true;
+-    return false;
+-  }
+-  void choose(unsigned Stage, Frame R) {
+-    if (!has(Stage))
+-      return;
+-    auto *End = block();
+-    auto *Start = block();
+-    auto *None = End;
+-    if (Stage == RayGen && P.header.only) {
+-      None = block();
+-      IRBuilder<> In(None);
+-      auto *Told = In.CreateAdd(Dispatch, In.getInt64(PVG_DXR_FOREIGN));
+-      In.CreateAlignedStore(u(1), In.CreateIntToPtr(Told, I32->getPointerTo(1)), Align(4));
+-      In.CreateBr(End);
+-    }
+-    B.CreateCondBr(B.CreateICmpNE(R.record, B.getInt64(0)), Start, None);
+-    B.SetInsertPoint(Start);
+-    auto *Key = load(R.record, Stage == AnyHit ? 4 : Stage == Intersection ? 8 : 0, I32);
+-    auto *Switch = B.CreateSwitch(Key, None);
+-    CallableLevel NextLevel;
+-    R.nested = Stage == Callable ? &NextLevel : nullptr;
+-    for (auto &T : targets) {
+-      if (T.shader->stage != Stage || !failure.empty())
+-        continue;
+-      auto *Next = block();
+-      for (auto Key : T.keys)
+-        Switch->addCase(u(Key), Next);
+-      B.SetInsertPoint(Next);
+-      invoke(*T.shader, R, End);
+-    }
+-    B.SetInsertPoint(End);
+-  }
+-  void invoke(const Export &E, Frame R, BasicBlock *End);
+-  void nestedCall(Frame Child, BasicBlock *Continue);
+-  void trace(CallInst *Call, Frame Parent);
+-  void report(CallInst *Call, Frame R);
+-  Value *builtin(CallInst *Call, unsigned Id, Frame &R);
+-  bool local(CallInst *Call, const Export &E, Frame R);
+-  Error build();
+-};
+-
+-static unsigned opcode(CallInst *Call) {
+-  if (!Call || !Call->getCalledFunction() || Call->arg_empty() ||
+-      !Call->getCalledFunction()->getName().startswith("dx.op."))
+-    return ~0u;
+-  auto *N = dyn_cast<ConstantInt>(Call->getArgOperand(0));
+-  return N ? unsigned(N->getLimitedValue(UINT32_MAX)) : ~0u;
+-}
+-
+-} // namespace
+-
+-// Of D3D12_RAY_FLAGS those that keep a kind of shader from running.
+-enum : uint32_t { ForceOpaque = 0x1, SkipClosestHit = 0x8, CullNonOpaque = 0x80, SkipProcedural = 0x200 };
+-
+-unsigned traceRuns(CallInst *Trace) {
+-  unsigned Runs = PVG_DXR_KIND(Intersection) | PVG_DXR_KIND(AnyHit) | PVG_DXR_KIND(ClosestHit) | PVG_DXR_KIND(Miss);
+-  if (Trace->arg_size() != 16 || !Trace->getArgOperand(2)->getType()->isIntegerTy(32))
+-    return Runs;
+-  // Often only a culling flag is chosen at run time, and the others are fixed.
+-  auto Known = computeKnownBits(Trace->getArgOperand(2), Trace->getModule()->getDataLayout()).One.getZExtValue();
+-  if (Known & (ForceOpaque | CullNonOpaque))
+-    Runs &= ~PVG_DXR_KIND(AnyHit);
+-  if (Known & SkipClosestHit)
+-    Runs &= ~PVG_DXR_KIND(ClosestHit);
+-  if (Known & SkipProcedural)
+-    Runs &= ~PVG_DXR_KIND(Intersection);
+-  return Runs;
+-}
+-
+-unsigned shaderRuns(Function &F) {
+-  unsigned Runs = 0;
+-  for (auto &BB : F)
+-    for (auto &I : BB) {
+-      auto *Call = dyn_cast<CallInst>(&I);
+-      if (!Call)
+-        continue;
+-      auto Id = opcode(Call);
+-      if (Id == kOpTraceRay)
+-        Runs |= traceRuns(Call);
+-      else if (Id == kOpCallShader)
+-        Runs |= PVG_DXR_KIND(Callable);
+-      else if (!Call->getCalledFunction() || !Call->getCalledFunction()->isDeclaration())
+-        return ~0u; // a function of its own: not followed
+-    }
+-  return Runs;
+-}
+-
+-namespace {
+ void Kernel::nestedCall(Frame Child, BasicBlock *Continue) {
+   auto &Level = *Child.nested;
+   auto *Here = B.GetInsertBlock();
+@@ -388,8 +165,13 @@ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+       auto *Continue = Here->splitBasicBlock(Call);
+       Here->getTerminator()->eraseFromParent();
+       B.SetInsertPoint(Here);
+-      if (Id == kOpTraceRay && Call->arg_size() == 16)
+-        trace(Call, R);
++      if (Id == kOpTraceRay && Call->arg_size() == 16) {
++        if (sharedTrace(Call, R, Continue)) {
++          Call->eraseFromParent();
++          continue;
++        }
++        trace(SmallVector<Value *, 16>(Call->args()), traceRuns(Call), R);
++      }
+       else if (Id == kOpCallShader && Call->arg_size() == 3) {
+         // An out-of-range call is a no-op, like TraceRay at its depth
+         // limit. Do not reject valid shaders with an untaken recursive path.
+@@ -476,12 +258,12 @@ Value *Kernel::builtin(CallInst *Call, unsigned Id, Frame &R) {
+   return op(Query, Call->getType(), Args);
+ }
+ 
+-void Kernel::trace(CallInst *Call, Frame Parent) {
++void Kernel::trace(ArrayRef<Value *> Args, unsigned Runs, Frame Parent) {
+   // At the declared depth a further TraceRay would be undefined. Never let
+   // an invalid program turn into unbounded host or shader recursion.
+   if (Parent.depth >= P.header.depth)
+     return;
+-  auto arg = [&](unsigned i) { return Call->getArgOperand(i); };
++  auto arg = [&](unsigned i) { return Args[i]; };
+   Frame R;
+   R.depth = Parent.depth + 1;
+   R.callableDepth = Parent.callableDepth;
+@@ -489,10 +271,16 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   R.contribution = B.CreateAnd(arg(4), u(15));
+   R.multiplier = B.CreateAnd(arg(5), u(15));
+   R.tmax = arg(14);
+-  R.query = op(kOpAllocateRayQuery, I32, {u(P.header.flags & 0x300)});
++  if (shareTraces) {
++    // A name for one Metal query, which no jump between copies may hide.
++    IRBuilder<>::InsertPointGuard Guard(B);
++    B.SetInsertPoint(&*Main->getEntryBlock().getFirstInsertionPt());
++    R.query = op(kOpAllocateRayQuery, I32, {u(P.header.flags & 0x300)});
++  } else {
++    R.query = op(kOpAllocateRayQuery, I32, {u(P.header.flags & 0x300)});
++  }
+   op(kOpRayQuery_TraceRayInline, Void, {R.query, arg(1), arg(2), arg(3), arg(7), arg(8), arg(9), arg(10),
+                                          arg(11), arg(12), arg(13), arg(14)});
+-  auto Runs = traceRuns(Call);
+   bool Procedural = has(Intersection) && (Runs & PVG_DXR_KIND(Intersection));
+   R.anyHit = has(AnyHit) && (Runs & PVG_DXR_KIND(AnyHit));
+   R.reported = slot(ArrayType::get(I32, 8));
+@@ -816,6 +604,7 @@ Error Kernel::build() {
+   if (P.header.only && (llvm::count_if(P.shaders, [](auto &E) { return E.stage == RayGen; }) != 1 ||
+                         llvm::none_of(P.shaders, [&](auto &E) { return E.key == P.header.only && E.stage == RayGen; })))
+     return unsupported("DXR: not the kernel's own ray generation shader");
++  plan();
+   Frame R;
+   R.record = record(0, nullptr);
+   choose(RayGen, R);
+@@ -833,22 +622,7 @@ Error Kernel::build() {
+             return unsupported("DXR: dynamic allocation");
+           A->moveBefore(&*Main->getEntryBlock().getFirstInsertionPt());
+         }
+-  if (sharedCalls) {
+-    // Each continuation resumes only from its own call site, but that
+-    // site no longer dominates the return switch. Spill just the values
+-    // live across these edges. SROA below turns the slots back into PHIs.
+-    DominatorTree DT(*Main);
+-    SmallVector<Instruction *, 16> Spills;
+-    for (auto &BB : *Main)
+-      for (auto &I : BB)
+-        for (auto &Use : I.uses())
+-          if (!DT.dominates(&I, Use)) {
+-            Spills.push_back(&I);
+-            break;
+-          }
+-    for (auto *I : Spills)
+-      DemoteRegToStack(*I, false, &*Main->getEntryBlock().getFirstInsertionPt());
+-  }
++  repair();
+   if (verifyFunction(*Main, &errs()))
+     return unsupported("DXR: invalid generated ray dispatch");
+   LoopAnalysisManager LAM;
+@@ -881,7 +655,6 @@ Error Kernel::build() {
+   P.entry.resources.push_back(Data);
+   return Error::success();
+ }
+-} // namespace
+ 
+ Error lower(Pipeline &P, Module &M) {
+   M.setDataLayout("e-p:64:64-p1:64:64-i64:64-n8:16:32:64");
+diff --git a/src/airconv/dxil_rt_kernel.hpp b/src/airconv/dxil_rt_kernel.hpp
+new file mode 100644
+index 0000000..a7df9ff
+--- /dev/null
++++ b/src/airconv/dxil_rt_kernel.hpp
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// The kernel made of a state object's shaders: dxil_rt_dispatch.cpp builds it,
++// dxil_rt_share.cpp decides what its TraceRay sites share.
++#pragma once
++#include "dxil_rt.hpp"
++#include <array>
++#include <map>
++
++namespace dxmt::dxil::rt {
++// A dynamic selector can name any callable, including its caller. All
++// siblings share the next level's switch and return through a site index.
++struct CallableLevel {
++  BasicBlock *entry = nullptr;
++  PHINode *record = nullptr, *payload = nullptr, *site = nullptr;
++  SwitchInst *resume = nullptr;
++};
++
++// One copy of what a ray can start, for all TraceRay sites of one depth that
++// start the same kinds of shaders in the same scene. The payload goes in and
++// out by copy, as the callers' payloads differ in place and type.
++struct TraceLevel {
++  BasicBlock *entry = nullptr;
++  std::array<PHINode *, 15> args{};
++  PHINode *site = nullptr;
++  Value *payload = nullptr;
++  SwitchInst *resume = nullptr;
++};
++
++struct Frame {
++  unsigned depth = 0, callableDepth = 0;
++  CallableLevel *nested = nullptr;
++  bool candidate = false, anyHit = false;
++  Value *query = nullptr, *record = nullptr, *payload = nullptr, *attributes = nullptr;
++  Value *contribution = nullptr, *multiplier = nullptr, *kind = nullptr, *tmax = nullptr;
++  Value *decision = nullptr, *reported = nullptr, *reportedKind = nullptr;
++  Value *proceduralT = nullptr;
++};
++
++struct Kernel {
++  Pipeline &P;
++  Module &M;
++  LLVMContext &C;
++  IRBuilder<> B;
++  Type *I32, *F32, *I64, *Void;
++  Function *Main;
++  Value *Dispatch;
++  Value *Thread[3], *Extent[3];
++  struct Target {
++    const Export *shader;
++    SmallVector<unsigned, 1> keys;
++  };
++  SmallVector<Target, 16> targets;
++  std::map<unsigned, SmallVector<const pvg_dxr_binding *, 4>> roots;
++  unsigned copies = 0;
++  size_t instructions = 0;
++  bool sharedCalls = false, shareTraces = false;
++  uint64_t payloadBytes = 0;
++  std::map<std::array<uint64_t, 5>, TraceLevel> traces;
++  std::string failure;
++
++  Kernel(Pipeline &Pipe, Module &Mod)
++      : P(Pipe), M(Mod), C(M.getContext()), B(C), I32(B.getInt32Ty()), F32(B.getFloatTy()),
++        I64(B.getInt64Ty()), Void(B.getVoidTy()),
++        Main(Function::Create(FunctionType::get(Void, false), Function::ExternalLinkage, "pvg.rt.main", M)) {}
++
++  BasicBlock *block() { return BasicBlock::Create(C, "", Main); }
++  ConstantInt *u(unsigned V) { return B.getInt32(V); }
++  Value *slot(Type *T) {
++    IRBuilder<> Entry(&Main->getEntryBlock(), Main->getEntryBlock().getFirstInsertionPt());
++    return Entry.CreateAlloca(T);
++  }
++  Value *load(Value *Address, unsigned Offset, Type *T) {
++    auto *A = B.CreateAdd(Address, B.getInt64(Offset));
++    return B.CreateAlignedLoad(T, B.CreateIntToPtr(A, T->getPointerTo(1)), Align(4));
++  }
++  Value *op(unsigned Id, Type *T, ArrayRef<Value *> Args) {
++    SmallVector<Value *, 16> A{u(Id)};
++    A.append(Args.begin(), Args.end());
++    SmallVector<Type *, 16> Types;
++    for (auto *V : A)
++      Types.push_back(V->getType());
++    auto Name = "dx.op.pvg." + std::to_string(Id) + "." + std::to_string(Args.size());
++    auto Fn = M.getOrInsertFunction(Name, FunctionType::get(T, Types, false));
++    return B.CreateCall(Fn, A);
++  }
++  Value *state(Frame &R, unsigned Id, Type *T) { return op(Id, T, {R.query}); }
++  Value *element(Frame &R, unsigned Id, unsigned Axis) {
++    return op(Id, F32, {R.query, B.getInt8(Axis)});
++  }
++  // Only visit the captured vertices on an apparent duplicate. Equal
++  // distances, even in one geometry, do not imply a shared edge.
++  Value *sharedEdge(Frame &R, Value *Instance, Value *Geometry, Value *First, Value *Second) {
++    auto offset = [&](Value *Base, Value *Index, unsigned Stride) {
++      return B.CreateAdd(Base, B.CreateMul(B.CreateZExt(Index, I64), B.getInt64(Stride)));
++    };
++    auto *Scene = state(R, kOpPvgSceneAddress, I64);
++    auto *Instances = B.CreateAdd(Scene, load(Scene, 32, I64));
++    auto *Blas = load(offset(Instances, Instance, 64), 56, I64);
++    auto *Desc = offset(Blas, Geometry, 56);
++    auto *Vertices = B.CreateAdd(Blas, load(Desc, 64 + 40, I64));
++    auto *Stride = load(Desc, 64 + 48, I64);
++    auto point = [&](Value *Index) {
++      return B.CreateAdd(Vertices, B.CreateMul(B.CreateZExt(Index, I64), Stride));
++    };
++    auto end = [&](Value *Begin) {
++      return B.CreateSelect(B.CreateICmpEQ(B.CreateURem(Begin, u(3)), u(2)),
++                            B.CreateSub(Begin, u(2)), B.CreateAdd(Begin, u(1)));
++    };
++    auto same = [&](Value *A, Value *D) {
++      auto *X = point(A), *Y = point(D);
++      Value *Equal = B.getTrue();
++      for (unsigned i = 0; i != 12; i += 4)
++        Equal = B.CreateAnd(Equal, B.CreateICmpEQ(load(X, i, I32), load(Y, i, I32)));
++      return Equal;
++    };
++    return B.CreateAnd(same(First, end(Second)), same(end(First), Second));
++  }
++  Value *current(Frame &R) {
++    if (R.proceduralT)
++      return R.proceduralT;
++    auto *T = state(R, kOpRayQuery_CommittedRayT, F32);
++    return B.CreateSelect(B.CreateICmpEQ(state(R, kOpRayQuery_CommittedStatus, I32), u(0)), R.tmax, T);
++  }
++  Value *record(unsigned Offset, Value *Index) {
++    auto *Base = load(Dispatch, Offset, I64);
++    auto *Size = load(Dispatch, Offset + 8, I64);
++    Value *Delta = B.getInt64(0);
++    if (Index)
++      Delta = B.CreateMul(B.CreateZExt(Index, I64), load(Dispatch, Offset + 16, I64));
++    auto *Valid = B.CreateAnd(B.CreateICmpUGE(Size, B.getInt64(32)),
++                              B.CreateICmpULE(Delta, B.CreateSub(Size, B.getInt64(32))));
++    return B.CreateSelect(Valid, B.CreateAdd(Base, Delta), B.getInt64(0));
++  }
++  Value *hitRecord(Frame &R) {
++    Value *Geometry = state(R, R.candidate ? kOpRayQuery_CandidateGeometryIndex : kOpRayQuery_CommittedGeometryIndex, I32);
++    auto *Base = state(R, R.candidate ? kOpRayQuery_CandidateInstanceContributionToHitGroupIndex :
++                                        kOpRayQuery_CommittedInstanceContributionToHitGroupIndex, I32);
++    auto *Index = B.CreateAdd(Base, B.CreateAdd(R.contribution, B.CreateMul(R.multiplier, Geometry)));
++    return record(40, Index);
++  }
++  Value *triangle(Frame &R) {
++    auto *V2 = FixedVectorType::get(F32, 2);
++    auto *Attr = slot(V2);
++    unsigned Id = R.candidate ? kOpRayQuery_CandidateTriangleBarycentrics : kOpRayQuery_CommittedTriangleBarycentrics;
++    Value *V = B.CreateInsertElement(PoisonValue::get(V2), element(R, Id, 0), uint64_t(0));
++    B.CreateStore(B.CreateInsertElement(V, element(R, Id, 1), 1), Attr);
++    return Attr;
++  }
++  bool has(unsigned Stage) {
++    for (auto &E : P.shaders)
++      if (E.stage == Stage)
++        return true;
++    return false;
++  }
++  void choose(unsigned Stage, Frame R) {
++    if (!has(Stage))
++      return;
++    auto *End = block();
++    auto *Start = block();
++    auto *None = End;
++    if (Stage == RayGen && P.header.only) {
++      None = block();
++      IRBuilder<> In(None);
++      auto *Told = In.CreateAdd(Dispatch, In.getInt64(PVG_DXR_FOREIGN));
++      In.CreateAlignedStore(u(1), In.CreateIntToPtr(Told, I32->getPointerTo(1)), Align(4));
++      In.CreateBr(End);
++    }
++    B.CreateCondBr(B.CreateICmpNE(R.record, B.getInt64(0)), Start, None);
++    B.SetInsertPoint(Start);
++    auto *Key = load(R.record, Stage == AnyHit ? 4 : Stage == Intersection ? 8 : 0, I32);
++    auto *Switch = B.CreateSwitch(Key, None);
++    CallableLevel NextLevel;
++    R.nested = Stage == Callable ? &NextLevel : nullptr;
++    for (auto &T : targets) {
++      if (T.shader->stage != Stage || !failure.empty())
++        continue;
++      auto *Next = block();
++      for (auto Key : T.keys)
++        Switch->addCase(u(Key), Next);
++      B.SetInsertPoint(Next);
++      invoke(*T.shader, R, End);
++    }
++    B.SetInsertPoint(End);
++  }
++  void invoke(const Export &E, Frame R, BasicBlock *End);
++  void nestedCall(Frame Child, BasicBlock *Continue);
++  bool sharedTrace(CallInst *Call, Frame Parent, BasicBlock *Continue);
++  void trace(ArrayRef<Value *> Args, unsigned Runs, Frame Parent);
++  void plan();
++  void repair();
++  void report(CallInst *Call, Frame R);
++  Value *builtin(CallInst *Call, unsigned Id, Frame &R);
++  bool local(CallInst *Call, const Export &E, Frame R);
++  Error build();
++};
++
++inline unsigned opcode(CallInst *Call) {
++  if (!Call || !Call->getCalledFunction() || Call->arg_empty() ||
++      !Call->getCalledFunction()->getName().startswith("dx.op."))
++    return ~0u;
++  auto *N = dyn_cast<ConstantInt>(Call->getArgOperand(0));
++  return N ? unsigned(N->getLimitedValue(UINT32_MAX)) : ~0u;
++}
++
++} // namespace dxmt::dxil::rt
+diff --git a/src/airconv/dxil_rt_share.cpp b/src/airconv/dxil_rt_share.cpp
+new file mode 100644
+index 0000000..f3eb17e
+--- /dev/null
++++ b/src/airconv/dxil_rt_share.cpp
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// What a ray may start, and one copy of it for several TraceRay sites.
++#include "dxil_rt_kernel.hpp"
++#include "llvm/Analysis/ValueTracking.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/Support/KnownBits.h"
++#include "llvm/Transforms/Utils/Local.h"
++
++namespace dxmt::dxil::rt {
++// Of D3D12_RAY_FLAGS those that keep a kind of shader from running.
++enum : uint32_t { ForceOpaque = 0x1, SkipClosestHit = 0x8, CullNonOpaque = 0x80, SkipProcedural = 0x200 };
++
++unsigned traceRuns(CallInst *Trace) {
++  unsigned Runs = PVG_DXR_KIND(Intersection) | PVG_DXR_KIND(AnyHit) | PVG_DXR_KIND(ClosestHit) | PVG_DXR_KIND(Miss);
++  if (Trace->arg_size() != 16 || !Trace->getArgOperand(2)->getType()->isIntegerTy(32))
++    return Runs;
++  // Often only a culling flag is chosen at run time, and the others are fixed.
++  auto Known = computeKnownBits(Trace->getArgOperand(2), Trace->getModule()->getDataLayout()).One.getZExtValue();
++  if (Known & (ForceOpaque | CullNonOpaque))
++    Runs &= ~PVG_DXR_KIND(AnyHit);
++  if (Known & SkipClosestHit)
++    Runs &= ~PVG_DXR_KIND(ClosestHit);
++  if (Known & SkipProcedural)
++    Runs &= ~PVG_DXR_KIND(Intersection);
++  return Runs;
++}
++
++unsigned shaderRuns(Function &F) {
++  unsigned Runs = 0;
++  for (auto &BB : F)
++    for (auto &I : BB) {
++      auto *Call = dyn_cast<CallInst>(&I);
++      if (!Call)
++        continue;
++      auto Id = opcode(Call);
++      if (Id == kOpTraceRay)
++        Runs |= traceRuns(Call);
++      else if (Id == kOpCallShader)
++        Runs |= PVG_DXR_KIND(Callable);
++      else if (!Call->getCalledFunction() || !Call->getCalledFunction()->isDeclaration())
++        return ~0u; // a function of its own: not followed
++    }
++  return Runs;
++}
++
++// Source instructions of the whole kernel if every site had a copy of its own.
++constexpr uint64_t ShareAbove = 65536;
++
++// False: this site gets a copy of its own.
++bool Kernel::sharedTrace(CallInst *Call, Frame Parent, BasicBlock *Continue) {
++  // A scene that is not one fixed descriptor cannot be chosen at run time.
++  auto *Scene = dyn_cast<CallInst>(Call->getArgOperand(1));
++  auto *Payload = Call->getArgOperand(15);
++  if (!shareTraces || Parent.depth >= P.header.depth || opcode(Scene) != kOpCreateHandle || Scene->arg_size() != 5 ||
++      !isa<ConstantInt>(Scene->getArgOperand(2)) || !isa<ConstantInt>(Scene->getArgOperand(3)))
++    return false;
++  auto number = [&](unsigned i) { return cast<ConstantInt>(Scene->getArgOperand(i))->getZExtValue(); };
++  auto Runs = traceRuns(Call);
++  auto &Level = traces[{Parent.depth, Parent.callableDepth, Runs, number(2), number(3)}];
++  auto *Here = B.GetInsertBlock();
++  bool First = !Level.entry;
++  if (First) {
++    Level.entry = block();
++    IRBuilder<> In(Level.entry);
++    for (unsigned i = 2; i < 15; ++i)
++      Level.args[i] = In.CreatePHI(Call->getArgOperand(i)->getType(), 2);
++    Level.site = In.CreatePHI(I32, 2);
++    Level.payload = slot(ArrayType::get(I32, (payloadBytes + 3) / 4));
++  }
++  auto *Type = Payload->getType()->getNonOpaquePointerElementType();
++  auto *Copy = B.CreatePointerCast(Level.payload, Payload->getType());
++  B.CreateAlignedStore(B.CreateAlignedLoad(Type, Payload, Align(4)), Copy, Align(4));
++  auto *Index = u(Level.site->getNumIncomingValues());
++  for (unsigned i = 2; i < 15; ++i)
++    Level.args[i]->addIncoming(Call->getArgOperand(i), Here);
++  Level.site->addIncoming(Index, Here);
++  B.CreateBr(Level.entry);
++  auto *Back = block();
++  B.SetInsertPoint(Back);
++  Copy = B.CreatePointerCast(Level.payload, Payload->getType());
++  B.CreateAlignedStore(B.CreateAlignedLoad(Type, Copy, Align(4)), Payload, Align(4));
++  B.CreateBr(Continue);
++  if (!First) {
++    Level.resume->addCase(Index, Back);
++    sharedCalls = true;
++    return true;
++  }
++  B.SetInsertPoint(Level.entry);
++  auto *Own = Scene->clone();
++  B.Insert(Own);
++  SmallVector<Value *, 16> Args(Level.args.begin(), Level.args.end());
++  Args[1] = Own;
++  Args.push_back(Level.payload);
++  trace(Args, Runs, Parent);
++  if (failure.empty())
++    Level.resume = B.CreateSwitch(Level.site, Back);
++  return true;
++}
++
++// Copies stay as long as the kernel is small: they run faster, as nothing has
++// to survive a jump. Otherwise the sites share.
++void Kernel::plan() {
++  struct Body {
++    uint64_t size = 0;
++    SmallVector<unsigned, 4> sites;
++    unsigned calls = 0;
++  };
++  std::map<const Function *, Body> Bodies;
++  auto body = [&](const Target &T) -> Body & {
++    auto *F = M.getFunction(T.shader->function);
++    auto [It, Fresh] = Bodies.try_emplace(F);
++    if (Fresh && F) {
++      It->second.size = F->getInstructionCount();
++      for (auto &BB : *F)
++        for (auto &I : BB) {
++          auto *Call = dyn_cast<CallInst>(&I);
++          auto Id = opcode(Call);
++          It->second.calls += Id == kOpCallShader;
++          if (Id != kOpTraceRay || Call->arg_size() != 16 || !Call->getArgOperand(15)->getType()->isPointerTy())
++            continue;
++          It->second.sites.push_back(traceRuns(Call));
++          auto *Type = Call->getArgOperand(15)->getType()->getNonOpaquePointerElementType();
++          payloadBytes = std::max(payloadBytes, uint64_t(M.getDataLayout().getTypeAllocSize(Type)));
++        }
++    }
++    return It->second;
++  };
++  uint64_t Callables = 0;
++  for (auto &T : targets)
++    if (T.shader->stage == Callable)
++      Callables += body(T).size;
++  // From the deepest ray up: what one site adds, by the kinds it starts.
++  constexpr uint64_t Most = 1ull << 40;
++  std::map<unsigned, uint64_t> Below;
++  auto grown = [&](const Target &T) {
++    auto &F = body(T);
++    uint64_t Size = F.size + F.calls * Callables;
++    for (auto Runs : F.sites)
++      Size += Below[Runs];
++    return std::min(Size, Most);
++  };
++  for (unsigned Depth = P.header.depth; Depth; --Depth) {
++    std::map<unsigned, uint64_t> Here;
++    for (unsigned Runs = 0; Runs != 1u << Callable; Runs += 1u << Intersection)
++      for (auto &T : targets)
++        if (Runs >> T.shader->stage & 1)
++          Here[Runs] = std::min(Here[Runs] + grown(T), Most);
++    Below = std::move(Here);
++  }
++  uint64_t Total = 0;
++  for (auto &T : targets)
++    if (T.shader->stage == RayGen)
++      Total = std::min(Total + grown(T), Most);
++  shareTraces = P.header.flags & PVG_DXR_SHARE || (Total > ShareAbove && !(P.header.flags & PVG_DXR_COPY));
++}
++
++// A continuation resumes only from its own call site, but that site no longer
++// dominates the switch back. Make handles again where they are used, as they
++// must stay readable, and spill the other values live across these edges. SROA
++// turns the slots back into PHIs.
++void Kernel::repair() {
++  // With one site nothing was shared.
++  for (auto &[Key, Level] : traces)
++    if (Level.site->getNumIncomingValues() == 1) {
++      for (auto *Phi : make_range(Level.args.begin() + 2, Level.args.end())) {
++        Phi->replaceAllUsesWith(Phi->getIncomingValue(0));
++        Phi->eraseFromParent();
++      }
++      BranchInst::Create(Level.resume->getDefaultDest(), Level.resume);
++      Level.resume->eraseFromParent();
++      Level.site->eraseFromParent();
++    }
++  if (!sharedCalls)
++    return;
++  DominatorTree DT(*Main);
++  SmallVector<Use *, 32> Handles;
++  auto lost = [&](Instruction &I) {
++    for (auto &Use : I.uses())
++      if (!DT.dominates(&I, Use))
++        Handles.push_back(&Use);
++  };
++  auto handle = [](Value *V) {
++    auto *T = dyn_cast<StructType>(V->getType());
++    return isa<CallInst>(V) && T && T->hasName() && T->getName().startswith("dx.types.Handle");
++  };
++  for (auto &BB : *Main)
++    for (auto &I : BB)
++      if (handle(&I))
++        lost(I);
++  while (!Handles.empty()) {
++    auto *Use = Handles.pop_back_val();
++    auto *User = cast<Instruction>(Use->getUser());
++    auto *Again = cast<Instruction>(Use->get())->clone();
++    auto *Phi = dyn_cast<PHINode>(User);
++    Again->insertBefore(Phi ? Phi->getIncomingBlock(*Use)->getTerminator() : User);
++    Use->set(Again);
++    for (auto &Operand : Again->operands())
++      if (handle(Operand) && !DT.dominates(cast<Instruction>(Operand), Again))
++        Handles.push_back(&Operand);
++  }
++  SmallVector<Instruction *, 16> Spills;
++  for (auto &BB : *Main)
++    for (auto &I : BB)
++      for (auto &Use : I.uses())
++        if (!DT.dominates(&I, Use)) {
++          Spills.push_back(&I);
++          break;
++        }
++  for (auto *I : Spills)
++    DemoteRegToStack(*I, false, &*Main->getEntryBlock().getFirstInsertionPt());
++}
++} // namespace dxmt::dxil::rt
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index ad5dea4..7822a11 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -21,6 +21,7 @@ airconv_src = files([
+  'dxil_converter.cpp',
+  'dxil_rt.cpp',
+  'dxil_rt_dispatch.cpp',
++ 'dxil_rt_share.cpp',
+  'dxil_metadata.cpp',
+  'dxil_lower_sm66.cpp',
+  'dxil_lower_globals.cpp',

@@ -1,0 +1,20 @@
+diff --git a/src/d3d12/d3d12_command_queue_rays.inc b/src/d3d12/d3d12_command_queue_rays.inc
+index 7b2d9de..2b7ef69 100644
+--- a/src/d3d12/d3d12_command_queue_rays.inc
++++ b/src/d3d12/d3d12_command_queue_rays.inc
+@@ -129,12 +129,14 @@
+       scope.Alone();
+       scope.Turn();
+       handed.waitUntilCompleted();
++      // The answers may be there though the GPU was lost behind them.
++      bool lost = handed.status() != WMTCommandBufferStatusCompleted || RuxnKosmGpuLost();
+       std::atomic_thread_fence(std::memory_order_acquire);
+       memcpy(answers, queue.ray_answers_mapped_, sizeof(RayAnswer) * n);
+       if (queue.CountRays())
+         queue.NoteAsk(segments, n, start);
+       begin();
+-      return true;
++      return !lost;
+     }
+ 
+     // That takes long, so the other queues go on, and the GPU is asked again.
