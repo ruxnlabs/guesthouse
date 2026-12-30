@@ -214,7 +214,6 @@ mod gate_order;
 mod handles;
 mod indirect;
 mod io_space;
-mod lock_budget;
 mod map_bounds;
 mod memory_told;
 mod opening;
