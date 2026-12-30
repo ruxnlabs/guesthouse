@@ -45,10 +45,10 @@ const INVALID_GPU_ID: u32 = 0xFFFF_FFFF;
 /// Where a listed control carries a handle or a route, as (command, offset, length) in its
 /// parameters. The guest's handles name nothing here, so these are zeroed before the control runs.
 /// Offsets are from `NV0080_CTRL_DMA_ADV_SCHED_GET_VA_CAPS_PARAMS` (`hVASpace`),
-/// `NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS` and `NV0080_CTRL_GR_GET_INFO_V2_PARAMS`
-/// (`grRouteInfo`, a flags word and a 64-bit route).
-const HANDLE_FIELDS: [(u32, usize, usize); 3] =
-    [(0x0080_1806, 164, 4), (0x2080_121B, 10248, 16), (0x2080_1228, 512, 16)];
+/// `NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS`, `NV2080_CTRL_GR_GET_GLOBAL_SM_ORDER_PARAMS` and
+/// `NV0080_CTRL_GR_GET_INFO_V2_PARAMS` (`grRouteInfo`, a flags word and a 64-bit route).
+const HANDLE_FIELDS: [(u32, usize, usize); 4] =
+    [(0x0080_1806, 164, 4), (0x2080_012F, 1648, 16), (0x2080_121B, 10248, 16), (0x2080_1228, 512, 16)];
 
 /// Zeroes the handle fields of a listed control's parameters.
 fn clear_handles(command: u32, params: &mut [u8]) {
@@ -414,6 +414,7 @@ mod tests {
         });
         let mut device = Device::open(rm, &crate::profile::HOST_620).unwrap();
         let mut data = control(ECC_STATUS, 1664);
+        put(&mut data, CONTROL_PARAMS + 1644, 0xABCD);
         put(&mut data, CONTROL_PARAMS + 1648, 0xABCD);
         run(&mut device, &NO_FACTS, &mut data).unwrap();
         let sent = device.rm.calls.iter().find_map(|call| match call {
@@ -422,7 +423,8 @@ mod tests {
         });
         let sent = sent.expect("it reached the RM");
         assert_eq!(sent.len(), 1824);
-        assert_eq!(get(&sent, 1808), Some(0xABCD));
+        assert_eq!(get(&sent, 1804), Some(0xABCD));
+        assert_eq!(get(&sent, 1808), Some(0), "the route is zeroed before it moves");
         assert_eq!(data[CONTROL_PARAMS + 1640], 1);
         assert_eq!(get(&data, CONTROL_PARAMS + 1644), Some(7));
         assert_eq!(get(&data, CONTROL_STATUS), Some(0));
