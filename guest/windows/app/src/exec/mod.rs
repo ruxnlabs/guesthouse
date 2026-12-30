@@ -55,6 +55,9 @@ mod frames;
 mod handover;
 #[cfg(windows)]
 mod job;
+// Nothing uses it before the agent offers it to the host.
+#[allow(dead_code)]
+mod lens;
 mod link;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod listen;
