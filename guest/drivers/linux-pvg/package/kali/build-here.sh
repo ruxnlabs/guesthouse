@@ -19,8 +19,8 @@ apt-get -q -y install --no-install-recommends \
 	build-essential bc bison flex libelf-dev libssl-dev dwarves curl ca-certificates git \
 	python3 dpkg-dev kmod binutils xz-utils tar \
 	meson ninja-build pkg-config cmake python3-mako python3-yaml python3-packaging python3-ply \
-	glslang-tools spirv-tools clang lld llvm-dev libclang-dev libclang-cpp-dev libclc-dev \
-	libspirv-llvm-translator-dev \
+	glslang-tools spirv-tools spirv-tools-dev llvm-21-dev clang-21 lld-21 \
+	libclang-21-dev libclang-cpp21-dev libclc-21-dev libllvmspirvlib-21-dev \
 	libvulkan-dev libdrm-dev libexpat1-dev libudev-dev libwayland-dev wayland-protocols \
 	libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev \
 	libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-randr0-dev \
@@ -58,7 +58,7 @@ pin=$(pvg_kosm_pin "$root")
 mkdir -p "$work/dl"
 pvg_fetch_mesa "$work/kosm-src" "$pin"
 pvg_fetch_protocols "$work/dl/wayland-protocols-1.50.tar.xz"
-HOME=$work PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=no sh "$here/../vm-mesa.sh"
+PATH="/usr/lib/llvm-21/bin:$PATH" HOME=$work PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=no sh "$here/../vm-mesa.sh"
 
 icd=$work/kosm-stage/opt/kosm-mesa/lib/libvulkan_kosmickrisp.so
 mkdir -p "$out"

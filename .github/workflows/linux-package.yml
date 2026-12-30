@@ -112,7 +112,6 @@ jobs:
   build-alpine:
     name: package on Alpine 3.25 arm64
     runs-on: ubuntu-24.04-arm
-    container: alpine:3.25
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,13 +120,21 @@ jobs:
       - name: Build Alpine APKs
         run: |
           set -eu
-          sh guest/drivers/linux-pvg/package/alpine/build.sh target/linux-pvg/alpine
-          . guest/drivers/linux-pvg/package/lib.sh
-          out=target/linux-pvg/alpine/3.25/aarch64
-          version=$(tr -d '[:space:]' < guest/drivers/linux-pvg/package/version.txt)
-          files=$(cd "$out" && ls -1 guesthouse-kosm-lts-*.apk guesthouse-kosm-mesa-*.apk guesthouse-kosm-mesa-openrc-*.apk ./*.rsa.pub APKINDEX.tar.gz SHA256SUMS | sed 's|^\./||')
-          # shellcheck disable=SC2086 # APK filenames have no spaces
-          pvg_write_manifest_files "$out" "$version" $files
+          mkdir -p target/linux-pvg/alpine
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/target/linux-pvg/alpine:/out" \
+            -w /src \
+            alpine:3.25 sh -eu -c '
+              sh guest/drivers/linux-pvg/package/alpine/build.sh /out
+              . guest/drivers/linux-pvg/package/lib.sh
+              out=/out/3.25/aarch64
+              version=$(tr -d "[:space:]" < guest/drivers/linux-pvg/package/version.txt)
+              files=$(cd "$out" && ls -1 guesthouse-kosm-lts-*.apk guesthouse-kosm-mesa-*.apk guesthouse-kosm-mesa-openrc-*.apk ./*.rsa.pub APKINDEX.tar.gz SHA256SUMS | sed "s|^\./||")
+              # shellcheck disable=SC2086 # APK filenames have no spaces
+              pvg_write_manifest_files "$out" "$version" $files
+              chmod -R a+rX /out
+            '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-driver-package-alpine
