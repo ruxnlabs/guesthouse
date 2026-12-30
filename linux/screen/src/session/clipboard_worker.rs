@@ -24,6 +24,17 @@ use std::time::Duration;
 const BETWEEN_LOOKS: Duration = Duration::from_secs(1);
 const BETWEEN_STARTS: Duration = Duration::from_secs(5);
 const SOCKET_RETRY: Duration = Duration::from_secs(2);
+/// How long after the window lost the keyboard a guest's copy still counts as made while it had it:
+/// the guest is looked at once in a while, so a copy can come to light after the user has gone on.
+const AFTER_FOCUS: Duration = Duration::from_secs(3);
+
+/// Whether what the guest copied may become the host's clipboard: only a copy made while the
+/// window had the keyboard, as nothing else is the user's doing. `without` is how long it has been
+/// without it, if it is.
+pub fn guest_copy_counts(without: Option<Duration>) -> bool {
+    without.is_none_or(|gone| gone <= AFTER_FOCUS)
+}
+
 const HELLO_LINE: &[u8] = b"{\"hello\":1}\n";
 
 pub struct ClipboardWorker {
@@ -335,5 +346,12 @@ mod tests {
 
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_guests_copy_counts_with_the_keyboard_and_a_little_after() {
+        assert!(guest_copy_counts(None));
+        assert!(guest_copy_counts(Some(Duration::from_secs(1))));
+        assert!(!guest_copy_counts(Some(Duration::from_secs(60))));
     }
 }
