@@ -27,6 +27,8 @@ alive_word=GUESTHOUSE_RECIPE_ALIVE
 # the guest's disk before it is let go.
 said_most=8192
 said_spare=1048576
+# How much of it is too much to wait any longer for the step to pause while its end is copied.
+said_too_much=67108864
 # How often the processes of a step are looked for.
 look_seconds=1
 # How long a step has to end by itself, and then after it is killed, in half seconds.
@@ -440,15 +442,44 @@ look() {
         awk '/^[rw]char:/ { bytes += $2 } END { printf "%.0f", bytes }') || return 1
     size=$(stat -c %s "$2" 2>/dev/null) || size=0
     if [ "$size" -ge $((let_go + said_most + said_spare)) ]; then
-        let_go=$((size - said_most))
         # The room of all but the end goes, and the file's size stays, which is how much was said. Where
         # that can't be done the end goes to a file of its own and then all of it goes: the step writes on
         # where it was, so the size comes back.
-        if ! fallocate --punch-hole --offset 0 --length "$let_go" "$2" 2>/dev/null; then
-            tail -c "$said_most" "$2" >"$2.end" 2>/dev/null || :
-            : >"$2"
+        if fallocate --punch-hole --offset 0 --length "$((size - said_most))" "$2" 2>/dev/null ||
+            keep_end "$1" "$2" "$((size - let_go))"; then
+            let_go=$((size - said_most))
         fi
     fi
+}
+
+# Copies the end of the file $2 and lets go of all of it. What the step, whose first process is $1, says after
+# the copy and before the file goes is lost, and that can be the last it says. So the copy is made again when
+# it said something meanwhile. Says no when it never paused, and nothing goes until a later look, unless the
+# file takes $3 bytes and that is too much to wait any longer.
+keep_end() {
+    copies=0
+    said_to "$1" "$2"
+    while :; do
+        copied_to=$written_to
+        tail -c "$said_most" "$2" >"$2.end" 2>/dev/null || :
+        said_to "$1" "$2"
+        copies=$((copies + 1))
+        if [ "$written_to" = "$copied_to" ]; then break; fi
+        if [ "$copies" -ge 5 ]; then
+            if [ "$3" -ge "$said_too_much" ]; then break; fi
+            return 1
+        fi
+    done
+    : >"$2"
+}
+
+# Puts how far the step has written in the file $2 in $written_to. Its first process $1 tells that without a
+# program being started, so next to nothing can be said between this and what is done by it. One that has
+# ended doesn't, and then the file's size does.
+said_to() {
+    written_to=
+    { read -r _ written_to <"/proc/$1/fdinfo/1"; } 2>/dev/null ||
+        written_to=$(stat -c %s "$2" 2>/dev/null) || :
 }
 
 # Says that the step is alive when it did anything since this last said so: said something, started or
