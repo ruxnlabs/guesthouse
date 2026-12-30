@@ -325,3 +325,12 @@ images. Each line should end with `ok` and the last with `PASS`. Add
 the count buffer says 100,000. `RUXN_MULTI_DRAW=0` goes back to one
 indirect draw a command, as on a Mac without the feature. Another number is
 the least MaxCommandCount handed over in one record (32 without it).
+
+## Checking that compiled shaders are freed
+
+Build this test for the wanted architecture and run it on Windows beside
+`winemetal.dll`, or `winemetal32.dll` on x86. It makes and releases 4096 copies
+of 8 KiB, needs no GPU, and fails if the process keeps more than 8 MiB of them.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/wm_data_test.c -o wm_data_test.exe -lpsapi
