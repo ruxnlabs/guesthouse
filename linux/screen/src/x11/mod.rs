@@ -11,6 +11,7 @@ use crate::frames::screen_frame::{Placement, fit_picture};
 use crate::frames::{CursorUpdate, FrameSource, SlotFrame};
 use crate::gpu_reset;
 use crate::session::ScreenSession;
+use crate::session::clipboard_worker::guest_copy_counts;
 use crate::session::files_worker::FileEvent;
 use crate::session::x11_button_name;
 use crate::size;
@@ -61,6 +62,8 @@ pub struct X11Screen {
     pub(super) maximized: bool,
     pub(super) placement: Placement,
     pub(super) overlay_dirty: bool,
+    /// When the window lost the keyboard, while it is without it.
+    pub(super) unfocused_since: Option<Instant>,
     spinner_phase: f32,
     rel_rem_x: f64,
     rel_rem_y: f64,
@@ -215,7 +218,12 @@ impl X11Screen {
                 && let Some(ref mut cw) = s.session.clipboard
                 && let Some(text) = cw.on_guest_text(text)
             {
-                s.clip.set_clipboard(&s.conn, s.window, &s.atoms, text);
+                // X11 lets any window take the clipboard at any time, so it is held to here.
+                if guest_copy_counts(s.unfocused_since.map(|since| since.elapsed())) {
+                    s.clip.set_clipboard(&s.conn, s.window, &s.atoms, text);
+                } else {
+                    cw.take_pending_for_host();
+                }
             }
         });
         let _ = loop_handle.insert_source(files_rx, |ev, _, s: &mut Self| {
@@ -297,6 +305,7 @@ impl X11Screen {
             maximized: false,
             placement: Placement { x: 0.0, y: 0.0, width: i32::from(init_w), height: i32::from(init_h) },
             overlay_dirty: true,
+            unfocused_since: Some(Instant::now()),
             spinner_phase: 0.0,
             rel_rem_x: 0.0,
             rel_rem_y: 0.0,
@@ -428,6 +437,7 @@ impl X11Screen {
             // a focus feedback loop with IMEs like ibus.
             XEvent::FocusIn(ev) if ev.mode == NotifyMode::NORMAL => {
                 self.session.focused = true;
+                self.unfocused_since = None;
                 self.input.set_keyboard_grab(
                     &self.conn,
                     self.window,
@@ -437,6 +447,7 @@ impl X11Screen {
             }
             XEvent::FocusOut(ev) if ev.mode == NotifyMode::NORMAL => {
                 self.session.focused = false;
+                self.unfocused_since = Some(Instant::now());
                 self.session.release_all_input();
                 let (next, step) = self.session.capture.dropped();
                 self.session.capture = next;
