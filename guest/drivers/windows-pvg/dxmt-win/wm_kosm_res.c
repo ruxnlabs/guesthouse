@@ -243,6 +243,11 @@ obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo
 	return h;
 }
 
+bool wm_kosm_temp_buffer(uint64_t size, uint32_t *id, uint64_t *gpu)
+{
+	return create_host_buffer(0, 0, size, 0, id, gpu);
+}
+
 obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next)
 {
 	bool want_priv = !visibility_next && (info->options & 0xf0) == WMTResourceStorageModePrivate;

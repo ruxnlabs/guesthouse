@@ -1,0 +1,40 @@
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+index 28c6c12..c6de177 100644
+--- a/src/airconv/nt/dxil_ray_query.cpp
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -83,8 +83,6 @@ Converter::PrepareRayQueries() {
+       auto &Q = queries_[C];
+       Q = {query(ir, "allocate", T, {}), ir.CreateAlloca(rayInputs(ir)),
+            ir.CreateAlloca(I32), ir.CreateAlloca(I32), uint32_t(Flags->getZExtValue())};
+-      ir.CreateStore(ConstantPointerNull::get(I32->getPointerTo(1)), ir.CreateStructGEP(rayInputs(ir), Q.scene, 0));
+-      ir.CreateStore(ir.getInt32(0), Q.steps);
+     }
+   }
+   return Error::success();
+@@ -98,11 +96,9 @@ Converter::FreeRayQueries() {
+ 
+ Expected<Value *>
+ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+-  if (Op == kOpAllocateRayQuery)
+-    return nullptr;
+   if (Call.arg_size() < 2)
+     return unsupported("dxil: missing query");
+-  auto It = queries_.find(Call.getArgOperand(1));
++  auto It = queries_.find(Op == kOpAllocateRayQuery ? &Call : Call.getArgOperand(1));
+   if (It == queries_.end())
+     return unsupported("dxil: indirect RayQuery handle");
+   auto &R = It->second;
+@@ -147,6 +143,13 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+     return ir.CreateExtractElement(V, *Index);
+   };
+   switch (Op) {
++  case kOpAllocateRayQuery:
++    // The Metal object is made once for the shader. In a loop the query is a
++    // new one each time round and must not know the last ray.
++    ir.CreateStore(Constant::getNullValue(rayInputs(ir)), R.scene);
++    ir.CreateStore(ir.getInt32(R.static_flags), R.flags);
++    ir.CreateStore(ir.getInt32(0), R.steps);
++    return nullptr;
+   case kOpRayQuery_TraceRayInline: {
+     if (Call.arg_size() != 13)
+       return unsupported("dxil: bad TraceRayInline signature");

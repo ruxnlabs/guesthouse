@@ -246,75 +246,115 @@ static HRESULT APIENTRY enum_meta_command_params(D3D12DDI_HDEVICE h, GUID id, D3
 
 // --- Raytracing Acceleration Structure Prebuild Info (0054 / DXR 1.1) ---
 
-static UINT64 rt_desc_prim_count(const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *in,
-				 UINT *shape_out)
+// The DDI and D3D12 use the same descriptors, including arrays of pointers.
+// Check the embedded unions before handing them to the inner device. DXMT
+// copies these CPU descriptors at recording time, leaving all GPU VAs intact.
+typedef D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 RT_DDI_INPUTS;
+typedef D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS RT_INPUTS;
+typedef D3D12DDI_RAYTRACING_GEOMETRY_DESC_0054 RT_DDI_GEOMETRY;
+typedef D3D12_RAYTRACING_GEOMETRY_DESC RT_GEOMETRY;
+typedef D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC_0054 RT_DDI_POST;
+typedef D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC RT_POST;
+_Static_assert(sizeof(RT_DDI_INPUTS) == sizeof(RT_INPUTS), "DXR inputs");
+_Static_assert(sizeof(RT_DDI_GEOMETRY) == sizeof(RT_GEOMETRY), "DXR geometry");
+_Static_assert(sizeof(RT_DDI_POST) == sizeof(RT_POST), "DXR postbuild");
+SAME_SLOT(RT_DDI_INPUTS, RT_INPUTS, InstanceDescs);
+SAME_SLOT(RT_DDI_INPUTS, RT_INPUTS, DescsLayout);
+SAME_SLOT(RT_DDI_GEOMETRY, RT_GEOMETRY, Triangles);
+SAME_SLOT(RT_DDI_GEOMETRY, RT_GEOMETRY, Triangles.VertexBuffer);
+SAME_SLOT(RT_DDI_GEOMETRY, RT_GEOMETRY, Triangles.IndexBuffer);
+SAME_SLOT(RT_DDI_GEOMETRY, RT_GEOMETRY, AABBs.AABBs);
+SAME_SLOT(RT_DDI_POST, RT_POST, InfoType);
+
+static D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS APIENTRY rt_check_identifier(
+		D3D12DDI_HDEVICE h, D3D12DDI_SERIALIZED_DATA_TYPE type,
+		const D3D12DDI_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER_0054 *id)
 {
-	UINT i;
-	UINT64 total = 0;
-
-	if (in->Type == D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-		*shape_out = UMD12_KOSM_AS_INSTANCES;
-		return in->NumDescs;
-	}
-	*shape_out = UMD12_KOSM_AS_TRIANGLES;
-	for (i = 0; i < in->NumDescs; i++) {
-		const D3D12DDI_RAYTRACING_GEOMETRY_DESC_0054 *g =
-			(in->DescsLayout == D3D12DDI_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS)
-			? (in->ppGeometryDescs ? in->ppGeometryDescs[i] : NULL)
-			: (in->pGeometryDescs ? &in->pGeometryDescs[i] : NULL);
-
-		if (!g)
-			continue;
-		if (g->Type == D3D12DDI_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
-			*shape_out = UMD12_KOSM_AS_BOXES;
-			total += g->AABBs.AABBCount;
-		} else if (g->Type == D3D12DDI_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
-			UINT n = g->Triangles.IndexCount ? (g->Triangles.IndexCount / 3u) :
-				 (g->Triangles.VertexCount / 3u);
-			total += n;
-		}
-	}
-	return total;
+	UMD12_DEVICE *dev = h.pDrvPrivate;
+	ID3D12Device5 *device;
+	D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER data;
+	_Static_assert(sizeof(data) == sizeof(*id), "DXR serialization identifier");
+	if (!dev || !dev->inner ||
+	    FAILED(ID3D12Device_QueryInterface(dev->inner, &IID_ID3D12Device5, (void **)&device)))
+		return D3D12DDI_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE;
+	if (id)
+		umd_copy(&data, id, sizeof(data));
+	D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS status = ID3D12Device5_CheckDriverMatchingIdentifier(
+		device, (D3D12_SERIALIZED_DATA_TYPE)type, id ? &data : NULL);
+	ID3D12Device5_Release(device);
+	return (D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS)status;
 }
 
-static void APIENTRY get_rt_as_prebuild_info(
-	D3D12DDI_HDEVICE h,
-	const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *inputs,
-	D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_0054 *out)
+static void APIENTRY get_rt_as_prebuild_info(D3D12DDI_HDEVICE h, const RT_DDI_INPUTS *inputs,
+		D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_0054 *out)
 {
-	UINT shape = UMD12_KOSM_AS_TRIANGLES;
-	UINT64 prims, res = 0, scratch = 0, update = 0;
+	UMD12_DEVICE *dev = h.pDrvPrivate;
+	ID3D12Device5 *device;
+	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {0};
+	RT_INPUTS in;
 
-	UNREFERENCED_PARAMETER(h);
 	if (!out)
 		return;
 	umd_zero(out, sizeof(*out));
-	if (!inputs)
+	if (!dev || !dev->inner || !inputs ||
+	    FAILED(ID3D12Device_QueryInterface(dev->inner, &IID_ID3D12Device5, (void **)&device)))
 		return;
-	prims = rt_desc_prim_count(inputs, &shape);
-	if (prims <= UMD12_KOSM_AS_MAX_COUNT &&
-	    umd12_inner_query_as_sizes(shape, (UINT)prims, &res, &scratch) && res > 0) {
-		out->ResultDataMaxSizeInBytes = umd12_align_up_256(res);
-		out->ScratchDataSizeInBytes = umd12_align_up_256(scratch);
-		out->UpdateScratchDataSizeInBytes = umd12_align_up_256(scratch);
-		return;
+	umd_copy(&in, inputs, sizeof(in));
+	ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(device, &in, &info);
+	ID3D12Device5_Release(device);
+	out->ResultDataMaxSizeInBytes = info.ResultDataMaxSizeInBytes;
+	out->ScratchDataSizeInBytes = info.ScratchDataSizeInBytes;
+	out->UpdateScratchDataSizeInBytes = info.UpdateScratchDataSizeInBytes;
+}
+
+static ID3D12GraphicsCommandList4 *rt_list(D3D12DDI_HCOMMANDLIST h)
+{
+	UMD12_COMMAND_LIST *cl = h.pDrvPrivate;
+	if (!cl || !cl->inner)
+		return NULL;
+	if (!cl->inner4 && FAILED(ID3D12GraphicsCommandList_QueryInterface(
+			cl->inner, &IID_ID3D12GraphicsCommandList4, (void **)&cl->inner4))) {
+		umd12_error(cl->dev, E_NOINTERFACE, "umd12 DXR command list unavailable");
+		return NULL;
 	}
-	umd12_rt_fallback_prebuild_sizes(shape, prims, &res, &scratch, &update);
-	out->ResultDataMaxSizeInBytes = res;
-	out->ScratchDataSizeInBytes = scratch;
-	out->UpdateScratchDataSizeInBytes = update;
+	return cl->inner4;
 }
 
 static void APIENTRY build_rt_as(D3D12DDI_HCOMMANDLIST hcl,
-				 const D3D12DDIARG_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_0054 *args)
+		const D3D12DDIARG_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_0054 *args)
 {
-	static volatile LONG once;
+	ID3D12GraphicsCommandList4 *list = rt_list(hcl);
+	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc;
+	if (!list || !args)
+		return;
+	desc.DestAccelerationStructureData = args->DestAccelerationStructureData;
+	desc.SourceAccelerationStructureData = args->SourceAccelerationStructureData;
+	desc.ScratchAccelerationStructureData = args->ScratchAccelerationStructureData;
+	umd_copy(&desc.Inputs, &args->Inputs, sizeof(desc.Inputs));
+	ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(
+		list, &desc, args->NumPostbuildInfoDescs, (const RT_POST *)(const void *)args->pPostbuildInfoDescs);
+}
 
-	UNREFERENCED_PARAMETER(hcl);
-	if (!InterlockedExchange(&once, 1))
-		umd_logf("umd12 BuildRaytracingAccelerationStructure type=%u descs=%u",
-			 args ? (ULONG64)args->Inputs.Type : 0,
-			 args ? (ULONG64)args->Inputs.NumDescs : 0);
+static void APIENTRY copy_rt_as(D3D12DDI_HCOMMANDLIST hcl,
+		const D3D12DDIARG_COPY_RAYTRACING_ACCELERATION_STRUCTURE_0054 *args)
+{
+	ID3D12GraphicsCommandList4 *list = rt_list(hcl);
+	if (list && args)
+		ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure(
+			list, args->DestAccelerationStructureData, args->SourceAccelerationStructureData,
+			(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE)args->Mode);
+}
+
+static void APIENTRY emit_rt_postbuild(D3D12DDI_HCOMMANDLIST hcl,
+		const D3D12DDIARG_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_0054 *args)
+{
+	ID3D12GraphicsCommandList4 *list = rt_list(hcl);
+	RT_POST desc;
+	if (!list || !args)
+		return;
+	umd_copy(&desc, &args->Desc, sizeof(desc));
+	ID3D12GraphicsCommandList4_EmitRaytracingAccelerationStructurePostbuildInfo(
+		list, &desc, args->NumSourceAccelerationStructures, args->pSourceAccelerationStructureData);
 }
 
 static void APIENTRY dispatch_mesh(D3D12DDI_HCOMMANDLIST hcl, UINT x, UINT y, UINT z)
@@ -346,6 +386,7 @@ void umd12_fill_device_core_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f)
 	f->pfnCreateMeshShader = create_ms;
 
 	f->pfnGetRaytracingAccelerationStructurePrebuildInfo = get_rt_as_prebuild_info;
+	f->pfnCheckDriverMatchingIdentifier = rt_check_identifier;
 
 	f->pfnCalcPrivateCommandQueueSize = calc_queue_size;
 	f->pfnCreateCommandQueue = create_queue;
@@ -371,6 +412,8 @@ void umd12_fill_cmdlist_3d_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f)
 	umd12_fill_reset_0074(f);
 	umd12_fill_cmdlist_extras_0074(f);
 	f->pfnBuildRaytracingAccelerationStructure = build_rt_as;
+	f->pfnCopyRaytracingAccelerationStructure = copy_rt_as;
+	f->pfnEmitRaytracingAccelerationStructurePostbuildInfo = emit_rt_postbuild;
 	f->pfnDispatchMesh = dispatch_mesh;
 	f->pfnPresent = present;
 }

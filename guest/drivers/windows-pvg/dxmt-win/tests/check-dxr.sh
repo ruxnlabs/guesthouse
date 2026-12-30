@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Run after airconv-build.sh ROOT airconv_mac.
+set -eu
+test "$#" -eq 2 || { echo "usage: $0 ROOT OUT" >&2; exit 2; }
+tests=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$1" && pwd)
+mkdir -p "$2"
+out=$(cd "$2" && pwd)
+cc=${HOST_CC:-/usr/bin/clang}
+cxx=${HOST_CXX:-/usr/bin/clang++}
+
+for name in plan wire; do
+    "$cc" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -I"$tests/.." -I"$tests/../../ruxnwddm" "$tests/dxr_${name}_test.c" -o "$out/$name"
+    "$out/$name"
+done
+"$cxx" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    "$tests/dxr_prepare_test.cpp" -o "$out/prepare"
+"$out/prepare"
+"$cc" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    "$tests/../../ruxnwddm/tests/fl12_2_caps_test.c" -o "$out/caps"
+"$out/caps"
+sh "$tests/rayquery/check.sh" "$root" "$out/query"

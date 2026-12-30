@@ -352,6 +352,30 @@ obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
 	return h;
 }
 
+uint32_t wm_kosm_helper_function(const char *name)
+{
+	for (unsigned i = 0; i < HELPER_COUNT; i++) {
+		if (strcmp(helper_names[i], name))
+			continue;
+		if (!helper_cache[i].fn_id) {
+			bool mine = wm_kosm_make_begin(MAKE_HELPER);
+
+			if (!helper_cache[i].fn_id && mine) {
+				uint32_t lid = helper_cache[i].lib_id, fid = 0;
+
+				if (lid || send_create_library(helper_bytes[i], (uint32_t)helper_sizes[i], &lid)) {
+					helper_cache[i].lib_id = lid;
+					if (send_create_function(lid, name, &fid))
+						helper_cache[i].fn_id = fid;
+				}
+			}
+			wm_kosm_make_end(MAKE_HELPER, helper_cache[i].fn_id || !mine);
+		}
+		return helper_cache[i].fn_id;
+	}
+	return 0;
+}
+
 obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name)
 {
 	struct object *l = get(library, K_LIBRARY);
@@ -360,36 +384,13 @@ obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name)
 	if (!l || l->u.kosm.subkind != WK_LIBRARY || !name)
 		return 0;
 	if (l->u.kosm.placeholder) {
-		unsigned i;
-
-		for (i = 0; i < HELPER_COUNT; i++)
-			if (!strcmp(helper_names[i], name))
-				break;
 		h = new_object(K_FUNCTION);
 		if (!h)
 			return 0;
 		objects[h].u.kosm.subkind = WK_FUNCTION;
-		if (i < HELPER_COUNT) {
-			if (!helper_cache[i].fn_id) {
-				bool mine = wm_kosm_make_begin(MAKE_HELPER);
-
-				if (!helper_cache[i].fn_id && mine) {
-					uint32_t lid = helper_cache[i].lib_id, fid = 0;
-
-					if (lid || send_create_library(helper_bytes[i], (uint32_t)helper_sizes[i], &lid)) {
-						helper_cache[i].lib_id = lid;
-						if (send_create_function(lid, name, &fid))
-							helper_cache[i].fn_id = fid;
-					}
-				}
-				wm_kosm_make_end(MAKE_HELPER, helper_cache[i].fn_id || !mine);
-			}
-			if (helper_cache[i].fn_id) {
-				objects[h].u.kosm.id = helper_cache[i].fn_id;
-				objects[h].u.kosm.owns_id = false;
-				return h;
-			}
-		}
+		objects[h].u.kosm.id = wm_kosm_helper_function(name);
+		if (objects[h].u.kosm.id)
+			return h;
 		objects[h].u.kosm.placeholder = true;
 		snprintf(objects[h].u.kosm.placeholder_name,
 			 sizeof(objects[h].u.kosm.placeholder_name), "%s", name);
@@ -940,6 +941,8 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 		uint32_t buf_id = k->owns_id ? k->id : 0;
 		bool priv_slice = k->is_private && k->slab_alloc_size && k->region_id;
 
+		if (k->structures || k->rt_blobs)
+			wm_rt_free_buffer(k, after);
 		if (buf_id && k->placed_views && wm_kosm_placed_return(k, after))
 			buf_id = 0;
 		if (buf_id && !priv_slice)

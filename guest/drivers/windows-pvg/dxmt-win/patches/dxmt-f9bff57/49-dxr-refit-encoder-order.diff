@@ -1,0 +1,64 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 22dedf3..b20e8e9 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -238,6 +238,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+   ComputeEncoderData *refits_ = nullptr;
++  bool refit_barrier_ = false;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+   uint64_t rootarg_compute_staging_[64];
+   uint64_t compute_bound_mask_ = 0;
+@@ -571,6 +572,7 @@ public:
+   EncoderDataType *
+   StartCommandListPass() {
+     refits_ = nullptr;
++    refit_barrier_ = false;
+     if (list_current_encoder_type_ != EncoderType::Null)
+       EndCommandListPass();
+     auto encoder = allocator_->AllocatePass<EncoderDataType>();
+@@ -1606,7 +1608,7 @@ public:
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+     // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+     // optimization hints later)
+-    refits_ = nullptr;
++    refit_barrier_ = true;
+     NotePassWrites(Count, barriers);
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index 279616c..62d822a 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -16,20 +16,23 @@
+       cmdlist_valid_ = false;
+       return;
+     }
+-    // Neighboring bottom-level refits can share an encoder up to the
+-    // next resource barrier. Append only to our most recent closed pass.
+-    // The following dispatch must still restore all application bindings.
+-    bool refit = cmd.operation == PVG_RT_BUILD && !cmd.inputs.top &&
+-                 (cmd.inputs.flags & PVG_RT_PERFORM_UPDATE) && cmd.src == cmd.dst;
+-    if (refit && refits_ && !allocator_->encoder_current && allocator_->encoder_last == refits_) {
++    // A group of in-place BLAS refits can share an encoder with the
++    // TLAS refit that consumes it. Replay inserts an AS-stage barrier
++    // between them. Never batch separate BLAS groups across a barrier.
++    bool refit = cmd.operation == PVG_RT_BUILD && (cmd.inputs.flags & PVG_RT_PERFORM_UPDATE) &&
++                 cmd.src == cmd.dst;
++    if (refit && refits_ && !allocator_->encoder_current && allocator_->encoder_last == refits_ &&
++        (cmd.inputs.top || !refit_barrier_)) {
+       allocator_->EncodeComputeCommand<pvg_rt_command>(refits_) = cmd;
++      if (cmd.inputs.top)
++        refits_ = nullptr;
+       return;
+     }
+     auto *pass = StartCommandListPass<ComputeEncoderData>();
+     pass->exact_residency = false;
+     allocator_->EncodeComputeCommand<pvg_rt_command>() = cmd;
+     EndCommandListPass();
+-    if (refit)
++    if (refit && !cmd.inputs.top)
+       refits_ = pass;
+   }
+ 

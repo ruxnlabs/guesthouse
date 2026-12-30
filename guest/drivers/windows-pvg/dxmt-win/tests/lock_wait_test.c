@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "wm_kosm_enc_priv.h"
+#include "wm_kosm_rt.h"
 #include "mac.h"
 
 #define BUILD_MS	120000u	// as seen in a game
@@ -506,6 +507,37 @@ static void process_that_ends(void)
 // Everything at once, against a Mac that is slow by turns.
 static uint32_t next(uint32_t *s) { return *s = *s * 1664525u + 1013904223u, *s >> 8; }
 
+static struct pvg_rt_geometry geometry = { .input = 0x100000, .stride = 12, .vertices = 30, .format = PVG_RT_R32G32B32_FLOAT };
+
+static void build_structures(uint32_t *seed, obj_handle_t buffer, uint64_t gpu)
+{
+	obj_handle_t pool = NSAutoreleasePool_alloc_init();
+	obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+	obj_handle_t enc = MTLCommandBuffer_computeCommandEncoder(cb, false);
+
+	for (unsigned i = 0; i < 4; i++) {
+		uint64_t at = gpu + (next(seed) % 8) * 65536, other = gpu + (8 + next(seed) % 8) * 65536;
+		struct pvg_rt_geometry g = geometry;
+
+		g.vertices = 3 * (1 + next(seed) % 4 * 40);	// another size replaces the structure
+		struct pvg_rt_command c = {
+			.type = PVG_RT_COMMAND, .operation = PVG_RT_BUILD, .dst = at, .scratch = 0x200000,
+			.dst_buffer = buffer, .src_buffer = buffer,
+			.inputs = { .count = 1, .geometries = &g },
+		};
+		struct pvg_rt_command copy = { .type = PVG_RT_COMMAND, .operation = PVG_RT_CLONE, .src = at, .dst = other,
+					       .dst_buffer = buffer, .src_buffer = buffer };
+
+		MTLComputeCommandEncoder_encodeCommands(enc, (const void *)&c);
+		MTLComputeCommandEncoder_encodeCommands(enc, (const void *)&copy);
+	}
+	MTLCommandEncoder_endEncoding(enc);
+	MTLCommandBuffer_commit(cb);
+	NSObject_release(pool);
+}
+
+static obj_handle_t shared_as;
+static uint64_t shared_gpu;
 static _Atomic bool stop;
 
 static void *any_work(void *arg)
@@ -519,7 +551,7 @@ static void *any_work(void *arg)
 		if (*h)
 			NSObject_release(*h);
 		*h = 0;
-		switch (next(&seed) % 10) {
+		switch (next(&seed) % 13) {
 		case 0: check(new_pipeline(1 + next(&seed) % 900000, i), "no pipeline"); break;
 		case 1: *h = commit(0); break;
 		case 2: *h = new_texture(1 + next(&seed) % 64); check(*h, "no texture"); break;
@@ -545,6 +577,17 @@ static void *any_work(void *arg)
 			break;
 		}
 		case 7: {
+			struct pvg_rt_inputs in = { .count = 1, .geometries = &geometry };
+			struct pvg_rt_geometry g = geometry;
+			struct pvg_rt_sizes sizes;
+
+			g.vertices = 3 * (1 + next(&seed) % 2000);
+			in.geometries = &g;
+			check(RuxnKosmQueryAs2(&in, &sizes), "no sizes");
+			break;
+		}
+		case 8: case 9: build_structures(&seed, shared_as, shared_gpu); break;
+		case 10: {
 			obj_handle_t cb = commit(0);
 
 			MTLCommandBuffer_waitUntilCompleted(cb);
@@ -552,7 +595,7 @@ static void *any_work(void *arg)
 			NSObject_release(cb);
 			break;
 		}
-		case 8: *h = texture_over_bytes(1 + next(&seed) % 6000000); break;
+		case 11: *h = texture_over_bytes(1 + next(&seed) % 6000000); break;
 		default: MTLSharedEvent_signalValue(event, i); MTLSharedEvent_signaledValue(event); break;
 		}
 	}
@@ -564,9 +607,13 @@ static void *any_work(void *arg)
 
 static void everything_at_once(void)
 {
+	struct WMTBufferInfo info = { .length = 1u << 20, .options = WMTResourceStorageModePrivate };
 	uint32_t seed = 3;
 	pthread_t t[6];
 
+	shared_as = MTLDevice_newBuffer(0, &info);
+	shared_gpu = info.gpu_address + (-info.gpu_address & 255);
+	check(RuxnKosmHasRaytracing(), "no ray tracing");
 	for (uintptr_t i = 0; i < 6; i++)
 		t[i] = start(any_work, (void *)(i + 1));
 	uint64_t end = GetTickCount64() + 6000 * stand_in_scale;
@@ -630,6 +677,86 @@ static void view_that_fails(void)
 	log_failed = 0;	// the handles
 }
 
+// Threads that build and copy over each other's structures.
+static void *structures(void *arg)
+{
+	uint32_t seed = (uint32_t)(uintptr_t)arg * 7919;
+
+	for (unsigned i = 0; i < 750 && !bad; i++)
+		build_structures(&seed, shared_as, shared_gpu);
+	return NULL;
+}
+
+static _Atomic bool building;
+static void *build_one(void *unused)
+{
+	uint32_t seed = 1;
+
+	building = true;
+	build_structures(&seed, shared_as, shared_gpu);
+	return unused;
+}
+
+// A build needs new shared memory in the middle, with the lock taken twice.
+static void build_needs_memory(void)
+{
+	struct WMTBufferInfo info = { .length = 2u << 20, .options = WMTResourceStorageModePrivate };
+	obj_handle_t fill[64];
+	uint32_t seed = 1;
+	unsigned n = 0, regions;
+
+	shared_as = MTLDevice_newBuffer(0, &info);
+	shared_gpu = info.gpu_address + (-info.gpu_address & 255);
+	check(RuxnKosmHasRaytracing(), "no ray tracing");
+	build_structures(&seed, shared_as, shared_gpu);
+	mac_check_quiet();
+	NSObject_release(commit(0));
+	mac_check_quiet();
+	regions = mac_regions;
+	for (uint64_t size = 4u << 20; size >= 256; size /= 2)	// what is left of the shared memory
+		while (n < 64) {
+			obj_handle_t b = new_buffer(size, false);
+
+			if (mac_regions != regions) {	// it was full: that new one goes
+				NSObject_release(b);
+				for (unsigned i = 0; i < 20 && mac_regions != regions; i++) {
+					NSObject_release(commit(0));
+					mac_check_quiet();
+					Sleep(300);
+				}
+				break;
+			}
+			fill[n++] = b;
+		}
+	check(mac_regions == regions, "the new memory stays");
+	mac_blocked = GetTickCount64() + 8000;
+	pthread_t t = start(build_one, NULL);
+
+	while (!building)
+		Sleep(10);
+	Sleep(1000);
+	begin();
+	NSObject_release(MTLDevice_newFence(0));
+	at_once("a fence beside a build that needs memory");
+	pthread_join(t, NULL);
+	while (n)
+		NSObject_release(fill[--n]);
+}
+
+static void structures_replaced(void)
+{
+	struct WMTBufferInfo info = { .length = 2u << 20, .options = WMTResourceStorageModePrivate };
+	pthread_t t[AT_ONCE];
+
+	shared_as = MTLDevice_newBuffer(0, &info);
+	shared_gpu = info.gpu_address + (-info.gpu_address & 255);
+	check(RuxnKosmHasRaytracing(), "no ray tracing");
+	for (uintptr_t i = 0; i < AT_ONCE; i++)
+		t[i] = start(structures, (void *)(i + 1 + half * AT_ONCE));
+	for (unsigned i = 0; i < AT_ONCE; i++)
+		pthread_join(t[i], NULL);
+}
+
 // Views kept for later, of two heaps whose places share an entry of the table.
 static void *views(void *arg)
 {
@@ -682,6 +809,9 @@ int main(int argc, char **argv)
 		{ "threads that need new private memory at once", private_slabs_at_once },
 		{ "one of many threads makes what all need", one_makes_it },
 		{ "the same for what the driver itself needs", one_makes_the_drivers_own },
+		{ "threads that replace each other's structures", structures_replaced },
+		{ "a structure's build needs new memory", build_needs_memory },
+		{ "the same, second half", structures_replaced, false, NULL, 1 },
 		{ "views of two heaps in one place of the table", views_kept, false, "2" },
 		{ "the same, second half", views_kept, false, "2", 1 },
 		{ "textures over bytes that go with them", textures_over_bytes },

@@ -1,0 +1,71 @@
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index c2d81e2..f6d7bb3 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -54,19 +54,31 @@
+   void STDMETHODCALLTYPE
+   EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post,
+                                                   UINT count, const D3D12_GPU_VIRTUAL_ADDRESS *sources) {
+-    if (!post || (count && !sources) || count > PVG_RT_MAX_SOURCES || post->DestBuffer > UINT64_MAX - 8ull * count) {
++    if (!post || (count && !sources) || count > PVG_RT_MAX_SOURCES) {
+       cmdlist_valid_ = false;
+       return;
+     }
+     pvg_rt_command cmd{};
++    uint64_t stride = 8;
+     switch (post->InfoType) {
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TOOLS_VISUALIZATION:
++      cmd.operation = PVG_RT_TOOLS_SIZE;
++      break;
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION:
++      cmd.operation = PVG_RT_SERIAL_SIZE;
++      stride = sizeof(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC);
++      break;
+     case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE: cmd.operation = PVG_RT_COMPACTED_SIZE; break;
+     case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE: cmd.operation = PVG_RT_CURRENT_SIZE; break;
+     default: cmdlist_valid_ = false; return;
+     }
++    if (post->DestBuffer > UINT64_MAX - stride * count) {
++      cmdlist_valid_ = false;
++      return;
++    }
+     for (UINT i = 0; i < count; ++i) {
+       cmd.src = sources[i];
+-      cmd.dst = post->DestBuffer + 8ull * i;
++      cmd.dst = post->DestBuffer + stride * i;
+       RecordDXR(cmd);
+     }
+   }
+@@ -78,6 +90,11 @@
+     cmd.dst = dst;
+     cmd.src = src;
+     switch (mode) {
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS:
++      cmd.operation = PVG_RT_TOOLS;
++      break;
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE: cmd.operation = PVG_RT_SERIALIZE; break;
++    case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE: cmd.operation = PVG_RT_DESERIALIZE; break;
+     case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE: cmd.operation = PVG_RT_CLONE; break;
+     case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT: cmd.operation = PVG_RT_COMPACT; break;
+     default: cmdlist_valid_ = false; return;
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 9f199d2..77815e5 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -1408,7 +1408,15 @@ public:
+   CheckDriverMatchingIdentifier(
+       D3D12_SERIALIZED_DATA_TYPE Type, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *pIdentifier
+   ) {
+-    return D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE;
++    if (Type != D3D12_SERIALIZED_DATA_RAYTRACING_ACCELERATION_STRUCTURE)
++      return D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE;
++    static constexpr uint64_t id[] = PVG_RT_SERIAL_ID;
++    static_assert(sizeof(id) == sizeof(*pIdentifier));
++    if (!pIdentifier || memcmp(id, &pIdentifier->DriverOpaqueGUID, 16))
++      return D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED;
++    return memcmp(id + 2, pIdentifier->DriverOpaqueVersioningData, 16)
++             ? D3D12_DRIVER_MATCHING_IDENTIFIER_INCOMPATIBLE_VERSION
++             : D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE;
+   }
+ 
+   WMT::ResidencySet

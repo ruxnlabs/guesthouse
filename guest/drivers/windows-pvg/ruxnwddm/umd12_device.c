@@ -503,6 +503,11 @@ static void APIENTRY create_srv12(D3D12DDI_HDEVICE h,
 	d.Format = args->Format;
 	d.Shader4ComponentMapping = args->Shader4ComponentMapping;
 	switch (args->ResourceDimension) {
+	case D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042:
+		d.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+		d.RaytracingAccelerationStructure.Location = args->RaytracingAccelerationStructure.Location;
+		r = NULL;
+		break;
 	case D3D12DDI_RD_BUFFER:
 		d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 		d.Buffer.FirstElement = args->Buffer.FirstElement;

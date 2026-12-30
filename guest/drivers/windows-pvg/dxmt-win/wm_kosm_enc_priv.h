@@ -40,6 +40,9 @@ struct wm_kosm_cb {
 	unsigned chunk_count;
 	unsigned chunk_cap;
 
+	struct wm_rt_scratch *rt_scratch;
+	struct wm_rt_storage *rt_replaced;
+	struct wm_rt_compaction *rt_sizes;
 	struct kosm_inline_rec *inlines;
 	unsigned inline_count;
 	unsigned inline_cap;
@@ -69,6 +72,8 @@ struct wm_kosm_cb {
 	bool has_work;
 	bool has_non_empty_encoder;
 	bool in_mesh_range;
+	uint32_t as_geometries;
+	bool has_as;
 	bool committed;
 	bool retired;
 	bool failed;
@@ -92,6 +97,7 @@ struct wm_kosm_enc {
 	uint32_t sub_ops;
 	uint32_t multi_ops;	// prepares among them, which need no order
 	bool compute_had_barrier;
+	bool as_barrier;
 
 	uint32_t rt_formats[KOSM_MAX_COLOR];
 	uint64_t vs_base[KOSM_ARG_MAX_BUFFERS];
@@ -156,6 +162,7 @@ bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blend
 bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *persistent_out);
 bool wm_kosm_alloc_inline_bytes(struct wm_kosm_cb *cb, const void *bytes, uint64_t length,
 				uint64_t *gpu_out);
+void *wm_kosm_alloc_geometry(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref);
 bool wm_kosm_alloc_temp_ref(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref_out);
 void wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot, uint64_t addr);
 void wm_kosm_emit_set_table(struct wm_kosm_enc *e, uint32_t op, uint32_t stages, uint32_t table);

@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 src=$here/..
 mkdir -p "$out"
 for f in wm_objects wm_resources wm_views wm_pipelines wm_commands wm_heap wm_kosm wm_kosm_ids wm_kosm_res \
-		wm_kosm_state wm_kosm_cb wm_kosm_enc wm_kosm_enc_bc wm_kosm_as \
+		wm_kosm_state wm_kosm_cb wm_kosm_enc wm_kosm_enc_bc wm_kosm_as wm_kosm_rt wm_kosm_rt_encode \
 		tests/stand-in/mac tests/lock_wait_test; do
 	echo "$src/$f.c"
 done | xargs -P 6 -I{} sh -c 'cc -std=gnu11 -O1 -g -Wall -Wno-unused -Wno-unknown-pragmas -fsanitize='"$san"' -D_WIN64 \

@@ -1,0 +1,65 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 60b8e96..22dedf3 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -237,6 +237,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   uint64_t graphics_bound_mask_ = 0;
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
++  ComputeEncoderData *refits_ = nullptr;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+   uint64_t rootarg_compute_staging_[64];
+   uint64_t compute_bound_mask_ = 0;
+@@ -412,6 +413,7 @@ public:
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
+     graphics_bound_mask_ = 0;
+ 
++    refits_ = nullptr;
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+     compute_bound_mask_ = 0;
+@@ -568,6 +570,7 @@ public:
+   template <typename EncoderDataType>
+   EncoderDataType *
+   StartCommandListPass() {
++    refits_ = nullptr;
+     if (list_current_encoder_type_ != EncoderType::Null)
+       EndCommandListPass();
+     auto encoder = allocator_->AllocatePass<EncoderDataType>();
+@@ -1603,6 +1606,7 @@ public:
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+     // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+     // optimization hints later)
++    refits_ = nullptr;
+     NotePassWrites(Count, barriers);
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index f6d7bb3..279616c 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -16,11 +16,21 @@
+       cmdlist_valid_ = false;
+       return;
+     }
+-    // Helpers use their own bindings. Closing the pass makes the next
+-    // dispatch restore the application's root arguments and pipeline.
+-    StartCommandListPass<ComputeEncoderData>()->exact_residency = false;
++    // Neighboring bottom-level refits can share an encoder up to the
++    // next resource barrier. Append only to our most recent closed pass.
++    // The following dispatch must still restore all application bindings.
++    bool refit = cmd.operation == PVG_RT_BUILD && !cmd.inputs.top &&
++                 (cmd.inputs.flags & PVG_RT_PERFORM_UPDATE) && cmd.src == cmd.dst;
++    if (refit && refits_ && !allocator_->encoder_current && allocator_->encoder_last == refits_) {
++      allocator_->EncodeComputeCommand<pvg_rt_command>(refits_) = cmd;
++      return;
++    }
++    auto *pass = StartCommandListPass<ComputeEncoderData>();
++    pass->exact_residency = false;
+     allocator_->EncodeComputeCommand<pvg_rt_command>() = cmd;
+     EndCommandListPass();
++    if (refit)
++      refits_ = pass;
+   }
+ 
+   void STDMETHODCALLTYPE

@@ -1,0 +1,58 @@
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 3e3b586..a2fcf1d 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -8,6 +8,7 @@
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/VectorUtils.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/IRBuilder.h"
+@@ -805,6 +806,27 @@ Converter::BuildResRet(const CallInst &Call, Value *VecOrScalar, Value *Residenc
+   return Result;
+ }
+ 
++// Based on Mesa src/air/nir_to_air.c (c8b34563), hide_known_coord.
++// Copyright 2026 Guesthouse contributors. SPDX-License-Identifier: MIT
++// On M6, compiling a shader with an intersection query and even one
++// constant sampling coordinate can terminate the Metal compiler. Keep
++// that coordinate opaque using a thread-local volatile round trip.
++static Value *
++querySampleCoord(IRBuilder<> &B, Value *Coord) {
++  auto *Ty = cast<FixedVectorType>(Coord->getType());
++  for (unsigned I = 0; I < Ty->getNumElements(); ++I) {
++    if (!isa_and_nonnull<ConstantFP>(findScalarElement(Coord, I)))
++      continue;
++    auto &Entry = B.GetInsertBlock()->getParent()->getEntryBlock();
++    IRBuilder<> Prologue(&Entry, Entry.getFirstInsertionPt());
++    auto *Slot = Prologue.CreateAlloca(Ty);
++    Slot->setAlignment(Align(16));
++    B.CreateAlignedStore(Coord, Slot, Align(16), true);
++    return B.CreateAlignedLoad(Ty, Slot, Align(16), true);
++  }
++  return Coord;
++}
++
+ Value *
+ Converter::MakeVec(ArrayRef<Value *> Components) {
+   Type *element = Components.front()->getType();
+@@ -2096,6 +2118,8 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+     );
+   }
+ 
++  if (!queries_.empty())
++    Coord = querySampleCoord(ir, Coord);
+   llvm::Value *Value = nullptr, *Residency = nullptr;
+   bool Implicit = OpId == kOpSample || OpId == kOpSampleBias || OpId == kOpSampleCmp;
+   if (Implicit && UsesQuadDerivatives()) {
+@@ -2299,6 +2323,8 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
+     );
+   }
+ 
++  if (!queries_.empty())
++    Coord = querySampleCoord(ir, Coord);
+   llvm::Value *Value = nullptr, *Residency = nullptr;
+   if (OpId == kOpTextureGatherCmp) {
+     auto Reference = Get(Call.getArgOperand(10));

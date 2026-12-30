@@ -152,6 +152,7 @@ typedef struct umd12_command_list {
 	BOOL has_present;
 	BOOL closed;
 	struct umd12_tr_list *trace;	// its record and targets (umd12_trace_rec.c)
+	ID3D12GraphicsCommandList4 *inner4;	// DXR, owned until list destruction
 	ID3D12GraphicsCommandList2 *inner2;	// owned on first use, retained across Reset
 	ULONG64 write_tokens[UMD12_CL_SYNC_MAX];
 	UINT write_token_count;
@@ -323,9 +324,8 @@ HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC 
 BOOL umd12_inner_hdr10(void);
 BOOL umd12_inner_logic_op(void);
 BOOL umd12_inner_timestamps(void);
-BOOL umd12_inner_ray_query(void);
 BOOL umd12_inner_mesh_range(void);
-BOOL umd12_inner_query_as_sizes(UINT shape, UINT count, UINT64 *result_bytes, UINT64 *scratch_bytes);
+BOOL umd12_inner_raytracing(void);
 BOOL umd12_inner_surface_next(UINT width, UINT height);
 BOOL umd12_inner_surface_import_next(ULONG64 token, UINT width, UINT height);
 ULONG64 umd12_inner_surface_token(void);

@@ -20,6 +20,7 @@
 #define KOSM_MTL_STAGE_MESH        (1u << 4)
 #define KOSM_MTL_STAGE_DISPATCH    (1u << 27)
 #define KOSM_MTL_STAGE_BLIT        (1u << 28)
+#define KOSM_MTL_STAGE_AS          (1u << 29)
 #define KOSM_MTL_STAGE_ALL         0x7c00001fu
 
 #define KOSM_MTL_RENDER_VERTEX     (1u << 0)
@@ -99,6 +100,8 @@ struct wm_kosm_obj {
 	uint64_t event_value;
 
 	// Acceleration structures (KOSM_FEATURE_RAY_QUERY)
+	struct wm_rt_blob *rt_blobs;
+	struct wm_rt_storage *structures; // RT v2 storage owned by this buffer
 	uint64_t as_token;
 	uint8_t as_kind;
 };
@@ -219,6 +222,7 @@ bool wm_kosm_inline_alloc(uint32_t size, uint32_t *region_out, uint32_t *offset_
 void wm_kosm_inline_retire(struct wm_kosm_slab *slab, uint32_t offset, uint32_t alloc_len,
 			   uint64_t after_commit);
 
+uint32_t wm_kosm_helper_function(const char *name);
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out);
 void wm_kosm_stage_written(bool written);
 void wm_kosm_lent_reap(void);
@@ -228,6 +232,8 @@ void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit);
 void wm_kosm_reap(void);
 
 // Object destruction hook (wm_objects.c) and shared resource helpers.
+void wm_rt_enable_tracking(void);
+void wm_rt_free_buffer(struct wm_kosm_obj *k, uint64_t after);
 obj_handle_t wm_kosm_destroy_object(obj_handle_t h);
 uint32_t wm_kosm_bpp(uint32_t fmt);
 uint32_t wm_kosm_bc_bytes(uint32_t fmt);
@@ -244,6 +250,7 @@ struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info);
 obj_handle_t wm_kosm_new_heap(const struct WMTHeapInfo *info);
 obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *info, uint64_t offset);
 obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo *info, uint64_t offset);
+bool wm_kosm_temp_buffer(uint64_t size, uint32_t *id, uint64_t *gpu);
 obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next);
 void wm_kosm_buffer_did_modify(obj_handle_t buffer);
 void wm_kosm_buffer_update_contents(obj_handle_t buffer, uint64_t offset,

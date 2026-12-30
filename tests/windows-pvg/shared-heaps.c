@@ -96,6 +96,7 @@ static bool wm_kosm_ring_write(const uint32_t *rec, size_t size)
 #define wm_kosm_free_cb(...) abort()
 #define wm_kosm_free_enc(...) abort()
 #define wm_kosm_priv_free_deferred(...) abort()
+#define wm_rt_free_buffer(...) abort()
 #define wm_kosm_lent_reap() ((void)0)
 #define wm_surface_release(...) abort()
 #define KOSM_HDR(...) 0u
