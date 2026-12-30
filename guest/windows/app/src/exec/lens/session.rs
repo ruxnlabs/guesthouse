@@ -1,0 +1,272 @@
+//! One run's capture, from the command's start to its result, in a thread of its own.
+
+use super::ask::{Ask, AskedModule, MAX_ADDRS, MAX_MODULES, MAX_SEEN, Told};
+use super::clock::{ClockBracket, guest_now_ns, unix_ms};
+use super::crash::{crash_report, is_windows_crash_exit_code};
+use super::etw::EtwLease;
+use super::hang::{CapturedThread, Snapshots, StallDetector, Trigger, effective_hang_lead_ms};
+use super::helper::ask;
+use super::names::Names;
+use super::processes::of_the_command;
+use super::report::{Missing, VM_LABEL, finalize_result, make_run_id};
+use super::run::{Ears, NOT_STARTED, START_FOR, Word};
+use super::symbols::usable_pdb_paths;
+use crate::exec::token::User;
+use guesthouse_guest_exec::{ExecError, ExecResultPayload, LensOpen};
+use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long the worker has to say what the threads do.
+const STACKS_FOR: Duration = Duration::from_secs(3);
+/// How long before that the worker holds no more threads, so that none is held when it is ended.
+const RELEASED_FOR: Duration = Duration::from_secs(1);
+/// What is left of the time for the data when the worker has to be done, for the rest of the work.
+const REPORT_FOR: Duration = Duration::from_millis(700);
+/// How long to wait for a word when there is nothing to do by itself.
+const IDLE: Duration = Duration::from_secs(60);
+
+const STARTED_LATE: &str = "the capture took long to start, so the command's start may be missing";
+const STACKS_LATE: &str = "the threads' stacks were not ready in time, so they were left out";
+const PATHS_LEFT_OUT: &str = "a PDB path that is none on a local drive was left out";
+const NOT_ALL_WATCHED: &str = "the command had more processes than graphics' events can be captured of";
+const NO_PDB_FOLDER: &str = "no PDB path is a folder on a local drive that the user can read";
+
+/// The capture of a command that this user's worker runs.
+pub fn capture(
+    open: LensOpen,
+    user: Arc<User>,
+    worker: u32,
+    timeout_ms: Option<u64>,
+) -> impl FnOnce(&Ears) + Send + 'static {
+    move |ears| {
+        let asked = Instant::now();
+        let mut session = LensSession::start(&open, user, worker, timeout_ms);
+        if asked.elapsed() > START_FOR {
+            session.is_blind = true;
+            session.note(STARTED_LATE);
+        }
+        ears.is_ready();
+        loop {
+            let hang_at = session.hang_at();
+            let now = Instant::now();
+            let wait = hang_at.map_or(IDLE, |at| at.saturating_duration_since(now));
+            match ears.words.recv_timeout(wait) {
+                Ok(Word::Starts { time_up }) => session.time_up = time_up,
+                Ok(Word::Seen { pids, cpu_100ns }) => session.see(pids, cpu_100ns, ears),
+                Ok(Word::Stacks { trigger, threads }) => session.take_stacks(trigger, threads),
+                Ok(Word::Over { exit_code, error, until }) => {
+                    return ears.say(session.finish(exit_code, error, until, ears));
+                }
+                Err(RecvTimeoutError::Timeout) if hang_at.is_some() => session.time_is_nearly_up(ears),
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Word::Dropped) | Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+struct LensSession {
+    run_id: String,
+    user: Arc<User>,
+    /// The number of the command's worker, which is no process of the command's.
+    worker: u32,
+    since_ms: u64,
+    slow_frame_ms: f64,
+    track_vram: bool,
+    hang_lead: Option<Duration>,
+    time_up: Option<Instant>,
+    pdb_paths: Vec<String>,
+    /// Every process of the command that was seen, and those that were there last.
+    seen: Vec<u32>,
+    alive: Vec<u32>,
+    clock: ClockBracket,
+    etw: Option<EtwLease>,
+    stall: StallDetector,
+    snapshots: Snapshots,
+    notes: Vec<String>,
+    /// Nothing or not all of the run was captured.
+    is_blind: bool,
+}
+
+impl LensSession {
+    fn start(open: &LensOpen, user: Arc<User>, worker: u32, timeout_ms: Option<u64>) -> Self {
+        let (run_id, track_vram) = (make_run_id(), open.effective_track_vram());
+        // Before all that takes time, as the command may not wait for it.
+        let since_ms = unix_ms();
+        let (pdb_paths, are_all_good) = usable_pdb_paths(&open.pdb_paths);
+        let etw = EtwLease::acquire(&run_id, track_vram, &[]);
+        let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
+        let mut notes: Vec<String> = why_blind.into_iter().collect();
+        let is_blind = !notes.is_empty();
+        if !are_all_good {
+            notes.push(PATHS_LEFT_OUT.to_owned());
+        }
+        Self {
+            user,
+            worker,
+            since_ms,
+            slow_frame_ms: open.effective_slow_frame_ms(),
+            track_vram,
+            hang_lead: effective_hang_lead_ms(timeout_ms, open.effective_hang_lead_ms()),
+            time_up: None,
+            pdb_paths,
+            clock: ClockBracket::start(),
+            etw: etw.ok(),
+            run_id,
+            seen: Vec::new(),
+            alive: Vec::new(),
+            stall: StallDetector::default(),
+            snapshots: Snapshots::default(),
+            notes,
+            is_blind,
+        }
+    }
+
+    /// When the threads' stacks are to be taken, which is before the worker ends the command.
+    fn hang_at(&self) -> Option<Instant> {
+        self.time_up?.checked_sub(self.hang_lead?)
+    }
+
+    fn time_is_nearly_up(&mut self, ears: &Ears) {
+        // Only once, whether it works or not.
+        self.hang_lead = None;
+        self.ask_for_stacks(Trigger::PreTimeout, ears);
+    }
+
+    /// Takes in which processes there are, and takes their threads' stacks if they have done nothing for a
+    /// while.
+    fn see(&mut self, pids: Vec<u32>, cpu_100ns: u64, ears: &Ears) {
+        self.alive = of_the_command(pids, self.worker);
+        for &pid in &self.alive {
+            if self.seen.len() < MAX_SEEN && !self.seen.contains(&pid) {
+                self.seen.push(pid);
+            }
+        }
+        if let Some(etw) = &mut self.etw {
+            etw.update_pids(&self.alive);
+        }
+        if self.stall.observe(Instant::now(), cpu_100ns, !self.alive.is_empty()) {
+            self.ask_for_stacks(Trigger::Stall, ears);
+        }
+    }
+
+    /// Has a worker look at the threads. A thread of its own waits for that, so that the capture goes on, and
+    /// a later question doesn't wait for this one.
+    fn ask_for_stacks(&mut self, trigger: Trigger, ears: &Ears) {
+        let hold_for = (STACKS_FOR - RELEASED_FOR).as_millis() as u64;
+        let question = Ask::Threads {
+            pids: self.alive.clone(),
+            hold_until_ms: unix_ms().saturating_add(hold_for),
+            pdb_paths: self.pdb_paths.clone(),
+        };
+        // Set together with the time above, as starting a thread takes some too.
+        let until = Instant::now() + STACKS_FOR;
+        let (user, own) = (self.user.clone(), ears.own.clone());
+        let look = move || {
+            let threads = match ask(&user, &question, until) {
+                Ok(Told::Threads(threads)) => Ok(threads),
+                Ok(_) => Ok(Vec::new()),
+                Err(why) => Err(why),
+            };
+            // The capture may be over by now.
+            let _ = own.send(Word::Stacks { trigger, threads });
+        };
+        match thread::Builder::new().name("lens stacks".to_owned()).spawn(look) {
+            Ok(_) => self.snapshots.asked(),
+            Err(_) => self.note(NOT_STARTED),
+        }
+    }
+
+    fn take_stacks(&mut self, trigger: Trigger, threads: Result<Vec<CapturedThread>, &'static str>) {
+        let threads = threads.map_err(|why| self.note(why)).unwrap_or_default();
+        self.snapshots.came(trigger, &threads, guest_now_ns());
+    }
+
+    /// Waits for the snapshots that a command which ended like this has a use for.
+    fn wait_for_stacks(&mut self, error: Option<ExecError>, until: Instant, ears: &Ears) {
+        while self.snapshots.is_waited_for(error) {
+            let left = until.saturating_duration_since(Instant::now());
+            match ears.words.recv_timeout(left) {
+                Ok(Word::Stacks { trigger, threads }) => self.take_stacks(trigger, threads),
+                Ok(Word::Dropped) => return,
+                Ok(_) => {}
+                Err(_) => return self.note(STACKS_LATE),
+            }
+        }
+    }
+
+    /// Has the worker answer, and notes it if there is no answer.
+    fn ask(&mut self, question: &Ask, until: Instant) -> Option<Told> {
+        ask(&self.user, question, until).map_err(|why| self.note(why)).ok()
+    }
+
+    fn note(&mut self, why: &str) {
+        if !self.notes.iter().any(|note| note == why) {
+            self.notes.push(why.to_owned());
+        }
+    }
+
+    /// Ends the capture. The worker is only asked for what it can say in time, so that what is there without
+    /// it still gets into the result.
+    fn finish(
+        mut self,
+        exit_code: Option<i64>,
+        error: Option<ExecError>,
+        until: Instant,
+        ears: &Ears,
+    ) -> Box<ExecResultPayload> {
+        let worker_until = until.checked_sub(REPORT_FOR).unwrap_or(until);
+        let clock_sync = self.clock.finish();
+        let raw = self.etw.take().map(EtwLease::finish).unwrap_or_default();
+        let crash = exit_code.filter(|&code| is_windows_crash_exit_code(code)).map(|code| {
+            let (pids, pdb_paths) = (self.seen.clone(), self.pdb_paths.clone());
+            // The other half of the time is for the names.
+            let dump_until = Instant::now() + worker_until.saturating_duration_since(Instant::now()) / 2;
+            let told = self.ask(&Ask::Dump { pids, since_ms: self.since_ms, pdb_paths }, dump_until);
+            let dump = told.and_then(|told| if let Told::Dump(dump) = told { dump } else { None });
+            crash_report(code, dump, guest_now_ns())
+        });
+        let addrs = raw.addrs(MAX_ADDRS);
+        let mut names = Names::of(raw.module_map());
+        if !self.pdb_paths.is_empty() && !addrs.is_empty() {
+            let ranges = names.modules().ranges_of(&addrs);
+            let asked = ranges.into_iter().take(MAX_MODULES).map(|range| AskedModule {
+                base: range.base,
+                size: range.size,
+                path: range.image_path.clone(),
+            });
+            let (modules, pdb_paths) = (asked.collect(), self.pdb_paths.clone());
+            let question = Ask::Names { addrs: addrs.clone(), modules, pdb_paths };
+            match self.ask(&question, worker_until) {
+                Some(Told::Names(told)) => names.add(&addrs, told),
+                Some(Told::NoFolder) => self.note(NO_PDB_FOLDER),
+                _ => {}
+            }
+        }
+        self.wait_for_stacks(error, worker_until, ears);
+        let hang = std::mem::take(&mut self.snapshots).of_the_end(error);
+        if raw.has_unwatched {
+            self.note(NOT_ALL_WATCHED);
+        }
+        let drops = raw.drops;
+        let (frames, vram) = raw.reports(&names, &clock_sync, self.slow_frame_ms, self.track_vram);
+        let notes: Vec<&str> = self.notes.iter().map(String::as_str).collect();
+        let mut data = Box::new(ExecResultPayload { exit_code, error, ..Default::default() });
+        finalize_result(
+            &self.run_id,
+            VM_LABEL,
+            self.slow_frame_ms,
+            clock_sync,
+            &frames,
+            vram.as_ref(),
+            hang.as_ref(),
+            crash.as_ref(),
+            drops,
+            Missing { notes: &notes, is_blind: self.is_blind },
+            &mut data,
+        );
+        data
+    }
+}

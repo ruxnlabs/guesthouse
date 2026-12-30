@@ -28,7 +28,9 @@
 //!   agent the file's folder, and [`settle`] is the copy's end, and that nothing is left of it there.
 //! - [`dir_copy`] is what is more to a copy of a whole folder, whose files come one after another in a `tar`
 //!   stream, with [`listing`], what is in a folder, and [`place_dir`], how Windows opens and changes that.
-//! - [`job`] holds a command's processes together, and ends them.
+//! - [`job`] holds a command's processes together, and ends them, and [`start`] starts a worker in one.
+//! - [`lens`] watches a command that the host wants to know more of than its output. What it has to open for
+//!   that, it has a worker of its own do.
 //!
 //! What an OPEN holds can be a secret, so none of it is ever in a log or on the worker's command line.
 
@@ -55,8 +57,7 @@ mod frames;
 mod handover;
 #[cfg(windows)]
 mod job;
-// Nothing uses it before the agent offers it to the host.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod lens;
 mod link;
 #[cfg_attr(not(windows), allow(dead_code))]

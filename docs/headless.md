@@ -28,7 +28,7 @@ guesthouse-vm launcher NAME add PROGRAM [--json]
 guesthouse-vm launcher NAME remove PROGRAM [--json]
 guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
-guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--wait [DUR]] [--json] -- CMD [ARGS...]
+guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--lens [auto|on|off]] [--lens-pdb-path PATH]... [--wait [DUR]] [--json] -- CMD [ARGS...]
 guesthouse-vm cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]
 guesthouse-vm mcp-agent NAME
 guesthouse-vm mcp-folder NAME list [--json]
@@ -572,6 +572,23 @@ A command in a Linux guest has the user's rights, but none of what a program of 
 - On Windows every command runs in the desktop session, so there it changes nothing.
 - The guest needs up-to-date Guesthouse Tools. An older one is never asked to run the command without the desktop: the error is `start_failed`, and the message says what to update.
 
+### Why a program crashed, hung or drew slowly
+
+With `--lens`, a Windows guest watches the command while it runs: a crash, a hang before its `--timeout`, slow frames, and the video memory it takes. When it ends, `exec` prints one line about it on stderr, after the command's own output:
+
+```sh
+guesthouse-vm exec NAME --timeout 60s --lens --lens-pdb-path 'C:\game\pdb' -- 'C:\game\game.exe'
+```
+
+```text
+guesthouse-vm: Lens: frame_stall in game.exe!Tick, 3480 frames, p95 16.9 ms, slowest 48.5 ms, 3 slow
+```
+
+- `--lens` alone is `--lens auto`: a guest that can't do it, as a Linux one, runs the command without it. With `--lens on` nothing is started there, and the error is `start_failed`. Without the option, or with `--lens off`, nothing is watched.
+- The first word is what stood out most: `crash`, `gpu_stall`, `vram_cap`, `hang`, `frame_stall`, or `quiet` for none of them. It is `unknown` if nothing was seen but not everything could be watched.
+- `--lens-pdb-path` names a folder in the guest with the program's `.pdb` files, or one such file, so that functions have their names. It can be given up to 8 times, and turns `--lens` on by itself. It has to be a path on a drive of the guest, such as `C:\game\pdb`. Nothing is looked up over the network.
+- With `--json` there is no such line, and the object has all of it: `lens_digest`, the events behind it in `lens_events`, how many of them were left out in `lens_events_dropped`, and the guest's clock in `clock_sync`. They hold names of programs and functions of the guest. All of it is the guest's word: each event has `source` as `guest`, and an `id` that no event of the host's own log has.
+
 On macOS, `exec` and `cp` use only the owner-only (`0600`) `<run_dir>/agent-v2.sock` served by `guesthouse-bus-helper agent-broker` from `guesthouse-vmm`'s `--virtio-serial-session-port com.ruxn.guesthouse.agent.v2=<run_dir>/agent-v2g.sock`, with no TCP or SSH fallback (exiting `125` when unavailable). Because it travels over virtio-serial rather than guest networking, it keeps working when the machine runs with `network none` / `off`.
 
 ## Commands and files for ruxn-mcp
@@ -604,6 +621,7 @@ Any part of `host_path` that starts with `.` (such as `.env` or `.git/config`) i
 - A command without `admin` never has administrator rights. If the guest's user has nothing less, as in a Windows with UAC off or signed in as the built-in Administrator, it is refused with `permission_denied` before it starts. The guest has to promise that, which needs `agent.sock` or a Linux guest over SSH and up-to-date Guesthouse Tools. If the guest or the broker beside its VM is from an older Guesthouse, nothing is sent to it, and the message says what to update or restart. Your own `guesthouse-vm exec` without `--admin` runs with the rights that the guest's user has.
 - What the machine allows counts when the request comes and again each time that it is sent to the guest, as it may wait for the guest's agent in between. A permission or a folder that you take back meanwhile ends it with `permission_denied`, and nothing is sent.
 - `timeout_ms` is at most 600000. Without it a command has 600 seconds and a copy 120. It counts from when the request comes, and the answer is there at most 8 seconds after it is up. With `wait_ms` it counts from when the agent is there.
+- `lens`, for `exec`, is `--lens` with `auto`, `on` or `off`, and `lens_pdb_paths` a list of what `--lens-pdb-path` takes. The result then has what [`--json` has for them](#why-a-program-crashed-hung-or-drew-slowly).
 - `desktop` is `--desktop`, and not to be had together with `admin`. `wait_ms`, for commands and copies, is `--wait`, at most 600000, and without it there is no such wait. An `mcp-agent` from before them refuses a request that has one, as any field that it doesn't know, with `invalid_argument` and before it does anything.
 - `{"ok": true, "result": {...}}` says it was allowed and tried. The result is what `--json` prints for `exec` and `cp`, without a `message` when there is none, and with at most 32 KiB each of `stdout` and `stderr`. Its `error` is `null` if it went well, and with an error there is no `exit_code`.
 - `{"ok": false, "code": "...", "message": "..."}` says it was not. The code is `permission_denied`, `invalid_argument`, `not_found`, `size_limit_exceeded`, `cancelled` or `error`.
@@ -685,7 +703,7 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 | `launcher NAME remove PROGRAM --json` | `{id, name, removed, app_id, removed_name, program, file}` |
 | `share --json` | `{cards: [{name, maker, pci, per_process, note, whole: {load_percent, video_percent, memory_used_bytes, memory_total_bytes}, machines: [{name, gpu_time, video, card_bytes}]}]}` |
 | `host-ram [desktop\|server] --json` | `{mode, total_bytes, total_gib, keeps_bytes, keeps_gib, limit_gib}` |
-| `exec NAME ... --json -- CMD` | `{exit_code, error, message, duration_ms, stdout, stderr, truncated, killed_children}` (`exit_code` is `null` with an `error`) |
+| `exec NAME ... --json -- CMD` | `{exit_code, error, message, duration_ms, stdout, stderr, truncated, killed_children}` (`exit_code` is `null` with an `error`), and [with `--lens`](#why-a-program-crashed-hung-or-drew-slowly) `lens_digest`, `lens_events`, `lens_events_dropped` and `clock_sync`, each if there is any |
 | `cp [-r] SRC DST --json` | `{error, message, files, bytes, skipped}` |
 | `mcp-folder NAME list --json` | Array of `{name, mode, path, hidden}` |
 | `mcp-folder NAME add\|remove ... --json` | `{name, mode, path, hidden}` |
