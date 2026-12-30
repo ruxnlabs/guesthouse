@@ -421,7 +421,8 @@ const struct pvg_rt_command *wm_rt_encode(struct wm_kosm_enc *e, const struct pv
 	if (ok) {
 		e->as_barrier = true;
 		cb->has_as = true;
-		cb->pending_for_compute |= KOSM_MTL_STAGE_AS;
+		cb->pending_for_dispatch |= KOSM_MTL_STAGE_AS;
+		cb->pending_for_blit |= KOSM_MTL_STAGE_AS;
 		cb->pending_for_render |= KOSM_MTL_STAGE_AS;
 		e->sub_ops++;
 		e->has_pipeline = false;

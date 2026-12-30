@@ -33,7 +33,7 @@ struct wm_kosm_obj {
 	struct wm_rt_storage *structures;
 };
 struct object { struct { struct wm_kosm_obj kosm; } u; };
-struct wm_kosm_cb { unsigned as_geometries, pending_for_compute, pending_for_render, has_as, failed; struct wm_rt_scratch *rt_scratch; struct wm_rt_storage *rt_replaced;
+struct wm_kosm_cb { unsigned as_geometries, pending_for_dispatch, pending_for_blit, pending_for_render, has_as, failed; struct wm_rt_scratch *rt_scratch; struct wm_rt_storage *rt_replaced;
 	struct wm_rt_compaction *rt_sizes; };
 struct wm_kosm_enc { struct wm_kosm_cb *cb; unsigned sub_ops, has_pipeline; bool as_barrier; };
 struct wm_kosm_slab { int unused; };

@@ -89,10 +89,12 @@ static void set_render_stage_buf(struct wm_kosm_enc *e, enum rstage st, uint32_t
 		return;
 	if (buf_h && !wm_kosm_buf_info(buf_h, offset, NULL, &gpu, NULL, NULL))
 		return;
+	if (st == RS_OS || st == RS_MS)
+		e->used_mesh_ops = true;
 	// Explicitly unbind a previous buffer in the reused argument table.
-	wm_kosm_emit_set_addr(e, tbl, idx, gpu);
+	if (wm_kosm_emit_set_addr(e, tbl, idx, gpu))
+		*dirty = true;
 	bases[idx] = buf_h ? gpu - offset : 0;
-	*dirty = true;
 }
 
 static void set_render_stage_buf_off(struct wm_kosm_enc *e, enum rstage st, uint32_t idx, uint64_t offset)
@@ -103,8 +105,10 @@ static void set_render_stage_buf_off(struct wm_kosm_enc *e, enum rstage st, uint
 
 	if (!tbl || !bases || idx >= KOSM_ARG_MAX_BUFFERS || !bases[idx])
 		return;
-	wm_kosm_emit_set_addr(e, tbl, idx, bases[idx] + offset);
-	*dirty = true;
+	if (st == RS_OS || st == RS_MS)
+		e->used_mesh_ops = true;
+	if (wm_kosm_emit_set_addr(e, tbl, idx, bases[idx] + offset))
+		*dirty = true;
 }
 
 static uint32_t wmt_render_stages_to_mtl(uint32_t s)
@@ -127,6 +131,8 @@ static void emit_draw_mesh(struct wm_kosm_enc *e, const uint32_t grid[3],
 {
 	if (!grid[0] || !grid[1] || !grid[2])
 		return;
+	e->used_mesh_ops = true;
+	wm_kosm_barrier_before_op(e);
 	flush_render_tables(e);
 	struct kosm_s_draw_mesh *d = wm_kosm_stream_emit(e->cb, sizeof(*d));
 	if (!d)
@@ -141,6 +147,8 @@ static void emit_draw_mesh(struct wm_kosm_enc *e, const uint32_t grid[3],
 static void emit_draw_mesh_indirect(struct wm_kosm_enc *e, uint64_t ind_gpu,
 				    const uint32_t object_tg[3], const uint32_t mesh_tg[3])
 {
+	e->used_mesh_ops = true;
+	wm_kosm_barrier_before_op(e);
 	flush_render_tables(e);
 	struct kosm_s_draw_mesh_indirect *d = wm_kosm_stream_emit(e->cb, sizeof(*d));
 	if (!d)
@@ -152,17 +160,87 @@ static void emit_draw_mesh_indirect(struct wm_kosm_enc *e, uint64_t ind_gpu,
 	e->sub_ops++;
 }
 
+static void emit_stencil_ref(struct wm_kosm_enc *e, uint32_t v)
+{
+	if (!e->stencil_ref_valid) {
+		e->stencil_ref_valid = true;
+		e->stencil_ref = v;
+		if (!v)
+			return;
+	} else if (e->stencil_ref == v) {
+		return;
+	} else {
+		e->stencil_ref = v;
+	}
+	if (v <= 0xffu) {
+		wm_kosm_stream_emit_hdr(e->cb, KOSM_OP_S_STENCIL_REF, v | (v << 8));
+	} else {
+		struct kosm_s_stencil_ref *sr = wm_kosm_stream_emit_fixed(e->cb, sizeof(*sr));
+		if (sr) {
+			sr->hdr = KOSM_HDR(KOSM_OP_S_STENCIL_REF, KOSM_WORDS(*sr), 0);
+			sr->front = v;
+			sr->back = v;
+		}
+	}
+}
+
+static void emit_blend_color(struct wm_kosm_enc *e, float r, float g, float b, float a)
+{
+	bool all_zero = (r == 0.0f && g == 0.0f && b == 0.0f && a == 0.0f);
+	float vals[4] = {
+		all_zero ? 0.0f : r,
+		all_zero ? 0.0f : g,
+		all_zero ? 0.0f : b,
+		all_zero ? 0.0f : a,
+	};
+
+	if (!e->blend_color_valid) {
+		e->blend_color_valid = true;
+		memcpy(e->blend_color, vals, sizeof(vals));
+		if (all_zero)
+			return;
+	} else if (memcmp(e->blend_color, vals, sizeof(vals)) == 0) {
+		return;
+	} else {
+		memcpy(e->blend_color, vals, sizeof(vals));
+	}
+	struct kosm_s_blend_color *bc = wm_kosm_stream_emit_fixed(e->cb, sizeof(*bc));
+	if (bc) {
+		bc->hdr = KOSM_HDR(KOSM_OP_S_BLEND_COLOR, KOSM_WORDS(*bc), 0);
+		bc->r = vals[0];
+		bc->g = vals[1];
+		bc->b = vals[2];
+		bc->a = vals[3];
+	}
+}
+
 static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
 {
 	struct wm_kosm_cb *cb = e->cb;
 
 	switch (cmd->type) {
-	case WMTRenderCommandNop:
+	case WMTRenderCommandNop: {
+		const struct wmtcmd_render_nop *c = (const void *)cmd;
+
+		if (c->reserved[0] == 0x5245u)
+			e->has_exact_use = true;
 		break;
+	}
 	case WMTRenderCommandUseResource: {
 		const struct wmtcmd_render_useresource *c = (const void *)cmd;
 		uint64_t tok = wm_kosm_tex_surface_token(c->resource);
 
+		if (c->usage & WMTResourceUsageWrite) {
+			if (!c->stages) {
+				e->has_write_vs = true;
+				e->has_write_om = true;
+			} else {
+				if (c->stages & WMTRenderStageVertex)
+					e->has_write_vs = true;
+				if (c->stages & (WMTRenderStageObject | WMTRenderStageMesh))
+					e->has_write_om = true;
+			}
+		}
 		if (tok) {
 			if (c->usage & WMTResourceUsageWrite)
 				wm_kosm_cb_note_surface(cb, tok, true);
@@ -190,9 +268,9 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 			break;
 		if (!wm_kosm_alloc_inline_bytes(cb, c->bytes.ptr, c->length, &gpu))
 			break;
-		wm_kosm_emit_set_addr(e, wm_kosm_fs_table(), c->index, gpu);
+		if (wm_kosm_emit_set_addr(e, wm_kosm_fs_table(), c->index, gpu))
+			e->fs_dirty = true;
 		e->fs_base[c->index] = gpu;
-		e->fs_dirty = true;
 		break;
 	}
 	case WMTRenderCommandSetVertexBufferOffset:
@@ -215,26 +293,68 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandSetRasterizerState: {
 		const struct wmtcmd_render_setrasterizerstate *c = (const void *)cmd;
 		uint32_t fill = c->fill_mode != WMTTriangleFillModeFill ? 1u : 0u;
+		uint32_t cull = c->cull_mode & 3u;
+		uint32_t wind = c->winding & 1u;
 		uint32_t clip = c->depth_clip_mode != WMTDepthClipModeClip ? 1u : 0u;
+		bool db_zero = (c->depth_bias == 0.0f && c->scole_scale == 0.0f &&
+				c->depth_bias_clamp == 0.0f);
+		float db_vals[3] = {
+			db_zero ? 0.0f : c->depth_bias,
+			db_zero ? 0.0f : c->scole_scale,
+			db_zero ? 0.0f : c->depth_bias_clamp,
+		};
 
-		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_FILL_MODE, fill);
-		e->cull_mode = c->cull_mode & 3u;
-		e->winding = c->winding & 1u;
-		e->depth_clip = clip;
-		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_RASTER,
-				KOSM_RASTER_ARG(e->cull_mode, e->winding, e->depth_clip));
-		if (c->depth_bias != 0.0f || c->scole_scale != 0.0f || c->depth_bias_clamp != 0.0f) {
-			struct kosm_s_depth_bias *db = wm_kosm_stream_emit(cb, sizeof(*db));
+		if (!e->fill_mode_valid) {
+			e->fill_mode_valid = true;
+			e->fill_mode = fill;
+			if (fill)
+				wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_FILL_MODE, fill);
+		} else if (e->fill_mode != fill) {
+			e->fill_mode = fill;
+			wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_FILL_MODE, fill);
+		}
+		if (!e->raster_valid) {
+			e->raster_valid = true;
+			e->cull_mode = cull;
+			e->winding = wind;
+			e->depth_clip = clip;
+			if (cull || wind || clip)
+				wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_RASTER,
+							KOSM_RASTER_ARG(cull, wind, clip));
+		} else if (e->cull_mode != cull || e->winding != wind || e->depth_clip != clip) {
+			e->cull_mode = cull;
+			e->winding = wind;
+			e->depth_clip = clip;
+			wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_RASTER,
+						KOSM_RASTER_ARG(cull, wind, clip));
+		}
+		if (!e->depth_bias_valid) {
+			e->depth_bias_valid = true;
+			e->depth_bias = db_vals[0];
+			e->slope_scale = db_vals[1];
+			e->depth_bias_clamp = db_vals[2];
+			if (!db_zero) {
+				struct kosm_s_depth_bias *db = wm_kosm_stream_emit_fixed(cb, sizeof(*db));
+				if (db) {
+					db->hdr = KOSM_HDR(KOSM_OP_S_DEPTH_BIAS, KOSM_WORDS(*db), 0);
+					db->bias = db_vals[0];
+					db->slope_scale = db_vals[1];
+					db->clamp = db_vals[2];
+				}
+			}
+		} else if (memcmp(&e->depth_bias, &db_vals[0], 4) != 0 ||
+			   memcmp(&e->slope_scale, &db_vals[1], 4) != 0 ||
+			   memcmp(&e->depth_bias_clamp, &db_vals[2], 4) != 0) {
+			e->depth_bias = db_vals[0];
+			e->slope_scale = db_vals[1];
+			e->depth_bias_clamp = db_vals[2];
+			struct kosm_s_depth_bias *db = wm_kosm_stream_emit_fixed(cb, sizeof(*db));
 			if (db) {
 				db->hdr = KOSM_HDR(KOSM_OP_S_DEPTH_BIAS, KOSM_WORDS(*db), 0);
-				db->bias = c->depth_bias;
-				db->slope_scale = c->scole_scale;
-				db->clamp = c->depth_bias_clamp;
+				db->bias = db_vals[0];
+				db->slope_scale = db_vals[1];
+				db->clamp = db_vals[2];
 			}
-		} else {
-			struct kosm_s_depth_bias *db = wm_kosm_stream_emit(cb, sizeof(*db));
-			if (db)
-				db->hdr = KOSM_HDR(KOSM_OP_S_DEPTH_BIAS, KOSM_WORDS(*db), 0);
 		}
 		break;
 	}
@@ -244,7 +364,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		const struct WMTViewport *vp;
 		if (cmd->type == WMTRenderCommandSetViewports) {
 			const struct wmtcmd_render_setviewports *c = (const void *)cmd;
-			cnt = c->viewport_count ? (c->viewport_count > 16 ? 16 : c->viewport_count) : 0;
+			cnt = c->viewport_count ? (c->viewport_count > KOSM_MAX_VIEWPORTS ? KOSM_MAX_VIEWPORTS : c->viewport_count) : 0;
 			vp = (const struct WMTViewport *)c->viewports.ptr;
 		} else {
 			const struct wmtcmd_render_setviewport *c = (const void *)cmd;
@@ -252,19 +372,25 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		}
 		if (!cnt || !vp)
 			break;
+		struct kosm_viewport tmp[KOSM_MAX_VIEWPORTS];
+		for (uint32_t i = 0; i < cnt; i++) {
+			tmp[i].x = (float)vp[i].originX;
+			tmp[i].y = (float)vp[i].originY;
+			tmp[i].width = (float)vp[i].width;
+			tmp[i].height = (float)vp[i].height;
+			tmp[i].znear = (float)vp[i].znear;
+			tmp[i].zfar = (float)vp[i].zfar;
+		}
+		if (cnt == e->viewport_count &&
+		    memcmp(tmp, e->viewports, cnt * sizeof(tmp[0])) == 0)
+			break;
 		uint32_t *hdr = wm_kosm_stream_emit(cb, 4 + cnt * sizeof(struct kosm_viewport));
 		if (!hdr)
 			break;
 		*hdr = KOSM_HDR(KOSM_OP_S_VIEWPORTS, 1 + cnt * KOSM_WORDS(struct kosm_viewport), cnt);
-		struct kosm_viewport *out = (struct kosm_viewport *)(hdr + 1);
-		for (uint32_t i = 0; i < cnt; i++) {
-			out[i].x = (float)vp[i].originX;
-			out[i].y = (float)vp[i].originY;
-			out[i].width = (float)vp[i].width;
-			out[i].height = (float)vp[i].height;
-			out[i].znear = (float)vp[i].znear;
-			out[i].zfar = (float)vp[i].zfar;
-		}
+		memcpy(hdr + 1, tmp, cnt * sizeof(tmp[0]));
+		memcpy(e->viewports, tmp, cnt * sizeof(tmp[0]));
+		e->viewport_count = cnt;
 		break;
 	}
 	case WMTRenderCommandSetScissorRects:
@@ -273,7 +399,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		const struct WMTScissorRect *sr;
 		if (cmd->type == WMTRenderCommandSetScissorRects) {
 			const struct wmtcmd_render_setscissorrects *c = (const void *)cmd;
-			cnt = c->rect_count ? (c->rect_count > 16 ? 16 : c->rect_count) : 0;
+			cnt = c->rect_count ? (c->rect_count > KOSM_MAX_VIEWPORTS ? KOSM_MAX_VIEWPORTS : c->rect_count) : 0;
 			sr = (const struct WMTScissorRect *)c->scissor_rects.ptr;
 		} else {
 			const struct wmtcmd_render_setscissorrect *c = (const void *)cmd;
@@ -281,17 +407,23 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		}
 		if (!cnt || !sr)
 			break;
+		struct kosm_scissor tmp[KOSM_MAX_VIEWPORTS];
+		for (uint32_t i = 0; i < cnt; i++) {
+			tmp[i].x = (uint32_t)sr[i].x;
+			tmp[i].y = (uint32_t)sr[i].y;
+			tmp[i].width = (uint32_t)sr[i].width;
+			tmp[i].height = (uint32_t)sr[i].height;
+		}
+		if (cnt == e->scissor_count &&
+		    memcmp(tmp, e->scissors, cnt * sizeof(tmp[0])) == 0)
+			break;
 		uint32_t *hdr = wm_kosm_stream_emit(cb, 4 + cnt * sizeof(struct kosm_scissor));
 		if (!hdr)
 			break;
 		*hdr = KOSM_HDR(KOSM_OP_S_SCISSORS, 1 + cnt * KOSM_WORDS(struct kosm_scissor), cnt);
-		struct kosm_scissor *out = (struct kosm_scissor *)(hdr + 1);
-		for (uint32_t i = 0; i < cnt; i++) {
-			out[i].x = (uint32_t)sr[i].x;
-			out[i].y = (uint32_t)sr[i].y;
-			out[i].width = (uint32_t)sr[i].width;
-			out[i].height = (uint32_t)sr[i].height;
-		}
+		memcpy(hdr + 1, tmp, cnt * sizeof(tmp[0]));
+		memcpy(e->scissors, tmp, cnt * sizeof(tmp[0]));
+		e->scissor_count = cnt;
 		break;
 	}
 	case WMTRenderCommandSetPSO: {
@@ -302,10 +434,14 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		// the pipeline before it.
 		if (!wm_kosm_lookup_render_pso(c->pso, &pid, &blending, &multi_draw)) {
 			e->has_pipeline = false;
+			e->bound_pso_id = 0;
 			break;
 		}
+		if (e->has_pipeline && e->bound_pso_id == pid)
+			break;
 		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_RENDER_PIPELINE, pid);
 		e->has_pipeline = true;
+		e->bound_pso_id = pid;
 		e->blending = blending;
 		e->multi_draw = multi_draw;
 		break;
@@ -321,49 +457,25 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 			const struct wmtcmd_render_setdepthstencilstate *c = (const void *)cmd;
 			h = c->depth_stencil_state;
 		}
-		if (wm_kosm_lookup_id_size(h, K_DEPTH_STENCIL, WK_DEPTH_STENCIL, &ds_id, NULL))
+		if (wm_kosm_lookup_id_size(h, K_DEPTH_STENCIL, WK_DEPTH_STENCIL, &ds_id, NULL) &&
+		    (!e->ds_valid || e->bound_ds_id != ds_id)) {
 			wm_kosm_stream_emit_obj(cb, KOSM_OP_S_DEPTH_STENCIL, ds_id);
+			e->ds_valid = true;
+			e->bound_ds_id = ds_id;
+		}
 		break;
 	}
 	case WMTRenderCommandSetBlendFactorAndStencilRef:
 	case WMTRenderCommandSetBlendFactor: {
 		const struct wmtcmd_render_setblendcolor *c = (const void *)cmd;
-		struct kosm_s_blend_color *bc = wm_kosm_stream_emit(cb, sizeof(*bc));
-		if (bc) {
-			bc->hdr = KOSM_HDR(KOSM_OP_S_BLEND_COLOR, KOSM_WORDS(*bc), 0);
-			bc->r = c->red;
-			bc->g = c->green;
-			bc->b = c->blue;
-			bc->a = c->alpha;
-		}
-		if (cmd->type == WMTRenderCommandSetBlendFactorAndStencilRef) {
-			uint32_t v = c->stencil_ref;
-			if (v <= 0xffu) {
-				wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_STENCIL_REF, v | (v << 8));
-			} else {
-				struct kosm_s_stencil_ref *sr = wm_kosm_stream_emit(cb, sizeof(*sr));
-				if (sr) {
-					sr->hdr = KOSM_HDR(KOSM_OP_S_STENCIL_REF, KOSM_WORDS(*sr), 0);
-					sr->front = v;
-					sr->back = v;
-				}
-			}
-		}
+		emit_blend_color(e, c->red, c->green, c->blue, c->alpha);
+		if (cmd->type == WMTRenderCommandSetBlendFactorAndStencilRef)
+			emit_stencil_ref(e, c->stencil_ref);
 		break;
 	}
 	case WMTRenderCommandSetStencilRef: {
 		const struct wmtcmd_render_setstencilref *c = (const void *)cmd;
-		uint32_t v = c->stencil_ref;
-		if (v <= 0xffu) {
-			wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_STENCIL_REF, v | (v << 8));
-		} else {
-			struct kosm_s_stencil_ref *sr = wm_kosm_stream_emit(cb, sizeof(*sr));
-			if (sr) {
-				sr->hdr = KOSM_HDR(KOSM_OP_S_STENCIL_REF, KOSM_WORDS(*sr), 0);
-				sr->front = v;
-				sr->back = v;
-			}
-		}
+		emit_stencil_ref(e, c->stencil_ref);
 		break;
 	}
 	case WMTRenderCommandSetVisibilityMode: {
@@ -385,6 +497,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		const struct wmtcmd_render_draw *c = (const void *)cmd;
 		if (no_pipeline(e))
 			break;
+		wm_kosm_barrier_before_op(e);
 		flush_render_tables(e);
 		struct kosm_s_draw *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
@@ -403,6 +516,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		if (no_pipeline(e) || !wm_kosm_buf_info(c->index_buffer, c->index_buffer_offset,
 						 NULL, &idx_gpu, &idx_avail, NULL))
 			break;
+		wm_kosm_barrier_before_op(e);
 		flush_render_tables(e);
 		struct kosm_s_draw_indexed *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
@@ -424,6 +538,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		if (no_pipeline(e) || !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset,
 						 NULL, &ind_gpu, NULL, NULL))
 			break;
+		wm_kosm_barrier_before_op(e);
 		flush_render_tables(e);
 		struct kosm_s_indirect *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
@@ -440,6 +555,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		    !wm_kosm_buf_info(c->index_buffer, c->index_buffer_offset, NULL, &idx_gpu, &idx_avail, NULL) ||
 		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL))
 			break;
+		wm_kosm_barrier_before_op(e);
 		flush_render_tables(e);
 		struct kosm_s_draw_indexed_indirect *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
@@ -461,6 +577,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 			note_enc_drop("dropped indirect draws: the pipeline was not made for them");
 			break;
 		}
+		wm_kosm_barrier_before_op(e);
 		flush_render_tables(e);
 		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_MULTI_DRAW, c->slot);
 		cb->multi_total -= cb->multi_waiting[c->slot];
@@ -481,14 +598,21 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		uint32_t fid = 0;
 		if (!wm_kosm_lookup_id_size(c->fence, K_FENCE, WK_FENCE, &fid, NULL))
 			break;
+		uint32_t st = wmt_render_stages_to_mtl(c->stages);
+		bool is_update = (cmd->type == WMTRenderCommandUpdateFence);
+		if (is_update)
+			wm_kosm_barrier_before_update_fence(e, fid);
 		struct kosm_s_fence *r = wm_kosm_stream_emit(cb, sizeof(*r));
 		if (!r)
 			break;
-		r->hdr = KOSM_HDR(cmd->type == WMTRenderCommandUpdateFence ?
-				  KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
+		r->hdr = KOSM_HDR(is_update ? KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
 				  KOSM_WORDS(*r), 0);
 		r->fence = fid;
-		r->stages = wmt_render_stages_to_mtl(c->stages);
+		r->stages = st;
+		if (is_update)
+			wm_kosm_barrier_note_update_fence(e, fid, st);
+		else
+			wm_kosm_barrier_note_wait_fence(e, fid, st);
 		break;
 	}
 	case WMTRenderCommandDrawMeshThreadgroups: {
@@ -583,6 +707,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		if (!wm_kosm_lookup_id_size(c->heap, K_COUNTER_HEAP, WK_COUNTER_HEAP, &ch_id, &ch_size) ||
 		    c->index >= ch_size)
 			break;
+		wm_kosm_barrier_before_op(e);
 		struct kosm_s_timestamp *ts = wm_kosm_stream_emit(cb, sizeof(*ts));
 		if (!ts)
 			break;

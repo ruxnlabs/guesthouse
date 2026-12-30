@@ -157,7 +157,12 @@ bool wm_kosm_cb_build_as(obj_handle_t cmdbuf, obj_handle_t as_h,
 	}
 	wm_obj_read_unlock();
 	cb->pending_for_render |= KOSM_MTL_STAGE_ALL;
-	cb->pending_for_compute |= KOSM_MTL_STAGE_ALL;
+	cb->pending_for_dispatch |= KOSM_MTL_STAGE_ALL;
+	cb->pending_for_blit |= KOSM_MTL_STAGE_ALL;
+	cb->fence_after_render = 0;
+	cb->fence_after_dispatch = 0;
+	cb->fence_after_blit = 0;
+	cb->last_fence_id = 0;
 	cb->has_non_empty_encoder = true;
 	ok = true;
 out:
@@ -200,6 +205,8 @@ bool wm_kosm_enc_bind_as(obj_handle_t enc_h, uint32_t slot, obj_handle_t as_h)
 	if (!dst)
 		goto out;
 	*dst = rec;
+	if (slot < KOSM_ARG_MAX_BUFFERS)
+		e->cs_bound_valid &= ~(1u << slot);
 	e->cs_dirty = true;
 	ok = true;
 out:
