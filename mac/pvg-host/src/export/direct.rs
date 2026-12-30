@@ -36,15 +36,15 @@ impl Export {
             format,
             surface.mapping,
         ) {
-                DirectCheck::Ready(slot) => Some(slot),
-                DirectCheck::NeedsRegister => {
-                    if self.in_flight.load(Ordering::Acquire) > 0 {
-                        return Some(Outcome::NoSlot);
-                    }
-                    self.publisher.register_direct(iosurface, surface.mapping)
+            DirectCheck::Ready(slot) => Some(slot),
+            DirectCheck::NeedsRegister => {
+                if self.in_flight.load(Ordering::Acquire) > 0 {
+                    return Some(Outcome::NoSlot);
                 }
-                DirectCheck::Incompatible => None,
-            };
+                self.publisher.register_direct(iosurface, surface.mapping)
+            }
+            DirectCheck::Incompatible => None,
+        };
         let multi_buffered = self.publisher.direct_count() >= MIN_DIRECT_SURFACES;
         if multi_buffered
             && let Some(index) = direct_slot
@@ -139,13 +139,7 @@ impl Export {
                         if completed {
                             publisher.publish_slot(index, generation);
                             note_zero_copy(&counts, &copied, index, surface);
-                            lens.present_now(
-                                show_seq,
-                                index,
-                                surface,
-                                true,
-                                (gpu_ns > 0).then_some(gpu_ns),
-                            );
+                            lens.present_now(show_seq, index, surface, true, (gpu_ns > 0).then_some(gpu_ns));
                         } else {
                             publisher.cancel_slot(index, generation);
                             counts.failed.fetch_add(1, Ordering::Relaxed);

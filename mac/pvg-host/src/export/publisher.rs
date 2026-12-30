@@ -160,9 +160,8 @@ impl Publisher {
         mapping_id: u32,
     ) -> DirectCheck {
         // SAFETY: both publisher and `surface` are live.
-        let rc = unsafe {
-            pvg_export_check_direct(self.0, surface.as_ptr(), width, height, format, mapping_id)
-        };
+        let rc =
+            unsafe { pvg_export_check_direct(self.0, surface.as_ptr(), width, height, format, mapping_id) };
         if rc >= 0 {
             DirectCheck::Ready(rc)
         } else if rc == -2 {

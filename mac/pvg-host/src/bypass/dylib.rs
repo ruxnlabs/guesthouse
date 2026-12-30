@@ -31,9 +31,6 @@ use crate::own;
 #[cfg(test)]
 use stats::Stats;
 use stats::{StatsFn, report};
-#[cfg(test)]
-use vk_sibling::{SIBLING_VK, resolve_sibling_vk_path};
-use vk_sibling::preload_sibling_vk;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -45,6 +42,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use vk_sibling::preload_sibling_vk;
+#[cfg(test)]
+use vk_sibling::{SIBLING_VK, resolve_sibling_vk_path};
 
 /// The environment variable that names the dylib.
 pub const ENV: &str = "GUESTHOUSE_KOSM_HOST";
@@ -440,15 +440,8 @@ fn show_inner(
     let sent = (!is_own || texture.is_some())
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show {
-                surface,
-                format,
-                seq,
-                told: Arc::clone(&shared.told),
-                texture,
-                iosurface,
-                wait,
-            };
+            let show =
+                Show { surface, format, seq, told: Arc::clone(&shared.told), texture, iosurface, wait };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {

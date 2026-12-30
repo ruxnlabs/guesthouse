@@ -299,9 +299,8 @@ mod tests {
         let mut timed_out = Vec::new();
         // Right after GPU completion, reader has NOT yet had time to swap and release slot 0 ->
         // must NOT immediately time out or mark stalled!
-        let r1 = q.poll(t_gpu_done + Duration::from_millis(5), |g, s| (g, s) == (1, 0), |f| {
-            timed_out.push(f)
-        });
+        let r1 =
+            q.poll(t_gpu_done + Duration::from_millis(5), |g, s| (g, s) == (1, 0), |f| timed_out.push(f));
         assert_eq!(r1.answered_ok, 0);
         assert_eq!(r1.fence_timeouts, 0);
         assert!(timed_out.is_empty());

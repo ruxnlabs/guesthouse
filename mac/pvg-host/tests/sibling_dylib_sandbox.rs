@@ -85,7 +85,8 @@ fn unpreloaded_dylib_is_blocked_inside_seatbelt_while_preloaded_succeeds() {
     let root = env::temp_dir().join(format!("pvg-sibling-vk-sb-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    let vk_code = "void *vk_icdGetInstanceProcAddr(void *i, const char *n) { (void)i; (void)n; return (void *)0x1; }\n";
+    let vk_code =
+        "void *vk_icdGetInstanceProcAddr(void *i, const char *n) { (void)i; (void)n; return (void *)0x1; }\n";
     compile_dylib(&root.join("vk.c"), &root.join("libvulkan_kosmickrisp.dylib"), vk_code);
     compile_dylib(&root.join("fresh.c"), &root.join("libfresh_unpreloaded.dylib"), vk_code);
 
@@ -273,10 +274,7 @@ void *kosm_host_start(const struct cfg *c) {
     let _ = fs::remove_dir_all(&root);
 
     assert!(out.status.success(), "pvg-host exited abnormally:\n{stderr}");
-    assert!(
-        stderr.contains("preloaded sibling "),
-        "expected sibling preload log line in stderr:\n{stderr}"
-    );
+    assert!(stderr.contains("preloaded sibling "), "expected sibling preload log line in stderr:\n{stderr}");
     assert_eq!(
         u32::from_le_bytes(magic),
         0x564b_5350,

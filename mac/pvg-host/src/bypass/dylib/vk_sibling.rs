@@ -57,8 +57,7 @@ fn dladdr_path(sym: *const c_void) -> Option<PathBuf> {
 pub(super) fn preload_sibling_vk(start_sym: *const c_void, host_path: &Path) {
     let env_override = guesthouse_helper_mac::environment::development(ENV_VK_LIB);
     let loaded_host = dladdr_path(start_sym);
-    let Some(vk_path) =
-        resolve_sibling_vk_path(env_override.as_deref(), loaded_host.as_deref(), host_path)
+    let Some(vk_path) = resolve_sibling_vk_path(env_override.as_deref(), loaded_host.as_deref(), host_path)
     else {
         return;
     };
