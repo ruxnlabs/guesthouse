@@ -151,7 +151,7 @@ pub struct FileLink {
     clip_seq: AtomicU32,
     clip_send_stop: Mutex<Option<Arc<AtomicBool>>>,
     tx: calloop::channel::Sender<FileEvent>,
-    active_drop: Mutex<Option<Arc<DropHandle>>>,
+    hovered: Hovered,
 }
 
 impl FileLink {
@@ -176,7 +176,7 @@ impl FileLink {
             clip_seq: AtomicU32::new(0),
             clip_send_stop: Mutex::new(None),
             tx,
-            active_drop: Mutex::new(None),
+            hovered: Hovered::default(),
         });
         let _ = fs::remove_dir_all(link.drag_cache_folder());
         let _ = fs::remove_dir_all(link.copied_cache_folder());
@@ -331,38 +331,26 @@ impl FileLink {
         }
     }
 
-    pub fn stage_drop(self: &Arc<Self>, paths: Vec<PathBuf>, at: (f64, f64)) {
-        let handle = self.begin_drop_in(paths, at);
-        if let Ok(mut guard) = self.active_drop.lock()
-            && let Some(old) = guard.replace(handle)
-        {
-            old.leave();
-        }
+    /// A drag of the host's is over the guest's screen. Nothing of it goes to the guest until it is
+    /// let go there: a drag only passing over on its way elsewhere is not the guest's to have.
+    pub fn stage_drop(&self, paths: Vec<PathBuf>, at: (f64, f64)) {
+        self.hovered.enter(paths, at);
     }
 
     pub fn update_drop_position(&self, x: f64, y: f64) {
-        if let Ok(guard) = self.active_drop.lock()
-            && let Some(h) = guard.as_ref()
-        {
-            h.set_position(x, y);
-        }
+        self.hovered.move_to((x, y));
     }
 
-    pub fn finish(&self, at: Option<(f64, f64)>) {
-        if let Ok(mut guard) = self.active_drop.lock()
-            && let Some(h) = guard.take()
-        {
-            let (x, y) = at.unwrap_or_else(|| h.position());
-            h.drop_at(x, y);
+    /// The drag was let go over the guest: now its files are sent, and dropped where it was.
+    pub fn finish(self: &Arc<Self>, at: Option<(f64, f64)>) {
+        if let Some((paths, was_at)) = self.hovered.take() {
+            let (x, y) = at.unwrap_or(was_at);
+            self.begin_drop_in(paths, (x, y)).drop_at(x, y);
         }
     }
 
     pub fn cancel_drop(&self) {
-        if let Ok(mut guard) = self.active_drop.lock()
-            && let Some(h) = guard.take()
-        {
-            h.leave();
-        }
+        self.hovered.take();
     }
 
     /// Starts an asynchronous file drop-in into the Windows guest.
@@ -535,6 +523,34 @@ pub struct DropHandle {
     at: Mutex<(f64, f64)>,
 }
 
+/// The files of a drag that is over the guest's screen and not let go yet, and where it is.
+#[derive(Default)]
+struct Hovered(Mutex<Option<Carried>>);
+
+/// A drag's files and where it is.
+type Carried = (Vec<PathBuf>, (f64, f64));
+
+impl Hovered {
+    fn enter(&self, paths: Vec<PathBuf>, at: (f64, f64)) {
+        if let Ok(mut held) = self.0.lock() {
+            *held = Some((paths, at));
+        }
+    }
+
+    fn move_to(&self, at: (f64, f64)) {
+        if let Ok(mut held) = self.0.lock()
+            && let Some(held) = held.as_mut()
+        {
+            held.1 = at;
+        }
+    }
+
+    /// What was held, which is then held no more: a drop or a leave ends the drag.
+    fn take(&self) -> Option<Carried> {
+        self.0.lock().ok()?.take()
+    }
+}
+
 impl DropHandle {
     pub fn set_position(&self, x: f64, y: f64) {
         if let Ok(mut at) = self.at.lock() {
@@ -606,6 +622,17 @@ mod tests {
         assert_eq!(drag_title(&folder), "trip");
         let two = [entry("a.txt", false), entry("b.txt", false)];
         assert_eq!(drag_title(&two), "2 files");
+    }
+
+    #[test]
+    fn a_drag_over_the_guest_is_only_remembered_until_it_is_let_go_or_leaves() {
+        let hovered = Hovered::default();
+        hovered.move_to((1.0, 1.0));
+        assert_eq!(hovered.take(), None, "nothing came over");
+        hovered.enter(vec![PathBuf::from("/tmp/a")], (0.0, 0.0));
+        hovered.move_to((5.0, 6.0));
+        assert_eq!(hovered.take(), Some((vec![PathBuf::from("/tmp/a")], (5.0, 6.0))));
+        assert_eq!(hovered.take(), None, "a drop or a leave ends it");
     }
 
     #[test]
