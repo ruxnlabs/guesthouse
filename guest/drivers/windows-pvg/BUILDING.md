@@ -329,6 +329,27 @@ A shader writes once a pixel under 4x MSAA, and four times if it reads
 operation. A triangle cut at the edge of the viewport can write twice there.
 Rasterizer ordered views under MSAA are still refused.
 
+`probe` after the 12 draws with 8 samples a pixel into a target of six faces and
+resolves one of them. All 4096 pixels must be white. The Mac says which sample
+counts it has. Direct3D 11 still offers 2 and 4.
+
+    ps_uav.exe system 12 probe
+
+## Checking sample positions and resolves of a part
+
+Two tests run on the Mac:
+
+    cc -std=c11 -Wall -Wextra -Werror dxmt-win/tests/sample_positions_test.c -o positions && ./positions
+    c++ -std=c++17 -Wall -Wextra -Werror dxmt-win/tests/resolve_test.cpp -o resolve && ./resolve
+
+On Windows `ps_uav.exe system 12 positions` draws with moved samples, and
+`resolve_region` resolves a rectangle to another place in every mode and
+compares each pixel, those around the rectangle too:
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/resolve_region.c -o resolve_region.exe -ld3d12 -ld3dcompiler -ldxgi -ldxguid
+    resolve_region.exe system
+    resolve_region.exe system faces
 ## Checking ExecuteIndirect of many draws
 
 `d3d12multi.exe` (`d3d12multi-x64.exe` under Prism) draws 17 lists of

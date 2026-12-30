@@ -283,9 +283,9 @@ static BOOL supports_uav_writes(DXGI_FORMAT format)
 	}
 }
 
-// Formats drawn into at two or four samples a pixel: the colour and depth
+// Multisampled formats: the colour and depth
 // families above and R11G11B10, whole.
-BOOL umd_multisamples(DXGI_FORMAT format, UINT samples)
+BOOL umd_multisample_format(DXGI_FORMAT format)
 {
 	switch (family(format)) {
 	case DXGI_FORMAT_R32G8X24_TYPELESS:
@@ -303,10 +303,15 @@ BOOL umd_multisamples(DXGI_FORMAT format, UINT samples)
 	case DXGI_FORMAT_R8G8_TYPELESS:
 	case DXGI_FORMAT_R8_TYPELESS:
 	case DXGI_FORMAT_R11G11B10_FLOAT:
-		return samples == 2 || samples == 4;
+		return TRUE;
 	default:
 		return FALSE;
 	}
+}
+
+BOOL umd_multisamples(DXGI_FORMAT format, UINT samples)
+{
+	return (samples == 2 || samples == 4) && umd_multisample_format(format);
 }
 
 void APIENTRY umd_check_format_support(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT *caps)

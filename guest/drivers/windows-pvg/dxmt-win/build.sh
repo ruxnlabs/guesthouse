@@ -81,6 +81,8 @@ cp "$src/pvg_texture_limits.hpp" "$out/src/src/d3d12/"
 cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
 # The index of buffers its 25-buffer-ranges.diff uses.
 cp "$src/pvg_buffer_ranges.hpp" "$out/src/src/d3d12/"
+# The sample positions its 32-sample-positions.diff hands over.
+cp "$src/pvg_sample_positions.h" "$out/src/src/d3d12/"
 
 # The stand-in's two libraries, from the triangle's shaders (standin/):
 # glslang and our airc, nothing of the host vendor's.
@@ -148,7 +150,7 @@ if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
 	for metal in "$src"/helpers/*.metal; do
 		air="$out/gen/$(basename "$metal" .metal).air"
 		xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 -c "$metal" -o "$air"
-		for name in $(grep -oE '^\[\[kernel\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
+		for name in $(grep -oE '^\[\[(kernel|vertex|fragment)\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
 				sed -E 's/.* ([a-z_0-9]+) *\($/\1/'); do
 			"$out/host/air2metallib" "$air" "$out/gen/$name.metallib" "$name"
 			helper_names="$helper_names $name"

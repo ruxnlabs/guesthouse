@@ -1,0 +1,45 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 95961ed..486ab9b 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -827,7 +827,9 @@ public:
+     // seems some pixel format doesn't support MSAA
+     // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+
+-    if (GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
++    if (SampleCount <= D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT &&
++        (SampleCount == 1 || !(desc.Flag & MTL_DXGI_FORMAT_BC)) &&
++        GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
+       *pNumQualityLevels = 1; // always 1: in metal there is no concept of
+                               // Quality Level (so is it in vulkan iirc)
+     }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index d24f92f..b912659 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -280,6 +280,14 @@ public:
+         return E_FAIL;
+       }
+
++      // The winemetal query takes an 8-bit count. Avoid wrapping a
++      // request such as 257 into the always-supported single sample.
++      if (out->SampleCount > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT ||
++          (out->Flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE)) {
++        out->NumQualityLevels = 0;
++        return S_OK;
++      }
++
+       if (out->Format == DXGI_FORMAT_UNKNOWN) {
+         out->NumQualityLevels = out->SampleCount == 1 ? 1 : 0;
+         return S_OK;
+@@ -289,7 +297,9 @@ public:
+       HRESULT hr = MTLQueryDXGIFormat(metal, out->Format, format_desc);
+       if (SUCCEEDED(hr) && out->SampleCount) {
+         out->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+-        out->NumQualityLevels = metal.supportsTextureSampleCount(out->SampleCount) ? 1 : 0;
++        const bool compressed = format_desc.Flag & MTL_DXGI_FORMAT_BC;
++        out->NumQualityLevels = (out->SampleCount == 1 || !compressed) &&
++                                    metal.supportsTextureSampleCount(out->SampleCount) ? 1 : 0;
+       } else {
+         out->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+         out->NumQualityLevels = 0;

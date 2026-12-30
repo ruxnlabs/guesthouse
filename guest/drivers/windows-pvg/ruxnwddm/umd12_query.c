@@ -14,9 +14,8 @@
 // collected when recording EndQuery.
 //
 // WriteBufferImmediate goes to DXMT's own (a blit of the values; markers
-// are written like plain values). ResolveSubresourceRegion of a whole
-// subresource becomes ResolveSubresource; a part of one is logged and left
-// out. Depth bounds are not reported and ignored.
+// are written like plain values). Sample positions and region resolves go to
+// the same command list. Depth bounds are not reported and ignored.
 
 #include "umd12.h"
 #include "umd12_query_chunk.h"
@@ -411,25 +410,30 @@ static void APIENTRY write_buffer_immediate(D3D12DDI_HCOMMANDLIST hcl, UINT coun
 							(const D3D12_WRITEBUFFERIMMEDIATE_MODE *)modes);
 }
 
+static void APIENTRY set_sample_positions(D3D12DDI_HCOMMANDLIST hcl, UINT samples, UINT pixels,
+					  D3D12DDI_SAMPLE_POSITION *positions)
+{
+	UMD12_COMMAND_LIST *cl = cl_of(hcl);
+	ID3D12GraphicsCommandList2 *list = cl && cl->inner ? immediate_list(cl) : NULL;
+
+	_Static_assert(sizeof(D3D12_SAMPLE_POSITION) == sizeof(D3D12DDI_SAMPLE_POSITION), "sample layout");
+	if (list)
+		ID3D12GraphicsCommandList2_SetSamplePositions(list, samples, pixels, (D3D12_SAMPLE_POSITION *)positions);
+}
+
 static void APIENTRY resolve_region(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hdst, UINT dst_sub,
 				    UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE hsrc, UINT src_sub,
 				    D3D12DDI_RECT *src_rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode)
 {
 	UMD12_COMMAND_LIST *cl = cl_of(hcl);
 	UMD12_RESOURCE *dst = hdst.pDrvPrivate, *src = hsrc.pDrvPrivate;
-	BOOL whole;
+	ID3D12GraphicsCommandList2 *list = cl && cl->inner ? immediate_list(cl) : NULL;
 
-	if (!cl || !cl->inner || !dst || !dst->inner || !src || !src->inner)
-		return;
-	whole = !dst_x && !dst_y &&
-		(!src_rect || (!src_rect->left && !src_rect->top && (UINT64)src_rect->right >= src->desc.Width &&
-			       (UINT)src_rect->bottom >= src->desc.Height));
-	if (whole && (mode == D3D12DDI_RESOLVE_MODE_AVERAGE || mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS)) {
-		ID3D12GraphicsCommandList_ResolveSubresource(cl->inner, dst->inner, dst_sub, src->inner, src_sub,
-							     format);
-		return;
-	}
-	umd_logf("umd12 ResolveSubresourceRegion: part of a subresource or mode %u, left out", (ULONG64)mode);
+	_Static_assert(sizeof(D3D12_RECT) == sizeof(D3D12DDI_RECT), "rectangle layout");
+	if (list && dst && dst->inner && src && src->inner)
+		ID3D12GraphicsCommandList2_ResolveSubresourceRegion(list, dst->inner, dst_sub, dst_x, dst_y,
+								 src->inner, src_sub, (D3D12_RECT *)src_rect,
+								 format, (D3D12_RESOLVE_MODE)mode);
 }
 
 static void APIENTRY set_depth_bounds(D3D12DDI_HCOMMANDLIST hcl, FLOAT min, FLOAT max)
@@ -449,6 +453,7 @@ void umd12_fill_queries(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 void umd12_fill_cmdlist_extras_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f)
 {
 	f->pfnWriteBufferImmediate = write_buffer_immediate;
+	f->pfnSetSamplePositions = set_sample_positions;
 	f->pfnResourceResolveSubresourceRegion = resolve_region;
 	f->pfnOMSetDepthBounds = set_depth_bounds;
 }
