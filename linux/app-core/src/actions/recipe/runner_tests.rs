@@ -719,6 +719,39 @@ fn a_step_that_says_a_lot_takes_little_room_and_its_end_is_kept() {
     }
 }
 
+/// Where the disk can't let go of a part of a file, its end is copied and then all of it goes. The step says
+/// its last here once the copy is made and before the file goes.
+#[test]
+fn what_a_step_says_while_its_end_is_copied_is_kept() {
+    let scratch = Scratch::new();
+    let guest = Guest::new(&scratch);
+    scratch.program("bin/fallocate", "#!/bin/sh\nexit 1\n");
+    scratch.program(
+        "bin/tail",
+        "#!/bin/sh
+PATH=${PATH#*:}
+tail \"$@\"
+case \"$*\" in *said.*) ;; *) exit ;; esac
+[ ! -e \"$GUEST/copied\" ] || exit 0
+: >\"$GUEST/copied\"
+for _ in $(seq 200); do [ ! -e \"$GUEST/ended\" ] || exit 0; sleep 0.05; done
+",
+    );
+    guest.script(
+        1,
+        "head -c 3000000 /dev/zero | tr '\\0' x
+for _ in $(seq 400); do [ ! -e \"$GUEST/copied\" ] || break; sleep 0.05; done
+[ -e \"$GUEST/copied\" ] || exit 1
+echo the end
+: >\"$GUEST/ended\"
+sleep 2",
+    );
+    let out = guest.run(&["run", "1", "1"]);
+    let said = text(&out.stdout);
+    assert!(scratch.path("guest/ended").exists(), "nothing was copied while the step ran");
+    assert!(out.status.success() && said.ends_with("the end\n"), "{}", &said[said.len() - 20..]);
+}
+
 /// The host's own SSH with a minute as short as five seconds.
 struct ShortMinutes(SshShell);
 
