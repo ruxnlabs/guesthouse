@@ -8,17 +8,22 @@ use crate::guest_exec::connect::GuestStream;
 use crate::guest_exec::v2_client::{BoundedWrite, FrameWriteError, READ_PIECE, Timing, write_all_bounded};
 use guesthouse_guest_exec::frame::CONNECTION_STREAM;
 use guesthouse_guest_exec::v2::{
-    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, HelloV2, V2FrameDecoder, decode_exec_result_v2,
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_STDIN, FEATURE_LENS_CAPTURE, HelloV2,
+    V2FrameDecoder, decode_exec_result_v2,
 };
-use guesthouse_guest_exec::{CpResult, ExecError, ExecResult, FrameType, encode_frame};
+use guesthouse_guest_exec::{
+    CpResult, ExecError, ExecOpen, ExecResult, FrameType, LensMode, LensOpen, encode_frame,
+};
 
 pub(crate) const NO_STDIN_MESSAGE: &str =
     "This guest can't take standard input for a command yet, so update Guesthouse Tools in the guest.";
 pub(crate) const NO_CP_DIR_MESSAGE: &str =
     "This guest doesn't support folder copy yet, so update Guesthouse Tools in the guest.";
+pub(crate) const NO_LENS_MESSAGE: &str =
+    "This guest doesn't support Lens capture yet, so update Guesthouse Tools in the guest.";
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const OLD_BROKER_CP_DIR_MESSAGE: &str = "This machine was started by an older Guesthouse, which doesn't support folder copy yet, so shut the machine down and start it again.";
 
@@ -31,11 +36,15 @@ pub(crate) enum BrokerFeatureError {
     Unreachable(String),
 }
 
-/// Sends one client `HELLO` on stream 0 to read the broker's cached agreed features and verifies
-/// that `feature` is supported by the connected guest.
-pub(crate) fn negotiate_feature(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecNegotiation {
+    Proceed,
+    OldBrokerDropLens,
+}
+
+/// Sends one client `HELLO` on stream 0 and returns the broker's cached agreed features.
+pub(crate) fn probe_broker_hello(
     stream: &mut dyn GuestStream,
-    feature: &str,
     cancel: &AtomicBool,
     timing: Timing,
 ) -> Result<HelloV2, BrokerFeatureError> {
@@ -127,16 +136,85 @@ pub(crate) fn negotiate_feature(
             frame.kind, frame.stream_id
         )));
     }
-    let agreed =
-        HelloV2::decode(&frame.payload).map_err(|err| BrokerFeatureError::Unreachable(err.to_string()))?;
+    HelloV2::decode(&frame.payload).map_err(|err| BrokerFeatureError::Unreachable(err.to_string()))
+}
+
+/// Sends one client `HELLO` on stream 0 to read the broker's cached agreed features and verifies
+/// that `feature` is supported by the connected guest.
+pub(crate) fn negotiate_feature(
+    stream: &mut dyn GuestStream,
+    feature: &str,
+    cancel: &AtomicBool,
+    timing: Timing,
+) -> Result<HelloV2, BrokerFeatureError> {
+    let agreed = probe_broker_hello(stream, cancel, timing)?;
     if !agreed.has(feature) {
         return Err(BrokerFeatureError::Unsupported);
     }
     Ok(agreed)
 }
 
+/// Negotiates `exec_stdin` and `lens_capture` in a single client `HELLO` roundtrip.
+pub(crate) fn negotiate_exec_features(
+    stream: &mut dyn GuestStream,
+    command: &mut ExecOpen,
+    cancel: &AtomicBool,
+    timing: Timing,
+) -> Result<ExecNegotiation, ExecResult> {
+    if matches!(command.lens, Some(LensOpen { mode: LensMode::Off, .. })) {
+        command.lens = None;
+    }
+    let lens_on = matches!(command.lens, Some(LensOpen { mode: LensMode::On, .. }));
+    let lens_auto = matches!(command.lens, Some(LensOpen { mode: LensMode::Auto, .. }));
+    if !command.stdin && !lens_on && !lens_auto {
+        return Ok(ExecNegotiation::Proceed);
+    }
+    let agreed = match probe_broker_hello(stream, cancel, timing) {
+        Ok(agreed) => agreed,
+        Err(BrokerFeatureError::Cancelled) => {
+            return Err(ExecResult::failed(ExecError::Cancelled, "Nothing was started."));
+        }
+        Err(BrokerFeatureError::OldBroker) if lens_auto && !command.stdin && !lens_on => {
+            command.lens = None;
+            return Ok(ExecNegotiation::OldBrokerDropLens);
+        }
+        Err(BrokerFeatureError::OldBroker | BrokerFeatureError::Unsupported) => {
+            if command.stdin {
+                return Err(exec_no_stdin_result());
+            }
+            return Err(exec_no_lens_result());
+        }
+        Err(BrokerFeatureError::BrokerResult(result)) => return Err(result),
+        Err(BrokerFeatureError::Unreachable(msg)) => {
+            return Err(ExecResult::failed(ExecError::AgentUnreachable, msg));
+        }
+    };
+    if command.stdin && !agreed.has(FEATURE_EXEC_STDIN) {
+        return Err(exec_no_stdin_result());
+    }
+    if lens_on && !agreed.has(FEATURE_LENS_CAPTURE) {
+        return Err(exec_no_lens_result());
+    }
+    if lens_auto && !agreed.has(FEATURE_LENS_CAPTURE) {
+        command.lens = None;
+    } else if let Some(lens) = command.lens.as_mut()
+        && lens.host_t0_ns.is_none()
+    {
+        lens.host_t0_ns = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
+        );
+    }
+    Ok(ExecNegotiation::Proceed)
+}
+
 pub(crate) fn exec_no_stdin_result() -> ExecResult {
     ExecResult::failed(ExecError::StartFailed, NO_STDIN_MESSAGE)
+}
+
+pub(crate) fn exec_no_lens_result() -> ExecResult {
+    ExecResult::failed(ExecError::StartFailed, NO_LENS_MESSAGE)
 }
 
 pub(crate) fn cp_no_dir_result() -> CpResult {

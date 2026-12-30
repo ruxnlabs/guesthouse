@@ -3,11 +3,13 @@
 
 use crate::cli::{Problem, find_machine};
 use crate::guest_exec::{
-    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, run_exec_with_stdin,
+    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, lens_line, mark_guest_events,
+    run_exec_with_stdin,
 };
 use guesthouse_basics::text::shown;
 use guesthouse_guest_exec::result::{CLI_OTHER_EXIT_CODE, DEFAULT_JSON_STREAM_LIMIT};
-use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, map_cli_exit_code};
+use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, LensMode, LensOpen, map_cli_exit_code};
+use guesthouse_lens_capture::{MAX_PDB_PATHS, validate_pdb_path};
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -22,6 +24,8 @@ const CWD: &str = "--cwd";
 const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
 const STDIN: &str = "--stdin";
+const LENS: &str = "--lens";
+const LENS_PDB_PATH: &str = "--lens-pdb-path";
 const JSON: &str = "--json";
 const SEPARATOR: &str = "--";
 const SIGNAL_POLL: Duration = Duration::from_millis(10);
@@ -38,6 +42,8 @@ pub struct ExecRequest {
     pub env: Vec<(String, String)>,
     pub admin: bool,
     pub stdin: bool,
+    pub lens: Option<LensMode>,
+    pub lens_pdb_paths: Vec<String>,
     pub json: bool,
     pub timeout_ms: Option<u64>,
 }
@@ -53,6 +59,8 @@ impl std::fmt::Debug for ExecRequest {
             .field("env", &env)
             .field("admin", &self.admin)
             .field("stdin", &self.stdin)
+            .field("lens", &self.lens)
+            .field("lens_pdb_paths", &format_args!("<{} redacted>", self.lens_pdb_paths.len()))
             .field("json", &self.json)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
@@ -61,6 +69,12 @@ impl std::fmt::Debug for ExecRequest {
 
 impl ExecRequest {
     pub(crate) fn to_open(&self) -> ExecOpen {
+        let lens = match self.lens {
+            None | Some(LensMode::Off) => None,
+            Some(mode) => {
+                Some(LensOpen { mode, pdb_paths: self.lens_pdb_paths.clone(), ..LensOpen::default() })
+            }
+        };
         ExecOpen {
             command: self.command.clone(),
             args: self.args.clone(),
@@ -71,7 +85,7 @@ impl ExecRequest {
             desktop: false,
             stdin: false,
             timeout_ms: self.timeout_ms,
-            lens: None,
+            lens,
         }
     }
 }
@@ -99,6 +113,8 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut admin = false;
     let mut stdin = false;
+    let mut lens: Option<LensMode> = None;
+    let mut lens_pdb_paths: Vec<String> = Vec::new();
     let mut json = false;
     let mut command_words: Option<&[String]> = None;
 
@@ -117,6 +133,26 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
             STDIN => {
                 stdin = true;
                 index += 1;
+            }
+            LENS => {
+                if lens.is_some() {
+                    return Err(Problem::Usage("Give --lens only once.".into()));
+                }
+                let (mode, words) =
+                    read_lens(rest.get(index + 1), machine.is_some()).map_err(Problem::Usage)?;
+                lens = Some(mode);
+                index += words;
+            }
+            LENS_PDB_PATH => {
+                if lens_pdb_paths.len() >= MAX_PDB_PATHS {
+                    return Err(Problem::Usage(format!(
+                        "Give --lens-pdb-path at most {MAX_PDB_PATHS} times."
+                    )));
+                }
+                let raw = take_value(rest, &mut index, LENS_PDB_PATH, "a Windows PDB path")?;
+                let validated = validate_pdb_path(raw)
+                    .map_err(|error| Problem::Usage(format!("--lens-pdb-path: {error}.")))?;
+                lens_pdb_paths.push(validated);
             }
             JSON => {
                 json = true;
@@ -155,6 +191,8 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     ENV => "exec takes --env KEY=VALUE, not --env=...".to_owned(),
                     TIMEOUT => "exec takes --timeout DURATION, not --timeout=...".to_owned(),
                     CWD => "exec takes --cwd DIR, not --cwd=...".to_owned(),
+                    LENS => "exec takes --lens or --lens auto|on|off, not --lens=...".to_owned(),
+                    LENS_PDB_PATH => "exec takes --lens-pdb-path PATH, not --lens-pdb-path=...".to_owned(),
                     ADMIN | STDIN | JSON if other.contains('=') => format!("{option} takes no value."),
                     _ => format!("exec has no option {option}."),
                 };
@@ -186,6 +224,12 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     if command.is_empty() {
         return Err(Problem::Usage("exec needs a non-empty command after --.".into()));
     }
+    if !lens_pdb_paths.is_empty() {
+        if lens == Some(LensMode::Off) {
+            return Err(Problem::Usage("--lens-pdb-path cannot be combined with --lens off.".into()));
+        }
+        lens.get_or_insert(LensMode::Auto);
+    }
 
     Ok(ExecRequest {
         machine: machine.to_owned(),
@@ -195,9 +239,23 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
         env,
         admin,
         stdin,
+        lens,
+        lens_pdb_paths,
         json,
         timeout_ms,
     })
+}
+
+fn read_lens(next: Option<&String>, has_machine: bool) -> Result<(LensMode, usize), String> {
+    match next.map(String::as_str) {
+        Some("auto") => Ok((LensMode::Auto, 2)),
+        Some("on") => Ok((LensMode::On, 2)),
+        Some("off") => Ok((LensMode::Off, 2)),
+        Some(other) if has_machine && !other.starts_with('-') => {
+            Err("--lens takes auto, on, or off.".to_owned())
+        }
+        _ => Ok((LensMode::Auto, 1)),
+    }
 }
 
 fn take_value<'a>(
@@ -283,6 +341,7 @@ pub(super) fn run(
         Ok(machine) => machine,
         Err(error) => return report_early_failure(error.to_string(), request.json, live_stdio, out, err),
     };
+    let vm_name = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() };
     let stdin = if request.stdin {
         match dup_cloexec(&io::stdin()) {
             Ok(fd) => StdinSource::Reader(Box::new(File::from(fd))),
@@ -304,13 +363,14 @@ pub(super) fn run(
     let connector =
         AgentSockConnector::new(machines.to_path_buf(), machine).with_cancel(options.cancel.clone());
     if request.json {
-        let result = run_exec_with_stdin(
+        let mut result = run_exec_with_stdin(
             &connector,
             request.to_open(),
             stdin,
             Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
             &options,
         );
+        mark_guest_events(&mut result, &vm_name);
         return finish_json(&result, out);
     }
     if live_stdio {
@@ -326,22 +386,24 @@ pub(super) fn run(
             Ok(writer) => writer,
             Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
-        let result = run_exec_with_stdin(
+        let mut result = run_exec_with_stdin(
             &connector,
             request.to_open(),
             stdin,
             Output::Live { stdout, stderr },
             &options,
         );
+        mark_guest_events(&mut result, &vm_name);
         return Ok(finish_live(&result, &mut diagnostics));
     }
-    let result = run_exec_with_stdin(
+    let mut result = run_exec_with_stdin(
         &connector,
         request.to_open(),
         stdin,
         Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
         &options,
     );
+    mark_guest_events(&mut result, &vm_name);
     if !result.stdout.is_empty() {
         out.write_all(result.stdout.as_bytes())?;
         out.flush()?;
@@ -399,6 +461,9 @@ pub(super) fn finish_live(result: &ExecResult, diagnostics: &mut dyn Write) -> u
             let safe = shown(message, true);
             let _ = writeln!(lines, "guesthouse-vm: {safe}");
         }
+    }
+    if let Some(lens) = lens_line(result) {
+        let _ = writeln!(lines, "guesthouse-vm: Lens: {lens}");
     }
     if !lines.is_empty() {
         let _ = diagnostics.write_all(lines.as_bytes());
@@ -597,3 +662,7 @@ impl Drop for SignalRelay {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "exec_lens_tests.rs"]
+mod lens_tests;

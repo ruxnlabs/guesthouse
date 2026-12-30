@@ -10,13 +10,14 @@ use crate::failure::Failure;
 use crate::guest_exec::connect::WAIT_FOR;
 use crate::guest_exec::{
     AgentOrFallback, AgentSockConnector, ConnectError, ExecOptions, GuestConnector, GuestStream, LiveWriter,
-    Output, SshExecConnector, StdinSource, TcpExecConnector, agent_sock, not_running_message,
-    run_exec_with_stdin,
+    Output, SshExecConnector, StdinSource, TcpExecConnector, agent_sock, lens_line, mark_guest_events,
+    not_running_message, run_exec_with_stdin,
 };
 use crate::machine::{Kind, Machine};
 use crate::tasks::{State, status};
 use guesthouse_guest_exec::result::{CLI_OTHER_EXIT_CODE, DEFAULT_JSON_STREAM_LIMIT};
-use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, map_cli_exit_code};
+use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, LensMode, LensOpen, map_cli_exit_code};
+use guesthouse_lens_capture::{MAX_PDB_PATHS, validate_pdb_path};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
@@ -34,6 +35,8 @@ const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
 const DESKTOP: &str = "--desktop";
 const STDIN: &str = "--stdin";
+const LENS: &str = "--lens";
+const LENS_PDB_PATH: &str = "--lens-pdb-path";
 pub(super) const WAIT: &str = "--wait";
 const JSON: &str = "--json";
 const SEPARATOR: &str = "--";
@@ -50,7 +53,7 @@ pub(super) enum EnvArg<'a> {
     FromHost(&'a str),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct ExecRequest<'a> {
     pub machine: &'a str,
     pub command: &'a str,
@@ -60,10 +63,32 @@ pub(super) struct ExecRequest<'a> {
     pub admin: bool,
     pub desktop: bool,
     pub stdin: bool,
+    pub lens: Option<LensMode>,
+    pub lens_pdb_paths: Vec<String>,
     pub json: bool,
     pub timeout_ms: Option<u64>,
     /// How long to wait for the machine's agent.
     pub wait: Option<Duration>,
+}
+
+impl std::fmt::Debug for ExecRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecRequest")
+            .field("machine", &self.machine)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &format_args!("<{} entries>", self.env.len()))
+            .field("admin", &self.admin)
+            .field("desktop", &self.desktop)
+            .field("stdin", &self.stdin)
+            .field("lens", &self.lens)
+            .field("lens_pdb_paths", &format_args!("<{} redacted>", self.lens_pdb_paths.len()))
+            .field("json", &self.json)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("wait", &self.wait)
+            .finish()
+    }
 }
 
 impl ExecRequest<'_> {
@@ -92,6 +117,12 @@ impl ExecRequest<'_> {
                 }
             }
         }
+        let lens = match self.lens {
+            None | Some(LensMode::Off) => None,
+            Some(mode) => {
+                Some(LensOpen { mode, pdb_paths: self.lens_pdb_paths.clone(), ..LensOpen::default() })
+            }
+        };
         Ok(ExecOpen {
             command: self.command.to_owned(),
             args: self.args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -103,7 +134,7 @@ impl ExecRequest<'_> {
             desktop: self.desktop,
             stdin: self.stdin,
             timeout_ms: self.timeout_ms,
-            lens: None,
+            lens,
         })
     }
 }
@@ -132,6 +163,8 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
     let mut admin = false;
     let mut desktop = false;
     let mut stdin = false;
+    let mut lens: Option<LensMode> = None;
+    let mut lens_pdb_paths: Vec<String> = Vec::new();
     let mut wait: Option<Duration> = None;
     let mut json = false;
     let mut command_words: Option<&[String]> = None;
@@ -155,6 +188,23 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
             STDIN => {
                 stdin = true;
                 index += 1;
+            }
+            LENS => {
+                if lens.is_some() {
+                    return Err(mistake("Give --lens only once."));
+                }
+                let (mode, words) = read_lens(rest.get(index + 1), machine.is_some()).map_err(mistake)?;
+                lens = Some(mode);
+                index += words;
+            }
+            LENS_PDB_PATH => {
+                if lens_pdb_paths.len() >= MAX_PDB_PATHS {
+                    return Err(mistake(format!("Give --lens-pdb-path at most {MAX_PDB_PATHS} times.")));
+                }
+                let raw = take_value(rest, &mut index, LENS_PDB_PATH, "a Windows PDB path")?;
+                let validated =
+                    validate_pdb_path(raw).map_err(|error| mistake(format!("--lens-pdb-path: {error}.")))?;
+                lens_pdb_paths.push(validated);
             }
             WAIT => {
                 if wait.is_some() {
@@ -218,6 +268,8 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
                     TIMEOUT => "exec takes --timeout DURATION, not --timeout=...".to_owned(),
                     CWD => "exec takes --cwd DIR, not --cwd=...".to_owned(),
                     WAIT => "exec takes --wait or --wait DURATION, not --wait=...".to_owned(),
+                    LENS => "exec takes --lens or --lens auto|on|off, not --lens=...".to_owned(),
+                    LENS_PDB_PATH => "exec takes --lens-pdb-path PATH, not --lens-pdb-path=...".to_owned(),
                     ADMIN | DESKTOP | STDIN | JSON if other.contains('=') => {
                         format!("{option} takes no value.")
                     }
@@ -256,6 +308,12 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
             "Give --desktop or --admin, not both. The desktop session is its user's, and has no administrator rights.",
         ));
     }
+    if !lens_pdb_paths.is_empty() {
+        if lens == Some(LensMode::Off) {
+            return Err(mistake("--lens-pdb-path cannot be combined with --lens off."));
+        }
+        lens.get_or_insert(LensMode::Auto);
+    }
 
     Ok(ExecRequest {
         machine,
@@ -266,10 +324,25 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
         admin,
         desktop,
         stdin,
+        lens,
+        lens_pdb_paths,
         json,
         timeout_ms,
         wait,
     })
+}
+
+/// Parses `--lens [auto|on|off]` without eating a following `<machine>` positional argument.
+fn read_lens(next: Option<&String>, has_machine: bool) -> std::result::Result<(LensMode, usize), String> {
+    match next.map(String::as_str) {
+        Some("auto") => Ok((LensMode::Auto, 2)),
+        Some("on") => Ok((LensMode::On, 2)),
+        Some("off") => Ok((LensMode::Off, 2)),
+        Some(other) if has_machine && !other.starts_with('-') => {
+            Err("--lens takes auto, on, or off.".to_owned())
+        }
+        _ => Ok((LensMode::Auto, 1)),
+    }
 }
 
 fn take_value<'a>(
@@ -378,6 +451,7 @@ pub(super) fn run(
         Ok(machine) => machine,
         Err(error) => return report_early_failure(error.to_string(), request.json, out),
     };
+    let vm_name = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() };
     let _signals = SignalRelay::start(options.cancel.clone());
     let find = |machine| connector_for(context.clone(), machine, options.cancel.clone());
     let connector = way_to(context, machine, options.wait, find);
@@ -396,12 +470,13 @@ pub(super) fn run(
         StdinSource::None
     };
     if request.json {
-        return execute_with_stdin(
+        return finish_open(
             connector.as_ref(),
-            request,
+            request.to_open(),
             stdin,
             ExecMode::Json { out, limit: DEFAULT_JSON_STREAM_LIMIT },
             &options,
+            &vm_name,
         );
     }
     let stdout = match dup_live_writer(io::stdout()) {
@@ -416,12 +491,13 @@ pub(super) fn run(
         Ok(writer) => writer,
         Err(error) => return report_early_failure(error.to_string(), false, out),
     };
-    execute_with_stdin(
+    finish_open(
         connector.as_ref(),
-        request,
+        request.to_open(),
         stdin,
         ExecMode::Live { stdout, stderr, diagnostics: &mut diagnostics },
         &options,
+        &vm_name,
     )
 }
 
@@ -506,6 +582,7 @@ pub(super) fn execute(
     execute_with_stdin(connector, request, StdinSource::None, mode, options)
 }
 
+#[cfg(test)]
 pub(super) fn execute_with_stdin(
     connector: &dyn GuestConnector,
     request: &ExecRequest<'_>,
@@ -513,7 +590,7 @@ pub(super) fn execute_with_stdin(
     mode: ExecMode<'_>,
     options: &ExecOptions,
 ) -> std::result::Result<u8, Problem> {
-    finish_open(connector, request.to_open(), stdin, mode, options)
+    finish_open(connector, request.to_open(), stdin, mode, options, request.machine)
 }
 
 #[cfg(test)]
@@ -524,7 +601,7 @@ pub(super) fn execute_with_env(
     options: &ExecOptions,
     lookup: impl FnMut(&str) -> std::result::Result<String, std::env::VarError>,
 ) -> std::result::Result<u8, Problem> {
-    finish_open(connector, request.to_open_with(lookup), StdinSource::None, mode, options)
+    finish_open(connector, request.to_open_with(lookup), StdinSource::None, mode, options, request.machine)
 }
 
 fn finish_open(
@@ -533,6 +610,7 @@ fn finish_open(
     stdin: StdinSource,
     mode: ExecMode<'_>,
     options: &ExecOptions,
+    vm_name: &str,
 ) -> std::result::Result<u8, Problem> {
     let open = match open {
         Ok(open) => open,
@@ -546,12 +624,14 @@ fn finish_open(
     };
     match mode {
         ExecMode::Live { stdout, stderr, diagnostics } => {
-            let result =
+            let mut result =
                 run_exec_with_stdin(connector, open, stdin, Output::Live { stdout, stderr }, options);
+            mark_guest_events(&mut result, vm_name);
             Ok(finish_live(&result, diagnostics))
         }
         ExecMode::Json { out, limit } => {
-            let result = run_exec_with_stdin(connector, open, stdin, Output::Kept { limit }, options);
+            let mut result = run_exec_with_stdin(connector, open, stdin, Output::Kept { limit }, options);
+            mark_guest_events(&mut result, vm_name);
             finish_json(&result, out)
         }
     }
@@ -572,7 +652,7 @@ fn report_early_failure(
     Ok(map_cli_exit_code(&result).0)
 }
 
-fn finish_live(result: &ExecResult, diagnostics: &mut dyn Write) -> u8 {
+pub(super) fn finish_live(result: &ExecResult, diagnostics: &mut dyn Write) -> u8 {
     use std::fmt::Write as _;
 
     let (code, hidden) = map_cli_exit_code(result);
@@ -598,6 +678,9 @@ fn finish_live(result: &ExecResult, diagnostics: &mut dyn Write) -> u8 {
             let safe = guesthouse_basics::text::shown(message, true);
             let _ = writeln!(lines, "guesthouse-vm: {safe}");
         }
+    }
+    if let Some(lens) = lens_line(result) {
+        let _ = writeln!(lines, "guesthouse-vm: Lens: {lens}");
     }
     if !lines.is_empty() {
         let _ = diagnostics.write_all(lines.as_bytes());

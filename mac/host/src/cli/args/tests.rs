@@ -134,8 +134,26 @@ fn parses_exec_cp_and_rejects_json_on_exceptions_and_valued_flags() {
             env: vec![("A".into(), "1".into())],
             admin: true,
             stdin: false,
+            lens: None,
+            lens_pdb_paths: vec![],
             json: true,
             timeout_ms: Some(120_000),
+        })
+    );
+    assert_eq!(
+        parse(&s(&["exec", "--lens", "vm", "--lens-pdb-path", r"C:\game\pdb", "--", "app.exe"])).unwrap(),
+        Command::Exec(exec::ExecRequest {
+            machine: "vm".into(),
+            command: "app.exe".into(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            admin: false,
+            stdin: false,
+            lens: Some(guesthouse_guest_exec::LensMode::Auto),
+            lens_pdb_paths: vec![r"C:\game\pdb".into()],
+            json: false,
+            timeout_ms: None,
         })
     );
     assert!(parse(&s(&["exec", "vm", "ls"])).is_err());

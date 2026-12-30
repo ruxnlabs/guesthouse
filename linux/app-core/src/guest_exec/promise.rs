@@ -17,9 +17,12 @@ use crate::guest_exec::v2_client::{
 use guesthouse_guest_exec::frame::CONNECTION_STREAM;
 use guesthouse_guest_exec::v2::{
     CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN,
-    FEATURE_EXEC_UNPRIVILEGED, HelloV2, V2FrameDecoder, decode_cp_result_v2, decode_exec_result_v2,
+    FEATURE_EXEC_UNPRIVILEGED, FEATURE_LENS_CAPTURE, HelloV2, V2FrameDecoder, decode_cp_result_v2,
+    decode_exec_result_v2,
 };
-use guesthouse_guest_exec::{CpResult, ExecError, ExecOpen, ExecResult, Frame, FrameType, encode_frame};
+use guesthouse_guest_exec::{
+    CpResult, ExecError, ExecOpen, ExecResult, Frame, FrameType, LensMode, LensOpen, encode_frame,
+};
 use std::io::{self, ErrorKind};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -44,6 +47,23 @@ pub(crate) const NO_CP_DIR_V1: &str = "Folder copy requires agent.sock v2; updat
      guest and restart the machine.";
 pub(crate) const OLD_BROKER_CP_DIR: &str = "This machine was started by an older Guesthouse, which doesn't \
      support folder copy yet, so shut the machine down and start it again.";
+pub(crate) const NO_LENS: &str = "This guest doesn't support Lens capture yet, so update Guesthouse Tools \
+     in the guest. If it has the newest, shut the machine down and start it again.";
+pub(crate) const NO_LENS_SOCKET: &str = "This guest isn't on agent.sock, which Lens capture requires, so \
+     update Guesthouse Tools in the guest and restart the machine.";
+pub(crate) const OLD_BROKER_LENS: &str = "This machine was started by an older Guesthouse, which doesn't \
+     support Lens capture yet, so shut the machine down and start it again.";
+
+/// Outcome of asking the broker what the connected guest promises before sending `OPEN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrokerPromiseOutcome {
+    /// Proceed on the same connection with the command as requested.
+    Ready,
+    /// Guest lacks `lens_capture`, and Lens was requested in `auto` mode: strip `lens` and proceed.
+    DropLens,
+    /// Broker predates client `HELLO`, and only `lens: auto` was probed: strip `lens` and reconnect.
+    OldBrokerDropLens,
+}
 
 /// What a command needs a guest's promise for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,19 +71,38 @@ pub(crate) struct Promises {
     unprivileged: bool,
     pub(crate) desktop: bool,
     pub(crate) stdin: bool,
+    pub(crate) lens_on: bool,
+    pub(crate) lens_auto: bool,
 }
 
 impl Promises {
     pub(crate) fn of(command: &ExecOpen) -> Self {
-        Self { unprivileged: command.unprivileged, desktop: command.desktop, stdin: command.stdin }
+        let lens_on = matches!(command.lens, Some(LensOpen { mode: LensMode::On, .. }));
+        let lens_auto = matches!(command.lens, Some(LensOpen { mode: LensMode::Auto, .. }));
+        Self {
+            unprivileged: command.unprivileged,
+            desktop: command.desktop,
+            stdin: command.stdin,
+            lens_on,
+            lens_auto,
+        }
     }
 
     pub(crate) fn is_any(self) -> bool {
-        self.unprivileged || self.desktop || self.stdin
+        self.unprivileged || self.desktop || self.stdin || self.lens_on || self.lens_auto
+    }
+
+    fn only_lens_auto(self) -> bool {
+        self.lens_auto && !(self.unprivileged || self.desktop || self.stdin || self.lens_on)
     }
 
     /// What the command ends with if the other end can't promise all of it. `old` is what to say of the rights.
-    fn check(self, can: impl Fn(&str) -> bool, old: &str) -> Result<(), ExecResult> {
+    fn check(
+        self,
+        can: impl Fn(&str) -> bool,
+        old: &str,
+        no_lens_msg: &str,
+    ) -> Result<BrokerPromiseOutcome, ExecResult> {
         if self.unprivileged && !can(FEATURE_EXEC_UNPRIVILEGED) {
             return Err(denied(old));
         }
@@ -73,8 +112,19 @@ impl Promises {
         if self.stdin && !can(FEATURE_EXEC_STDIN) {
             return Err(knows_no_stdin());
         }
-        Ok(())
+        if self.lens_on && !can(FEATURE_LENS_CAPTURE) {
+            return Err(ExecResult::failed(ExecError::StartFailed, no_lens_msg));
+        }
+        if self.lens_auto && !can(FEATURE_LENS_CAPTURE) {
+            return Ok(BrokerPromiseOutcome::DropLens);
+        }
+        Ok(BrokerPromiseOutcome::Ready)
     }
+}
+
+/// For a command with `--lens on` on a non-`agent.sock` v1 transport.
+pub(crate) fn no_lens_socket() -> ExecResult {
+    ExecResult::failed(ExecError::StartFailed, NO_LENS_SOCKET)
 }
 
 /// For a command of the desktop session at an agent from before there were any.
@@ -102,7 +152,7 @@ pub(crate) fn ask_broker(
     stream: &mut dyn GuestStream,
     promises: Promises,
     options: &ExecOptions,
-) -> Result<(), ExecResult> {
+) -> Result<BrokerPromiseOutcome, ExecResult> {
     let is_cancelled = || options.cancel.load(Ordering::Acquire);
     let unreachable = |error: io::Error| ExecResult::failed(ExecError::AgentUnreachable, error.to_string());
     let deadline = Instant::now() + options.timing.hello;
@@ -136,7 +186,12 @@ pub(crate) fn ask_broker(
         let mut left = match stream.read(&mut piece) {
             Ok(read @ 1..) => &piece[..read],
             // One from before this hangs up on whatever isn't an OPEN.
-            Ok(0) => return promises.check(|_| false, OLD_BROKER),
+            Ok(0) => {
+                if promises.only_lens_auto() {
+                    return Ok(BrokerPromiseOutcome::OldBrokerDropLens);
+                }
+                return promises.check(|_| false, OLD_BROKER, OLD_BROKER_LENS);
+            }
             Err(error) => match error.kind() {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => continue,
                 // One that ended before it read the question, whichever it is.
@@ -159,12 +214,12 @@ fn denied(why: &str) -> ExecResult {
     ExecResult::failed(ExecError::PermissionDenied, why)
 }
 
-fn read_answer(frame: &Frame, promises: Promises) -> Result<(), ExecResult> {
+fn read_answer(frame: &Frame, promises: Promises) -> Result<BrokerPromiseOutcome, ExecResult> {
     let wrong = |error: String| ExecResult::failed(ExecError::AgentUnreachable, error);
     match (frame.kind, frame.stream_id) {
         (FrameType::Hello, CONNECTION_STREAM) => {
             let hello = HelloV2::decode(&frame.payload).map_err(|error| wrong(error.to_string()))?;
-            promises.check(|feature| hello.has(feature), OLD_GUEST)
+            promises.check(|feature| hello.has(feature), OLD_GUEST, NO_LENS)
         }
         // The broker has no place for this client, or its session just ended.
         (FrameType::Result, CLIENT_STREAM_ID) => {

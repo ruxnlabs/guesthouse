@@ -16,10 +16,12 @@ use crate::network::GUEST_AGENT_PORT;
 use crate::testing::{Scratch, act_as_qemu, scratch_context};
 use guesthouse_agent_broker::{Broker, BrokerConfig, BrokerHandle};
 use guesthouse_guest_exec::v2::{
-    FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, V2GuestEvent, V2GuestSession,
+    FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, FEATURE_LENS_CAPTURE, V2GuestEvent, V2GuestSession,
 };
 use guesthouse_guest_exec::v2::{HelloV2, V2FrameDecoder, encode_exec_result_v2};
-use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, ExecResultPayload, FrameType, OpenKind};
+use guesthouse_guest_exec::{
+    ExecError, ExecOpen, ExecResult, ExecResultPayload, FrameType, LensMode, LensOpen, OpenKind,
+};
 use guesthouse_guest_exec::{INITIAL_CREDIT, encode_frame};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -432,4 +434,124 @@ fn stdin_requires_guest_feature_and_never_consumes_input_on_older_peers_or_v1() 
     agent2.join().unwrap();
     assert_eq!((ok.exit_code(), ok.error()), (Some(0), None), "{ok:?}");
     assert_eq!(ok.stdout, String::from_utf8_lossy(&payload));
+}
+
+#[test]
+fn lens_auto_drops_on_old_guest_while_lens_on_fails_fast_and_both_work_on_lens_guest() {
+    let scratch = Scratch::new();
+
+    // 1. Guest without `lens_capture` (Linux guest): Auto drops `lens`, On fails fast, Off omits `lens`.
+    let old_sock = scratch.path("no-lens.sock");
+    let old_guest = Guest::start(&old_sock, true, User::Split);
+    let old_conn = AgentSockConnector::for_socket(old_sock, GuestPathStyle::Posix);
+
+    let auto_cmd = ExecOpen {
+        lens: Some(LensOpen {
+            mode: LensMode::Auto,
+            pdb_paths: vec![r"C:\game\pdb".into()],
+            ..LensOpen::default()
+        }),
+        ..command("id", &[])
+    };
+    let auto_res = run_exec(&old_conn, auto_cmd, Output::Kept { limit: 4096 }, &quick());
+    assert_eq!((auto_res.exit_code(), auto_res.error()), (Some(0), None), "{auto_res:?}");
+
+    let on_cmd =
+        ExecOpen { lens: Some(LensOpen { mode: LensMode::On, ..LensOpen::default() }), ..command("id", &[]) };
+    let on_res = run_exec(&old_conn, on_cmd, Output::Kept { limit: 4096 }, &quick());
+    assert_eq!(on_res.error(), Some(ExecError::StartFailed), "{on_res:?}");
+    assert!(on_res.message.as_deref().unwrap_or("").contains("Lens capture"), "{on_res:?}");
+
+    let off_cmd = ExecOpen {
+        lens: Some(LensOpen { mode: LensMode::Off, ..LensOpen::default() }),
+        ..command("id", &[])
+    };
+    let off_res = run_exec(&old_conn, off_cmd, Output::Kept { limit: 4096 }, &quick());
+    assert_eq!((off_res.exit_code(), off_res.error()), (Some(0), None), "{off_res:?}");
+
+    let old_opens = old_guest.end();
+    assert_eq!(old_opens.len(), 2, "On must never reach old guest: {old_opens:?}");
+    assert!(old_opens[0].lens.is_none(), "Auto must drop lens for old guest");
+    assert!(old_opens[1].lens.is_none(), "Off must omit lens");
+
+    // 2. Guest advertising `lens_capture` (Windows guest): both Auto and On forward `lens` with `host_t0_ns`.
+    let win_sock = scratch.path("win-lens.sock");
+    let (host, mut guest_port) = UnixStream::pair().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<ExecOpen>::new()));
+    let seen_bg = Arc::clone(&seen);
+    let agent = thread::spawn(move || {
+        let mut session = V2GuestSession::new(32, INITIAL_CREDIT).with_feature(FEATURE_LENS_CAPTURE);
+        let mut decoder = V2FrameDecoder::new();
+        let mut piece = [0u8; 4096];
+        while let Ok(read @ 1..) = guest_port.read(&mut piece) {
+            let mut left = &piece[..read];
+            while let Some(frame) = decoder.next_frame(&mut left).unwrap() {
+                let (kind, sid, payload) = match session.receive(frame).unwrap() {
+                    V2GuestEvent::Connected { reply, .. } => (FrameType::Hello, 0, reply.encode().unwrap()),
+                    V2GuestEvent::Open { stream_id, open: OpenKind::Exec(open) } => {
+                        seen_bg.lock().unwrap().push(open);
+                        session.finish(stream_id);
+                        let res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+                        (FrameType::Result, stream_id, encode_exec_result_v2(&res).unwrap())
+                    }
+                    _ => continue,
+                };
+                let _ = guest_port.write_all(&encode_frame(kind, sid, &payload).unwrap());
+            }
+        }
+    });
+    let broker = Broker::start_unix(BrokerConfig::new(&win_sock), host).unwrap();
+    let win_conn = AgentSockConnector::for_socket(win_sock, GuestPathStyle::Windows);
+    for mode in [LensMode::Auto, LensMode::On] {
+        let cmd = ExecOpen {
+            lens: Some(LensOpen { mode, pdb_paths: vec![r"C:\game\pdb".into()], ..LensOpen::default() }),
+            ..command("app.exe", &[])
+        };
+        let res = run_exec(&win_conn, cmd, Output::Kept { limit: 4096 }, &quick());
+        assert_eq!((res.exit_code(), res.error()), (Some(0), None), "{res:?}");
+    }
+    broker.shutdown();
+    agent.join().unwrap();
+    let win_opens = seen.lock().unwrap().clone();
+    assert_eq!(win_opens.len(), 2);
+    assert_eq!(win_opens[0].lens.as_ref().unwrap().mode, LensMode::Auto);
+    assert!(win_opens[0].lens.as_ref().unwrap().host_t0_ns.is_some());
+    assert_eq!(win_opens[1].lens.as_ref().unwrap().mode, LensMode::On);
+    assert_eq!(win_opens[1].lens.as_ref().unwrap().pdb_paths, vec![r"C:\game\pdb"]);
+}
+
+#[test]
+fn an_old_broker_that_ends_before_its_second_connection_sends_nothing_to_whoever_took_its_place() {
+    /// A broker from before HELLO, and from the second connection on an agent that speaks v1.
+    struct Replaced {
+        broker: Mutex<Option<UnixStream>>,
+        agent: Mutex<Option<UnixStream>>,
+    }
+    impl GuestConnector for Replaced {
+        fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+            let broker = self.broker.lock().unwrap().take();
+            Ok(Box::new(broker.or_else(|| self.agent.lock().unwrap().take()).unwrap()))
+        }
+        fn wire_mode(&self) -> super::WireMode {
+            let agent_left = self.agent.lock().unwrap().is_some();
+            if agent_left { super::WireMode::V2Broker } else { super::WireMode::V1Direct }
+        }
+    }
+    let (to_broker, mut broker) = UnixStream::pair().unwrap();
+    let (to_agent, mut agent) = UnixStream::pair().unwrap();
+    let hung_up = thread::spawn(move || {
+        let mut header = [0u8; 9];
+        broker.read_exact(&mut header).unwrap();
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        broker.read_exact(&mut vec![0u8; len]).unwrap();
+    });
+    let connector = Replaced { broker: Mutex::new(Some(to_broker)), agent: Mutex::new(Some(to_agent)) };
+    let lens = Some(LensOpen { mode: LensMode::Auto, ..LensOpen::default() });
+    let open = ExecOpen { lens, timeout_ms: Some(2_000), ..command("id", &[]) };
+    let result = run_exec(&connector, open, Output::Kept { limit: 1024 }, &quick());
+    hung_up.join().unwrap();
+    assert_eq!(result.error(), Some(ExecError::AgentUnreachable), "{result:?}");
+    let mut heard = Vec::new();
+    agent.read_to_end(&mut heard).unwrap();
+    assert!(heard.is_empty(), "{heard:?}");
 }
