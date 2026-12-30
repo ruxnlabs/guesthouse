@@ -945,7 +945,10 @@ fn bound_net_helper_ignores_eof_readiness_probe_queued_ahead_of_vmm() {
     .expect("bind BoundNetHelper");
 
     // Queue a closed readiness probe BEFORE BoundNetHelper::run() accepts anything.
-    drop(UnixStream::connect(&sock).expect("readiness probe connect"));
+    // A child that another test starts has a copy of it until its program runs, so it is shut down.
+    let probe = UnixStream::connect(&sock).expect("readiness probe connect");
+    probe.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(probe);
 
     let worker = thread::spawn(move || bound.run());
     let svc = NetService::start_with_helper(
