@@ -11,7 +11,7 @@ use crate::paths::notes_beside;
 use crate::process_stat::stand_in::write_stat;
 use crate::processes::stand_in::fake_process;
 use crate::slots;
-use crate::testing::{Scratch, scratch_context};
+use crate::testing::{Scratch, dead_socket, scratch_context};
 use crate::vmm_backend::NATIVE_VMM_BINARY;
 use guesthouse_guest_exec::v2::AGENT_SOCKET_NAME;
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, FrameType};
@@ -387,7 +387,7 @@ fn a_socket_is_waited_at_until_the_note_says_more_and_not_much_longer() {
     let connector = || AgentSockConnector::for_socket(sock.clone(), GuestPathStyle::Posix);
 
     // A broker that was killed leaves its socket, and no other comes.
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
     let (result, took) = run(&connector(), &quick(), None);
     assert_eq!(result.error(), Some(ExecError::AgentUnreachable), "{result:?}");
     assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(3), "{took:?}");

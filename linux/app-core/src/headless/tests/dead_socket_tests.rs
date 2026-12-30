@@ -19,7 +19,7 @@ use crate::machine::{McpFolder, McpFolderMode};
 use crate::network::GUEST_AGENT_PORT;
 use crate::paths::notes_beside;
 use crate::process_stat::stand_in::write_stat;
-use crate::testing::{ActingQemu, act_as_qemu};
+use crate::testing::{ActingQemu, act_as_qemu, dead_socket};
 use crate::vm_args::AGENT_V2_SOCKET;
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::v2::{AGENT_SOCKET_NAME, CLIENT_STREAM_ID, V2FrameDecoder, decode_open_v2};
@@ -52,7 +52,7 @@ fn create_dead_agent_sock(context: &Context) -> PathBuf {
     context.make_run_folder(None).unwrap();
     let sock = context.run_folder(None).join(AGENT_SOCKET_NAME);
     let _ = fs::remove_file(&sock);
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
     assert!(sock.exists(), "dead socket file must stay on disk");
     sock
 }
