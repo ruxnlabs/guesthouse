@@ -97,8 +97,11 @@ for s in postinst prerm; do cp "$t/mesa-pkg/$s" "$m/DEBIAN/$s"; chmod 755 "$m/DE
 # in /opt/kosm-mesa alone, gives the loader's file its version.
 cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so -Wl,-z,nodelete \
 	-o "$m/usr/lib/pvg-mesa/libvulkan_route.so" "$t/mesa-pkg/route.c" -ldl
+icd_tpl=$in/kosm-stage/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+[ -f "$icd_tpl" ] || icd_tpl=$in/kosm-stage/opt/kosm-mesa/share/vulkan/icd.d/kosm_split_icd.aarch64.json
+[ -f "$icd_tpl" ] || { echo "vm-debs: no Kosmodrom Vulkan ICD manifest in $in/kosm-stage"; exit 1; }
 sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_route.so"|' \
-	"$in/kosm-stage/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+	"$icd_tpl" \
 	> "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
 grep -q libvulkan_route "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json" ||
 	{ echo "vm-debs: no library_path in pvg-mesa's Vulkan driver file"; exit 1; }
@@ -137,11 +140,19 @@ chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/ko
 # vm-mesa.sh cross-built it into the install (Fedora only, so far) or
 # PVG_KOSM_X86 handed one in: its driver file beside the aarch64 one.
 # Without the library the file is left out and such programs find no GPU.
-if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so" ]; then
+if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so" ] && \
+	[ -f "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" ]; then
 	chmod 755 "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
 	sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"|' \
 		"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
 		> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
+fi
+if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosm_split.so" ] && \
+	[ -f "$q/opt/kosm-mesa/share/vulkan/icd.d/kosm_split_icd.aarch64.json" ]; then
+	chmod 755 "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosm_split.so"
+	sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/libvulkan_kosm_split.so"|' \
+		"$q/opt/kosm-mesa/share/vulkan/icd.d/kosm_split_icd.aarch64.json" \
+		> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosm_split_icd.x86_64.json"
 fi
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
 # The VA-API driver, hardware video for browsers and players. It is in this

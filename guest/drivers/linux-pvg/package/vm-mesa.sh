@@ -19,17 +19,23 @@
 #
 # With PVG_MESA_KIND=kosm it builds Kosmodrom's Vulkan driver instead, the
 # same way from ~/kosm-src into ~/kosm-stage: KosmicKrisp alone with the
-# bridge kosm, prefix /opt/kosm-mesa, with a mesa_clc of that tree's own and
-# logs named kosm-*.log. On Fedora that build is followed by the same driver
+# bridge kosm (or kosm_split with PVG_KOSM_SPLIT=1, or both drivers with
+# PVG_KOSM_SPLIT=both for A/B testing), prefix /opt/kosm-mesa, with a mesa_clc
+# of that tree's own (skipped when PVG_KOSM_SPLIT=1) and logs named kosm-*.log.
+# On Fedora that build is followed by the same driver(s)
 # for x86-64, for the programs FEX runs: a cross build of the same tree with
 # clang and lld against a sysroot of Fedora's x86-64 packages (vm-packages.sh
 # makes it in PVG_X86_ROOT, /opt/pvg-x86-root), which takes mesa_clc and
-# kk_clc from the native build, into ~/build-kosm-mesa-x86. Its library goes
-# into the stage as opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so.
+# kk_clc from the native build (when building KosmicKrisp), into
+# ~/build-kosm-mesa-x86. Its library goes
+# into the stage as opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so
+# (and/or libvulkan_kosm_split.so when PVG_KOSM_SPLIT is 1 or both).
 # PVG_KOSM_X86_BUILD=no leaves it out (a library handed in, lib.sh's
 # PVG_KOSM_X86), yes asks for it elsewhere too; a failed cross build fails.
 set -eu
 kind=${PVG_MESA_KIND:-pvg}
+need_clc=yes
+xlibs=
 case $kind in
 pvg)
 	src=$HOME/mesa-src clc=$HOME/build-clc build=$HOME/build-mesa stage=$HOME/mesa-stage
@@ -41,7 +47,24 @@ pvg)
 kosm)
 	src=$HOME/kosm-src clc=$HOME/build-kosm-clc build=$HOME/build-kosm-mesa stage=$HOME/kosm-stage
 	prefix=/opt/kosm-mesa log=$HOME/kosm- bin=$HOME/kosm-clc-bin
-	set -- -Dgallium-drivers= -Dvulkan-drivers=kosmickrisp -Dkosmickrisp-bridge=kosm \
+	split=${PVG_KOSM_SPLIT:-0}
+	case $split in
+	0)
+		vk_drivers=kosmickrisp
+		xlibs=src/kosmickrisp/vulkan/libvulkan_kosmickrisp.so
+		;;
+	1)
+		vk_drivers=kosm_split
+		need_clc=no
+		xlibs=src/kosmickrisp/split/libvulkan_kosm_split.so
+		;;
+	both)
+		vk_drivers=kosmickrisp,kosm_split
+		xlibs="src/kosmickrisp/vulkan/libvulkan_kosmickrisp.so src/kosmickrisp/split/libvulkan_kosm_split.so"
+		;;
+	*) echo "vm-mesa: PVG_KOSM_SPLIT is 0, 1 or both"; exit 1 ;;
+	esac
+	set -- -Dgallium-drivers= -Dvulkan-drivers=$vk_drivers -Dkosmickrisp-bridge=kosm \
 		-Dplatforms=x11,wayland -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
 		-Dgles2=disabled -Dglx=disabled -Dglvnd=disabled "$@"
 	;;
@@ -51,26 +74,30 @@ start=$(date +%s)
 mkdir -p "$src/subprojects/packagecache"
 cp "$HOME"/dl/*.tar.* "$src/subprojects/packagecache/" 2>/dev/null || true
 
-if [ ! -f "$clc/build.ninja" ]; then
-	meson setup "$clc" "$src" --prefix="$HOME/clc" --libdir=lib \
-		-Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
-		-Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
-		-Dgles2=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
-		-Dlmsensors=disabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
-		-Dllvm=enabled -Dshared-llvm=enabled > "${log}clc-setup.log" 2>&1 ||
-		{ tail -40 "${log}clc-setup.log"; echo "vm-mesa: FAILED: meson setup of mesa_clc"; exit 1; }
+clc_opt=-Dmesa-clc=auto
+if [ "$need_clc" = yes ]; then
+	if [ ! -f "$clc/build.ninja" ]; then
+		meson setup "$clc" "$src" --prefix="$HOME/clc" --libdir=lib \
+			-Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
+			-Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
+			-Dgles2=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
+			-Dlmsensors=disabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
+			-Dllvm=enabled -Dshared-llvm=enabled > "${log}clc-setup.log" 2>&1 ||
+			{ tail -40 "${log}clc-setup.log"; echo "vm-mesa: FAILED: meson setup of mesa_clc"; exit 1; }
+	fi
+	ninja -C "$clc" -j4 src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 > "${log}clc-ninja.log" 2>&1 ||
+		{ grep -E "error|FAILED" "${log}clc-ninja.log" | head -30; echo "vm-mesa: FAILED: mesa_clc"; exit 1; }
+	mkdir -p "$bin"
+	ln -sf "$clc/src/compiler/clc/mesa_clc" "$bin/mesa_clc"
+	ln -sf "$clc/src/compiler/spirv/vtn_bindgen2" "$bin/vtn_bindgen2"
+	export PATH=$bin:$PATH
+	clc_opt=-Dmesa-clc=system
+	echo "vm-mesa: mesa_clc after $(($(date +%s) - start)) s"
 fi
-ninja -C "$clc" -j4 src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 > "${log}clc-ninja.log" 2>&1 ||
-	{ grep -E "error|FAILED" "${log}clc-ninja.log" | head -30; echo "vm-mesa: FAILED: mesa_clc"; exit 1; }
-mkdir -p "$bin"
-ln -sf "$clc/src/compiler/clc/mesa_clc" "$bin/mesa_clc"
-ln -sf "$clc/src/compiler/spirv/vtn_bindgen2" "$bin/vtn_bindgen2"
-export PATH=$bin:$PATH
-echo "vm-mesa: mesa_clc after $(($(date +%s) - start)) s"
 
 if [ ! -f "$build/build.ninja" ]; then
 	meson setup "$build" "$src" --prefix=$prefix --libdir=lib \
-		-Dbuildtype=release -Dllvm=disabled -Dmesa-clc=system -Dvideo-codecs= \
+		-Dbuildtype=release -Dllvm=disabled "$clc_opt" -Dvideo-codecs= \
 		-Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
 		-Dc_link_args=-Wl,-rpath,$prefix/lib -Dcpp_link_args=-Wl,-rpath,$prefix/lib \
 		"$@" > "${log}mesa-setup.log" 2>&1 ||
@@ -101,11 +128,15 @@ if [ "$kind" = kosm ] && [ "$x86" = yes ]; then
 	# distribution has it under another name, or not at all) and without a
 	# run path: it is opened by its full path and needs nothing beside it.
 	xroot=${PVG_X86_ROOT:-/opt/pvg-x86-root}
-	xbuild=$HOME/build-kosm-mesa-x86 xlib=src/kosmickrisp/vulkan/libvulkan_kosmickrisp.so
+	xbuild=$HOME/build-kosm-mesa-x86
 	[ -f "$xroot/usr/lib64/libc.so" ] ||
 		{ echo "vm-mesa: FAILED: no x86-64 sysroot in $xroot (vm-packages.sh makes it)"; exit 1; }
-	[ -x "$build/src/kosmickrisp/clc/kk_clc" ] || { echo "vm-mesa: FAILED: no kk_clc in $build"; exit 1; }
-	ln -sf "$build/src/kosmickrisp/clc/kk_clc" "$bin/kk_clc"
+	precomp_opt=
+	if [ "$need_clc" = yes ]; then
+		[ -x "$build/src/kosmickrisp/clc/kk_clc" ] || { echo "vm-mesa: FAILED: no kk_clc in $build"; exit 1; }
+		ln -sf "$build/src/kosmickrisp/clc/kk_clc" "$bin/kk_clc"
+		precomp_opt=-Dprecomp-compiler=system
+	fi
 	mkdir -p "$HOME/kosm-x86"
 	printf '#!/bin/sh\nPKG_CONFIG_SYSROOT_DIR=%s PKG_CONFIG_LIBDIR=%s exec pkgconf "$@"\n' \
 		"$xroot" "$xroot/usr/lib64/pkgconfig:$xroot/usr/share/pkgconfig" > "$HOME/kosm-x86/pkg-config"
@@ -128,21 +159,27 @@ cpu = 'x86_64'
 endian = 'little'
 EOF
 	if [ ! -f "$xbuild/build.ninja" ]; then
+		# precomp_opt is empty or a single option with no spaces.
+		# shellcheck disable=SC2086
 		meson setup "$xbuild" "$src" --cross-file "$HOME/kosm-x86/cross.ini" --prefix=$prefix/x86_64 \
-			--libdir=lib64 -Dbuildtype=release -Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system \
+			--libdir=lib64 -Dbuildtype=release -Dllvm=disabled "$clc_opt" $precomp_opt \
 			-Dspirv-tools=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
 			-Dlmsensors=disabled "$@" > "${log}x86-setup.log" 2>&1 ||
 			{ tail -40 "${log}x86-setup.log"; echo "vm-mesa: FAILED: meson setup for x86-64"; exit 1; }
 	fi
-	ninja -C "$xbuild" -j4 "$xlib" > "${log}x86-ninja.log" 2>&1 ||
+	# xlibs holds one or two relative library paths with no spaces.
+	# shellcheck disable=SC2086
+	ninja -C "$xbuild" -j4 $xlibs > "${log}x86-ninja.log" 2>&1 ||
 		{ grep -E "error|FAILED" "${log}x86-ninja.log" | head -40; echo "vm-mesa: FAILED: ninja for x86-64"; exit 1; }
-	readelf -h "$xbuild/$xlib" | grep -q "Machine:.*X86-64" ||
-		{ echo "vm-mesa: FAILED: $xlib is not for x86-64"; exit 1; }
 	mkdir -p "$stage$prefix/x86_64/lib64"
-	cp "$xbuild/$xlib" "$stage$prefix/x86_64/lib64/"
-	echo "vm-mesa: x86-64 driver after $(($(date +%s) - start)) s, for glibc $(readelf -V "$xbuild/$xlib" |
-		grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1) and newer, needs" \
-		"$(readelf -d "$xbuild/$xlib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | paste -sd ' ' -)"
+	for xlib in $xlibs; do
+		readelf -h "$xbuild/$xlib" | grep -q "Machine:.*X86-64" ||
+			{ echo "vm-mesa: FAILED: $xlib is not for x86-64"; exit 1; }
+		cp "$xbuild/$xlib" "$stage$prefix/x86_64/lib64/"
+		echo "vm-mesa: x86-64 $xlib after $(($(date +%s) - start)) s, for glibc $(readelf -V "$xbuild/$xlib" |
+			grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1) and newer, needs" \
+			"$(readelf -d "$xbuild/$xlib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | paste -sd ' ' -)"
+	done
 fi
 find "$stage" -name "*.so*" -type f | sed "s|^$stage||; s/^/vm-mesa: /"
 echo "vm-mesa: ok after $(($(date +%s) - start)) s"

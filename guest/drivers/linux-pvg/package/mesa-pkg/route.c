@@ -54,6 +54,9 @@
 #ifndef KOSM_DRIVER
 #define KOSM_DRIVER "/opt/kosm-mesa/lib/libvulkan_kosmickrisp.so"
 #endif
+#ifndef KOSM_SPLIT_DRIVER
+#define KOSM_SPLIT_DRIVER "/opt/kosm-mesa/lib/libvulkan_kosm_split.so"
+#endif
 #ifndef GRAPHICS_CONF
 #define GRAPHICS_CONF "/etc/guesthouse/graphics.conf"
 #endif
@@ -243,17 +246,33 @@ static void route(void)
 	char path[PATH_MAX], why[PATH_MAX + 64];
 	enum route want, got = ROUTE_NONE;
 	const char *debug = secure_getenv("GUESTHOUSE_GRAPHICS_DEBUG");
+	const char *split_env = secure_getenv("GUESTHOUSE_VK_SPLIT");
+	int want_split = split_env && *split_env && strcmp(split_env, "0");
 	const char *note = "";
 
 	program_path(path, sizeof(path));
 	want = chosen_route(path, why, sizeof(why));
 	if (want == ROUTE_KOSM) {
-		if (!kosm_up())
+		if (!kosm_up()) {
 			note = ", Kosmodrom is not up";
-		else if (!load_driver(KOSM_DRIVER))
-			note = ", Kosmodrom's driver did not load";
-		else
+		} else if (want_split) {
+			if (load_driver(KOSM_SPLIT_DRIVER)) {
+				got = ROUTE_KOSM;
+				note = ", split ICD";
+			} else if (load_driver(KOSM_DRIVER)) {
+				got = ROUTE_KOSM;
+				note = ", split ICD absent, fell back to full ICD";
+			} else {
+				note = ", Kosmodrom's driver did not load";
+			}
+		} else if (load_driver(KOSM_DRIVER)) {
 			got = ROUTE_KOSM;
+		} else if (load_driver(KOSM_SPLIT_DRIVER)) {
+			got = ROUTE_KOSM;
+			note = ", split ICD";
+		} else {
+			note = ", Kosmodrom's driver did not load";
+		}
 		/* No way back to the device: the program has no GPU, and the journal says why. */
 		if (got == ROUTE_NONE)
 			syslog(LOG_USER | LOG_WARNING,
