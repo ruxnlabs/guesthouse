@@ -35,6 +35,9 @@ pub(super) struct PortSocket {
     listening: bool,
     retry: Option<Instant>,
     client: Option<Client>,
+    /// One whose end was read. It's taken off the poller before it's closed: a child that is just being
+    /// started may have a copy of it, and with that Linux would tell its end as the next client's.
+    ended: Option<UnixStream>,
 }
 
 /// The poller's name for the listener or the client of the port at `at`.
@@ -45,8 +48,15 @@ fn token(at: usize, client: bool) -> u64 {
 impl PortSocket {
     pub fn bind(path: &Path) -> io::Result<Self> {
         let (listener, inode) = bind_socket_0600(path, true, |stage| UnixListener::bind(stage))?;
-        let socket =
-            Self { path: path.to_owned(), inode, listener, listening: false, retry: None, client: None };
+        let socket = Self {
+            path: path.to_owned(),
+            inode,
+            listener,
+            listening: false,
+            retry: None,
+            client: None,
+            ended: None,
+        };
         socket.listener.set_nonblocking(true)?;
         Ok(socket)
     }
@@ -76,9 +86,8 @@ impl PortSocket {
     }
 
     pub fn hang_up(&mut self, poller: &EventPoller) {
-        if let Some(client) = self.client.take()
-            && !client.gone
-        {
+        // One that is gone may not be off it yet.
+        if let Some(client) = self.client.take() {
             let _ = poller.deregister(client.stream.as_raw_fd());
         }
     }
@@ -131,6 +140,9 @@ impl PortSocket {
     pub fn watch(&mut self, poller: &EventPoller, at: usize, read: bool, write: bool) -> io::Result<()> {
         if self.retry.is_some_and(|retry| retry <= Instant::now()) {
             self.retry = None;
+        }
+        if let Some(ended) = self.ended.take() {
+            poller.deregister(ended.as_raw_fd())?;
         }
         if let Some(client) = &mut self.client {
             let fd = client.stream.as_raw_fd();
@@ -201,8 +213,7 @@ impl HostEnd for PortSocket {
                 Err(_) => break,
             }
         }
-        // Closing it takes it off the poller.
-        self.client = None;
+        self.ended = self.client.take().map(|client| client.stream);
         None
     }
 }
@@ -212,5 +223,98 @@ impl Drop for PortSocket {
         if fs::symlink_metadata(&self.path).is_ok_and(|found| found.ino() == self.inode) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: usize = 0;
+
+    struct Port {
+        _folder: tempfile::TempDir,
+        socket: PortSocket,
+        poller: EventPoller,
+    }
+
+    impl Port {
+        fn new() -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = PortSocket::bind(&folder.path().join("port.sock")).unwrap();
+            Self { _folder: folder, socket, poller: EventPoller::new().unwrap() }
+        }
+
+        /// One look of the worker at what happened, up to where the guest would read.
+        fn look(&mut self, patience: Duration) {
+            self.socket.watch(&self.poller, AT, true, false).unwrap();
+            let mut events = [PollEvent::default(); 4];
+            let seen = self.poller.wait(&mut events, Some(patience)).unwrap();
+            for event in &events[..seen] {
+                self.socket.client_event(event, AT);
+            }
+            if events[..seen].iter().any(|event| self.socket.is_called(event, AT)) {
+                self.socket.hang_up(&self.poller);
+                self.socket.accept(&self.poller, AT);
+            }
+        }
+
+        fn connect(&mut self) -> UnixStream {
+            let client = UnixStream::connect(&self.socket.path).unwrap();
+            self.look(Duration::from_secs(10));
+            assert!(self.socket.has_client() && !self.socket.client_is_gone());
+            client
+        }
+
+        /// What a child has of the client's connection from when it is forked until its program runs.
+        fn copy_in_a_child(&self) -> UnixStream {
+            self.socket.client.as_ref().unwrap().stream.try_clone().unwrap()
+        }
+
+        /// The next client stays, whatever still comes of the one before it.
+        fn takes_another(&mut self) {
+            let _next = self.connect();
+            for _ in 0..3 {
+                self.look(Duration::from_millis(20));
+                assert!(
+                    self.socket.has_client() && !self.socket.client_is_gone(),
+                    "it got the end of the one before"
+                );
+            }
+        }
+    }
+
+    /// Ends a client whatever copies of its own end the children of other tests have.
+    fn leave(client: UnixStream) {
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+
+    #[test]
+    fn a_client_whose_end_was_read_does_not_take_the_next_one_with_it() {
+        for is_seen_first in [true, false] {
+            let mut port = Port::new();
+            let client = port.connect();
+            let _copy = port.copy_in_a_child();
+            leave(client);
+            if is_seen_first {
+                port.look(Duration::from_secs(10));
+                assert!(port.socket.client_is_gone());
+            }
+            assert_eq!(port.socket.read(&mut [0; 8]), None);
+            assert!(!port.socket.has_client());
+            port.takes_another();
+        }
+    }
+
+    #[test]
+    fn a_client_that_was_gone_when_it_was_hung_up_on_does_not_take_the_next_one_with_it() {
+        let mut port = Port::new();
+        let client = port.connect();
+        let _copy = port.copy_in_a_child();
+        leave(client);
+        port.look(Duration::from_secs(10));
+        assert!(port.socket.client_is_gone());
+        port.socket.hang_up(&port.poller);
+        port.takes_another();
     }
 }
