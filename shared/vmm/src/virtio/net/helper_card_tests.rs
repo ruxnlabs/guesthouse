@@ -672,14 +672,23 @@ fn nat_rx_uses_needs_csum_with_pseudo_header_when_guest_csum_negotiated_and_comp
     // Compatibility: a legacy VMM using `connect_unwatched` (sets NET_HELLO_F_TCP_TX_CSUM)
     // still gets software TCP checksums from the helper and `rx_csum_valid_in_shm() == false`.
     drop(guest);
-    let legacy_bridge = guesthouse_bus_host::net::NetHelperFrameBridge::connect_unwatched(
-        folder.path(),
-        &socket,
-        MAC,
-        1500,
-        false,
-    )
-    .unwrap();
+    // The helper has one VMM at a time, and a child that another test starts has a copy of the last one's
+    // socket until its program runs.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let legacy_bridge = loop {
+        match guesthouse_bus_host::net::NetHelperFrameBridge::connect_unwatched(
+            folder.path(),
+            &socket,
+            MAC,
+            1500,
+            false,
+        ) {
+            Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            connected => break connected.unwrap(),
+        }
+    };
     assert!(!legacy_bridge.rx_csum_valid_in_shm());
 }
 

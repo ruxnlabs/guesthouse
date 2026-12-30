@@ -973,8 +973,18 @@ mod tests {
         drop(offload);
 
         // Plain connect_unwatched requests full TCP TX checksums -> helper does NOT set confirmation bit.
-        let full =
-            NetHelperFrameBridge::connect_unwatched(dir.path(), &socket_path, mac, 1500, false).unwrap();
+        // It has one VMM at a time, and a child that another test starts has a copy of the last one's socket
+        // until its program runs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let full = loop {
+            match NetHelperFrameBridge::connect_unwatched(dir.path(), &socket_path, mac, 1500, false) {
+                Err(why)
+                    if why.kind() == io::ErrorKind::UnexpectedEof && std::time::Instant::now() < deadline => {
+                }
+                connected => break connected.unwrap(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(!full.rx_csum_valid_in_shm());
     }
 }

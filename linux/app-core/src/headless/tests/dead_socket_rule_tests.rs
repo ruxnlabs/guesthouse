@@ -179,7 +179,7 @@ fn live_broker_startup_and_away_transition_never_fall_back_until_broker_is_dead(
     // 2. Live broker shutting down a session (ECONNREFUSED -> AwayNote -> next session): stays on
     //    agent.sock and preserves AWAY_FILE / AGENT_BACK_WITHIN without falling back.
     let _ = fs::remove_file(&sock);
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
     let (fallback, spy) = CountingV1Fallback::new(true);
     let hook_step = Arc::new(AtomicUsize::new(0));
     let server_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
@@ -209,7 +209,7 @@ fn live_broker_startup_and_away_transition_never_fall_back_until_broker_is_dead(
     broker.kill();
     // 3a. Even without a noted broker PID, an active AwayNote prevents treating a binding socket as dead.
     let _ = fs::remove_file(&sock);
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
     AwayNote::beside(&run_folder).leave();
     let (fallback, spy) = CountingV1Fallback::new(true);
     let swapped = Arc::new(AtomicBool::new(false));
@@ -236,7 +236,7 @@ fn live_broker_startup_and_away_transition_never_fall_back_until_broker_is_dead(
 
     // 3b. With dead broker and no AwayNote, dead agent.sock falls back immediately.
     let _ = fs::remove_file(&sock);
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
     let (fallback, spy) = CountingV1Fallback::new(true);
     let connector = AgentOrFallback::new(AgentSockConnector::new(context, vm), Box::new(fallback));
     let res =
@@ -346,7 +346,7 @@ fn never_falls_back_after_open_on_live_socket_full_backlog_or_vm_change() {
     // 3. VM run changed while agent.sock was dead: returns VmNotRunning, never falls back.
     {
         let _ = fs::remove_file(&sock);
-        drop(UnixListener::bind(&sock).unwrap());
+        dead_socket(&sock);
         let (fallback, spy) = CountingV1Fallback::new(true);
         let hook_ctx = context.clone();
         let primary = AgentSockConnector::new(context.clone(), vm.clone())
@@ -443,7 +443,7 @@ fn a_fallback_that_nobody_answers_says_that_the_machine_is_off_or_another_by_the
 fn dead_agent_sock_desktop_follows_fallback_promise() {
     let scratch = Scratch::new();
     let sock = scratch.path("agent.sock");
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
 
     // 1. Fallback that does not promise --desktop refuses with StartFailed and sends no OPEN.
     let (fallback, spy) = CountingV1Fallback::new(false);
@@ -493,7 +493,7 @@ fn dead_agent_sock_refuses_exec_stdin_without_touching_fallback() {
 
     let scratch = Scratch::new();
     let sock = scratch.path("agent.sock");
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
 
     // 1. Both without and with --wait, a dead agent.sock falling back to a v1 connector refuses
     //    --stdin immediately with StartFailed(NO_STDIN_SOCKET) without opening the fallback or reading stdin.
@@ -546,7 +546,7 @@ fn dead_agent_sock_refuses_recursive_cp_without_touching_fallback() {
 
     let scratch = Scratch::new();
     let sock = scratch.path("agent.sock");
-    drop(UnixListener::bind(&sock).unwrap());
+    dead_socket(&sock);
     let local_dir = scratch.path("src-dir");
     fs::create_dir_all(&local_dir).unwrap();
     fs::write(local_dir.join("a.txt"), b"hello").unwrap();

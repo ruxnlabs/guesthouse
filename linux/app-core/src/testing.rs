@@ -87,6 +87,13 @@ impl Drop for Scratch {
     }
 }
 
+/// A socket that nobody listens on, as a program that was killed leaves it. It's shut down and not only
+/// dropped: a child that another test starts has a copy until its program runs, and would listen on.
+pub fn dead_socket(path: &Path) {
+    let listener = UnixListener::bind(path).unwrap();
+    rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
+}
+
 /// Paths that all lie in the scratch folder, so that no test can touch a real machine, a real run
 /// folder or real shared memory.
 pub fn scratch_paths(scratch: &Scratch) -> Paths {

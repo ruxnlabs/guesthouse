@@ -63,7 +63,8 @@ fn guestfwd_async_connect_completion_drops_connection_on_uid_mismatch() {
     // Simulate a guestfwd Unix socket finishing an EINPROGRESS connect whose peer UID
     // does not match expected_unix_uid: handle_tcp_host_event must close & drop it.
     let (client, mut peer) = UnixStream::pair().unwrap();
-    peer.set_nonblocking(true).unwrap();
+    // Set while both ends are open, as macOS refuses it later.
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     let host_fd: OwnedFd = client.into();
     let raw_fd = host_fd.as_raw_fd();
     let id = engine.alloc_id();
@@ -110,7 +111,8 @@ fn guestfwd_async_connect_completion_drops_connection_on_uid_mismatch() {
     assert!(engine.tcp_conns.is_empty(), "mismatched guestfwd connection must be removed");
     assert!(engine.tcp_tuples.is_empty());
     assert_eq!(engine.tcp_buf_bytes, 0);
-    // Peer must immediately observe EOF because the engine closed host_fd.
+    // Peer must observe EOF because the engine closed host_fd. A child that another test starts has a copy
+    // of that until its program runs, so it may take a moment.
     let mut b = [0u8; 1];
     assert_eq!(std::io::Read::read(&mut peer, &mut b).unwrap(), 0);
 

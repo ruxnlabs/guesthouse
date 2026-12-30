@@ -912,7 +912,10 @@ fn single_session_supervisor_ignores_eof_readiness_probe_queued_ahead_of_vmm() {
 
     // Simulate launcher readiness probe connecting and closing BEFORE the supervisor loop
     // starts accepting, followed immediately by the real VMM connecting in the same backlog.
-    drop(UnixStream::connect(&sock_path).expect("readiness probe connect"));
+    // A child that another test starts has a copy of it until its program runs, so it is shut down.
+    let probe = UnixStream::connect(&sock_path).expect("readiness probe connect");
+    probe.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(probe);
     let sup = bound.start_single_session().expect("start single-session supervisor");
 
     let svc = FsService::start(
