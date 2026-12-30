@@ -565,6 +565,21 @@ mod tests {
     use std::io::{Cursor, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// Checks that nobody can read what goes into `tx` any more. A child that another test starts has a copy
+    /// of every descriptor until its program runs, so that is waited for. Only a reader that stays is found,
+    /// not one that is late.
+    #[track_caller]
+    fn assert_no_reader_left(tx: &mut PipeWriter, why: &str) {
+        let patience = Timespec { tv_sec: 10, tv_nsec: 0 };
+        // A pipe says only that its last reader has gone when it is asked for nothing.
+        let _ = poll(&mut [PollFd::new(&*tx, PollFlags::empty())], Some(&patience));
+        let written = tx.write(b"x");
+        assert!(
+            matches!(&written, Err(error) if error.kind() == ErrorKind::BrokenPipe),
+            "{why}: {written:?}"
+        );
+    }
+
     #[test]
     fn bytes_source_chunks_and_rewinds_without_spawning_threads() {
         let data: Vec<u8> = (0..(MAX_PAYLOAD_LEN * 2 + 13)).map(|i| (i % 251) as u8).collect();
@@ -671,8 +686,8 @@ mod tests {
         let start = Instant::now();
         drop(pump);
         assert!(start.elapsed() < Duration::from_millis(200), "fd drop hung on blocked pipe");
-        // Write end now sees BrokenPipe, proving the reader thread joined and dropped its fd.
-        assert_eq!(tx.write(b"x").unwrap_err().kind(), ErrorKind::BrokenPipe);
+        // Write end now sees BrokenPipe, proving the reader thread ended and dropped its fd.
+        assert_no_reader_left(&mut tx, "the reader thread kept its fd");
 
         // `StdinPoll::Data` Debug never leaks raw bytes.
         let shown = format!("{:?}", StdinPoll::Data(b"TOP_SECRET_BYTES".to_vec()));
@@ -707,8 +722,8 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(200), "competing Fd drops hung");
         assert!(!fcntl_getfl(&rx_probe).unwrap().contains(OFlags::NONBLOCK), "O_NONBLOCK leaked onto pipe");
         drop(rx_probe);
-        // Both reader threads joined and closed their fds, so writing now immediately gets BrokenPipe.
-        assert_eq!(tx.write(b"z").unwrap_err().kind(), ErrorKind::BrokenPipe);
+        // Both reader threads ended and closed their fds, so writing now gets BrokenPipe.
+        assert_no_reader_left(&mut tx, "a competing reader thread kept its fd");
     }
 
     #[test]
@@ -815,10 +830,9 @@ mod tests {
         rx_probe.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"Q");
         drop(rx_probe);
-        assert_eq!(
-            tx.write(b"Z").unwrap_err().kind(),
-            ErrorKind::BrokenPipe,
-            "worker thread was abandoned instead of exiting while NONBLOCK_READ_LOCK was held"
+        assert_no_reader_left(
+            &mut tx,
+            "worker thread was abandoned instead of exiting while NONBLOCK_READ_LOCK was held",
         );
         drop(held);
     }
