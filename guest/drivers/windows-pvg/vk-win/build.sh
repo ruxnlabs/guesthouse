@@ -1,6 +1,26 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Build Windows ARM64X KosmicKrisp Vulkan ICD (ruxnvk.dll) and Vulkan tests.
+# Build Windows ARM64X + WoW64 KosmicKrisp Vulkan ICD(s) and Vulkan tests.
+#
+# Usage:
+#   sh build.sh ROOT
+#
+# Environment:
+#   RUXN_VK_SPLIT=0|1|both|auto (default: auto)
+#     0 / full  : Full KosmicKrisp ICD -> ruxnvk.dll + ruxnvk_icd.json
+#                 (and WoW64 ruxnvk32.dll + ruxnvk32_icd.json)
+#     1 / split : Host Split-ICD       -> ruxnvk_split.dll + ruxnvk_split_icd.json
+#                 (and WoW64 ruxnvk32_split.dll + ruxnvk32_split_icd.json)
+#     both / ab : Build both Full and Split-ICD side by side into ROOT/build/vk-win/stick/
+#                 with distinct build dirs (full/ vs split/) and output names (no clobber).
+#     auto      : Selects split if $mesa/src/kosmickrisp/split/ks_transport_win.c exists,
+#                 otherwise full.
+#   RUXN_ARM64X=1|0 (default: 1)  Build hybrid ARM64X DLL (0 = ARM64 only)
+#   RUXN_WOW64=1|0  (default: 1)  Build x86 WoW64 DLL + probes
+#
+# Guest A/B selection:
+#   set VK_DRIVER_FILES=.\ruxnvk_icd.json         (Full ICD)
+#   set VK_DRIVER_FILES=.\ruxnvk_split_icd.json   (Split-ICD)
 set -eu
 
 [ $# -ge 1 ] || { echo "usage: sh $0 ROOT" >&2; exit 2; }
@@ -8,7 +28,7 @@ src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$1" && pwd)
 arm64x=${RUXN_ARM64X:-1}
 wow64=${RUXN_WOW64:-1}
-vk_split=${RUXN_VK_SPLIT:-auto}
+vk_split_raw=${RUXN_VK_SPLIT:-auto}
 
 llvm="$root/.tools/llvm-mingw/bin"
 venv=${VENV:-$root/.venv/bin}
@@ -26,17 +46,56 @@ if [ ! -d "$mesa/src/kosmickrisp/vulkan" ]; then
 	echo "error: missing Mesa tree at $mesa" >&2
 	exit 1
 fi
-if [ ! -f "$spv_cache/libkk.spv" ] || [ ! -f "$spv_cache/libpoly.spv" ] ||
-   [ ! -x "$native_bin/kk_clc" ] || [ ! -x "$native_bin/vtn_bindgen2" ]; then
-	echo "error: run vk-win/mesa-tools-build.sh $root first" >&2
-	exit 1
+
+build_full=0
+build_split=0
+case "$vk_split_raw" in
+	0|false|off|full)
+		build_full=1
+		;;
+	1|true|on|split)
+		build_split=1
+		;;
+	both|ab)
+		build_full=1
+		build_split=1
+		;;
+	auto)
+		if [ -f "$mesa/src/kosmickrisp/split/ks_transport_win.c" ]; then
+			build_split=1
+		else
+			build_full=1
+		fi
+		;;
+	*)
+		echo "error: invalid RUXN_VK_SPLIT='$vk_split_raw' (expected 0, 1, both, or auto)" >&2
+		exit 2
+		;;
+esac
+
+if [ "$build_full" = 1 ]; then
+	if [ ! -f "$spv_cache/libkk.spv" ] || [ ! -f "$spv_cache/libpoly.spv" ] ||
+	   [ ! -x "$native_bin/kk_clc" ] || [ ! -x "$native_bin/vtn_bindgen2" ]; then
+		echo "error: run vk-win/mesa-tools-build.sh $root first" >&2
+		exit 1
+	fi
+fi
+
+if [ "$build_split" = 1 ]; then
+	if [ ! -f "$mesa/src/kosmickrisp/split/meson.build" ] ||
+	   ! grep -q "'kosm_split'" "$mesa/meson.options"; then
+		echo "error: Mesa tree at $mesa does not provide vulkan-drivers=kosm_split" >&2
+		exit 1
+	fi
+	if [ ! -f "$mesa/src/kosmickrisp/split/ks_transport_win.c" ] &&
+	   ! grep -q "windows" "$mesa/src/kosmickrisp/split/meson.build"; then
+		echo "error: Mesa tree at $mesa lacks Windows Split-ICD transport support (ks_transport_win.c)" >&2
+		exit 1
+	fi
 fi
 
 out="$root/build/vk-win"
 mkdir -p "$out/gen" "$out/obj" "$out/stick"
-if [ "$arm64x" = 1 ]; then
-	mkdir -p "$out/arm64x"
-fi
 
 cat > "$out/gen/cross-aarch64.txt" <<EOF
 [binaries]
@@ -107,12 +166,16 @@ vtn_bindgen2 = '$native_bin/vtn_bindgen2'
 kk_clc = '$native_bin/kk_clc'
 EOF
 
-spv_rel=$("$venv/python3" -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$spv_cache" "$mesa")
+spv_rel=
+if [ "$build_full" = 1 ]; then
+	spv_rel=$("$venv/python3" -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$spv_cache" "$mesa")
+fi
 
 setup_arch() {
-	arch=$1
-	cross=$2
-	bdir="$out/$arch"
+	mode=$1
+	arch=$2
+	cross=$3
+	bdir="$out/$mode/$arch"
 	extra_c="-DVK_USE_PLATFORM_WIN32_KHR"
 	if [ "$arch" = arm64ec ]; then
 		extra_c="$extra_c -fms-extensions"
@@ -121,24 +184,26 @@ setup_arch() {
 	if [ "$arch" = x86 ]; then
 		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
 	fi
-	split_flag=
-	if [ "$vk_split" = 1 ] || { [ "$vk_split" = auto ] && [ -f "$mesa/src/kosmickrisp/split/ks_transport_win.c" ]; }; then
-		split_flag="-Dkosm-split=true"
+	if [ "$mode" = split ]; then
+		vk_driver="kosm_split"
+		target_dll="src/kosmickrisp/split/vulkan_kosm_split.dll"
+		mode_opts=""
+	else
+		vk_driver="kosmickrisp"
+		target_dll="src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll"
+		mode_opts="-Dkosmickrisp-bridge=kosm -Dkosmickrisp-spirv=$spv_rel -Dprecomp-compiler=system -Dmesa-clc=system"
 	fi
 	if [ ! -f "$bdir/build.ninja" ]; then
+		# shellcheck disable=SC2086
 		"$venv/meson" setup "$bdir" "$mesa" \
 			--cross-file "$cross" \
 			--native-file "$out/gen/native-mac.txt" \
 			--buildtype=release \
 			-Dwrap_mode=nodownload \
 			-Dplatforms=windows \
-			-Dvulkan-drivers=kosmickrisp \
+			-Dvulkan-drivers="$vk_driver" \
 			-Dgallium-drivers= \
-			-Dkosmickrisp-bridge=kosm \
-			-Dkosmickrisp-spirv="$spv_rel" \
-			$split_flag \
-			-Dprecomp-compiler=system \
-			-Dmesa-clc=system \
+			$mode_opts \
 			-Dllvm=disabled \
 			-Dshader-cache=disabled \
 			-Dzlib=disabled \
@@ -152,35 +217,45 @@ setup_arch() {
 			-Dcpp_args="$extra_c" \
 			"$@"
 	fi
-	ninja -C "$bdir" src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll
-	# Generated weak entry points alone also link. Require the implementations
-	# in each input to the hybrid DLL and in the WoW64 driver.
-	"$llvm/llvm-nm" --defined-only "$bdir/src/kosmickrisp/vulkan/libkk.a" > "$out/gen/$arch-symbols.txt"
-	for symbol in CmdDrawMeshTasksEXT CreateAccelerationStructureKHR CmdBuildAccelerationStructuresKHR has_ray_query has_rt_v2; do
-		grep -Eq " T [#_]?kk_${symbol}(@[0-9]+)?$" "$out/gen/$arch-symbols.txt" || {
-			echo "error: $arch missing kk_$symbol" >&2
-			exit 1
-		}
-	done
+	ninja -C "$bdir" "$target_dll"
+	if [ "$mode" = full ]; then
+		# Generated weak entry points alone also link. Require the implementations
+		# in each input to the hybrid DLL and in the WoW64 driver.
+		"$llvm/llvm-nm" --defined-only "$bdir/src/kosmickrisp/vulkan/libkk.a" > "$out/gen/$mode-$arch-symbols.txt"
+		for symbol in CmdDrawMeshTasksEXT CreateAccelerationStructureKHR CmdBuildAccelerationStructuresKHR has_ray_query has_rt_v2; do
+			grep -Eq " T [#_]?kk_${symbol}(@[0-9]+)?$" "$out/gen/$mode-$arch-symbols.txt" || {
+				echo "error: $mode/$arch missing kk_$symbol" >&2
+				exit 1
+			}
+		done
+	fi
 }
 
-setup_arch arm64 "$out/gen/cross-aarch64.txt"
-
-if [ "$arm64x" = 1 ]; then
-	setup_arch arm64ec "$out/gen/cross-arm64ec.txt"
-	"$venv/python3" - "$llvm/aarch64-w64-mingw32-clang++" "$out" <<'PY_LINK'
+link_arm64x() {
+	mode=$1
+	target_dll=$2
+	out_name=$3
+	imp_name=$4
+	mkdir -p "$out/$mode/arm64x"
+	"$venv/python3" - "$llvm/aarch64-w64-mingw32-clang++" "$out/$mode" "$target_dll" "$out_name" "$imp_name" <<'PY_LINK'
 import os, shlex, subprocess, sys
 
-cxx, out = sys.argv[1], sys.argv[2]
+cxx, mode_dir, target_suffix, out_name, imp_name = sys.argv[1:6]
 
 def collect(bdir, target_suffix):
     ninja = os.path.join(bdir, "build.ninja")
     link_args = []
+    direct_objs = []
     found = False
     with open(ninja, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
     for i, line in enumerate(lines):
-        if line.startswith("build ") and target_suffix in line and ": cpp_LINKER" in line:
+        if line.startswith("build ") and target_suffix in line and (": cpp_LINKER" in line or ": c_LINKER" in line):
+            rhs = line.split(":", 1)[1].strip()
+            parts = rhs.split("|", 1)[0]
+            for tok in shlex.split(parts)[1:]:
+                if tok.endswith((".o", ".obj")):
+                    direct_objs.append(os.path.join(bdir, tok))
             for j in range(i + 1, min(i + 15, len(lines))):
                 if lines[j].startswith(" LINK_ARGS = "):
                     link_args = shlex.split(lines[j][len(" LINK_ARGS = "):])
@@ -214,58 +289,99 @@ def collect(bdir, target_suffix):
         elif tok.startswith("-l") and tok != "-lm":
             if tok not in sys_libs:
                 sys_libs.append(tok)
-    return whole_archives, archives, sys_libs, def_file
+    return direct_objs, whole_archives, archives, sys_libs, def_file
 
-a64_w, a64_a, sys_libs, def_file = collect(os.path.join(out, "arm64"), "vulkan_kosmickrisp.dll")
-ec_w, ec_a, _, _ = collect(os.path.join(out, "arm64ec"), "vulkan_kosmickrisp.dll")
+a64_o, a64_w, a64_a, sys_libs, def_file = collect(os.path.join(mode_dir, "arm64"), target_suffix)
+ec_o, ec_w, ec_a, _, _ = collect(os.path.join(mode_dir, "arm64ec"), target_suffix)
 
-vk_out = os.path.join(out, "arm64x", "ruxnvk.dll")
-vk_imp = os.path.join(out, "arm64x", "libruxnvk.dll.a")
+vk_out = os.path.join(mode_dir, "arm64x", out_name)
+vk_imp = os.path.join(mode_dir, "arm64x", imp_name)
 cmd = [
     cxx, "-shared", "-static", "-s", "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
     "-Wl,--nxcompat", "-Wl,--dynamicbase",
     "-o", vk_out,
     f"-Wl,--out-implib,{vk_imp}",
-    def_file,
+]
+if def_file:
+    cmd.append(def_file)
+cmd.extend([
+    *a64_o, *ec_o,
     "-Wl,--start-group",
     "-Wl,--whole-archive", *a64_w, *ec_w, "-Wl,--no-whole-archive",
     *a64_a, *ec_a,
     *sys_libs,
     "-Wl,--end-group",
-]
-print("Linking ARM64X ruxnvk.dll...")
+])
+print(f"Linking ARM64X {out_name}...")
 subprocess.check_call(cmd)
 PY_LINK
-	vk_dll="$out/arm64x/ruxnvk.dll"
-	"$llvm/llvm-readobj" --file-headers --coff-exports "$vk_dll" > "$out/gen/ruxnvk-inspect.txt"
-	grep -q "IMAGE_FILE_MACHINE_ARM64X" "$out/gen/ruxnvk-inspect.txt" || {
-		echo "error: ruxnvk.dll is not ARM64X" >&2
-		exit 1
-	}
-	grep -q "vk_icdGetInstanceProcAddr" "$out/gen/ruxnvk-inspect.txt" || {
-		echo "error: ruxnvk.dll missing vk_icdGetInstanceProcAddr export" >&2
-		exit 1
-	}
-else
-	vk_dll="$out/arm64/src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll"
-fi
+}
 
-if [ "$wow64" = 1 ]; then
-	setup_arch x86 "$out/gen/cross-i686.txt"
-	vk32_dll="$out/x86/src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll"
-	"$llvm/llvm-readobj" --file-headers --coff-exports --coff-imports "$vk32_dll" | tr -d '\r' > "$out/gen/ruxnvk32-inspect.txt"
-	grep -q "IMAGE_FILE_MACHINE_I386" "$out/gen/ruxnvk32-inspect.txt" || {
-		echo "error: ruxnvk32.dll is not i386" >&2
-		exit 1
-	}
-	grep -q "Name: vk_icdGetInstanceProcAddr$" "$out/gen/ruxnvk32-inspect.txt" || {
-		echo "error: ruxnvk32.dll missing undecorated vk_icdGetInstanceProcAddr export" >&2
-		exit 1
-	}
-	if grep -qiE 'Name: (libc\+\+|libunwind|libwinpthread)' "$out/gen/ruxnvk32-inspect.txt"; then
-		echo "error: ruxnvk32.dll imports non-system runtime DLL" >&2
-		exit 1
+build_icd_mode() {
+	mode=$1
+	if [ "$mode" = split ]; then
+		target_rel="src/kosmickrisp/split/vulkan_kosm_split.dll"
+		dll64="ruxnvk_split.dll"
+		imp64="libruxnvk_split.dll.a"
+		json64="ruxnvk_split_icd.json"
+		dll32="ruxnvk32_split.dll"
+		json32="ruxnvk32_split_icd.json"
+	else
+		target_rel="src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll"
+		dll64="ruxnvk.dll"
+		imp64="libruxnvk.dll.a"
+		json64="ruxnvk_icd.json"
+		dll32="ruxnvk32.dll"
+		json32="ruxnvk32_icd.json"
 	fi
+
+	setup_arch "$mode" arm64 "$out/gen/cross-aarch64.txt"
+	if [ "$arm64x" = 1 ]; then
+		setup_arch "$mode" arm64ec "$out/gen/cross-arm64ec.txt"
+		link_arm64x "$mode" "$target_rel" "$dll64" "$imp64"
+		vk_dll="$out/$mode/arm64x/$dll64"
+		"$llvm/llvm-readobj" --file-headers --coff-exports "$vk_dll" > "$out/gen/$dll64-inspect.txt"
+		grep -q "IMAGE_FILE_MACHINE_ARM64X" "$out/gen/$dll64-inspect.txt" || {
+			echo "error: $dll64 is not ARM64X" >&2
+			exit 1
+		}
+		grep -q "vk_icdGetInstanceProcAddr" "$out/gen/$dll64-inspect.txt" || {
+			echo "error: $dll64 missing vk_icdGetInstanceProcAddr export" >&2
+			exit 1
+		}
+	else
+		vk_dll="$out/$mode/arm64/$target_rel"
+	fi
+
+	cp "$vk_dll" "$out/stick/$dll64"
+	cp "$src/$json64" "$out/stick/$json64"
+
+	if [ "$wow64" = 1 ]; then
+		setup_arch "$mode" x86 "$out/gen/cross-i686.txt"
+		vk32_dll="$out/$mode/x86/$target_rel"
+		"$llvm/llvm-readobj" --file-headers --coff-exports --coff-imports "$vk32_dll" | tr -d '\r' > "$out/gen/$dll32-inspect.txt"
+		grep -q "IMAGE_FILE_MACHINE_I386" "$out/gen/$dll32-inspect.txt" || {
+			echo "error: $dll32 is not i386" >&2
+			exit 1
+		}
+		grep -q "Name: vk_icdGetInstanceProcAddr$" "$out/gen/$dll32-inspect.txt" || {
+			echo "error: $dll32 missing undecorated vk_icdGetInstanceProcAddr export" >&2
+			exit 1
+		}
+		if grep -qiE 'Name: (libc\+\+|libunwind|libwinpthread)' "$out/gen/$dll32-inspect.txt"; then
+			echo "error: $dll32 imports non-system runtime DLL" >&2
+			exit 1
+		fi
+		cp "$vk32_dll" "$out/stick/$dll32"
+		cp "$src/$json32" "$out/stick/$json32"
+	fi
+}
+
+if [ "$build_full" = 1 ]; then
+	build_icd_mode full
+fi
+if [ "$build_split" = 1 ]; then
+	build_icd_mode split
 fi
 
 for name in vert frag; do
@@ -298,14 +414,10 @@ if [ "$wow64" = 1 ]; then
 	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-x86.exe" -lgdi32 -luser32
 fi
 
-cp "$vk_dll" "$out/stick/ruxnvk.dll"
-cp "$src/ruxnvk_icd.json" "$out/stick/ruxnvk_icd.json"
 cp "$out/obj/vkprobe-arm64.exe" "$out/obj/vkprobe-x64.exe" "$out/obj/vktri-arm64.exe" "$out/obj/vktri-x64.exe" "$out/stick/"
 if [ "$wow64" = 1 ]; then
 	cp "$src/check-parity.cmd" "$out/stick/"
-	cp "$vk32_dll" "$out/stick/ruxnvk32.dll"
-	cp "$src/ruxnvk32_icd.json" "$out/stick/ruxnvk32_icd.json"
 	cp "$out/obj/vkprobe-x86.exe" "$out/obj/vktri-x86.exe" "$out/stick/"
 fi
-echo "built; for the stick: $out/stick/"
+echo "built (full=$build_full split=$build_split); for the stick: $out/stick/"
 ls -lh "$out/stick/"

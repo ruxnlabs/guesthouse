@@ -20,8 +20,11 @@
 #define KVK_SYNC_NONE		0xffffffffu
 #define KVK_CALL_FLAG_SYNC	(1u << 0)
 #define KVK_MEM_IMPORT_SURFACE	(1u << 0)
-#define KVK_CALL_MAX_INLINE	1004u
+#define KVK_CALL_MAX_INLINE	1000u
 #define KVK_PAGE_ALIGN		16384u
+#define KVK_WIN_TIMEOUT_DEFAULT_MS	5000u
+#define KVK_WIN_TIMEOUT_MIN_MS		100u
+#define KVK_WIN_TIMEOUT_MAX_MS		60000u
 
 struct vk_split_init {
 	uint32_t hdr;
@@ -269,7 +272,7 @@ static inline uint32_t vk_split_encode_submit(void *dst, size_t dst_cap, uint32_
 	uint8_t *p;
 
 	if (!dst || queue_idx >= KOSM_MAX_QUEUES || !queue_id || total > dst_cap ||
-	    total / 4u > 0x3ffu)
+	    total / 4u > 0xffu)
 		return 0;
 	if ((wait_count && !waits) || (cb_count && !cbs) || (signal_count && !signals))
 		return 0;
@@ -331,6 +334,8 @@ static inline uint32_t vk_split_ring_need(uint64_t head, uint32_t ring_size,
 static inline bool vk_split_ring_has_room(uint64_t head, uint64_t tail,
 					  uint32_t ring_size, uint64_t need)
 {
+	if (tail > head)
+		return false;
 	uint64_t used = head - tail;
 
 	return need <= (uint64_t)ring_size && used <= (uint64_t)ring_size &&
@@ -345,9 +350,73 @@ static inline uint64_t vk_split_ring_wait_target(uint64_t head, uint32_t ring_si
 	return head > keep ? (head - keep) : 0ull;
 }
 
+/* Dekker doorbell decision paired with kosm_host_ring.c and kosm_host_vk.c.
+ * Caller must store-release hdr->ring_head and execute an __ATOMIC_SEQ_CST
+ * fence before calling this helper. Suppress BAR 4 doorbell writes only when
+ * the device page is live (dp != NULL && magic == KOSM_MAGIC) and the active
+ * host reader (kosm-ring, or kvk-decode once Split-ICD is active) is awake. */
+static inline bool vk_split_should_ring_doorbell(const struct kosm_device_page *dp,
+						 const struct kosm_ctx_header *hdr,
+						 bool vk_split_active)
+{
+	if (!dp || __atomic_load_n(&dp->magic, __ATOMIC_ACQUIRE) != KOSM_MAGIC)
+		return true;
+	if (__atomic_load_n(&dp->helper_sleeping, __ATOMIC_ACQUIRE) == 0u)
+		return false;
+	if (vk_split_active && hdr &&
+	    __atomic_load_n(&hdr->vk_sleeping, __ATOMIC_ACQUIRE) == 0u)
+		return false;
+	return true;
+}
+
+static inline bool vk_split_helper_alive(const struct kosm_device_page *dp,
+					 const struct kosm_ctx_header *hdr)
+{
+	if (!hdr || __atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+		return false;
+	if (dp && __atomic_load_n(&dp->magic, __ATOMIC_ACQUIRE) == KOSM_MAGIC &&
+	    __atomic_load_n(&dp->helper_state, __ATOMIC_ACQUIRE) == KOSM_HELPER_GONE)
+		return false;
+	return true;
+}
+
+static inline bool vk_split_ring_should_auto_flush(uint64_t ring_head,
+						   uint64_t published_head,
+						   uint32_t ring_size)
+{
+	uint32_t threshold = ring_size >> 2;
+
+	if (threshold < 4096u)
+		threshold = 4096u;
+	return ring_head - published_head >= (uint64_t)threshold;
+}
+
+static inline uint32_t vk_split_parse_timeout_ms(const char *s)
+{
+	uint64_t v = 0;
+
+	if (!s || !*s)
+		return KVK_WIN_TIMEOUT_DEFAULT_MS;
+	while (*s >= '0' && *s <= '9') {
+		v = v * 10ull + (uint64_t)(*s - '0');
+		if (v >= KVK_WIN_TIMEOUT_MAX_MS)
+			return KVK_WIN_TIMEOUT_MAX_MS;
+		s++;
+	}
+	if (*s != '\0' || v == 0ull)
+		return KVK_WIN_TIMEOUT_DEFAULT_MS;
+	if (v < KVK_WIN_TIMEOUT_MIN_MS)
+		return KVK_WIN_TIMEOUT_MIN_MS;
+	return (uint32_t)v;
+}
+
 #ifdef _WIN32
 struct vk_split_win_ctx {
 	void *gdi32;
+	void *pfn_escape;
+	void *pfn_close_adapter;
+	void *pfn_destroy_device;
+	void *ring_lock;
 	unsigned int adapter;
 	unsigned int device;
 	unsigned int ctx_index;
@@ -361,9 +430,14 @@ struct vk_split_win_ctx {
 	uint32_t ring_mask;
 	struct kosm_value_slot *values;
 	uint32_t values_count;
+	const struct kosm_region_slot *regions;
+	uint32_t regions_count;
 	uint64_t ring_head;
+	uint64_t published_head;
 	uint64_t cached_tail;
 	uint32_t next_serial;
+	uint32_t timeout_ms;
+	bool vk_split_active;
 	uint32_t reply_region;
 	uint32_t reply_serial;
 	uint32_t reply_size;
@@ -374,6 +448,9 @@ struct vk_split_win_ctx {
 bool vk_split_win_open(struct vk_split_win_ctx *ctx, char *err, size_t err_cap);
 void vk_split_win_close(struct vk_split_win_ctx *ctx);
 bool vk_split_win_ring_write(struct vk_split_win_ctx *ctx, const void *rec, uint32_t bytes);
+bool vk_split_win_ring_write_batch(struct vk_split_win_ctx *ctx, const void *const *recs,
+				   const uint32_t *sizes, uint32_t count, bool publish);
+void vk_split_win_flush(struct vk_split_win_ctx *ctx);
 void vk_split_win_publish(struct vk_split_win_ctx *ctx);
 bool vk_split_win_wait_value(struct vk_split_win_ctx *ctx, uint32_t slot, uint32_t serial,
 			     uint64_t *val_out, uint32_t *status_out);
