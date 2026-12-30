@@ -11,6 +11,7 @@ use super::copy_run;
 use super::frames::{Frames, window_frame};
 use super::handover::{give_folder, take_folder};
 use super::job::{Job, end_process};
+use super::lens::{self, LensRun};
 use super::link::Ticket;
 use super::pipe::{Expected, PrivatePipe};
 use super::start::{Part, Worker, start_worker};
@@ -18,13 +19,13 @@ use super::token::{Refusal, User, command_user};
 use super::{Handed, control::lock};
 use crate::broker::windows::sys::Owned;
 use guesthouse_guest_exec::{
-    CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN,
-    OpenKind, ResultPayload, encode_open,
+    CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, LensMode,
+    MAX_PAYLOAD_LEN, OpenKind, ResultPayload, encode_open,
 };
 use std::collections::VecDeque;
 use std::io::Error;
 use std::os::windows::io::OwnedHandle;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -34,12 +35,17 @@ use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObj
 pub const CONNECT_FOR: Duration = Duration::from_secs(20);
 /// While it does, how often the agent looks whether it is still there.
 pub const LOOK: Duration = Duration::from_millis(200);
+/// While the command waits for Lens to start, how often it looks whether it has.
+const LOOK_AT_LENS: Duration = Duration::from_millis(10);
 /// How long the worker has to take a frame. It always reads.
 pub const TAKE_FOR: Duration = Duration::from_secs(3);
 /// How long the worker has for the RESULT after a CANCEL and after the command's time was up. The host
 /// itself waits for 3 and 5 seconds.
 pub const AFTER_CANCEL: Duration = Duration::from_millis(2200);
 const AFTER_TIME: Duration = Duration::from_millis(3500);
+/// The same for the result with what Lens has for it, which is a little more as the command is over by then.
+const LENS_AFTER_CANCEL: Duration = Duration::from_millis(2600);
+const LENS_AFTER_TIME: Duration = Duration::from_millis(4200);
 /// How long the worker has to be gone after its RESULT, and how long an ended process has.
 pub const LEAVE_FOR: Duration = Duration::from_secs(2);
 pub const END_FOR: Duration = Duration::from_secs(5);
@@ -81,8 +87,26 @@ fn serve_command(ticket: Ticket, open: ExecOpen) {
             return ticket.finish(&result);
         }
     };
-    let outcome = running.talk(&ticket, open, started);
-    let result = running.settle(outcome, started);
+    let lens_cfg = open.lens.clone().filter(|cfg| cfg.mode != LensMode::Off);
+    let mut lens = lens_cfg.map(|cfg| {
+        let result_by = time_up(&open, started).and_then(|time_up| time_up.checked_add(LENS_AFTER_TIME));
+        LensRun::start(result_by, lens::capture(cfg, running.user.clone(), running.id, open.timeout_ms))
+    });
+    let outcome = running.talk(&ticket, open, started, lens.as_mut());
+    if let Some(lens) = &mut lens {
+        match &outcome {
+            Outcome::Said(result, _) => lens.over(result.exit_code, result.error),
+            Outcome::Over(error, _) => lens.over(None, Some(*error)),
+        }
+    }
+    let mut result = running.settle(outcome, started);
+    if let (Some(lens), Ok(ResultPayload::Exec(result))) = (lens, &mut result) {
+        let control = ticket.control();
+        lens.finish(result, || match control.stopped()? {
+            Stop::SessionOver => Some(Instant::now()),
+            _ => Some(Instant::now() + LENS_AFTER_CANCEL),
+        });
+    }
     if let Err(result) = &result {
         // How it ended isn't known then, and the connection is over with it.
         ticket.give_up(result);
@@ -96,6 +120,11 @@ fn serve_command(ticket: Ticket, open: ExecOpen) {
     let (Ok(result) | Err(result)) = &result;
     // Only now is the command's place free again.
     ticket.finish(result);
+}
+
+/// When the command's time is up. A limit further off than the clock goes is none.
+fn time_up(open: &ExecOpen, started: Instant) -> Option<Instant> {
+    open.timeout_ms.and_then(|limit| started.checked_add(Duration::from_millis(limit)))
 }
 
 fn failure(ticket: &Ticket, error: ExecError, why: &str, started: Instant) -> ResultPayload {
@@ -112,7 +141,7 @@ fn milliseconds(time: Duration) -> u64 {
 
 /// A worker that was started, with everything it takes with it.
 pub struct Running {
-    user: User,
+    user: Arc<User>,
     pub pipe: PrivatePipe,
     process: Owned,
     id: u32,
@@ -143,7 +172,7 @@ pub fn start(user: User) -> Result<Running, NotRunning> {
     let pipe = PrivatePipe::new(&user.account)?;
     let job = Job::create_kill_on_close()?;
     let Worker { process, id, goes } = start_worker(&user, Part::Exec, &pipe.name, &job)?;
-    let running = Running { user, pipe, process, id, job };
+    let running = Running { user: Arc::new(user), pipe, process, id, job };
     if goes { Ok(running) } else { Err(NotRunning::Stuck(Box::new(running))) }
 }
 
@@ -174,7 +203,7 @@ fn payloads(Input { bytes, is_whole }: Input) -> VecDeque<Vec<u8>> {
 
 impl Running {
     /// Has the worker run the command, and passes on what is said until there is nothing more.
-    fn talk(&self, ticket: &Ticket, open: ExecOpen, started: Instant) -> Outcome {
+    fn talk(&self, ticket: &Ticket, open: ExecOpen, started: Instant, lens: Option<&mut LensRun>) -> Outcome {
         let (heard, last) = (Mutex::new(Heard::default()), Handed::new());
         // There is one for a command with an input, along with shared credit accounting.
         let input = open
@@ -187,7 +216,7 @@ impl Running {
                 ticket.control().wake.raise();
             });
             let outcome = match listener {
-                Ok(_) => self.see_through(ticket, open, started, input.as_ref(), &heard, &last),
+                Ok(_) => self.see_through(ticket, open, started, input.as_ref(), &heard, &last, lens),
                 Err(error) => Outcome::Over(ExecError::StartFailed, error.to_string()),
             };
             // The listener ends with this, wherever it is.
@@ -256,6 +285,7 @@ impl Running {
 
     /// Waits for whatever comes first: the worker's last word, credit, a piece of the command's `input`, the
     /// time limit, a CANCEL or the session's end.
+    #[allow(clippy::too_many_arguments)]
     fn see_through(
         &self,
         ticket: &Ticket,
@@ -264,10 +294,13 @@ impl Running {
         input: Option<&(WithWorker, Mutex<CreditReturn>)>,
         heard: &Mutex<Heard>,
         last: &Handed<Last>,
+        mut lens: Option<&mut LensRun>,
     ) -> Outcome {
         let control = ticket.control();
-        // A limit further off than the clock goes is none.
-        let time_up = open.timeout_ms.and_then(|limit| started.checked_add(Duration::from_millis(limit)));
+        let limit = time_up(&open, started);
+        let mut time_up = limit;
+        // Since when the command only waits for Lens, which is no time of the command's.
+        let mut held: Option<Instant> = None;
         let connect_by = Instant::now() + CONNECT_FOR;
         // When the OPEN went out, and by when the RESULT has to be here after a CANCEL.
         let (mut asked, mut cancelled): (Option<Instant>, Option<Instant>) = (None, None);
@@ -303,16 +336,25 @@ impl Running {
                 if stop.is_some() {
                     return Outcome::Over(ExecError::Cancelled, NEVER_STARTED.to_owned());
                 }
-                if is_late(time_up) {
+                if held.is_none() && is_late(time_up) {
                     return Outcome::Over(ExecError::Timeout, NEVER_STARTED.to_owned());
                 }
-                if connected {
+                if connected && lens.as_deref().is_some_and(|lens| !lens.lets_start()) {
+                    held.get_or_insert(now);
+                    control.wake.wait(Some(now + LOOK_AT_LENS));
+                } else if connected {
+                    time_up = time_up.and_then(|time_up| {
+                        time_up.checked_add(held.map_or(Duration::ZERO, |held| now - held))
+                    });
                     // What is left of the time, as the worker's clock starts with this.
                     open.timeout_ms = time_up.map(|time_up| milliseconds(time_up - now).max(1));
                     if let Err(why) = self.ask(&open, ticket.window()) {
                         return Outcome::Over(ExecError::StartFailed, why);
                     }
                     asked = Some(Instant::now());
+                    if let Some(lens) = lens.as_deref() {
+                        lens.command_starts(time_up);
+                    }
                 } else if now >= connect_by || !self.is_alive() {
                     let (error, why) = not_connected("command", self.ended_with());
                     return Outcome::Over(error, why);
@@ -325,6 +367,9 @@ impl Running {
             if stop.is_some() && cancelled.is_none() {
                 let deadline = Instant::now() + AFTER_CANCEL;
                 cancelled = Some(deadline);
+                if let Some(lens) = lens.as_deref_mut() {
+                    lens.result_by(Instant::now() + LENS_AFTER_CANCEL);
+                }
                 // One that can't be told is ended from here all the same; stop further writes if it fails.
                 if !is_cut && self.pipe.send(FrameType::Cancel, &[], deadline).is_err() {
                     is_cut = true;
@@ -334,8 +379,9 @@ impl Running {
             if is_late(cancelled) {
                 return Outcome::Over(ExecError::Cancelled, "the command was cancelled".to_owned());
             }
-            // Output that waits for credit has all the time it wants, once the command itself is over.
-            let backup = time_up.filter(|_| !ended).and_then(|time_up| time_up.checked_add(AFTER_TIME));
+            // Output that waits for credit has all the time it wants, once the command itself is over. The host
+            // doesn't know of a wait for Lens, so this goes by the limit it set.
+            let backup = limit.filter(|_| !ended).and_then(|limit| limit.checked_add(AFTER_TIME));
             if is_late(backup) {
                 return Outcome::Over(ExecError::Timeout, "the command's time was up".to_owned());
             }
@@ -348,8 +394,16 @@ impl Running {
                 // It left by itself, and its word may still wait behind output that the host is slow to read.
                 stuck = None;
             }
+            let mut lens_look = None;
+            if !ended && let Some(lens) = lens.as_deref_mut() {
+                if now >= lens.next_look() {
+                    self.show(lens);
+                }
+                lens_look = Some(lens.next_look());
+            }
+            let wake_at = [cancelled, backup, stuck, lens_look].into_iter().flatten().min();
             if is_cut {
-                control.wake.wait([cancelled, backup, stuck].into_iter().flatten().min());
+                control.wake.wait(wake_at);
                 continue;
             }
             let credit = control.take_credit();
@@ -362,7 +416,7 @@ impl Running {
                 piece = waiting.pop_front();
             }
             if credit == 0 && piece.is_none() {
-                control.wake.wait([cancelled, backup, stuck].into_iter().flatten().min());
+                control.wake.wait(wake_at);
                 continue;
             }
             if credit > 0 {
@@ -398,6 +452,14 @@ impl Running {
         let mut frames = window_frame(window).into_iter().chain([(FrameType::Open, open)]);
         let sent = frames.try_for_each(|(kind, payload)| self.pipe.send(kind, &payload, until));
         sent.map_err(|error| format!("the command's worker didn't take the command: {error}"))
+    }
+
+    /// Tells Lens which processes there are and what they took. The job itself stays here, as whoever has it
+    /// keeps the command going.
+    fn show(&self, lens: &mut LensRun) {
+        let used = self.job.accounting().unwrap_or_default();
+        let [user, kernel] = [used.TotalUserTime, used.TotalKernelTime].map(|time| time.max(0) as u64);
+        lens.saw(self.job.processes().unwrap_or_default(), user.saturating_add(kernel));
     }
 
     /// Starts another worker in place of this one, which has to be gone, with the very same token. Whether

@@ -1,0 +1,214 @@
+//! The command's side of a capture, which goes on in a thread of its own.
+//!
+//! The command never waits for Lens beyond the limits here: the capture gets a moment to start, and that is
+//! not taken from the command's own time, and the result goes out in time without what isn't ready. A capture
+//! that is late goes on to its end by itself, and nobody hears of it.
+
+use super::etw_parse::EtwDropStats;
+use super::hang::{CapturedThread, Trigger};
+use super::report::{Missing, VM_LABEL, finalize_result, make_run_id};
+use guesthouse_guest_exec::{ClockSync, ExecError, ExecResultPayload};
+use guesthouse_lens_capture::FrameProfileReport;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long the command waits for the capture to start.
+pub const START_FOR: Duration = Duration::from_millis(500);
+/// How often the capture hears which processes there are.
+pub const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How long the result waits for the capture's data if no limit of the command's is nearer.
+const FINISH_FOR: Duration = Duration::from_secs(10);
+/// While it waits, how often it looks whether the host wants the result sooner.
+const LOOK: Duration = Duration::from_millis(20);
+/// The most captures there are at a time, with those that are late.
+const MOST: usize = 16;
+
+pub const NOT_STARTED: &str = "the capture can't be started";
+pub const TOO_MANY: &str = "too many captures run, so this command got none";
+pub const TOO_LATE: &str = "the capture's data was not ready in time, so it was left out";
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// What the capture hears of the command.
+#[derive(Debug)]
+pub enum Word {
+    /// The command starts now, and has until then.
+    Starts { time_up: Option<Instant> },
+    /// The processes in the command's job, and the processor time that all of them took so far, in 100 ns.
+    Seen { pids: Vec<u32>, cpu_100ns: u64 },
+    /// What the worker said of the command's threads, or why it said nothing. The capture asked for it.
+    Stacks { trigger: Trigger, threads: Result<Vec<CapturedThread>, &'static str> },
+    /// The command ended like this, and the data has to be there by then.
+    Over { exit_code: Option<i64>, error: Option<ExecError>, until: Instant },
+    /// Nobody waits for the data any more.
+    Dropped,
+}
+
+/// The capture's ends of the channels.
+pub struct Ears {
+    pub words: Receiver<Word>,
+    /// For what the capture has done beside itself.
+    pub own: Sender<Word>,
+    ready: Sender<()>,
+    /// Only what Lens has in a result counts of this.
+    data: Sender<Box<ExecResultPayload>>,
+}
+
+impl Ears {
+    pub fn is_ready(&self) {
+        let _ = self.ready.send(());
+    }
+
+    pub fn say(&self, data: Box<ExecResultPayload>) {
+        let _ = self.data.send(data);
+    }
+}
+
+pub struct LensRun {
+    words: Sender<Word>,
+    ready: Receiver<()>,
+    data: Receiver<Box<ExecResultPayload>>,
+    start_by: Instant,
+    next_look: Instant,
+    /// By when the result has to go out for the command's limit, and for a CANCEL.
+    limits: [Option<Instant>; 2],
+    /// Why there is no capture.
+    missing: Option<&'static str>,
+}
+
+impl LensRun {
+    /// Runs `capture` in a thread. `result_by` is when the host has to have the command's result.
+    pub fn start(result_by: Option<Instant>, capture: impl FnOnce(&Ears) + Send + 'static) -> Self {
+        let ((words, words_in), (ready_out, ready), (data_out, data)) = (channel(), channel(), channel());
+        let ears = Ears { words: words_in, own: words.clone(), ready: ready_out, data: data_out };
+        let missing = match Place::take() {
+            None => Some(TOO_MANY),
+            Some(place) => {
+                let run = move || {
+                    let _place = place;
+                    capture(&ears);
+                };
+                let started = thread::Builder::new().name("lens".to_owned()).spawn(run);
+                started.is_err().then_some(NOT_STARTED)
+            }
+        };
+        let now = Instant::now();
+        let limits = [result_by, None];
+        Self { words, ready, data, start_by: now + START_FOR, next_look: now, limits, missing }
+    }
+
+    /// Whether the command can start, as the capture has or took too long for it.
+    pub fn lets_start(&self) -> bool {
+        self.ready.try_recv() != Err(TryRecvError::Empty) || Instant::now() >= self.start_by
+    }
+
+    pub fn command_starts(&self, time_up: Option<Instant>) {
+        self.say(Word::Starts { time_up });
+    }
+
+    pub fn next_look(&self) -> Instant {
+        self.next_look
+    }
+
+    pub fn saw(&mut self, pids: Vec<u32>, cpu_100ns: u64) {
+        self.next_look = Instant::now() + LOOK_EVERY;
+        self.say(Word::Seen { pids, cpu_100ns });
+    }
+
+    /// The host cancelled the command, and has to have the result by then.
+    pub fn result_by(&mut self, until: Instant) {
+        self.limits[1].get_or_insert(until);
+    }
+
+    /// The command ended. The capture works out its data from here on, while the command is cleaned up after.
+    pub fn over(&mut self, exit_code: Option<i64>, error: Option<ExecError>) {
+        self.limits[0] = Some(self.until(Instant::now()));
+        self.say(Word::Over { exit_code, error, until: self.until(Instant::now()) });
+    }
+
+    fn until(&self, now: Instant) -> Instant {
+        self.limits.iter().flatten().fold(now + FINISH_FOR, |until, &limit| until.min(limit))
+    }
+
+    /// Puts the data in the result once it is there, or says in it that it is missing. `host_wants_by` says by
+    /// when a host that no longer waits for the command has to have the result.
+    pub fn finish(mut self, result: &mut ExecResultPayload, host_wants_by: impl Fn() -> Option<Instant>) {
+        let mut why = self.missing.unwrap_or(TOO_LATE);
+        loop {
+            if let Some(until) = host_wants_by() {
+                self.result_by(until);
+            }
+            let left = self.until(Instant::now()).saturating_duration_since(Instant::now());
+            match self.data.recv_timeout(left.min(LOOK)) {
+                Ok(data) => return take_lens(result, *data),
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    why = self.missing.unwrap_or(NOT_STARTED);
+                    break;
+                }
+            }
+        }
+        without_data(result, why);
+    }
+
+    fn say(&self, word: Word) {
+        // A capture that is gone already needs no word.
+        let _ = self.words.send(word);
+    }
+}
+
+impl Drop for LensRun {
+    fn drop(&mut self) {
+        self.say(Word::Dropped);
+    }
+}
+
+/// What Lens has in a result, from one result to the other.
+fn take_lens(to: &mut ExecResultPayload, from: ExecResultPayload) {
+    to.lens = from.lens;
+}
+
+/// Says in the result why it has no data, with what the exit code alone says.
+fn without_data(result: &mut ExecResultPayload, why: &str) {
+    finalize_result(
+        &make_run_id(),
+        VM_LABEL,
+        guesthouse_guest_exec::LensOpen::DEFAULT_SLOW_FRAME_MS,
+        ClockSync::default(),
+        &FrameProfileReport::default(),
+        None,
+        None,
+        None,
+        EtwDropStats::default(),
+        Missing { notes: &[why], is_blind: true },
+        result,
+    );
+    // No clock was read.
+    if let Some(lens) = &mut result.lens {
+        lens.clock_sync = None;
+    }
+}
+
+/// One of the places for a capture.
+struct Place;
+
+impl Place {
+    fn take() -> Option<Self> {
+        // Counted first, so that two at once can't both have the last place.
+        let place = Self;
+        (RUNNING.fetch_add(1, Ordering::SeqCst) < MOST).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;

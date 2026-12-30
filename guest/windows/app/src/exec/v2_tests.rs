@@ -9,7 +9,7 @@ use super::test_host_v2::{End, HostV2, PretendPort};
 use guesthouse_guest_exec::start::HELLO_WITHIN;
 use guesthouse_guest_exec::v2::{
     DEFAULT_MAX_STREAMS, FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED,
-    HelloV2, NO_SESSION,
+    FEATURE_LENS_CAPTURE, HelloV2, NO_SESSION,
 };
 use guesthouse_guest_exec::{
     CpOpen, CpPutOpen, CpResultPayload, CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload,
@@ -176,6 +176,7 @@ fn the_agent_waits_for_the_hosts_hello_and_answers_with_what_both_take() {
         assert!(hello.has(FEATURE_EXEC_UNPRIVILEGED) && hello.has(FEATURE_EXEC_DESKTOP));
         assert!(hello.has(FEATURE_EXEC_STDIN));
         assert!(hello.has(FEATURE_CP_DIR));
+        assert!(hello.has(FEATURE_LENS_CAPTURE));
         host.open(1, &exec("print", 3));
         assert_eq!(host.finish(1).stdout, b"xxx");
         host.assert_silent_for(Duration::from_millis(50));

@@ -7,7 +7,7 @@ use super::turn::{Leaving, Turn, Way, turn_away};
 use super::{Options, Token, Watched};
 use crate::broker::append_log;
 use crate::controller;
-use crate::exec::{Served, spawn_serial_listener};
+use crate::exec::{Served, lens, spawn_serial_listener};
 use crate::stamp::now;
 use crate::viewer::windows::nonce;
 use std::net::{TcpListener, TcpStream};
@@ -63,6 +63,8 @@ pub fn run(options: &Options) -> i32 {
             return CANT_LISTEN;
         }
     };
+    // This is the one agent that serves now, so whatever Lens has running is nobody's.
+    lens::stop_leftovers();
     super::hvsock::serve(door.sealed_entry());
     let mut shell = Shell::new(powershell(), folder, nonce);
     // The host's broker has a port of its own, which needs no token: only the host can have its other end.
