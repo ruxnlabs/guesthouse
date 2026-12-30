@@ -1,0 +1,224 @@
+//! Windows' two sessions of events, one of the kernel's and one of the graphics': starting and stopping them,
+//! and what they are to say.
+
+use crate::broker::windows::sys::{Owned, wide};
+use std::io;
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, HANDLE, LUID};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Diagnostics::Etw::{
+    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS,
+    ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_ENABLE_PROPERTY_STACK_TRACE,
+    EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_PID, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_THREAD,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2,
+    StartTraceW, TRACE_LEVEL_INFORMATION, TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::core::GUID;
+
+pub const KERNEL_SESSION_NAME: &str = "GuesthouseLensKernel";
+pub const GPU_SESSION_NAME: &str = "GuesthouseLensGpu";
+/// The most processes Windows filters a provider's events for.
+pub const MAX_PIDS_FILTER: usize = 8;
+
+// Explicit Win11 26100 provider keyword bitmasks (verified via wevtutil).
+const DXGI_KEYWORDS_PRESENT: u64 = 0x0000_0000_0000_0002; // Events (Present 42/43; 0x1 is Objects)
+const DXGKRNL_KEYWORDS_PRESENT_ALLOC: u64 = 0x0000_0000_0800_00C0; // Resource 0x40 | Memory 0x80 | Present 0x8000000
+
+// Microsoft-Windows-DXGI {CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}
+pub const GUID_DXGI: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
+// Microsoft-Windows-DxgKrnl {802EC45A-1E99-4B83-9920-87C98277BA9D}
+pub const GUID_DXGKRNL: GUID = GUID::from_u128(0x802EC45A_1E99_4B83_9920_87C98277BA9D);
+// Kernel PerfInfo {CE1DBFB4-137E-4DA6-87B0-3F59AA102CBC}
+pub const GUID_PERFINFO: GUID = GUID::from_u128(0xCE1DBFB4_137E_4DA6_87B0_3F59AA102CBC);
+// Kernel Thread {3D6FA8D1-FE05-11D0-9DDA-00C04FD7BA7C}
+pub const GUID_THREAD: GUID = GUID::from_u128(0x3D6FA8D1_FE05_11D0_9DDA_00C04FD7BA7C);
+/// Starts the kernel's session, with the stack of each sample and each switch of threads.
+pub fn start_kernel_session() -> io::Result<CONTROLTRACE_HANDLE> {
+    enable_system_profile_privilege();
+    let flags = EVENT_TRACE_FLAG_PROFILE
+        | EVENT_TRACE_FLAG_CSWITCH
+        | EVENT_TRACE_FLAG_IMAGE_LOAD
+        | EVENT_TRACE_FLAG_THREAD;
+    let mode = EVENT_TRACE_SYSTEM_LOGGER_MODE | EVENT_TRACE_REAL_TIME_MODE;
+    let session = start_session(KERNEL_SESSION_NAME, mode, flags)?;
+    // SampleProfile is opcode 46 and CSwitch opcode 36.
+    let stack_ids = [
+        CLASSIC_EVENT_ID { EventGuid: GUID_PERFINFO, Type: 46, Reserved: [0; 7] },
+        CLASSIC_EVENT_ID { EventGuid: GUID_THREAD, Type: 36, Reserved: [0; 7] },
+    ];
+    // SAFETY: the array is as long as is said and outlives the call.
+    unsafe {
+        let _ = TraceSetInformation(
+            session,
+            TraceStackTracingInfo,
+            stack_ids.as_ptr().cast(),
+            size_of_val(&stack_ids) as u32,
+        );
+    }
+    Ok(session)
+}
+
+/// Starts the graphics' session, which says nothing before it has a process to say it of.
+pub fn start_gpu_session() -> io::Result<CONTROLTRACE_HANDLE> {
+    start_session(GPU_SESSION_NAME, EVENT_TRACE_REAL_TIME_MODE, 0)
+}
+
+/// Defers `EnableTraceEx2` on the GPU session until at least one target PID is present, and
+/// enables only DXGI/DxgKrnl Present & Allocation keyword bitmasks (never `u64::MAX`).
+pub fn refresh_gpu_pid_filter(gpu_handle: CONTROLTRACE_HANDLE, pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut filter_desc = EVENT_FILTER_DESCRIPTOR {
+        Ptr: pids.as_ptr() as u64,
+        Size: size_of_val(pids) as u32,
+        Type: EVENT_FILTER_TYPE_PID,
+    };
+    let params = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableProperty: EVENT_ENABLE_PROPERTY_STACK_TRACE,
+        ControlFlags: 0,
+        SourceId: GUID::from_u128(0),
+        EnableFilterDesc: &mut filter_desc,
+        FilterDescCount: 1,
+    };
+    for (provider, keywords) in
+        [(&GUID_DXGI, DXGI_KEYWORDS_PRESENT), (&GUID_DXGKRNL, DXGKRNL_KEYWORDS_PRESENT_ALLOC)]
+    {
+        // SAFETY: `params` and `filter_desc` (and `pids`) remain valid across `EnableTraceEx2`.
+        unsafe {
+            let _ = EnableTraceEx2(
+                gpu_handle,
+                provider,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION as u8,
+                keywords,
+                0,
+                0,
+                &params,
+            );
+        }
+    }
+}
+
+fn start_session(name: &str, log_mode: u32, enable_flags: u32) -> io::Result<CONTROLTRACE_HANDLE> {
+    let name_w = wide(name);
+    let mut buf = props_buffer(&name_w, log_mode, enable_flags);
+    let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+    // SAFETY: `buf` holds a properly sized `EVENT_TRACE_PROPERTIES`; `name_w` is NUL-terminated.
+    let mut err = unsafe {
+        StartTraceW(&mut handle, name_w.as_ptr(), buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>())
+    };
+    if err == ERROR_ALREADY_EXISTS {
+        stop_leftover(name);
+        buf = props_buffer(&name_w, log_mode, enable_flags);
+        // SAFETY: as above.
+        err = unsafe {
+            StartTraceW(&mut handle, name_w.as_ptr(), buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>())
+        };
+    }
+    if err != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    Ok(handle)
+}
+
+fn props_buffer(name_w: &[u16], log_mode: u32, enable_flags: u32) -> Vec<u64> {
+    let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
+    let name_bytes = size_of_val(name_w);
+    let total_bytes = props_size + name_bytes;
+    let words = total_bytes.div_ceil(size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    // SAFETY: `buf` is 8-byte aligned (matching `EVENT_TRACE_PROPERTIES`), zero-initialized,
+    // and covers `total_bytes = props_size + name_bytes`.
+    unsafe {
+        let base = buf.as_mut_ptr().cast::<u8>();
+        let props = base.cast::<EVENT_TRACE_PROPERTIES>();
+        (*props).Wnode.BufferSize = total_bytes as u32;
+        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        // ClientContext = 1 selects QPC timestamps on both sessions for exact correlation.
+        (*props).Wnode.ClientContext = 1;
+        (*props).BufferSize = 64;
+        (*props).MinimumBuffers = 8;
+        (*props).MaximumBuffers = 64;
+        (*props).FlushTimer = 1;
+        (*props).LogFileMode = log_mode;
+        (*props).EnableFlags = enable_flags;
+        (*props).LoggerNameOffset = props_size as u32;
+        if name_bytes > 0 {
+            std::ptr::copy_nonoverlapping(name_w.as_ptr().cast::<u8>(), base.add(props_size), name_bytes);
+        }
+    }
+    buf
+}
+
+fn enable_system_profile_privilege() {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: opens the current SYSTEM process token to enable `SeSystemProfilePrivilege`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut raw_token) }
+        == FALSE
+    {
+        return;
+    }
+    let Ok(token) = Owned::new(raw_token) else { return };
+    let priv_name = wide("SeSystemProfilePrivilege");
+    let mut luid = LUID::default();
+    // SAFETY: `priv_name` is NUL-terminated UTF-16 and `luid` is writable.
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) } == FALSE {
+        return;
+    }
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+    };
+    // SAFETY: `token` is open and `tp` is a valid `TOKEN_PRIVILEGES` struct.
+    unsafe {
+        let _ = AdjustTokenPrivileges(
+            token.raw(),
+            FALSE,
+            &tp,
+            size_of::<TOKEN_PRIVILEGES>() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// Goes by the session's handle alone. With a name Windows would take whichever session has that now, and
+/// that can be another agent's.
+fn control_session_lost(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> (u32, u32) {
+    let mut buf = props_buffer(&wide(name), 0, 0);
+    let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    // SAFETY: `buf` is 8-byte aligned and sized for `EVENT_TRACE_PROPERTIES` + trailing name.
+    let err = unsafe { ControlTraceW(handle, std::ptr::null(), props, code) };
+    if err != ERROR_SUCCESS {
+        return (0, 0);
+    }
+    // SAFETY: `ControlTraceW` populated `EVENT_TRACE_PROPERTIES`.
+    let props = unsafe { &*buf.as_ptr().cast::<EVENT_TRACE_PROPERTIES>() };
+    (props.EventsLost, props.LogBuffersLost.saturating_add(props.RealTimeBuffersLost))
+}
+
+/// How many events and buffers the session lost so far.
+pub fn lost_by(name: &str, session: CONTROLTRACE_HANDLE) -> (u32, u32) {
+    control_session_lost(name, session, EVENT_TRACE_CONTROL_QUERY)
+}
+
+/// Stops the session, and says what it lost in all.
+pub fn stop_session(name: &str, session: CONTROLTRACE_HANDLE) -> (u32, u32) {
+    control_session_lost(name, session, EVENT_TRACE_CONTROL_STOP)
+}
+
+/// Stops the session of this name that an agent left behind, if there is one.
+pub fn stop_leftover(name: &str) {
+    let name_w = wide(name);
+    let mut buf = props_buffer(&name_w, 0, 0);
+    let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    let none = CONTROLTRACE_HANDLE { Value: 0 };
+    // SAFETY: the name ends with a nul, and `buf` is aligned and has room for the structure and a name.
+    unsafe { ControlTraceW(none, name_w.as_ptr(), props, EVENT_TRACE_CONTROL_STOP) };
+}

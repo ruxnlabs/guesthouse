@@ -1,0 +1,332 @@
+//! Taking Windows' events as they come. Each run gets those of its own processes.
+
+use super::ask::MAX_MODULES;
+use super::correlate::{MAX_RAW_SAMPLES, RawCSwitch, RawCapture, RawModule, RawSample, RawStack};
+use super::etw_parse::{
+    MAX_STACK_FRAMES, RawVramEvent, USER_MODE_ADDR_LIMIT, parse_cswitch_payload,
+    parse_extended_stack64_bytes, parse_image_load_64, parse_sample_profile_64, parse_stackwalk_64,
+    parse_thread_lifecycle, resolve_sample_profile_pid,
+};
+use super::etw_session::{GUID_DXGI, GUID_DXGKRNL, GUID_PERFINFO, GUID_THREAD};
+use super::etw_tdh::decode_dxgkrnl_alloc;
+use crate::broker::windows::sys::wide;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use windows_sys::Win32::System::Diagnostics::Etw::{
+    CloseTrace, EVENT_HEADER_EXT_TYPE_STACK_TRACE64, EVENT_RECORD, EVENT_TRACE_LOGFILEW, OpenTraceW,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME,
+    PROCESSTRACE_HANDLE, ProcessTrace,
+};
+use windows_sys::core::GUID;
+
+const MAX_RAW_FRAMES: usize = 8_192;
+pub const MAX_TID_MAP: usize = 16_384;
+
+// Kernel ImageLoad {2CB15D1D-5FC1-11D2-ABE1-00A0C911F518}
+const GUID_IMAGE: GUID = GUID::from_u128(0x2CB15D1D_5FC1_11D2_ABE1_00A0C911F518);
+// Kernel StackWalk {DEF2FE46-7BD6-4B80-BD94-F57FE20D0CE3}
+const GUID_STACKWALK: GUID = GUID::from_u128(0xDEF2FE46_7BD6_4B80_BD94_F57FE20D0CE3);
+
+/// What is kept for one run.
+#[derive(Default)]
+pub struct Subscriber {
+    pub track_vram: bool,
+    pub raw: RawCapture,
+    /// The processes that run now, the one that was seen last at the end.
+    pub alive: Vec<u32>,
+    /// Which processes' modules were asked for already.
+    pub has_modules_of: HashSet<u32>,
+    pub tid_to_pid: HashMap<u32, u32>,
+    pub live_vram_handles: HashSet<u64>,
+}
+
+impl Subscriber {
+    fn count_drop(&mut self) {
+        self.raw.drops.raw_cap_drops = self.raw.drops.raw_cap_drops.saturating_add(1);
+    }
+}
+
+/// The runs there are, by their names. The two threads that take events share it with the runs.
+pub type Subscribers = Mutex<HashMap<String, Subscriber>>;
+
+#[inline]
+fn guid_eq(a: GUID, b: GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+pub fn spawn_consumer(
+    session_name: &str,
+    subscribers: Arc<Subscribers>,
+) -> io::Result<(PROCESSTRACE_HANDLE, JoinHandle<()>)> {
+    let mut name_w = wide(session_name);
+    let ctx_ptr = Arc::into_raw(subscribers) as *mut core::ffi::c_void;
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
+    logfile.LoggerName = name_w.as_mut_ptr();
+    logfile.Anonymous1.ProcessTraceMode =
+        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+    logfile.Anonymous2.EventRecordCallback = Some(on_event_record);
+    logfile.Context = ctx_ptr;
+
+    // SAFETY: `logfile` points to live `name_w` and callback for `OpenTraceW`.
+    let consumer = unsafe { OpenTraceW(&mut logfile) };
+    if consumer.Value == u64::MAX {
+        // SAFETY: reclaim leaked `Arc` on failure.
+        unsafe {
+            drop(Arc::from_raw(ctx_ptr.cast::<Subscribers>()));
+        }
+        return Err(io::Error::last_os_error());
+    }
+    let ctx_addr = ctx_ptr as usize;
+    let thread = match thread::Builder::new().name(format!("lens-etw-{session_name}")).spawn(move || {
+        let handle = consumer;
+        let reclaim = ctx_addr as *const Subscribers;
+        // SAFETY: `ProcessTrace` blocks until `CloseTrace` or session stop, after which
+        // no further callbacks can fire and `reclaim` uniquely frees the `Arc`.
+        unsafe {
+            let _ = ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null());
+            drop(Arc::from_raw(reclaim));
+        }
+    }) {
+        Ok(thread) => thread,
+        Err(err) => {
+            // SAFETY: `consumer` was opened by `OpenTraceW` and `ctx_ptr` belongs to the
+            // thread that failed to start; close the trace handle and reclaim the `Arc`.
+            unsafe {
+                let _ = CloseTrace(consumer);
+                drop(Arc::from_raw(ctx_ptr.cast::<Subscribers>()));
+            }
+            return Err(err);
+        }
+    };
+    Ok((consumer, thread))
+}
+
+unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
+    if record.is_null() {
+        return;
+    }
+    // SAFETY: ETW guarantees `record` and its context pointer are valid for the callback.
+    let rec = unsafe { &*record };
+    if rec.UserContext.is_null() {
+        return;
+    }
+    let subs_ptr = rec.UserContext.cast::<Subscribers>();
+    // SAFETY: `subs_ptr` stays alive until after `ProcessTrace` returns.
+    let subs = unsafe { &*subs_ptr };
+    let Ok(mut map) = subs.lock() else { return };
+    if map.is_empty() {
+        return;
+    }
+
+    let hdr = &rec.EventHeader;
+    let qpc = hdr.TimeStamp.max(0) as u64;
+    let pid = hdr.ProcessId;
+    let tid = hdr.ThreadId;
+    let provider = hdr.ProviderId;
+    let opcode = hdr.EventDescriptor.Opcode;
+    let event_id = hdr.EventDescriptor.Id;
+    let version = hdr.EventDescriptor.Version;
+    let user_data = if !rec.UserData.is_null() && rec.UserDataLength > 0 {
+        // SAFETY: ETW guarantees `UserData` points to `UserDataLength` readable bytes.
+        unsafe { std::slice::from_raw_parts(rec.UserData.cast::<u8>(), usize::from(rec.UserDataLength)) }
+    } else {
+        &[]
+    };
+
+    if guid_eq(provider, GUID_IMAGE) && matches!(opcode, 10 | 3 | 4) {
+        if let Some(img) = parse_image_load_64(user_data) {
+            for sub in map.values_mut() {
+                if sub.raw.pids.contains(&img.pid) || img.pid == 0 {
+                    if sub.raw.modules.len() < MAX_MODULES {
+                        sub.raw.modules.push(RawModule {
+                            pid: img.pid,
+                            base: img.image_base,
+                            size: img.image_size,
+                            path: img.file_name.clone(),
+                        });
+                    } else {
+                        sub.count_drop();
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if guid_eq(provider, GUID_STACKWALK) {
+        if let Some((ev_qpc, s_pid, s_tid, addrs)) = parse_stackwalk_64(user_data) {
+            for sub in map.values_mut() {
+                if sub.raw.pids.contains(&s_pid) {
+                    if s_tid != 0 && sub.tid_to_pid.len() < MAX_TID_MAP {
+                        sub.tid_to_pid.insert(s_tid, s_pid);
+                    }
+                    if sub.raw.stacks.len() < MAX_RAW_SAMPLES {
+                        sub.raw.stacks.push(RawStack { qpc: ev_qpc, tid: s_tid, addrs: addrs.clone() });
+                    } else {
+                        sub.count_drop();
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if guid_eq(provider, GUID_PERFINFO) && opcode == 46 {
+        let (ip, s_tid) = match parse_sample_profile_64(user_data) {
+            Some((parsed_ip, parsed_tid)) => {
+                let resolved_tid = if parsed_tid != 0 && parsed_tid != u32::MAX { parsed_tid } else { tid };
+                (parsed_ip, resolved_tid)
+            }
+            None => (0, tid),
+        };
+        let addrs = extract_extended_stack64(rec);
+        for sub in map.values_mut() {
+            if let Some(real_pid) = resolve_sample_profile_pid(pid, s_tid, &sub.raw.pids, &sub.tid_to_pid) {
+                if s_tid != 0 && s_tid != u32::MAX && sub.tid_to_pid.len() < MAX_TID_MAP {
+                    sub.tid_to_pid.insert(s_tid, real_pid);
+                }
+                if sub.raw.samples.len() < MAX_RAW_SAMPLES {
+                    sub.raw.samples.push(RawSample {
+                        qpc,
+                        pid: real_pid,
+                        tid: s_tid,
+                        ip,
+                        addrs: addrs.clone(),
+                    });
+                } else {
+                    sub.count_drop();
+                }
+            }
+        }
+        return;
+    }
+
+    if guid_eq(provider, GUID_THREAD) && matches!(opcode, 1 | 3) {
+        if let Some(th) = parse_thread_lifecycle(user_data) {
+            for sub in map.values_mut() {
+                if sub.raw.pids.contains(&th.pid) && sub.tid_to_pid.len() < MAX_TID_MAP {
+                    sub.tid_to_pid.insert(th.tid, th.pid);
+                }
+            }
+        }
+        return;
+    }
+
+    if guid_eq(provider, GUID_THREAD) && opcode == 2 {
+        if let Some(th) = parse_thread_lifecycle(user_data) {
+            for sub in map.values_mut() {
+                sub.tid_to_pid.remove(&th.tid);
+            }
+        }
+        return;
+    }
+
+    if guid_eq(provider, GUID_THREAD) && opcode == 36 {
+        if let Some(cs) = parse_cswitch_payload(user_data) {
+            for sub in map.values_mut() {
+                let old_pid = sub.tid_to_pid.get(&cs.old_tid).copied().unwrap_or(0);
+                let new_pid = sub.tid_to_pid.get(&cs.new_tid).copied().unwrap_or(0);
+                if sub.raw.pids.contains(&old_pid) || sub.raw.pids.contains(&new_pid) {
+                    if sub.raw.cswitches.len() < MAX_RAW_SAMPLES {
+                        sub.raw.cswitches.push(RawCSwitch {
+                            qpc,
+                            old_pid,
+                            old_tid: cs.old_tid,
+                            new_pid,
+                            new_tid: cs.new_tid,
+                        });
+                    } else {
+                        sub.count_drop();
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Only record DXGI Present_Start (event ID 42, NOT Present_Stop ID 43) so `windows(2)`
+    // computes true frame-to-frame intervals rather than half-frame start/stop pairs.
+    if guid_eq(provider, GUID_DXGI) && event_id == 42 {
+        for sub in map.values_mut() {
+            if sub.raw.pids.contains(&pid) {
+                if sub.tid_to_pid.len() < MAX_TID_MAP {
+                    sub.tid_to_pid.insert(tid, pid);
+                }
+                if sub.raw.present_qpc.len() < MAX_RAW_FRAMES {
+                    sub.raw.present_qpc.push(qpc);
+                } else {
+                    sub.count_drop();
+                }
+            }
+        }
+        return;
+    }
+
+    // Allocations are only read from `GUID_DXGKRNL`, never from `GUID_D3D11`.
+    if guid_eq(provider, GUID_DXGKRNL)
+        && let Some(alloc) = decode_dxgkrnl_alloc(rec, event_id, version, user_data)
+    {
+        let addrs = if alloc.is_create { extract_extended_stack64(rec) } else { Vec::new() };
+        for sub in map.values_mut() {
+            if !sub.track_vram {
+                continue;
+            }
+            let pid_matches = sub.raw.pids.contains(&pid);
+            let accept = if alloc.is_create {
+                pid_matches
+            } else {
+                pid_matches || pid == 4 || pid == 0 || sub.live_vram_handles.contains(&alloc.handle)
+            };
+            if accept {
+                if pid_matches && sub.tid_to_pid.len() < MAX_TID_MAP {
+                    sub.tid_to_pid.insert(tid, pid);
+                }
+                if alloc.is_create && sub.live_vram_handles.len() < MAX_RAW_SAMPLES {
+                    sub.live_vram_handles.insert(alloc.handle);
+                }
+                if sub.raw.vram_events.len() < MAX_RAW_SAMPLES {
+                    sub.raw.vram_events.push(RawVramEvent {
+                        qpc,
+                        pid,
+                        kind: alloc.kind,
+                        event_id: alloc.event_id,
+                        handle: alloc.handle,
+                        bytes: alloc.bytes,
+                        is_create: alloc.is_create,
+                        addrs: addrs.clone(),
+                    });
+                } else {
+                    sub.count_drop();
+                }
+            }
+        }
+    }
+}
+
+fn extract_extended_stack64(rec: &EVENT_RECORD) -> Vec<u64> {
+    if rec.ExtendedData.is_null() || rec.ExtendedDataCount == 0 {
+        return Vec::new();
+    }
+    // SAFETY: ETW guarantees `ExtendedData` has `ExtendedDataCount` valid items.
+    let items = unsafe { std::slice::from_raw_parts(rec.ExtendedData, usize::from(rec.ExtendedDataCount)) };
+    let mut out = Vec::new();
+    for item in items {
+        if u32::from(item.ExtType) == EVENT_HEADER_EXT_TYPE_STACK_TRACE64 && item.DataPtr != 0 {
+            let data_size = usize::from(item.DataSize);
+            if data_size > size_of::<u64>() {
+                let ptr = item.DataPtr as *const u8;
+                // SAFETY: ETW guarantees `DataPtr` points to `DataSize` readable bytes;
+                // reading via `&[u8]` avoids any alignment requirement on `DataPtr`.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, data_size) };
+                for addr in parse_extended_stack64_bytes(bytes) {
+                    if addr < USER_MODE_ADDR_LIMIT && out.len() < MAX_STACK_FRAMES {
+                        out.push(addr);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
