@@ -330,6 +330,7 @@ fn a_command_reaches_the_guest_as_it_was_asked_for() {
         desktop: false,
         stdin: false,
         timeout_ms: Some(600_000),
+        lens: None,
     };
     // The guest has what is left of the time.
     let open = |asked: u64| {

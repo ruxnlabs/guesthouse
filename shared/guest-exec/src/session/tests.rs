@@ -23,6 +23,7 @@ fn open(stream_id: u32) -> Frame {
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     };
     frame(Open, stream_id, &encode_open(&OpenKind::Exec(exec)).unwrap())
 }

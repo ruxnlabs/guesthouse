@@ -200,6 +200,7 @@ impl MockBroker {
                     message,
                     duration_ms,
                     killed_children: false,
+                    lens: None,
                 })
                 .unwrap();
                 let _ = send_frame(&mut stream, FrameType::Result, &payload);
@@ -247,6 +248,7 @@ impl MockBroker {
                     message: Some(if cancelled { "cancelled".into() } else { "timed out".into() }),
                     duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
                     killed_children: cancelled,
+                    lens: None,
                 })
                 .unwrap();
                 let _ = send_frame(&mut stream, FrameType::Result, &payload);
@@ -278,6 +280,7 @@ impl MockBroker {
                                         message: Some("cancelled".into()),
                                         duration_ms: 1,
                                         killed_children: true,
+                                        lens: None,
                                     })
                                     .unwrap();
                                     let _ = send_frame(&mut stream, FrameType::Result, &payload);
@@ -308,6 +311,7 @@ impl MockBroker {
                     message: None,
                     duration_ms: 1,
                     killed_children: false,
+                    lens: None,
                 })
                 .unwrap();
                 let _ = send_frame(&mut stream, FrameType::Result, &payload);
@@ -347,6 +351,7 @@ impl MockBroker {
                     message: None,
                     duration_ms: 1,
                     killed_children: false,
+                    lens: None,
                 })
                 .unwrap();
                 let _ = send_frame(&mut stream, FrameType::Result, &payload);
@@ -530,7 +535,7 @@ fn send_frame(stream: &mut UnixStream, kind: FrameType, payload: &[u8]) -> io::R
 
 fn open_request_to_kind(request: &OpenRequestV2) -> OpenKind {
     match request {
-        OpenRequestV2::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms } => {
+        OpenRequestV2::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms, lens } => {
             let mut iter = argv.iter().cloned();
             let command = iter.next().unwrap_or_default();
             OpenKind::Exec(ExecOpen {
@@ -543,6 +548,7 @@ fn open_request_to_kind(request: &OpenRequestV2) -> OpenKind {
                 desktop: *desktop,
                 stdin: *stdin,
                 timeout_ms: *timeout_ms,
+                lens: lens.clone(),
             })
         }
         OpenRequestV2::CpIn { path, mode, size, recursive } => OpenKind::CpPut(CpPutOpen {
@@ -568,5 +574,6 @@ pub(crate) fn dummy_exec(command: &str) -> ExecOpen {
         desktop: false,
         stdin: false,
         timeout_ms: Some(5_000),
+        lens: None,
     }
 }

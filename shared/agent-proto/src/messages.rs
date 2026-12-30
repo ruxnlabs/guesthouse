@@ -1,3 +1,4 @@
+use crate::lens::{LensOpen, LensResult, lens_if_any, lens_is_omitted};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -10,6 +11,9 @@ pub const FEATURE_EXEC_DESKTOP: &str = "exec_desktop";
 pub const FEATURE_EXEC_STDIN: &str = "exec_stdin";
 /// The same for recursive directory copy (`cp_in` / `cp_out` with `recursive: true`).
 pub const FEATURE_CP_DIR: &str = "cp_dir";
+/// A guest that names this in its HELLO supports Lens capture (`lens` field in `exec` OPEN and
+/// `clock_sync` / `lens_digest` / `lens_events` in `RESULT`).
+pub const FEATURE_LENS_CAPTURE: &str = "lens_capture";
 
 /// The start of a session, from the host's broker, and the guest's answer. How both come to one is in
 /// `guesthouse-guest-exec`'s `start`.
@@ -54,6 +58,10 @@ pub enum OpenRequest {
         stdin: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        /// Optional Lens capture configuration. Omitted when absent or `mode: "off"`. See
+        /// [`FEATURE_LENS_CAPTURE`].
+        #[serde(default, skip_serializing_if = "lens_is_omitted")]
+        lens: Option<LensOpen>,
     },
     CpIn {
         path: String,
@@ -117,6 +125,9 @@ pub struct ExecResult {
     /// More about the error, for a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// On the heap, as few results have it, and a result is also what many a function here fails with.
+    #[serde(default, flatten, skip_serializing_if = "Option::is_none", deserialize_with = "lens_if_any")]
+    pub lens: Option<Box<LensResult>>,
 }
 
 impl ExecResult {
@@ -155,6 +166,12 @@ impl ExecResult {
     /// Nothing was started, as the guest doesn't support recursive folder copy yet.
     pub fn knows_no_cp_dir() -> Self {
         let why = "This guest doesn't support folder copy yet, so update Guesthouse Tools in the guest.";
+        Self { message: Some(why.into()), ..Self::failed(ExecError::StartFailed, 0) }
+    }
+
+    /// Nothing was started, as the guest doesn't support Lens capture yet.
+    pub fn knows_no_lens() -> Self {
+        let why = "This guest doesn't support Lens capture yet, so update Guesthouse Tools in the guest.";
         Self { message: Some(why.into()), ..Self::failed(ExecError::StartFailed, 0) }
     }
 }
@@ -224,6 +241,56 @@ mod tests {
     }
 
     #[test]
+    fn lens_fields_of_a_newer_guest_never_cost_the_rest_of_the_result() {
+        let digest = r#"{"signal":"crash","run_id":"r1"}"#;
+        let clock = r#"{"guest_start_ns":1,"guest_end_ns":2,"qpc_freq":3,"qpc_start":4,"qpc_end":5}"#;
+        let read = |clock: &str, digest: &str, events: &str, dropped: &str| {
+            let raw = format!(
+                r#"{{"exit_code":7,"error":null,"duration_ms":9,"stdout":"hi","clock_sync":{clock},
+                    "lens_digest":{digest},"lens_events":{events},"lens_events_dropped":{dropped}}}"#
+            );
+            let result: ExecResult = serde_json::from_str(&raw).unwrap();
+            assert_eq!((result.exit_code, result.stdout.as_str()), (Some(7), "hi"));
+            result
+        };
+        let known = read(clock, digest, r#"[{"id":"g1-1"}]"#, "3");
+        let known = known.lens.unwrap();
+        assert_eq!(known.clock_sync.as_ref().unwrap().qpc_end, 5);
+        assert_eq!(known.lens_digest.as_ref().unwrap().run_id, "r1");
+        assert_eq!((known.lens_events.len(), known.lens_events_dropped), (1, Some(3)));
+
+        let other_digest = read(clock, r#"{"signal":5,"run_id":"r1"}"#, "[]", "null").lens.unwrap();
+        assert_eq!(other_digest.lens_digest, None);
+        assert!(other_digest.clock_sync.is_some());
+        let other_clock = read(r#"{"guest_start_ns":1}"#, digest, "{}", "-1").lens.unwrap();
+        assert_eq!(other_clock.clock_sync, None);
+        assert!(other_clock.lens_digest.is_some() && other_clock.lens_events.is_empty());
+        assert_eq!(other_clock.lens_events_dropped, None);
+        assert_eq!(read("null", "null", "[]", "null").lens, None);
+    }
+
+    #[test]
+    fn lens_fields_stand_beside_the_others_in_a_result() {
+        let plain = ok_result(Some(0));
+        let raw = serde_json::to_string(&plain).unwrap();
+        assert!(!raw.contains("lens") && !raw.contains("clock_sync"), "{raw}");
+        assert_eq!(serde_json::from_str::<ExecResult>(&raw).unwrap(), plain);
+
+        let lens = LensResult {
+            lens_events: vec![serde_json::json!({"id": "g1-1", "ts_ns": u64::MAX})],
+            lens_events_dropped: Some(2),
+            ..LensResult::default()
+        };
+        let with_lens = ExecResult { lens: Some(Box::new(lens)), ..plain };
+        let value = serde_json::to_value(&with_lens).unwrap();
+        assert_eq!((&value["exit_code"], &value["lens_events_dropped"]), (&0.into(), &2.into()));
+        assert_eq!(value["lens_events"][0]["ts_ns"], u64::MAX);
+        assert!(value.get("lens").is_none() && value.get("lens_digest").is_none());
+        let raw = serde_json::to_string(&with_lens).unwrap();
+        assert_eq!(serde_json::from_str::<ExecResult>(&raw).unwrap(), with_lens);
+    }
+
+    #[test]
     fn a_lost_connection_is_one_of_the_five_errors_with_a_reason_beside_it() {
         let lost = serde_json::to_value(ExecResult::connection_lost()).unwrap();
         assert_eq!(lost["error"], "start_failed");
@@ -244,6 +311,7 @@ mod tests {
             desktop: false,
             stdin: false,
             timeout_ms: Some(10_000),
+            lens: None,
         };
         let raw = serde_json::to_vec(&req).unwrap();
         let decoded: OpenRequest = serde_json::from_slice(&raw).unwrap();
@@ -281,6 +349,7 @@ mod tests {
             desktop,
             stdin,
             timeout_ms: None,
+            lens: None,
         };
         let plain = r#"{"op":"exec","argv":["id"],"admin":false}"#;
         assert_eq!(serde_json::to_string(&exec(false, false, false)).unwrap(), plain);

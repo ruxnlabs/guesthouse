@@ -253,6 +253,7 @@ fn v2_exec_live_and_kept_verify_open_json_binary_output_and_ignore_credit() {
         desktop: false,
         stdin: false,
         timeout_ms: Some(5000),
+        lens: None,
     };
 
     // 1. Live mode preserves exact bytes and verifies OpenRequestV2 JSON.
@@ -275,6 +276,7 @@ fn v2_exec_live_and_kept_verify_open_json_binary_output_and_ignore_credit() {
                 desktop: false,
                 stdin: false,
                 timeout_ms: Some(5000),
+                lens: None,
             }
         );
         // Incoming CREDIT frames are accepted and ignored cleanly.

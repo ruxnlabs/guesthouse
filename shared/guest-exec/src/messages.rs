@@ -4,6 +4,7 @@
 //! it, the names of variables and files too, and an error never quotes the text it is about.
 
 use crate::frame::{FrameType, MAX_PAYLOAD_LEN};
+use crate::lens::{LensOpen, LensResult, lens_if_any, lens_is_omitted};
 use crate::result::ExecError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -112,6 +113,9 @@ pub struct ExecOpen {
     /// The guest stops the command after this long. `None` lets it run.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional Lens capture configuration for `agent.sock` v2. Omitted when absent or `mode: "off"`.
+    #[serde(default, skip_serializing_if = "lens_is_omitted")]
+    pub lens: Option<LensOpen>,
 }
 
 pub(crate) fn is_false(value: &bool) -> bool {
@@ -140,6 +144,7 @@ impl fmt::Debug for ExecOpen {
             .field("desktop", &self.desktop)
             .field("stdin", &self.stdin)
             .field("timeout_ms", &self.timeout_ms)
+            .field("lens", &self.lens)
             .finish()
     }
 }
@@ -268,6 +273,9 @@ pub struct ExecResultPayload {
     /// Whether anything the command had started was still running and was ended with it.
     #[serde(default)]
     pub killed_children: bool,
+    /// On the heap, as few results have it.
+    #[serde(default, flatten, skip_serializing_if = "Option::is_none", deserialize_with = "lens_if_any")]
+    pub lens: Option<Box<LensResult>>,
 }
 
 /// Typed failure category reported by a guest agent on recursive directory copy so host callers

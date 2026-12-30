@@ -1,6 +1,7 @@
 //! What only shows at one moment inside the broker.
 
 use super::*;
+use guesthouse_agent_proto::OpenRequest;
 use std::sync::Barrier;
 
 const PATIENCE: Duration = Duration::from_secs(30);

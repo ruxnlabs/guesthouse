@@ -145,6 +145,7 @@ fn a_command_has_the_rights_it_was_asked_for_with() {
             desktop: false,
             stdin: false,
             timeout_ms,
+            lens: None,
         })
     };
     assert_eq!(asked(false, false), Some(Wanted::Usual));

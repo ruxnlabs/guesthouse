@@ -80,6 +80,7 @@ fn payload(rng: &mut Rng, kind: FrameType) -> Vec<u8> {
             desktop: false,
             stdin: false,
             timeout_ms: Some(rng.next()),
+            lens: None,
         }))
         .unwrap(),
         FrameType::Credit => CreditPayload(rng.next() as u32 >> rng.below(32)).encode().to_vec(),

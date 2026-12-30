@@ -26,6 +26,7 @@ use crate::credit::{CreditWindow, MAX_OUTSTANDING_CREDIT};
 use crate::frame::{
     CONNECTION_STREAM, DecodeError, Frame, FrameType, HEADER_LEN, MAX_PAYLOAD_LEN, read_header_fields,
 };
+use crate::lens::{LensMode, LensOpen, LensResult, lens_if_any, lens_is_omitted};
 use crate::messages::{
     CpFailureKind, CpOpen, CpPutOpen, CpResultPayload, CreditPayload, ExecOpen, ExecResultPayload,
     MessageError, OpenKind, Redacted, encode_json, is_false,
@@ -59,6 +60,9 @@ pub const FEATURE_EXEC_DESKTOP: &str = "exec_desktop";
 pub const FEATURE_EXEC_STDIN: &str = "exec_stdin";
 /// The same for recursive directory copy (`cp_in` / `cp_out` with `recursive: true`).
 pub const FEATURE_CP_DIR: &str = "cp_dir";
+/// The same for guest-side Lens capture (`lens` field in `exec` OPEN and `clock_sync`/`lens_digest`/
+/// `lens_events` in `RESULT`). Only guests with Lens capture support advertise this.
+pub const FEATURE_LENS_CAPTURE: &str = "lens_capture";
 
 /// No window is smaller, so a frame of the biggest size always fits one.
 const LEAST_WINDOW: u32 = MAX_PAYLOAD_LEN as u32;
@@ -122,6 +126,15 @@ impl HelloV2 {
         Self { session, ..self }
     }
 
+    /// Adds a feature name to the advertised list if not already present.
+    pub fn with_feature(mut self, feature: impl Into<String>) -> Self {
+        let feature = feature.into();
+        if !self.has(&feature) {
+            self.features.push(feature);
+        }
+        self
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         encode_json(FrameType::Hello, self)
     }
@@ -165,6 +178,9 @@ pub enum OpenRequestV2 {
         stdin: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        /// See [`FEATURE_LENS_CAPTURE`].
+        #[serde(default, skip_serializing_if = "lens_is_omitted")]
+        lens: Option<LensOpen>,
     },
     /// Copies one file or (when `recursive` is true) a PAX tar directory stream into the guest.
     CpIn {
@@ -191,7 +207,7 @@ pub enum OpenRequestV2 {
 impl fmt::Debug for OpenRequestV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms } => f
+            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms, lens } => f
                 .debug_struct("Exec")
                 .field("argv", &format_args!("<{} redacted>", argv.len()))
                 .field("cwd", &cwd.as_ref().map(|_| Redacted))
@@ -201,6 +217,7 @@ impl fmt::Debug for OpenRequestV2 {
                 .field("desktop", desktop)
                 .field("stdin", stdin)
                 .field("timeout_ms", timeout_ms)
+                .field("lens", lens)
                 .finish(),
             Self::CpIn { path: _, mode, size, recursive } => f
                 .debug_struct("CpIn")
@@ -229,6 +246,7 @@ impl OpenRequestV2 {
                 desktop: exec.desktop,
                 stdin: exec.stdin,
                 timeout_ms: exec.timeout_ms,
+                lens: exec.lens.clone().filter(|l| l.mode != LensMode::Off),
             },
             OpenKind::CpPut(put) => Self::CpIn {
                 path: put.path.clone(),
@@ -243,7 +261,7 @@ impl OpenRequestV2 {
     /// Refuses an `argv` that names no command.
     pub fn into_open_kind(self) -> Result<OpenKind, MessageError> {
         Ok(match self {
-            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms } => {
+            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms, lens } => {
                 let mut argv = argv.into_iter();
                 let command = argv.next().filter(|command| !command.is_empty());
                 let command = command.ok_or(MessageError::Malformed { what: FrameType::Open })?;
@@ -258,6 +276,7 @@ impl OpenRequestV2 {
                     desktop,
                     stdin,
                     timeout_ms,
+                    lens: lens.filter(|l| l.mode != LensMode::Off),
                 })
             }
             Self::CpIn { path, mode, size, recursive } => {
@@ -304,6 +323,8 @@ struct ExecResultOut<'a> {
     message: Option<&'a str>,
     #[serde(skip_serializing_if = "is_false")]
     killed_children: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    lens: Option<&'a LensResult>,
 }
 
 /// A command's RESULT. An exit code beside an error is left out, as nothing ran to its end.
@@ -319,6 +340,7 @@ pub fn encode_exec_result_v2(result: &ExecResultPayload) -> Result<Vec<u8>, Mess
         truncated: false,
         message: result.message.as_deref(),
         killed_children: result.killed_children,
+        lens: result.lens.as_deref(),
     };
     encode_json(FrameType::Result, &out)
 }
@@ -352,6 +374,8 @@ struct ExecResultIn {
     message: Option<String>,
     #[serde(default)]
     killed_children: bool,
+    #[serde(default, flatten, deserialize_with = "lens_if_any")]
+    lens: Option<Box<LensResult>>,
 }
 
 fn error_named(name: &str) -> Option<ExecError> {
@@ -390,6 +414,7 @@ pub fn decode_exec_result_v2(payload: &[u8]) -> Result<DecodedExecResultV2, Mess
             message,
             duration_ms: said.duration_ms,
             killed_children: said.killed_children,
+            lens: said.lens,
         },
         stdout: said.stdout,
         stderr: said.stderr,
@@ -635,6 +660,7 @@ struct Limits {
 pub struct V2GuestSession {
     own: Limits,
     agreed: Limits,
+    extra_features: Vec<String>,
     peer: Option<HelloV2>,
     active: BTreeMap<u32, ServedStream>,
     /// The streams that ended last, the latest at the back, and at most [`MOST_RECENTLY_CLOSED`]. One
@@ -652,11 +678,21 @@ impl V2GuestSession {
         Self {
             own,
             agreed: own,
+            extra_features: Vec::new(),
             peer: None,
             active: BTreeMap::new(),
             recently_closed: VecDeque::new(),
             broken: false,
         }
+    }
+
+    /// Configures an additional feature advertised in every HELLO reply across reconnects.
+    pub fn with_feature(mut self, feature: impl Into<String>) -> Self {
+        let feature = feature.into();
+        if !self.extra_features.iter().any(|existing| existing == &feature) {
+            self.extra_features.push(feature);
+        }
+        self
     }
 
     /// The host's HELLO, once it was here.
@@ -708,7 +744,10 @@ impl V2GuestSession {
     /// The connection is gone or broke the rules. The work of every stream named has to stop, and the
     /// next session starts with the host's HELLO.
     pub fn disconnect(&mut self) -> Vec<u32> {
-        let ended = std::mem::replace(self, Self::new(self.own.max_streams, self.own.window));
+        let extra = self.extra_features.clone();
+        let mut fresh = Self::new(self.own.max_streams, self.own.window);
+        fresh.extra_features = extra;
+        let ended = std::mem::replace(self, fresh);
         ended.active.into_keys().collect()
     }
 
@@ -788,7 +827,10 @@ impl V2GuestSession {
             max_streams: self.own.max_streams.min(host.max_streams).max(1),
             window: self.own.window.min(host.initial_window).max(LEAST_WINDOW),
         };
-        let reply = HelloV2::new(self.agreed.max_streams, self.agreed.window).of_session(host.session);
+        let mut reply = HelloV2::new(self.agreed.max_streams, self.agreed.window).of_session(host.session);
+        for feature in &self.extra_features {
+            reply = reply.with_feature(feature.clone());
+        }
         self.peer = Some(host);
         Ok(V2GuestEvent::Connected { reply, lost })
     }

@@ -95,6 +95,7 @@ fn run_make(connector: &AgentSockConnector) -> ExecResult {
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     };
     run_exec(connector, command, Output::Kept { limit: 1 << 20 }, &ExecOptions::default())
 }
@@ -362,6 +363,7 @@ fn exec_with_options(connector: &AgentSockConnector, options: &ExecOptions) -> E
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     };
     run_exec(connector, command, Output::Kept { limit: 1 << 20 }, options)
 }

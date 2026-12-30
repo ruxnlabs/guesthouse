@@ -17,6 +17,7 @@
 
 pub mod credit;
 pub mod frame;
+pub mod lens;
 pub mod messages;
 pub mod paths;
 pub mod pax;
@@ -28,6 +29,10 @@ pub mod windows_cmd;
 
 pub use credit::{CreditError, CreditReturn, CreditWindow, INITIAL_CREDIT, MAX_OUTSTANDING_CREDIT};
 pub use frame::{DecodeError, EncodeError, Frame, FrameDecoder, FrameType, MAX_PAYLOAD_LEN, encode_frame};
+pub use lens::{
+    ClockSync, DigestAlloc, DigestFrames, DigestHotspot, DigestVram, FiniteMs, LensDigest, LensMode,
+    LensOpen, LensResult, LensSignal, lens_is_omitted,
+};
 pub use messages::{
     CpFailureKind, CpOpen, CpPutOpen, CpResultPayload, CreditPayload, DEFAULT_MAX_STREAMS, ExecOpen,
     ExecResultPayload, HELLO_MAGIC, HELLO_VERSION, Hello, MessageError, OpenKind, ResultPayload, encode_open,

@@ -353,6 +353,7 @@ impl ExecAsk {
                 desktop: false,
                 stdin: has_stdin,
                 timeout_ms: Some(timeout_ms),
+                lens: None,
             },
             stdin,
         )

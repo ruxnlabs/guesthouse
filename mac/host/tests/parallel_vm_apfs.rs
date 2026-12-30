@@ -535,6 +535,7 @@ fn a_command_gets_to_a_machine_without_a_network() {
                 desktop: false,
                 stdin: false,
                 timeout_ms: Some(10_000),
+                lens: None,
             };
             let kept = Output::Kept { limit: 1024 };
             let result = run_exec(&connector, command, kept, &ExecOptions::default());

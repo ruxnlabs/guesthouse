@@ -393,6 +393,7 @@ impl ExecAsk {
             desktop,
             stdin: has_stdin,
             timeout_ms,
+            lens: None,
         };
         (open, stdin_source)
     }

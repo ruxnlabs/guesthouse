@@ -60,6 +60,7 @@ fn exec_req(argv: &[&str]) -> OpenRequest {
         desktop: false,
         stdin: false,
         timeout_ms: Some(5000),
+        lens: None,
     }
 }
 

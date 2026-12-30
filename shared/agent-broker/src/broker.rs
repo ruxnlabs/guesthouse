@@ -2,11 +2,13 @@ use crate::client::{handle_client, refuse};
 use crate::from_guest::{GuestFrames, GuestHellos, GuestRuns, drop_old_words};
 use crate::mailbox::ClientSink;
 use crate::patient::Patient;
+use crate::promises::check_promises;
 use crate::scheduler::{RoundRobinQueue, StreamKey};
 use guesthouse_agent_proto::{
     CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_STREAMS, ExecError, ExecResult, FEATURE_CP_DIR,
-    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, FailureReason, Frame, FrameType,
-    Hello, MAX_PAYLOAD, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
+    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, FEATURE_LENS_CAPTURE, FailureReason,
+    Frame, FrameType, Hello, MAX_PAYLOAD, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame,
+    write_frame,
 };
 use guesthouse_guest_exec::v2::NO_SESSION;
 use std::cell::Cell;
@@ -131,10 +133,16 @@ const FEATURES: &[&str] = &[
     FEATURE_EXEC_DESKTOP,
     FEATURE_EXEC_STDIN,
     FEATURE_CP_DIR,
+    FEATURE_LENS_CAPTURE,
 ];
 /// Those that a guest has to promise, as one that doesn't know them leaves their field of an OPEN unread.
-const PROMISES: &[&str] =
-    &[FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_CP_DIR];
+const PROMISES: &[&str] = &[
+    FEATURE_EXEC_UNPRIVILEGED,
+    FEATURE_EXEC_DESKTOP,
+    FEATURE_EXEC_STDIN,
+    FEATURE_CP_DIR,
+    FEATURE_LENS_CAPTURE,
+];
 
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -334,52 +342,10 @@ impl Shared {
         false
     }
 
-    /// Whether this session's guest promised what the OPEN needs of it, or what the client is to hear. A guest
-    /// that doesn't know `unprivileged` would run the command with whatever rights there are, one that doesn't
-    /// know `desktop` without the desktop, one that doesn't know `stdin` would silently drop standard input,
-    /// and one that doesn't know `cp_dir` would treat a folder stream as a single file.
-    fn check_promises(&self, open: &Frame) -> Result<(), ExecResult> {
-        let promises = |name| self.agreed.features.iter().any(|feature| feature == name);
-        match open.decode_json::<OpenRequest>() {
-            Ok(OpenRequest::Exec { unprivileged, desktop, stdin, .. }) => {
-                if unprivileged && !promises(FEATURE_EXEC_UNPRIVILEGED) {
-                    return Err(ExecResult::permission_denied());
-                }
-                if desktop && !promises(FEATURE_EXEC_DESKTOP) {
-                    return Err(ExecResult::knows_no_desktop());
-                }
-                if stdin && !promises(FEATURE_EXEC_STDIN) {
-                    return Err(ExecResult::knows_no_stdin());
-                }
-            }
-            Ok(OpenRequest::CpIn { recursive: true, .. } | OpenRequest::CpOut { recursive: true, .. }) => {
-                if !promises(FEATURE_CP_DIR) {
-                    return Err(ExecResult::knows_no_cp_dir());
-                }
-            }
-            Ok(OpenRequest::CpIn { .. } | OpenRequest::CpOut { .. }) => {}
-            Err(_) => {
-                // Reject malformed `exec`, `cp_in`, or `cp_out` OPENs right here so a bad field
-                // (such as non-boolean `stdin` or `recursive`) can never skip promise checks and
-                // reach an older guest that ignores it.
-                let is_checked_op = serde_json::from_slice::<serde_json::Value>(&open.payload)
-                    .ok()
-                    .and_then(|val| {
-                        val.get("op")?.as_str().map(|op| matches!(op, "exec" | "cp_in" | "cp_out"))
-                    })
-                    .unwrap_or(false);
-                if is_checked_op {
-                    return Err(ExecResult::failed(ExecError::StartFailed, 0));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Gives a client its stream and passes its OPEN on. Otherwise nothing was started, and this is what the client
     /// is to hear.
     pub(crate) fn open_stream(&self, open: Frame) -> Result<(StreamKey, Arc<ClientSink>), ExecResult> {
-        self.check_promises(&open)?;
+        check_promises(&self.agreed, &open)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.failed {
             return Err(ExecResult::failed(ExecError::AgentUnreachable, 0));

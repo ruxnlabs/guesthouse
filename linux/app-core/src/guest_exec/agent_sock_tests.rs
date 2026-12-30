@@ -691,6 +691,7 @@ fn live_real_broker_interop() {
         desktop: false,
         stdin: false,
         timeout_ms: Some(10_000),
+        lens: None,
     };
     let res = run_exec(
         &connector,
@@ -729,6 +730,7 @@ fn live_real_broker_interop() {
         desktop: false,
         stdin: false,
         timeout_ms: Some(500),
+        lens: None,
     };
     let timeout_res = run_exec(
         &connector,
@@ -753,6 +755,7 @@ fn live_real_broker_interop() {
         desktop: false,
         stdin: false,
         timeout_ms: Some(30_000),
+        lens: None,
     };
     let c_sock = sock.clone();
     let c_flag = cancel_flag.clone();
