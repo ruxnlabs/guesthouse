@@ -17,6 +17,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -q update
 apt-get -q -y install --no-install-recommends \
 	build-essential bc bison flex libelf-dev libssl-dev dwarves curl ca-certificates git \
+	gcc-15-for-host linux-base \
 	python3 dpkg-dev kmod binutils xz-utils tar \
 	meson ninja-build pkg-config cmake python3-mako python3-yaml python3-packaging python3-ply \
 	glslang-tools spirv-tools spirv-tools-dev llvm-21-dev clang-21 lld-21 \
@@ -36,6 +37,9 @@ fetch_deb() {
 	[ "$got" = "$want" ] || { echo "SHA-256 mismatch for $url ($got != $want)" >&2; exit 1; }
 }
 
+fetch_deb "$pool/linux-base-7.1.5%2Bkali-arm64_7.1.5-1kali1_arm64.deb" \
+	741a3a41a48cb6d359a2055a17a401d160242e5c097c23f5ca1444c23f955a33 \
+	"$work/linux-base-arm64.deb"
 fetch_deb "$pool/linux-headers-7.1.5%2Bkali-common_7.1.5-1kali1_all.deb" \
 	67e05cdb67199bc40fde8108d278062efff5fd94b8242b6688fb87c481f8cba4 \
 	"$work/headers-common.deb"
@@ -45,8 +49,7 @@ fetch_deb "$pool/linux-kbuild-7.1.5%2Bkali_7.1.5-1kali1_arm64.deb" \
 fetch_deb "$pool/linux-headers-7.1.5%2Bkali-arm64_7.1.5-1kali1_arm64.deb" \
 	7b3fd7ec556c8a8945a03d1bab05523b065caedfe0577cec0dfa6ef159dc44b4 \
 	"$work/headers-arm64.deb"
-dpkg -i "$work/headers-common.deb" "$work/kbuild.deb" "$work/headers-arm64.deb" || true
-apt-get -q -y install -f --no-install-recommends
+dpkg -i "$work/linux-base-arm64.deb" "$work/headers-common.deb" "$work/kbuild.deb" "$work/headers-arm64.deb"
 
 cp -RL "$root/guest/drivers/linux-pvg/driver" "$work/driver"
 cp -RL "$root/guest/drivers/linux-pvg/uapi" "$work/uapi"
