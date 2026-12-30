@@ -16,6 +16,10 @@ The app does the host's side of this: the install, the driver image, the QEMU ar
 - **`setup/`** is the guest's side of the install: the seed, first boot, and `gpu-up.sh`, which brings the GPU up on each boot or turns it off and says why.
 - **`exec-agent/`** runs the commands of `guesthouse-vm exec` and `cp`: see [Commands and files from the host](#commands-and-files-from-the-host).
 
+On Guesthouse's own VMM the device is in two halves. `guesthouse-vmm` has its registers, its window and its interrupt, and `guesthouse-nvfwd-worker` does the rest in a jailed process of its own: it takes a call from the slot, checks it and makes it, and hands the VMM the file for a mapping. A UVM file belongs to the process that sets it up, unless it's set up as one that several share, which the worker does, as the VMM is the one that maps its memory. The window's upper half is for those mappings. So both kinds have 32 GiB each of the 64. A program that maps more of the card's memory at once than that gets an error for the rest.
+
+The worker turns down one call that is on the list, `0x3d0c`, with which CUDA takes in several of Vulkan's allocations at once: that isn't supported on this backend yet. What it asks for one by one works.
+
 A program that ends has its memory unmapped before its files are closed, and the card may still be at work for it. So the guest's module keeps UVM's memory mapped on the host until the control files are closed whose clients registered channels with it, which ends that work. Another process can have been left one, so a program's place among UVM's addresses is the next one's only once nothing is mapped there. Otherwise the work runs into memory that is gone, and the host logs Xid 31.
 
 The card's sensor readings go through `nvfwd-sensord`, a separate program. It keeps the driver's sensor page and copies the parts a guest may see into a page of its own, so `nvidia-smi` shows real readings and QEMU holds no host client while the guest runs. If the daemon can't start, or doesn't know the driver, or dies, the guest keeps the GPU and `nvidia-smi` shows N/A. The VM's `calls.log` says why.

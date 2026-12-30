@@ -414,7 +414,8 @@ stage_app() {
     # shellcheck disable=SC2046 # empty, or the flag and its value
     (cd "$REPO" && cargo build --release --locked -p guesthouse-app-core \
         -p guesthouse-clock-helper -p guesthouse-daemon \
-        -p guesthouse-vmm -p guesthouse-bus-host -p guesthouse-virgl-worker \
+        -p guesthouse-vmm -p guesthouse-bus-host \
+        -p guesthouse-nvfwd-worker -p guesthouse-virgl-worker \
         -p guesthouse-exec-agent \
         $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
@@ -425,7 +426,7 @@ stage_app() {
     stage_intel_probe
     for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm guesthouse-partitions \
         guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper \
-        guesthouse-vmm guesthouse-bus-helper guesthouse-virgl-worker \
+        guesthouse-vmm guesthouse-bus-helper guesthouse-nvfwd-worker guesthouse-virgl-worker \
         guesthouse-agent-broker guesthouse-exec-agent; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done

@@ -14,6 +14,7 @@ use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus};
 
 const PAGE: u64 = 4096;
 const WINDOW: u64 = 1 << 37;
+const UVM: u64 = uvm_part_start(NVFWD_DEFAULT_WIN_SIZE);
 
 struct Pair {
     dev: Arc<NvfwdProxyPci>,
@@ -90,9 +91,17 @@ impl Pair {
     }
 
     fn shutdown(&self) {
-        self.dev.shutdown();
-        self.dev.shutdown();
-        self.peer.recv().unwrap().expect(PROXY_OP_SHUTDOWN).unwrap();
+        thread::scope(|s| {
+            let end = s.spawn(|| {
+                self.dev.shutdown();
+                self.dev.shutdown();
+            });
+            // The card has to be done with the guest before the worker is told that this is the end.
+            self.peer.recv().unwrap().expect(PROXY_OP_RESET).unwrap();
+            self.peer.send(PROXY_OP_RESET_DONE, &[]).unwrap();
+            self.peer.recv().unwrap().expect(PROXY_OP_SHUTDOWN).unwrap();
+            end.join().unwrap();
+        });
         assert!(self.dev.state.lock().unwrap().wake.is_none());
     }
 }
@@ -140,7 +149,7 @@ fn handshake_pci_bars_and_window_round_trip() {
     let file = File::from(create_guest_ram_fd(8192).unwrap());
     file.write_all_at(&[0xa7], PAGE).unwrap();
     pair.kick(|| {
-        let offset = NVFWD_DEFAULT_WIN_SIZE - PAGE;
+        let offset = UVM - PAGE;
         let req = NvfwdWindowMapReq { offset, len: PAGE, prot: 3, pgoff: PAGE };
         assert_eq!(pair.map(PROXY_OP_WINDOW_MAP, &req.encode(), &[file.as_fd()]), 0);
         assert_eq!(read_mapping(&mapper, win + offset), 0xa7);
@@ -213,6 +222,7 @@ fn window_rejects_bad_ranges_protections_and_files() {
             NvfwdWindowMapReq { prot: libc::PROT_WRITE as u32, ..good },
             NvfwdWindowMapReq { prot: libc::PROT_NONE as u32, ..good },
             NvfwdWindowMapReq { offset: NVFWD_DEFAULT_WIN_SIZE, ..good },
+            NvfwdWindowMapReq { offset: UVM, ..good },
             NvfwdWindowMapReq { offset: u64::MAX - PAGE + 1, ..good },
             NvfwdWindowMapReq { offset: 1, ..good },
             NvfwdWindowMapReq { len: 0, ..good },
@@ -309,41 +319,44 @@ impl Stage2Mapper for FailUnmap {
 }
 
 #[test]
-fn uvm_splits_bar_rejects_overlap_and_retains_failed_unmap_for_retry() {
+fn uvm_is_mapped_beside_the_drivers_files_and_a_failed_unmap_can_be_tried_again() {
     let mapper = Arc::new(FailUnmap {
         inner: FakeStage2Mapper::with_ipa_limit(1 << 48),
         fail: AtomicBool::new(false),
     });
-    let pair = Pair::with_config(mapper.clone(), |cfg| cfg.allow_uvm_mmap = true);
+    let pair = Pair::new(mapper.clone());
     pair.dev.on_bar_mapped(4, WINDOW);
     let address = 8 << 30;
     let file = File::from(create_guest_ram_fd((address + PAGE * 2) as usize).unwrap());
     file.write_all_at(&[0x79], address).unwrap();
-    let req = NvfwdUvmMapReq { offset: PAGE, len: PAGE, address };
+    let at = WINDOW + UVM + PAGE;
+    let req = NvfwdUvmMapReq { offset: UVM + PAGE, len: PAGE, address };
     pair.kick(|| {
         let map = |r: NvfwdUvmMapReq| pair.map(PROXY_OP_UVM_MAP, &r.encode(), &[file.as_fd()]);
         let unmap = |r: NvfwdUvmMapReq| pair.map(PROXY_OP_UVM_UNMAP, &r.encode(), &[]);
         for bad in [0, (1 << 32) - PAGE, address + 1, 0x7fff_ffff_f000, u64::MAX] {
             assert!(map(NvfwdUvmMapReq { address: bad, ..req }) < 0);
         }
+        assert!(map(NvfwdUvmMapReq { offset: UVM - PAGE, ..req }) < 0, "the driver's files are there");
+        mapper.fail.store(true, Ordering::Release);
         assert_eq!(map(req), 0);
-        assert_eq!(mapper.inner.mappings().len(), 3);
-        assert_eq!(read_mapping(&mapper.inner, WINDOW + PAGE), 0x79);
-        assert!(map(NvfwdUvmMapReq { offset: PAGE * 2, ..req }) < 0);
+        assert!(mapper.fail.swap(false, Ordering::AcqRel), "no slot goes, not even for a moment");
+        assert_eq!(mapper.inner.mappings().len(), 2);
+        assert_eq!(read_mapping(&mapper.inner, at), 0x79);
+        assert!(map(NvfwdUvmMapReq { offset: UVM, len: PAGE * 2, ..req }) < 0);
         assert!(map(NvfwdUvmMapReq { address: address + PAGE, ..req }) < 0);
         assert!(unmap(NvfwdUvmMapReq { address: address + PAGE, ..req }) < 0);
         mapper.fail.store(true, Ordering::Release);
         assert!(unmap(req) < 0);
-        assert_eq!(read_mapping(&mapper.inner, WINDOW + PAGE), 0x79);
+        assert_eq!(read_mapping(&mapper.inner, at), 0x79);
         assert_eq!(unmap(req), 0);
         assert_eq!(mapper.inner.mappings().len(), 1);
-        mapping::assert_guard(mapping_address(&mapper.inner, WINDOW + PAGE));
         assert_eq!(map(req), 0);
     });
     pair.dev.on_bar_unmapped(4, WINDOW);
     assert!(mapper.inner.mappings().is_empty());
     pair.dev.on_bar_mapped(4, WINDOW * 2);
-    assert_eq!(read_mapping(&mapper.inner, WINDOW * 2 + PAGE), 0x79);
+    assert_eq!(read_mapping(&mapper.inner, at + WINDOW), 0x79);
     // PciBus::reset_all detaches the BAR before the worker releases its maps.
     pair.dev.on_bar_unmapped(4, WINDOW * 2);
     thread::scope(|s| {
@@ -443,25 +456,70 @@ fn smram_exclusions_refuse_hello_before_transferring_any_bytes() {
 }
 
 #[test]
-fn uvm_requests_are_disabled_by_default() {
-    let pair = Pair::new(Arc::new(FakeStage2Mapper::with_ipa_limit(1 << 48)));
-    pair.dev.on_bar_mapped(4, WINDOW);
-    let req = NvfwdUvmMapReq { offset: PAGE, len: PAGE, address: 16 << 30 };
-    let fd = create_guest_ram_fd((req.address + PAGE) as usize).unwrap();
-    pair.kick(|| {
-        assert_eq!(pair.map(PROXY_OP_UVM_MAP, &req.encode(), &[fd.as_fd()]), -libc::EOPNOTSUPP);
-        assert_eq!(pair.map(PROXY_OP_UVM_UNMAP, &req.encode(), &[]), -libc::EOPNOTSUPP);
-    });
-    pair.shutdown();
+fn the_window_is_where_no_program_of_the_guests_has_its_memory() {
+    let places: Vec<_> = (0..8)
+        .map(|_| {
+            let window = HostmemBacking::new_aperture(NVFWD_DEFAULT_WIN_SIZE).unwrap();
+            let start = window.ptr() as u64;
+            // A PC whose programs have fewer addresses than that puts it where there is room.
+            assert!(
+                cfg!(not(target_arch = "x86_64"))
+                    || start >= 1 << 44 && start + NVFWD_DEFAULT_WIN_SIZE <= 0x5000_0000_0000,
+                "{start:#x}"
+            );
+            start
+        })
+        .collect();
+    assert!(places.iter().any(|p| *p != places[0]), "nor can the guest know where");
 }
 
 #[test]
-fn uvm_split_limit_is_reclaimed_on_unmap() {
+fn memory_the_worker_never_said_the_card_is_done_with_stays_mapped() {
+    let taken = |address: u64| {
+        // SAFETY: NOREPLACE never maps over anything, and what it did map is unmapped at once.
+        unsafe {
+            let flags = libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE;
+            let p = libc::mmap(address as *mut _, PAGE as usize, libc::PROT_NONE, flags, -1, 0);
+            if p != libc::MAP_FAILED {
+                libc::munmap(p, PAGE as usize);
+            }
+            p == libc::MAP_FAILED
+        }
+    };
+    for (i, answered) in [false, true].into_iter().enumerate() {
+        let mapper = Arc::new(FakeStage2Mapper::with_ipa_limit(1 << 48));
+        let pair = Pair::with_config(mapper.clone(), |cfg| cfg.request_timeout = Duration::from_millis(200));
+        pair.dev.on_bar_mapped(4, WINDOW);
+        let address = (24 << 30) + ((i as u64) << 30);
+        let file = File::from(create_guest_ram_fd((address + PAGE) as usize).unwrap());
+        let req = NvfwdUvmMapReq { offset: UVM, len: PAGE, address };
+        pair.kick(|| assert_eq!(pair.map(PROXY_OP_UVM_MAP, &req.encode(), &[file.as_fd()]), 0));
+        assert!(taken(address));
+        pair.dev.on_bar_unmapped(4, WINDOW);
+        thread::scope(|s| {
+            let reset = s.spawn(|| pair.dev.reset());
+            pair.peer.recv().unwrap().expect(PROXY_OP_RESET).unwrap();
+            if answered {
+                assert_eq!(pair.map(PROXY_OP_UVM_UNMAP, &req.encode(), &[]), 0);
+                pair.peer.send(PROXY_OP_RESET_DONE, &[]).unwrap();
+            }
+            reset.join().unwrap();
+        });
+        assert_eq!(pair.dev.wait_quiet(Duration::ZERO).is_ok(), answered);
+        pair.dev.shutdown();
+        drop(pair);
+        assert!(mapper.mappings().is_empty(), "the guest has none of it either way");
+        assert_eq!(taken(address), !answered);
+    }
+}
+
+#[test]
+fn a_uvm_mapping_let_go_makes_room_for_another() {
     let mapper = Arc::new(FakeStage2Mapper::with_ipa_limit(1 << 48));
-    let mut bar = Bar::new(HostmemBacking::new_aperture(2 << 20).unwrap(), mapper.clone());
+    let mut bar = Bar::window(HostmemBacking::new_aperture(32 << 20).unwrap(), mapper.clone());
     bar.map(WINDOW).unwrap();
     let req = |i: usize| NvfwdUvmMapReq {
-        offset: (2 * i as u64 + 1) * PAGE,
+        offset: uvm_part_start(32 << 20) + 2 * i as u64 * PAGE,
         len: PAGE,
         address: (12 << 30) + i as u64 * PAGE,
     };
@@ -470,7 +528,7 @@ fn uvm_split_limit_is_reclaimed_on_unmap() {
     for i in 0..slots::MAX_UVM_MAPPINGS {
         bar.map_uvm(req(i), fd.try_clone().unwrap()).unwrap();
     }
-    assert_eq!(mapper.mappings().len(), 2 * slots::MAX_UVM_MAPPINGS + 1);
+    assert_eq!(mapper.mappings().len(), slots::MAX_UVM_MAPPINGS + 1);
     let err = bar.map_uvm(extra, fd.try_clone().unwrap()).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
     bar.unmap_uvm(req(0)).unwrap();
@@ -522,7 +580,7 @@ fn failed_overlay_revokes_stage2_and_preserves_a_concurrent_occupant_through_dro
     let bars = &pair.dev.transport.bars;
     bars.map_lock.lock().unwrap().backing.place_test_aperture(64 << 30);
     pair.dev.on_bar_mapped(4, WINDOW);
-    let offset = NVFWD_DEFAULT_WIN_SIZE / 2;
+    let offset = UVM / 2;
     let addr = mapping_address(&mapper, WINDOW + offset);
     let (start, unmapped) = std::sync::mpsc::sync_channel(0);
     let occupant = thread::spawn(move || {

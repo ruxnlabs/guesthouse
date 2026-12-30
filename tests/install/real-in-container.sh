@@ -60,7 +60,7 @@ check_app() {
 # -r also resolves every symbol, so a library that's here but too old shows too.
 check_libraries() {
     for program in guesthouse guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-partitions guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper guesthouse-fsd \
-        guesthouse-vmm guesthouse-bus-helper guesthouse-virgl-worker \
+        guesthouse-vmm guesthouse-bus-helper guesthouse-nvfwd-worker guesthouse-virgl-worker \
         guesthouse-agent-broker guesthouse-exec-agent \
         qemu/build/qemu-system-x86_64 qemu/build/nvfwd-sensord qemu/build/qemu-bridge-helper; do
         [ -e "$current/$program" ] || fail "$program isn't there"

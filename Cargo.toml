@@ -79,6 +79,7 @@ default-members = [
     "shared/mcp",
     "shared/nbd-server",
     "linux/messages",
+    "linux/nvfwd-worker",
     "shared/plugins",
     "guest/linux/exec-agent",
     "guest/linux/presenter",
