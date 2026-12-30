@@ -4,3 +4,6 @@
 mod clock;
 mod etw_parse;
 mod gpu_pids;
+mod minidump;
+mod pe_debug;
+mod symbols;
