@@ -22,7 +22,7 @@ use crate::os::{disable_sigpipe, verify_peer_euid};
 /// How long `swtpm` may take.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// For each answer while the VMM starts.
+    /// For the entire handshake, leaving the app time to read a startup failure.
     start: Duration,
     /// For one command. The longest makes an RSA key, in a second or so, or in many on a host with much else to do.
     /// A restart of the machine gets as long for all of it.
@@ -136,6 +136,11 @@ impl Line {
             }
         }
         Ok(())
+    }
+
+    fn word(&mut self, until: Instant) -> io::Result<u32> {
+        self.fill(4, until)?;
+        Ok(u32::from_be_bytes(self.take().try_into().unwrap()))
     }
 
     fn take(&mut self) -> Vec<u8> {
@@ -346,7 +351,12 @@ pub(super) struct AlignedCmsgBuf {
     pub(super) bytes: [u8; 64],
 }
 
-fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> io::Result<()> {
+fn send_ctrl_cmd_with_fd(
+    ctrl: &mut UnixStream,
+    cmd: u32,
+    fd_to_send: RawFd,
+    until: Instant,
+) -> io::Result<()> {
     let payload = cmd.to_be_bytes();
     let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
     let mut cmsg_buf = AlignedCmsgBuf { _align: [], bytes: [0u8; 64] };
@@ -380,6 +390,7 @@ fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> 
         );
 
         loop {
+            ctrl.set_write_timeout(Some(left(until)?))?;
             let n = libc::sendmsg(ctrl.as_raw_fd(), &raw const msg, 0);
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -399,6 +410,7 @@ fn send_ctrl_cmd_with_fd(ctrl: &mut UnixStream, cmd: u32, fd_to_send: RawFd) -> 
         ));
     }
     if sent < payload.len() {
+        ctrl.set_write_timeout(Some(left(until)?))?;
         ctrl.write_all(&payload[sent..])?;
     }
     Ok(())
@@ -408,10 +420,23 @@ fn ctrl_request(cmd: u32, payload: &[u8]) -> Vec<u8> {
     [&cmd.to_be_bytes(), payload].concat()
 }
 
-fn swtpm_ctrl_write(ctrl: &mut UnixStream, cmd: u32, req_payload: &[u8]) -> io::Result<()> {
-    ctrl.write_all(&ctrl_request(cmd, req_payload))
+#[cfg(target_os = "linux")]
+fn connect_until(path: &Path, until: Instant) -> io::Result<UnixStream> {
+    loop {
+        match crate::devices::connect::connect_once(path) {
+            Ok(socket) => {
+                socket.set_nonblocking(false)?;
+                return Ok(socket);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(left(until)?.min(Duration::from_millis(20)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
+#[cfg(test)]
 pub(super) fn swtpm_read_u32_be(stream: &mut UnixStream) -> io::Result<u32> {
     let mut b = [0u8; 4];
     stream.read_exact(&mut b)?;
@@ -449,22 +474,24 @@ impl SwtpmBackend {
         limits: Limits,
         requested_buffer_size: usize,
     ) -> io::Result<Self> {
-        let io_timeout = limits.start;
-        let mut ctrl = UnixStream::connect(ctrl_socket)?;
+        let until = Instant::now() + limits.start;
+        #[cfg(target_os = "linux")]
+        let ctrl = connect_until(ctrl_socket, until)?;
+        #[cfg(not(target_os = "linux"))]
+        let ctrl = UnixStream::connect(ctrl_socket)?;
         disable_sigpipe(ctrl.as_raw_fd());
         verify_peer_euid(ctrl.as_raw_fd())?;
-        ctrl.set_read_timeout(Some(io_timeout))?;
-        ctrl.set_write_timeout(Some(io_timeout))?;
+        let mut ctrl = Line::new(ctrl);
 
         // 1. CMD_GET_CAPABILITY -> 8-byte `ptm_cap_n` (`ptm_res` BE32 + `caps` BE32).
-        swtpm_ctrl_write(&mut ctrl, CMD_GET_CAPABILITY, &[])?;
-        let cap_res = swtpm_read_u32_be(&mut ctrl)?;
+        ctrl.send(&ctrl_request(CMD_GET_CAPABILITY, &[]), until)?;
+        let cap_res = ctrl.word(until)?;
         if cap_res != 0 {
             return Err(io::Error::other(format!(
                 "swtpm CMD_GET_CAPABILITY failed with ptm_res=0x{cap_res:08x}"
             )));
         }
-        let caps = swtpm_read_u32_be(&mut ctrl)?;
+        let caps = ctrl.word(until)?;
         if (caps & SWTPM_REQUIRED_CAPS) != SWTPM_REQUIRED_CAPS {
             return Err(io::Error::other(format!(
                 "swtpm missing required capabilities: got 0x{caps:08x}, need 0x{SWTPM_REQUIRED_CAPS:08x}"
@@ -477,8 +504,8 @@ impl SwtpmBackend {
         let (data_local, data_remote) = UnixStream::pair()?;
         disable_sigpipe(data_local.as_raw_fd());
         disable_sigpipe(data_remote.as_raw_fd());
-        send_ctrl_cmd_with_fd(&mut ctrl, CMD_SET_DATAFD, data_remote.as_raw_fd())?;
-        let datafd_res = swtpm_read_u32_be(&mut ctrl)?;
+        send_ctrl_cmd_with_fd(&mut ctrl.socket, CMD_SET_DATAFD, data_remote.as_raw_fd(), until)?;
+        let datafd_res = ctrl.word(until)?;
         drop(data_remote);
         if datafd_res != 0 {
             return Err(io::Error::other(format!(
@@ -489,28 +516,28 @@ impl SwtpmBackend {
         // 3. CMD_SET_BUFFERSIZE -> request the interface's exact capacity, read 16-byte response,
         // and strictly clamp the peer-negotiated size to `[TPM2_HEADER_SIZE, requested_buffer_size]`.
         let requested_u32 = u32::try_from(requested_buffer_size).unwrap_or(u32::MAX);
-        swtpm_ctrl_write(&mut ctrl, CMD_SET_BUFFERSIZE, &requested_u32.to_be_bytes())?;
-        let buf_res = swtpm_read_u32_be(&mut ctrl)?;
+        ctrl.send(&ctrl_request(CMD_SET_BUFFERSIZE, &requested_u32.to_be_bytes()), until)?;
+        let buf_res = ctrl.word(until)?;
         if buf_res != 0 {
             return Err(io::Error::other(format!(
                 "swtpm CMD_SET_BUFFERSIZE failed with ptm_res=0x{buf_res:08x}"
             )));
         }
-        let negotiated = swtpm_read_u32_be(&mut ctrl)?;
-        let _minsize = swtpm_read_u32_be(&mut ctrl)?;
-        let _maxsize = swtpm_read_u32_be(&mut ctrl)?;
+        let negotiated = ctrl.word(until)?;
+        let _minsize = ctrl.word(until)?;
+        let _maxsize = ctrl.word(until)?;
         let max_buffer_size = (negotiated as usize).clamp(TPM2_HEADER_SIZE, requested_buffer_size);
 
         // 4. CMD_INIT -> initialize emulator with `init_flags = 0`.
         let mut conn = SwtpmConn {
-            ctrl: Line::new(ctrl),
+            ctrl,
             data: Line::new(data_local),
             max_buffer_size,
             current_locality: None,
             needs_init: true,
             shutdown_ok: None,
         };
-        conn.restart(Instant::now() + io_timeout)?;
+        conn.restart(until)?;
         Ok(Self::over(conn, limits))
     }
 

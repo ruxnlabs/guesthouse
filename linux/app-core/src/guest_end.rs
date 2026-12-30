@@ -39,7 +39,12 @@ pub struct GuestEnd {
     pub monitor: PathBuf,
     /// Where processes and sockets are read from: `/proc`, or a test's stand-in.
     processes: PathBuf,
+    log_file: PathBuf,
     machine: Machine,
+    /// How `TcpAgent` speaks to the agent on this end; other ports leave this unused.
+    agent_mode: crate::agent_link::AgentMode,
+    /// Whether `hv-agent.sock` may be tried before TCP: only for a marked machine on `SealedOnly`.
+    try_hvsock: bool,
 }
 
 fn refused(why: &str) -> io::Error {
@@ -53,13 +58,55 @@ impl GuestEnd {
             guest_port,
             monitor: context.run_folder(slot).join(MAIN_SOCKET),
             processes: context.processes.clone(),
+            log_file: context.paths.log_file(),
             machine: machine.clone(),
+            agent_mode: crate::agent_link::AgentMode::Legacy,
+            try_hvsock: false,
         }
     }
 
     /// The machine's agent.
     pub fn agent(context: &Context, machine: &Machine, slot: Option<Slot>) -> Self {
-        Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT)
+        let mut end = Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT);
+        let mode = crate::agent_link::mode_for(context, machine);
+        end.agent_mode = mode;
+        end.try_hvsock = mode == crate::agent_link::AgentMode::SealedOnly;
+        end
+    }
+
+    /// The machine's agent, strictly on `gh-agent-2` over TCP with no fallback.
+    pub(crate) fn agent_sealed(context: &Context, machine: &Machine, slot: Option<Slot>) -> Self {
+        let mut end = Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT);
+        end.agent_mode = crate::agent_link::AgentMode::SealedOnly;
+        end
+    }
+
+    pub(crate) fn agent_mode(&self) -> crate::agent_link::AgentMode {
+        self.agent_mode
+    }
+
+    pub(crate) fn try_hvsock(&self) -> bool {
+        self.try_hvsock
+    }
+
+    pub(crate) fn machine_id(&self) -> &str {
+        &self.machine.id
+    }
+
+    pub(crate) fn write_log(&self, text: &str) {
+        let _ = crate::log::write_log_to(&self.log_file, text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_agent_mode(mut self, mode: crate::agent_link::AgentMode) -> Self {
+        self.agent_mode = mode;
+        self.try_hvsock = mode == crate::agent_link::AgentMode::SealedOnly;
+        self
+    }
+
+    /// The pid of the slot's QEMU or native VMM running this machine's disk.
+    pub(crate) fn vm_pid(&self) -> io::Result<u32> {
+        self.ask_qemu(&Command::bare("query-chardev")).map(|(pid, _)| pid)
     }
 
     /// A connection to the port, once the socket that took it is known to be the machine's QEMU's.
@@ -85,7 +132,7 @@ impl GuestEnd {
         };
         let started_with = fs::read(self.processes.join(format!("{}/cmdline", answered.0)))?;
         let words: Vec<&[u8]> = started_with.split(|byte| *byte == 0).collect();
-        if crate::processes::words_run_machine(&words, &self.machine) {
+        if crate::processes::words_run_machine_in_folder(&words, self.run_folder(), &self.machine) {
             Ok(answered)
         } else {
             Err(refused("the slot's QEMU runs another machine"))
@@ -105,6 +152,22 @@ impl GuestEnd {
     /// QEMU has no such forward.
     pub(crate) fn forwarded_from(&self) -> io::Result<Option<u16>> {
         self.forward().map(|(_, port)| port)
+    }
+
+    /// The loopback port the machine's QEMU (or verified `net-helper`) forwards to the guest's
+    /// port, verified to be actively listened on in `/proc/net/tcp` exclusively by that process, or
+    /// `None` when the machine has no such forward.
+    pub(crate) fn verified_forwarded_from(&self) -> io::Result<Option<u16>> {
+        let (monitor_pid, port) = match self.forward()? {
+            (pid, Some(port)) => (pid, port),
+            (_, None) => return Ok(None),
+        };
+        let table = fs::read_to_string(self.processes.join("net/tcp"))?;
+        let listeners = listeners_on(&table, port);
+        if listeners.is_empty() || !listeners.iter().all(|end| self.holds(monitor_pid, port, *end)) {
+            return Err(refused("the port is not the machine's QEMU's"));
+        }
+        Ok(Some(port))
     }
 
     /// The slot's folder, where QEMU's monitor is, and the sockets and logs of this run beside it.
@@ -252,6 +315,9 @@ struct FarEnd {
     inode: u64,
 }
 
+/// `TCP_LISTEN` state in `/proc/net/tcp`.
+const TCP_LISTEN_STATE: &str = "0A";
+
 /// The socket at the other end of a loopback connection from `local` to `port`, as the kernel's table of
 /// TCP sockets has it.
 fn far_end(table: &str, port: u16, local: u16) -> Option<FarEnd> {
@@ -265,6 +331,29 @@ fn far_end(table: &str, port: u16, local: u16) -> Option<FarEnd> {
         }
         Some(FarEnd { uid: fields.get(7)?.parse().ok()?, inode: fields.get(9)?.parse().ok()? })
     })
+}
+
+/// Every listening socket on `127.0.0.1:<port>` (with a non-zero inode) in the kernel's table of
+/// TCP sockets.
+fn listeners_on(table: &str, port: u16) -> Vec<FarEnd> {
+    let loopback = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let here = format!("{loopback:08X}:{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let listening = fields.get(1) == Some(&here.as_str())
+                && fields.get(2) == Some(&"00000000:0000")
+                && fields.get(3) == Some(&TCP_LISTEN_STATE);
+            if !listening {
+                return None;
+            }
+            let uid = fields.get(7)?.parse().ok()?;
+            let inode = fields.get(9)?.parse().ok()?;
+            (inode != 0).then_some(FarEnd { uid, inode })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -345,6 +434,60 @@ mod tests {
             assert_eq!(far_end(table, 18765, 0xA002), Some(FarEnd { uid: 1000, inode: 4242 }));
             assert_eq!(far_end(table, 18765, 0xA003), None);
         }
+    }
+
+    #[test]
+    fn listeners_on_reads_only_loopback_listen_sockets_with_inode() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 0100007F:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 0 1 0000\n\
+            1: 0100007F:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000\n\
+            2: 0100007F:494D 0100007F:A002 01 00000000:00000000 00:00000000 00000000  1000        0 5555 1 0000\n\
+            3: 00000000:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 6666 1 0000\n";
+        if cfg!(target_endian = "little") {
+            assert_eq!(listeners_on(table, 18765), vec![FarEnd { uid: 1000, inode: 4242 }]);
+            assert!(listeners_on(table, 18766).is_empty());
+        }
+    }
+
+    #[test]
+    fn verified_forwarded_from_checks_listener_owner_without_connecting() {
+        use crate::testing::UnheardPort;
+
+        // 1. QEMU (this process) owns the listening socket: verified with zero TCP connections.
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let vm = machine(&context, "vm");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _qemu = act_as_qemu(&context, &vm, None, &[(AGENT, port)]);
+        assert_eq!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().unwrap(), Some(port));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock,
+            "verification must not connect to the forwarded port"
+        );
+
+        // 2. A guest port with no forward returns Ok(None).
+        assert_eq!(GuestEnd::new(&context, &vm, None, AGENT + 1).verified_forwarded_from().unwrap(), None);
+
+        // 3. Another process listens on the reported port: refused.
+        let scratch_other = Scratch::new();
+        let context_other = scratch_context(&scratch_other);
+        let vm_other = machine(&context_other, "vm");
+        let (mut other, other_port) = other_listener();
+        let _qemu_other = act_as_qemu(&context_other, &vm_other, None, &[(AGENT, other_port)]);
+        assert!(GuestEnd::agent(&context_other, &vm_other, None).verified_forwarded_from().is_err());
+        let _ = other.kill();
+        let _ = other.wait();
+
+        // 4. Nobody listens on the reported port: refused.
+        let scratch_unheard = Scratch::new();
+        let context_unheard = scratch_context(&scratch_unheard);
+        let vm_unheard = machine(&context_unheard, "vm");
+        let unheard = UnheardPort::take();
+        let _qemu_unheard = act_as_qemu(&context_unheard, &vm_unheard, None, &[(AGENT, unheard.port)]);
+        assert!(GuestEnd::agent(&context_unheard, &vm_unheard, None).verified_forwarded_from().is_err());
     }
 
     #[test]
@@ -621,6 +764,7 @@ mod tests {
         write_fwds(port, helper_pid, started);
         fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper_pid} {started}\n")).unwrap();
 
+        assert_eq!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().unwrap(), Some(port));
         let mut stream = GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).unwrap();
         stream.write_all(b"native-ok").unwrap();
         drop(stream);
@@ -633,6 +777,7 @@ mod tests {
         let started2 = setup_helper_proc(helper2_pid, &run.join(NET_HELPER_SOCKET));
         write_fwds(port2, helper2_pid, started2);
         fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper2_pid} {}\n", started2 + 1)).unwrap();
+        assert!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().is_err());
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said2 = String::from_utf8(helper2.wait_with_output().unwrap().stdout).unwrap();
         assert!(said2.contains("heard 0\n"), "mismatched start_time must send nothing: {said2}");
@@ -643,6 +788,7 @@ mod tests {
         let started3 = setup_helper_proc(helper3_pid, &scratch.path("other-slot/bus-net.sock"));
         write_fwds(port3, helper3_pid, started3);
         fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper3_pid} {started3}\n")).unwrap();
+        assert!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().is_err());
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said3 = String::from_utf8(helper3.wait_with_output().unwrap().stdout).unwrap();
         assert!(said3.contains("heard 0\n"), "wrong socket path must send nothing: {said3}");
@@ -654,6 +800,7 @@ mod tests {
         write_fwds(port4, helper4_pid, started4);
         let _ = fs::remove_file(notes.join(BUS_NET_PID_FILE));
         fs::write(run.join(BUS_NET_PID_FILE), format!("{helper4_pid} {started4}\n")).unwrap();
+        assert!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().is_err());
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said4 = String::from_utf8(helper4.wait_with_output().unwrap().stdout).unwrap();
         assert!(said4.contains("heard 0\n"), "run-folder pid note must never be trusted: {said4}");
@@ -668,6 +815,8 @@ mod tests {
             let started = setup_helper(pid, &run.join(NET_HELPER_SOCKET), &word);
             write_fwds(port, pid, started);
             fs::write(notes.join(BUS_NET_PID_FILE), format!("{pid} {started}\n")).unwrap();
+            let verified = GuestEnd::agent(&context, &vm, None).verified_forwarded_from();
+            assert_eq!(verified.is_ok(), reached, "verified {word}: {verified:?}");
             let connected = GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2));
             assert_eq!(connected.is_ok(), reached, "{word}: {connected:?}");
             if let Ok(mut stream) = connected {
@@ -676,6 +825,163 @@ mod tests {
             let said = String::from_utf8(helper.wait_with_output().unwrap().stdout).unwrap();
             assert!(said.contains(if reached { "heard 9\n" } else { "heard 0\n" }), "{word}: {said}");
         }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&vmm_sock);
+        let _ = vmm_server.join();
+    }
+
+    #[test]
+    fn native_qcow2_nbd_vmm_is_recognized_only_by_its_own_slots_machine_note() {
+        use crate::disk_image::format::DiskFormat;
+        use crate::native_vmm::{NATIVE_FORWARDS_FILE, NativeForward, NativeForwardsNote};
+        use crate::network::Protocol;
+        use crate::qcow2::FIRST_FD;
+        use crate::vm_host::MACHINE_NOTE;
+        use crate::vmm_backend::VmmBackend;
+        use crate::vmm_control::VMM_CONTROL_SOCKET;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        context.make_run_folder(None).unwrap();
+        let vm = Machine {
+            vmm_backend: VmmBackend::Native,
+            disk_format: Some(DiskFormat::Qcow2),
+            ..Machine::new("qcow-vm", "Qcow VM", "/disks/qcow.qcow2", "/v")
+        };
+        vm.save(&context).unwrap();
+
+        let run = context.run_folder(None);
+        let notes = context.notes_folder(None);
+        let vmm_sock = run.join(VMM_CONTROL_SOCKET);
+        let listener = UnixListener::bind(&vmm_sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let vmm_server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let _ = writer.write_all(
+                        b"{\"ok\":true,\"running\":true,\"paused\":false,\"online_vcpus\":2,\"total_vcpus\":2}\n",
+                    );
+                }
+            }
+        });
+
+        let _ = symlink("/proc/net", context.processes.join("net"));
+        let vmm_pid = std::process::id();
+        let vmm_proc = context.processes.join(vmm_pid.to_string());
+        fs::create_dir_all(vmm_proc.join("fd")).unwrap();
+        let write_vmm_cmdline = |run_arg: &Path, disk_flag: &str, disk_arg: &str| {
+            fs::write(
+                vmm_proc.join("cmdline"),
+                format!(
+                    "/usr/libexec/guesthouse/guesthouse-vmm\0--run-dir\0{}\0{disk_flag}\0{disk_arg}\0",
+                    run_arg.display()
+                ),
+            )
+            .unwrap();
+        };
+        let nbd_spec = format!(r#"{{"controller":"virtio","fd":{FIRST_FD},"kind":"nbd-image"}}"#);
+        write_vmm_cmdline(&run, "--disk-spec", &nbd_spec);
+
+        let setup_helper = |helper_pid: u32, port: u16| {
+            let real_stat = fs::read_to_string(format!("/proc/{helper_pid}/stat")).unwrap();
+            let started = guesthouse_jail::launch::start_time(&real_stat).unwrap();
+            let dir = context.processes.join(helper_pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("stat"), &real_stat).unwrap();
+            fs::write(
+                dir.join("cmdline"),
+                format!(
+                    "/usr/libexec/guesthouse/guesthouse-bus-helper\0net-helper\0--detached\0--socket\0{}\0",
+                    run.join(NET_HELPER_SOCKET).display()
+                ),
+            )
+            .unwrap();
+            let _ = fs::remove_file(dir.join("fd"));
+            let _ = symlink(format!("/proc/{helper_pid}/fd"), dir.join("fd"));
+            let note = NativeForwardsNote {
+                net_helper_pid: Some(helper_pid),
+                net_helper_start_time: Some(started),
+                forwards: vec![NativeForward { protocol: Protocol::Tcp, host_port: port, guest_port: AGENT }],
+            };
+            fs::write(run.join(NATIVE_FORWARDS_FILE), serde_json::to_vec(&note).unwrap()).unwrap();
+            fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper_pid} {started}\n")).unwrap();
+        };
+
+        // 1. Happy path: native qcow2 VMM has no disk path in cmdline, identified by app-owned note.
+        let (helper, port) = other_listener();
+        setup_helper(helper.id(), port);
+        fs::write(notes.join(MACHINE_NOTE), &vm.id).unwrap();
+        let end = GuestEnd::agent(&context, &vm, None);
+        assert_eq!(end.vm_pid().unwrap(), vmm_pid);
+        let mut stream = end.connect(Duration::from_secs(2)).unwrap();
+        stream.write_all(b"qcow2-ok!").unwrap();
+        drop(stream);
+        let said = String::from_utf8(helper.wait_with_output().unwrap().stdout).unwrap();
+        assert!(said.contains("heard 9\n"), "qcow2 VMM should connect cleanly: {said}");
+
+        // A machine of the same name whose own disk is raw is not this one.
+        let raw =
+            Machine { disk_format: Some(DiskFormat::Raw), disk: "/disks/qcow.raw".into(), ..vm.clone() };
+        assert!(GuestEnd::agent(&context, &raw, None).vm_pid().is_err());
+
+        // 2. Another machine running in the same slot must be refused before any TCP connection is made.
+        let other_port_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        other_port_listener.set_nonblocking(true).unwrap();
+        let other_port = other_port_listener.local_addr().unwrap().port();
+        let note = NativeForwardsNote {
+            net_helper_pid: Some(vmm_pid),
+            net_helper_start_time: None,
+            forwards: vec![NativeForward {
+                protocol: Protocol::Tcp,
+                host_port: other_port,
+                guest_port: AGENT,
+            }],
+        };
+        fs::write(run.join(NATIVE_FORWARDS_FILE), serde_json::to_vec(&note).unwrap()).unwrap();
+        fs::write(notes.join(MACHINE_NOTE), "other-vm").unwrap();
+        assert!(end.vm_pid().is_err());
+        assert!(end.connect(Duration::from_secs(2)).is_err());
+        assert!(other_port_listener.accept().is_err(), "no connection should be made to another machine");
+
+        // 3. A note planted inside the writable run folder is never trusted.
+        let _ = fs::remove_file(notes.join(MACHINE_NOTE));
+        fs::write(run.join(MACHINE_NOTE), &vm.id).unwrap();
+        assert!(end.vm_pid().is_err());
+        let _ = fs::remove_file(run.join(MACHINE_NOTE));
+
+        // 4. A symlinked note in the notes folder is refused (O_NOFOLLOW).
+        let target = scratch.write("outside-note", &vm.id);
+        symlink(&target, notes.join(MACHINE_NOTE)).unwrap();
+        assert!(end.vm_pid().is_err());
+        let _ = fs::remove_file(notes.join(MACHINE_NOTE));
+
+        // 5. VMM cmdline naming a different slot's run folder is refused even if this slot's note matches.
+        fs::write(notes.join(MACHINE_NOTE), &vm.id).unwrap();
+        let other_run = scratch.path("other-run");
+        write_vmm_cmdline(&other_run, "--disk-spec", &nbd_spec);
+        assert!(end.vm_pid().is_err());
+
+        // 6. Non-nbd-image VMM for another disk is refused even if the slot's note still names `vm`.
+        write_vmm_cmdline(&run, "--disk", "/disks/other.raw");
+        assert!(end.vm_pid().is_err());
+
+        // 7. Extra-disk NBD fd (not FIRST_FD) does not authorize the main disk.
+        let extra_spec = format!(r#"{{"controller":"virtio","fd":{},"kind":"nbd-image"}}"#, FIRST_FD + 1);
+        write_vmm_cmdline(&run, "--disk-spec", &extra_spec);
+        assert!(end.vm_pid().is_err());
 
         stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&vmm_sock);

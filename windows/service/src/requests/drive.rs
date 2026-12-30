@@ -39,7 +39,10 @@ impl<W: Work> Service<W> {
             | Request::Revert { .. }
             | Request::DeleteSnapshot { .. }
             | Request::Move { .. }
-            | Request::Duplicate { .. } => Some(Answer::Refused {
+            | Request::Duplicate { .. }
+            | Request::MoveToNative { .. }
+            | Request::MoveBackToHyperV { .. }
+            | Request::KeepOnNative { .. } => Some(Answer::Refused {
                 reason: format!(
                     "{name} starts from this PC's own partitions and has no disk of its own, so it has no \
                      snapshots, nothing to grow and nothing to move or copy."

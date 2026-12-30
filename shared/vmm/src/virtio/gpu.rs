@@ -502,6 +502,11 @@ impl VirtioDevice for VirtioGpuDevice {
             return;
         }
         self.stop(&mut handle);
+        // Shutdown may have interrupted an in-flight read while stop() waited for
+        // the dispatcher; bail out so shutdown() can send VIRGL_OP_SHUTDOWN cleanly.
+        if self.dispatch.closing.load(Ordering::Acquire) {
+            return;
+        }
         let reset = self
             .dispatch
             .worker

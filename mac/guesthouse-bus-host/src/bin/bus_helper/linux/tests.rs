@@ -22,8 +22,27 @@ fn parses_net_flags_and_rejects_invalid_tap_fds() {
     assert!(parse_guestfwd("10.0.2.100:0:/tmp/webdav.sock").is_err());
 
     for bad in [-1, 0, 1, 2, 999_999] {
-        assert!(validate_and_adopt_fd("--tap-fd", bad).is_err(), "fd {bad} must be rejected");
+        assert!(validate_and_adopt_tap_fd(bad).is_err(), "fd {bad} must be rejected");
+        assert!(validate_and_adopt_cut_fd(bad).is_err(), "cut fd {bad} must be rejected");
     }
+
+    let own = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).to_owned()).collect() };
+    let with_cut = parse_net_helper_args(&own(&[
+        "--socket",
+        "/run/net.sock",
+        "--only-through",
+        "wg0",
+        "--dns",
+        "10.64.0.1",
+        "--cut-fd",
+        "14",
+    ]))
+    .unwrap();
+    assert_eq!(with_cut.cut_fd_num, Some(14));
+    assert!(
+        parse_net_helper_args(&own(&["--socket", "/run/net.sock", "--cut-fd", "14"])).is_err(),
+        "--cut-fd without --only-through must be refused"
+    );
 }
 
 #[test]
@@ -36,6 +55,7 @@ fn the_guests_reach_is_read_and_contradictions_are_refused() {
     assert_eq!(parse(""), Ok(ReachArgs::Anywhere));
     assert_eq!(parse("--restrict 0"), Ok(ReachArgs::Anywhere));
     assert_eq!(parse("--share-channel 10.0.2.4:80:3"), Ok(ReachArgs::Anywhere));
+    assert_eq!(parse("--share-channel 10.0.2.4:80:3 --restrict 1"), Ok(ReachArgs::HostOnly));
     assert_eq!(parse("--restrict 1 --hostfwd tcp:1:2"), Ok(ReachArgs::HostOnly));
     let held =
         |ipv6| ReachArgs::OnlyThrough { interface: "wg0".into(), ipv6, dns: IpAddr::from([10, 64, 0, 1]) };
@@ -43,7 +63,6 @@ fn the_guests_reach_is_read_and_contradictions_are_refused() {
     assert_eq!(parse("--only-through wg0 --dns 10.64.0.1 --ipv6 1"), Ok(held(true)));
 
     for refused in [
-        "--share-channel 10.0.2.4:80:3 --restrict 1",
         "--share-channel 10.0.2.4:80:3 --tap-fd 3",
         "--share-channel 10.0.2.4:80:3 --bridge br0",
         "--share-channel 10.0.2.4:80:3 --guestfwd 10.0.2.4:80:/run/share.sock",
@@ -89,29 +108,6 @@ fn validate_guestfwd_socket_requires_existing_non_symlink_socket() {
     let link = dir.join("link.sock");
     std::os::unix::fs::symlink(&sock, &link).unwrap();
     assert!(validate_guestfwd_socket(&link).is_err());
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn usb_helper_landlock_plan_grants_only_usb_bus_when_present() {
-    use guesthouse_jail::{Grant, Network};
-
-    let dir = std::env::temp_dir().join(format!("gh-usb-plan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let missing = build_usb_helper_landlock_plan(&dir.join("no-usb-bus"));
-    assert!(missing.paths.is_empty());
-    assert_eq!(missing.network, Network::none());
-
-    let usb_root = dir.join("usb");
-    std::fs::create_dir_all(&usb_root).unwrap();
-    let real_usb = std::fs::canonicalize(&usb_root).unwrap();
-    let present = build_usb_helper_landlock_plan(&usb_root);
-    assert_eq!(present.network, Network::none());
-    assert_eq!(present.paths, [(Grant::Device, real_usb)]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -200,7 +196,7 @@ fn detached_and_no_pdeathsig_flags_parse_across_all_linux_helpers() {
             .require_sandbox
     );
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         for abi in [0, 4, 6, 8] {
             assert!(check_guestfwd_landlock_abi(abi).is_err(), "ABI {abi} must fail for --guestfwd");
@@ -208,6 +204,37 @@ fn detached_and_no_pdeathsig_flags_parse_across_all_linux_helpers() {
         for abi in [9, 10, 11] {
             assert!(check_guestfwd_landlock_abi(abi).is_ok(), "ABI {abi} must pass for --guestfwd");
         }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn enabled_linux_helper_filters_compile_on_supported_arches() {
+    use guesthouse_jail::{filters, seccomp};
+
+    for (name, filter) in [
+        ("fs-supervisor(ro)", filters::bus_fs_supervisor(false)),
+        ("fs-supervisor(rw)", filters::bus_fs_supervisor(true)),
+        ("audio-helper", filters::bus_audio_helper()),
+        ("usb-helper", filters::bus_usb_helper()),
+        ("net-helper(nat)", filters::bus_net_helper()),
+        ("net-helper(guestfwd)", filters::bus_net_helper_with_guestfwd()),
+        ("net-helper(bridged)", filters::bus_net_helper_bridged()),
+        ("net-helper(only-through-v4)", filters::bus_net_helper_only_through(false, false)),
+        ("net-helper(only-through-v6-gf)", filters::bus_net_helper_only_through(true, true)),
+    ] {
+        seccomp::ready(&filter).unwrap_or_else(|e| panic!("{name} filter failed to compile: {e}"));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_unverified_external_helpers_stay_x86_only() {
+    assert!(!should_jail_x86_only("swtpm-jail", false, 4));
+    assert!(!should_jail_x86_only("sound-helper", false, 4));
+    if jail_wanted() {
+        assert!(should_jail_x86_only("swtpm-jail", true, 4));
+        assert!(should_jail_x86_only("sound-helper", true, 4));
     }
 }
 

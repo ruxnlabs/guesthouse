@@ -22,6 +22,10 @@ const CUT_SHORT: &str = "The steps were cut short before they ended.";
 /// The most of what a guest said that goes into a line a person reads.
 const WHY_LONGEST: usize = 300;
 
+/// How many minutes a step may do nothing before it is taken as stuck and ended in the guest. A recipe
+/// can say another number with `step_minutes`.
+const STEP_MINUTES: u32 = 60;
+
 /// Why the steps stopped: the step's words, and what the guest said of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Stopped {
@@ -61,6 +65,26 @@ pub(super) fn numbered_steps(chosen: &Chosen) -> Vec<(usize, &'static str, &str)
 
 pub(super) fn encoded(text: &str) -> String {
     base64_encode(text.as_bytes())
+}
+
+/// How many seconds apart a guest says that a step is doing something. There are several in the time a
+/// step may be silent, so that one that comes late never makes a busy step look stuck.
+pub(super) fn heartbeat_seconds(step_minutes: u64) -> u64 {
+    (step_minutes * 60 / 4).clamp(5, 60)
+}
+
+/// Ends a step that did nothing for `minutes` and says what became of it. `stop` ends it in the guest and
+/// says whether the guest confirmed that. It gets a second try.
+pub(super) fn stuck(minutes: u64, mut stop: impl FnMut() -> bool) -> String {
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    if stop() || stop() {
+        format!("It made no progress for {minutes} {unit} and was stopped.")
+    } else {
+        format!(
+            "It made no progress for {minutes} {unit}, and the guest did not confirm that it was stopped. \
+             It may still be running. Look in the guest, or restart it, before you go on."
+        )
+    }
 }
 
 /// Runs the steps of the machine's recipe, and keeps how it went.

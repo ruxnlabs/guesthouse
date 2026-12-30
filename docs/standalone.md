@@ -63,6 +63,8 @@ The environment of the daemon, besides the two files:
 | `GUESTHOUSE_STORE` | The data store, if it isn't the default. |
 | `GUESTHOUSE_AMD_CARD` | The PCI address of the AMD card, for a machine on AMD. |
 | `GUESTHOUSE_NVIDIA_CARD` | The PCI address of the NVIDIA card, for a machine given one other than setup's. Unset is setup's card. |
+| `GUESTHOUSE_LENS_EVENTS` | `1` writes what happens on the GPU to `lens-events.jsonl` in the run folder. Off by default, and not printed. |
+| `GUESTHOUSE_VM_NAME` | The machine's name in those lines. The app gives it, and the printed script doesn't. Unset is the run folder's name, such as `run-1`. |
 
 ## What has run
 
@@ -188,6 +190,7 @@ What's missing from it, and what I'm unsure of:
 
 - `mmio-base` and `iomem-base` are where the window sits in the guest's address space: `0x10000000000` on a CPU that addresses more than 40 bits, and lower on one that addresses 40 or fewer, such as 39 bits, where it is `0x4000000000`. The daemon works it out the same way, so copy the number `guesthouse-vm command` prints for your PC.
 - It has no VGA, no TPM, no network and no USB. Take them from the printed list, in order. Windows was installed with them.
+- Check `guesthouse-vm backend NAME` for the disk format. The example uses a qcow2 disk. For raw, set `type="raw"` and use the exact source path from `guesthouse-vm command NAME`. Keep the explicit type even when the file has a familiar extension. The guest controls the first sectors of a raw file.
 - The disk above is for a machine still on SATA. A machine on NVMe or virtio needs its disk as QEMU's `nvme` or `virtio-blk-pci` device, as the printed words have it. I'd put those words, its `-blockdev` and `-device`, in the `qemu:commandline` block rather than make it a libvirt disk.
 - Leave the disk's `cache` at libvirt's default, which passes the guest's flushes on, as the app does. `cache="unsafe"` drops them.
 - libvirt makes a RAM object of its own for the machine, and I don't know if `-machine memory-backend=ram0` reliably wins over it. If it doesn't, the guest's RAM isn't the file, and the GPU won't work.

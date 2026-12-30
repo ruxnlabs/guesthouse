@@ -15,10 +15,33 @@ pub const OWN: u32 = 0x8000_0000;
 /// read, as a copy's destination needs no more (`MTLTextureUsageShaderRead | RenderTarget`).
 pub const SLOT_USAGE: u64 = 0x1 | 0x4;
 
+/// `MTLCommandBufferError` codes from `<Metal/MTLCommandBuffer.h>`.
+#[allow(dead_code)]
+pub const MTL_ERR_TIMEOUT: i32 = 2;
+#[allow(dead_code)]
+pub const MTL_ERR_PAGE_FAULT: i32 = 3;
+#[allow(dead_code)]
+pub const MTL_ERR_BLACKLISTED: i32 = 4;
+#[allow(dead_code)]
+pub const MTL_ERR_NOT_PERMITTED: i32 = 7;
+#[allow(dead_code)]
+pub const MTL_ERR_OUT_OF_MEMORY: i32 = 8;
+#[allow(dead_code)]
+pub const MTL_ERR_INVALID_RESOURCE: i32 = 9;
+#[allow(dead_code)]
+pub const MTL_ERR_MEMORYLESS: i32 = 10;
+#[allow(dead_code)]
+pub const MTL_ERR_DEVICE_REMOVED: i32 = 11;
+
 unsafe extern "C" {
     fn pvg_own_queue_new() -> *mut c_void;
     fn pvg_own_queue_device(queue: *mut c_void) -> *mut c_void;
     fn pvg_own_release(object: *mut c_void);
+    fn pvg_metal_memory_stats(
+        device: *mut c_void,
+        current_allocated_out: *mut u64,
+        recommended_max_out: *mut u64,
+    ) -> bool;
     fn pvg_own_show_texture(
         queue: *mut c_void,
         from: *mut c_void,
@@ -29,7 +52,7 @@ unsafe extern "C" {
         signal_value: u64,
         ready: Option<extern "C" fn(*mut c_void)>,
         ready_context: *mut c_void,
-        done: extern "C" fn(*mut c_void, bool, u64),
+        done: extern "C" fn(*mut c_void, bool, u64, i32),
         done_context: *mut c_void,
     ) -> i32;
     fn pvg_own_show_direct(
@@ -40,14 +63,36 @@ unsafe extern "C" {
         signal_value: u64,
         ready: Option<extern "C" fn(*mut c_void)>,
         ready_context: *mut c_void,
-        done: extern "C" fn(*mut c_void, bool, u64),
+        done: extern "C" fn(*mut c_void, bool, u64, i32),
         done_context: *mut c_void,
     ) -> i32;
 }
 
-/// Run right before a copy is committed, and when the GPU is done with it (completed, gpu_ns).
+/// Memory statistics read from the default Metal device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalMemoryStats {
+    pub current_allocated_bytes: u64,
+    pub recommended_max_working_set_bytes: u64,
+}
+
+/// Reads current allocated size and advisory recommended max working set size from the default
+/// Metal device.
+pub fn metal_memory_stats() -> Option<MetalMemoryStats> {
+    let (mut current_allocated, mut recommended_max) = (0u64, 0u64);
+    // SAFETY: null selects the default Metal device; both out-pointers are valid writable u64s.
+    let ok = unsafe {
+        pvg_metal_memory_stats(std::ptr::null_mut(), &raw mut current_allocated, &raw mut recommended_max)
+    };
+    ok.then_some(MetalMemoryStats {
+        current_allocated_bytes: current_allocated,
+        recommended_max_working_set_bytes: recommended_max,
+    })
+}
+
+/// Run right before a copy is committed, and when the GPU is done with it
+/// `(completed, gpu_ns, error_code)`.
 pub type Ready = Box<dyn FnOnce() + Send>;
-pub type Done = Box<dyn FnOnce(bool, u64) + Send>;
+pub type Done = Box<dyn FnOnce(bool, u64, i32) + Send>;
 
 extern "C" fn ready(context: *mut c_void) {
     // SAFETY: the context is the box `Queue::show` leaked for this one call.
@@ -55,10 +100,10 @@ extern "C" fn ready(context: *mut c_void) {
     ready();
 }
 
-extern "C" fn done(context: *mut c_void, completed: bool, gpu_ns: u64) {
+extern "C" fn done(context: *mut c_void, completed: bool, gpu_ns: u64, error_code: i32) {
     // SAFETY: as in `ready`.
     let done = unsafe { Box::from_raw(context.cast::<Done>()) };
-    done(completed, gpu_ns);
+    done(completed, gpu_ns, error_code);
 }
 
 /// A texture of the library's over a surface it keeps, held once. It holds the surface's pages:

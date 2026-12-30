@@ -1,0 +1,198 @@
+diff --git a/src/airconv/dxil_rt.cpp b/src/airconv/dxil_rt.cpp
+index 0f1911e..f3d66dd 100644
+--- a/src/airconv/dxil_rt.cpp
++++ b/src/airconv/dxil_rt.cpp
+@@ -194,6 +194,31 @@ extern "C" bool pvg_dxr_library_exports(const void *Data, uint32_t Size, void *C
+   return !P.shaders.empty();
+ }
+ 
++// What each shader of a library is and may run, for a kernel that holds only
++// what its ray generation shader can reach.
++extern "C" bool pvg_dxr_library_facts(const void *Data, uint32_t Size, void *Context,
++                                      bool (*Visit)(void *, const pvg_dxr_facts *)) {
++  if (!Data || !Size || !Visit)
++    return false;
++  LLVMContext C;
++  auto Lib = library(StringRef(static_cast<const char *>(Data), Size), C);
++  if (!Lib) {
++    consumeError(Lib.takeError());
++    return false;
++  }
++  Pipeline P;
++  if (auto Err = exports(P, **Lib, {}, 0)) {
++    consumeError(std::move(Err));
++    return false;
++  }
++  for (auto &E : P.shaders) {
++    pvg_dxr_facts Facts{E.key, E.stage, shaderRuns(*(*Lib)->getFunction(E.function))};
++    if (!Visit(Context, &Facts))
++      return false;
++  }
++  return !P.shaders.empty();
++}
++
+ static Expected<ParsedModule> compile(StringRef Bytes) {
+   Pipeline P;
+   auto read = [&](void *Out, size_t Size) {
+diff --git a/src/airconv/dxil_rt.hpp b/src/airconv/dxil_rt.hpp
+index fbb6583..5bd29f0 100644
+--- a/src/airconv/dxil_rt.hpp
++++ b/src/airconv/dxil_rt.hpp
+@@ -22,4 +22,8 @@ struct Pipeline {
+ };
+ 
+ Error lower(Pipeline &P, Module &M);
++// The kinds of shaders a TraceRay may run, PVG_DXR_KIND of each. Flags known
++// only at run time may be anything.
++unsigned traceRuns(CallInst *Trace);
++unsigned shaderRuns(Function &F);
+ } // namespace dxmt::dxil::rt
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 331e574..51c56ff 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -5,9 +5,11 @@
+ #include "dxil_rt.hpp"
+ #include "nt/dxil_converter_base.hpp"
+ #include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/Verifier.h"
+ #include "llvm/Passes/PassBuilder.h"
++#include "llvm/Support/KnownBits.h"
+ #include "llvm/Transforms/Scalar/SROA.h"
+ #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+ #include "llvm/Transforms/Scalar/DCE.h"
+@@ -29,7 +31,7 @@ struct CallableLevel {
+ struct Frame {
+   unsigned depth = 0, callableDepth = 0;
+   CallableLevel *nested = nullptr;
+-  bool candidate = false;
++  bool candidate = false, anyHit = false;
+   Value *query = nullptr, *record = nullptr, *payload = nullptr, *attributes = nullptr;
+   Value *contribution = nullptr, *multiplier = nullptr, *kind = nullptr, *tmax = nullptr;
+   Value *decision = nullptr, *reported = nullptr, *reportedKind = nullptr;
+@@ -155,10 +157,18 @@ struct Kernel {
+       return;
+     auto *End = block();
+     auto *Start = block();
+-    B.CreateCondBr(B.CreateICmpNE(R.record, B.getInt64(0)), Start, End);
++    auto *None = End;
++    if (Stage == RayGen && P.header.only) {
++      None = block();
++      IRBuilder<> In(None);
++      auto *Told = In.CreateAdd(Dispatch, In.getInt64(PVG_DXR_FOREIGN));
++      In.CreateAlignedStore(u(1), In.CreateIntToPtr(Told, I32->getPointerTo(1)), Align(4));
++      In.CreateBr(End);
++    }
++    B.CreateCondBr(B.CreateICmpNE(R.record, B.getInt64(0)), Start, None);
+     B.SetInsertPoint(Start);
+     auto *Key = load(R.record, Stage == AnyHit ? 4 : Stage == Intersection ? 8 : 0, I32);
+-    auto *Switch = B.CreateSwitch(Key, End);
++    auto *Switch = B.CreateSwitch(Key, None);
+     CallableLevel NextLevel;
+     R.nested = Stage == Callable ? &NextLevel : nullptr;
+     for (auto &T : targets) {
+@@ -189,6 +199,45 @@ static unsigned opcode(CallInst *Call) {
+   return N ? unsigned(N->getLimitedValue(UINT32_MAX)) : ~0u;
+ }
+ 
++} // namespace
++
++// Of D3D12_RAY_FLAGS those that keep a kind of shader from running.
++enum : uint32_t { ForceOpaque = 0x1, SkipClosestHit = 0x8, CullNonOpaque = 0x80, SkipProcedural = 0x200 };
++
++unsigned traceRuns(CallInst *Trace) {
++  unsigned Runs = PVG_DXR_KIND(Intersection) | PVG_DXR_KIND(AnyHit) | PVG_DXR_KIND(ClosestHit) | PVG_DXR_KIND(Miss);
++  if (Trace->arg_size() != 16 || !Trace->getArgOperand(2)->getType()->isIntegerTy(32))
++    return Runs;
++  // Often only a culling flag is chosen at run time, and the others are fixed.
++  auto Known = computeKnownBits(Trace->getArgOperand(2), Trace->getModule()->getDataLayout()).One.getZExtValue();
++  if (Known & (ForceOpaque | CullNonOpaque))
++    Runs &= ~PVG_DXR_KIND(AnyHit);
++  if (Known & SkipClosestHit)
++    Runs &= ~PVG_DXR_KIND(ClosestHit);
++  if (Known & SkipProcedural)
++    Runs &= ~PVG_DXR_KIND(Intersection);
++  return Runs;
++}
++
++unsigned shaderRuns(Function &F) {
++  unsigned Runs = 0;
++  for (auto &BB : F)
++    for (auto &I : BB) {
++      auto *Call = dyn_cast<CallInst>(&I);
++      if (!Call)
++        continue;
++      auto Id = opcode(Call);
++      if (Id == kOpTraceRay)
++        Runs |= traceRuns(Call);
++      else if (Id == kOpCallShader)
++        Runs |= PVG_DXR_KIND(Callable);
++      else if (!Call->getCalledFunction() || !Call->getCalledFunction()->isDeclaration())
++        return ~0u; // a function of its own: not followed
++    }
++  return Runs;
++}
++
++namespace {
+ void Kernel::nestedCall(Frame Child, BasicBlock *Continue) {
+   auto &Level = *Child.nested;
+   auto *Here = B.GetInsertBlock();
+@@ -443,7 +492,9 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   R.query = op(kOpAllocateRayQuery, I32, {u(P.header.flags & 0x300)});
+   op(kOpRayQuery_TraceRayInline, Void, {R.query, arg(1), arg(2), arg(3), arg(7), arg(8), arg(9), arg(10),
+                                          arg(11), arg(12), arg(13), arg(14)});
+-  bool Procedural = has(Intersection);
++  auto Runs = traceRuns(Call);
++  bool Procedural = has(Intersection) && (Runs & PVG_DXR_KIND(Intersection));
++  R.anyHit = has(AnyHit) && (Runs & PVG_DXR_KIND(AnyHit));
+   R.reported = slot(ArrayType::get(I32, 8));
+   R.reportedKind = slot(I32);
+   B.CreateStore(u(0), R.reportedKind);
+@@ -452,7 +503,7 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   // identify a mesh within the TLAS, even if several share one hit record.
+   Value *EdgeInstance = nullptr, *EdgeGeometry = nullptr, *EdgeT = nullptr, *EdgeFront = nullptr;
+   Value *EdgeStart = nullptr;
+-  if (has(AnyHit)) {
++  if (R.anyHit) {
+     EdgeStart = slot(I32);
+     B.CreateStore(u(0), EdgeStart);
+     EdgeInstance = slot(I32);
+@@ -484,7 +535,7 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   B.CreateBr(Next);
+   B.SetInsertPoint(Tri);
+   Value *Decision = u(1);
+-  if (has(AnyHit)) {
++  if (R.anyHit) {
+     auto *U = element(R, kOpRayQuery_CandidateTriangleBarycentrics, 0);
+     auto *V = element(R, kOpRayQuery_CandidateTriangleBarycentrics, 1);
+     auto *Epsilon = ConstantFP::get(F32, 0x1p-23);
+@@ -547,7 +598,7 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   choose(Miss, R);
+   B.CreateBr(End);
+   B.SetInsertPoint(HitPath);
+-  if (has(ClosestHit)) {
++  if (has(ClosestHit) && (Runs & PVG_DXR_KIND(ClosestHit))) {
+     auto *Run = block();
+     B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(arg(2), u(8)), u(0)), Run, End);
+     B.SetInsertPoint(Run);
+@@ -590,7 +641,7 @@ void Kernel::report(CallInst *Call, Frame R) {
+   B.SetInsertPoint(Test);
+   auto *Decision = slot(I32);
+   B.CreateStore(u(1), Decision);
+-  if (has(AnyHit)) {
++  if (R.anyHit) {
+     auto *Any = block(), *After = block();
+     B.CreateCondBr(state(R, kOpRayQuery_CandidateProceduralPrimitiveNonOpaque, B.getInt1Ty()), Any, After);
+     B.SetInsertPoint(Any);
+@@ -762,6 +813,9 @@ Error Kernel::build() {
+   auto *Start = block(), *End = block();
+   B.CreateCondBr(Active, Start, End);
+   B.SetInsertPoint(Start);
++  if (P.header.only && (llvm::count_if(P.shaders, [](auto &E) { return E.stage == RayGen; }) != 1 ||
++                        llvm::none_of(P.shaders, [&](auto &E) { return E.key == P.header.only && E.stage == RayGen; })))
++    return unsupported("DXR: not the kernel's own ray generation shader");
+   Frame R;
+   R.record = record(0, nullptr);
+   choose(RayGen, R);

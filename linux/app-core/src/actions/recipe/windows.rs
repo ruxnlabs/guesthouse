@@ -3,7 +3,7 @@
 //! of the account's own, and the host reads a status file the task writes, a quick ask at a time. A
 //! step that takes twenty minutes never holds the agent.
 
-use super::{Stopped, encoded, numbered_steps, show};
+use super::{STEP_MINUTES, Stopped, encoded, heartbeat_seconds, numbered_steps, show, stuck};
 use crate::actions::Task;
 use crate::agent::{QUICK_SECONDS, guest_script};
 use crate::recipe::Chosen;
@@ -15,18 +15,13 @@ const RUN_SCRIPT: &str = "recipe-run.ps1";
 /// The status file the steps write, one line at a time, in the run's folder that `work.txt` names.
 pub(super) const STATUS_ASK: &str = "$work = Get-Content -LiteralPath 'C:\\ProgramData\\Guesthouse\\recipe\\work.txt' -ErrorAction SilentlyContinue | \
      Select-Object -First 1; if ($work) { Get-Content -LiteralPath (Join-Path $work 'status.txt') -Raw -ErrorAction SilentlyContinue }";
-/// Ends the scheduled task and the runner's own process tree, matching `recipe-start.ps1`: only if
-/// the process recorded in `run.pid` still has `recipe-run.ps1` on its command line.
-pub(super) const STOP_ASK: &str = "Stop-ScheduledTask -TaskName gpupv-recipe -ErrorAction SilentlyContinue; \
-     $runnerFile = 'C:\\Program Files\\Guesthouse\\recipe-run.ps1'; \
-     $earlierWork = Get-Content -LiteralPath 'C:\\ProgramData\\Guesthouse\\recipe\\work.txt' -ErrorAction SilentlyContinue | Select-Object -First 1; \
-     $earlier = if ($earlierWork) { Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid') -ErrorAction SilentlyContinue | Select-Object -First 1 }; \
-     if (\"$earlier\" -match '\\A\\d+\\z') { \
-         $process = Get-CimInstance Win32_Process -Filter \"ProcessId = $earlier\" -ErrorAction SilentlyContinue; \
-         if ($process -and $process.CommandLine -like \"*-File `\"$runnerFile`\"*\") { \
-             & taskkill.exe /PID $earlier /T /F | Out-Null \
-         } \
-     }";
+/// Ends the scheduled task, the runner and all it started, known by the same names as in
+/// `recipe-start.ps1`, and says whether any of it is left.
+pub(super) const STOP_ASK: &str = include_str!("../../../data/recipe-stop.ps1");
+/// What it says once nothing is left, on a line of its own.
+const STOPPED: &str = "STOPPED";
+/// It tries for 20 seconds, and asking Windows for its processes takes some more.
+const STOP_SECONDS: u64 = 60;
 const UP_ASK: &str = "'up'";
 const UP_MARK: &str = "up";
 const START_MARK: &str = "started";
@@ -38,9 +33,6 @@ const AGENT_POLL: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_secs(5);
 /// How long the steps wait for winget to be there, which is up to a new Windows 11 to be quick about.
 pub(super) const WINGET_SECONDS: u64 = 600;
-/// Default silence limit in minutes: a step with no status change or activity heartbeat for this
-/// long is stopped in the guest and reported as stuck. A recipe can override it with `step_minutes`.
-const STEP_MINUTES: u64 = 60;
 const STARTING: &str = "Starting the steps";
 const WAITING: &str = "Waiting for winget";
 
@@ -85,13 +77,16 @@ pub(super) fn read_progress(text: &str) -> Progress {
 
 /// What the guest is sent to start the steps: the recipe's steps as JSON, and the runner. Both are
 /// Base64, which has nothing in it a script could read as anything but text to decode.
-fn start_script(task: &Task, chosen: &Chosen) -> crate::failure::Result<String> {
+fn start_script(task: &Task, chosen: &Chosen, step_minutes: u64) -> crate::failure::Result<String> {
     let steps: Vec<_> = numbered_steps(chosen)
         .into_iter()
         .map(|(number, kind, value)| json!({ "number": number, "kind": kind, "value": value }))
         .collect();
-    let data =
-        guesthouse_basics::json_text::compact(&json!({ "winget_seconds": WINGET_SECONDS, "steps": steps }));
+    let data = guesthouse_basics::json_text::compact(&json!({
+        "winget_seconds": WINGET_SECONDS,
+        "heartbeat_seconds": heartbeat_seconds(step_minutes),
+        "steps": steps,
+    }));
     let runner = guest_script(task.context, RUN_SCRIPT)?;
     let start = guest_script(task.context, START_SCRIPT)?;
     Ok(format!("$data = '{}'\n$runner = '{}'\n{start}", encoded(&data), encoded(&runner)))
@@ -111,10 +106,17 @@ fn wait_for_agent(task: &Task) -> Result<(), Stopped> {
     Ok(())
 }
 
+/// Ends the steps in the guest. Says yes only when the guest says that nothing of them is left.
+fn stop(task: &Task) -> bool {
+    task.ask_guest(STOP_ASK, STOP_SECONDS).lines().any(|line| line.trim() == STOPPED)
+}
+
 pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
     let names = chosen.recipe.step_names();
     wait_for_agent(task)?;
-    let script = start_script(task, chosen).map_err(|failure| Stopped::new(STARTING, failure.0))?;
+    let limit_minutes = u64::from(chosen.recipe.steps.step_minutes.unwrap_or(STEP_MINUTES));
+    let script =
+        start_script(task, chosen, limit_minutes).map_err(|failure| Stopped::new(STARTING, failure.0))?;
     let started = task.ask_guest(&script, START_SECONDS);
     if started.contains(NOBODY) {
         return Err(Stopped::new(STARTING, "Nobody is logged in to Windows yet."));
@@ -123,7 +125,6 @@ pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
         let said = if started.trim().is_empty() { "the agent went quiet" } else { started.trim() };
         return Err(Stopped::new(STARTING, said));
     }
-    let limit_minutes = u64::from(chosen.recipe.steps.step_minutes.unwrap_or(STEP_MINUTES as u32));
     let limit = Duration::from_secs(limit_minutes * 60);
     let (mut shown, mut last_done, mut last_alive, mut changed, mut said_waiting) =
         (None, 0usize, 0usize, task.now(), false);
@@ -160,11 +161,7 @@ pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
             changed = task.now();
         }
         if task.now().saturating_sub(changed) > limit {
-            let _ = task.ask_guest(STOP_ASK, QUICK_SECONDS);
-            return Err(Stopped::new(
-                current(&names, shown),
-                format!("It made no progress for {limit_minutes} minutes and was stopped."),
-            ));
+            return Err(Stopped::new(current(&names, shown), stuck(limit_minutes, || stop(task))));
         }
     }
 }

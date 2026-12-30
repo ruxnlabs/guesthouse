@@ -45,7 +45,8 @@ use self::shm::{
 use self::supervisor_client::{InitialConnect, SupervisorClient};
 use self::watcher::{FsEventWatcher, InvalQueue};
 use self::worker::{
-    FsWorker, FsWorkerTelemetry, TAG_DB_NOTIFY, TAG_DB_REQ, TAG_FSD_REP, TAG_INVAL, TAG_STOP, TAG_SUP_SOCK,
+    FsWorker, FsWorkerTelemetry, NO_RESET, RESET_MACHINE, RESET_SERVICE, TAG_DB_NOTIFY, TAG_DB_REQ,
+    TAG_FSD_REP, TAG_INVAL, TAG_STOP, TAG_SUP_SOCK,
 };
 use crate::os_poll::Poller;
 use crate::shm::{Doorbell, PipePair};
@@ -59,7 +60,7 @@ use guesthouse_bus_proto::{
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(test)]
 use std::thread;
@@ -74,7 +75,7 @@ pub struct FsService {
     ctrl_shm: Option<Arc<CtrlShmRegion>>,
     doorbells: Arc<[Doorbell; GH_FS_NUM_QUEUES as usize]>,
     inval_pipe: Arc<PipePair>,
-    reset_pending: Arc<AtomicBool>,
+    reset_pending: Arc<AtomicU8>,
     fsd_epoch: Arc<AtomicU64>,
     #[cfg_attr(not(test), allow(dead_code))]
     current_fsd_pid: Arc<AtomicI32>,
@@ -137,7 +138,7 @@ impl FsService {
         let doorbells = Arc::new([Doorbell::new()?, Doorbell::new()?]);
         let stop_pipe = Arc::new(PipePair::new()?);
         let inval_pipe = Arc::new(PipePair::new()?);
-        let reset_pending = Arc::new(AtomicBool::new(false));
+        let reset_pending = Arc::new(AtomicU8::new(NO_RESET));
 
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
@@ -261,10 +262,20 @@ impl FsService {
         }
     }
 
+    /// The guest asked for a reset and goes on, so what it has queued since stays.
     pub fn reset(&self) {
+        self.request_reset(RESET_SERVICE);
+    }
+
+    /// The machine was reset, so the next guest finds empty rings.
+    pub fn reset_machine(&self) {
+        self.request_reset(RESET_MACHINE);
+    }
+
+    fn request_reset(&self, kind: u8) {
         let next = self.fsd_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.shm.ctrl_hdr().fsd_epoch.store(next, Ordering::Release);
-        self.reset_pending.store(true, Ordering::Release);
+        self.reset_pending.fetch_max(kind, Ordering::Release);
         self.inval_pipe.kick();
     }
 

@@ -15,8 +15,8 @@ use guesthouse_basics::text::{base64_decode, base64_encode};
 
 mod hub;
 mod limits;
-mod lines;
-mod link;
+pub(crate) mod lines;
+pub(crate) mod link;
 mod log;
 mod turns;
 #[cfg(windows)]

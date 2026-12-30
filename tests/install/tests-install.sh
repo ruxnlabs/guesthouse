@@ -8,6 +8,8 @@ t_it_installs_where_the_app_looks() {
     root=$H/.local/lib/guesthouse
     [ "$(readlink "$root/current")" = 1.0 ] || fail "current isn't 1.0"
     check_there "$root/1.0/qemu/build/qemu-system-x86_64"
+    check_there "$root/1.0/guesthouse-agent-broker"
+    check_there "$root/1.0/guesthouse-exec-agent"
     check_there "$root/1.0/guest/setup.ps1"
     check_there "$root/1.0/uninstall.sh"
     check_there "$root/manifest"
@@ -105,6 +107,8 @@ t_a_card_that_cannot_run_still_installs_plain_vms() {
     check_said "plain VMs only"
     check_said "No supported card."
     check_there "$H/.local/lib/guesthouse/current/qemu/build/qemu-system-x86_64"
+    check_there "$H/.local/lib/guesthouse/1.0/guesthouse-agent-broker"
+    check_there "$H/.local/lib/guesthouse/1.0/guesthouse-exec-agent"
     check_gone "$H/.local/lib/guesthouse/1.0/guest"
     check_gone "$H/.local/lib/guesthouse/1.0/linux"
 }

@@ -2,7 +2,7 @@
 
 use super::{act, app_with, machines};
 use crate::app::{Message, Question};
-use guesthouse_app_core::machine::ExtraDisk;
+use guesthouse_app_core::machine::{ExtraDisk, Machine};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::areas::devices::{DevicesAction, DevicesRow};
@@ -85,7 +85,8 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         checked: false,
         saved: Vec::new(),
         vm_running: false,
-        deleted: Vec::new(),
+        no_slot: None,
+        finished: Default::default(),
         pictures: Default::default(),
         ram: None,
         counters: Default::default(),
@@ -109,6 +110,20 @@ fn a_look_at_the_scratch_store_finds_its_machines_off() {
     super::run_jobs(&mut app);
     assert!(!app.watch.reading);
     assert_eq!(app.entry("w11").unwrap().status.state, State::Off);
+}
+
+#[test]
+fn a_copy_that_stays_against_what_an_earlier_version_said_is_told_in_a_banner() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let copy = Machine { throwaway: true, ..app.entry("w11").unwrap().machine.clone() };
+    copy.save(&app.context).unwrap();
+    std::fs::write(copy.folder(&app.context).join("delete-when-stopped"), "started").unwrap();
+    app.look();
+    super::run_jobs(&mut app);
+    let news = crate::view_model::build(&app).news.expect("a banner, which stays");
+    assert!(news.contains(&format!("{} stays", copy.name)), "{news}");
+    assert!(app.entry("w11").is_some());
 }
 
 #[test]
@@ -174,6 +189,22 @@ fn the_network_s_detail_says_what_is_set() {
     assert_eq!(model.machines[0].network_detail, "Intel network card");
     // Ubuntu's network is fixed.
     assert_eq!(model.machines[1].network_detail, "virtio network card");
+
+    // The native backend has no Intel one.
+    let mut native = made.clone();
+    native[0].vmm_backend = guesthouse_app_core::vmm_backend::VmmBackend::Native;
+    let detail = |machines: &Vec<_>| {
+        crate::view_model::build(&app_with(&scratch, machines.clone())).machines[0].network_detail.clone()
+    };
+    assert_eq!(detail(&native), "", "a Windows without a driver has no card there");
+    native[0].kind = guesthouse_app_core::machine::Kind::Plain;
+    assert_eq!(detail(&native), "virtio network card");
+    if cfg!(target_arch = "x86_64") {
+        native[0].netvsp = true;
+        assert_eq!(detail(&native), "Hyper-V network card");
+    }
+    native[0].start_without_jail = true;
+    assert_eq!(detail(&native), "", "which one takes a look at the PC");
 
     made[0].forwards = vec![Forward::new(Protocol::ALL[0], 8080, 80)];
     let app = app_with(&scratch, made.clone());
@@ -273,7 +304,8 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
             checked: false,
             saved: Vec::new(),
             vm_running: false,
-            deleted: Vec::new(),
+            no_slot: None,
+            finished: Default::default(),
             pictures: Default::default(),
             ram: None,
             counters: Default::default(),
@@ -385,6 +417,36 @@ fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_conti
     // Shut Down of a paused machine is the stop task, which continues it first.
     act(&mut app, UiAction::StopMachine("w11".into()));
     assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
+}
+
+#[test]
+fn a_machine_out_of_room_can_be_continued_whatever_is_under_way() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+    let go_on = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Continue)));
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.palette = Some(Default::default());
+    // Under another task, such as a pause, it waits for that one.
+    let states =
+        [(State::Installing, true), (State::Starting, true), (State::Stopping, true), (State::Paused, false)];
+    for (state, can_go_on) in states {
+        for holds_write in [false, true] {
+            let expected = holds_write && can_go_on;
+            app.jobs.take();
+            app.entry_mut("w11").unwrap().status =
+                Status { state, busy: true, holds_write, ..Status::default() };
+            let menu = crate::view_model::build(&app).machines[0].power_menu.clone();
+            let offered = menu.iter().any(|entry| entry.ask == PowerAsk::Continue && entry.enabled);
+            assert_eq!(offered, expected, "{state:?}");
+            let commands = app.palette_commands();
+            let listed = commands.iter().any(|command| command.title == "Continue" && command.enabled);
+            assert_eq!(listed, expected, "{state:?}");
+            act(&mut app, go_on.clone());
+            let asked = app.jobs.whats().iter().any(|what| what == "go on w11");
+            assert_eq!(asked, expected, "{state:?}");
+            assert!(!app.jobs.whats().contains(&"continue w11".to_owned()), "no second task");
+        }
+    }
 }
 
 #[test]

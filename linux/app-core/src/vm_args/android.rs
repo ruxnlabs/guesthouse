@@ -168,7 +168,7 @@ impl VmPlan {
             "-drive",
             &format!("if=pflash,format={format},unit=1,file={}", qemu_value(&self.vars)),
             "-blockdev",
-            &disk_node("vda", &self.disk, &self.disk_chain(), DiskOptions { cache: None, discard: true }),
+            &self.image_node("vda", DiskOptions { cache: None, discard: true }),
             "-device",
             "virtio-blk-pci,drive=vda,bootindex=0",
             "-blockdev",

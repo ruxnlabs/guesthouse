@@ -30,7 +30,7 @@ pub fn access_command(info: &PciGroupInfo) -> String {
     let bdfs = info.group_bdfs();
     let owner = owner_only();
     let rule_file = udev_rule_file(&info.device.bdf);
-    let mut lines = vec![format!("sudo modprobe {VFIO_DRIVER} iommufd")];
+    let mut lines = vec![format!("sudo modprobe -a {VFIO_DRIVER} iommufd")];
 
     for bdf in &bdfs {
         lines.push(format!(

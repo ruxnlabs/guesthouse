@@ -432,6 +432,8 @@ fn machine(name: &str, state: State) -> Machine {
         drive: None,
         needs_owner: false,
         allow_mcp: false,
+        can_move_to_native: false,
+        can_move_back_to_hyper_v: false,
     }
 }
 

@@ -33,6 +33,7 @@ mod screen;
 mod session;
 mod starts;
 mod take_over;
+mod virtio_serial;
 
 use std::fs;
 use std::path::{Path, PathBuf};

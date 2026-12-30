@@ -29,7 +29,7 @@ fn an_engine_promises_the_guests_kernel_no_more_than_the_card_does() {
             assert_eq!(answer[..FLAGS], this_pcs[8..8 + FLAGS]);
             let its_own = &this_pcs[8 + FLAGS..];
             match vendor {
-                Vendor::Amd => assert_eq!(answer[FLAGS..PAGE_TABLES + 2], *its_own),
+                Vendor::Amd | Vendor::Intel => assert_eq!(answer[FLAGS..PAGE_TABLES + 2], *its_own),
                 Vendor::Nvidia => {
                     assert_eq!(u32_at(its_own, 0), Ok(ENGINES_FLAGS));
                     assert_eq!(answer[FLAGS..PAGE_TABLES + 2], [0, 0, 0, 0, 1, 0]);

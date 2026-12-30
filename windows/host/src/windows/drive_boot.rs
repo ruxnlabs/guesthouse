@@ -291,6 +291,7 @@ mod tests {
             service: String::new(),
             driver_folder: None,
             memory: None,
+            pci_bdf: None,
         };
         for from_setup_disk in [false, true] {
             let given = card_of_start(Ok(Some(here.clone())), from_setup_disk).unwrap();

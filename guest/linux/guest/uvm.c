@@ -194,7 +194,7 @@ void uvm_addresses_give(u64 at, u64 len)
 }
 
 /* The host may still have a mapping it refused to unmap, so its addresses stay taken and it is asked again. */
-static void uvm_unmap(struct nvf_map *m)
+void uvm_unmap(struct nvf_map *m)
 {
 	int rc = map_unmap(m);
 

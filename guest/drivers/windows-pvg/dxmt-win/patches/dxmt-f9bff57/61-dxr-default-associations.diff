@@ -1,0 +1,249 @@
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index 12d638e..821f45c 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -129,6 +129,10 @@
+   void STDMETHODCALLTYPE
+   SetPipelineState1(ID3D12StateObject *object) {
+     auto *pipeline = object ? static_cast<MTLD3D12StateObject *>(object)->Pipeline() : nullptr;
++    if (pipeline && !rootsig_compute_) {
++      if (auto *root = static_cast<MTLD3D12StateObject *>(object)->ImplicitRoot())
++        SetComputeRootSignature(root);
++    }
+     SetPipelineState(pipeline);
+     ray_pipeline_ = pipeline != nullptr;
+   }
+diff --git a/src/d3d12/d3d12_dxr.hpp b/src/d3d12/d3d12_dxr.hpp
+index 6150e62..fb0cd00 100644
+--- a/src/d3d12/d3d12_dxr.hpp
++++ b/src/d3d12/d3d12_dxr.hpp
+@@ -110,6 +110,7 @@ namespace dxmt {
+ class MTLD3D12StateObject : public ID3D12StateObject {
+ public:
+   virtual ID3D12PipelineState *Pipeline() = 0;
++  virtual ID3D12RootSignature *ImplicitRoot() = 0;
+ };
+ HRESULT CreateDXRStateObject(MTLD3D12Device *, const D3D12_STATE_OBJECT_DESC *, ID3D12StateObject *, REFIID, void **);
+ } // namespace dxmt
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 12fd1f2..2f01a60 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -46,12 +46,13 @@ struct Description {
+   std::map<std::wstring, std::shared_ptr<pvg_dxr_identifier>> ids;
+   Com<MTLD3D12RootSignature, false> global;
+   UINT depth = 0, flags = 0;
+-  bool grow = false;
++  bool grow = false, have_pipeline = false, have_shader = false;
+ };
+ 
+ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12StateObjectProperties> {
+   Description desc;
+   Com<ID3D12PipelineState> pipeline;
++  Com<ID3D12RootSignature> implicit_root;
+   std::atomic<uint64_t> stack{0};
+   std::mutex lock;
+ 
+@@ -319,7 +320,9 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+     for (auto &binding : other.bindings)
+       if (!c.NumExports || !binding.selector || selected.count(binding.selector))
+         desc.bindings.push_back(binding);
+-    if (!desc.depth) {
++    desc.have_shader |= other.have_shader;
++    if (!desc.have_pipeline && other.have_pipeline) {
++      desc.have_pipeline = true;
+       desc.depth = other.depth;
+       desc.flags = other.flags;
+     }
+@@ -328,6 +331,52 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+     return S_OK;
+   }
+ 
++  // The runtime permits omitting the global root signature. The compute
++  // backend still needs an empty root to bind the dispatch descriptor.
++  HRESULT implicitRoot(bool collection) {
++    for (unsigned index = 0; index < desc.libraries.size(); ++index) {
++      auto &lib = desc.libraries[index];
++      pvg_dxr_names names;
++      if (!pvg_dxr_names_init(&names, lib.data(), uint32_t(lib.size())))
++        continue; // DXIL-only DDI input is checked during shader compilation.
++      for (uint32_t i = 0; i < names.count; ++i) {
++        const char *name;
++        int valid = pvg_dxr_name(&names, i, &name);
++        if (valid < 0)
++          return E_INVALIDARG;
++        if (!valid)
++          continue;
++        auto id = pvg_dxr_selector(name, uint32_t(strlen(name)));
++        for (auto &e : desc.shaders)
++          if (e.library == index && e.source == id &&
++              !pvg_dxr_local_covers(&names, i, e.selector, desc.bindings.data(), uint32_t(desc.bindings.size())))
++            return E_INVALIDARG;
++      }
++    }
++    if (collection)
++      return S_OK;
++    D3D12_ROOT_SIGNATURE_DESC empty{};
++    Com<ID3DBlob> blob;
++    HRESULT hr = D3D12SerializeRootSignature(&empty, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, nullptr);
++    if (FAILED(hr))
++      return hr;
++    return device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
++                                        IID_PPV_ARGS(&implicit_root));
++  }
++
++  static bool equalRoots(const D3D12_STATE_SUBOBJECT *a, const D3D12_STATE_SUBOBJECT *b) {
++    auto root = [](const D3D12_STATE_SUBOBJECT *s) {
++      return static_cast<MTLD3D12RootSignature *>(
++          static_cast<const D3D12_LOCAL_ROOT_SIGNATURE *>(s->pDesc)->pLocalRootSignature);
++    };
++    auto *x = root(a), *y = root(b);
++    if (!x || !y || x == y)
++      return x == y;
++    const void *xp, *yp;
++    auto size = x->GetBlob(&xp);
++    return size == y->GetBlob(&yp) && !memcmp(xp, yp, size);
++  }
++
+ public:
+   StateObject(MTLD3D12Device *device) : MTLD3D12Pageable(device) {}
+ 
+@@ -341,13 +390,42 @@ public:
+       desc = base->desc;
+       desc.grow = false; // The addition needs its own ALLOW_STATE_OBJECT_ADDITIONS flag.
+     }
++    // An explicit association with an empty export list takes priority
++    // over an implicit default. Resolve that before comparing duplicates,
++    // so the result does not depend on the order of the subobjects.
++    std::set<const D3D12_STATE_SUBOBJECT *> named, defaults;
+     for (unsigned i = 0; i < d.NumSubobjects; ++i) {
+       auto &s = d.pSubobjects[i];
+       if (!s.pDesc)
+         return E_INVALIDARG;
++      if (s.Type != D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION)
++        continue;
++      auto &a = *static_cast<const D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION *>(s.pDesc);
++      auto offset = uintptr_t(a.pSubobjectToAssociate) - uintptr_t(d.pSubobjects);
++      if (offset % sizeof(s) || offset / sizeof(s) >= d.NumSubobjects ||
++          a.NumExports > PVG_DXR_MAX_EXPORTS || (a.NumExports && !a.pExports))
++        return E_INVALIDARG;
++      (a.NumExports ? named : defaults).insert(a.pSubobjectToAssociate);
++    }
++    auto type = [](D3D12_STATE_SUBOBJECT_TYPE t) {
++      return t == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1 ?
++          D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG : t;
++    };
++    std::set<D3D12_STATE_SUBOBJECT_TYPE> explicit_defaults;
++    for (auto *s : defaults)
++      explicit_defaults.insert(type(s->Type));
++    const D3D12_STATE_SUBOBJECT *local_default = nullptr;
++    const D3D12_RAYTRACING_SHADER_CONFIG *shader_config = nullptr;
++    bool saw_pipeline = false, external = false;
++    for (unsigned i = 0; i < d.NumSubobjects; ++i) {
++      auto &s = d.pSubobjects[i];
++      if (explicit_defaults.count(type(s.Type)) && !named.count(&s) && !defaults.count(&s))
++        continue;
+       HRESULT hr = S_OK;
+       switch (s.Type) {
+       case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
++        external = bool(static_cast<const D3D12_STATE_OBJECT_CONFIG *>(s.pDesc)->Flags &
++                        D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS);
+         desc.grow = bool(static_cast<const D3D12_STATE_OBJECT_CONFIG *>(s.pDesc)->Flags &
+                          D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS);
+         break;
+@@ -362,23 +440,42 @@ public:
+         hr = hitGroup(*static_cast<const D3D12_HIT_GROUP_DESC *>(s.pDesc));
+         break;
+       case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
+-        desc.depth = static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG *>(s.pDesc)->MaxTraceRecursionDepth;
+-        break;
+       case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1: {
+-        auto &config = *static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG1 *>(s.pDesc);
+-        desc.depth = config.MaxTraceRecursionDepth;
+-        desc.flags = config.Flags;
++        UINT depth, flags = 0;
++        if (s.Type == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1) {
++          auto &config = *static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG1 *>(s.pDesc);
++          depth = config.MaxTraceRecursionDepth;
++          flags = config.Flags;
++        } else {
++          depth = static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG *>(s.pDesc)->MaxTraceRecursionDepth;
++        }
++        if (depth > PVG_DXR_MAX_DEPTH || (saw_pipeline && (depth != desc.depth || flags != desc.flags)))
++          return E_INVALIDARG;
++        desc.depth = depth;
++        desc.flags = flags;
++        saw_pipeline = desc.have_pipeline = true;
+         break;
+       }
+-      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
+-        if (static_cast<const D3D12_RAYTRACING_SHADER_CONFIG *>(s.pDesc)->MaxAttributeSizeInBytes > 32)
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG: {
++        auto *config = static_cast<const D3D12_RAYTRACING_SHADER_CONFIG *>(s.pDesc);
++        if (config->MaxAttributeSizeInBytes > 32 ||
++            (shader_config && memcmp(shader_config, config, sizeof(*config))))
+           return E_INVALIDARG;
++        desc.have_shader = true;
++        shader_config = config;
++        break;
++      }
++      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
++        if (!named.count(&s) || defaults.count(&s)) {
++          if (local_default && !equalRoots(local_default, &s))
++            return E_INVALIDARG;
++          local_default = &s;
++        }
+         break;
+       case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION:
+         hr = collect(*static_cast<const D3D12_EXISTING_COLLECTION_DESC *>(s.pDesc));
+         break;
+       case D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK:
+-      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
+       case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
+         break;
+       default: return DXGI_ERROR_UNSUPPORTED;
+@@ -407,15 +504,28 @@ public:
+     }
+     for (unsigned i = 0; i < d.NumSubobjects; ++i) {
+       auto *s = &d.pSubobjects[i];
+-      if (s->Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE)
++      if (s->Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE && named.count(s))
+         if (auto hr = associate(d, s); FAILED(hr))
+           return hr;
+     }
++    if (local_default) {
++      auto *rs = static_cast<const D3D12_LOCAL_ROOT_SIGNATURE *>(local_default->pDesc)->pLocalRootSignature;
++      if (auto hr = local(rs, 0); FAILED(hr))
++        return hr;
++    }
+     if (base && !desc.grow)
+       return E_INVALIDARG;
+-    if (d.Type == D3D12_STATE_OBJECT_TYPE_COLLECTION)
++    bool collection = d.Type == D3D12_STATE_OBJECT_TYPE_COLLECTION;
++    if (!collection || !external) {
++      if (!desc.shaders.empty() && (!desc.have_shader || !desc.have_pipeline))
++        return E_INVALIDARG;
++      if (!desc.global)
++        if (auto hr = implicitRoot(collection); FAILED(hr))
++          return hr;
++    }
++    if (collection)
+       return S_OK;
+-    if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || !desc.global ||
++    if (d.Type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE ||
+         desc.depth > PVG_DXR_MAX_DEPTH || desc.libraries.empty())
+       return E_INVALIDARG;
+     pvg_dxr_pipeline header{PVG_DXR_LIBRARY, PVG_DXR_VERSION, desc.depth, desc.flags,
+@@ -437,10 +547,11 @@ public:
+     }
+     D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
+     cs.CS = {bytes.data(), bytes.size()};
+-    cs.pRootSignature = desc.global.ptr();
++    cs.pRootSignature = desc.global ? desc.global.ptr() : implicit_root.ptr();
+     return device_->CreateComputePipelineState(&cs, IID_PPV_ARGS(&pipeline));
+   }
+ 
++  ID3D12RootSignature *ImplicitRoot() override { return implicit_root.ptr(); }
+   ID3D12PipelineState *Pipeline() override { return pipeline.ptr(); }
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {

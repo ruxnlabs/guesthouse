@@ -60,6 +60,7 @@ static void APIENTRY reset_pool(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDPOOL_0040 h
 
 	if (!pool)
 		return;
+	umd12_report_loss(dev_of(h));
 	for (i = 0; i < UMD12_LIST_TYPES; i++) {
 		HRESULT hr;
 

@@ -114,6 +114,10 @@ impl BridgedBackend for TapBridgedBackend {
         self.file.as_raw_fd()
     }
 
+    fn write_wake_fd(&self) -> Option<RawFd> {
+        Some(self.file.as_raw_fd())
+    }
+
     // Reading the frame consumes the readiness notification.
     fn drain_wake(&self) {}
 

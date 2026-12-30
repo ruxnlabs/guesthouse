@@ -92,11 +92,11 @@ pub use gpui::Image as UiImage;
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, FileFilter,
     GuestKind, HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm,
-    MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, MemoryShareVm, NetworkDraftVm,
-    NewMachineVm, NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind, PathRequest,
-    PlatformVm, PortForwardVm, PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView,
-    SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, SpecsVm, StorageVm, TabId, ToastVm, UiAction,
-    UseRowVm, machine_bar_words,
+    MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, MemoryShareVm, NativeMoveVm,
+    NetworkDraftVm, NewMachineVm, NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind,
+    PathRequest, PlatformVm, PortForwardVm, PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm,
+    ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, SpecsVm, StorageVm, TabId, ToastVm,
+    UiAction, UseRowVm, machine_bar_words,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use std::sync::Arc;

@@ -8,7 +8,7 @@
 #   qemu      virglrenderer, then QEMU, its firmware blobs, the libraries it needs from the build
 #             system, and the bridge helper
 #   bundled   guesthouse-VERSION-bundled-source.tar, the source of those libraries and blobs
-#   app       the screen, the daemon and the helpers
+#   app       the daemon, the helpers and the Linux guest's exec agent
 #   window    the app's window, guesthouse, which is GPUI's
 #   payload   guesthouse-VERSION-x86_64.tar.xz
 #   installer-libs  the few libraries the AppImage's install window links, for a PC that lacks them
@@ -89,9 +89,10 @@ OPENSSH_FILE=openssh/OpenSSH-Win64.msi
 VIRTIO_WIN_RELEASE=0.1.302-1
 VIRTIO_WIN_ARCHIVE=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio
 : "${VIRTIO_WIN_URL:=$VIRTIO_WIN_ARCHIVE/virtio-win-$VIRTIO_WIN_RELEASE/virtio-win-${VIRTIO_WIN_RELEASE%-*}.iso}"
-# virtio-win's network (NetKVM) and disk (viostor) drivers, from NetKVM/w11/amd64/ and viostor/w11/amd64/
-# of the same ISO. A Windows machine moves its network card and its disk to virtio once Windows has them,
-# as both are much faster than the e1000e and the NVMe that QEMU imitates.
+# virtio-win's network (NetKVM), disk (viostor) and serial (vioser) drivers, from NetKVM/w11/amd64/,
+# viostor/w11/amd64/ and vioserial/w11/amd64/ of the same ISO. A Windows machine moves its network card and
+# its disk to virtio once Windows has them, as both are much faster than the e1000e and the NVMe that QEMU
+# imitates. The serial one is for the port that the host's commands and copies come in on.
 VIRTIO_DRIVER_FILES='netkvm.cat:467892224:12489:b4c5c6c70df75777b1e5a44df8fa67bf0f2a85c016cf93f3113c0b3ab01ebc90
 netkvm.inf:467906560:18828:60f7c0ff6815b6edc7a8acf2b46b83c4605ddfbacbcd74b15c9d9653159a3a45
 netkvm.sys:469897216:198296:1b6f8892d39efe28c1a6b20dcc92b76f7dede567d9628fa8d6cebb62d33daf4c
@@ -99,6 +100,9 @@ netkvmp.exe:484263936:203416:d0188e6abc35693776930a757c377067b3738d049a51ec317db
 viostor.cat:44466176:12074:0223de68d544a31fa052f9088229b3a83c5ab6054f666e013576d8ffae80f163
 viostor.inf:44478464:2997:dcf8444fefe57a5dff74cc81ab45f28ea5f784bb636d698a6aa064fffd6f7982
 viostor.sys:45207552:66200:8820cc432207d7a8edb6f6097c6af0e42729671b973cd196d37c3d8a791d1749
+vioser.cat:631953408:12069:5ef0e1163ec107405daca1c1703c84c886b114905d086c93cd4eddecd73a4e19
+vioser.inf:631965696:2623:a7bb3cc2482e0e4df281b506efb85ad4c76dd8d5a1522e480e9da354568006c0
+vioser.sys:633194496:93848:a58268785ae06015e70299d75ee1da1a8032c3cf6acbd1fb7bf8a3ff93edc221
 virtio-win_license.txt:40425472:1598:accd84cb35eff899d619ff40e6fea8074305cdf0e7191db71a5d9c3a015e3b02'
 VIRTIO_DRIVER_FOLDER=windows-virtio-drivers
 
@@ -147,6 +151,7 @@ release_version() {
 # source bundle has no git to ask, and is what it is.
 refuse_uncommitted() {
     [ -e "$REPO/.git" ] || return 0
+    command -v git >/dev/null 2>&1 || return 0
     [ -z "$(git -C "$REPO" status --porcelain)" ] ||
         die "there are uncommitted changes, and a release must be rebuildable from its tag"
 }
@@ -360,93 +365,8 @@ stage_qemu() {
     say "QEMU is in $target"
 }
 
-# The files a .dsc lists with their sha256, one "SHA256 NAME" a line, from its Checksums-Sha256 block.
-dsc_files() {
-    awk '/^Checksums-Sha256:/ { block = 1; next } block && /^ / { print $1, $3; next } { block = 0 }' "$1"
-}
-
-# What the image's own apt lists say the .dsc's sha256 is. They come from the signed index, so a .dsc that
-# matches can be trusted for the hashes it lists.
-dsc_sha256() { # source package, version, .dsc file name
-    apt-cache showsrc --only-source "$1" 2>/dev/null | awk -v version="$2" -v file="$3" '
-        /^Package:/ { this = 0 } $1 == "Version:" { this = ($2 == version) }
-        /^Checksums-Sha256:/ { block = this; next } block && /^ / { if ($3 == file) print $1; next } { block = 0 }' |
-        head -n 1
-}
-
 has_sha256() { # file, sha256
     [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d ' ' -f 1)" = "$2" ]
-}
-
-# A source package that's already in the folder, from an earlier build, needs no download. Every file has
-# to be there with the hash the archive gave it.
-sources_present() { # folder, source package, version
-    dsc=${2}_${3#*:}.dsc
-    want=$(dsc_sha256 "$2" "$3" "$dsc")
-    [ -n "$want" ] && has_sha256 "$1/$dsc" "$want" || return 1
-    dsc_files "$1/$dsc" | {
-        listed=0
-        while read -r sha256 file; do
-            has_sha256 "$1/$file" "$sha256" || exit 1
-            listed=1
-        done
-        [ "$listed" = 1 ]
-    }
-}
-
-# apt-get says why a download failed. If it couldn't get through, the version may well still be there.
-download_source() { # folder, package=version
-    said=$(mktemp)
-    if (cd "$1" && apt-get source -q --download-only --only-source "$2") >"$said" 2>&1; then
-        cat "$said"
-        rm -f "$said"
-        return 0
-    fi
-    cat "$said"
-    if grep -qiE 'unable to connect|could not connect|connection failed|connection timed out|temporary failure resolving|could not resolve' "$said"; then
-        rm -f "$said"
-        die "couldn't reach the archive for $2. It may still have it, so try again when the archive answers."
-    fi
-    rm -f "$said"
-    die "the archive has no $2 any more. Remove the qemu image and build again."
-}
-
-# The exact versions the bundled libraries were built from, with Ubuntu's patches and packaging. An
-# archive stops listing an old version soon after a new one, and then a newer image is the answer. What's
-# already in the folder with the right hashes is used as it is, and anything else there is removed, so
-# the bundle holds exactly these.
-fetch_library_sources() {
-    kept=$(mktemp)
-    lists=$OUT/stage/LIBRARIES.txt
-    [ ! -f "$OUT/$INSTALLER_LIBS/LIBRARIES.txt" ] || lists="$lists $OUT/$INSTALLER_LIBS/LIBRARIES.txt"
-    # shellcheck disable=SC2086 # one or two paths, with no spaces
-    awk '$3 != "" && $4 == "source" { print $5 "=" $6 }' $lists | sort -u |
-        while read -r wanted; do
-            name=${wanted%%=*}
-            version=${wanted#*=}
-            dsc=${name}_${version#*:}.dsc
-            if sources_present "$1" "$name" "$version"; then
-                say "reusing $wanted, as it's here already with the right hashes"
-            else
-                download_source "$1" "$wanted"
-            fi
-            [ -f "$1/$dsc" ] || die "$wanted didn't arrive."
-            printf '%s\n' "$dsc" >>"$kept"
-            dsc_files "$1/$dsc" | cut -d ' ' -f 2 >>"$kept"
-        done
-    for file in "$1"/* "$1"/.[!.]*; do
-        [ -e "$file" ] || continue
-        grep -qxF "${file##*/}" "$kept" || rm -rf "$file"
-    done
-    rm -f "$kept"
-}
-
-# Only the libraries' sources, into bundled-source/libraries, where the bundled stage will find them.
-stage_library_sources() {
-    command -v apt-get >/dev/null 2>&1 || die "this stage runs in the image from Containerfile.qemu."
-    [ -f "$OUT/stage/LIBRARIES.txt" ] || die "the qemu stage comes first."
-    mkdir -p "$OUT/bundled-source/libraries"
-    fetch_library_sources "$OUT/bundled-source/libraries"
 }
 
 # Kept beside the build and used again while its hash is right, like OpenSSH.
@@ -460,71 +380,8 @@ fetch_kept() { # file name, URL, sha256
     has_sha256 "$kept" "$3" || die "$2 isn't the file it should be."
 }
 
-fetch_appimage_runtime_source() {
-    printf '%s\n' "$APPIMAGE_RUNTIME_SOURCES" | while read -r file url sha256; do
-        fetch_kept "$file" "$url" "$sha256"
-        cp "$OUT/downloads/$file" "$1/"
-    done
-}
-
-fetch_firmware_source() {
-    curl -fsSL -o "$1/qemu-${QEMU_TAG#v}.tar.xz" "$QEMU_RELEASE_URL"
-    [ "$(sha256sum "$1/qemu-${QEMU_TAG#v}.tar.xz" | cut -d ' ' -f 1)" = "$QEMU_RELEASE_SHA256" ] ||
-        die "$QEMU_RELEASE_URL isn't the file it should be."
-}
-
-write_sources_note() {
-    cat <<EOF
-The source of everything in a Guesthouse release that isn't mine and isn't in its source bundle.
-
-libraries/  Ubuntu 24.04's source packages for the libraries in qemu/build/lib, and for the libraries
-            and fonts the AppImage's install window carries (xkbcommon, XCB, Wayland's client, DejaVu),
-            at the exact versions they were built from: each .dsc with its original source and Ubuntu's changes. debian/rules
-            in each is how it was built. To unpack one: dpkg-source -x NAME_VERSION.dsc
-
-virglrenderer/  Upstream's $VIRGL_TAG with $VIRGL_XE_PATCH on it, which libvirglrenderer.so.1 and
-            virgl_render_server in qemu/build are built from, with the options in recipes/build-release.sh.
-
-appimage-runtime/  The source of the runtime at the front of the AppImage: the AppImage project's
-            type2-runtime at its tag $APPIMAGE_RUNTIME_TAG, unmodified, and the libfuse and squashfuse
-            releases its scripts/common/install-dependencies.sh builds it with. libfuse gets the patch
-            in the runtime's patches/libfuse. zstd, zlib, mimalloc and musl are Alpine 3.21's, as its
-            scripts/docker/Dockerfile says.
-
-firmware/   QEMU's own release of $QEMU_TAG, unmodified. Its pc-bios/ holds the firmware in qemu/pc-bios,
-            and roms/ the source of it, with the recipes in roms/Makefile.
-
-recipes/    How the libraries' image and QEMU itself were set up here.
-
-Which library came from which source package:
-
-EOF
-    grep -v '^#' "$OUT/stage/LIBRARIES.txt"
-}
-
-# Separate from the source bundle, as it's large and building Guesthouse doesn't need it. It's a plain
-# tar, as all it holds is packed already.
-stage_bundled() {
-    command -v apt-get >/dev/null 2>&1 || die "this stage runs in the image from Containerfile.qemu."
-    [ -f "$OUT/stage/LIBRARIES.txt" ] || die "the qemu stage comes first."
-    name=guesthouse-$(release_version)-bundled-source
-    bundle=$OUT/bundled-source
-    # The libraries' sources stay, as fetch_library_sources checks each one and reuses what's right.
-    [ ! -d "$bundle" ] || find "$bundle" -mindepth 1 -maxdepth 1 ! -name libraries -exec rm -rf {} +
-    mkdir -p "$bundle/libraries" "$bundle/firmware" "$bundle/appimage-runtime" "$bundle/recipes"
-    fetch_library_sources "$bundle/libraries"
-    fetch_firmware_source "$bundle/firmware"
-    fetch_appimage_runtime_source "$bundle/appimage-runtime"
-    fetch_virgl
-    mkdir -p "$bundle/virglrenderer"
-    tar -C "$VIRGL_TREE" --exclude=.git -cf - . | tar -C "$bundle/virglrenderer" -xf -
-    cp "$REPO/packaging/Containerfile.qemu" "$REPO/packaging/qemu-configure-flags" \
-        "$REPO/packaging/build-release.sh" "$bundle/recipes/"
-    write_sources_note >"$bundle/SOURCES.txt"
-    pack "$bundle" "$name" "$OUT/$name.tar" -cf
-    rm -rf "${bundle:?}"
-    say "the bundled source is $OUT/$name.tar"
-}
+# shellcheck source=packaging/build-release-bundled.sh
+. "$REPO/packaging/build-release-bundled.sh"
 
 # Each real backend the tree has goes in. With none, the daemon says it has none.
 daemon_features() {
@@ -557,7 +414,9 @@ stage_app() {
     # shellcheck disable=SC2046 # empty, or the flag and its value
     (cd "$REPO" && cargo build --release --locked -p guesthouse-app-core \
         -p guesthouse-clock-helper -p guesthouse-daemon \
-        -p guesthouse-vmm -p guesthouse-bus-host -p guesthouse-virgl-worker \
+        -p guesthouse-vmm -p guesthouse-bus-host \
+        -p guesthouse-nvfwd-worker -p guesthouse-virgl-worker \
+        -p guesthouse-exec-agent \
         $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
@@ -567,7 +426,8 @@ stage_app() {
     stage_intel_probe
     for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm guesthouse-partitions \
         guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper \
-        guesthouse-vmm guesthouse-bus-helper guesthouse-virgl-worker; do
+        guesthouse-vmm guesthouse-bus-helper guesthouse-nvfwd-worker guesthouse-virgl-worker \
+        guesthouse-agent-broker guesthouse-exec-agent; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
     # guesthouse-bus-helper looks for it beside itself.
@@ -813,8 +673,8 @@ stage_payload() {
     copy_display_driver
     stage_unsigned_tools
     fetch_openssh
-    fetch_from_virtio_win "$VIRTIO_DRIVER_FOLDER" "$VIRTIO_DRIVER_FILES" "virtio-win's network and disk drivers" \
-        "this build's Windows machines keep the e1000e and NVMe"
+    fetch_from_virtio_win "$VIRTIO_DRIVER_FOLDER" "$VIRTIO_DRIVER_FILES" "virtio-win's network, disk and serial drivers" \
+        "this build's Windows machines keep the e1000e and NVMe, and get commands over the network only"
     cp "$REPO/install.sh" "$REPO/uninstall.sh" "$REPO/LICENSE" "$REPO/THIRD-PARTY.md" "$OUT/stage/"
     if [ -f "$OUT/stage/ruxn-mcp" ]; then
         printf '\n## ruxn-mcp\n\nThis release carries ruxn-mcp (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.\n' >>"$OUT/stage/THIRD-PARTY.md"
@@ -909,8 +769,9 @@ stage_source() {
         die "a release can't go out without the display driver. Name the build with --display-driver."
     [ -f "$OUT/stage/$OPENSSH_FILE" ] ||
         die "a release can't go out without OpenSSH for Windows, which the payload stage downloads."
-    [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/netkvm.inf" ] && [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/viostor.inf" ] ||
-        die "a release can't go out without virtio-win's network and disk drivers, which the payload stage downloads."
+    [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/netkvm.inf" ] && [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/viostor.inf" ] &&
+        [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/vioser.inf" ] ||
+        die "a release can't go out without virtio-win's network, disk and serial drivers, which the payload stage downloads."
     version=$(release_version)
     name=guesthouse-$version-source
     bundle=$OUT/source-bundle

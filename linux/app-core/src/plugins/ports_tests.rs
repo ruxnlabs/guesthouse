@@ -58,7 +58,7 @@ fn serial_ports_past_the_most_are_left_out_and_each_has_a_short_socket_of_its_ow
     let planned = plan(&many);
     assert_eq!(planned.len(), SERIAL_PORTS_MOST);
     let last = many[3].entry.manifest.guest_port("p7").unwrap();
-    assert!(left_out(&planned, "plugin-3", last).contains("30 serial ports"));
+    assert!(left_out(&planned, "plugin-3", last).contains("29 serial ports"));
     let first = &planned[0];
     assert_eq!(first.chardev().len(), "plugin-".len() + HASH_DIGITS);
     assert_eq!(first.socket_file(), format!("{}.sock", first.chardev()));

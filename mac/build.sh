@@ -3,11 +3,12 @@
 # Builds the core, the project and the app, into build/dd/Build/Products/Release/Guesthouse.app.
 # Ad hoc signed unless GUESTHOUSE_SIGN_IDENTITY holds the SHA-1 of a team's Apple Development
 # certificate in the login keychain; the team is read from that certificate here, never stored.
-set -e
+set -eu
 cd "$(dirname "$0")"
 ./build-core.sh
 rm -f build/GuesthouseAppWindows.exe build/GuesthouseOsmose.exe
 if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
+    [ -f "$GUESTHOUSE_WINDOWS_APP_HELPER" ] || { echo "GUESTHOUSE_WINDOWS_APP_HELPER has no file at $GUESTHOUSE_WINDOWS_APP_HELPER" >&2; exit 1; }
     cp "$GUESTHOUSE_WINDOWS_APP_HELPER" build/GuesthouseOsmose.exe
 fi
 rm -f build/ruxn-mcp
@@ -19,6 +20,7 @@ fi
 # The icon's pictures are kept in the tree; they are drawn again only if they are missing (and by
 # hand, with Icon/make-icon.swift, when the drawing changes).
 if [ ! -f Resources/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png ]; then
+    rm -f build/make-icon
     swiftc -O Icon/make-icon.swift -o build/make-icon
     build/make-icon Icon Resources/Assets.xcassets
 fi

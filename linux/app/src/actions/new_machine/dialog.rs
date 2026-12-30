@@ -6,6 +6,7 @@ use guesthouse_app_core::machine::Kind;
 use guesthouse_app_core::recipe::Entry;
 use guesthouse_app_core::remote_access::{Access, Service};
 use guesthouse_app_core::setup::driver::Extraction;
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +39,7 @@ impl Pick {
     pub fn note(self) -> &'static str {
         match self {
             Self::Windows => "With the GPU. From a Windows disc.",
-            Self::Ubuntu => "Installs itself, with the GPU.",
+            Self::Ubuntu => "Ubuntu Server installs itself.",
             Self::Android => "Its own image. Play services if you want them.",
             Self::Macos => "Apple's installer is downloaded.",
             Self::Other => "Any disc, installed by hand.",
@@ -49,8 +50,12 @@ impl Pick {
     /// What the details say before a disc is chosen.
     pub fn disc_note(self) -> &'static str {
         match self {
-            Self::Windows => "Choose a Windows 10 or 11 disc. Its edition and language are read from it.",
-            Self::Ubuntu => "It installs with no hands, and gets the GPU.",
+            Self::Windows => {
+                "Choose a Windows 11 Pro or IoT Enterprise LTSC disc for automatic install with GPU-PV; \
+                 its edition and language are read from it. Other Windows discs install by hand as a plain VM \
+                 without GPU-PV."
+            }
+            Self::Ubuntu => "Choose an Ubuntu Server ISO for a guided install. GPU support is a preview.",
             _ => "Choose the disc to install from. A system Guesthouse doesn't know runs on the CPU.",
         }
     }
@@ -91,7 +96,7 @@ pub struct Dialog {
     pub place: String,
     pub place_line: Option<String>,
     pub card: usize,
-    /// The native backend was chosen. [`Dialog::on_native`] says whether the machine can have it.
+    /// The native backend was chosen. [`Dialog::backend`] says whether the machine can have it.
     pub native: bool,
     pub remote_desktop: bool,
     pub ssh: bool,
@@ -163,21 +168,43 @@ impl Dialog {
         self.facts.as_ref()?.cards.get(self.card)
     }
 
-    /// Whether there is a backend to choose: this build has the native one, and it runs this kind.
-    pub fn has_backends(&self) -> bool {
-        let native = self.facts.as_ref().is_some_and(|facts| facts.native);
-        native && self.plan.is_some() && matches!(self.source, Some(Source::Disc(_)))
-    }
-
     /// Why the native backend can't run what the disc makes, if it can't.
     pub fn native_problem(&self) -> Option<&str> {
-        let facts = self.facts.as_ref().filter(|_| self.kind() == Some(Kind::Linux))?;
-        facts.no_native_ubuntu.as_deref()
+        let facts = self.facts.as_ref()?;
+        let problem = if self.kind()? == Kind::Linux { &facts.no_native_ubuntu } else { &facts.no_native };
+        problem.as_deref()
     }
 
-    /// Whether the machine is made for the native backend. A disc chosen after it may make one it can't run.
-    pub fn on_native(&self) -> bool {
-        self.native && self.has_backends() && self.native_problem().is_none()
+    /// The backend shown in the dialog. An unchecked switch is an explicit choice of QEMU.
+    pub fn backend(&self) -> Option<VmmBackend> {
+        if !matches!(self.source, Some(Source::Disc(_))) || self.plan.is_none() {
+            return None;
+        }
+        // Even a build without the VMM must explain why the override prevents a QEMU install.
+        if !self.facts.as_ref()?.native
+            && !(self.kind() == Some(Kind::Linux) && VmmBackend::from_env() == Some(VmmBackend::Native))
+        {
+            return None;
+        }
+        Some(if self.native && self.native_problem().is_none() {
+            VmmBackend::Native
+        } else {
+            VmmBackend::Qemu
+        })
+    }
+
+    /// Why the environment keeps this machine from being made. What has no switch, as only QEMU runs it or
+    /// this build has nothing else, is QEMU's.
+    pub fn backend_conflict(&self) -> Option<String> {
+        let (kind, native) = match self.pick? {
+            // This needs nothing of the PC, and Android's image can be asked for before that is read.
+            Pick::Android | Pick::Macos => (Kind::Plain, false),
+            _ => {
+                self.facts.as_ref()?;
+                (self.kind()?, self.backend() == Some(VmmBackend::Native))
+            }
+        };
+        guesthouse_app_core::native_limits::check_new(kind, native).err().map(|why| why.0)
     }
 
     pub fn chosen_recipe(&self) -> Option<&Entry> {

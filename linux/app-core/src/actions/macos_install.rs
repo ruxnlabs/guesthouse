@@ -6,8 +6,7 @@
 //! install that's run again goes on where it stopped, and the machine stays the Mac it was first
 //! made as: a second boot image would be another Mac to Apple.
 
-use super::Task;
-use super::macos::start;
+use super::{Task, start};
 use crate::failure::{Failure, Result};
 use crate::macos_part::{self, KEXT_SET, KEXTS_FOLDER, REIMS_UTIL};
 use crate::macos_setup::{FIRMWARE_CODE_FILE, FIRMWARE_VARS_FILE, MACOS_VERSION};
@@ -163,8 +162,10 @@ pub fn install(task: &mut Task) -> Result<()> {
     make_boot_image(task, &folder)?;
     make_installer(task)?;
     // From here it starts like any Mac, into its installer until that's taken out in its settings.
-    task.machine.installing = false;
-    task.machine.save(task.context)?;
+    task.machine.change(task.context, |machine| {
+        machine.installing = false;
+        Ok(())
+    })?;
     crate::throwaway::installed(task.context, &task.machine)?;
     start(task)
 }

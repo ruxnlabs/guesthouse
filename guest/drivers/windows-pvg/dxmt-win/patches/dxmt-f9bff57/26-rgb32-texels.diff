@@ -1,0 +1,106 @@
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index d5078a4..db78d60 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -201,7 +201,9 @@ public:
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+
+     auto view = buffer->createView(view_descriptor);
+-    return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
++    // Metal exposes R32G32B32 buffers through scalar R32 views.
++    // Keep FirstElement and NumElements in the application's units.
++    return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice, Format.BytesPerTexel == 12);
+   };
+
+   virtual HRESULT STDMETHODCALLTYPE
+@@ -251,7 +253,7 @@ public:
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+
+     auto view = buffer->createView(view_descriptor);
+-    return Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);
++    return Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice, Format.BytesPerTexel == 12);
+   };
+
+   virtual HRESULT STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 4290b19..36aed01 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -103,7 +103,8 @@ using UAVTextureGPUStorage = SRVTextureGPUStorage;
+ struct UAVTexelBufferGPUStorage {
+   uint64_t resource_id;
+   uint64_t metadata;
+-  uint64_t padding[2];
++  uint64_t rgb32; // three consecutive R32 texels per element
++  uint64_t padding;
+ };
+
+ using SRVTexelBufferGPUStorage = UAVTexelBufferGPUStorage;
+@@ -310,7 +311,7 @@ public:
+   }
+
+   virtual HRESULT
+-  AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferViewKey View, BufferSlice Slice) {
++  AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferViewKey View, BufferSlice Slice, bool RGB32) {
+     if (Index >= descriptors_.size())
+       return E_INVALIDARG;
+     auto &cpu_storage = descriptors_[Index];
+@@ -324,11 +325,10 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+         auto &buffer_view = UAVBuffer->view_(View);
+-        gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
+-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
++        uint64_t metadata = (uint64_t(Slice.elementCount) << 32) | Slice.firstElement;
++        gpu_storage.UAVTexelBuffer = {buffer_view.gpu_resource_id, metadata, RGB32, 0};
+       } else {
+-        gpu_storage.UAVTexelBuffer.resource_id = 0;
+-        gpu_storage.UAVTexelBuffer.metadata = 0;
++        gpu_storage.UAVTexelBuffer = {};
+       }
+     }
+     return S_OK;
+@@ -363,7 +363,7 @@ public:
+     return S_OK;
+   }
+
+-  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) {
++  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice, bool RGB32) {
+     if (Index >= descriptors_.size())
+       return E_INVALIDARG;
+     auto &cpu_storage = descriptors_[Index];
+@@ -377,11 +377,10 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+         auto &buffer_view = Buffer->view_(View);
+-        gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
+-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
++        uint64_t metadata = (uint64_t(Slice.elementCount) << 32) | Slice.firstElement;
++        gpu_storage.SRVTexelBuffer = {buffer_view.gpu_resource_id, metadata, RGB32, 0};
+       } else {
+-        gpu_storage.UAVTexelBuffer.resource_id = 0;
+-        gpu_storage.UAVTexelBuffer.metadata = 0;
++        gpu_storage.SRVTexelBuffer = {};
+       }
+     }
+     return S_OK;
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index bbbed04..1877fcf 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -175,13 +175,13 @@ public:
+
+   virtual HRESULT AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) = 0;
+
+-  virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
++  virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice, bool RGB32) = 0;
+
+   virtual HRESULT AddUnorderedAccessView(
+       UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes
+   ) = 0;
+
+-  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
++  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice, bool RGB32) = 0;
+
+   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice) = 0;
+

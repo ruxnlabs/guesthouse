@@ -155,6 +155,16 @@ impl OutboundInterface {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl super::helper::BoundNetHelper {
+    /// Attaches a pre-opened write-only descriptor that receives a one-line notice if the
+    /// `--only-through` interface disappears, without granting filesystem paths to the sandbox.
+    pub fn with_cut_fd(mut self, fd: std::os::fd::OwnedFd) -> Self {
+        self.environment.set_cut_fd(fd);
+        self
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;

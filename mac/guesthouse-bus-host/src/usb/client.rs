@@ -97,18 +97,26 @@ impl UsbHelperClient {
     }
 
     fn call(&self, req: &UsbRequest) -> Result<UsbResponse, String> {
+        self.call_with(req, |stream, payload| write_frame(stream, payload))
+    }
+
+    fn call_with(
+        &self,
+        req: &UsbRequest,
+        write: impl FnOnce(&mut RpcStream<'_>, &[u8]) -> io::Result<()>,
+    ) -> Result<UsbResponse, String> {
         let payload = req.encode().map_err(|e| format!("encode usb request: {e}"))?;
         self.callers.fetch_add(1, Ordering::SeqCst);
         self.kick();
         let mut connection = locked(&self.stream);
         self.callers.fetch_sub(1, Ordering::SeqCst);
-        self.exchange(&mut connection, &payload, Duration::ZERO, || {})
+        self.exchange(&mut connection, |stream| write(stream, &payload), Duration::ZERO, || {})
     }
 
     fn exchange(
         &self,
         connection: &mut Option<Arc<UnixStream>>,
-        payload: &[u8],
+        write: impl FnOnce(&mut RpcStream<'_>) -> io::Result<()>,
         extra: Duration,
         sent: impl FnOnce(),
     ) -> Result<UsbResponse, String> {
@@ -116,7 +124,7 @@ impl UsbHelperClient {
         // such error so a late reply can never be mistaken for another request's reply.
         let socket = connection.take().ok_or("usb-helper disconnected")?;
         let mut stream = RpcStream { socket: &socket, deadline: Instant::now() + self.rpc_timeout + extra };
-        let answer = write_frame(&mut stream, payload)
+        let answer = write(&mut stream)
             .map_err(|e| format!("usb-helper write failed: {e}"))
             .and_then(|()| {
                 sent();
@@ -149,7 +157,7 @@ impl UsbHelperClient {
             return Ok(UsbEvent::Idle);
         }
         *waiting = Waiting::Yes;
-        let answer = self.exchange(&mut connection, &payload, wait, || drop(waiting));
+        let answer = self.exchange(&mut connection, |s| write_frame(s, &payload), wait, || drop(waiting));
         *locked(&self.waiting) = Waiting::No;
         match answer? {
             UsbResponse::Event(event) => Ok(event),
@@ -215,7 +223,30 @@ impl UsbHelperClient {
         vendor_id: u16,
         product_id: u16,
     ) -> Result<(u32, UsbDeviceSpeed), String> {
-        match self.call(&UsbRequest::Open { device_id: device_id.to_owned(), vendor_id, product_id })? {
+        let req = UsbRequest::Open { device_id: device_id.to_owned(), vendor_id, product_id };
+        Self::opened(self.call(&req)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn open_fd(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: std::os::fd::OwnedFd,
+    ) -> Result<(u32, UsbDeviceSpeed), String> {
+        let req = UsbRequest::Open { device_id: device_id.to_owned(), vendor_id, product_id };
+        Self::opened(self.call_with(&req, |stream, payload| {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, payload)?;
+            stream.socket.set_write_timeout(Some(stream.remaining()?))?;
+            let sent = crate::descriptor::send(stream.socket, &frame, device)?;
+            stream.write_all(&frame[sent..])
+        })?)
+    }
+
+    fn opened(reply: UsbResponse) -> Result<(u32, UsbDeviceSpeed), String> {
+        match reply {
             UsbResponse::Opened { handle, speed } => Ok((handle, speed)),
             UsbResponse::Err(e) => Err(e),
             other => Err(format!("unexpected usb-helper reply to open: {other:?}")),

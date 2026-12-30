@@ -432,6 +432,9 @@ fn set_up(folder: &Path) {
     }
 }
 
+#[path = "../../../vmm/src/skipped.rs"]
+mod skipped;
+
 pub fn main() {
     if env::args().nth(1).as_deref() == Some("--use-vnet") {
         pretend_bridge_helper();
@@ -447,7 +450,7 @@ pub fn main() {
         return;
     }
     if let Some(refusal) = Support::probe().refusal() {
-        println!("skipped: {refusal}");
+        skipped::skipped(refusal);
         return;
     }
     let mut failed = Vec::new();

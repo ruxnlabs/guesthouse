@@ -111,21 +111,18 @@ fn card(main: &Main) -> (String, bool) {
 }
 
 #[test]
-fn the_card_goes_to_none_with_the_switch_and_back_until_it_is_saved() {
+fn the_card_stays_auto_when_switching_to_native_backend() {
     for system in [System::Windows, System::Linux] {
         let mut main = app(Machine { system, ..machine() }, can());
         assert_eq!(card(&main), ("Auto".into(), false));
         press(&mut main);
-        assert_eq!(card(&main), ("None".into(), true));
+        assert_eq!(card(&main), ("Auto".into(), false));
         press(&mut main);
         assert_eq!((card(&main), page(&main).dirty), (("Auto".into(), false), false));
         press(&mut main);
         save(&mut main);
-        assert_eq!(main.machine().unwrap().chosen_card, Card::None);
-        assert_eq!(card(&main), ("None".into(), false));
-        // What it had before isn't known any more, so the person chooses.
-        press(&mut main);
-        assert_eq!(card(&main), ("None".into(), false));
+        assert_eq!(main.machine().unwrap().chosen_card, Card::Default);
+        assert_eq!(card(&main), ("Auto".into(), false));
     }
 }
 
@@ -227,4 +224,45 @@ fn there_is_no_page_with_the_switch_without_the_service() {
     let mut main = app(machine(), can());
     main.seen = Err(Unreached::NoService.words().to_owned());
     assert!(view_model::build(&main).machines.is_empty());
+}
+
+#[test]
+fn move_to_native_button_confirms_and_sends_job() {
+    let m = Machine { can_move_to_native: true, ..machine() };
+    let (mut main, sent) = live(m, can());
+    let mv = page(&main).native_move.expect("move button shown");
+    assert_eq!(mv.primary_action, UiAction::MoveToNative);
+    assert!(mv.can_press);
+    after(&mut main, [UiAction::MoveToNative]);
+    assert!(main.vmm_move_ask.is_some());
+    assert!(view_model::build(&main).dialog.is_some());
+    main.update(Message::VmmMoveAnswered(true));
+    assert!(main.vmm_move_ask.is_none());
+    let asked: Vec<Job> = sent.try_iter().collect();
+    assert_eq!(asked, [Job::MoveToNative("win".into())]);
+}
+
+#[test]
+fn moved_machine_shows_keep_and_move_back_and_disables_while_running() {
+    let m = Machine { vmm_backend: VmmBackend::Native, can_move_back_to_hyper_v: true, ..machine() };
+    let (mut main, sent) = live(m, can());
+    let mv = page(&main).native_move.expect("moved controls shown");
+    assert_eq!(mv.primary_action, UiAction::KeepOnNative);
+    assert_eq!(mv.secondary_action, Some(UiAction::MoveBackToHyperV));
+    assert!(mv.can_press);
+    after(&mut main, [UiAction::MoveBackToHyperV]);
+    main.update(Message::VmmMoveAnswered(true));
+    after(&mut main, [UiAction::KeepOnNative]);
+    main.update(Message::VmmMoveAnswered(true));
+    let asked: Vec<Job> = sent.try_iter().collect();
+    assert_eq!(asked, [Job::MoveBackToHyperV("win".into()), Job::KeepOnNative("win".into())]);
+
+    let running = Machine {
+        state: State::Running,
+        vmm_backend: VmmBackend::Native,
+        can_move_back_to_hyper_v: true,
+        ..machine()
+    };
+    let main = app(running, can());
+    assert!(!page(&main).native_move.unwrap().can_press);
 }

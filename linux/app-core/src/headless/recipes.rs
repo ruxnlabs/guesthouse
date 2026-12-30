@@ -1,7 +1,9 @@
 //! The recipe part of `guesthouse-vm`: choosing a recipe for a new machine, listing them, and running
 //! a machine's steps again. A recipe is shown before it is used, as the dialog shows it.
 
-use super::{follow_up, run_task};
+use super::args::NewOptions;
+use super::json_out::Output;
+use super::{follow_up, run_short_task};
 use crate::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
 use crate::context::Context;
 use crate::defaults::Sizes;
@@ -15,9 +17,8 @@ use crate::recipe::{
 use crate::settings::max_vram_gib_for;
 use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
+use serde_json::{Map, Value, json};
 use std::io::Write;
-
-use super::args::NewOptions;
 
 /// What to say when a person's own recipe is asked for without the word that says they have looked.
 const OWN_RECIPE: &str = "This is your own recipe, and what it runs goes into the machine as its administrator. \
@@ -30,16 +31,26 @@ pub(super) fn pick(
     kind: Kind,
     wanted: &str,
     yes: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<Chosen> {
     if Guest::of_kind(kind).is_none() {
         return Err(Failure::new("A plain VM has no recipes. It is installed by hand."));
     }
     let entry = find(context, kind, wanted)?;
     let file = entry.file.display().to_string();
-    writeln!(out, "{}", what_it_will_run(&entry.recipe, entry.source, &file))?;
+    writeln!(out.progress(), "{}", what_it_will_run(&entry.recipe, entry.source, &file))?;
     if entry.source == Source::Yours && !entry.recipe.steps.is_empty() && !yes {
-        return Err(Failure::new(OWN_RECIPE));
+        let mut fields = Map::new();
+        fields.insert(
+            "recipe".to_owned(),
+            json!({
+                "key": entry.key,
+                "name": entry.recipe.name,
+                "source": entry.source,
+                "file": file,
+            }),
+        );
+        return out.confirm(fields, OWN_RECIPE.to_owned());
     }
     Ok(Chosen { source: entry.source, file, recipe: entry.recipe })
 }
@@ -53,8 +64,8 @@ pub(super) fn sized(
     options: &NewOptions,
     chosen: &Chosen,
     usual: Usual,
-    out: &mut dyn Write,
-) -> Result<(Usual, Extras)> {
+    out: &mut Output<'_>,
+) -> Result<(Usual, Extras, Vec<String>)> {
     let mut asked = chosen.recipe.settings.clone();
     for (typed, setting) in [
         (options.cores, &mut asked.cores),
@@ -71,10 +82,14 @@ pub(super) fn sized(
     }
     let fitted = fit(context, kind, &asked, usual, max_vram_gib_for(context, &probe));
     for note in &fitted.notes {
-        writeln!(out, "Note: {note}")?;
+        writeln!(out.progress(), "Note: {note}")?;
     }
     let sizes = Usual { cores: fitted.cores, ram_gib: fitted.ram_gib, disk_gib: fitted.disk_gib };
-    Ok((sizes, Extras { vram_gib: fitted.vram_gib, recipe: Some(chosen.clone()), ..Extras::default() }))
+    Ok((
+        sizes,
+        Extras { vram_gib: fitted.vram_gib, recipe: Some(chosen.clone()), ..Extras::default() },
+        fitted.notes,
+    ))
 }
 
 pub(super) fn usual_of(sizes: &Sizes, cores: u32, ram_gib: u32) -> Usual {
@@ -82,8 +97,29 @@ pub(super) fn usual_of(sizes: &Sizes, cores: u32, ram_gib: u32) -> Usual {
 }
 
 /// Every recipe there is for the kinds that have them, and the files that are not recipes.
-pub(super) fn show_all(context: &Context, out: &mut dyn Write) -> Result<()> {
+pub(super) fn show_all(context: &Context, out: &mut Output<'_>) -> Result<()> {
     let listing = list(context);
+    if out.is_json() {
+        let items: Vec<Value> = listing
+            .entries
+            .iter()
+            .map(|entry| {
+                let recipe = &entry.recipe;
+                json!({
+                    "key": entry.key,
+                    "name": recipe.name,
+                    "description": recipe.description,
+                    "guest": recipe.guest.name().to_lowercase(),
+                    "source": entry.source,
+                    "file": entry.file.display().to_string(),
+                    "lean": recipe.lean,
+                    "scan_exclusions": recipe.scan_exclusions,
+                })
+            })
+            .collect();
+        return out.write_json(&json!({"recipes": items, "problems": listing.problems}));
+    }
+    let mut plain = out.plain();
     for entry in &listing.entries {
         let recipe = &entry.recipe;
         let whose = match entry.source {
@@ -91,7 +127,7 @@ pub(super) fn show_all(context: &Context, out: &mut dyn Write) -> Result<()> {
             Source::Yours => ", your own: what it runs is shown in full before it is used",
         };
         writeln!(
-            out,
+            plain,
             "{:<18} {:<8} {} ({}){whose}",
             entry.key,
             recipe.guest.name(),
@@ -100,17 +136,22 @@ pub(super) fn show_all(context: &Context, out: &mut dyn Write) -> Result<()> {
         )?;
     }
     for problem in &listing.problems {
-        writeln!(out, "Not a recipe, {problem}")?;
+        writeln!(plain, "Not a recipe, {problem}")?;
     }
     if listing.entries.is_empty() && listing.problems.is_empty() {
         let folder = context.paths.your_recipes();
-        writeln!(out, "There are no recipes. Your own go in {}, a file each.", folder.display())?;
+        writeln!(plain, "There are no recipes. Your own go in {}, a file each.", folder.display())?;
     }
     Ok(())
 }
 
 /// Runs the steps of the machine's recipe again, in the guest, which has to be running.
-pub(super) fn run_again(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn run_again(
+    context: &Context,
+    machine: &Machine,
+    wait: bool,
+    out: &mut Output<'_>,
+) -> Result<()> {
     needs_image(machine, "A recipe can't be run in Windows")?;
     let name = &machine.name;
     let Some(chosen) = read_chosen(context, machine) else {
@@ -121,13 +162,38 @@ pub(super) fn run_again(context: &Context, machine: &Machine, wait: bool, out: &
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
-    let Some(found) = run_task(context, machine, RECIPE_TASK, wait, out)? else {
-        return Ok(writeln!(out, "Running {}'s steps. status shows how far it is.", chosen.recipe.name)?);
+    let Some(found) = run_short_task(context, machine, RECIPE_TASK, wait, out)? else {
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": name,
+                "recipe": chosen.recipe.name,
+                "waited": false,
+                "ran": false,
+            }));
+        }
+        return Ok(writeln!(
+            out.plain(),
+            "Running {}'s steps. status shows how far it is.",
+            chosen.recipe.name
+        )?);
     };
-    if !found.error.is_empty() {
-        return Err(follow_up(&found, String::new()));
+    if found.failed {
+        return Err(follow_up(&found, format!("The steps of {} did not finish.", chosen.recipe.name)));
     }
-    Ok(writeln!(out, "The steps of {} ran.", chosen.recipe.name)?)
+    if !found.error.is_empty() {
+        writeln!(out.progress(), "Note: {}", found.error)?;
+    }
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "recipe": chosen.recipe.name,
+            "waited": true,
+            "ran": true,
+        }));
+    }
+    Ok(writeln!(out.plain(), "The steps of {} ran.", chosen.recipe.name)?)
 }
 
 /// Lean Windows again, in the guest, which has to be running.
@@ -135,7 +201,7 @@ pub(super) fn lean_again(
     context: &Context,
     machine: &Machine,
     wait: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     needs_image(machine, "Windows can't be made lean")?;
     let name = &machine.name;
@@ -147,17 +213,36 @@ pub(super) fn lean_again(
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
-    let Some(found) = run_task(context, machine, LEAN_TASK, wait, out)? else {
-        return Ok(writeln!(out, "Making {name} lean again. status shows how far it is.")?);
+    let Some(found) = run_short_task(context, machine, LEAN_TASK, wait, out)? else {
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": name,
+                "waited": false,
+                "ran": false,
+            }));
+        }
+        return Ok(writeln!(out.plain(), "Making {name} lean again. status shows how far it is.")?);
     };
-    if !found.error.is_empty() {
-        return Err(follow_up(&found, String::new()));
+    if found.failed {
+        return Err(follow_up(&found, format!("{name} could not be made lean.")));
     }
-    Ok(writeln!(out, "{name} is lean again.")?)
+    if !found.error.is_empty() {
+        writeln!(out.progress(), "Note: {}", found.error)?;
+    }
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "waited": true,
+            "ran": true,
+        }));
+    }
+    Ok(writeln!(out.plain(), "{name} is lean again.")?)
 }
 
 /// Has Defender scan again the folders the machine left out, in the guest, which has to be running.
-pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>) -> Result<()> {
     needs_image(machine, "What Defender scans can't be changed")?;
     let name = &machine.name;
     if crate::scan_exclusions::read_exclusions(context, machine).is_empty() {
@@ -168,14 +253,33 @@ pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &m
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
-    let Some(found) = run_task(context, machine, SCAN_ALL_TASK, wait, out)? else {
+    let Some(found) = run_short_task(context, machine, SCAN_ALL_TASK, wait, out)? else {
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": name,
+                "waited": false,
+                "ran": false,
+            }));
+        }
         return Ok(writeln!(
-            out,
+            out.plain(),
             "Having Defender scan every folder in {name}. status shows how far it is."
         )?);
     };
-    if !found.error.is_empty() {
-        return Err(follow_up(&found, String::new()));
+    if found.failed {
+        return Err(follow_up(&found, format!("Defender's scanning in {name} did not change.")));
     }
-    Ok(writeln!(out, "Defender scans every folder in {name} again.")?)
+    if !found.error.is_empty() {
+        writeln!(out.progress(), "Note: {}", found.error)?;
+    }
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "waited": true,
+            "ran": true,
+        }));
+    }
+    Ok(writeln!(out.plain(), "Defender scans every folder in {name} again.")?)
 }

@@ -82,6 +82,7 @@ fn map_callback_handles_region_window_and_region_guest_hostmem_fallback() {
         export: None,
         gate: Arc::new(Gate::default()),
         taken: Arc::new(Taken::new()),
+        lens: LensHandle::disabled(),
     });
     let user = &*shared as *const Shared as *mut c_void;
 
@@ -127,6 +128,7 @@ fn map_callback_handles_region_window_and_region_guest_hostmem_fallback() {
         export: None,
         gate: Arc::new(Gate::default()),
         taken: Arc::new(Taken::new()),
+        lens: LensHandle::disabled(),
     });
     let user_without = &*without as *const Shared as *mut c_void;
     // SAFETY: `user_without` points to `without` for the duration of the call.
@@ -157,6 +159,7 @@ fn running_set_clock_calls_optional_symbol_and_handles_absence() {
             export: None,
             gate: Arc::clone(&gate),
             taken: Arc::new(Taken::new()),
+            lens: LensHandle::disabled(),
         });
         Running {
             host: ptr::dangling_mut(),
@@ -276,4 +279,218 @@ fn canonicalize_best_effort_resolves_symlinked_support_dir_even_before_subdirs_e
         expected_support.join("kosm/machines/vm1/apple10-m4-26b123-d948e7ba/kosm-pipelines.mtl4archive")
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn log_callback_forwards_actionable_lines_to_lens_and_ignores_null_user() {
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+
+    let dir = std::env::temp_dir().join(format!("gh-pvg-dylib-log-lens-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, HOST_PAGE);
+        let shared = Box::new(Shared {
+            memory,
+            hostmem: None,
+            raise: Arc::new(|| {}),
+            export: None,
+            gate: Arc::new(Gate::default()),
+            taken: Arc::new(Taken::new()),
+            lens: session.handle(),
+        });
+        let user = &*shared as *const Shared as *mut c_void;
+        // SAFETY: both string literals are NUL-terminated and `user` points to `shared`.
+        unsafe {
+            log(ptr::null_mut(), 0, c"ignored null user".as_ptr());
+            log(user, 0, c"ctx 2: out of memory".as_ptr());
+            log(user, 1, c"ctx 5 (app): refused, error 9".as_ptr());
+            log(user, 2, c"info ignored".as_ptr());
+        }
+    }
+
+    let text = std::fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("\"space\":2,\"stopped\":false,\"reason\":\"kosm_out_of_memory\""));
+    assert!(
+        lines[1].contains("\"space\":5,\"stopped\":false,\"reason\":\"kosm_context_refused\",\"code\":9")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn map_and_raise_irq_callbacks_monitor_guest_metal_faults_via_lens() {
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+    use std::sync::atomic::AtomicUsize;
+
+    const BASE: u64 = 0x1_0000_0000;
+    const KBLOCK_GPA: u64 = BASE;
+    const KBLOCK_BYTES: u64 = 0x2_0000;
+    const HDR_BASE: u64 = BASE + KBLOCK_BYTES;
+    const GLYPH_GPA: u64 = HDR_BASE + 6 * HOST_PAGE;
+
+    let dir = std::env::temp_dir().join(format!("gh-pvg-dylib-monitor-lens-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let irqs = Arc::new(AtomicUsize::new(0));
+    {
+        let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let memory = guesthouse_helper_mac::ram::for_test(BASE, 0x4_0000);
+        let kb = memory::Window::new(&memory, KBLOCK_GPA, KBLOCK_BYTES).unwrap();
+        let glyph = memory::Window::new(&memory, GLYPH_GPA, HOST_PAGE).unwrap();
+        glyph.word(0).unwrap().store(0x1122_3344, Ordering::Release);
+
+        // Prepare valid kosm_ctx_headers for ctx 1..=6 covering all Metal 4 queue error codes.
+        for ctx in 1u32..=6 {
+            let hdr_gpa = HDR_BASE + u64::from(ctx - 1) * HOST_PAGE;
+            let hdr = memory::Window::new(&memory, hdr_gpa, HOST_PAGE).unwrap();
+            hdr.word(0).unwrap().store(0x3152_4b4b, Ordering::Release);
+            hdr.word(8).unwrap().store(ctx, Ordering::Release);
+        }
+
+        let lens = session.handle();
+        lens.attach_kosm_kernel_block(&memory, KBLOCK_GPA, KBLOCK_BYTES);
+
+        let irqs_c = Arc::clone(&irqs);
+        let shared = Box::new(Shared {
+            memory: memory.clone(),
+            hostmem: None,
+            raise: Arc::new(move || {
+                irqs_c.fetch_add(1, Ordering::Relaxed);
+            }),
+            export: None,
+            gate: Arc::new(Gate::default()),
+            taken: Arc::new(Taken::new()),
+            lens,
+        });
+        let user = &*shared as *const Shared as *mut c_void;
+
+        // SAFETY: `user` points to `shared` for the duration of these callback invocations.
+        unsafe {
+            for ctx in 1u32..=6 {
+                let hdr_gpa = HDR_BASE + u64::from(ctx - 1) * HOST_PAGE;
+                assert!(!map(user, ctx, 0, REGION_GUEST, hdr_gpa, HOST_PAGE).is_null());
+            }
+            assert!(!map(user, 1, 0, REGION_GUEST, GLYPH_GPA, HOST_PAGE).is_null());
+
+            // Simulate literal Metal 4 `enum mtl_command_queue_error` codes 1..=6.
+            for detail in 1u32..=6 {
+                let hdr_gpa = HDR_BASE + u64::from(detail - 1) * HOST_PAGE;
+                let hdr = memory::Window::new(&memory, hdr_gpa, HOST_PAGE).unwrap();
+                hdr.word(276).unwrap().store(8, Ordering::Release);
+                hdr.word(292).unwrap().store(detail, Ordering::Release);
+                hdr.word(272).unwrap().store(2, Ordering::Release);
+                kb.word(1408 + detail as usize * 256 + 160).unwrap().store(2, Ordering::Release);
+            }
+
+            raise_irq(user);
+        }
+        shared.lens.detach_kosm();
+    }
+
+    assert_eq!(irqs.load(Ordering::Relaxed), 1);
+    let text = std::fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6, "{text}");
+    assert!(lines[0].contains("\"kind\":\"gpu.queue_stall\""), "{}", lines[0]);
+    assert!(
+        lines[0]
+            .contains("\"queue\":null,\"fence_value\":null,\"reason\":\"guest_metal_timeout\",\"space\":1"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1]
+            .contains("\"space\":2,\"stopped\":false,\"reason\":\"guest_metal_not_permitted\",\"code\":2"),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[2]
+            .contains("\"space\":3,\"stopped\":false,\"reason\":\"guest_metal_out_of_memory\",\"code\":3"),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[3]
+            .contains("\"space\":4,\"stopped\":true,\"reason\":\"guest_metal_device_removed\",\"code\":4"),
+        "{}",
+        lines[3]
+    );
+    assert!(
+        lines[4]
+            .contains("\"space\":5,\"stopped\":true,\"reason\":\"guest_metal_access_revoked\",\"code\":5"),
+        "{}",
+        lines[4]
+    );
+    assert!(
+        lines[5].contains("\"space\":6,\"stopped\":false,\"reason\":\"guest_metal_internal\",\"code\":6"),
+        "{}",
+        lines[5]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn running_drop_polls_final_kosm_fault_and_detaches_monitor() {
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+
+    unsafe extern "C" fn noop_stop(_host: *mut c_void) {}
+
+    const BASE: u64 = 0x1_0000_0000;
+    const KBLOCK_GPA: u64 = BASE;
+    const KBLOCK_BYTES: u64 = 0x2_0000;
+
+    let dir = std::env::temp_dir().join(format!("gh-pvg-dylib-drop-lens-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let memory = guesthouse_helper_mac::ram::for_test(BASE, KBLOCK_BYTES);
+    let kb = memory::Window::new(&memory, KBLOCK_GPA, KBLOCK_BYTES).unwrap();
+    {
+        let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let lens = session.handle();
+        lens.attach_kosm_kernel_block(&memory, KBLOCK_GPA, KBLOCK_BYTES);
+        let gate = Arc::new(Gate::default());
+        let shared = Box::new(Shared {
+            memory: memory.clone(),
+            hostmem: None,
+            raise: Arc::new(|| {}),
+            export: None,
+            gate: Arc::clone(&gate),
+            taken: Arc::new(Taken::new()),
+            lens: lens.clone(),
+        });
+        let running = Running {
+            host: ptr::dangling_mut(),
+            stop: noop_stop,
+            gpu_busy: None,
+            modes: None,
+            set_clock: None,
+            _shared: shared,
+            _doorbell: None,
+            _archive: None,
+            reporter: None,
+            gate,
+        };
+        // Fault occurs with no IRQ before `Running` drops.
+        kb.word(1408 + 7 * 256 + 160).unwrap().store(2, Ordering::Release);
+        drop(running);
+        // After drop, monitor is detached so further transitions emit nothing.
+        kb.word(1408 + 8 * 256 + 160).unwrap().store(2, Ordering::Release);
+        lens.poll_kosm_faults();
+    }
+
+    let text = std::fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("\"space\":7,\"stopped\":false,\"reason\":\"guest_context_lost\""));
+    std::fs::remove_dir_all(dir).unwrap();
 }

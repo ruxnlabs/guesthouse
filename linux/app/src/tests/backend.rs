@@ -5,7 +5,7 @@ use super::{act, app_with, machines, run_jobs};
 use crate::actions::storage::keep_up;
 use crate::app::App;
 use guesthouse_app_core::actions::Task;
-use guesthouse_app_core::backend_switch::{SWITCH_TASK, switch};
+use guesthouse_app_core::backend_switch::{COPY_TASK as SWITCH_TASK, switch_keeping as switch};
 use guesthouse_app_core::machine::load;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::{Scratch, with_native_backend};
@@ -21,6 +21,7 @@ fn on_the_card(scratch: &Scratch, has_native: bool) -> App {
     let mut all = machines(scratch);
     all[0].nvme = true;
     all[0].virtio_net = true;
+    all[0].tpm = true;
     let disk = all[0].disk.clone();
     std::fs::create_dir_all(std::path::Path::new(&disk).parent().unwrap()).unwrap();
     let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2", &disk, "1G"]).status().unwrap();
@@ -65,8 +66,9 @@ fn the_switch_says_what_it_takes_and_starts_only_with_a_yes() {
     let mut app = on_the_card(&scratch, true);
     let now = card(&app);
     assert_eq!((now.native, now.can_change, now.subtitle.as_str()), (false, true, "Runs on QEMU"));
-    let model = storage(&mut app, StorageAction::AskSwitchBackend);
-    assert_eq!(asking(&model), Some(StorageAsk::SwitchBackend { native: true, cost: None }));
+    assert!(now.copy_only);
+    let model = storage(&mut app, StorageAction::AskCopyBackend);
+    assert_eq!(asking(&model), Some(StorageAsk::SwitchBackend { native: true, keep_old: true, cost: None }));
     // Nothing starts before it is known what it takes.
     storage(&mut app, StorageAction::Confirm);
     assert_eq!(app.jobs.whats(), ["plan switch w11"]);
@@ -78,7 +80,7 @@ fn the_switch_says_what_it_takes_and_starts_only_with_a_yes() {
     assert!(cost.contains("written again") && cost.contains("can go back"), "{cost}");
     let model = storage(&mut app, StorageAction::Confirm);
     assert_eq!(asking(&model), None);
-    assert!(app.jobs.whats().contains(&"switch_backend w11".to_owned()), "{:?}", app.jobs.whats());
+    assert!(app.jobs.whats().contains(&"switch_keeping_disks w11".to_owned()), "{:?}", app.jobs.whats());
 }
 
 #[test]
@@ -135,6 +137,7 @@ fn what_a_switch_kept_can_be_gone_back_to_and_forgotten() {
     };
     assert_eq!(disk, before.disk);
     assert!(body.contains("What was done on it since is not in there."), "{body}");
+    assert!(body.contains(guesthouse_app_core::backend_offer::BITLOCKER), "{body}");
     storage(&mut app, StorageAction::Confirm);
     assert!(app.jobs.whats().contains(&"put_old_disk_back w11".to_owned()));
     app.jobs.take();
@@ -148,4 +151,56 @@ fn what_a_switch_kept_can_be_gone_back_to_and_forgotten() {
     assert!(body.contains("None of them is deleted"), "{body}");
     storage(&mut app, StorageAction::Confirm);
     assert!(app.jobs.whats().contains(&"forget_old_disk w11".to_owned()));
+}
+
+#[test]
+fn the_normal_switch_on_raw_keeps_the_disk_and_ignores_a_stale_copy_estimate() {
+    use guesthouse_app_core::disk_image::format::DiskFormat;
+
+    let scratch = Scratch::new();
+    let mut app = on_the_card(&scratch, true);
+    let mut raw = load(&app.context, "w11").unwrap();
+    raw.disk = scratch.write("disk.raw", [0; 8192]).display().to_string();
+    raw.disk_format = Some(DiskFormat::Raw);
+    raw.save(&app.context).unwrap();
+    app.entry_mut("w11").unwrap().machine = raw;
+    read(&mut app);
+    assert!(!card(&app).copy_only);
+    storage(&mut app, StorageAction::AskCopyBackend);
+    let model = storage(&mut app, StorageAction::AskSwitchBackend);
+    assert_eq!(asking(&model), Some(StorageAsk::SwitchBackend { native: true, keep_old: false, cost: None }));
+    run_jobs(&mut app);
+    let Some(StorageAsk::SwitchBackend { keep_old: false, cost: Some(cost), .. }) =
+        asking(&crate::view_model::build(&app))
+    else {
+        panic!("no direct switch question")
+    };
+    assert!(cost.contains("No copy is made"), "{cost}");
+    storage(&mut app, StorageAction::Confirm);
+    assert!(app.jobs.whats().contains(&"switch_backend w11".to_owned()));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn opting_in_offers_a_direct_qcow2_switch_but_still_checks_the_jail_before_asking() {
+    const FLAG: &str = "GUESTHOUSE_VMM_QCOW2";
+    if std::env::var(FLAG).as_deref() != Ok("1") {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut app = on_the_card(&scratch, true);
+    assert!(!card(&app).copy_only);
+    let model = storage(&mut app, StorageAction::AskSwitchBackend);
+    assert_eq!(asking(&model), Some(StorageAsk::SwitchBackend { native: true, keep_old: false, cost: None }));
+    run_jobs(&mut app);
+    // The test install has no jail launcher. No confirmation may switch the machine.
+    storage(&mut app, StorageAction::Confirm);
+    assert!(!app.jobs.whats().contains(&"switch_backend w11".to_owned()));
+    assert_eq!(load(&app.context, "w11").unwrap().vmm_backend, VmmBackend::Qemu);
 }

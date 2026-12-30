@@ -205,8 +205,8 @@ impl Driver {
         Ok(block.NumBytesToTrim)
     }
 
-    /// Gives where the addresses are.
-    pub fn reserve_addresses(&self, adapter: u32, ask: &Reserve) -> Result<u64, Status> {
+    /// Gives where the addresses are, and the paging fence value when reserving zero-backed addresses.
+    pub fn reserve_addresses(&self, target: u32, ask: &Reserve) -> Result<(u64, u64), Status> {
         let mut block = d3d::D3DDDI_RESERVEGPUVIRTUALADDRESS {
             BaseAddress: ask.base,
             MinimumAddress: ask.lowest,
@@ -214,12 +214,13 @@ impl Driver {
             Size: ask.bytes,
             ..Default::default()
         };
-        block.Anonymous1.hAdapter = adapter;
+        block.Anonymous1.hPagingQueue = target;
         block.Anonymous2.ReservationType = ask.kind;
         block.Anonymous3.DriverProtection = ask.driver_protection;
         // SAFETY: a block without pointers.
         unsafe { self.call(&mut block) }?;
-        Ok(block.VirtualAddress)
+        // SAFETY: both union arms are plain u64 values.
+        Ok((block.VirtualAddress, unsafe { block.Anonymous4.PagingFenceValue }))
     }
 
     /// Gives the status, which may say that a fence tells when it's done, where it is, and that fence's value.

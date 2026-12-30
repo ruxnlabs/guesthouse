@@ -452,6 +452,9 @@ fn tpm_runs_jailed() -> bool {
     answered && kept
 }
 
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 pub fn main() {
     // The launcher gives its bridge helper no variables, so only its arguments tell it apart.
     if ["--fd=", "--br="].iter().all(|flag| env::args().any(|word| word.starts_with(flag))) {
@@ -463,7 +466,7 @@ pub fn main() {
         return;
     }
     if let Some(refusal) = Support::probe().refusal() {
-        println!("skipped: {refusal}");
+        skipped::skipped(refusal);
         return;
     }
     // SAFETY: no thread exists yet. Ubuntu's SSH port, which a real VM may hold.
@@ -472,13 +475,13 @@ pub fn main() {
     if passt_installed() {
         cases.push(Case::Passt);
     } else {
-        println!("on passt ... skipped, as passt isn't installed");
+        skipped::skipped("passt is not installed");
     }
     if vm_args_program("swtpm") && vm_args_program("swtpm_ioctl") {
         assert!(tpm_runs_jailed(), "the TPM, jailed");
         println!("the TPM, jailed ... ok");
     } else {
-        println!("the TPM ... skipped, as swtpm isn't installed");
+        skipped::skipped("swtpm or swtpm_ioctl is not installed");
     }
     for on in cases {
         assert!(run_jailed(false, on), "jailed, without namespaces, {on:?}");
@@ -487,7 +490,7 @@ pub fn main() {
             assert!(run_jailed(true, on), "jailed, in namespaces, {on:?}");
             println!("in namespaces, {on:?} ... ok");
         } else {
-            println!("in namespaces, {on:?} ... skipped, as bubblewrap can't make them here");
+            skipped::skipped(&format!("bubblewrap can't make namespaces here ({on:?})"));
         }
     }
 }

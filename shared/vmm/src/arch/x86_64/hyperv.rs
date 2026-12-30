@@ -12,6 +12,8 @@ pub const HYPERV_DEFAULT_VENDOR_ID: [u8; 12] = *b"Microsoft Hv";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HypervConfig {
     pub enabled: bool,
+    /// Also advertise KVM paravirtualization at the secondary CPUID base.
+    pub expose_kvm: bool,
     pub relaxed: bool,
     pub vapic: bool,
     pub spinlocks: u32,
@@ -36,6 +38,7 @@ impl HypervConfig {
     pub const fn disabled() -> Self {
         Self {
             enabled: false,
+            expose_kvm: true,
             relaxed: false,
             vapic: false,
             spinlocks: 0,
@@ -59,6 +62,7 @@ impl HypervConfig {
     pub const fn windows_default(hide_nested_virt: bool) -> Self {
         Self {
             enabled: true,
+            expose_kvm: true,
             relaxed: true,
             vapic: true,
             spinlocks: HYPERV_DEFAULT_SPINLOCKS,
@@ -187,14 +191,18 @@ pub fn merge_hyperv_cpuid(
     if cfg.enabled {
         // Move only an actual KVM signature and its PV features. Re-merging
         // an existing Hyper-V table must not turn it into a second signature.
-        let kvm = base.iter().any(|e| {
-            e.function == HV_BASE
-                && e.ebx == u32::from_le_bytes(*b"KVMK")
-                && e.ecx == u32::from_le_bytes(*b"VMKV")
-                && e.edx == u32::from_le_bytes(*b"M\0\0\0")
-        });
+        let kvm = cfg.expose_kvm
+            && base.iter().any(|e| {
+                e.function == HV_BASE
+                    && e.ebx == u32::from_le_bytes(*b"KVMK")
+                    && e.ecx == u32::from_le_bytes(*b"VMKV")
+                    && e.edx == u32::from_le_bytes(*b"M\0\0\0")
+            });
         let has_features = base.iter().any(|e| e.function == HV_INTERFACE);
         out.retain_mut(|e| {
+            if !cfg.expose_kvm && (HV_BASE + 0x100..=HV_INTERFACE + 0x100).contains(&e.function) {
+                return false;
+            }
             if !(HV_BASE..HV_BASE + 0x100).contains(&e.function) {
                 return true;
             }
@@ -367,6 +375,11 @@ mod tests {
         assert_eq!(leaf(&merged, HV_BASE + 0x100).eax, HV_BASE + 0x101);
         assert_eq!(leaf(&merged, HV_BASE + 0x101).eax, 0x1234);
         assert_eq!(merge_hyperv_cpuid(&merged, &cfg, &[]), merged);
+        let single = HypervConfig { expose_kvm: false, ..cfg };
+        let only_hv = merge_hyperv_cpuid(&base, &single, &[]);
+        assert_eq!(leaf(&only_hv, HV_INTERFACE).eax, 0x3123_7648);
+        assert!(!only_hv.iter().any(|e| (HV_BASE + 0x100..=HV_INTERFACE + 0x100).contains(&e.function)));
+        assert_eq!(only_hv, merge_hyperv_cpuid(&merged, &single, &[]));
         let visible = merge_hyperv_cpuid(&base, &HypervConfig::windows_default(false), &[]);
         assert_eq!(leaf(&visible, 1).ecx, (1 << 31) | 0x21);
         assert_eq!(leaf(&visible, 0x8000_0001).ecx, 7);

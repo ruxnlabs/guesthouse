@@ -89,7 +89,7 @@ pub(crate) fn hold(disk: &Path) -> Result<HeldDisk, NotHeld> {
     hold_within(disk, LAST_USER_LEAVES)
 }
 
-fn hold_within(disk: &Path, patience: Duration) -> Result<HeldDisk, NotHeld> {
+pub(crate) fn hold_within(disk: &Path, patience: Duration) -> Result<HeldDisk, NotHeld> {
     let Some((file, writable)) = open_disk(disk).map_err(NotHeld::Unknown)? else {
         return Ok(HeldDisk { file: None });
     };
@@ -142,7 +142,7 @@ fn try_hold(file: &File, writable: bool) -> io::Result<bool> {
 }
 
 /// As `guesthouse-vmm` has it, which goes on without a lock for the same ones.
-fn has_no_locks(error: &io::Error) -> bool {
+pub(crate) fn has_no_locks(error: &io::Error) -> bool {
     let known = [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL];
     Errno::from_io_error(error).is_some_and(|error| known.contains(&error))
 }

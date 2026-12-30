@@ -89,6 +89,14 @@ fn actions(m: &MachineVm, cx: &PageCx) -> Vec<AnyElement> {
         large_btn("ov-open-screen", "Open Screen", kind, m.can_screen, p, open).into_any_element()
     };
 
+    // One that can go on now is offered it whatever is under way, as that may be waiting for the guest.
+    let resume = m.power_menu.iter().find(|entry| entry.ask == PowerAsk::Continue);
+    let resume = resume.filter(|entry| m.status == MachineStatus::Paused || entry.enabled).map(|entry| {
+        let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(key(), entry.ask)));
+        large_btn("ov-pause", &entry.label, BtnKind::Primary, entry.enabled, p, cx.on(action))
+            .into_any_element()
+    });
+
     if matches!(m.status, MachineStatus::Installing { .. }) {
         if m.can_cancel_install {
             let cancel = cx.on(UiAction::CancelInstall(key()));
@@ -101,25 +109,21 @@ fn actions(m: &MachineVm, cx: &PageCx) -> Vec<AnyElement> {
         }
         if m.can_screen {
             let watch = cx.on(UiAction::OpenScreen(key()));
+            let kind = if resume.is_some() { BtnKind::Secondary } else { BtnKind::Primary };
             row.push(
-                large_btn("ov-open-screen", "Watch It Install", BtnKind::Primary, true, p, watch)
-                    .into_any_element(),
+                large_btn("ov-open-screen", "Watch It Install", kind, true, p, watch).into_any_element(),
             );
         }
+        row.extend(resume);
         return row;
     }
 
     if m.can_stop {
         row.push(stop_button(m, cx));
     }
-    let resume = m.power_menu.iter().find(|entry| entry.ask == PowerAsk::Continue);
-    if let Some(entry) = resume.filter(|_| m.status == MachineStatus::Paused) {
-        let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(key(), entry.ask)));
+    if let Some(resume) = resume {
         row.push(screen(BtnKind::Secondary));
-        row.push(
-            large_btn("ov-pause", &entry.label, BtnKind::Primary, entry.enabled, p, cx.on(action))
-                .into_any_element(),
-        );
+        row.push(resume);
     } else if m.no_screen && m.status.is_active() {
         // SSH and the console are its ways in.
     } else if m.status.is_active() || m.status == MachineStatus::Paused || stopping_screen(m).is_some() {

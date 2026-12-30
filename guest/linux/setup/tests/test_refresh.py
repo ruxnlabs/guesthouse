@@ -42,7 +42,7 @@ class Root:
     def run(self, *arguments):
         environment = dict(os.environ, NVFWD_ROOT=self.root, CALLS=self.calls, PATH=f"{self.bin}:/usr/bin:/bin")
         return subprocess.run(["bash", os.path.join(self.image, "setup/refresh.sh"), *arguments],
-                              env=environment, capture_output=True, text=True)
+                              env=environment, capture_output=True, text=True, start_new_session=True)
 
     def path(self, name):
         return os.path.join(self.root, name)
@@ -54,6 +54,26 @@ class Root:
     def lines(self, start):
         with open(self.calls) as f:
             return [line.strip() for line in f if line.startswith(start)]
+
+    def assert_done_again_when_cut_off(self, test):
+        """The guest loses its power each time the new files are about to be on the disk, and takes them again."""
+        for cut in (1, 2):
+            shutil.rmtree(self.installed)
+            shutil.copytree(GUEST, self.installed, ignore=shutil.ignore_patterns("__pycache__"))
+            write(os.path.join(self.installed, "check.sh"), OLD_MARK)
+            if os.path.exists(self.path("var/lib/nvfwd/guest-files")):
+                os.remove(self.path("var/lib/nvfwd/guest-files"))
+            open(self.calls, "w").close()
+            self.fake("sync", f'[ "$(grep -c ^sync "$CALLS")" != {cut} ] || kill -9 0')
+            test.assertEqual(self.run("--if-changed").returncode, -9)
+            test.assertEqual(len(self.lines("sync")), cut)
+            if cut == 1:
+                test.assertEqual(self.read("usr/lib/nvfwd/check.sh"), OLD_MARK, "the old ones stay until then")
+            self.fake("sync", "exit 0")
+            test.assertEqual(self.run("--if-changed").returncode, 0)
+            test.assertNotEqual(self.read("usr/lib/nvfwd/check.sh"), OLD_MARK)
+            test.assertFalse(os.path.exists(self.installed + ".new"))
+            test.assertEqual(self.run("--if-changed").returncode, 3)
 
 
 class UbuntuRefresh(unittest.TestCase):
@@ -118,6 +138,9 @@ class UbuntuRefresh(unittest.TestCase):
         self.assertEqual(self.guest.lines("systemctl"), [])
         self.assertEqual(self.guest.run().returncode, 0, "asked by hand, it runs anyway")
 
+    def test_a_guest_cut_off_before_the_files_are_on_the_disk_takes_them_again(self):
+        self.guest.assert_done_again_when_cut_off(self)
+
     def test_the_wrapper_is_refreshed_where_the_first_boot_diverted_xwayland(self):
         write(self.guest.path("usr/bin/Xwayland.real"), "")
         self.guest.run()
@@ -174,6 +197,9 @@ class OwnRefresh(unittest.TestCase):
         self.assertFalse(os.path.exists(self.guest.path("var/lib/nvfwd/guest-files")))
         self.guest.fake("systemctl", "exit 0")
         self.assertEqual(self.guest.run("--if-changed").returncode, 0)
+
+    def test_a_hand_installed_guest_cut_off_before_the_files_are_on_the_disk_takes_them_again(self):
+        self.guest.assert_done_again_when_cut_off(self)
 
     def test_a_missing_powerdevilrc_is_written(self):
         self.guest.run()

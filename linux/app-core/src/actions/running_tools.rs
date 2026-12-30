@@ -2,12 +2,13 @@
 //! them (`keep_guest_current`), and a machine that stays on kept the ones its start brought. The app
 //! finds such a machine at its look at what runs, as after the update it starts again, and has its
 //! tools brought to this app's in the background, as a start would: the guest's folder's rights, then
-//! the tools, with the hand-over to a new service and the session's helpers taking the new program.
-//! Not the driver store, which may restart Windows, nor the serial port's driver, which Windows takes
-//! only at a boot. Once for each build of the app: the started-on note (`started_on.rs`) says which
-//! build's tools the machine has, so a machine with this build's costs nothing, and one with no note
-//! costs one question, the version its tools have, before anything is sent. Tools of a later version
-//! than this build's, as Guesthouse Tools' setup run by hand installs, are left as they are.
+//! the tools, with the hand-over to a new service and the session's helpers taking the new program. Not
+//! the driver store, which may restart Windows, nor the serial port's driver: a VM that an older app
+//! started may have no port for the host's commands. Once for each build of the app: the started-on
+//! note (`started_on.rs`) says which build's tools the machine has, so a machine with this build's
+//! costs nothing, and one with no note costs one question, the version its tools have, before anything
+//! is sent. Tools of a later version than this build's, as Guesthouse Tools' setup run by hand
+//! installs, are left as they are.
 
 use super::{Task, guest_tools, install};
 use crate::context::Context;

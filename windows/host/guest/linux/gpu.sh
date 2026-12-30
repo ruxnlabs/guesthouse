@@ -13,9 +13,21 @@ say_each() {
 }
 
 # Hyper-V has its network card, its sockets and GPU-PV on its bus. Guesthouse's own VMM can have the bus
-# too, with the clock and the sockets on it, but its network card is virtio's and it has no GPU-PV. Its name
-# in the firmware's tables tells the two apart.
+# too, with the clock, sockets, and GPU-PV on it, while its network card is virtio's and it has no ghkms.
+# Its name in the firmware's tables tells the two apart.
 if [ -d /sys/bus/vmbus ] && ! grep -qsx Guesthouse /sys/class/dmi/id/sys_vendor; then on_hyper_v=yes; else on_hyper_v=no; fi
+has_gpupv=$on_hyper_v
+if [ "$has_gpupv" = no ] && [ -d /sys/bus/vmbus/devices ]; then
+    for cid in /sys/bus/vmbus/devices/*/class_id; do
+        [ -r "$cid" ] || continue
+        case $(tr '[:upper:]' '[:lower:]' < "$cid") in
+            *dde9cbc0-5060-4436-9448-ea1254a5d177* | *6e382d18-3336-4f4b-acc4-2b7703d4df4a*)
+                has_gpupv=yes
+                break
+                ;;
+        esac
+    done
+fi
 
 # The listener for the host's request to shut down is a service of its own, so it outlives this
 # script. A guest installed before it existed has none, and this script comes from the files disk at
@@ -187,8 +199,8 @@ fi
 
 # Without GPU-PV dxgkrnl never loads, so building it would only fetch its compiler and its
 # source again at every start.
-if [ "$on_hyper_v" = no ]; then
-    say "dxgkrnl: not built, as this machine isn't on Hyper-V"
+if [ "$has_gpupv" = no ]; then
+    say "dxgkrnl: not built, as this machine has no GPU-PV"
 elif ! modprobe dxgkrnl 2> /dev/null; then
     say "dxgkrnl: building it for $(uname -r)"
     log=/var/log/guesthouse-dxgkrnl.log
@@ -269,7 +281,11 @@ if [ -e /dev/dxg ]; then say "dxg: present"; else say "dxg: missing"; fi
 for driver in /usr/lib/wsl/drivers/*; do
     [ -d "$driver" ] && say "host driver: ${driver##*/}"
 done
-if [ "$on_hyper_v" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
-    /usr/lib/wsl/lib/nvidia-smi -L 2>&1 | say_each nvidia-smi
+if [ "$has_gpupv" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
+    if [ -f /usr/lib/wsl/lib/libdxcore.so ]; then
+        /usr/lib/wsl/lib/nvidia-smi -L 2>&1 | say_each nvidia-smi
+    else
+        say "nvidia-smi: skipped (no libdxcore.so on host; install WSL for CUDA/nvidia-smi)"
+    fi
 fi
 say "report done"

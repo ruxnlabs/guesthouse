@@ -261,14 +261,26 @@ impl Link {
     /// numbers come from the VMM, and another could be a handle of this program's.
     pub fn close_opened(&self, opened: impl Iterator<Item = u64>) {
         if matches!(&self.stream, Stream::Vmm(pipes) if pipes.memory.is_none()) {
-            let mut handles: Vec<u64> = opened.collect();
-            handles.sort_unstable();
-            handles.dedup();
-            for handle in handles {
-                // SAFETY: a shared texture's handle, which nothing in this program keeps once it is opened.
-                let _ = unsafe { CloseHandle(HANDLE(handle as _)) };
-            }
+            close_handle_list(opened);
         }
+    }
+
+    /// Closes duplicated `DxgkSharedResource` handles received via `Packet::GpuHandles`, even when
+    /// the link also carries shared frame memory for fallback frames.
+    pub fn close_gpu_handles(&self, opened: impl Iterator<Item = u64>) {
+        if matches!(&self.stream, Stream::Vmm(_)) {
+            close_handle_list(opened);
+        }
+    }
+}
+
+fn close_handle_list(opened: impl Iterator<Item = u64>) {
+    let mut handles: Vec<u64> = opened.collect();
+    handles.sort_unstable();
+    handles.dedup();
+    for handle in handles {
+        // SAFETY: a shared texture's handle, which nothing in this program keeps once it is opened.
+        let _ = unsafe { CloseHandle(HANDLE(handle as _)) };
     }
 }
 

@@ -129,6 +129,10 @@ impl MachineConfig {
                     cfg.boot_order = Some(BootOrder::parse(&v)?);
                 }
                 "--kernel" => cfg.kernel = Some(PathBuf::from(next_val("--kernel", &mut iter)?)),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                "--uefi-kernel" => {
+                    cfg.uefi_kernel = Some(PathBuf::from(next_val("--uefi-kernel", &mut iter)?))
+                }
                 "--initrd" => cfg.initrd = Some(PathBuf::from(next_val("--initrd", &mut iter)?)),
                 "--append" => cfg.append = Some(next_val("--append", &mut iter)?),
                 "--disk-controller" => {
@@ -139,6 +143,15 @@ impl MachineConfig {
                 "--disk-queues" => {
                     let v = next_val("--disk-queues", &mut iter)?;
                     cfg.disk_queues = v.parse::<u16>().map_err(|_| format!("invalid --disk-queues '{v}'"))?;
+                }
+                #[cfg(target_os = "linux")]
+                "--on-disk-full" => {
+                    let v = next_val("--on-disk-full", &mut iter)?;
+                    cfg.pause_on_disk_full = match v.as_str() {
+                        "pause" => true,
+                        "report" => false,
+                        _ => return Err("expected --on-disk-full pause or report".into()),
+                    };
                 }
                 "--disk-flush" => {
                     let v = next_val("--disk-flush", &mut iter)?;
@@ -151,6 +164,10 @@ impl MachineConfig {
                 "--ram-swap-mb" => {
                     let v = next_val("--ram-swap-mb", &mut iter)?;
                     cfg.ram_swap_mb = v.parse::<u64>().map_err(|_| format!("invalid --ram-swap-mb '{v}'"))?;
+                }
+                "--hvsock" => {
+                    let v = next_val("--hvsock", &mut iter)?;
+                    cfg.hvsock = parse_bool_flag("--hvsock", &v)?;
                 }
                 "--no-net" => {
                     let v = next_val("--no-net", &mut iter)?;
@@ -386,6 +403,15 @@ impl MachineConfig {
                     let v = next_val("--halt-poll-ns", &mut iter)?;
                     cfg.halt_poll_ns =
                         Some(v.parse::<u32>().map_err(|_| format!("invalid --halt-poll-ns '{v}'"))?);
+                }
+                "--huge-pages" => {
+                    cfg.huge_pages = match next_val("--huge-pages", &mut iter)?.as_str() {
+                        "auto" => true,
+                        "off" => false,
+                        other => {
+                            return Err(format!("invalid --huge-pages '{other}' (expected auto or off)"));
+                        }
+                    };
                 }
                 "--disk-cow" => {
                     let v = next_val("--disk-cow", &mut iter)?;
@@ -673,8 +699,10 @@ Options:
                                   EL2 hosts only, default: 0). On Windows it can't have --hyperv on then
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
-  --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
-  --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
+  --code <path>                   Read-only UEFI code flash image (OVMF_CODE.fd on x86_64, edk2-aarch64-code.fd on
+                                  ARM64)
+  --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd), one that belongs to --code. x86_64
+                                  firmware built for SMM doesn't start without it, and other forgets its settings
   --uefi-vars <path>              Such a file kept outside of the guest, for firmware built with QEMU_PV_VARS
                                   (Windows hosts only, instead of --vars)
   --secure-boot <0|1>             With --uefi-vars: whether Secure Boot is on, once there is a platform key. The
@@ -683,27 +711,40 @@ Options:
                                   signature, until this process ends (default: 0)
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
-                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
-                                  for a host drive left open, is Linux only. On Windows it is
-                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it
+                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"|\"nbd-image\"} for \"path\",
+                                  for a host drive or an image left open, is Linux only. On Windows it is
+                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it.
+                                  A throwaway nbd-image needs a read-only export, \"cow\":\"overlay\" and a
+                                  nameless file in \"scratch_fd\"
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
   --xhci <0|1>                    Attach xHCI 1.1 controller with USB HID + CD-ROM (default: 1 Windows/CD-ROM/USB)
+  --camera-sock <path>            Attach a USB camera on xHCI, whose pictures come over this Unix socket, on Windows
+                                  over a pipe from its helper
   --usb-helper-sock <path>        Out-of-process UsbHelper Unix socket for sandboxed host USB passthrough
   --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
-  --kernel <path>                 Direct-boot ARM64 Linux kernel image via fw_cfg
-  --initrd <path>                 Initrd image paired with --kernel via fw_cfg
-  --append <cmdline>              Kernel command line paired with --kernel via fw_cfg
+  --kernel <path>                 Linux kernel to start: a bzImage on x86_64, an Image on ARM64
+  --uefi-kernel <path>            Have OVMF start a Linux EFI image via fw_cfg (Linux x86_64, requires --code)
+  --initrd <path>                 Initrd image paired with --kernel or --uefi-kernel
+  --append <cmdline>              Command line for --kernel or --uefi-kernel
   --disk-controller <virtio|nvme> Primary boot disk controller, on Linux also sata (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
-  --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
+  --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4). UEFI firmware needs 2 to start
+                                  from an NVMe disk
+  --on-disk-full <action>         Linux: report (default) or pause on a full host disk
+                                  Continue retries held writes, zeroes and discards.
+                                  If space runs out only on flush, even with qcow2,
+                                  the guest gets an error. A retry cannot prove the
+                                  earlier writes reached disk, so the VM ends as unsaved.
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
+  --hvsock <0|1>                  Private Hyper-V sockets in --run-dir (Windows on Linux x86_64, default 0)
   --no-net <0|1>                  Disable networking (omit 00:01.0 virtio-net-pci; default: 0)
-  --net-card <virtio|hyperv>      The guest's network card. Windows brings a driver along for hyperv, which is on
-                                  the VMBus and needs --hyperv (Windows, default: virtio)
+  --net-card <virtio|hyperv|netvsp>
+                                  Guest network card (default: virtio). Hyper-V Ethernet uses hyperv with
+                                  --hyperv on Windows or netvsp with --net-helper-sock on Linux x86_64
   --mac <xx:xx:xx:xx:xx:xx>       Guest MAC address
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
   --mtu <bytes>                   NIC MTU (default: 32768 with Guesthouse-Net, else 1500)
@@ -728,8 +769,8 @@ Options:
                                   alone. Only the system, administrators and its owner may open it
   --new-full-tpm-state <path>     The same for --tpm-program. Neither TPM can read the other's file
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
-  --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
-  --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd
+  --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock (Mac hosts only)
+  --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd (Mac hosts only)
   --pvg-hostmem-mb <MiB>          pvg-fwd BAR 2 hostmem in MiB (default: 512 Linux, 0 Windows; 0 disables)
   --pvg-kosm-only <0|1>           Expose Kosmodrom-only 1af4:10f1 identity (default: 1)
   --guesthouse-bus <services>     Attach guesthouse-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
@@ -737,6 +778,9 @@ Options:
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
   --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Guesthouse-FS
   --audio-helper-sock <path>      Out-of-process AudioHelper Unix socket for sandboxed CoreAudio
+  --sound-sock <path>             Attach an HD Audio card, played by the sound helper that serves this Unix socket, on
+                                  Windows this pipe (x86_64 Linux and Windows hosts)
+  --sound-microphone <0|1>        Give that card a microphone too (default: 0)
   --net-helper-sock <path>        NetHelper Unix socket the guest's network goes through, Guesthouse-Net's or virtio-net's
   --link-net-helper-sock <path>   NetHelper Unix socket of a second card, the private link to the host (Linux)
   --link-net-mac <mac>            MAC address of the private link's card
@@ -767,9 +811,12 @@ Options:
                                   --serial-sock still gets it
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
                                   on a pipe, by its full name, \\\\.\\pipe\\...
-  --virtio-serial <0|1>           Attach a virtio-serial-pci controller, also without a port (default: 0); not on a Mac
+  --virtio-serial <0|1>           Attach a virtio-serial-pci controller, also without a port (default: 0)
   --virtio-serial-port <name=sock> Named port on that controller, served on a Unix socket (0600; repeatable); on
-                                  Windows on a pipe, by its full name; not on a Mac
+                                  Windows on a pipe, by its full name
+  --virtio-serial-session-port <name=sock>
+                                  Same as --virtio-serial-port, but hangs up the host client when the guest
+                                  closes an opened port or resets the device
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
                                   full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
@@ -777,6 +824,7 @@ Options:
                                   on Windows it also has to be started in a container of its own
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
+  --huge-pages <auto|off>         Let guest RAM have huge pages where the host has them to give (default: auto; Linux KVM)
   --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).
                                   Writes go to a nameless file beside the image, or to a disk spec's \"scratch_fd\"
   --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid); on Windows
@@ -790,7 +838,8 @@ Options:
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation
-  --smm <auto|on|off>             x86_64 Q35 System Management Mode policy (default: auto)
+  --smm <auto|on|off>             x86_64 Q35 System Management Mode policy (default: auto). Firmware built without
+                                  SMM needs off, or it loses its variables. Firmware built for it hangs with off
   --hyperv [auto|on|off]          Hyper-V enlightenments and VMBus policy (default: auto)
   --gpupv-iomem-fd <fd>           Pre-opened sealed memfd for GPU-PV VMBus IOMEM window (>= 3)
   --iommufd <fd>                  Pre-opened /dev/iommu file descriptor for VFIO passthrough (>= 3; Linux x86_64)
@@ -804,8 +853,8 @@ Options:
   --gpupv-render-hostcaps <u32>   GPU-PV host capability mask for gpupv-render (default: 1)
   --gpupv-vgpu-guid <uuid>        Override vGPU instance GUID for gpupv-vgpu and gpupv-render
   --gpu-card <whose>              Windows: the guest uses the PC's graphics card too: amd | nvidia (only tried on
-                                  one card so far) | standin (no card, for tests). Off unless given. With
-                                  --require-sandbox 1 it takes --gpu-starter-handles
+                                  one card so far) | intel (only tried on one card so far) | standin (no card, for
+                                  tests). Off unless given. With --require-sandbox 1 it takes --gpu-starter-handles
   --gpu-card-at <place>           Windows: where that card is on the PC's PCI bus, as bus:device.function in hex
                                   such as 0b:00.0. Needed if the PC has more than one of this maker's
   --gpu-starter-handles <list>    Windows: handles of the process that starts the guest's programs, which is

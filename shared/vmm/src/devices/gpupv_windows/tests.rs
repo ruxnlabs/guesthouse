@@ -263,6 +263,7 @@ fn card(
         hold_in,
         most_memory,
         bdf: PciBdf::new(0, 7, 0),
+        gpu_screen: None,
     })
     .unwrap()
 }

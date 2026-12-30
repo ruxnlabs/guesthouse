@@ -38,6 +38,10 @@ serde_json = "1"
 guesthouse-hcs.workspace = true
 # The guest's screen ports, for Guesthouse's own viewer.
 guesthouse-frames-core.workspace = true
+# Shared clipboard framing and size checks for Windows guest clipboard bridging.
+guesthouse-clipboard-core.workspace = true
+# Handle type verification and duplication for copy-free GPU texture rings.
+guesthouse-gpupv = { path = "../gpupv" }
 # Starting a machine's viewer in the user's session: an S4U logon with the VM group, cut down, and
 # the process started with its sockets on its input (src/windows/session.rs).
 windows = { version = "0.101", features = [
@@ -82,6 +86,12 @@ guesthouse-firmware-store = { path = "../firmware" }
 guesthouse-screen-windows = { path = "../screen" }
 guesthouse-vm-control-core.workspace = true
 guesthouse-vmm = { path = "../../shared/vmm" }
+windows = { version = "0.101", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [lints]
 workspace = true

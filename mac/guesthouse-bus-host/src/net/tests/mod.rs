@@ -304,6 +304,132 @@ fn ring_wraparound_and_malformed_bounds() {
 }
 
 #[test]
+fn ring_tx_and_rx_copy_all_alignments_under_concurrent_shm_mutation() {
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use std::thread;
+
+    let dir = TempDir::new("ring_atomic_copy");
+    let shm = Arc::new(
+        ShmRegion::create_anonymous_unlinked(dir.path(), "bus-net", GH_BUS_BAR4_NET_SIZE as usize).unwrap(),
+    );
+    let arena_size = net_arena_size_for_queues(1).unwrap();
+    init_net_ring(&shm, net_tx_ring_offset(0).unwrap(), 0, 20, true);
+    init_net_ring(&shm, net_rx_ring_offset(0).unwrap(), 4, 16, false);
+    let (mut tx, mut rx) =
+        NetRingSet::new(Arc::clone(&shm), Arc::new(HostCallbacks::default()), 1, arena_size).into_parts();
+
+    let tx0_off = net_tx_ring_offset(0).unwrap();
+    let tx0_hdr = shm.ring_hdr_at(tx0_off as usize);
+    let rx0_off = net_rx_ring_offset(0).unwrap();
+    let rx0_hdr = shm.ring_hdr_at(rx0_off as usize);
+    let rx0_ctrl = shm.net_ring_ctrl_at((rx0_off + GH_NET_RING_CTRL_OFF) as usize);
+
+    // Exercise prologue, 32-byte unrolled body, 8-byte tail, and epilogue at odd offsets/lengths.
+    let mut scratch = Vec::new();
+    let mut tx_head = 0u64;
+    for (idx, &len) in
+        [14usize, 15, 16, 23, 31, 32, 33, 47, 63, 64, 65, 95, 129, 1500, 4097].iter().enumerate()
+    {
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 13 + idx * 7) & 0xff) as u8).collect();
+        let data_off = (idx % 8) as u32;
+        let arena_next = align_arena_len(data_off as usize + len).unwrap();
+        let ptr = shm.ptr_at(GH_NET_ARENAS_BASE_OFF as usize + data_off as usize, len).unwrap();
+        // SAFETY: `ptr` lies within the mapped TX arena for `len` bytes.
+        unsafe { crate::shm::shm_write_bytes(ptr, &payload) };
+        let desc = GhNetDesc {
+            data_off,
+            data_len: len as u32,
+            arena_next,
+            flags: GH_NET_DESC_F_DATA_VALID,
+            ..Default::default()
+        };
+        let slot = (tx_head & (u64::from(GH_NET_RING_ENTRIES) - 1)) as usize;
+        let dptr = shm
+            .ptr_at(
+                (tx0_off + GH_NET_RING_DESC_OFF) as usize + slot * size_of::<GhNetDesc>(),
+                size_of::<GhNetDesc>(),
+            )
+            .unwrap();
+        // SAFETY: aligned descriptor slot within TX ring.
+        unsafe { std::ptr::write_volatile(dptr.cast::<GhNetDesc>(), desc) };
+        tx_head += 1;
+        tx0_hdr.head.store(tx_head, Ordering::Release);
+
+        let mut got = Vec::new();
+        let (drained, _) = tx.drain_tx(&mut scratch, |frame, _| {
+            got.extend_from_slice(frame);
+            TxDrainAction::Consumed
+        });
+        assert_eq!(drained, 1);
+        assert_eq!(got, payload, "TX mismatch for len={len} off={data_off}");
+
+        // Round-trip through RX ring and read back atomically.
+        rx.push_rx(0, &payload).unwrap();
+        let h = rx0_hdr.head.load(Ordering::Acquire);
+        let rslot = ((h - 1) & (u64::from(GH_NET_RING_ENTRIES) - 1)) as usize;
+        let rdptr = shm
+            .ptr_at(
+                (rx0_off + GH_NET_RING_DESC_OFF) as usize + rslot * size_of::<GhNetDesc>(),
+                size_of::<GhNetDesc>(),
+            )
+            .unwrap();
+        // SAFETY: aligned descriptor slot within RX ring.
+        let rdesc = unsafe { std::ptr::read_volatile(rdptr.cast::<GhNetDesc>()) };
+        let mut back = vec![0u8; rdesc.data_len as usize];
+        let rx_arena = GH_NET_ARENAS_BASE_OFF as usize + arena_size as usize;
+        let rptr = shm.ptr_at(rx_arena + rdesc.data_off as usize, back.len()).unwrap();
+        // SAFETY: `rptr` covers `back.len()` bytes inside the RX arena.
+        unsafe { crate::shm::shm_read_bytes(rptr, &mut back) };
+        assert_eq!(back, payload, "RX mismatch for len={len}");
+        rx0_hdr.tail.store(h, Ordering::Release);
+        rx0_ctrl.arena_tail.store(rdesc.arena_next, Ordering::Release);
+    }
+
+    // Concurrent guest mutation of the TX arena during drain_tx uses atomic accesses throughout.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut_stop = Arc::clone(&stop);
+    let mut_shm = Arc::clone(&shm);
+    let mutator = thread::spawn(move || {
+        let ptr = mut_shm.ptr_at(GH_NET_ARENAS_BASE_OFF as usize, 256).unwrap();
+        let mut v = 0u8;
+        while !mut_stop.load(Ordering::Relaxed) {
+            for i in 0..256 {
+                // SAFETY: `ptr + i` is within the live mapped TX arena.
+                unsafe { AtomicU8::from_ptr(ptr.add(i)).store(v, Ordering::Relaxed) };
+            }
+            v = v.wrapping_add(1);
+        }
+    });
+    for _ in 0..128 {
+        let slot = (tx_head & (u64::from(GH_NET_RING_ENTRIES) - 1)) as usize;
+        let dptr = shm
+            .ptr_at(
+                (tx0_off + GH_NET_RING_DESC_OFF) as usize + slot * size_of::<GhNetDesc>(),
+                size_of::<GhNetDesc>(),
+            )
+            .unwrap();
+        let desc = GhNetDesc {
+            data_off: 3,
+            data_len: 197,
+            arena_next: 256,
+            flags: GH_NET_DESC_F_DATA_VALID,
+            ..Default::default()
+        };
+        // SAFETY: aligned descriptor slot within TX ring.
+        unsafe { std::ptr::write_volatile(dptr.cast::<GhNetDesc>(), desc) };
+        tx_head += 1;
+        tx0_hdr.head.store(tx_head, Ordering::Release);
+        let (drained, _) = tx.drain_tx(&mut scratch, |frame, _| {
+            assert_eq!(frame.len(), 197);
+            TxDrainAction::Consumed
+        });
+        assert_eq!(drained, 1);
+    }
+    stop.store(true, Ordering::Relaxed);
+    mutator.join().unwrap();
+}
+
+#[test]
 fn gso_tcpv4_and_tcpv6_segmentation() {
     // Build a 3500-byte TCPv4 GSO super-frame (14 Eth + 20 IP + 20 TCP + 3446 payload), MSS = 1000
     let payload_len = 3446usize;
@@ -323,7 +449,7 @@ fn gso_tcpv4_and_tcpv6_segmentation() {
     let mut segs: Vec<Vec<u8>> = Vec::new();
     let n4 = segment_gso_frame(
         &v4,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: 1000 },
+        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: 1000, ..Default::default() },
         &mut seg_buf,
         |s| segs.push(s.to_vec()),
     )
@@ -352,7 +478,7 @@ fn gso_tcpv4_and_tcpv6_segmentation() {
     let mut segs6: Vec<Vec<u8>> = Vec::new();
     let n6 = segment_gso_frame(
         &v6,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV6, gso_size: 1200 },
+        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV6, gso_size: 1200, ..Default::default() },
         &mut seg_buf,
         |s| segs6.push(s.to_vec()),
     )

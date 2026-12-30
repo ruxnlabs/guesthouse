@@ -132,8 +132,13 @@ impl RamFb {
     /// Show the firmware's framebuffer again, if there is one.
     pub fn show_firmware(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.screen.take().is_some() {
+        let had = st.screen.take().is_some();
+        if had {
             st.look_now();
+        }
+        drop(st);
+        if had {
+            self.sink.reset_gpu();
         }
     }
 

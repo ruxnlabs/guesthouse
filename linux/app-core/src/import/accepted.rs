@@ -5,7 +5,7 @@
 //! Carried as they are, as only the guest or a program for this guest reads them:
 //! - `disk.qcow2`, and the OpenCore image the settings name: qcow2s that stand alone, checked
 //!   from their headers and by qemu-img.
-//! - `disk.raw.packed` and `snapshots/TAG.raw.packed`, for a machine of the native backend: raw disks
+//! - `disk.raw.packed` and `snapshots/TAG.raw.packed`, for a machine with a raw disk: raw disks
 //!   without their holes, written out again as `disk.raw` and `snapshots/TAG.raw`, and never read as
 //!   anything else.
 //! - `vars.fd`, `OVMF_CODE.fd` beside the OpenCore image, `snapshots/TAG.fd`: firmware, read by the
@@ -15,7 +15,8 @@
 //! - `ssh/id` and `ssh/id.pub`: the key this PC's ssh logs in to an Ubuntu guest with.
 //!
 //! Carried once checked, and left out with a note if they fail:
-//! - `guest.token`, `guest.token.next`: an agent token, as the app makes them.
+//! - `guest.token`, `guest.token.next`: an agent token, as the app makes them. The same two in
+//!   `snapshots/TAG.state/`: the ones that snapshot's Windows has, for going back to it.
 //! - `windows-password`, `seed/desk-password`: one line, as an account's password must be.
 //!
 //! Made again here from what they hold:
@@ -26,9 +27,10 @@
 //! - `snapshots/TAG.state/`: the same notes and marks as above, as the snapshot kept them, so going
 //!   back says what that disk holds.
 //! - `nvme-trial`, `nvme-refused`, `virtio-disk-trial`, `virtio-disk-refused`, `virtio-net-trial`,
-//!   `virtio-net-refused`, `intel-device-off`: marks, made again empty. A refused mark says what the
-//!   guest could not do, and a trial mark that a first start on the new place has not finished, so
-//!   the next start here makes it a trial again.
+//!   `virtio-net-refused`, `intel-device-off`, `agent-v2`: marks, made again empty. A refused mark
+//!   says what the guest could not do, a trial mark that a first start on the new place has not
+//!   finished so the next start here makes it a trial again, and `agent-v2` that the disk's guest
+//!   agent takes sealed requests.
 //! - `machine.json`: from the settings, as [`super::machine_from`] takes them.
 //! - `lean.json`: whether the machine is lean Windows, which only ever takes out apps on the app's
 //!   own list. `lean-result.json`: which of those it took out, with every name not on the list
@@ -51,7 +53,8 @@
 //! - `thumbnail.png`: a picture this PC's image loader would read. The next run makes one.
 //! - `system-drive/`: what belongs to the Windows on a drive of the other PC, its agent's token with it.
 //! - `gpu-cache/`: shaders compiled by the other PC's driver, which this PC's would load.
-//! - `throwaway/` and `delete-when-stopped`: a run's own, and a choice made here.
+//! - `throwaway/`, `delete-when-stopped` and `lease`: a run's own, a choice made here, and a program's on the
+//!   other PC.
 //! - `guest.token.next.again`, `guest.token.lock` and `guest.token.refused`: the other PC's own
 //!   bookkeeping of a token change. The import plans a change of its own.
 //! - `recipe.json` and `recipe-result.json`: a recipe holds a script that Run Again would run in the
@@ -62,7 +65,7 @@
 //! - Whatever an install, a report or a log left: `answer.iso`, `boot/`, the rest of `seed/`,
 //!   `test-report/`, and the like.
 
-use crate::disk_image::format::RAW_DISK_FILE;
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::packed::PACKED_SUFFIX;
 use crate::display::DisplayState;
 use crate::failure::{Failure, Result};
@@ -71,7 +74,6 @@ use crate::gpu_identity::IdentityState;
 use crate::machine::Machine;
 use crate::settings::write_json;
 use crate::snapshots::raw::{DISK_SUFFIX, TAKEN};
-use crate::vmm_backend::VmmBackend;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -81,7 +83,7 @@ pub(super) const MOST_SMALL_BYTES: u64 = 64 << 10;
 const TOKEN_HEX_DIGITS: usize = 32;
 const TOKENS: [&str; 2] = ["guest.token", "guest.token.next"];
 const PASSWORDS: [&str; 2] = ["windows-password", "seed/desk-password"];
-const MARKS: [&str; 7] = [
+const MARKS: [&str; 8] = [
     "nvme-trial",
     "nvme-refused",
     "virtio-disk-trial",
@@ -89,6 +91,7 @@ const MARKS: [&str; 7] = [
     "virtio-net-trial",
     "virtio-net-refused",
     "intel-device-off",
+    crate::agent_link::MARK_FILE,
 ];
 const DISPLAY_NOTE: &str = "display.json";
 const LEAN_NOTES: [&str; 2] = [crate::lean::LEAN_FILE, crate::lean::RESULT_FILE];
@@ -112,8 +115,8 @@ pub(super) enum Handling {
 }
 
 /// Whether these settings are of a machine with raw disks.
-pub(super) fn is_native(carried: &Machine) -> bool {
-    carried.vmm_backend == VmmBackend::Native
+pub(super) fn is_raw(carried: &Machine) -> bool {
+    DiskFormat::of_main(carried) == DiskFormat::Raw
         && carried.disk == RAW_DISK_FILE
         && !carried.macos()
         && !carried.android()
@@ -138,12 +141,12 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
     let name = path.to_string_lossy();
     let opencore = Path::new(&carried.opencore);
     let opencore_firmware = opencore.parent().map(|folder| folder.join(OPENCORE_FIRMWARE));
-    let native = is_native(carried);
-    if native && name.strip_suffix(PACKED_SUFFIX) == Some(RAW_DISK_FILE) {
+    let raw = is_raw(carried);
+    if raw && name.strip_suffix(PACKED_SUFFIX) == Some(RAW_DISK_FILE) {
         return Some(Handling::Packed);
     }
     let extra = |named: &str| !named.is_empty() && is_extra_image(carried, named);
-    if (name == crate::library::DISK_FILE && !native)
+    if (name == crate::library::DISK_FILE && !raw)
         || (extra(&carried.opencore) && (path == opencore || Some(path) == opencore_firmware.as_deref()))
         || (extra(&carried.android_data) && path == Path::new(&carried.android_data))
         || in_folder(path, "tpm").is_some()
@@ -156,7 +159,7 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
     if let Some(file) = in_folder(path, "snapshots") {
         let (tag, kind) = file.split_once('.')?;
         return match kind {
-            "raw.packed" if native && super::is_snapshot_tag(tag) => Some(Handling::Packed),
+            "raw.packed" if raw && super::is_snapshot_tag(tag) => Some(Handling::Packed),
             "fd" if super::is_snapshot_tag(tag) => Some(Handling::Settings),
             "json" if super::is_snapshot_tag(tag) => Some(Handling::Small),
             _ => None,
@@ -170,7 +173,9 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
         let in_snapshot_notes =
             parent.strip_prefix("snapshots/").and_then(|notes| notes.strip_suffix(SNAPSHOT_NOTES));
         let note = path.file_name().and_then(|note| note.to_str()).unwrap_or_default();
-        if in_snapshot_notes.is_some_and(super::is_snapshot_tag) && is_guest_note(note) {
+        if in_snapshot_notes.is_some_and(super::is_snapshot_tag)
+            && (is_guest_note(note) || TOKENS.contains(&note))
+        {
             return Some(Handling::Small);
         }
     }
@@ -190,7 +195,11 @@ fn remake_notes(folder: &Path) -> Result<()> {
     for mark in MARKS {
         let path = folder.join(mark);
         if path.exists() {
-            fs::write(path, "")?;
+            if mark == crate::agent_link::MARK_FILE {
+                crate::agent_link::write_mark_in(folder)?;
+            } else {
+                fs::write(path, "")?;
+            }
         }
     }
     remade::<DisplayState>(folder, DISPLAY_NOTE)?;
@@ -259,6 +268,8 @@ fn drop_half_snapshots(snapshots: &Path, firmware: bool, notes: &mut Vec<String>
 pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> Result<()> {
     const BAD_TOKEN: &str =
         "The agent's token in the export wasn't one, so the app can't reach the guest's agent.";
+    const BAD_SNAPSHOT_TOKEN: &str = "A snapshot's token of the agent wasn't one in the export, so the app may \
+                                      not reach the guest's agent after going back to it.";
     const BAD_PASSWORD: &str = "The account's password in the export wasn't one, so it was left out.";
     for file in TOKENS {
         keep_if(folder, file, |text| !is_token(text), BAD_TOKEN, notes)?;
@@ -276,6 +287,9 @@ pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> 
         let path = entry.path();
         if path.is_dir() && path.to_string_lossy().ends_with(SNAPSHOT_NOTES) {
             remake_notes(&path)?;
+            for file in TOKENS {
+                keep_if(&path, file, |text| !is_token(text), BAD_SNAPSHOT_TOKEN, notes)?;
+            }
         }
         if path.extension().is_some_and(|kind| kind == "json") {
             let said: Value =
@@ -284,6 +298,12 @@ pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> 
                 said["name"].as_str().unwrap_or_default().chars().take(SNAPSHOT_NAME_LIMIT).collect();
             let name = if name.trim().is_empty() { "Snapshot".to_owned() } else { name };
             let mut kept = json!({ "name": name });
+            if let Some(backend) = said.get("backend") {
+                if !matches!(backend.as_str(), Some("native" | "qemu")) {
+                    return Err(Failure::new("A snapshot in the export names an unknown backend."));
+                }
+                kept["backend"] = backend.clone();
+            }
             for place in ["nvme", "virtio_disk", "virtio_net"] {
                 if let Some(on) = said[place].as_bool() {
                     kept[place] = on.into();

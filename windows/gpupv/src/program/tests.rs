@@ -288,6 +288,7 @@ impl Guest {
         match self.program.session.card.vendor {
             Vendor::Amd => context_data(),
             Vendor::Nvidia => names::nvidias_context(0x10000, 3204),
+            Vendor::Intel => vec![0u8; guesthouse_surface_data_core::intel::context::SIZE],
         }
     }
 

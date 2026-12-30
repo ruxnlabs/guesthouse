@@ -5,6 +5,9 @@
 //! `show.sock`, and the page `show.display` says which is the newest. A screenshot maps that buffer
 //! and reads it; no GPU is asked for anything.
 //!
+//! Each screenshot connects for itself and goes again. Nothing is copied, sent or held for a client
+//! that isn't asking, and one viewer at a time is served, so a window gets its place back at once.
+//!
 //! NVIDIA's buffers are not rows of pixels. The layout read here is the one cards from the 20 series
 //! on give a 32-bit colour image, as Mesa's `nil` documents it: 64 by 8 byte blocks of sixteen
 //! sectors, each two rows of 16 bytes, the blocks stacked in columns `2^h` high.
@@ -31,18 +34,31 @@ use std::time::{Duration, Instant};
 const LATEST: u64 = 0x40;
 const HELD: u64 = 0x48;
 const CLAIMED: u64 = 0x50;
-const MOST_SLOTS: usize = 16;
+const PRESENT: u64 = 0x80;
+/// The numbers a guest may give its surfaces. A number past them says that it shows none.
+const MOST_SLOTS: usize = 32;
+const SLOT_MASK: u64 = 0xFF;
 const BUFFERS_MESSAGE: usize = 16;
 const SURFACE_MESSAGE: usize = 32;
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+const XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+const ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const LINEAR: u64 = 0;
 const BYTES_A_PIXEL: usize = 4;
 /// How often a frame is tried for: the guest may claim the newest slot between the look and the hold.
 const TRIES: usize = 8;
 
-/// How long a new connection's buffers are waited for before the guest is taken to have no desktop.
+/// How often a frame is read that was drawn over meanwhile.
+const MOST_READS: usize = 2;
+
+/// How long the newest frame's buffer is waited for on a new connection, which is sent all there are.
 const BUFFERS_WAIT: Duration = Duration::from_millis(300);
+/// Without that right QEMU shares none of the guest's frames.
+const NOT_SHARED: &str = "the guest's desktop is on the card, and its picture can't be had: QEMU did not \
+    get it from the driver. The user who starts the machine needs the right to \
+    open the card's render node, /dev/dri/renderD*, which is mostly the group \"render\". It counts from \
+    the machine's next start";
 
 const NVIDIA_VENDOR: u64 = 0x03;
 const GOB_WIDTH: usize = 64;
@@ -63,15 +79,15 @@ struct Buffer {
 /// Why a screenshot got no frame of the guest's desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NoFrame {
-    /// The guest has shown none: its desktop is not up, and QEMU's console is its screen.
+    /// The guest shows none: its desktop is not on the card now, and the console is its screen.
     NoDesktop,
     /// The guest took each newest slot back before it could be held. Asking again is the answer.
     Changing,
-    /// A frame is there in a layout this can't read, which is named.
+    /// The guest shows a frame that this can't have, or can't read, and why.
     Unreadable(String),
 }
 
-pub(super) struct ForwardedScreen {
+struct ForwardedScreen {
     socket: UnixStream,
     shared: File,
     buffers: Vec<Option<Buffer>>,
@@ -82,27 +98,42 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default())
 }
 
+/// The newest frame of the guest's desktop, or why there is none.
+pub(super) fn desktop(run_folder: &Path) -> Result<RawFrame, NoFrame> {
+    let shared = own_socket::open_file(&run_folder.join(format!("{FRAMES_PREFIX}.display")))
+        .map_err(|_| NoFrame::NoDesktop)?;
+    if newest(&shared).is_none() {
+        // Not worth a connection, which would take a window's place.
+        return Err(NoFrame::NoDesktop);
+    }
+    let socket = run_folder.join(format!("{FRAMES_PREFIX}.sock"));
+    let (socket, _) = own_socket::connect(&socket, Full::Wait).map_err(|_| NoFrame::NoDesktop)?;
+    socket.set_nonblocking(true).map_err(|_| NoFrame::NoDesktop)?;
+    let mut screen = ForwardedScreen { socket, shared, buffers: Vec::new(), alive: true };
+    screen.grab()
+}
+
+/// The word that names the newest frame, and its slot, if the guest is showing one. The page starts
+/// empty, and a guest that restarts takes its frames with it.
+fn newest(shared: &File) -> Option<(u64, usize)> {
+    let latest = read_word(shared, LATEST);
+    let slot = (latest & SLOT_MASK) as usize;
+    (latest >> 8 != 0 && slot < MOST_SLOTS).then_some((latest, slot))
+}
+
+fn read_word(shared: &File, at: u64) -> u64 {
+    let mut bytes = [0; 8];
+    pread(shared, &mut bytes, at).map_or(0, |_| u64::from_le_bytes(bytes))
+}
+
 impl ForwardedScreen {
-    /// `None` for a machine that offers no such frames: any but a Linux guest on the card.
-    pub fn connect(run_folder: &Path) -> Option<Self> {
-        let shared = own_socket::open_file(&run_folder.join(format!("{FRAMES_PREFIX}.display"))).ok()?;
-        let socket = run_folder.join(format!("{FRAMES_PREFIX}.sock"));
-        let (socket, _) = own_socket::connect(&socket, Full::Wait).ok()?;
-        socket.set_nonblocking(true).ok()?;
-        Some(Self { socket, shared, buffers: Vec::new(), alive: true })
-    }
-
-    pub fn alive(&self) -> bool {
-        self.alive
-    }
-
-    fn read_word(&self, at: u64) -> u64 {
-        let mut bytes = [0; 8];
-        pread(&self.shared, &mut bytes, at).map_or(0, |_| u64::from_le_bytes(bytes))
-    }
-
     fn hold(&self, mask: u32) {
         let _ = pwrite(&self.shared, &mask.to_le_bytes(), HELD);
+    }
+
+    /// The number of the last frame shown from a slot, which goes up as it is drawn and shown again.
+    fn present(&self, slot: usize) -> u64 {
+        read_word(&self.shared, PRESENT + slot as u64 * 8)
     }
 
     fn receive(&mut self) {
@@ -150,20 +181,21 @@ impl ForwardedScreen {
         }
     }
 
-    /// The newest frame, or why there is none.
-    pub fn grab(&mut self) -> Result<RawFrame, NoFrame> {
-        self.receive();
-        // The buffers follow the connection by a moment. A guest with a desktop sends them at once.
+    fn grab(&mut self) -> Result<RawFrame, NoFrame> {
         let deadline = Instant::now() + BUFFERS_WAIT;
-        while self.alive && self.buffers.is_empty() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        let (mut tries, mut reads) = (0, 0);
+        while tries < TRIES {
             self.receive();
-        }
-        for _ in 0..TRIES {
-            let latest = self.read_word(LATEST);
-            let slot = (latest & 0xFF) as usize;
+            let (latest, slot) = newest(&self.shared).ok_or(NoFrame::NoDesktop)?;
             let Some(buffer) = self.buffers.get(slot).and_then(Option::as_ref) else {
-                return Err(NoFrame::NoDesktop);
+                if !self.alive {
+                    return Err(NoFrame::Changing); // someone else came, whom the buffers go to
+                }
+                if Instant::now() >= deadline {
+                    return Err(NoFrame::Unreadable(NOT_SHARED.to_owned()));
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
             };
             // Held, the guest writes elsewhere. As the viewer takes a frame: a slot that is held,
             // not claimed, and still the newest just after the hold stays as it is until it is let
@@ -171,19 +203,31 @@ impl ForwardedScreen {
             // the read whether it was still the newest refused every frame of a screen that was
             // changing (2026-12-10: QEMU's console came back for a desktop in the middle of a paste).
             self.hold(1 << slot);
-            let ours = self.read_word(CLAIMED) >> slot & 1 == 0 && self.read_word(LATEST) == latest;
+            let present = self.present(slot);
+            let ours = read_word(&self.shared, CLAIMED) >> slot & 1 == 0
+                && read_word(&self.shared, LATEST) == latest;
             let read = ours.then(|| read_buffer(buffer));
             self.hold(0);
+            // A desktop on the card's own screen knows of no hold: it draws in a surface again once two or
+            // three newer ones were shown, and a read takes the better part of a second. What was read then
+            // is of two moments. A screen that never rests is given as it is all the same.
+            reads += usize::from(ours);
+            if ours && reads < MOST_READS && self.present(slot) != present {
+                continue;
+            }
             match read {
                 Some(Ok(pixels)) => {
                     let sequence = u32::try_from(latest >> 8).unwrap_or(u32::MAX);
                     let stride = buffer.width as usize * BYTES_A_PIXEL;
-                    let format =
-                        if buffer.fourcc == ARGB8888 { PixelFormat::Bgra8 } else { PixelFormat::Bgrx8 };
+                    let format = match buffer.fourcc {
+                        ARGB8888 => PixelFormat::Bgra8,
+                        ABGR8888 | XBGR8888 => PixelFormat::Rgba8,
+                        _ => PixelFormat::Bgrx8,
+                    };
                     return Ok(RawFrame::new(pixels, buffer.width, buffer.height, stride, format, sequence));
                 }
                 Some(Err(error)) => return Err(NoFrame::Unreadable(error)),
-                None => {}
+                None => tries += 1,
             }
         }
         Err(NoFrame::Changing)
@@ -192,7 +236,7 @@ impl ForwardedScreen {
 
 /// A buffer's pixels as plain rows, `width * 4` bytes each.
 fn read_buffer(buffer: &Buffer) -> Result<Vec<u8>, String> {
-    if !matches!(buffer.fourcc, XRGB8888 | ARGB8888) {
+    if !matches!(buffer.fourcc, XRGB8888 | ARGB8888 | XBGR8888 | ABGR8888) {
         return Err(format!("a frame in a format this can't read: {:#x}", buffer.fourcc));
     }
     let size = seek(&buffer.file, SeekFrom::End(0)).map_err(|e| format!("the frame's size: {e}"))? as usize;
@@ -200,12 +244,14 @@ fn read_buffer(buffer: &Buffer) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || stride < width * BYTES_A_PIXEL {
         return Err("a frame whose numbers make no sense".into());
     }
-    // SAFETY: a fresh shared, read-only mapping of the whole file, unmapped before returning. The
-    // file is a GPU buffer or sealed memory, neither of which shrinks, and `size` is its length.
+    let size = size.min(needed_bytes(width, height, stride, buffer.modifier));
+    // SAFETY: a fresh shared, read-only mapping of the file's start, unmapped before returning. The
+    // file is a GPU buffer or sealed memory, neither of which shrinks, and it has `size` bytes.
     let mapped = unsafe { mmap(ptr::null_mut(), size, ProtFlags::READ, MapFlags::SHARED, &buffer.file, 0) }
         .map_err(|e| format!("mapping the frame: {e}"))?;
     // A card's memory is slow to read as ordinary memory is read: 3 s a frame in pieces, 1.5 s in
-    // one run (2026-12-09). So it is copied out once, by `copy_out`, and the rows picked from that.
+    // one run (2026-12-09), and more threads make it no faster. So what the picture takes of it is
+    // copied out once, by `copy_out`, and the rows picked from that.
     // SAFETY: `mapped` is `size` readable bytes until the `munmap` below, and `copy` owns its own.
     let copy = unsafe { copy_out(mapped.cast::<u8>(), size) };
     // SAFETY: the mapping made above, with nothing borrowed from it left.
@@ -226,12 +272,15 @@ fn read_buffer(buffer: &Buffer) -> Result<Vec<u8>, String> {
 /// `from` is `size` readable bytes, aligned to a page.
 unsafe fn copy_out(from: *const u8, size: usize) -> Vec<u8> {
     let mut out = vec![0u8; size];
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sse4.1") {
+    let done = if std::arch::is_x86_feature_detected!("sse4.1") {
         // SAFETY: the caller's promise covers every read, and `out` is `size` bytes.
-        done = unsafe { stream_out(from, &mut out) };
-    }
+        unsafe { stream_out(from, &mut out) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     // SAFETY: what is left is inside both, and they don't overlap.
     unsafe { ptr::copy_nonoverlapping(from.add(done), out.as_mut_ptr().add(done), size - done) };
     out
@@ -255,9 +304,20 @@ unsafe fn stream_out(from: *const u8, out: &mut [u8]) -> usize {
     whole
 }
 
+/// How much of a buffer the picture takes. A guest's numbers may be nonsense, and are held to the
+/// buffer's size after this.
+fn needed_bytes(width: usize, height: usize, stride: usize, modifier: u64) -> usize {
+    if modifier == LINEAR {
+        return stride.saturating_mul(height - 1).saturating_add(width * BYTES_A_PIXEL);
+    }
+    let column_blocks = 1usize << (modifier & 0xF);
+    let rows = height.div_ceil(GOB_HEIGHT * column_blocks) * column_blocks;
+    rows.saturating_mul(stride.div_ceil(GOB_WIDTH)).saturating_mul(GOB_BYTES)
+}
+
 fn linear_rows(bytes: &[u8], width: usize, height: usize, stride: usize) -> Result<Vec<u8>, String> {
     let row = width * BYTES_A_PIXEL;
-    if bytes.len() < stride * (height - 1) + row {
+    if bytes.len() < needed_bytes(width, height, stride, LINEAR) {
         return Err("a frame larger than its buffer".into());
     }
     let mut out = Vec::with_capacity(row * height);
@@ -287,8 +347,7 @@ fn block_rows(
     let column_rows = GOB_HEIGHT * column_blocks;
     let blocks_wide = stride.div_ceil(GOB_WIDTH);
     let row = width * BYTES_A_PIXEL;
-    let needed = height.div_ceil(column_rows) * column_blocks * blocks_wide * GOB_BYTES;
-    if bytes.len() < needed {
+    if bytes.len() < needed_bytes(width, height, stride, modifier) {
         return Err("a frame larger than its buffer".into());
     }
     let mut out = vec![0u8; row * height];
@@ -307,8 +366,119 @@ fn block_rows(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::testing::Scratch;
+    use guesthouse_frame_socket::sized_buffer;
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::fs;
+    use std::io::IoSlice;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+
+    /// Surfaces past the first sixteen are as good as the others.
+    pub const SURFACE: u32 = 17;
+    /// Two pixels by one, blue and red.
+    pub const PIXELS: [u8; 8] = [255, 0, 0, 0, 0, 0, 255, 0];
+
+    /// The page and the socket of a guest on the forwarded card that has shown nothing yet.
+    pub struct Forwarded {
+        run: std::path::PathBuf,
+        pub listener: UnixListener,
+    }
+
+    impl Forwarded {
+        pub fn new(run: &Path) -> Self {
+            fs::write(run.join("show.display"), [0; 4096]).unwrap();
+            Self { run: run.to_owned(), listener: UnixListener::bind(run.join("show.sock")).unwrap() }
+        }
+
+        fn page(&self) -> File {
+            own_socket::open_file(&self.run.join("show.display")).unwrap()
+        }
+
+        pub fn shows(&self, sequence: u64, slot: u64) {
+            pwrite(self.page(), &(sequence << 8 | slot).to_le_bytes(), LATEST).unwrap();
+        }
+
+        /// Sends the next to connect one surface, and gives the connection back once they have gone.
+        pub fn serve_one(&self) -> JoinHandle<()> {
+            let listener = self.listener.try_clone().unwrap();
+            thread::spawn(move || {
+                let (viewer, _) = listener.accept().unwrap();
+                let buffer = sized_buffer("surface", 4096).unwrap();
+                pwrite(&buffer, &PIXELS, 0).unwrap();
+                let words = [2, 1, 8, 0x100 | SURFACE, XRGB8888, 0, 0, 0].map(u32::to_le_bytes).concat();
+                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let mut control = SendAncillaryBuffer::new(&mut space);
+                let fds = [buffer.as_fd()];
+                control.push(SendAncillaryMessage::ScmRights(&fds));
+                sendmsg(&viewer, &[IoSlice::new(&words)], &mut control, SendFlags::empty()).unwrap();
+                let _ = std::io::Read::read(&mut &viewer, &mut [0]);
+            })
+        }
+    }
+
+    #[test]
+    fn a_guest_that_shows_nothing_has_no_desktop_and_no_window_s_place_is_taken() {
+        let scratch = Scratch::new();
+        assert_eq!(desktop(scratch.root()).err(), Some(NoFrame::NoDesktop), "not on the card at all");
+        let guest = Forwarded::new(scratch.root());
+        guest.listener.set_nonblocking(true).unwrap();
+        assert_eq!(desktop(scratch.root()).err(), Some(NoFrame::NoDesktop), "an empty page");
+        guest.shows(41, 0xFF);
+        assert_eq!(desktop(scratch.root()).err(), Some(NoFrame::NoDesktop), "a guest that starts again");
+        assert_eq!(guest.listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn the_newest_surface_is_read_and_let_go_of() {
+        let scratch = Scratch::new();
+        let guest = Forwarded::new(scratch.root());
+        guest.shows(42, SURFACE.into());
+        let served = guest.serve_one();
+        let frame = desktop(scratch.root()).unwrap();
+        assert_eq!((frame.width, frame.height, frame.sequence), (2, 1, 42));
+        assert_eq!(frame.pixels, PIXELS);
+        served.join().unwrap(); // nobody stays connected
+        assert_eq!(read_word(&guest.page(), HELD), 0);
+    }
+
+    #[test]
+    fn a_screen_that_never_rests_gives_a_picture_all_the_same() {
+        let scratch = Scratch::new();
+        let guest = Forwarded::new(scratch.root());
+        guest.shows(42, SURFACE.into());
+        let page = guest.page();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 1u64.. {
+                    pwrite(&page, &number.to_le_bytes(), PRESENT + u64::from(SURFACE) * 8).unwrap();
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            });
+            let served = guest.serve_one();
+            let frame = desktop(scratch.root());
+            done.store(true, Ordering::Relaxed);
+            served.join().unwrap();
+            assert_eq!(frame.unwrap().pixels, PIXELS);
+        });
+    }
+
+    #[test]
+    fn a_desktop_whose_buffers_never_came_is_said_to_be_there_and_why_it_cannot_be_seen() {
+        let scratch = Scratch::new();
+        let guest = Forwarded::new(scratch.root());
+        guest.shows(7, 0);
+        let served = guest.serve_one();
+        assert_eq!(desktop(scratch.root()).err(), Some(NoFrame::Unreadable(NOT_SHARED.to_owned())));
+        served.join().unwrap();
+    }
 
     /// One column of blocks two high, two blocks wide: every byte says where it belongs.
     #[test]

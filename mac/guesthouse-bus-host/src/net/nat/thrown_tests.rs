@@ -170,6 +170,9 @@ fn an_ack_counts_with_the_window_that_smoltcp_sees() {
 #[test]
 fn the_kept_acks_have_a_limit() {
     let all = crate::net::egress::NatBudget::from_total(usize::MAX).max_tcp;
+    // One Ethernet, IP and TCP header per connection, even at the larger Unix socket limit.
+    let max_connections = if cfg!(windows) { 256 } else { 1088 };
+    assert_eq!(all, max_connections);
     let mut repeats = Repeats::default();
     for (kind, header) in KINDS {
         for n in 0..10 * all {
@@ -180,7 +183,7 @@ fn the_kept_acks_have_a_limit() {
         }
         let bytes: usize = repeats.all.iter().map(|one| one.ack.capacity()).sum();
         assert_eq!(repeats.all.len(), all);
-        assert!(bytes <= all * Repeats::MOST_BYTES && bytes < 35_000, "{bytes} bytes");
+        assert!(bytes <= all * Repeats::MOST_BYTES && bytes <= max_connections * 134, "{bytes} bytes");
     }
     for frame in [&[][..], &[0x45; 13], &[0x45; 14], &[0x4f; 60]] {
         let mut repeats = Repeats::default();

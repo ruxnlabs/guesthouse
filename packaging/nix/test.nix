@@ -49,18 +49,27 @@ self: {
     machine.succeed("grep -q '^1114,' /run/current-system/sw/share/libdrm/amdgpu.ids")
     machine.succeed("test -d /run/opengl-driver/lib")
 
-    # Two descriptors, one with Microsoft's keys, whose files all exist.
+    # Two descriptors with Secure Boot, one of them with Microsoft's keys, and one without it, whose files all
+    # exist.
     found = {}
     for name in machine.succeed("ls /etc/qemu/firmware").split():
         found[name] = json.loads(machine.succeed(f"cat /etc/qemu/firmware/{name}"))
-    assert len(found) == 2, found
+    assert len(found) == 3, found
     keys = [d for d in found.values() if "enrolled-keys" in d["features"]]
     assert len(keys) == 1
+    needs_smm = {"secure-boot", "requires-smm"}
+    without_smm = [d for d in found.values() if not needs_smm & set(d["features"])]
+    assert len(without_smm) == 1, found
     for d in found.values():
         assert d["mapping"]["device"] == "flash"
-        assert {"secure-boot", "requires-smm"} <= set(d["features"])
+        assert d in without_smm or needs_smm <= set(d["features"])
         for part in ("executable", "nvram-template"):
             machine.succeed("test -s " + d["mapping"][part]["filename"])
+
+    # The app takes the one without SMM only for the same settings file, which it tells by the template.
+    blank = {d["mapping"]["nvram-template"]["filename"] for d in found.values() if d not in keys}
+    assert len(blank) == 2, blank
+    machine.succeed("cmp " + " ".join(sorted(blank)))
 
     # The program folder is the one the release has, and its programs start.
     machine.succeed("test -x /run/current-system/sw/bin/guesthouse")

@@ -19,7 +19,7 @@ use crate::control::held::InputOrder;
 use crate::control::qmp_pipe::{BoundInputPipe, InputPipe};
 use crate::control::{BoundControlServer, ControlServer};
 use crate::devices::AcpiGed;
-use crate::devices::ramfb::{FramePipeSeats, RamFb, RamFbFrameSink, RamFbPublisher};
+use crate::devices::ramfb::{FramePipeSeats, GpuScreen, RamFb, RamFbFrameSink, RamFbPublisher};
 use crate::devices::vmbus::{HvShutdown, ShutdownAnswer};
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
@@ -49,6 +49,7 @@ pub(super) struct Names {
     serial: Option<Vec<PipeEnd>>,
     input: Option<BoundInputPipe>,
     frames: Option<Arc<dyn RamFbFrameSink>>,
+    gpu_screen: Option<Arc<GpuScreen>>,
 }
 
 impl Names {
@@ -60,14 +61,25 @@ impl Names {
         let serial = serial.transpose().map_err(|e| format!("--serial-sock: {e}"))?;
         let input = cfg.input_sock.as_deref().map(|name| BoundInputPipe::bind(name.as_os_str()));
         let input = input.transpose().map_err(|e| format!("--input-sock: {e}"))?;
-        let frames = cfg.frame_sock.as_deref().map(|name| frame_sink(name, cfg.frame_memory)).transpose()?;
+        let (frames, gpu_screen) = match cfg.frame_sock.as_deref() {
+            Some(name) => {
+                let (sink, gs) = frame_sink(name, cfg.frame_memory)?;
+                (Some(sink), gs)
+            }
+            None => (None, None),
+        };
         let pid_file = cfg.resolved_pid_file().map(PidFile::take).transpose()?;
-        Ok(Self { pid_file, control, serial, input, frames })
+        Ok(Self { pid_file, control, serial, input, frames, gpu_screen })
     }
 
     /// Whom the guest's picture goes to, if anybody.
     pub(super) fn frames(&self) -> Option<Arc<dyn RamFbFrameSink>> {
         self.frames.clone()
+    }
+
+    /// Copy-free GPU desktop ring shared with `--frame-sock` viewers.
+    pub(super) fn gpu_screen(&self) -> Option<Arc<GpuScreen>> {
+        self.gpu_screen.clone()
     }
 
     /// Let clients in.
@@ -85,18 +97,25 @@ impl Names {
     }
 }
 
+type FrameSink = (Arc<dyn RamFbFrameSink>, Option<Arc<GpuScreen>>);
+
 /// The pipe that viewers come to, with the pictures in memory if there is some for them.
-fn frame_sink(name: &Path, memory: Option<usize>) -> Result<Arc<dyn RamFbFrameSink>, String> {
+fn frame_sink(name: &Path, memory: Option<usize>) -> Result<FrameSink, String> {
     let name = name.as_os_str();
     let failed = |e| format!("--frame-sock: {e}");
-    let Some(memory) = memory else { return Ok(Arc::new(FramePipeSeats::bind(name).map_err(failed)?)) };
+    let Some(memory) = memory else {
+        let sink = FramePipeSeats::bind(name).map_err(failed)?;
+        let gs = sink.gpu_screen();
+        return Ok((Arc::new(sink), gs));
+    };
     let memory = frame_memory(memory).map_err(|e| format!("--frame-memory: {e}"))?;
     let sink = FramePipeSeats::bind_in_memory(name, memory).map_err(failed)?;
+    let gs = sink.gpu_screen();
     eprintln!(
         "guesthouse-vmm: --frame-sock: the pictures go to --frame-memory by the processor, and no Direct3D gets \
          the guest's memory"
     );
-    Ok(Arc::new(sink))
+    Ok((Arc::new(sink), gs))
 }
 
 /// Dropping it takes the PID file away and closes the pipes, in the order of [`Names`], and waits for the graphics
@@ -317,7 +336,8 @@ impl VmControlTarget for WindowsControlTarget {
         self.pause_picture(true);
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks, stick);
+        let mut errors =
+            flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks, stick, None, &|| None);
         if let Some(Err(err)) = self.nvram.as_ref().map(|nvram| nvram.flush()) {
             errors.push(format!("flush OVMF NVRAM failed: {err}"));
         }

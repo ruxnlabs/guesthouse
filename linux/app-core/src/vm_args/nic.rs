@@ -248,11 +248,13 @@ impl VmPlan {
         format!("model={}{}", self.first_card(), self.mac_word())
     }
 
-    /// The only NIC of an Ubuntu guest, through QEMU's own NAT whatever the machine's network says,
-    /// with the machine's own address like any other machine's card. `settings` are the network's own.
+    /// The only NIC of an Ubuntu guest, through QEMU's own NAT with the host's loopback blocked
+    /// (or `restrict=on` with no outbound internet when network mode is `Mode::None`), keeping the
+    /// machine's own address like any other machine's card. `settings` are the network's own.
     pub(super) fn ubuntu_nic(&self, settings: &str) -> String {
         let comma = if settings.is_empty() { "" } else { "," };
-        format!("{QEMU_NAT},{NO_HOST_LOOPBACK},model=virtio-net-pci{}{comma}{settings}", self.mac_word())
+        let isolation = if self.network.mode == Mode::None { "restrict=on" } else { NO_HOST_LOOPBACK };
+        format!("{QEMU_NAT},{isolation},model=virtio-net-pci{}{comma}{settings}", self.mac_word())
     }
 
     /// What the first NIC is connected to: QEMU's name for it, and its settings if it has any.
@@ -346,5 +348,46 @@ pub(super) fn assert_user_networks_keep_off_host_loopback(arguments: &[String]) 
     assert!(!networks.is_empty(), "no user network in {arguments:?}");
     for (network, kept) in networks {
         assert!(kept, "a QEMU user network is restricted or has {NO_HOST_LOOPBACK}: {network}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Kind, Machine};
+    use crate::slots;
+    use crate::testing::{Scratch, scratch_context};
+    use crate::vm_args::{Boot, UbuntuBoot};
+
+    #[test]
+    fn ubuntu_network_off_uses_restricted_user_networking() {
+        let scratch = Scratch::new();
+        let ctx = scratch_context(&scratch);
+        let base = Machine::new("win", "Win", "/m/disk.qcow2", "/m/vars.fd");
+
+        let ubuntu = Machine { kind: Kind::Linux, network_mode: Mode::None, ..base.clone() };
+        let ubuntu_plan = VmPlan::new(
+            &ctx,
+            &ubuntu,
+            Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r".into() }),
+            slots::first(),
+            0,
+        );
+        let args = ubuntu_plan.qemu_arguments();
+        let nic = args.windows(2).find(|p| p[0] == "-nic").expect("ubuntu nic")[1].clone();
+        assert!(nic.starts_with("user,restrict=on,model=virtio-net-pci"), "{nic}");
+        assert_user_networks_keep_off_host_loopback(&args);
+
+        let nat = Machine { kind: Kind::Linux, network_mode: Mode::Nat, ..base };
+        let nat_plan = VmPlan::new(
+            &ctx,
+            &nat,
+            Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r".into() }),
+            slots::first(),
+            0,
+        );
+        let nat_args = nat_plan.qemu_arguments();
+        let nat_nic = nat_args.windows(2).find(|p| p[0] == "-nic").expect("ubuntu nat nic")[1].clone();
+        assert!(nat_nic.starts_with("user,host-loopback=off,model=virtio-net-pci"), "{nat_nic}");
     }
 }

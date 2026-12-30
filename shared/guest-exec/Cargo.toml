@@ -1,0 +1,17 @@
+[package]
+name = "guesthouse-guest-exec"
+description = "Running a command in a guest and copying a file, as the host and the guest agree on it: the frames, the messages in them, credit, the session's rules and what a result means. Nothing here calls the system, so both ends can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[dependencies]
+# An OPEN, a RESULT and what `--json` prints are plain structs, read and written by their fields' names.
+serde = { version = "1", features = ["derive"] }
+# Those structs travel as JSON, so a field can be added without a new frame layout.
+serde_json = "1"
+
+[lints]
+workspace = true

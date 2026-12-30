@@ -6,6 +6,7 @@ use crate::edid;
 use crate::proto::*;
 use crate::scanout::Publisher;
 use crate::server;
+use crate::stats::StatsListener;
 use guesthouse_gpu_worker_proto::MAX_GPU_WORKER_PAYLOAD;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -88,6 +89,7 @@ pub(crate) struct Engine {
     contexts: HashMap<u32, Context>,
     views: [Option<Scanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
     publisher: Option<Publisher>,
+    stats: Option<StatsListener>,
     pixel_bytes: u64,
     texture_bytes: u64,
     blob_bytes: u64,
@@ -100,6 +102,7 @@ impl Engine {
         ram: GuestRam,
         backend: Box<dyn VirglBackend>,
         publisher: Option<Publisher>,
+        stats: Option<StatsListener>,
     ) -> Self {
         // UUIDs require cross-device export. Software mode has no blob
         // cursor or 2D transfer path, so expose only its ordinary 2D resources.
@@ -126,6 +129,7 @@ impl Engine {
             contexts: HashMap::new(),
             views: [None; VIRTIO_GPU_MAX_SCANOUTS as usize],
             publisher,
+            stats,
             pixel_bytes: 0,
             texture_bytes: 0,
             blob_bytes: 0,
@@ -146,15 +150,21 @@ impl Engine {
         if self.reset_required {
             return Ok(());
         }
-        while let Some(publisher) = &mut self.publisher {
-            let readable = publisher.wait(stream)?;
-            // A late viewer has no guest command to reply to. Retry on the next flush.
-            let _ = self.present();
+        loop {
+            let readable = match (&mut self.publisher, &mut self.stats) {
+                (Some(publisher), stats) => {
+                    let readable = publisher.wait(stream, stats.as_mut())?;
+                    // A late viewer has no guest command to reply to. Retry on the next flush.
+                    let _ = self.present();
+                    readable
+                }
+                (None, Some(stats)) => stats.wait(stream)?,
+                (None, None) => return Ok(()),
+            };
             if readable {
-                break;
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     fn present(&mut self) -> Gpu<()> {

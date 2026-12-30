@@ -44,6 +44,15 @@ impl Direct3D {
 
     /// Makes a picture that others can open. It lies as Direct3D and the card's driver want it.
     pub fn shared_picture(&self, (width, height): Size) -> Result<(ID3D12Resource, OwnedHandle), NotRead> {
+        self.shared_screen_texture((width, height), FORMAT)
+    }
+
+    /// Makes a shared 2D texture in `format` for presenting the guest's desktop without a CPU copy.
+    pub fn shared_screen_texture(
+        &self,
+        (width, height): Size,
+        format: DXGI_FORMAT,
+    ) -> Result<(ID3D12Resource, OwnedHandle), NotRead> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -51,7 +60,7 @@ impl Direct3D {
             Height: height,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: FORMAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
             ..Default::default()

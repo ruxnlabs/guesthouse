@@ -19,10 +19,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use guesthouse_gpupv::ProgramId;
-use guesthouse_gpupv::copier::host::{self, Asker, Caller as Asks, Host, Owner, Pipes, Place, State};
-use guesthouse_gpupv::copier::wire::{Screen, Word};
-use guesthouse_gpupv::handles::{given_to, moved_from, type_of};
+use guesthouse_gpupv::copier::host::{
+    self, Asker, Caller as Asks, Host, Owner, Pipes, Place, Presenter, State,
+};
+use guesthouse_gpupv::copier::wire::{Order, Screen, Word};
+use guesthouse_gpupv::handles::{copied_from, given_to, moved_from, type_of};
 use guesthouse_gpupv::pipe::Kernel;
+use guesthouse_messages::queue::Rectangle;
 use windows_sys::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE};
 
 use super::log::each_line;
@@ -30,6 +33,7 @@ use super::outside::{self, Seen};
 use super::program::{Common, Out};
 use super::starter::{Process, Started};
 use super::starts::Caller;
+use crate::devices::ramfb::GpuScreen;
 
 /// How long it may take to end once it's killed.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -101,7 +105,9 @@ impl Copier {
             None => {
                 let line = Arc::new(InLine::default());
                 let place = ByStarter { common: Arc::clone(common), line: Arc::clone(&line) };
-                let host = Host::new(place, screen, Guests(Arc::clone(common)))?;
+                let presenter =
+                    common.gpu_screen.clone().map(|gs| Arc::new(GpuPresenter(gs)) as Arc<dyn Presenter>);
+                let host = Host::new_with_presenter(place, screen, Guests(Arc::clone(common)), presenter)?;
                 shared.insert((Runs { host, line }, 0))
             }
         };
@@ -127,7 +133,13 @@ impl Copier {
             }
             Word::Forget { surface } => asks.forget(surface),
             Word::Copy(order) => asks.copy(order),
+            Word::ScreenCopy(order) => asks.present(order),
+            Word::PresentCopy { number, surface, size, pitch, within, .. } => {
+                let part = Rectangle { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+                asks.present(Order { number, surface, size, part, pitch, within });
+            }
             Word::Model(model) => asks.model(model),
+            Word::Primary { number, size } => asks.primary(number, size),
             word => return Err(io::Error::other(format!("{word:?} isn't for the VMM"))),
         }
         Ok(())
@@ -288,9 +300,43 @@ fn has_too_much(seen: &Seen) -> Option<String> {
     .find_map(|(has, most, what)| (has > most).then(|| format!("{has:#x} {what} and may have {most:#x}")))
 }
 
+struct GpuPresenter(Arc<GpuScreen>);
+
+impl Presenter for GpuPresenter {
+    fn has_viewers(&self) -> bool {
+        self.0.has_viewers()
+    }
+
+    fn free_slot(&self) -> Option<u32> {
+        self.0.free_slot()
+    }
+
+    fn set_ring(&self, generation: u32, width: u32, height: u32, fourcc: u32, handles: [OwnedHandle; 3]) {
+        self.0.set_ring(generation, width, height, fourcc, handles);
+    }
+
+    fn publish_frame(&self, generation: u32, slot: u32, width: u32, height: u32, fourcc: u32) {
+        self.0.publish_frame(generation, slot, width, height, fourcc);
+    }
+
+    fn cancel_in_flight(&self) {
+        self.0.cancel_in_flight();
+    }
+
+    fn clear(&self) {
+        self.0.clear();
+    }
+}
+
 impl host::Process for Running {
     fn give_surface(&self, surface: BorrowedHandle<'_>) -> io::Result<u64> {
         self.process.give(surface, None)
+    }
+
+    fn copy_surface(&self, handle: u64) -> io::Result<OwnedHandle> {
+        let copied = copied_from(self.process.as_handle(), handle)?;
+        check_surface(copied.as_handle(), self.common.which.kernel)?;
+        Ok(copied)
     }
 
     fn give_buffer(&self, section: BorrowedHandle<'_>) -> io::Result<u64> {

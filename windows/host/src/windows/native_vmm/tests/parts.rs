@@ -19,13 +19,15 @@ const ALL: [&str; 8] = [
     r"firmware\OVMF_VARS.secboot.fd",
 ];
 
-/// See [`MAY_START`]. Whoever turns it on turns this around.
+/// Once [`MAY_START`] is on, the app and `boot` check for installed VMM parts rather than refusing with `NOT_YET`.
 #[test]
-fn the_app_starts_no_machine_on_it_yet() {
-    // DISM isn't asked either.
-    assert_eq!(available(&KeptFeature::new(WindowsFeature::HypervisorPlatform)), NativeVmm::default());
-    let folder = Folder::new("off");
-    // One that has nothing against it.
+fn the_app_checks_installed_parts_once_may_start_is_on() {
+    let status = available(&KeptFeature::new(WindowsFeature::HypervisorPlatform));
+    assert!(!status.available);
+    let reason = status.reason.expect("missing installed VMM parts should be named");
+    assert!(reason.contains(VMM), "{reason}");
+
+    let folder = Folder::new("on");
     let disk = folder.path("m.vhdx");
     fs::write(&disk, b"vhdxfile").unwrap();
     Record { guest: Guest::Linux, installed: true, ..Record::default() }.save(&disk).unwrap();
@@ -34,14 +36,15 @@ fn the_app_starts_no_machine_on_it_yet() {
     let settings = BootSettings {
         gpu: GpuChoice::None,
         vmm_backend: VmmBackend::Native,
-        ..BootSettings::new("guesthouse-test-off", disk.clone())
+        ..BootSettings::new("guesthouse-test-on", disk.clone())
     };
     let watched = Watched::default();
     let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&watched.kept);
     let refused =
         boot(&settings, &HeldShares::default(), sink, Arc::default(), GuestCtl::new(), &Running::default())
             .unwrap_err();
-    assert_eq!(refused, NOT_YET);
+    assert_ne!(refused, NOT_YET);
+    assert!(refused.contains(VMM), "{refused}");
     assert_eq!(watched.log(), [Event::State(State::Starting), Event::State(State::Off)]);
     assert_eq!(fs::read(Record::path(&disk)).unwrap(), before);
 }

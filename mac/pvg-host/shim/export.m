@@ -718,7 +718,8 @@ int
 pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture,
                      void *opaque_wait_event, uint64_t wait_value, void *opaque_event,
                      uint64_t signal_value, void (*ready)(void *context), void *ready_context,
-                     void (*done)(void *context, bool completed, uint64_t gpu_ns), void *done_context)
+                     void (*done)(void *context, bool completed, uint64_t gpu_ns, int32_t error_code),
+                     void *done_context)
 {
    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)opaque_queue;
    id<MTLTexture> from = (__bridge id<MTLTexture>)opaque_from;
@@ -760,7 +761,9 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
          [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             double dt = completed.GPUEndTime - completed.GPUStartTime;
             uint64_t gpu_ns = (dt > 0.0 && completed.GPUStartTime > 0.0) ? (uint64_t)(dt * 1e9) : 0;
-            done(done_context, completed.status == MTLCommandBufferStatusCompleted, gpu_ns);
+            bool ok = completed.status == MTLCommandBufferStatusCompleted;
+            int32_t error_code = ok ? 0 : (completed.error ? (int32_t)completed.error.code : -1);
+            done(done_context, ok, gpu_ns, error_code);
          }];
          if (ready)
             ready(ready_context);
@@ -778,7 +781,8 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
 int
 pvg_own_show_direct(void *opaque_queue, void *opaque_wait_event, uint64_t wait_value,
                     void *opaque_event, uint64_t signal_value, void (*ready)(void *context),
-                    void *ready_context, void (*done)(void *context, bool completed, uint64_t gpu_ns),
+                    void *ready_context,
+                    void (*done)(void *context, bool completed, uint64_t gpu_ns, int32_t error_code),
                     void *done_context)
 {
    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)opaque_queue;
@@ -800,7 +804,9 @@ pvg_own_show_direct(void *opaque_queue, void *opaque_wait_event, uint64_t wait_v
          if (event && signal_value > 0)
             [commands encodeSignalEvent:event value:signal_value];
          [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            done(done_context, completed.status == MTLCommandBufferStatusCompleted, 0);
+            bool ok = completed.status == MTLCommandBufferStatusCompleted;
+            int32_t error_code = ok ? 0 : (completed.error ? (int32_t)completed.error.code : -1);
+            done(done_context, ok, 0, error_code);
          }];
          if (ready)
             ready(ready_context);

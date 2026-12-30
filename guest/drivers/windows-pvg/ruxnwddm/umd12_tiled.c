@@ -163,10 +163,15 @@ static void APIENTRY update_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_
 {
 	UMD12_RESOURCE *r = hres.pDrvPrivate;
 
-	if (r && r->tiles && hq.pDrvPrivate &&
-	    umd12_tiles_update(hq.pDrvPrivate, r, regions, starts, sizes, heap.pDrvPrivate,
-				ranges, range_flags, heap_offsets, tile_counts, flags))
-		return;
+	if (r && r->tiles && hq.pDrvPrivate) {
+		UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
+		BOOL updated = umd12_tiles_update(q, r, regions, starts, sizes, heap.pDrvPrivate, ranges, range_flags,
+						  heap_offsets, tile_counts, flags);
+
+		umd12_tell_removed(q->dev);
+		if (updated)
+			return;
+	}
 	if (umd_log_on() && InterlockedIncrement(&mappings_logged) <= 16) {
 		UINT i, mask = 0;
 
@@ -198,6 +203,8 @@ static void APIENTRY copy_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_HR
 {
 	umd12_tiles_invalidate(hq.pDrvPrivate, dst.pDrvPrivate);
 	umd12_tiles_invalidate(hq.pDrvPrivate, src.pDrvPrivate);
+	if (hq.pDrvPrivate)
+		umd12_tell_removed(((UMD12_COMMAND_QUEUE *)hq.pDrvPrivate)->dev);
 	UNREFERENCED_PARAMETER(dst_start);
 	UNREFERENCED_PARAMETER(src_start);
 	UNREFERENCED_PARAMETER(size);

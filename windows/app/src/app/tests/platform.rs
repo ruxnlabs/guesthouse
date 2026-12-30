@@ -184,9 +184,9 @@ fn the_card_goes_with_the_vmm_until_the_person_chooses_one() {
     new_machine(&mut main, Choice::Distro(guesthouse_control::Distro::Ubuntu));
     assert_eq!(card(&main), auto());
     let on = after(&mut main, [UiAction::ToggleNewNative]).new_machine;
-    assert_eq!(card(&main), ("None (CPU only)".into(), true, Card::None));
-    assert!(on.card_note.unwrap().contains("goes back to Auto when Native Backend is turned off"));
-    assert!(!on.plan_lines.iter().any(|line| line.contains("has its card")), "{:?}", on.plan_lines);
+    assert_eq!(card(&main), auto());
+    assert!(on.card_note.is_none());
+    assert!(on.plan_lines.iter().any(|line| line.contains("has its card")), "{:?}", on.plan_lines);
     let off = after(&mut main, [UiAction::ToggleNewNative]).new_machine;
     assert_eq!(card(&main), auto());
     assert!(off.plan_lines.iter().any(|line| line.contains("has its card")), "{:?}", off.plan_lines);
@@ -225,10 +225,10 @@ fn a_linux_machine_without_a_card_is_told_that_it_stays_so_where_the_pc_has_none
         let mut main = app(stands(HyperV::On));
         new_machine(&mut main, choice);
         assert!(!stays(&main), "it has a card");
-        after(&mut main, [UiAction::ToggleNewNative]);
-        assert_eq!(stays(&main), linux, "{choice:?}");
-        // Chosen on Hyper-V, it's the same.
         after(&mut main, [UiAction::ToggleNewNative, UiAction::SelectNewCard(1)]);
+        assert_eq!((main.form.given_card(), stays(&main)), (Card::None, linux), "{choice:?}");
+        // Chosen on Hyper-V, it's the same.
+        after(&mut main, [UiAction::ToggleNewNative]);
         assert_eq!((main.form.given_card(), stays(&main)), (Card::None, linux), "{choice:?}");
         // A PC with a card leaves room for it.
         main.seen.as_mut().unwrap().cards = cards();

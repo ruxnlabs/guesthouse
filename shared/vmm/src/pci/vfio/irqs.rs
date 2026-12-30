@@ -170,6 +170,28 @@ enum ActiveIrqMode {
     },
 }
 
+/// Compact summary of the active VFIO interrupt mode for transition logging.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IrqModeSummary {
+    Disabled,
+    Intx,
+    Msi(usize),
+    Msix(usize),
+}
+
+fn active_summary(mode: &ActiveIrqMode) -> IrqModeSummary {
+    match mode {
+        ActiveIrqMode::None => IrqModeSummary::Disabled,
+        ActiveIrqMode::Intx(_) => IrqModeSummary::Intx,
+        ActiveIrqMode::Msi(vectors) => {
+            IrqModeSummary::Msi(vectors.iter().filter(|slot| slot.is_some()).count())
+        }
+        ActiveIrqMode::Msix { vectors, .. } => {
+            IrqModeSummary::Msix(vectors.iter().filter(|slot| slot.is_some()).count())
+        }
+    }
+}
+
 /// Manages active VFIO -> `eventfd` -> `KVM_IRQFD` interrupt wiring for one PCI device.
 pub struct VfioIrqManager {
     devid: u32,
@@ -202,30 +224,34 @@ impl VfioIrqManager {
     }
 
     /// Reconcile VFIO + KVM IRQ wiring with the current virtualized PCI state.
+    /// Returns `Some((before, after))` when the active interrupt mode or vector count changed.
     pub fn sync(
         &self,
         intx_disabled: bool,
         msi: Option<&VfioMsiCap>,
         msix: Option<&VfioMsixCap>,
-    ) -> Result<(), VmmError> {
+    ) -> Result<Option<(IrqModeSummary, IrqModeSummary)>, VmmError> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(msix_cap) = msix
+        let before = active_summary(&mode);
+        let res = if let Some(msix_cap) = msix
             && msix_cap.enabled
             && self.caps.msix_count > 0
         {
-            return self.sync_msix(&mut mode, msix_cap);
-        }
-        if let Some(msi_cap) = msi
+            self.sync_msix(&mut mode, msix_cap)
+        } else if let Some(msi_cap) = msi
             && msi_cap.enabled
             && self.caps.msi_count > 0
         {
-            return self.sync_msi(&mut mode, msi_cap);
-        }
-        if !intx_disabled && self.caps.intx_count > 0 {
-            return self.sync_intx(&mut mode);
-        }
-        self.disable_current(&mut mode);
-        Ok(())
+            self.sync_msi(&mut mode, msi_cap)
+        } else if !intx_disabled && self.caps.intx_count > 0 {
+            self.sync_intx(&mut mode)
+        } else {
+            self.disable_current(&mut mode);
+            Ok(())
+        };
+        res?;
+        let after = active_summary(&mode);
+        Ok((before != after).then_some((before, after)))
     }
 
     /// Tear down all active VFIO interrupts, `KVM_IRQFD` registrations, and dynamic MSI GSIs.

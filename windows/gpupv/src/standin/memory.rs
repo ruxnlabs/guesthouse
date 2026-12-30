@@ -148,6 +148,10 @@ impl State {
                 Some(rows) => rows.bytes(0).ok(),
                 None => private.first_chunk().map(|bytes| u64::from_le_bytes(*bytes)),
             },
+            Vendor::Intel => guesthouse_surface_data_core::intel::allocation::Resource::parse(private)
+                .ok()
+                .map(|res| res.bytes())
+                .filter(|&bytes| bytes != 0),
         };
         let Some(size) = said else {
             // The VMM checks AMD's before it gets here.
@@ -387,15 +391,24 @@ impl State {
     }
 
     pub fn reserve(&mut self, block: &mut d3d::D3DDDI_RESERVEGPUVIRTUALADDRESS) -> Outcome {
-        // SAFETY: a handle, however it's read.
-        self.adapter(unsafe { block.Anonymous1.hAdapter })?;
+        // SAFETY: numbers/handles, however they're read.
+        let kind = unsafe { block.Anonymous2.ReservationType };
+        let queue = if kind == d3d::D3DDDIGPUVIRTUALADDRESS_RESERVE_ZERO {
+            let queue = unsafe { block.Anonymous1.hPagingQueue };
+            self.paging_device(queue)?;
+            Some(queue)
+        } else {
+            self.adapter(unsafe { block.Anonymous1.hAdapter })?;
+            None
+        };
         // As Windows' documentation has it: whole units, and nothing in the fields that it calls obsolete.
         let bounds =
             if block.BaseAddress == 0 { [block.MinimumAddress, block.MaximumAddress] } else { [0, 0] };
         let numbers = [block.BaseAddress, block.Size, bounds[0], bounds[1]];
         // SAFETY: numbers, however they're read.
-        let obsolete = unsafe { (block.Anonymous2.Reserved0, block.Anonymous3.Reserved1) };
-        if numbers.iter().any(|number| !number.is_multiple_of(0x1_0000)) || obsolete != (0, 0) {
+        let (reserved0, reserved1) = unsafe { (block.Anonymous2.Reserved0, block.Anonymous3.Reserved1) };
+        let bad_obsolete = if queue.is_some() { reserved1 != 0 } else { (reserved0, reserved1) != (0, 0) };
+        if numbers.iter().any(|number| !number.is_multiple_of(0x1_0000)) || bad_obsolete {
             return Err(INVALID);
         }
         let at = self.choose(block.BaseAddress, block.Size)?;
@@ -405,6 +418,9 @@ impl State {
         }
         self.reserved.insert(at, block.Size);
         block.VirtualAddress = at;
+        if let Some(queue) = queue {
+            block.Anonymous4.PagingFenceValue = self.after_paging(queue)?;
+        }
         DONE
     }
 

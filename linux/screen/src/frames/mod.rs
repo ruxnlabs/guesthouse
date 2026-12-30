@@ -107,9 +107,7 @@ impl FrameRoute {
     pub fn of(machine: &Machine) -> Self {
         if machine.has_gpu() {
             Self::FrameSocket
-        } else if machine.amd_card().is_some() {
-            Self::QemuDisplay
-        } else if machine.wants_forwarded_gpu() || machine.own_linux_gpu() {
+        } else if machine.has_forwarded_frames() {
             Self::Forwarded
         } else {
             Self::QemuDisplay

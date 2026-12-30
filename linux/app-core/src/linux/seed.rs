@@ -2,8 +2,8 @@
 //! makes root's key, and a password for logging in at a console if the desktop won't start. Both stay
 //! as they are if they're already there.
 
-use super::guest_sources;
 use super::layout::{FIRST_BOOT_FILES, GUEST_SETUP, META_DATA, USER_DATA_TEMPLATE};
+use super::{exec_agent, guest_sources};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::iso::iso_maker;
@@ -76,7 +76,7 @@ fn password_hash(file: &Path) -> Result<String> {
 /// The answers, with this machine's account and secrets and the kernel on its ISO.
 pub use guesthouse_answers_core::linux_host::ubuntu::fill_template;
 
-fn make_payload(sources: &Path, folder: &Path) -> Result<PathBuf> {
+fn make_payload(sources: &Path, agent: Option<&Path>, folder: &Path) -> Result<PathBuf> {
     let payload = folder.join("payload");
     let _ = fs::remove_dir_all(&payload);
     copy_tree(&sources.join(GUEST_SETUP), &payload)?;
@@ -85,6 +85,7 @@ fn make_payload(sources: &Path, folder: &Path) -> Result<PathBuf> {
         let file = Path::new(name).file_name().unwrap_or_default();
         fs::copy(sources.join(name), payload.join(file))?;
     }
+    exec_agent::copy_to(&payload, agent)?;
     open_up(&payload)?;
     let archive = folder.join("nvfwd-guest.tar");
     output(
@@ -128,7 +129,7 @@ pub fn make_seed(context: &Context, machine: &Machine, kernel_package: &str) -> 
     fs::write(&user_data, answers + "\n")?;
     let meta_data = folder.join("meta-data");
     copy_writable(sources.join(META_DATA), &meta_data)?;
-    let archive = make_payload(&sources, &folder)?;
+    let archive = make_payload(&sources, exec_agent::program(context).as_deref(), &folder)?;
     let disc = seed_disc(context, machine);
     output(
         Command::new(iso_maker())
@@ -144,13 +145,13 @@ pub fn make_seed(context: &Context, machine: &Machine, kernel_package: &str) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::machine::Kind;
     use crate::testing::{Scratch, scratch_context};
     use std::os::unix::fs::MetadataExt;
 
-    fn with_sources(scratch: &Scratch) {
+    pub(crate) fn with_sources(scratch: &Scratch) {
         let template = "username: \"@USER@\"\npassword: \"@PASSWORD_HASH@\"\nkey: \"@SSH_KEY@\"\nkernel: \"@KERNEL_PACKAGE@\"\n";
         scratch.write("program/linux/setup/seed/user-data.template", template);
         scratch.write("program/linux/setup/seed/meta-data", "instance-id: nvfwd-1\n");
@@ -199,6 +200,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         with_sources(&scratch);
+        fs::create_dir_all(&context.paths.binaries).unwrap();
+        fs::write(context.paths.binary(exec_agent::PROGRAM), "the agent").unwrap();
         let session = scratch.write("program/linux/setup/guest/desktop-session.sh", "#!/bin/sh\n");
         fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).unwrap();
         let note = scratch.write("program/linux/setup/guest/units/nvfwd-desktop.service", "[Unit]\n");
@@ -215,6 +218,7 @@ mod tests {
             line.split_whitespace().next().unwrap().to_owned()
         };
         assert_eq!(mode_of("./desktop-session.sh"), "-rwxr-xr-x");
+        assert_eq!(mode_of("./guesthouse-exec-agent"), "-rwxr-xr-x");
         assert_eq!(mode_of("./units/nvfwd-desktop.service"), "-rw-r--r--");
         assert_eq!(mode_of("./units/"), "drwxr-xr-x");
         assert_eq!(mode_of("./"), "drwxr-xr-x");

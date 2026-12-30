@@ -65,6 +65,11 @@ fn mark_file(context: &Context, machine: &Machine) -> PathBuf {
     snapshots_folder(context, machine).join(MARK_FILE)
 }
 
+/// Whether going back was cut short, and is not finished or done again yet.
+pub(crate) fn is_going_back(context: &Context, machine: &Machine) -> Result<bool> {
+    Ok(DiskFormat::of_main(machine) == DiskFormat::Raw && mark_file(context, machine).try_exists()?)
+}
+
 /// The disk's own file. A machine can name it through a link, which stays one.
 fn real_disk(machine: &Machine) -> Result<PathBuf> {
     file_of(Path::new(&machine.disk))

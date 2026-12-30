@@ -22,7 +22,7 @@ const SYN_ACK: u8 = 0x12;
 
 pub(super) struct Nat {
     pub(super) engine: NetEngine,
-    shm: Arc<ShmRegion>,
+    pub(super) shm: Arc<ShmRegion>,
     stats: Arc<NetStats>,
     arena_size: u32,
     read: u64,
@@ -37,7 +37,7 @@ impl Nat {
         Self { engine, shm, stats, arena_size, read: 0, _dir: dir }
     }
 
-    fn syn(&mut self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
+    fn syn_frame(&self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
         let mut frame = vec![0u8; TRANSPORT + 20];
         frame[..6].copy_from_slice(&GW_MAC.0);
         frame[6..12].copy_from_slice(&self.engine.guest_mac.0);
@@ -52,6 +52,11 @@ impl Nat {
         frame[TRANSPORT + 2..TRANSPORT + 4].copy_from_slice(&port.to_be_bytes());
         frame[TRANSPORT + 12] = 0x50;
         frame[TCP_FLAGS] = 0x02;
+        frame
+    }
+
+    fn syn(&mut self, to: Ipv6Addr, port: u16, from_port: u16) -> Vec<u8> {
+        let frame = self.syn_frame(to, port, from_port);
         self.engine.process_guest_frame(&frame);
         frame
     }
@@ -136,6 +141,59 @@ impl Nat {
 
 fn tcp_flags(frames: &[Vec<u8>]) -> Vec<u8> {
     frames.iter().filter(|f| f[NEXT_HEADER] == IPPROTO_TCP).map(|f| f[TCP_FLAGS]).collect()
+}
+
+#[test]
+fn tcp_ingress_keeps_fixed_size_private_pool_buffer_without_shrinking() {
+    use crate::net::dhcp_dns::DNS_IPV6_ULA;
+    use guesthouse_bus_proto::net_tx_ring_offset;
+    let mut nat = Nat::new(false);
+    nat.engine.apply_test_overrides(vec![], Some(vec!["127.0.0.1:53".parse().unwrap()]));
+    let mut ack = nat.tcp_pkt(DNS_IPV6_ULA, DNS_PORT, 40_000, 0, 0x02);
+    nat.answers();
+    ack[TCP_FLAGS] = 0x10;
+
+    let pre = nat.engine.dev.take_pool_buf();
+    let expected_len = pre.len();
+    let expected_ptr = pre.as_ptr();
+    assert!(expected_len >= 2048);
+    nat.engine.dev.put_pool_buf(pre);
+
+    let ring = net_tx_ring_offset(0).unwrap();
+    let desc = GhNetDesc { data_len: ack.len() as u32, arena_next: 128, ..Default::default() };
+    let at = (ring + GH_NET_RING_DESC_OFF) as usize;
+    let entry = nat.shm.ptr_at(at, size_of::<GhNetDesc>()).unwrap();
+    let data = nat.shm.ptr_at(GH_NET_ARENAS_BASE_OFF as usize, ack.len()).unwrap();
+    // SAFETY: the first descriptor is aligned, both ranges are mapped, and the engine is idle.
+    unsafe {
+        std::ptr::write_volatile(entry.cast::<GhNetDesc>(), desc);
+        crate::shm::shm_write_bytes(data, &ack);
+    }
+    nat.shm.ring_hdr_at(ring as usize).head.store(1, Ordering::Release);
+    assert_eq!(nat.engine.drain_guest_tx_batch(), 1);
+    // Guest overwriting SHM after drain cannot tamper with the host-private ingress copy.
+    nat.shm.zero_range(GH_NET_ARENAS_BASE_OFF as usize, ack.len());
+    let (buf, len) = nat.engine.dev.ingress.front().unwrap();
+    assert_eq!(&buf[..*len], &ack[..]);
+    assert_eq!(buf.as_ptr(), expected_ptr);
+    assert_eq!(buf.len(), expected_len, "pooled buffer must not shrink to small frame length");
+
+    // smoltcp must see the exact frame length (`ack.len()`), never the full pooled buffer.
+    {
+        use smoltcp::phy::{Device, RxToken};
+        let (rx_token, _) = nat.engine.dev.receive(nat.engine.smol_now()).unwrap();
+        rx_token.consume(|slice| {
+            assert_eq!(slice.len(), ack.len(), "smoltcp must receive only the valid frame prefix");
+            assert_eq!(slice, &ack[..]);
+        });
+    }
+
+    // Returning `current_rx` on the next receive/clear recycles the buffer intact at full length.
+    nat.engine.dev.clear_ingress();
+    let recycled = nat.engine.dev.take_pool_buf();
+    assert_eq!(recycled.len(), expected_len);
+    nat.engine.dev.put_pool_buf(recycled);
+    let _ = expected_ptr;
 }
 
 #[test]
@@ -277,6 +335,9 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
         nat.engine.tcp_conns.insert(
             new_id,
             TcpConn {
+                unacked_to_guest: 0,
+                #[cfg(unix)]
+                host_buffers: None,
                 smol_handle: sh,
                 host_fd: None,
                 tuple,
@@ -401,6 +462,9 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
         nat.engine.tcp_conns.insert(
             id,
             TcpConn {
+                unacked_to_guest: 0,
+                #[cfg(unix)]
+                host_buffers: None,
                 smol_handle: sh,
                 host_fd: None,
                 tuple,
@@ -452,13 +516,14 @@ fn a_quiet_connection_goes_only_when_another_one_needs_its_place() {
     let (hostfwd_id, hostfwd_sh) = establish(&mut nat, 22, 45_000, true);
     let (normal_id, normal_sh) = establish(&mut nat, 8080, 45_001, false);
     let (quietest_id, _) = establish(&mut nat, 8080, 45_002, false);
+    let expected_keep_alive = smoltcp::time::Duration::from_secs(if cfg!(windows) { 30 } else { 120 });
     assert_eq!(
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).keep_alive(),
-        Some(smoltcp::time::Duration::from_secs(30))
+        Some(expected_keep_alive)
     );
     assert_eq!(
         nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(normal_sh).keep_alive(),
-        Some(smoltcp::time::Duration::from_secs(30))
+        Some(expected_keep_alive)
     );
 
     // Not every clock has a time before the PC's start.
@@ -572,3 +637,7 @@ fn a_guest_that_makes_room_for_one_frame_at_a_time_gets_each_download() {
     ports.sort_unstable();
     assert_eq!(ports, (40_000..40_000 + DOWNLOADS).collect::<Vec<_>>());
 }
+
+#[cfg(unix)]
+#[path = "tests_buffers.rs"]
+mod buffers;

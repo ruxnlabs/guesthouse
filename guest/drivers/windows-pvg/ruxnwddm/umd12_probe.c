@@ -119,8 +119,7 @@ BOOL umd12_own_list_run(UMD12_COMMAND_QUEUE *q)
 		return FALSE;
 	lists[0] = (ID3D12CommandList *)own_list;
 	ID3D12CommandQueue_ExecuteCommandLists(q->inner, 1, lists);
-	umd12_queue_drain(q);
-	return TRUE;
+	return umd12_queue_drain(q);
 }
 
 // As umd12_own_list_run, but when the queue marks its submits
@@ -137,10 +136,8 @@ BOOL umd12_own_list_run_marked(UMD12_COMMAND_QUEUE *q)
 	lists[0] = (ID3D12CommandList *)own_list;
 	ID3D12CommandQueue_ExecuteCommandLists(q->inner, 1, lists);
 	v = umd12_async_mark(q);
-	if (!v) {
-		umd12_queue_drain(q);
-		return TRUE;
-	}
+	if (!v)
+		return umd12_queue_drain(q);
 	own_queue[own_slot] = q;
 	own_value[own_slot] = v;
 	return TRUE;

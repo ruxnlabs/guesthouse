@@ -2,6 +2,7 @@
 //! Only a machine that has app windows on is asked. A helper that is not running is started for the
 //! look and ended after, so no helper that a look started is left running.
 
+use super::json_out::Output;
 use crate::app_windows::{MachineLink, connect_side, describe, is_on, off_text};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
@@ -36,26 +37,27 @@ pub(super) fn running_slot(context: &Context, machine: &Machine, what: &str) -> 
     Ok(slots::number(slot))
 }
 
-pub(super) fn run(context: &Context, machine: &Machine, json: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn run(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     let slot = running_slot(context, machine, "windows")?;
     let mut link = connect_side(&Arc::new(context.clone()), machine, Some(slot))?;
-    let result = look(&mut link, machine, json, out);
+    let result = look(&mut link, machine, out);
     link.end_if_started();
     result
 }
 
-fn look(link: &mut MachineLink, machine: &Machine, json: bool, out: &mut dyn Write) -> Result<()> {
+fn look(link: &mut MachineLink, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     link.wait_ready()?;
-    if json {
+    if out.is_json() {
         let line = link.client.last_layout_line().unwrap_or_default();
-        return Ok(writeln!(out, "{}", line.trim_end())?);
+        return out.write_raw_json_line(line.trim_end());
     }
+    let mut plain = out.plain();
     let model = link.client.model();
     if model.cells().is_empty() {
-        return Ok(writeln!(out, "{} has no app windows open.", machine.name)?);
+        return Ok(writeln!(plain, "{} has no app windows open.", machine.name)?);
     }
     for cell in model.cells() {
-        writeln!(out, "{}", describe(cell))?;
+        writeln!(plain, "{}", describe(cell))?;
     }
     Ok(())
 }

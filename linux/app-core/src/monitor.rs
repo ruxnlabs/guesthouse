@@ -2,6 +2,7 @@
 
 use crate::context::Context;
 use crate::own_socket::{self, Full};
+use crate::process_stat::Seen;
 use crate::vmm_control;
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_daemon::slot::Slot;
@@ -97,20 +98,27 @@ pub(crate) fn ask_with_listener(socket: &Path, command: &Command) -> Option<(u32
     None
 }
 
-/// Verify this connection before issuing a memory command. The slot may have been reused
-/// between the guest counters and the request.
-#[cfg(feature = "live-ram-preview")]
+/// Asks the VM in this slot only if its process is `seen`. The slot may be another VM's by now, and that one is
+/// told nothing at all. `native_input` holds what is down on a native VMM between two requests, and has to be used
+/// for `seen` alone.
 pub(crate) fn ask_same_vm(
     context: &Context,
-    seen: crate::process_stat::Seen,
+    slot: Option<Slot>,
+    seen: Seen,
     command: &Command,
+    full: Full,
+    native_input: &vmm_control::InputSessions,
 ) -> Option<Value> {
-    let socket = context.run_folder(None).join(MAIN_SOCKET);
-    let ((mut reader, mut writer), pid) = connect_without_waiting(&socket)?;
-    if pid != seen.pid || !seen.is_alive(context) {
-        return None;
+    let socket = context.run_folder(slot).join(MAIN_SOCKET);
+    if let Ok((stream, pid)) = own_socket::connect(&socket, full) {
+        if pid != seen.pid || !seen.is_alive(context) {
+            return None;
+        }
+        let (mut reader, mut writer) = handshake(stream)?;
+        return converse(&mut reader, &mut writer, command);
     }
-    converse(&mut reader, &mut writer, command)?.get("return").cloned()
+    let native = vmm_control::existing_sibling_vmm_socket(&socket).filter(|_| seen.is_alive(context))?;
+    vmm_control::ask_qmp_of(&native, seen.pid, command, native_input)
 }
 
 impl Monitor for QmpMonitor {

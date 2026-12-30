@@ -2,7 +2,7 @@
 //! guest's own drivers draw through the device, and the device draws on the host's Vulkan. Its QEMU
 //! opens the card itself, so it only starts jailed, as a GPU machine's does.
 
-use super::{Task, plan_for};
+use super::{Task, plan_for, start_plan};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::host::fallen_back_clock;
@@ -115,11 +115,10 @@ pub fn start(task: &mut Task) -> Result<()> {
     let choice = choose(task.context, &task.machine, &plan, &(task.context.jail_offer)(&plan))?;
     plan.jail = choice.qemu.map(|jail| plan.with_backing_files(jail)).transpose()?;
     plan.jail_note = choice.note;
-    task.step("Starting the VM");
-    task.host.start(&plan, &task.machine)?;
+    start_plan(task, &plan)?;
     // A note beside a start that happened, as a start without the GPU is.
     if let Some(note) = clock_note(task.machine.cores, fallen_back_clock(&task.context.cpus)) {
-        task.error = note;
+        task.error = [task.error.as_str(), &note].join(" ").trim().to_owned();
     }
     Ok(())
 }
@@ -183,5 +182,28 @@ mod tests {
         fs::remove_file(machine.folder(&context).join(FIRMWARE_CODE)).unwrap();
         let said = boot_of(&context, &machine, MacosCard::default()).unwrap_err().to_string();
         assert!(said.ends_with("OVMF_CODE.fd is missing."), "{said}");
+    }
+
+    /// The room was looked at when it was made, and Apple's installer took a while to come.
+    #[test]
+    fn the_first_start_into_the_installer_is_refused_without_room_like_any_other() {
+        let scratch = Scratch::new();
+        let mut context = crate::actions::tests::plain_task_context(&scratch);
+        context.ram_limit = None;
+        let little = "MemTotal: 67108864 kB\nMemAvailable: 1048576 kB\nSwapFree: 0 kB\n";
+        context.meminfo = scratch.write("meminfo", little);
+        with_macos_part(&context);
+        let kexts = macos_part::file(&context.paths, macos_part::KEXTS_FOLDER);
+        fs::create_dir_all(&kexts).unwrap();
+        fs::write(kexts.join(macos_part::KEXT_SET), "").unwrap();
+        fs::write(macos_part::file(&context.paths, macos_part::REIMS_UTIL), "").unwrap();
+        let iso = scratch.write("mac/installer.img", "installer").display().to_string();
+        let machine = Machine { installing: true, ram_gib: 8, iso, ..mac(&context) };
+        machine.save_whole(&context).unwrap();
+        let host = crate::vm_host::stand_in::RecordingHost::default();
+        let mut task = Task::new(&context, &host, "install", machine);
+        let refused = crate::actions::macos_install::install(&mut task).unwrap_err();
+        assert!(crate::guest_memory::is_no_room(&refused), "{refused}");
+        assert!(!task.machine.installing, "it starts once there is room");
     }
 }

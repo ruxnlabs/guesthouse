@@ -334,3 +334,19 @@ fn a_note_goes_after_six_seconds_and_a_problem_after_ten() {
     app.update(Message::Tick);
     assert_eq!(app.toast, None);
 }
+
+#[test]
+fn the_linux_gpu_is_not_turned_on_beside_the_hyper_v_network_card() {
+    let scratch = Scratch::new();
+    let mut machine = plain_linux(&scratch);
+    machine.netvsp = true;
+    let mut app = app_with(&scratch, vec![machine]);
+    act(&mut app, display(DisplayAction::Toggle(DisplaySwitch::LinuxGpu)));
+    run_jobs(&mut app);
+    assert!(
+        app.toast.as_ref().is_some_and(|toast| format!("{toast:?}").contains("netvsp off")),
+        "{:?}",
+        app.toast
+    );
+    assert!(!app.machines[0].machine.linux_gpu);
+}

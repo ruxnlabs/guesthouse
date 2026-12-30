@@ -4,7 +4,7 @@
 use super::*;
 
 pub(super) fn run_bus_fs_supervisor_child(real_dir: &Path) {
-    if !guesthouse_jail::Support::probe().seccomp {
+    if !require_jail_support(&guesthouse_jail::Support::probe(), false) {
         return;
     }
     let probe_path = real_dir.join("fs-probe.bin");

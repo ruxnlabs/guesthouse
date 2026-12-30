@@ -48,6 +48,7 @@ impl Rig {
         fs::create_dir_all(&folder).unwrap();
         let serial = folder.join(SERIAL_FILE);
         fs::write(&serial, BOOT_LINE).unwrap();
+        crate::actions::tests::with_vm_running(&context);
         let guest = Arc::new(Guest { scripted: ScriptedAgent::answering(answers), serial, restarts });
         context.agent = guest.clone();
         let machine = machine(&context);

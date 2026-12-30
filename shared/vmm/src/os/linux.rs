@@ -209,11 +209,111 @@ pub(super) fn create_guest_ram_fd(size: usize) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Whether a mapping is to have huge pages: it starts on the boundary of one, and the kernel's have
+/// [`super::SUPERPAGE_ALIGN`]. With 16 or 64 KiB pages, as some ARM64 kernels have, they have 32 or 512 MiB,
+/// which is too much to fill at a touch.
+pub(crate) fn huge_pages_fit(ptr: *const u8, len: usize) -> bool {
+    fit(super::host_page_size(), ptr as usize, len)
+}
+
+fn fit(page: usize, start: usize, len: usize) -> bool {
+    page == 4096 && len >= super::SUPERPAGE_ALIGN && start.is_multiple_of(super::SUPERPAGE_ALIGN)
+}
+
 pub(super) unsafe fn advise_guest_ram(ptr: *mut u8, len: usize) {
-    if len >= super::SUPERPAGE_ALIGN && (ptr as usize).is_multiple_of(super::SUPERPAGE_ALIGN) {
+    if huge_pages_fit(ptr, len) {
         // SAFETY: caller guarantees `[ptr, ptr + len)` is a valid mmap region owned by the caller.
         let _ = unsafe { libc::madvise(ptr.cast(), len, libc::MADV_HUGEPAGE) };
     }
+}
+
+/// What became of a range that was to be one huge page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gathered {
+    Yes,
+    /// Somebody holds on to a page of it, or it has none any more.
+    Busy,
+    /// The host has no huge page to give, or not to us.
+    NoRoom,
+}
+
+/// Have the kernel put all of `[at, at + SUPERPAGE_ALIGN)` into one huge page, whatever the host's settings
+/// say of them. What isn't there yet is filled with zeros.
+///
+/// # Safety
+/// `at` must be a multiple of [`super::SUPERPAGE_ALIGN`], and the range part of one shared mapping.
+pub(crate) unsafe fn gather_huge_page(at: *mut u8) -> Gathered {
+    // SAFETY: as the caller promised. The bytes in the range don't change.
+    if unsafe { libc::madvise(at.cast(), super::SUPERPAGE_ALIGN, libc::MADV_COLLAPSE) } == 0 {
+        return Gathered::Yes;
+    }
+    why_not_gathered(io::Error::last_os_error().raw_os_error())
+}
+
+fn why_not_gathered(error: Option<i32>) -> Gathered {
+    match error {
+        // No huge page is free, or the cgroup may have no more memory. That passes, for all ranges alike.
+        Some(libc::ENOMEM | libc::EBUSY) => Gathered::NoRoom,
+        // A page that somebody holds is `EAGAIN`, and `EINVAL` on older kernels.
+        _ => Gathered::Busy,
+    }
+}
+
+/// Whether [`gather_huge_page`] works here at all: the kernel is new enough, and its huge pages have that size.
+pub(crate) fn can_gather_huge_pages() -> bool {
+    let size = super::SUPERPAGE_ALIGN;
+    let Ok(fd) = create_guest_ram_fd(size) else { return false };
+    // SAFETY: a new object of `size` bytes and a mapping of all of it, which goes again at the end.
+    unsafe {
+        let Ok(at) = super::map_guest_ram(fd.as_raw_fd(), size) else { return false };
+        at.as_ptr().write_volatile(0);
+        let refused = !huge_pages_fit(at.as_ptr(), size)
+            || (gather_huge_page(at.as_ptr()) != Gathered::Yes
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
+        super::unmap_guest_ram(at, size);
+        !refused
+    }
+}
+
+/// What the kernel says of its free memory, block by block. Opened before the jail closes, and read inside.
+pub(crate) struct FreeMemory(File);
+
+impl FreeMemory {
+    pub(crate) fn open() -> io::Result<Self> {
+        File::open("/proc/buddyinfo").map(Self)
+    }
+
+    /// With this many free huge pages for ever, whatever the host has.
+    #[cfg(test)]
+    pub(crate) fn stand_in(huge_pages: u32) -> Self {
+        let mut table = tempfile::tempfile().unwrap();
+        let line = format!("Node 0, zone Normal 0 0 0 0 0 0 0 0 0 {huge_pages} 0\n");
+        std::io::Write::write_all(&mut table, line.as_bytes()).unwrap();
+        Self(table)
+    }
+
+    /// How many huge pages of [`super::SUPERPAGE_ALIGN`] are free in one piece now. None if it doesn't say.
+    pub(crate) fn huge_pages(&self) -> u64 {
+        // A line for each zone of each node, of a hundred bytes or so.
+        let mut table = [0; 16 * 1024];
+        let len = std::os::unix::fs::FileExt::read_at(&self.0, &mut table, 0).unwrap_or(0);
+        free_huge_pages(&String::from_utf8_lossy(&table[..len]))
+    }
+}
+
+/// From lines like `Node 0, zone Normal 5 3 ...`: the free blocks of 1, 2, 4 and so on small pages. The lower
+/// zones are kept for devices that need them.
+fn free_huge_pages(table: &str) -> u64 {
+    // A huge page is 2^9 small ones, see `huge_pages_fit`.
+    const HUGE_PAGE_ORDER: usize = 9;
+    let zones = table.lines().filter_map(|line| line.split_once("zone")).filter_map(|(_, zone)| {
+        let mut words = zone.split_whitespace();
+        matches!(words.next()?, "Normal" | "Movable").then_some(words)
+    });
+    zones
+        .flat_map(|blocks| blocks.skip(HUGE_PAGE_ORDER).zip(0u32..))
+        .map(|(count, larger)| count.parse::<u64>().unwrap_or(0) << larger.min(16))
+        .sum()
 }
 
 pub(super) unsafe fn discard_guest_ram(ptr: *mut u8, len: usize, fd: RawFd, file_offset: u64) {
@@ -365,4 +465,43 @@ pub(super) fn counter_ticks_to_ns(ticks: u64) -> u64 {
 
 pub(super) fn apply_vcpu_thread_qos() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_huge_pages_of_two_mebibytes_are_asked_for() {
+        const SIZE: usize = 2 << 20;
+        assert!(fit(4 << 10, 5 * SIZE, SIZE));
+        assert!(!fit(4 << 10, 5 * SIZE, SIZE - 1), "too short");
+        assert!(!fit(4 << 10, 5 * SIZE + 4096, 4 * SIZE), "between two");
+        assert!(!fit(16 << 10, 0, 64 * SIZE), "32 MiB");
+        assert!(!fit(64 << 10, 0, 1024 * SIZE), "512 MiB");
+    }
+
+    #[test]
+    fn a_full_cgroup_is_no_room_and_a_held_page_is_the_ranges_own_matter() {
+        for (error, why) in [
+            (libc::ENOMEM, Gathered::NoRoom),
+            (libc::EBUSY, Gathered::NoRoom),
+            (libc::EAGAIN, Gathered::Busy),
+            (libc::EINVAL, Gathered::Busy),
+        ] {
+            assert_eq!(why_not_gathered(Some(error)), why, "{error}");
+        }
+    }
+
+    #[test]
+    fn only_whole_huge_pages_of_the_common_zones_count_as_free() {
+        let table = "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      2 \n\
+                     Node 0, zone    DMA32    108    121    116    136    106     44     40     24     19      8     11 \n\
+                     Node 0, zone   Normal   1589   8534   2567    153     15     11     41   1022     97     20      3 \n\
+                     Node 1, zone  Movable      1      1      1      1      1      1      1      1      1      5      0 \n";
+        assert_eq!(free_huge_pages(table), 20 + 2 * 3 + 5);
+        assert_eq!(free_huge_pages("Node 0, zone Normal 1 2 3"), 0);
+        assert_eq!(FreeMemory::stand_in(70).huge_pages(), 70);
+        assert_eq!(free_huge_pages("nothing it knows"), 0);
+    }
 }

@@ -32,9 +32,13 @@ use std::collections::BTreeSet;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-/// The most serial ports a machine gives its plugins: what one virtio-serial device holds, less the
-/// first, which is a console's.
-pub const SERIAL_PORTS_MOST: usize = 30;
+/// The most named ports one virtio-serial device holds (`shared/vmm/src/virtio/serial/config.rs`).
+pub const VIRTIO_SERIAL_PORTS_MOST: usize = 31;
+/// Built-in named ports Guesthouse reserves on the virtio-serial device: clipboard and `agent.sock` v2.
+const BUILTIN_SERIAL_PORTS: usize = 2;
+/// The most serial ports a machine gives its plugins: one virtio-serial device's named ports,
+/// less both built-in ports (clipboard and agent v2), the same on QEMU and the native backend.
+pub const SERIAL_PORTS_MOST: usize = VIRTIO_SERIAL_PORTS_MOST - BUILTIN_SERIAL_PORTS;
 /// Hex digits of a serial port's hash in its socket's name, which keep the socket's path short.
 const HASH_DIGITS: usize = 12;
 pub(super) const NEXT_START: &str =
@@ -73,6 +77,30 @@ pub fn has_serial_ports(machine: &Machine) -> bool {
 /// The ports a start gives the plugins the machine runs now.
 pub fn planned_ports(context: &Context, machine: &Machine) -> Vec<PlannedPort> {
     plan(&runnable(context, machine))
+}
+
+/// How many serial ports the plugins in `runs` granted `guest-port` declare in total.
+fn serial_ports_asked<'a>(runs: impl IntoIterator<Item = &'a Runnable>) -> usize {
+    runs.into_iter()
+        .filter(|run| run.granted.contains(&Capability::GuestPort))
+        .flat_map(|run| &run.entry.manifest.guest_ports)
+        .filter(|port| port.kind == PortKind::Serial)
+        .count()
+}
+
+/// Why this machine's plugins can't all get their serial ports before a start, if they ask for too many.
+pub fn serial_port_problem(context: &Context, machine: &Machine) -> Option<String> {
+    if machine.installing || !has_serial_ports(machine) {
+        return None;
+    }
+    let asked = serial_ports_asked(&runnable(context, machine));
+    (asked > SERIAL_PORTS_MOST).then(|| {
+        format!(
+            "This machine's plugins ask for {asked} serial ports, and a machine can have at most \
+             {SERIAL_PORTS_MOST} for plugins ({VIRTIO_SERIAL_PORTS_MOST} in all, with clipboard and \
+             agent v2 taking {BUILTIN_SERIAL_PORTS}). Turn off some plugins before starting."
+        )
+    })
 }
 
 /// Keeps the ports a QEMU about to start in the slot whose notes are in `notes` is given, as

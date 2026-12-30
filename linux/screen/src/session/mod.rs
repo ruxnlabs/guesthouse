@@ -5,6 +5,7 @@ pub mod capture_state;
 pub mod clipboard_worker;
 pub mod files_worker;
 mod picture;
+pub mod saves;
 pub mod window_size;
 
 use crate::bar_state::BarState;
@@ -41,6 +42,7 @@ use guesthouse_basics::theme::ThemePalette;
 use guesthouse_basics::window_state::SavedWindow;
 use guesthouse_frame_socket::Format;
 use guesthouse_remote_view_core::wording::only_notice;
+use saves::Saves;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -55,6 +57,24 @@ const WHEEL_STEP_PIXELS: f64 = 15.0;
 pub const ABS_MIN_INTERVAL: Duration = Duration::from_millis(4);
 /// Coalesce captured QMP mouse `rel` deltas losslessly to 250 Hz so high-polling mice do not flood QEMU HID.
 pub const REL_MIN_INTERVAL: Duration = Duration::from_millis(4);
+
+/// Tasks the screen window can launch for its machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowTask {
+    ShutDown,
+    ForceOff,
+}
+
+impl WindowTask {
+    pub const ALL: [Self; 2] = [Self::ShutDown, Self::ForceOff];
+
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::ShutDown => "stop",
+            Self::ForceOff => "force",
+        }
+    }
+}
 
 pub fn abs_flush_due(last_sent: Option<Instant>, now: Instant) -> bool {
     last_sent.is_none_or(|t| now.saturating_duration_since(t) >= ABS_MIN_INTERVAL)
@@ -105,8 +125,9 @@ pub fn wheel_steps(rest: &mut f64, turned: f64, in_pixels: bool) -> i32 {
 
 pub struct ScreenSession {
     pub context: Arc<Context>,
+    /// What this window has of it, which follows the file where [`Self::check_machine_running`] acts on it.
     pub machine: Machine,
-    pub known: Machine,
+    pub saves: Arc<Saves>,
     pub opened: SavedWindow,
     /// How this start was asked to show the machine, beyond what the machine's settings say.
     pub showing: Showing,
@@ -216,11 +237,10 @@ impl ScreenSession {
         } else {
             None
         };
-        let known = machine.clone();
         Self {
+            saves: Saves::new(context.clone(), machine.which()),
             context,
             machine,
-            known,
             opened,
             showing: Showing::default(),
             _open_mark: open_mark,
@@ -284,19 +304,6 @@ impl ScreenSession {
     pub fn remember_pref(&self, fields: Value) {
         if let Value::Object(map) = fields {
             let _ = write_prefs(&self.context, map);
-        }
-    }
-
-    pub fn save_machine(&mut self) {
-        match self.machine.save_changes(&self.context, &self.known) {
-            Ok(saved) => {
-                self.known = saved.clone();
-                self.machine = saved;
-            }
-            Err(err) => {
-                self.log(&format!("screen: {}", err.0));
-                self.bar.show_toast(err.0, true, Instant::now());
-            }
         }
     }
 
@@ -411,12 +418,15 @@ impl ScreenSession {
     /// Polls machine status; returns `false` if the VM has stopped and the screen should close.
     pub fn check_machine_running(&mut self) -> bool {
         let status = vm_status(&self.context, &self.machine);
+        // The window goes on as it is, and says so.
+        for problem in self.saves.problems() {
+            self.bar.show_toast(problem, true, Instant::now());
+        }
         if self.settings_checked.elapsed() >= Duration::from_secs(1) {
             self.settings_checked = Instant::now();
             if let Ok(fresh) = load_machine(&self.context, &self.machine.id) {
                 if fresh.window_size_off != self.machine.window_size_off {
                     self.machine.window_size_off = fresh.window_size_off;
-                    self.known.window_size_off = fresh.window_size_off;
                     if self.machine.sizes_to_window() {
                         if self.window_size.is_none() {
                             let slot = slot_of(&self.context, &self.machine);
@@ -429,7 +439,6 @@ impl ScreenSession {
                 }
                 if fresh.clipboard != self.machine.clipboard {
                     self.machine.clipboard = fresh.clipboard;
-                    self.known.clipboard = fresh.clipboard;
                     let slot = slot_of(&self.context, &self.machine);
                     self.clipboard = start_clipboard(
                         &self.context,
@@ -692,7 +701,8 @@ impl ScreenSession {
             self.overlay_publisher = None;
             self.bar.overlay_text.clear();
         }
-        self.save_machine();
+        let on = self.machine.overlay;
+        self.saves.save(move |machine| machine.overlay = on);
     }
 
     pub fn update_overlay_text(&mut self) {
@@ -714,7 +724,8 @@ impl ScreenSession {
     pub fn toggle_bar_hides(&mut self) {
         self.machine.bar_stays = !self.machine.bar_stays;
         self.bar.kept = !self.machine.bar_hides();
-        self.save_machine();
+        let stays = self.machine.bar_stays;
+        self.saves.save(move |machine| machine.bar_stays = stays);
     }
 
     pub fn ask_app(&mut self, req: &AppRequest, token: Option<&str>) {
@@ -724,8 +735,8 @@ impl ScreenSession {
         }
     }
 
-    pub fn launch_task(&mut self, action: &str) {
-        match launch(&self.context, action, &self.machine, &[], None) {
+    pub fn launch_task(&mut self, task: WindowTask) {
+        match launch(&self.context, task.action(), &self.machine, &[], None) {
             Ok(mut child) => {
                 thread::spawn(move || child.wait());
             }
@@ -798,6 +809,71 @@ mod tests {
         assert!(rel_flush_due(None, t0));
         assert!(!rel_flush_due(Some(t0), t0 + Duration::from_millis(2)));
         assert!(rel_flush_due(Some(t0), t0 + REL_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn window_tasks_are_accepted_by_run_task() {
+        use guesthouse_app_core::actions::run_task;
+        use guesthouse_app_core::testing::{Scratch, scratch_context};
+        use guesthouse_app_core::vm_host::LocalHost;
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut machine = Machine::new("box", "Box", "/d/box.qcow2", "");
+        machine.kind = Kind::Plain;
+        std::fs::create_dir_all(machine.folder(&context)).unwrap();
+        machine.save(&context).unwrap();
+
+        assert_eq!(WindowTask::ShutDown.action(), "stop");
+        assert_eq!(WindowTask::ForceOff.action(), "force");
+        let host = LocalHost::new(&context);
+        for task in WindowTask::ALL {
+            match task {
+                WindowTask::ShutDown | WindowTask::ForceOff => {}
+            }
+            run_task(&context, &host, task.action(), &machine.id, &[])
+                .unwrap_or_else(|err| panic!("window task {task:?} ({}) failed: {err}", task.action()));
+        }
+    }
+
+    #[test]
+    fn force_off_takes_over_from_an_active_task() {
+        use guesthouse_app_core::tasks::{TASK_PROGRAM, TaskRecord, write_task};
+        use guesthouse_app_core::testing::{Scratch, scratch_context};
+
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.paths.binaries = scratch.root().to_owned();
+        let args_file = scratch.path("argv.txt");
+        scratch.program(
+            TASK_PROGRAM,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args_file.display()),
+        );
+        std::fs::create_dir_all(context.paths.log_file().parent().unwrap()).unwrap();
+
+        let machine = Machine::new("box", "Box", "/d/box.qcow2", "");
+        let proc_dir = context.processes.join("79");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(
+            proc_dir.join("stat"),
+            "79 (guesthouse-task) S 1 79 79 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 79 1 2",
+        )
+        .unwrap();
+        let running = TaskRecord {
+            action: "start".to_owned(),
+            machine: machine.id.clone(),
+            pid: 79,
+            started: Some(79),
+            step: "Starting".to_owned(),
+            error: String::new(),
+            failed: false,
+        };
+        write_task(&context, None, &running).unwrap();
+
+        let mut child = launch(&context, WindowTask::ForceOff.action(), &machine, &[], None).unwrap();
+        assert!(child.wait().unwrap().success());
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(recorded.lines().collect::<Vec<_>>(), ["force", "box", "79"]);
     }
 }
 

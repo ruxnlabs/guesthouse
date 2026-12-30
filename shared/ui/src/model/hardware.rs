@@ -30,6 +30,8 @@ pub struct HardwareDraftVm {
     pub on_own_partitions: bool,
     /// Whether its switch can be pressed.
     pub can_change_native: bool,
+    /// Action row for moving an existing Hyper-V machine to Guesthouse's own VMM, or back.
+    pub native_move: Option<NativeMoveVm>,
     /// What Guesthouse's own VMM waits for in Windows, if that can be done something about here.
     pub platform: Option<PlatformVm>,
     /// Whether the guest has this PC's camera, for which there is a switch only on Guesthouse's own VMM.
@@ -54,6 +56,18 @@ pub(crate) fn about_native(refused: Option<&str>, on_own_partitions: bool) -> St
         Some(why) => format!("{NATIVE_TEXT} {when} It can't be used now. {why}"),
         None => format!("{NATIVE_TEXT} {when}"),
     }
+}
+
+/// Action buttons shown beneath the Native Backend switch for moving an existing machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeMoveVm {
+    pub title: String,
+    pub about: String,
+    pub primary_label: String,
+    pub primary_action: UiAction,
+    pub secondary_label: Option<String>,
+    pub secondary_action: Option<UiAction>,
+    pub can_press: bool,
 }
 
 /// Windows Hypervisor Platform while it isn't on: what to say of it, and its button.

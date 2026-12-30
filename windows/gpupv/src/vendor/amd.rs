@@ -167,7 +167,7 @@ impl Rules for Amd {
 
     /// The private data of AMD's hardware queues has addresses of the guest program's own memory in it, which
     /// mean something else in our process.
-    fn hardware_queue(&self, _private: &[u8], _odd: Odd<'_>) -> Result<Ring, Why> {
+    fn hardware_queue(&self, _private: &[u8], _odd: Odd<'_>) -> Result<Option<Ring>, Why> {
         Err("AMD's hardware queues name memory of the guest program".into())
     }
 

@@ -3,6 +3,7 @@
 
 use crate::context::Context;
 use guesthouse_jail::launch::start_time;
+use serde::{Deserialize, Serialize};
 use std::fs;
 
 /// How `stat` says a process has ended: a zombie, and one on its way out.
@@ -25,7 +26,7 @@ pub fn state_of(stat: &str) -> Option<char> {
 }
 
 /// A process as it was when it was seen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Seen {
     pub started: u64,
     pub pid: u32,

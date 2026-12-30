@@ -1,0 +1,151 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index ba0bb81..a4ea229 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -18,8 +18,17 @@
+ 
+ namespace dxmt::dxil::rt {
+ namespace {
++// A dynamic selector can name any callable, including its caller. All
++// siblings share the next level's switch and return through a site index.
++struct CallableLevel {
++  BasicBlock *entry = nullptr;
++  PHINode *record = nullptr, *payload = nullptr, *site = nullptr;
++  SwitchInst *resume = nullptr;
++};
++
+ struct Frame {
+   unsigned depth = 0, callableDepth = 0;
++  CallableLevel *nested = nullptr;
+   bool candidate = false;
+   Value *query = nullptr, *record = nullptr, *payload = nullptr, *attributes = nullptr;
+   Value *contribution = nullptr, *multiplier = nullptr, *kind = nullptr, *tmax = nullptr;
+@@ -43,6 +52,7 @@ struct Kernel {
+   SmallVector<Target, 16> targets;
+   std::map<unsigned, SmallVector<const pvg_dxr_binding *, 4>> roots;
+   unsigned copies = 0;
++  bool sharedCalls = false;
+   std::string failure;
+ 
+   Kernel(Pipeline &Pipe, Module &Mod)
+@@ -148,6 +158,8 @@ struct Kernel {
+     B.SetInsertPoint(Start);
+     auto *Key = load(R.record, Stage == AnyHit ? 4 : Stage == Intersection ? 8 : 0, I32);
+     auto *Switch = B.CreateSwitch(Key, End);
++    CallableLevel NextLevel;
++    R.nested = Stage == Callable ? &NextLevel : nullptr;
+     for (auto &T : targets) {
+       if (T.shader->stage != Stage || !failure.empty())
+         continue;
+@@ -160,6 +172,7 @@ struct Kernel {
+     B.SetInsertPoint(End);
+   }
+   void invoke(const Export &E, Frame R, BasicBlock *End);
++  void nestedCall(Frame Child, BasicBlock *Continue);
+   void trace(CallInst *Call, Frame Parent);
+   void report(CallInst *Call, Frame R);
+   Value *builtin(CallInst *Call, unsigned Id, Frame &R);
+@@ -175,12 +188,43 @@ static unsigned opcode(CallInst *Call) {
+   return N ? unsigned(N->getLimitedValue(UINT32_MAX)) : ~0u;
+ }
+ 
++void Kernel::nestedCall(Frame Child, BasicBlock *Continue) {
++  auto &Level = *Child.nested;
++  auto *Here = B.GetInsertBlock();
++  auto *Payload = B.CreatePointerCast(Child.payload, B.getInt8PtrTy());
++  bool First = !Level.entry;
++  if (First) {
++    Level.entry = block();
++    IRBuilder<> In(Level.entry);
++    Level.record = In.CreatePHI(I64, 2);
++    Level.payload = In.CreatePHI(B.getInt8PtrTy(), 2);
++    Level.site = In.CreatePHI(I32, 2);
++  }
++  auto *Index = u(Level.site->getNumIncomingValues());
++  Level.record->addIncoming(Child.record, Here);
++  Level.payload->addIncoming(Payload, Here);
++  Level.site->addIncoming(Index, Here);
++  B.CreateBr(Level.entry);
++  if (!First) {
++    Level.resume->addCase(Index, Continue);
++    sharedCalls = true;
++    return;
++  }
++  Child.record = Level.record;
++  Child.payload = Level.payload;
++  B.SetInsertPoint(Level.entry);
++  choose(Callable, Child);
++  if (failure.empty())
++    Level.resume = B.CreateSwitch(Level.site, Continue);
++}
++
+ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+   auto *F = M.getFunction(E.function);
+   // TraceRay's declared depth includes neither the entry point nor
+   // CallShader, intersection and any-hit. Bound callable cycles separately.
+-  if (!F || F->isDeclaration() || F->arg_size() > 2 || ++copies > 4096 ||
+-      (E.stage == Callable && ++R.callableDepth > 31)) {
++  if (E.stage == Callable)
++    ++R.callableDepth;
++  if (!F || F->isDeclaration() || F->arg_size() > 2 || ++copies > 4096) {
+     failure = "DXR: invalid or excessively nested shader call";
+     return;
+   }
+@@ -286,10 +330,19 @@ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+       if (Id == kOpTraceRay && Call->arg_size() == 16)
+         trace(Call, R);
+       else if (Id == kOpCallShader && Call->arg_size() == 3) {
+-        Frame Child = R;
+-        Child.record = record(64, arg(1));
+-        Child.payload = arg(2);
+-        choose(Callable, Child);
++        // An out-of-range call is a no-op, like TraceRay at its depth
++        // limit. Do not reject valid shaders with an untaken recursive path.
++        if (R.callableDepth < 31) {
++          Frame Child = R;
++          Child.record = record(64, arg(1));
++          Child.payload = arg(2);
++          if (R.nested) {
++            nestedCall(Child, Continue);
++            Call->eraseFromParent();
++            continue;
++          }
++          choose(Callable, Child);
++        }
+       } else if (Id == kOpReportHit && Call->arg_size() == 4 && E.stage == Intersection)
+         report(Call, R);
+       else {
+@@ -702,8 +755,6 @@ Error Kernel::build() {
+   B.CreateBr(End);
+   B.SetInsertPoint(End);
+   B.CreateRetVoid();
+-  if (verifyFunction(*Main, &errs()))
+-    return unsupported("DXR: invalid generated ray dispatch");
+   // Move fixed-size HLSL temporaries out of candidate loops.
+   for (auto &BB : *Main)
+     if (&BB != &Main->getEntryBlock())
+@@ -713,6 +764,24 @@ Error Kernel::build() {
+             return unsupported("DXR: dynamic allocation");
+           A->moveBefore(&*Main->getEntryBlock().getFirstInsertionPt());
+         }
++  if (sharedCalls) {
++    // Each continuation resumes only from its own call site, but that
++    // site no longer dominates the return switch. Spill just the values
++    // live across these edges. SROA below turns the slots back into PHIs.
++    DominatorTree DT(*Main);
++    SmallVector<Instruction *, 16> Spills;
++    for (auto &BB : *Main)
++      for (auto &I : BB)
++        for (auto &Use : I.uses())
++          if (!DT.dominates(&I, Use)) {
++            Spills.push_back(&I);
++            break;
++          }
++    for (auto *I : Spills)
++      DemoteRegToStack(*I, false, &*Main->getEntryBlock().getFirstInsertionPt());
++  }
++  if (verifyFunction(*Main, &errs()))
++    return unsupported("DXR: invalid generated ray dispatch");
+   LoopAnalysisManager LAM;
+   FunctionAnalysisManager FAM;
+   CGSCCAnalysisManager CGAM;

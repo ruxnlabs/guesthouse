@@ -1,0 +1,127 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 940526e..47375ed 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -9,6 +9,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -203,25 +204,76 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+   }
+ 
+   HRESULT collect(const D3D12_EXISTING_COLLECTION_DESC &c) {
+-    if (!c.pExistingCollection)
++    if (!c.pExistingCollection || c.NumExports > PVG_DXR_MAX_EXPORTS || (c.NumExports && !c.pExports))
+       return E_INVALIDARG;
+-    if (c.NumExports)
+-      return DXGI_ERROR_UNSUPPORTED;
+     auto *source = static_cast<StateObject *>(c.pExistingCollection);
+     std::lock_guard guard(source->lock);
+     auto &other = source->desc;
+-    if (source->pipeline || desc.libraries.size() + other.libraries.size() > 256)
++    if (source->pipeline)
+       return E_INVALIDARG;
+-    uint32_t first = desc.libraries.size();
+-    desc.libraries.insert(desc.libraries.end(), other.libraries.begin(), other.libraries.end());
+-    for (auto e : other.shaders) {
+-      e.library += first;
+-      desc.shaders.push_back(e);
++
++    // Share identifier storage even if the public name changes. A hit
++    // group pulls in its implementation, without publishing private names.
++    std::set<uint32_t> selected;
++    if (!c.NumExports) {
++      for (auto &id : other.ids)
++        if (!desc.ids.insert(id).second)
++          return E_INVALIDARG;
+     }
+-    for (auto &id : other.ids)
+-      if (!desc.ids.insert(id).second)
++    for (unsigned i = 0; i < c.NumExports; ++i) {
++      auto &e = c.pExports[i];
++      if (!key(e.Name) || e.Flags != D3D12_EXPORT_FLAG_NONE)
+         return E_INVALIDARG;
+-    desc.bindings.insert(desc.bindings.end(), other.bindings.begin(), other.bindings.end());
++      auto found = other.ids.find(e.ExportToRename ? e.ExportToRename : e.Name);
++      if (found == other.ids.end() || !desc.ids.emplace(e.Name, found->second).second)
++        return E_INVALIDARG;
++      auto &id = *found->second;
++      for (auto k : {id.shader, id.any_hit, id.intersection})
++        if (k)
++          selected.insert(k);
++    }
++
++    // Omitting all export records for a library means "import all" to
++    // airconv, so skip unused libraries entirely. Allow disjoint imports
++    // of a collection to reuse an already included hit-group dependency.
++    std::map<uint32_t, uint32_t> libraries;
++    for (auto e : other.shaders) {
++      if (c.NumExports && !selected.count(e.selector))
++        continue;
++      auto found = libraries.find(e.library);
++      if (found == libraries.end()) {
++        auto &lib = other.libraries[e.library];
++        uint32_t index = 0;
++        while (index < desc.libraries.size() && desc.libraries[index] != lib)
++          ++index;
++        if (index == 256)
++          return E_INVALIDARG;
++        if (index == desc.libraries.size())
++          desc.libraries.push_back(lib);
++        found = libraries.emplace(e.library, index).first;
++      }
++      e.library = found->second;
++      bool duplicate = false;
++      for (auto &prior : desc.shaders)
++        if (prior.selector == e.selector) {
++          if (prior.library != e.library || prior.source != e.source)
++            return E_INVALIDARG;
++          duplicate = true;
++          break;
++        }
++      if (!duplicate) {
++        if (desc.shaders.size() == PVG_DXR_MAX_EXPORTS)
++          return E_INVALIDARG;
++        desc.shaders.push_back(e);
++      }
++    }
++    for (auto &binding : other.bindings)
++      if (!c.NumExports || !binding.selector || selected.count(binding.selector))
++        desc.bindings.push_back(binding);
++    if (!desc.depth) {
++      desc.depth = other.depth;
++      desc.flags = other.flags;
++    }
+     if (!desc.global)
+       desc.global = other.global;
+     return S_OK;
+@@ -285,6 +337,25 @@ public:
+       if (FAILED(hr))
+         return hr;
+     }
++    // A group can precede the import that renamed its shader. Resolve
++    // aliases after collecting every subobject, before root associations.
++    for (unsigned i = 0; i < d.NumSubobjects; ++i) {
++      auto &s = d.pSubobjects[i];
++      if (s.Type != D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP)
++        continue;
++      auto &group = *static_cast<const D3D12_HIT_GROUP_DESC *>(s.pDesc);
++      auto &id = *desc.ids.at(group.HitGroupExport);
++      auto resolve = [&](LPCWSTR name, uint32_t &selector) {
++        if (name) {
++          auto shader = desc.ids.find(name);
++          if (shader != desc.ids.end() && !shader->second->group)
++            selector = shader->second->shader;
++        }
++      };
++      resolve(group.ClosestHitShaderImport, id.shader);
++      resolve(group.AnyHitShaderImport, id.any_hit);
++      resolve(group.IntersectionShaderImport, id.intersection);
++    }
+     for (unsigned i = 0; i < d.NumSubobjects; ++i) {
+       auto *s = &d.pSubobjects[i];
+       if (s->Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE)

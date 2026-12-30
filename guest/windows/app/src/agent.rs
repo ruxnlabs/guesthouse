@@ -3,9 +3,12 @@
 //!
 //! A connection has one request: `TOKEN BASE64` and a line end, the script in Base64 of its UTF-8. The
 //! answer is the output as plain UTF-8, and the close ends it. A refusal is a close with nothing said.
+//! `TOKEN frames1` in its place makes the connection one for the host's commands ([`crate::exec`]).
 //!
 //! - [`door`] has the connections: who is answered, and how long and how much anyone may send;
 //! - [`shell`] has the one PowerShell that runs the scripts, one after the other;
+//! - [`turn`] says when this agent has to give way to another;
+//! - [`leave`] is how the service has it end;
 //! - [`windows`] puts them together in a guest.
 //!
 //! What is sent here can hold keys and passwords, so no message and no log has the token, a script or
@@ -13,16 +16,22 @@
 
 use guesthouse_basics::text::base64_encode;
 use std::fs;
-use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 mod door;
+mod hvsock;
+#[cfg(windows)]
+pub mod leave;
+#[cfg(test)]
+mod leaving_tests;
+mod sealed;
 mod shell;
 #[cfg(test)]
 mod tests;
+mod turn;
 #[cfg(windows)]
 pub mod windows;
 
@@ -113,12 +122,6 @@ fn token_in(file: &Path) -> Option<String> {
     let text = String::from_utf8(fs::read(file).ok()?).ok()?;
     let token = text.trim_matches(|letter: char| letter.is_whitespace() || letter == '\u{feff}');
     (!token.is_empty()).then(|| token.to_owned())
-}
-
-/// Whether two texts are the same, in a time that tells nothing of where they differ.
-fn is_same(given: &[u8], wanted: &[u8]) -> bool {
-    let differ = given.iter().zip(wanted).fold(0, |differ, (a, b)| black_box(differ | (a ^ b)));
-    given.len() == wanted.len() && differ == 0
 }
 
 /// Text as PowerShell's `-EncodedCommand` takes it: Base64 of its UTF-16, the low byte first.

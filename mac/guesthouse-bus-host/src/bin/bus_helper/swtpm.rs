@@ -4,7 +4,9 @@
 //! on Linux) and `execv`s `swtpm` in place with zero wrapper process.
 
 #[cfg(target_os = "linux")]
-use super::linux::{arm_parent_death_signal, canonicalize_parent, next_val, parse_bool, should_jail};
+use super::linux::{
+    arm_parent_death_signal, canonicalize_parent, next_val, parse_bool, should_jail_x86_only,
+};
 #[cfg(target_os = "macos")]
 use super::macos::{canonicalize_parent, jail_wanted, next_val};
 use std::ffi::{CString, c_char};
@@ -252,7 +254,7 @@ pub(super) fn run_swtpm_jail(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         return Ok(());
     }
 
-    if should_jail("swtpm-jail", parsed.require_sandbox, 4) {
+    if should_jail_x86_only("swtpm-jail", parsed.require_sandbox, 4) {
         #[cfg(target_arch = "x86_64")]
         {
             use guesthouse_jail::{Grant, Network, Plan, filters, landlock, seccomp, system};

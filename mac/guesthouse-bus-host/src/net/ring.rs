@@ -5,7 +5,9 @@
 use crate::HostCallbacks;
 #[cfg(test)]
 pub(crate) use crate::net::gso::{GsoError, MAX_GSO_SEGMENTS, MIN_GSO_MSS};
-pub(crate) use crate::net::gso::{MAX_BATCH_SEGMENTS, segment_gso_frame, validate_gso_segment_count};
+pub(crate) use crate::net::gso::{
+    MAX_BATCH_SEGMENTS, segment_gso_frame, segment_gso_frame_owned, validate_gso_segment_count,
+};
 #[cfg(unix)]
 pub(crate) use crate::net::mapped::MappedNetShm;
 /// A section is mapped the same way by whoever has its handle.
@@ -15,11 +17,14 @@ use crate::shm::{ShmRegion, shm_read_bytes, shm_write_bytes};
 use guesthouse_bus_proto::{
     GH_BUS_MSIX_NET_RX_BASE, GH_BUS_MSIX_NET_TX_BASE, GH_BUS_RING_F_GUEST_TO_HOST,
     GH_BUS_RING_F_HOST_TO_GUEST, GH_BUS_RING_F_IRQ_COALESCE, GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION,
-    GH_BUS_SVC_NET, GH_IRQ_ALWAYS, GH_NET_ARENA_ALIGN, GH_NET_ARENAS_BASE_OFF, GH_NET_DESC_F_DATA_VALID,
-    GH_NET_DESC_F_WRAPPED, GH_NET_MAX_MTU, GH_NET_MIN_FRAME_LEN, GH_NET_RING_CTRL_OFF, GH_NET_RING_DESC_OFF,
-    GH_NET_RING_ENTRIES, GH_NET_RING_REGION_SIZE, GhNetDesc, GhNetHeader, GhNetRingCtrl, GhRingHdr,
-    RingGeometry, dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset,
-    irq_try_fire, net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
+    GH_BUS_SVC_NET, GH_IRQ_ALWAYS, GH_NET_ARENA_ALIGN, GH_NET_ARENAS_BASE_OFF, GH_NET_DEFAULT_DNS_IPV4,
+    GH_NET_DEFAULT_GUEST_IPV4, GH_NET_DEFAULT_GW_IPV4, GH_NET_DEFAULT_MASK_IPV4, GH_NET_DESC_F_DATA_VALID,
+    GH_NET_DESC_F_WRAPPED, GH_NET_F_CSUM, GH_NET_F_GRO, GH_NET_F_HOST_LOOPBACK_OFF, GH_NET_F_MTU,
+    GH_NET_F_TSO4, GH_NET_F_TSO6, GH_NET_LINK_UP, GH_NET_MAGIC, GH_NET_MAX_MTU, GH_NET_MIN_FRAME_LEN,
+    GH_NET_RING_CTRL_OFF, GH_NET_RING_DESC_OFF, GH_NET_RING_ENTRIES, GH_NET_RING_REGION_SIZE,
+    GH_NET_RINGS_BASE_OFF, GH_NET_VERSION, GhNetDesc, GhNetHeader, GhNetRingCtrl, GhRingHdr, RingGeometry,
+    dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
+    net_arena_size_for_queues, net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
 };
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::Arc;
@@ -164,6 +169,46 @@ pub(crate) fn align_arena_len(len: usize) -> Option<u32> {
     u32::try_from(rounded).ok()
 }
 
+/// Publishes all host-authoritative Page 0 `GhNetHeader` fields without disturbing
+/// `_reserved[0]` (Windows `held` state).
+pub(crate) fn write_net_header(
+    hdr: &GhNetHeader,
+    num_queues: u16,
+    mtu: u32,
+    mac: [u8; 6],
+    arena_size: u32,
+    host_loopback: bool,
+) {
+    let mut features = GH_NET_F_CSUM | GH_NET_F_TSO4 | GH_NET_F_TSO6 | GH_NET_F_GRO | GH_NET_F_MTU;
+    if !host_loopback {
+        features |= GH_NET_F_HOST_LOOPBACK_OFF;
+    }
+    hdr.version.store(GH_NET_VERSION, Ordering::Relaxed);
+    hdr.features.store(features, Ordering::Relaxed);
+    hdr.link_state.store(GH_NET_LINK_UP, Ordering::Relaxed);
+    hdr.mtu.store(mtu, Ordering::Relaxed);
+    hdr.num_queues.store(num_queues, Ordering::Relaxed);
+    hdr.ring_entries.store(GH_NET_RING_ENTRIES, Ordering::Relaxed);
+    hdr.set_mac(mac);
+    hdr.tx_arena_size.store(arena_size, Ordering::Relaxed);
+    hdr.rx_arena_size.store(arena_size, Ordering::Relaxed);
+    hdr.guest_ipv4.store(GH_NET_DEFAULT_GUEST_IPV4, Ordering::Relaxed);
+    hdr.gw_ipv4.store(GH_NET_DEFAULT_GW_IPV4, Ordering::Relaxed);
+    hdr.dns_ipv4.store(GH_NET_DEFAULT_DNS_IPV4, Ordering::Relaxed);
+    hdr.mask_ipv4.store(GH_NET_DEFAULT_MASK_IPV4, Ordering::Relaxed);
+    for q in 0..u32::from(num_queues) {
+        let tx_ring = net_tx_ring_offset(q).unwrap_or(GH_NET_RINGS_BASE_OFF);
+        let rx_ring = net_rx_ring_offset(q).unwrap_or(GH_NET_RINGS_BASE_OFF);
+        let tx_arena = GH_NET_ARENAS_BASE_OFF + q * arena_size;
+        let rx_arena = GH_NET_ARENAS_BASE_OFF + (u32::from(num_queues) + q) * arena_size;
+        hdr.tx_ring_off[q as usize].store(tx_ring, Ordering::Relaxed);
+        hdr.rx_ring_off[q as usize].store(rx_ring, Ordering::Relaxed);
+        hdr.tx_arena_off[q as usize].store(tx_arena, Ordering::Relaxed);
+        hdr.rx_arena_off[q as usize].store(rx_arena, Ordering::Relaxed);
+    }
+    hdr.magic.store(GH_NET_MAGIC, Ordering::Release);
+}
+
 fn init_net_ring_headers(
     hdr: &GhRingHdr,
     ctrl: &GhNetRingCtrl,
@@ -255,7 +300,10 @@ struct RxQueueState {
     rx_head: u64,
     epoch: u32,
     arena_head: u32,
+    cached_tail: u64,
+    cached_arena_tail: u32,
     pending_irqs: usize,
+    pending_bytes: u64,
     stalled: bool,
 }
 
@@ -264,6 +312,8 @@ struct RxQueueState {
 pub(crate) struct TxFrameMeta {
     pub flags: u16,
     pub gso_size: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
 }
 
 /// Guest-to-host TX ring set owned independently from `SmolShmDevice` so `drain_tx()` can
@@ -348,7 +398,10 @@ impl NetRingSet {
                 rx_head: 0,
                 epoch: 1,
                 arena_head: 0,
+                cached_tail: 0,
+                cached_arena_tail: 0,
                 pending_irqs: 0,
+                pending_bytes: 0,
                 stalled: false,
             });
         }
@@ -400,8 +453,9 @@ impl NetTxRings {
 
     /// Whether the guest is held, which then neither sends nor answers. Only Windows' VMM says so. On the other
     /// hosts a guest can write to this memory, and it isn't for the guest to stop this clock.
+    #[cfg(windows)]
     pub(crate) fn guest_is_held(&self) -> bool {
-        cfg!(windows) && self.shm.net_header().held().load(Ordering::Acquire) != 0
+        self.shm.net_header().held().load(Ordering::Acquire) != 0
     }
 
     /// Clears `cons_sleeping` on all TX rings before draining.
@@ -455,6 +509,14 @@ impl NetTxRings {
         }
     }
 
+    /// Re-publishes Page 0 `GhNetHeader` from host-authoritative state after a reset.
+    pub(crate) fn restore_header(&self, mtu: u32, mac: [u8; 6], host_loopback: bool) {
+        let num_queues = self.tx.len() as u16;
+        if let Some(arena_size) = net_arena_size_for_queues(num_queues) {
+            write_net_header(self.shm.net_header(), num_queues, mtu, mac, arena_size, host_loopback);
+        }
+    }
+
     /// Drains up to `TX_BATCH_LIMIT` frames per queue across all TX queues in round-robin order.
     ///
     /// Copies each validated frame into `scratch` (avoiding aliasing guest-mutable SHM) and
@@ -464,6 +526,7 @@ impl NetTxRings {
     /// any stopped guest TX queue via `MSIX_NET_TX_BASE + q`.
     ///
     /// Returns `(total_consumed, hit_batch_stop)`.
+    #[cfg(test)]
     pub(crate) fn drain_tx<F>(&mut self, scratch: &mut Vec<u8>, mut on_frame: F) -> (usize, bool)
     where
         F: FnMut(&[u8], TxFrameMeta) -> TxDrainAction,
@@ -573,7 +636,12 @@ impl NetTxRings {
                 continue;
             };
 
-            let meta = TxFrameMeta { flags: desc.flags, gso_size: desc.gso_size };
+            let meta = TxFrameMeta {
+                flags: desc.flags,
+                gso_size: desc.gso_size,
+                csum_start: desc.csum_start,
+                csum_offset: desc.csum_offset,
+            };
             let len = if meta.small_mss() { 0 } else { data_len };
             let mut read_into = |dst: &mut [u8]| {
                 debug_assert_eq!(dst.len(), len);
@@ -671,7 +739,10 @@ impl NetRxRings {
             self.rx[q].epoch = next_rx_epoch;
             self.rx[q].rx_head = 0;
             self.rx[q].arena_head = 0;
+            self.rx[q].cached_tail = 0;
+            self.rx[q].cached_arena_tail = 0;
             self.rx[q].pending_irqs = 0;
+            self.rx[q].pending_bytes = 0;
             self.rx[q].stalled = false;
 
             init_net_ring_shm(
@@ -697,6 +768,11 @@ impl NetRxRings {
         let Some(aligned) = align_arena_len(frame_len) else {
             return false;
         };
+        if qs.rx_head.wrapping_sub(qs.cached_tail) < self.cap
+            && alloc_arena_slot(qs.arena_head, qs.cached_arena_tail, qs.arena_size, aligned).is_some()
+        {
+            return true;
+        }
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
         let tail = hdr.tail.load(Ordering::Acquire);
         if qs.rx_head.wrapping_sub(tail) >= self.cap {
@@ -707,17 +783,24 @@ impl NetRxRings {
         alloc_arena_slot(qs.arena_head, arena_tail, qs.arena_size, aligned).is_some()
     }
 
-    /// Whether some RX queue has room for a frame of this length. If none has, the guest rings after it
-    /// took something out.
+    /// Whether RX queue `q` has room for `frame_len`; if not, arms `prod_sleeping` and re-checks.
+    pub(crate) fn can_push_rx_queue_or_asks(&self, q: usize, frame_len: usize) -> bool {
+        if self.can_push_rx(q, frame_len) {
+            return true;
+        }
+        if q < self.rx.len() {
+            dekker_mark_sleeping(&self.rx_hdr(q).prod_sleeping);
+        }
+        self.can_push_rx(q, frame_len)
+    }
+
+    /// Whether some RX queue has room for `frame_len`; if none has, arms `prod_sleeping` and re-checks.
     pub(crate) fn can_push_rx_or_asks(&self, frame_len: usize) -> bool {
         let any = || (0..self.rx.len()).any(|q| self.can_push_rx(q, frame_len));
         if any() {
             return true;
         }
-        for q in 0..self.rx.len() {
-            dekker_mark_sleeping(&self.rx_hdr(q).prod_sleeping);
-        }
-        // It may have done so just before it was asked.
+        (0..self.rx.len()).for_each(|q| dekker_mark_sleeping(&self.rx_hdr(q).prod_sleeping));
         any()
     }
 
@@ -735,83 +818,63 @@ impl NetRxRings {
 
         let qs = self.rx[q];
         let head = qs.rx_head;
-
-        let (data_off, arena_next, wrapped) = loop {
-            let hdr = self.shm.ring_hdr_at(qs.ring_off);
-            let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
-            let tail = hdr.tail.load(Ordering::Acquire);
-            let used = head.wrapping_sub(tail);
-            if used < self.cap {
+        let (data_off, arena_next, wrapped) = if head.wrapping_sub(qs.cached_tail) < self.cap
+            && let Some(slot) = alloc_arena_slot(qs.arena_head, qs.cached_arena_tail, qs.arena_size, aligned)
+        {
+            slot
+        } else {
+            loop {
+                let hdr = self.shm.ring_hdr_at(qs.ring_off);
+                let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
+                let tail = hdr.tail.load(Ordering::Acquire);
                 let arena_tail = ctrl.arena_tail.load(Ordering::Acquire);
-                if let Some((data_off, arena_next, wrapped)) =
-                    alloc_arena_slot(qs.arena_head, arena_tail, qs.arena_size, aligned)
+                self.rx[q].cached_tail = tail;
+                self.rx[q].cached_arena_tail = arena_tail;
+                if head.wrapping_sub(tail) < self.cap
+                    && let Some(slot) = alloc_arena_slot(qs.arena_head, arena_tail, qs.arena_size, aligned)
                 {
-                    break (data_off, arena_next, wrapped);
+                    break slot;
                 }
+                self.flush_rx_irq_queue(q);
+                let hdr = self.shm.ring_hdr_at(qs.ring_off);
+                let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
+                dekker_mark_sleeping(&hdr.prod_sleeping);
+                let tail2 = hdr.tail.load(Ordering::Acquire);
+                let arena_tail2 = ctrl.arena_tail.load(Ordering::Acquire);
+                self.rx[q].cached_tail = tail2;
+                self.rx[q].cached_arena_tail = arena_tail2;
+                if head.wrapping_sub(tail2) < self.cap
+                    && alloc_arena_slot(qs.arena_head, arena_tail2, qs.arena_size, aligned).is_some()
+                {
+                    dekker_clear_sleeping(&hdr.prod_sleeping);
+                    continue;
+                }
+                hdr.prod_full.fetch_add(1, Ordering::Relaxed);
+                self.rx[q].stalled = true;
+                return Err(());
             }
-
-            // Dekker protocol: flush pending frames, arm prod_sleeping with SeqCst fence,
-            // then re-check once before declaring the RX ring stalled so we can never miss
-            // a guest NAPI drain that raced right before prod_sleeping was stored.
-            self.flush_rx_irq_queue(q);
-            let hdr = self.shm.ring_hdr_at(qs.ring_off);
-            let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
-            dekker_mark_sleeping(&hdr.prod_sleeping);
-
-            let tail2 = hdr.tail.load(Ordering::Acquire);
-            let arena_tail2 = ctrl.arena_tail.load(Ordering::Acquire);
-            if head.wrapping_sub(tail2) < self.cap
-                && alloc_arena_slot(qs.arena_head, arena_tail2, qs.arena_size, aligned).is_some()
-            {
-                dekker_clear_sleeping(&hdr.prod_sleeping);
-                continue;
-            }
-
-            hdr.prod_full.fetch_add(1, Ordering::Relaxed);
-            self.rx[q].stalled = true;
-            return Err(());
         };
 
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
-        let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
-
         let dst_ptr = self.shm.ptr_at(qs.arena_off + data_off as usize, frame_len).ok_or(())?;
         // SAFETY: `ptr_at` checked the whole range. The guest can look even before we publish it.
         unsafe { shm_write_bytes(dst_ptr, frame) };
 
-        let mut flags = GH_NET_DESC_F_DATA_VALID;
-        if wrapped {
-            flags |= GH_NET_DESC_F_WRAPPED;
-        }
-
-        let desc = GhNetDesc {
-            data_off,
-            data_len: frame_len as u32,
-            arena_next,
-            flags,
-            hdr_len: 0,
-            csum_start: 0,
-            csum_offset: 0,
-            gso_size: 0,
-            _pad: 0,
-            _reserved: 0,
-        };
+        let flags = GH_NET_DESC_F_DATA_VALID | if wrapped { GH_NET_DESC_F_WRAPPED } else { 0 };
+        let desc =
+            GhNetDesc { data_off, data_len: frame_len as u32, arena_next, flags, ..Default::default() };
         self.write_desc(qs.desc_base_off, head, desc);
 
         let next_head = head.wrapping_add(1);
         self.rx[q].rx_head = next_head;
         self.rx[q].arena_head = arena_next;
         self.rx[q].pending_irqs += 1;
+        self.rx[q].pending_bytes += frame_len as u64;
         self.rx[q].stalled = false;
-
         hdr.head.store(next_head, Ordering::Release);
-        ctrl.packets.fetch_add(1, Ordering::Relaxed);
-        ctrl.bytes.fetch_add(frame_len as u64, Ordering::Relaxed);
-
         if self.rx[q].pending_irqs >= RX_BATCH_LIMIT {
             self.flush_rx_irq_queue(q);
         }
-
         Ok(())
     }
 
@@ -831,11 +894,17 @@ impl NetRxRings {
     }
 
     fn flush_rx_irq_queue(&mut self, q: usize) {
-        if self.rx[q].pending_irqs == 0 {
+        let pkts = self.rx[q].pending_irqs as u64;
+        if pkts == 0 {
             return;
         }
+        let bytes = self.rx[q].pending_bytes;
         self.rx[q].pending_irqs = 0;
+        self.rx[q].pending_bytes = 0;
         let qs = self.rx[q];
+        let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
+        ctrl.packets.fetch_add(pkts, Ordering::Relaxed);
+        ctrl.bytes.fetch_add(bytes, Ordering::Relaxed);
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
         if irq_try_fire(&hdr.irq_state) {
             hdr.cons_irqs.fetch_add(1, Ordering::Relaxed);
@@ -854,40 +923,29 @@ impl NetRxRings {
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
             0x0800 => {
-                // IPv4: hash src/dst IP + TCP/UDP ports if present
                 let ihl = usize::from(frame[14] & 0x0f) * 4;
                 let proto = frame[23];
-                if ihl >= 20 && (proto == 6 || proto == 17) && frame.len() >= 14 + ihl + 4 {
-                    let src = u32::from_be_bytes([frame[26], frame[27], frame[28], frame[29]]);
-                    let dst = u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]);
-                    let ports = u32::from_be_bytes([
-                        frame[14 + ihl],
-                        frame[14 + ihl + 1],
-                        frame[14 + ihl + 2],
-                        frame[14 + ihl + 3],
-                    ]);
-                    let h = src ^ dst ^ ports ^ (ports >> 16);
-                    (h as usize) % nq
-                } else {
-                    0
+                if ihl < 20 || (proto != 6 && proto != 17) || frame.len() < 14 + ihl + 4 {
+                    return 0;
                 }
+                let src = u32::from_be_bytes([frame[26], frame[27], frame[28], frame[29]]);
+                let dst = u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]);
+                let ports = u32::from_be_bytes([
+                    frame[14 + ihl],
+                    frame[14 + ihl + 1],
+                    frame[14 + ihl + 2],
+                    frame[14 + ihl + 3],
+                ]);
+                ((src ^ dst ^ ports ^ (ports >> 16)) as usize) % nq
             }
             0x86dd => {
-                // IPv6: hash lower 32 bits of src/dst + ports if TCP/UDP
-                if frame.len() >= 14 + 40 + 4 {
-                    let next_hdr = frame[20];
-                    if next_hdr == 6 || next_hdr == 17 {
-                        let src = u32::from_be_bytes([frame[34], frame[35], frame[36], frame[37]]);
-                        let dst = u32::from_be_bytes([frame[50], frame[51], frame[52], frame[53]]);
-                        let ports = u32::from_be_bytes([frame[54], frame[55], frame[56], frame[57]]);
-                        let h = src ^ dst ^ ports ^ (ports >> 16);
-                        (h as usize) % nq
-                    } else {
-                        0
-                    }
-                } else {
-                    0
+                if frame.len() < 14 + 40 + 4 || (frame[20] != 6 && frame[20] != 17) {
+                    return 0;
                 }
+                let src = u32::from_be_bytes([frame[34], frame[35], frame[36], frame[37]]);
+                let dst = u32::from_be_bytes([frame[50], frame[51], frame[52], frame[53]]);
+                let ports = u32::from_be_bytes([frame[54], frame[55], frame[56], frame[57]]);
+                ((src ^ dst ^ ports ^ (ports >> 16)) as usize) % nq
             }
             _ => 0,
         }

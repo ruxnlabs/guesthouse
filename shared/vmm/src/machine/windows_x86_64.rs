@@ -216,7 +216,7 @@ impl WindowsMachine {
                 .map_err(|e| format!("--uefi-vars {e}"))?;
             builder.uefi_vars = Some(Arc::new(vars));
         }
-        let gpu_card = gpu_card::add(cfg, &builder, vmbus.as_ref(), &partition, &mem)?;
+        let gpu_card = gpu_card::add(cfg, &builder, vmbus.as_ref(), &partition, &mem, names.gpu_screen())?;
         let sound = sound::add_card(cfg, &mem, &builder)?;
         let irq_of = |bdf| builder.pci_irqs.for_device(bdf);
         let net_card =

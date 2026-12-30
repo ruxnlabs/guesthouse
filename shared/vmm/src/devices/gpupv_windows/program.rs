@@ -39,6 +39,7 @@ use super::shares::{Shares, What};
 use super::starter::{Process, Started, Starter};
 use super::starts::{Caller, Place, Starts};
 use super::window::Window;
+use crate::devices::ramfb::GpuScreen;
 use crate::mem::GuestMemory;
 
 /// What messages may take that are on their way or unanswered, of one program and of all together. A guest that
@@ -94,6 +95,7 @@ pub struct Common {
     /// guest starts again.
     pub is_copier_over: AtomicBool,
     pub copier: SharedCopier,
+    pub gpu_screen: Option<Arc<GpuScreen>>,
     /// The guest's kernel hears from the host here.
     pub notices: Arc<Line>,
     /// What messages without an answer take, of all programs.
@@ -619,7 +621,14 @@ impl Program {
                 }
                 Out::Copier(word) => {
                     // There is one of these for each that it wanted.
-                    if matches!(word, Word::Copied { .. } | Word::NotCopied { .. } | Word::Modelled { .. }) {
+                    if matches!(
+                        word,
+                        Word::Copied { .. }
+                            | Word::Presented { .. }
+                            | Word::NotCopied { .. }
+                            | Word::Modelled { .. }
+                            | Word::PrimaryData { .. }
+                    ) {
                         self.copies.fetch_sub(1, Ordering::Relaxed);
                     }
                     ToProgram::Copier(word)
@@ -749,7 +758,14 @@ impl Program {
         if self.common.records.is_some() {
             return Err(io::Error::other("there are no copies of the screen for it"));
         }
-        let is_order = matches!(word, Word::Copy(_) | Word::Model(_));
+        let is_order = matches!(
+            word,
+            Word::Copy(_)
+                | Word::Model(_)
+                | Word::Primary { .. }
+                | Word::ScreenCopy(_)
+                | Word::PresentCopy { .. }
+        );
         if is_order && self.copies.fetch_add(1, Ordering::Relaxed) >= MOST_QUESTIONS {
             return Err(io::Error::other("it asks for copies and doesn't listen"));
         }

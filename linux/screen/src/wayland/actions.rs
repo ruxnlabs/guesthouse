@@ -4,6 +4,7 @@
 use super::{WaylandScreen, dispatch};
 use crate::bar_state::MenuAction;
 use crate::frames::FrameSource;
+use crate::session::WindowTask;
 use crate::session::capture_state::Step;
 use crate::size;
 use crate::wayland::input::HostShortcut;
@@ -302,7 +303,7 @@ impl WaylandScreen {
                 self.ask_app_with_activation(AppRequest::Settings(self.session.machine.id.clone()), qh);
             }
             MenuAction::Report => self.ask_app_with_activation(AppRequest::Report, qh),
-            MenuAction::ShutDown => self.session.launch_task("stop"),
+            MenuAction::ShutDown => self.session.launch_task(WindowTask::ShutDown),
             MenuAction::ForceOff => self.session.bar.confirm_force_off = true,
         }
         self.overlay_dirty = true;

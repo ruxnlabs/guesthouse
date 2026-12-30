@@ -176,7 +176,33 @@ fn snapshots_before_every_start_are_set_by_how_many_to_keep() {
     assert_eq!(load(&context, "plain").unwrap().start_snapshots, 0);
     let saved = fs::read_to_string(load(&context, "plain").unwrap().folder(&context).join("machine.json"));
     assert!(!saved.unwrap().contains("start_snapshots"), "left out of the file when off");
-    make(&context, "ubuntu", "Ubuntu", Kind::Linux);
-    assert!(refused(&context, "set ubuntu start-snapshots 2").contains("Windows and plain machines"));
+    let mut ubuntu = make(&context, "ubuntu", "Ubuntu", Kind::Linux);
+    assert!(refused(&context, "set ubuntu start-snapshots 2").contains("Ubuntu install on QEMU"));
     assert!(!said(&context, "show ubuntu").0.contains("start-snapshots"));
+    ubuntu.vmm_backend = crate::vmm_backend::VmmBackend::Native;
+    ubuntu.disk_format = Some(crate::disk_image::format::DiskFormat::Raw);
+    ubuntu.save(&context).unwrap();
+    assert!(said(&context, "show ubuntu").0.contains("start-snapshots off"));
+    assert_eq!(said(&context, "set ubuntu start-snapshots 2").1, Ok(()));
+    assert_eq!(load(&context, "ubuntu").unwrap().start_snapshots, 2);
+}
+
+#[test]
+fn going_back_names_the_disks_it_leaves_as_they_are() {
+    use crate::auto_snapshot::RestorePoint;
+    use crate::machine::ExtraDisk;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let plain = make(&context, "work", "Office PC", Kind::Plain);
+    let point = RestorePoint { tag: "t".into(), name: "Automatic: before a start".into(), automatic: true };
+    let offer = |machine: &Machine| super::super::snapshots::offer(machine, &point);
+    assert!(offer(&plain).ends_with("go-back work goes back to it."), "{}", offer(&plain));
+    let extra = vec![ExtraDisk::attached("/d/more".into())];
+    for (machine, stays) in [
+        (Machine { android_data: "/d/data".into(), ..plain.clone() }, "Android's data"),
+        (Machine { opencore: "/d/opencore".into(), ..plain.clone() }, "The OpenCore disk"),
+        (Machine { extra_disks: extra, ..plain.clone() }, "extra disks stay"),
+    ] {
+        assert!(offer(&machine).contains(stays), "{}", offer(&machine));
+    }
 }

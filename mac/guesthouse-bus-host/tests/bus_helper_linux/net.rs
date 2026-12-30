@@ -49,7 +49,7 @@ fn spawn_net_helper_with_tap_fd(sock: &Path, tap_fd: &UnixDatagram) -> ChildGuar
 
 #[test]
 fn net_helper_tap_fd_enters_jail_handles_hello_ping_and_sigterm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("net_tap_ping");
@@ -80,7 +80,7 @@ fn net_helper_tap_fd_enters_jail_handles_hello_ping_and_sigterm() {
 
 #[test]
 fn net_helper_tap_fd_relays_frames_inside_jail() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("net_tap_frames");
@@ -125,7 +125,11 @@ fn net_helper_tap_fd_relays_frames_inside_jail() {
 
 #[test]
 fn net_helper_bridge_helper_handover_enters_jail_and_accepts_ping() {
-    if !kernel_supports_strict_jail() || !Path::new("/usr/bin/python3").is_file() {
+    if !require_strict_jail() {
+        return;
+    }
+    if !Path::new("/usr/bin/python3").is_file() {
+        skipped::skipped("no /usr/bin/python3");
         return;
     }
     let dir = TempDir::new("net_br_helper");
@@ -522,7 +526,7 @@ fn find_bindable_non_loopback_host_listener() -> Option<(Ipv4Addr, TcpListener)>
 
 #[test]
 fn net_helper_nat_mode_enters_jail_and_enforces_egress_isolation() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("net_nat_jail");
@@ -672,7 +676,7 @@ fn net_helper_nat_mode_enters_jail_and_enforces_egress_isolation() {
 
 #[test]
 fn net_helper_guestfwd_requires_existing_socket_and_jails_cleanly_when_present() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("net_guestfwd_strict");
@@ -706,7 +710,7 @@ fn net_helper_guestfwd_requires_existing_socket_and_jails_cleanly_when_present()
     let _target_listener = UnixListener::bind(&target).expect("bind guestfwd target");
 
     // Landlock can grant one Unix socket only from ABI 9. An older kernel gets a refusal.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if guesthouse_jail::Support::probe().landlock_abi < 9 {
         let refused = Command::new(HELPER_BIN)
             .args(["net-helper", "--socket", sock.to_str().unwrap(), "--guestfwd"])
@@ -757,7 +761,7 @@ fn net_helper_share_channel_enters_jail_without_abi_9_and_takes_connections() {
     use std::mem::MaybeUninit;
     use std::os::fd::AsFd;
 
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("net_share_channel_jail");

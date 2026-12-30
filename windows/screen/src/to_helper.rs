@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use guesthouse_frames_core::wire::Packet;
+use guesthouse_frames_core::wire::{Mode, Packet};
 use guesthouse_hcs::hvsock::handoff::HelperSays;
 
 /// How long a text waits for the helper, which the service calls as this viewer starts, and then for its answer.
@@ -97,6 +97,16 @@ impl ToHelper {
         } else {
             Err("the guest's screen helper went before it had the text".into())
         }
+    }
+
+    /// Sends a resize request to the Windows guest's screen helper without blocking the UI loop.
+    pub fn set_mode(&mut self, mode: Mode) -> Result<(), String> {
+        let _ = self.is_there();
+        if !self.is_there {
+            return Ok(());
+        }
+        let failed = |error: std::io::Error| format!("the way to the guest: {error}");
+        self.texts.write_all(&Packet::Mode(mode).encode()).map_err(failed)
     }
 }
 

@@ -22,7 +22,9 @@ $idShape = '\A[A-Za-z0-9][A-Za-z0-9._+-]{1,127}\z'
 # be slow to do.
 $appInstaller = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe'
 $heartbeatSeconds = 60
-$pollMilliseconds = 30000
+# How often a step's processes are looked for. One whose parent is gone before it was ever seen is lost.
+$pollLongest = 5000
+$pollMilliseconds = $pollLongest
 
 function Say([string]$line) { Add-Content -LiteralPath $status -Value $line -Encoding ASCII }
 
@@ -53,47 +55,76 @@ function Read-LogTail([string]$path) {
     }
 }
 
-# Samples CPU time, read/write I/O, live descendants and log bytes for a running step's process tree.
-function Get-StepWork([int]$rootId, [string]$outFile, [string]$errFile) {
-    $processes = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
-    $byId = @{}
-    $byParent = @{}
-    foreach ($proc in $processes) {
-        $procId = [int]$proc.ProcessId
-        $parentId = [int]$proc.ParentProcessId
-        $byId[$procId] = $proc
-        if (-not $byParent.ContainsKey($parentId)) {
-            $byParent[$parentId] = New-Object System.Collections.ArrayList
+# When a process began, the same for every program that asks, whatever the clock's zone is by then.
+function Get-Began($one) { $one.CreationDate.ToUniversalTime().Ticks }
+
+# Keeps a process open, as Windows gives its number to no other one while it is. So what names it as its
+# parent is known to be of the step, even once it has ended. One that can't be opened, or that has another
+# program's number by now, is not kept.
+function Hold-Process($tracker, $one) {
+    $began = Get-Began $one
+    try {
+        $process = Get-Process -Id $one.ProcessId -ErrorAction Stop
+        $null = $process.Handle
+        # Windows' list has the same time cut short, by less than a millisecond, which is 10000.
+        if ([Math]::Abs($process.StartTime.ToUniversalTime().Ticks - $began) -ge 10000) { return }
+        $tracker.Held[[long]$one.ProcessId] = $began
+        [void]$tracker.Open.Add($process)
+    } catch { }
+}
+
+# Finds the step's processes that are there now: its first, what those started, and any of them seen
+# before, whether or not what started it is still there. Each new one is noted for the host's
+# recipe-stop.ps1, by its number and when it began, as a number can be another program's later.
+function Get-StepProcess($tracker, $all) {
+    $live = @{}
+    foreach ($one in $all) { $live[[long]$one.ProcessId] = Get-Began $one }
+    # Before any other is looked at, whatever the order: one that names the first process as its parent and is
+    # older than it was started by another program that had the number before.
+    if ($live.ContainsKey($tracker.Root)) { $tracker.Held[$tracker.Root] = $live[$tracker.Root] }
+    do {
+        $more = $false
+        foreach ($one in $all) {
+            $id = [long]$one.ProcessId
+            $parent = [long]$one.ParentProcessId
+            $began = $live[$id]
+            if ($tracker.Seen.ContainsKey("$id $began")) { continue }
+            $ours = ($id -eq $tracker.Root) -or
+                ($tracker.Held.ContainsKey($parent) -and $began -ge $tracker.Held[$parent]) -or
+                ($live.ContainsKey($parent) -and $tracker.Seen.ContainsKey("$parent $($live[$parent])") -and $began -ge $live[$parent])
+            if (-not $ours) { continue }
+            $tracker.Seen["$id $began"] = $true
+            [void]$tracker.Unwritten.Add("$id $began")
+            Hold-Process $tracker $one
+            $more = $true
         }
-        [void]$byParent[$parentId].Add($procId)
+    } while ($more)
+    if ($tracker.Unwritten.Count -gt 0) {
+        # What can't be written now is tried again at the next look.
+        try {
+            Add-Content -LiteralPath $seenFile -Value $tracker.Unwritten.ToArray() -Encoding ASCII -ErrorAction Stop
+            $tracker.Unwritten.Clear()
+        } catch { }
     }
-    $queue = New-Object System.Collections.Queue
-    $seen = @{}
-    if ($byId.ContainsKey($rootId)) {
-        $queue.Enqueue($rootId)
-        $seen[$rootId] = $true
-    }
+    $all | Where-Object { $tracker.Seen.ContainsKey("$($_.ProcessId) $($live[[long]$_.ProcessId])") }
+}
+
+# Samples CPU time, read/write I/O, the processes and log bytes of a running step. Nothing when Windows
+# does not name its processes, as that says nothing of the step.
+function Get-StepWork($tracker, [string]$outFile, [string]$errFile) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CreationDate })
+    if ($all.Count -eq 0) { return $null }
     [uint64]$cpu = 0
     [uint64]$io = 0
-    $treePids = New-Object System.Collections.ArrayList
-    while ($queue.Count -gt 0) {
-        $id = [int]$queue.Dequeue()
-        [void]$treePids.Add($id)
-        $entry = $byId[$id]
+    $names = New-Object System.Collections.ArrayList
+    foreach ($entry in @(Get-StepProcess $tracker $all)) {
+        [void]$names.Add("$($entry.ProcessId) $(Get-Began $entry)")
         if ($null -ne $entry.KernelModeTime) { $cpu += [uint64]$entry.KernelModeTime }
         if ($null -ne $entry.UserModeTime) { $cpu += [uint64]$entry.UserModeTime }
         if ($null -ne $entry.ReadTransferCount) { $io += [uint64]$entry.ReadTransferCount }
         if ($null -ne $entry.WriteTransferCount) { $io += [uint64]$entry.WriteTransferCount }
-        if ($byParent.ContainsKey($id)) {
-            foreach ($child in $byParent[$id]) {
-                if (-not $seen.ContainsKey($child)) {
-                    $seen[$child] = $true
-                    $queue.Enqueue($child)
-                }
-            }
-        }
     }
-    $treePids.Sort()
+    $names.Sort()
     [int64]$outBytes = 0
     foreach ($log in @($outFile, $errFile)) {
         $item = Get-Item -LiteralPath $log -ErrorAction SilentlyContinue
@@ -102,8 +133,23 @@ function Get-StepWork([int]$rootId, [string]$outFile, [string]$errFile) {
     @{
         Cpu    = $cpu
         Io     = $io
-        Pids   = ($treePids -join ',')
+        Pids   = ($names -join ',')
         Output = $outBytes
+    }
+}
+
+# Notes that no step's processes are there to end. What a step that has ended left running, such as an app
+# it installed, is no part of the next one. When that can't be written the steps don't go on, as a stop
+# would then end those.
+function Clear-StepProcess {
+    for ($try = 1; ; $try++) {
+        try {
+            Add-Content -LiteralPath $seenFile -Value 'step' -Encoding ASCII -ErrorAction Stop
+            return
+        } catch {
+            if ($try -ge 10) { throw }
+            Start-Sleep -Milliseconds 200
+        }
     }
 }
 
@@ -115,14 +161,23 @@ function Invoke-Tracked([int]$number, [string]$filePath, [string[]]$argumentList
     Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
     $proc = Start-Process -FilePath $filePath -ArgumentList $argumentList -NoNewWindow -PassThru `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-    # Caching the native handle ensures ExitCode stays readable even if the process exits immediately.
+    # Caching the native handle ensures ExitCode stays readable even if the process exits immediately. It
+    # also keeps the number from being given to another, so all that names it as its parent is the step's.
     $null = $proc.Handle
+    $tracker = @{
+        Root = [long]$proc.Id; Held = @{}; Seen = @{}
+        Open = New-Object System.Collections.ArrayList; Unwritten = New-Object System.Collections.ArrayList
+    }
+    # For one that has ended before the first look. With no time for it, nothing is known to be started by it.
+    try { $tracker.Held[$tracker.Root] = $proc.StartTime.ToUniversalTime().Ticks } catch { }
     $beat = 0
     $lastBeat = Get-Date
-    $prev = Get-StepWork $proc.Id $outFile $errFile
+    $prev = Get-StepWork $tracker $outFile $errFile
     while (-not $proc.WaitForExit($pollMilliseconds)) {
         $now = Get-Date
-        $cur = Get-StepWork $proc.Id $outFile $errFile
+        $cur = Get-StepWork $tracker $outFile $errFile
+        if ($null -eq $cur) { continue }
+        if ($null -eq $prev) { $prev = $cur; continue }
         $cpuMoved = ($cur.Cpu -gt $prev.Cpu) -and (($cur.Cpu - $prev.Cpu) -ge 1000000)
         $ioMoved = ($cur.Io -gt $prev.Io) -and (($cur.Io - $prev.Io) -ge 4096)
         $outMoved = $cur.Output -gt $prev.Output
@@ -137,7 +192,9 @@ function Invoke-Tracked([int]$number, [string]$filePath, [string[]]$argumentList
         }
     }
     $proc.WaitForExit()
+    Clear-StepProcess
     $code = [int]$proc.ExitCode
+    foreach ($process in $tracker.Open) { try { $process.Dispose() } catch { } }
     $said = ((Read-LogTail $outFile) + ' ' + (Read-LogTail $errFile)).Trim()
     Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
     @{ Code = $code; Said = $said }
@@ -182,15 +239,20 @@ function Invoke-Script([int]$number, [string]$text) {
     "The script stopped with $($result.Code). " + (Tail $result.Said)
 }
 
-# Which process this run is, so that running the steps again ends this run and what it started.
-Set-Content -LiteralPath (Join-Path $folder 'run.pid') -Value $PID -Encoding ASCII
+# The processes of the step that runs, a line each, after the last line that says "step". Then which process this
+# run is and when it began, so that running the steps again ends this run and what it started.
+$seenFile = Join-Path $folder 'processes.txt'
+Set-Content -LiteralPath $seenFile -Value 'step' -Encoding ASCII
+$self = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction SilentlyContinue
+$selfBegan = if ($self.CreationDate) { "$(Get-Began $self)" } else { '' }
+Set-Content -LiteralPath (Join-Path $folder 'run.pid') -Value $PID, $selfBegan -Encoding ASCII
 
 $current = 0
 try {
     $job = Get-Content -LiteralPath $Data -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($null -ne $job.heartbeat_seconds -and [int]$job.heartbeat_seconds -ge 1) {
         $heartbeatSeconds = [int]$job.heartbeat_seconds
-        $pollMilliseconds = [Math]::Min(30000, [Math]::Max(1000, $heartbeatSeconds * 500))
+        $pollMilliseconds = [Math]::Min($pollLongest, [Math]::Max(1000, $heartbeatSeconds * 500))
     }
     Say 'begin'
     $winget = $null

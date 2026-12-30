@@ -39,6 +39,8 @@ t_update_moves_to_the_latest_release() {
     check_said "Your machines, disks and settings stay"
     [ "$(readlink "$root/current")" = 2.0 ] || fail "current isn't 2.0"
     [ "$(current_says)" = "guesthouse 2.0" ] || fail "version 2.0 doesn't run"
+    [ "$(sandbox "$root/current/guesthouse-agent-broker")" = "guesthouse-agent-broker 2.0" ] || fail "agent broker wasn't updated"
+    [ "$(sandbox "$root/current/guesthouse-exec-agent")" = "guesthouse-exec-agent 2.0" ] || fail "exec agent wasn't updated"
     check_gone "$root/1.0"
     check_there "$root/2.0/guest/setup.ps1"
     check_user_files_kept
@@ -100,6 +102,18 @@ t_update_waits_for_a_vm() {
     answering 'yes\n' "$SHELL_UNDER_TEST" "$root/current/install.sh" --update
     stop_process
     rm -f "$root/1.0/qemu/build/qemu-copy"
+    check_exit 1
+    check_said "Guesthouse is running"
+    check_old_version_works
+}
+
+t_update_waits_for_an_agent_broker() {
+    two_releases
+    cp "$root/1.0/guesthouse-agent-broker" "$T/agent-broker.saved"
+    start_process_as "$root/1.0/guesthouse-agent-broker"
+    answering 'yes\n' "$SHELL_UNDER_TEST" "$root/current/install.sh" --update
+    stop_process
+    mv "$T/agent-broker.saved" "$root/1.0/guesthouse-agent-broker"
     check_exit 1
     check_said "Guesthouse is running"
     check_old_version_works

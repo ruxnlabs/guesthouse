@@ -40,7 +40,7 @@ fn start(context: &Context, machine: &Machine, succeeds: bool) -> Task<'static> 
     let mut task = Task::new(context, host, "start", machine.clone());
     before_start(&mut task);
     if succeeds {
-        start_succeeded(&task);
+        start_succeeded(&task).unwrap();
     }
     task
 }
@@ -205,7 +205,7 @@ fn going_back_puts_the_notes_about_the_guest_back_with_the_disk() {
     // Windows then took a package for its maker's number, and the disk moved to NVMe.
     restart_due(&context, &machine);
     machine.nvme = true;
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     task.machine = machine.clone();
     fs::write(machine.folder(&context).join("nvme-trial"), "").unwrap();
     go_back(&mut task, &tag).unwrap();
@@ -369,7 +369,7 @@ fn removing_an_entry_deletes_the_automatic_snapshot_and_keeps_the_users_in_the_w
     let machine = windows(&context, &scratch);
     start(&context, &machine, true);
     assert_eq!(names(&context, &machine).len(), 1);
-    crate::library::remove_entry(&context, &machine).unwrap();
+    crate::library::remove_entry(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
     assert!(
         Command::new("qemu-img").args(["snapshot", "-l", &machine.disk]).output().unwrap().stdout.is_empty()
     );
@@ -378,7 +378,12 @@ fn removing_an_entry_deletes_the_automatic_snapshot_and_keeps_the_users_in_the_w
     let mut task = Task::new(&context, &host, "take_snapshot", again.clone());
     take_snapshot(&mut task, "Mine").unwrap();
     start(&context, &again, true);
-    assert!(crate::library::remove_entry(&context, &again).unwrap_err().0.contains("snapshots first"));
+    assert!(
+        crate::library::remove_entry(&context, &crate::library::Removal::of(&context, &again))
+            .unwrap_err()
+            .0
+            .contains("snapshots first")
+    );
     assert_eq!(names(&context, &again), [("Mine".to_owned(), false)], "only its own went");
 }
 
@@ -557,3 +562,55 @@ fn taking_or_deleting_another_snapshot_after_going_back_leaves_the_disk_the_one_
 }
 
 mod each_start;
+
+#[test]
+fn an_entry_whose_snapshots_cannot_be_listed_keeps_them_and_stays() {
+    use std::os::unix::fs::FileExt;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = windows(&context, &scratch).with_its_folder(&context);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
+    take_snapshot(&mut task, "Mine").unwrap();
+    let agreed = crate::library::Removal::of(&context, &machine);
+    let tag = list_snapshots(&context, &machine)[0].tag.clone();
+    let firmware = crate::snapshots::snapshot_file(&context, &machine, &tag, ".fd");
+    let remove = || crate::library::remove_entry(&context, &agreed);
+    // The drive gives back something else for the disk's first bytes.
+    let disk = std::fs::File::options().write(true).open(&machine.disk).unwrap();
+    disk.write_all_at(b"NOPE", 0).unwrap();
+    assert!(names(&context, &machine).is_empty(), "a page shows none");
+    let refused = remove().unwrap_err().0;
+    assert!(refused.contains("Could not read the disk"), "{refused}");
+    assert!(firmware.is_file());
+    disk.write_all_at(b"QFI\xfb", 0).unwrap();
+    // Its note can't be read.
+    let note = crate::snapshots::snapshot_file(&context, &machine, &tag, ".json");
+    let whole = std::fs::read(&note).unwrap();
+    std::fs::write(&note, "{").unwrap();
+    remove().unwrap_err();
+    std::fs::write(&note, whole).unwrap();
+    assert!(remove().unwrap_err().0.contains("snapshots first"));
+    // With its drive away the entry can go, and what the snapshot needs when it is back stays.
+    std::fs::rename(&machine.disk, scratch.path("away.qcow2")).unwrap();
+    crate::library::remove_entry(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
+    assert!(crate::machine::load(&context, &machine.id).is_err() && firmware.is_file());
+}
+
+/// It may name the last disk that worked, which would then be the one to go.
+#[test]
+fn a_start_with_a_record_it_cannot_read_takes_no_snapshot_and_deletes_none() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = windows(&context, &scratch);
+    start(&context, &machine, false);
+    let before = names(&context, &machine);
+    assert_eq!(before.len(), 1);
+    let file = machine.folder(&context).join(record::RECORD_FILE);
+    std::fs::write(&file, "{\"tag\": ").unwrap();
+    let task = start(&context, &machine, false);
+    assert!(task.auto.note.contains("can't be read"), "{}", task.auto.note);
+    start_succeeded(&task).unwrap_err();
+    assert_eq!(names(&context, &machine), before);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"tag\": ", "nor is it written over");
+}

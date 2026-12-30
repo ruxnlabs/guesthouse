@@ -1,16 +1,17 @@
 # A test build of a pull request, for a tester to try before it's merged. A maintainer adds the label
 # test-build, which test-build-label.yml turns into a run of this one, or runs this one with the PR's
-# number. It builds the payload and the deb, rpm and pacman packages from the PR, puts them in
-# pkg.ruxn.com/test/PR/ with SHA256SUMS, and says where in a comment. The label comes off again, and
-# adding it again builds again and replaces what's there. test-build-cleanup.yml removes them later.
+# number. It builds the payload and the deb, rpm and pacman packages from the PR in parallel, caching
+# images, QEMU, Cargo builds, shaders and downloads, puts them in pkg.ruxn.com/test/PR/ with
+# SHA256SUMS, and says where in a comment. The label comes off again, and adding it again builds again
+# and replaces what's there. test-build-cleanup.yml removes them later.
 #
 # It runs on workflow_dispatch, on main, so this file and the upload's steps are main's and never the
 # PR's. Only someone who can push here can start it. Which commit to build, and whether it's a fork's,
-# come from the API, not from whoever started it. The PR's code runs in the build job only, with a
-# read-only token and no secrets. The upload job never checks out or runs anything of the PR's: it
-# takes a few files of known names and kinds from the build, and writes only under test/PR/, with a
-# bucket token that lives in the test-builds environment, which only main may use. A fork's PR isn't
-# built: its code would run in main's context, where it could fill main's Actions cache.
+# come from the API, not from whoever started it. The PR's code runs in the build and package jobs
+# only, with a read-only token and no secrets. The upload job never checks out or runs anything of the
+# PR's: it takes a few files of known names and kinds from the build, and writes only under test/PR/,
+# with a bucket token that lives in the test-builds environment, which only main may use. A fork's PR
+# isn't built: its code would run in main's context, where it could fill main's Actions cache.
 name: Test build
 
 on:
@@ -30,6 +31,7 @@ concurrency:
 
 env:
   LABEL: test-build
+  CONTAINER_ENGINE: docker
 
 jobs:
   check:
@@ -64,12 +66,12 @@ jobs:
           } >>"$GITHUB_OUTPUT"
           echo "#$PR at $sha, from $head_repo."
 
-  build:
-    name: build the PR
+  qemu:
+    name: build qemu
     needs: check
     if: needs.check.outputs.same-repo == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -77,28 +79,332 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
-      # As payload.yml builds it. The source stage is a release's, and wants the Windows display driver.
-      - name: Build QEMU, the bundled source, the app and the payload
-        run: sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" qemu bundled app window payload
-      # The package's own release is 0.PR, so a test build never sorts above the release it's built on.
-      - name: Build the packages
+      - name: Key QEMU by its image, flags, patches and pinned versions
+        id: key
+        run: |
+          set -eu
+          hash=$({
+            cat packaging/Containerfile.qemu packaging/qemu-configure-flags
+            git ls-files -z qemu | sort -z | xargs -0 sha256sum
+            grep -E '^(QEMU_|VIRGL_|HOST_LIBRARIES)' packaging/build-release.sh
+          } | sha256sum | cut -d ' ' -f 1)
+          tag=$(sha256sum <packaging/Containerfile.qemu | cut -c 1-12)
+          echo "hash=$hash" >>"$GITHUB_OUTPUT"
+          echo "tag=guesthouse-build-qemu:$tag" >>"$GITHUB_OUTPUT"
+      - name: Restore cached QEMU stage
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/stage-qemu.tar
+          key: test-build-qemu-${{ steps.key.outputs.hash }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.cache.outputs.cache-hit != 'true'
+      - name: Build QEMU image
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          file: packaging/Containerfile.qemu
+          tags: ${{ steps.key.outputs.tag }}
+          load: true
+          cache-from: type=gha,scope=test-build-img-qemu
+          cache-to: type=gha,mode=max,scope=test-build-img-qemu
+      - name: Build QEMU
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" qemu
+          tar -C "$RUNNER_TEMP/release/stage" -cf "$RUNNER_TEMP/stage-qemu.tar" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-qemu
+          path: ${{ runner.temp }}/stage-qemu.tar
+          retention-days: 1
+          compression-level: 0
+
+  app:
+    name: build app
+    needs: check
+    if: needs.check.outputs.same-repo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      has-display-driver: ${{ steps.pack.outputs.has-display-driver }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Image tag
+        id: img
+        run: echo "tag=guesthouse-build-app:$(sha256sum <packaging/Containerfile | cut -c 1-12)" >>"$GITHUB_OUTPUT"
+      - name: Restore app Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/release/home/.cargo
+            ${{ runner.temp }}/release/target
+          key: test-build-app-${{ hashFiles('packaging/Containerfile', 'Cargo.lock') }}
+          restore-keys: |
+            test-build-app-${{ hashFiles('packaging/Containerfile') }}-
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build app image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          file: packaging/Containerfile
+          tags: ${{ steps.img.outputs.tag }}
+          load: true
+          cache-from: type=gha,scope=test-build-img-app
+          cache-to: type=gha,mode=max,scope=test-build-img-app
+      - name: Build app
+        run: |
+          set -eu
+          sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" app
+          tar -C "$RUNNER_TEMP/release/stage" -cf "$RUNNER_TEMP/stage-app.tar" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-app
+          path: ${{ runner.temp }}/stage-app.tar
+          retention-days: 1
+          compression-level: 0
+
+  window:
+    name: build window
+    needs: check
+    if: needs.check.outputs.same-repo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      has-display-driver: ${{ steps.pack.outputs.has-display-driver }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Image tag
+        id: img
+        run: echo "tag=guesthouse-build-window:$(sha256sum <packaging/Containerfile.window | cut -c 1-12)" >>"$GITHUB_OUTPUT"
+      - name: Restore window Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/release/home/.cargo
+            ${{ runner.temp }}/release/target
+          key: test-build-window-${{ hashFiles('packaging/Containerfile.window', 'Cargo.lock') }}
+          restore-keys: |
+            test-build-window-${{ hashFiles('packaging/Containerfile.window') }}-
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build window image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          file: packaging/Containerfile.window
+          tags: ${{ steps.img.outputs.tag }}
+          load: true
+          cache-from: type=gha,scope=test-build-img-window
+          cache-to: type=gha,mode=max,scope=test-build-img-window
+      - name: Build window
+        run: |
+          set -eu
+          sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" window
+          tar -C "$RUNNER_TEMP/release/stage" -cf "$RUNNER_TEMP/stage-window.tar" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-window
+          path: ${{ runner.temp }}/stage-window.tar
+          retention-days: 1
+          compression-level: 0
+
+  payload:
+    name: pack payload
+    needs: [check, qemu, app, window]
+    if: needs.check.outputs.same-repo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      has-display-driver: ${{ steps.pack.outputs.has-display-driver }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Image tags
+        id: img
+        run: |
+          set -eu
+          echo "app=guesthouse-build-app:$(sha256sum <packaging/Containerfile | cut -c 1-12)" >>"$GITHUB_OUTPUT"
+          echo "shaders=guesthouse-build-shaders:$(sha256sum <packaging/Containerfile.shaders | cut -c 1-12)" >>"$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stage-qemu
+          path: ${{ runner.temp }}/stages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stage-app
+          path: ${{ runner.temp }}/stages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stage-window
+          path: ${{ runner.temp }}/stages
+      - name: Unpack built stages
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/release/stage"
+          for archive in "$RUNNER_TEMP"/stages/stage-*.tar; do
+            tar -xf "$archive" -C "$RUNNER_TEMP/release/stage"
+          done
+      - name: Display driver version
+        id: driver-key
+        run: |
+          set -eu
+          constant() { sed -n "s/^$1=\"\(.*\)\"\$/\1/p" install.sh | head -n 1; }
+          ver=$(constant RELEASE_VERSION)
+          sha=$(constant PAYLOAD_SHA256)
+          if [ -n "$ver" ] && printf '%s' "$sha" | grep -Eqx '[0-9a-f]{64}'; then
+            echo "version=$ver" >>"$GITHUB_OUTPUT"
+            echo "sha256=$sha" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::install.sh has no release payload hash; packing test build without display driver."
+          fi
+      - name: Restore cached display driver
+        id: driver-cache
+        if: steps.driver-key.outputs.sha256 != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/display-driver
+          key: test-build-display-driver-${{ steps.driver-key.outputs.version }}-${{ steps.driver-key.outputs.sha256 }}
+      - name: Fetch release display driver
+        if: steps.driver-key.outputs.sha256 != '' && steps.driver-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ steps.driver-key.outputs.version }}
+          WANT: ${{ steps.driver-key.outputs.sha256 }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/previous" "$RUNNER_TEMP/display-driver"
+          cd "$RUNNER_TEMP/previous"
+          gh release download "v$OLD" -R "$GITHUB_REPOSITORY" -p "guesthouse-$OLD-x86_64.tar.xz"
+          echo "$WANT  guesthouse-$OLD-x86_64.tar.xz" | sha256sum -c -
+          FROM=guesthouse-$OLD-x86_64/display-driver
+          set -- "$FROM/GuesthouseDisplay.dll" "$FROM/GuesthouseDisplay.inf"
+          tar -tJf "guesthouse-$OLD-x86_64.tar.xz" >files
+          if grep -qxF "$FROM/GuesthouseDisplay.cat" files; then
+            set -- "$@" "$FROM/GuesthouseDisplay.cat"
+          else
+            echo "::warning::v$OLD has no signed catalog for the display driver, so guests sign it themselves."
+          fi
+          tar -xJf "guesthouse-$OLD-x86_64.tar.xz" -C "$RUNNER_TEMP/display-driver" --strip-components=2 "$@"
+          rm -rf "$RUNNER_TEMP/previous"
+      - name: Restore cached shaders
+        id: shaders-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release/gpui-shaders
+          key: test-build-shaders-${{ hashFiles('packaging/Containerfile.shaders', 'guest/windows-tools/unsigned.sh', 'Cargo.lock') }}
+      - name: Restore cached downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release/downloads
+          key: test-build-downloads-${{ hashFiles('packaging/build-release.sh') }}
+          restore-keys: |
+            test-build-downloads-
+      - name: Restore guest Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/release/home/.cargo
+            ${{ runner.temp }}/release/target
+          key: test-build-guest-${{ hashFiles('packaging/Containerfile', 'Cargo.lock') }}
+          restore-keys: |
+            test-build-guest-${{ hashFiles('packaging/Containerfile') }}-
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build app image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          file: packaging/Containerfile
+          tags: ${{ steps.img.outputs.app }}
+          load: true
+          cache-from: type=gha,scope=test-build-img-app
+          cache-to: type=gha,mode=max,scope=test-build-img-app
+      - name: Build shaders image
+        if: steps.shaders-cache.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          file: packaging/Containerfile.shaders
+          tags: ${{ steps.img.outputs.shaders }}
+          load: true
+          cache-from: type=gha,scope=test-build-img-shaders
+          cache-to: type=gha,mode=max,scope=test-build-img-shaders
+      - name: Pack payload
+        id: pack
+        env:
+          XZ_OPT: -T0
+        run: |
+          set -eu
+          if [ -s "$RUNNER_TEMP/display-driver/GuesthouseDisplay.dll" ]; then
+            echo "has-display-driver=true" >>"$GITHUB_OUTPUT"
+            sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" --display-driver "$RUNNER_TEMP/display-driver" payload
+          else
+            echo "has-display-driver=false" >>"$GITHUB_OUTPUT"
+            sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" payload
+          fi
+          mkdir -p dist
+          mv "$RUNNER_TEMP"/release/guesthouse-*-x86_64.tar.xz dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-build-payload
+          path: dist
+          retention-days: 7
+          compression-level: 0
+
+  packages:
+    name: package ${{ matrix.format }}
+    needs: [check, payload]
+    if: needs.check.outputs.same-repo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, rpm, pacman]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-build-payload
+          path: ${{ runner.temp }}/payload
+      - name: Build ${{ matrix.format }}
         env:
           PACKAGE_RELEASE: 0.${{ needs.check.outputs.pr }}
         run: |
-          mkdir dist
-          mv "$RUNNER_TEMP"/release/guesthouse-*-x86_64.tar.xz dist/
-          sh packaging/packages/build-packages.sh --out dist dist/guesthouse-*-x86_64.tar.xz
+          set -eu
+          mkdir -p dist
+          sh packaging/packages/build-packages.sh --out dist "$RUNNER_TEMP"/payload/guesthouse-*-x86_64.tar.xz "${{ matrix.format }}"
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-build
+          name: test-build-${{ matrix.format }}
           path: dist
           retention-days: 7
           compression-level: 0
 
   upload:
     name: upload to pkg.ruxn.com
-    needs: [check, build]
+    needs: [check, payload, packages]
     if: needs.check.outputs.same-repo == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -112,7 +418,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-build
+          pattern: test-build-*
+          merge-multiple: true
           path: ${{ runner.temp }}/dist
       # Only what a build makes: the payload and three packages, plain files with the names and the first
       # bytes of their kind, and no bigger than a release's.
@@ -171,8 +478,16 @@ jobs:
 
   report:
     name: say where it is
-    needs: [check, build, upload]
-    if: always() && needs.check.result == 'success'
+    needs: [check, qemu, app, window, payload, packages, upload]
+    if: >-
+      always() &&
+      needs.check.result == 'success' &&
+      needs.qemu.result != 'cancelled' &&
+      needs.app.result != 'cancelled' &&
+      needs.window.result != 'cancelled' &&
+      needs.payload.result != 'cancelled' &&
+      needs.packages.result != 'cancelled' &&
+      needs.upload.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -184,6 +499,7 @@ jobs:
           PR: ${{ needs.check.outputs.pr }}
           SHA: ${{ needs.check.outputs.sha }}
           FILES: ${{ needs.upload.outputs.files }}
+          HAS_DISPLAY_DRIVER: ${{ needs.payload.outputs.has-display-driver }}
           UPLOADED: ${{ needs.upload.result }}
           SAME_REPO: ${{ needs.check.outputs.same-repo }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -196,7 +512,11 @@ jobs:
               echo
               for file in $FILES; do echo "- https://pkg.ruxn.com/test/$PR/$file"; done
               echo
-              echo "Install a package with your package manager, such as \`sudo apt install ./FILE\`, or unpack the payload and run \`sh guesthouse-VERSION-x86_64/install.sh --payload guesthouse-VERSION-x86_64\`. A test build has no Windows display driver and isn't signed: check it against SHA256SUMS. It's removed after 14 days or once this is closed. Adding the label again builds again."
+              if [ "$HAS_DISPLAY_DRIVER" = true ]; then
+                echo "Install a package with your package manager, such as \`sudo apt install ./FILE\`, or unpack the payload and run \`sh guesthouse-VERSION-x86_64/install.sh --payload guesthouse-VERSION-x86_64\`. This build includes the latest release's Windows display driver; packages aren't signed, so check them against SHA256SUMS. It's removed after 14 days (or 3 days after merge), or once closed unmerged. Adding the label again builds again."
+              else
+                echo "Install a package with your package manager, such as \`sudo apt install ./FILE\`, or unpack the payload and run \`sh guesthouse-VERSION-x86_64/install.sh --payload guesthouse-VERSION-x86_64\`. A test build has no Windows display driver and isn't signed, so check it against SHA256SUMS. It's removed after 14 days (or 3 days after merge), or once closed unmerged. Adding the label again builds again."
+              fi
             } >"$body"
           elif [ "$SAME_REPO" = false ]; then
             echo "This PR is from a fork, so there's no test build of it. A maintainer can build it from a branch of this repository." >"$body"

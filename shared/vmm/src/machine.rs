@@ -5,10 +5,14 @@
 
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
 mod arm_tpm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod camera_sock;
 mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
 mod disks;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hvsock;
 #[cfg_attr(
     not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -20,6 +24,8 @@ mod disks;
 mod input;
 #[cfg(target_os = "linux")]
 pub mod linux_aarch64;
+#[cfg(target_os = "linux")]
+mod linux_checks;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_control_target;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -167,6 +173,10 @@ impl BootOrder {
 pub enum SmmMode {
     /// Automatically enable SMM for OVMF Windows 11 x64 or persistent `--vars` boots when host
     /// KVM supports `KVM_CAP_X86_SMM` and `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`.
+    ///
+    /// It doesn't know the firmware. One built without SMM needs [`Self::Off`] to keep its variables, and the VMM
+    /// says so at the latest when it ends. It never opens the flash by itself: nothing a guest does may switch off
+    /// what keeps its Secure Boot.
     #[default]
     Auto,
     /// Require full x86_64 SMM support (fail if direct `--kernel` boot or host lacks SMM).
@@ -235,6 +245,8 @@ pub enum GpuCardChoice {
     Amd,
     /// **Doesn't work yet.**
     Nvidia,
+    /// Only tried on one card so far.
+    Intel,
     /// None. The tests' stand-in for Windows' graphics kernel answers, which draws and computes nothing.
     StandIn,
 }
@@ -244,8 +256,9 @@ impl GpuCardChoice {
         match v {
             "amd" => Ok(Self::Amd),
             "nvidia" => Ok(Self::Nvidia),
+            "intel" => Ok(Self::Intel),
             "standin" => Ok(Self::StandIn),
-            other => Err(format!("invalid --gpu-card '{other}' (expected amd, nvidia, or standin)")),
+            other => Err(format!("invalid --gpu-card '{other}' (expected amd, nvidia, intel, or standin)")),
         }
     }
 }
@@ -264,22 +277,23 @@ fn parse_pci_place(option: &str, v: &str) -> Result<PciBdf, String> {
     place.ok_or_else(|| format!("invalid {option} '{v}' (expected a place on the PCI bus such as 0b:00.0)"))
 }
 
-/// The network card of a guest without Guesthouse-Net (`--net-card <virtio|hyperv>`).
+/// The network card of a guest without Guesthouse-Net (`--net-card <virtio|hyperv|netvsp>`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum NetCard {
     #[default]
     Virtio,
-    /// The one on Hyper-V's VMBus, which Windows brings a driver along for. On a Windows host alone.
+    /// The one on Hyper-V's VMBus, which Windows brings a driver along for. On Linux it uses the network helper.
     HyperV,
 }
 
 impl NetCard {
-    /// Parse a `--net-card` value (`"virtio"` or `"hyperv"`).
+    /// The two hosts use different Hyper-V adapters and launch options.
     pub fn parse(v: &str) -> Result<Self, String> {
         match v.trim().to_ascii_lowercase().as_str() {
             "virtio" => Ok(Self::Virtio),
-            "hyperv" => Ok(Self::HyperV),
-            other => Err(format!("invalid --net-card '{other}' (expected virtio or hyperv)")),
+            "netvsp" if cfg!(target_os = "linux") => Ok(Self::HyperV),
+            "hyperv" if cfg!(windows) => Ok(Self::HyperV),
+            other => Err(format!("invalid --net-card {other} on this host")),
         }
     }
 }
@@ -370,6 +384,9 @@ pub struct MachineConfig {
     pub usb_helper_sock: Option<PathBuf>,
     pub boot_order: Option<BootOrder>,
     pub kernel: Option<PathBuf>,
+    /// OVMF starts this kernel itself, so an installer sees the same firmware as the installed system.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub uefi_kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
     pub append: Option<String>,
     pub disk_controller: DiskController,
@@ -377,8 +394,12 @@ pub struct MachineConfig {
     pub disk_queues: u16,
     pub disk_flush: BlockFlushMode,
     pub disk_nocache: bool,
+    #[cfg(target_os = "linux")]
+    pub pause_on_disk_full: bool,
     pub ram_swap_mb: u64,
     pub no_net: bool,
+    /// Bind the private Hyper-V service sockets for this Windows guest.
+    pub hvsock: bool,
     pub net_card: NetCard,
     pub mac: [u8; 6],
     pub hostfwds: Vec<NetHostFwd>,
@@ -478,6 +499,8 @@ pub struct MachineConfig {
     pub hyperv: HypervMode,
     /// Optional pre-opened sealed `memfd` for Guest RAM handover (`--ram-fd <fd>`).
     pub ram_fd: Option<i32>,
+    /// Whether guest RAM is laid out so that the kernel can give it huge pages (`--huge-pages <auto|off>`, Linux).
+    pub huge_pages: bool,
     /// Optional pre-opened sealed 64 GiB `memfd` for the GPU-PV VMBus IOMEM window (`--gpupv-iomem-fd <fd>`).
     pub gpupv_iomem_fd: Option<i32>,
     /// Optional pre-opened `/dev/iommu` descriptor for VFIO PCI passthrough (`--iommufd <fd>`, Linux x86_64).
@@ -500,7 +523,7 @@ pub struct MachineConfig {
     pub gpupv_render_hostcaps: Option<u32>,
     /// Optional vGPU instance GUID override shared by `gpupv-vgpu` and `gpupv-render` (`--gpupv-vgpu-guid <uuid>`).
     pub gpupv_vgpu_guid: Option<String>,
-    /// The PC's graphics card, for the guest to use too (`--gpu-card <amd|nvidia|standin>`; Windows hosts).
+    /// The PC's graphics card, for the guest to use too (`--gpu-card <amd|nvidia|intel|standin>`; Windows hosts).
     pub gpu_card: Option<GpuCardChoice>,
     /// Where that card is on the PC's PCI bus (`--gpu-card-at <bus:device.function>`). Without it, the PC may have only
     /// one of this maker's.
@@ -561,6 +584,8 @@ impl Default for MachineConfig {
             usb_helper_sock: None,
             boot_order: None,
             kernel: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            uefi_kernel: None,
             initrd: None,
             append: None,
             disk_controller: DiskController::Virtio,
@@ -568,8 +593,11 @@ impl Default for MachineConfig {
             disk_queues: 4,
             disk_flush: BlockFlushMode::Barrier,
             disk_nocache: false,
+            #[cfg(target_os = "linux")]
+            pause_on_disk_full: false,
             ram_swap_mb: 0,
             no_net: false,
+            hvsock: false,
             net_card: NetCard::default(),
             mac: DEFAULT_GUEST_MAC,
             hostfwds: Vec::new(),
@@ -637,6 +665,7 @@ impl Default for MachineConfig {
             smm: SmmMode::Auto,
             hyperv: HypervMode::Auto,
             ram_fd: None,
+            huge_pages: true,
             gpupv_iomem_fd: None,
             iommufd: None,
             vfio_fds: Vec::new(),
@@ -712,6 +741,14 @@ impl MachineConfig {
             || self.tpm_handles.is_some()
     }
 
+    /// Whether another process has to be given the guest's RAM, as the graphics workers and the daemon are.
+    pub fn shares_guest_ram(&self) -> bool {
+        self.ram_fd.is_some()
+            || self.nvfwd_sock.is_some()
+            || self.virgl_sock.is_some()
+            || self.has_any_gpupv_option()
+    }
+
     /// Whether any `--gpupv-*` option has been configured.
     pub fn has_any_gpupv_option(&self) -> bool {
         self.gpupv_iomem_fd.is_some()
@@ -746,6 +783,7 @@ impl MachineConfig {
                 matches!(self.guest, GuestOs::Windows)
                     || self.has_any_gpupv_option()
                     || self.gpu_card.is_some()
+                    || (cfg!(target_os = "linux") && self.net_card == NetCard::HyperV)
             }
         }
     }

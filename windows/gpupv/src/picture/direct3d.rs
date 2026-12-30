@@ -38,7 +38,7 @@ const MOST_OPEN: usize = 6;
 pub struct Opened {
     surface: ID3D12Resource,
     pub(crate) size: Size,
-    format: DXGI_FORMAT,
+    pub(crate) format: DXGI_FORMAT,
 }
 
 /// The card, and what it takes to have it copy.
@@ -189,6 +189,31 @@ impl Direct3D {
         // SAFETY: the surface is open for as long as the copier has it, which forgets none while a copy is under way.
         // The part was just found to be inside of it.
         unsafe { self.read_part((whole(&source.surface), part), size, pixels, end, may_go_on) }
+    }
+
+    /// Starts a GPU-to-GPU copy of the full `source` surface into a shared 2D `target` texture.
+    /// Returns the normalized DXGI format of the pixels copied (`B8G8R8A8_UNORM` or `R8G8B8A8_UNORM`).
+    pub fn start_copy_to_texture(
+        &mut self,
+        source: &Opened,
+        target: &ID3D12Resource,
+        size: Size,
+        end: &Event,
+        may_go_on: impl FnOnce(&Self) -> bool,
+    ) -> std::result::Result<DXGI_FORMAT, NotRead> {
+        let target_format = normalized_screen_format(source.format)
+            .ok_or_else(|| NotRead::Refused(format!("its pixels are of format {}", source.format.0)))?;
+        if source.size != size {
+            return Err(NotRead::Refused(format!("to Direct3D it is {}x{}", source.size.0, source.size.1)));
+        }
+        if !may_go_on(self) {
+            return Err(NotRead::Refused("the calls before the copy took too long".into()));
+        }
+        let full = Rectangle { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+        // SAFETY: caller keeps `source` and `target` alive until `end` is signaled; `source.size == size`.
+        unsafe { self.run((whole(&source.surface), &full), (whole(target), (0, 0)), end) }
+            .map(|()| target_format)
+            .map_err(NotRead::Failed)
     }
 
     /// Starts a copy of a part, which is so large, to memory for the processor. Its pixels go there in the first format.
@@ -399,6 +424,15 @@ fn kind_of(format: DXGI_FORMAT) -> Option<u32> {
         DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => 5,
         _ => return None,
     })
+}
+
+/// The viewer-friendly shared texture format matching `source`, or `None` if unsupported.
+pub(crate) fn normalized_screen_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match kind_of(format)? {
+        1 | 2 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+        3 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        _ => None,
+    }
 }
 
 fn made<T>(it: Option<T>) -> Result<T> {

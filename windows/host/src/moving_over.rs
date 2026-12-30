@@ -36,12 +36,17 @@ pub fn has_bitlocker(start: &[u8]) -> bool {
     start.get(3..11) == Some(BITLOCKER)
 }
 
+/// Offline callback run on a machine's disk during a move.
+pub type DiskStep<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
 /// What a machine gets on the own VMM.
 pub struct New<'a> {
     /// The file with the variables that a new machine begins with.
     pub variables: Vec<u8>,
     /// Makes the state of a new TPM, where nothing is yet.
-    pub make_tpm: &'a dyn Fn(&Path) -> Result<(), String>,
+    pub make_tpm: DiskStep<'a>,
+    /// Optional offline disk preparation run after taking the rollback snapshot and before updating the record.
+    pub prepare_disk: Option<DiskStep<'a>>,
 }
 
 /// Why the machine with these settings has nothing to move, if it hasn't. One that starts from a drive's own partitions
@@ -115,6 +120,9 @@ pub fn move_over(
 
     let before = snapshots::take(disk, LABEL, now, disks)?;
     let moved = (|| -> Result<(), String> {
+        if let Some(prepare) = new.prepare_disk {
+            prepare(disk)?;
+        }
         if is_windows {
             // One from an earlier move, which the snapshot has too.
             remove(&tpm_state(disk))?;

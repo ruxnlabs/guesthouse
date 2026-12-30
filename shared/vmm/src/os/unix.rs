@@ -106,6 +106,22 @@ pub fn ignore_sigpipe() {
     }
 }
 
+/// The signals that ask a machine to end with its last saves. SIGHUP comes from a session that ends, and
+/// not at all to whoever was started with it ignored, as with `nohup`.
+#[cfg(target_os = "linux")]
+pub(crate) fn ending_signals() -> Vec<libc::c_int> {
+    let mut signals = vec![libc::SIGTERM, libc::SIGINT];
+    // SAFETY: with no new action this only reads the current one into zeroed memory.
+    let ignored = unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    };
+    if !ignored {
+        signals.push(libc::SIGHUP);
+    }
+    signals
+}
+
 /// Suppress `SIGPIPE` on a socket descriptor (`SO_NOSIGPIPE` on macOS, no-op on Linux).
 #[inline]
 pub fn disable_sigpipe(fd: RawFd) {
@@ -234,14 +250,15 @@ pub fn current_thread_cpu_ns() -> u64 {
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
 }
 
-/// Map `size` bytes of `raw_fd` with `MAP_SHARED`, aligning the host virtual address to
-/// [`SUPERPAGE_ALIGN`] (2 MiB) whenever `size >= 2 MiB` via an atomic `PROT_NONE` reservation
-/// + `MAP_FIXED` overlay + trim `munmap`, falling back cleanly to regular `mmap(NULL)`.
+/// Map `size` bytes of `raw_fd` with `MAP_SHARED`, or with `flags` of the caller's choice, aligning the
+/// host virtual address to [`SUPERPAGE_ALIGN`] (2 MiB) whenever `size >= 2 MiB` via an atomic
+/// `PROT_NONE` reservation + `MAP_FIXED` overlay + trim `munmap`, falling back cleanly to regular
+/// `mmap(NULL)`.
 ///
 /// # Safety
-/// `raw_fd` must be a valid open file descriptor sized to at least `size` bytes, and `size`
-/// must be a non-zero multiple of `host_page_size()`.
-unsafe fn mmap_shared_aligned(raw_fd: RawFd, size: usize) -> *mut libc::c_void {
+/// `raw_fd` must be a valid open file descriptor sized to at least `size` bytes, or `flags` say that
+/// there is none, and `size` must be a non-zero multiple of `host_page_size()`.
+unsafe fn mmap_aligned(raw_fd: RawFd, size: usize, flags: libc::c_int) -> *mut libc::c_void {
     if size >= SUPERPAGE_ALIGN
         && let Some(reserve_len) = size.checked_add(SUPERPAGE_ALIGN)
     {
@@ -270,7 +287,7 @@ unsafe fn mmap_shared_aligned(raw_fd: RawFd, size: usize) -> *mut libc::c_void {
                     aligned as *mut libc::c_void,
                     size,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    flags | libc::MAP_FIXED,
                     raw_fd,
                     0,
                 )
@@ -292,17 +309,8 @@ unsafe fn mmap_shared_aligned(raw_fd: RawFd, size: usize) -> *mut libc::c_void {
         }
     }
 
-    // SAFETY: fallback regular `MAP_SHARED` mapping when `< 2 MiB` or reservation fails.
-    unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            raw_fd,
-            0,
-        )
-    }
+    // SAFETY: fallback regular mapping when `< 2 MiB` or reservation fails.
+    unsafe { libc::mmap(core::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, flags, raw_fd, 0) }
 }
 
 /// Map all `size` bytes of the shared memory object `raw` to read and write.
@@ -311,7 +319,21 @@ unsafe fn mmap_shared_aligned(raw_fd: RawFd, size: usize) -> *mut libc::c_void {
 /// `raw` must be an object of at least `size` bytes, and `size` a multiple of `host_page_size()`.
 pub unsafe fn map_guest_ram(raw: RawFd, size: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: the caller promises what is asked for.
-    let mapped = unsafe { mmap_shared_aligned(raw, size) };
+    let mapped = unsafe { mmap_aligned(raw, size, libc::MAP_SHARED) };
+    mapped_at(mapped)
+}
+
+/// Map `size` bytes that no other process can be given.
+///
+/// Swap space is not set aside for them, as it isn't for a shared memory object either.
+#[cfg(target_os = "linux")]
+pub fn map_own_guest_ram(size: usize) -> io::Result<NonNull<u8>> {
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    // SAFETY: a new mapping with nothing behind it, at an address the kernel picks.
+    mapped_at(unsafe { mmap_aligned(-1, size, flags) })
+}
+
+fn mapped_at(mapped: *mut libc::c_void) -> io::Result<NonNull<u8>> {
     if mapped == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }

@@ -26,16 +26,19 @@ guesthouse-bus-proto = { path = "../../shared/guesthouse-bus-proto" }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-agent-broker.workspace = true
+
 # The NAT.
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "iface-max-addr-count-4", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "socket-raw"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Bounded SCM_RIGHTS messages with ownership of every received descriptor.
-rustix = { version = "1", features = ["net", "process"] }
+rustix = { version = "1", features = ["net", "fs", "process"] }
 
-# The Linux seccomp implementation in guesthouse-jail requires x86_64.
-[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), windows))'.dependencies]
+# Linux seccomp-BPF in guesthouse-jail supports x86_64 and aarch64.
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), windows))'.dependencies]
 guesthouse-jail = { path = "../../shared/jail" }
 
 # WASAPI, which is COM, and named pipes for the sound helper. `windows-core` is what the macro for a COM

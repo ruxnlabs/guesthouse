@@ -1,0 +1,161 @@
+diff --git a/src/airconv/air_signature.cpp b/src/airconv/air_signature.cpp
+index f6adb04..a46bfa8 100644
+--- a/src/airconv/air_signature.cpp
++++ b/src/airconv/air_signature.cpp
+@@ -446,6 +446,10 @@ uint32_t FunctionSignatureBuilder::DefineInput(const FunctionInput &input) {
+     if (element.value().index() == input.index()) {
+       if (std::visit(
+             patterns{
++              [&](const InputInputCoverage &s) {
++                std::get<InputInputCoverage>(element.value()).post_depth |= s.post_depth;
++                return true;
++              },
+               [&](const InputVertexStageIn s) {
+                 return s.attribute ==
+                        std::get<InputVertexStageIn>(element.value()).attribute;
+@@ -821,9 +825,11 @@ auto FunctionSignatureBuilder::CreateFunction(
+             ->string(barycentric.perspective ? "barycentric_coord" : "barycentric_coord_no_perspective");
+           return llvm::FixedVectorType::get(llvm::Type::getFloatTy(context), 3);
+         },
+-        [&](const InputInputCoverage &) {
+-          metadata_field.string("air.sample_mask_in")
+-            ->string("air.arg_type_name")
++        [&](const InputInputCoverage &coverage) {
++          metadata_field.string("air.sample_mask_in");
++          if (early_fragment_tests && coverage.post_depth)
++            metadata_field.string("air.post_depth_coverage");
++          metadata_field.string("air.arg_type_name")
+             ->string("uint") // HARDCODED
+             ->string("air.arg_name")
+             ->string("mtl_sample_mask");
+diff --git a/src/airconv/air_signature.hpp b/src/airconv/air_signature.hpp
+index 4c63fa3..8ccd830 100644
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -533,7 +533,7 @@ struct InputRenderTargetArrayIndex {};
+
+ struct InputPrimitiveID {};
+ struct InputFrontFacing {};
+-struct InputInputCoverage {};
++struct InputInputCoverage { bool post_depth = false; };
+ struct InputSampleIndex {};
+
+ struct InputPayload {
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index c533cb1..ca6c229 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -303,6 +303,7 @@ enum SM50_SHADER_METAL_VERSION {
+ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
++  SM50_SHADER_FLAG_MULTISAMPLE = 1 << 2,
+ };
+
+ struct SM50_SHADER_COMMON_DATA {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 7c6580e..9913a42 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -323,6 +323,90 @@ runs_at_sample_frequency(const llvm::MDNode *function_metadata) {
+   return false;
+ }
+
++// The first covered sample owns per-pixel side effects. Same rule as Mesa
++// KosmicKrisp kk_nir_lower_interlock.c (Copyright 2026 Guesthouse contributors,
++// SPDX-License-Identifier: MIT). Keep render target exports, derivatives, reads
++// and discard on every lane. Metal can run a fragment that writes device
++// memory once per sample even when the source has pixel-frequency inputs.
++static bool
++writes_device(llvm::Instruction &I) {
++  using namespace llvm;
++  if (auto *S = dyn_cast<StoreInst>(&I))
++    return S->getPointerAddressSpace() == 1;
++  if (auto *A = dyn_cast<AtomicRMWInst>(&I))
++    return A->getPointerAddressSpace() == 1;
++  if (auto *C = dyn_cast<AtomicCmpXchgInst>(&I))
++    return C->getPointerAddressSpace() == 1;
++  auto *Call = dyn_cast<CallInst>(&I);
++  if (!Call || !Call->getCalledFunction())
++    return false;
++  auto N = Call->getCalledFunction()->getName();
++  return N.startswith("air.write_") || N.startswith("air.store.device_coherent") ||
++         (N.startswith("air.atomic.global.") && !N.startswith("air.atomic.global.load")) ||
++         N.startswith("air.atomic_fetch_") || N.startswith("air.atomic_exchange_") ||
++         N.startswith("air.atomic_compare_exchange_") || N.startswith("air.atomic_max_") ||
++         N.startswith("air.atomic_min_");
++}
++
++static void
++guard_write(llvm::Instruction *I, llvm::Value *owner) {
++  using namespace llvm;
++  auto *before = I->getParent();
++  auto *after = before->splitBasicBlock(I->getNextNode(), "pixel.continue");
++  auto *write = before->splitBasicBlock(I, "pixel.write");
++  IRBuilder<> B(before->getTerminator());
++  // A non-owner must leave the compare/exchange retry loops, including
++  // airconv's own 64-bit lock loop. Only the owner sees the real old value.
++  if (!I->use_empty()) {
++    Value *fallback = Constant::getNullValue(I->getType());
++    if (auto *exchange = dyn_cast<AtomicCmpXchgInst>(I)) {
++      fallback = B.CreateInsertValue(fallback, exchange->getCompareOperand(), 0);
++      fallback = B.CreateInsertValue(fallback, B.getTrue(), 1);
++    } else if (I->getType()->isIntegerTy(1)) {
++      fallback = B.getTrue();
++    }
++    auto *result = PHINode::Create(I->getType(), 2, "pixel.value", &after->front());
++    I->replaceAllUsesWith(result);
++    result->addIncoming(I, write);
++    result->addIncoming(fallback, before);
++  }
++  auto *old = before->getTerminator();
++  B.CreateCondBr(owner, write, after);
++  old->eraseFromParent();
++}
++
++static void
++guard_pixel_writes(air::FunctionSignatureBuilder &signature, llvm::Function *&function,
++                   llvm::MDNode *&metadata, uint32_t mask) {
++  llvm::SmallVector<llvm::Instruction *, 8> writes;
++  for (auto &block : *function)
++    for (auto &I : block)
++      if (writes_device(I))
++        writes.push_back(&I);
++  if (writes.empty())
++    return;
++
++  // Add the builtins only after looking at the code. Resource declarations
++  // alone cannot tell whether there are side effects, especially with heaps.
++  auto coverage = signature.DefineInput(air::InputInputCoverage{true});
++  auto sample = signature.DefineInput(air::InputSampleIndex{});
++  auto [updated, info] = signature.CreateFunction(
++      function->getName().str(), function->getContext(), *function->getParent(), 0, false);
++  updated->getBasicBlockList().splice(updated->end(), function->getBasicBlockList());
++  for (auto &arg : function->args())
++    arg.replaceAllUsesWith(updated->getArg(arg.getArgNo()));
++  updated->takeName(function);
++  function->eraseFromParent();
++  function = updated;
++  metadata = info;
++  llvm::IRBuilder<> B(&*function->getEntryBlock().getFirstInsertionPt());
++  auto *live = B.CreateAnd(function->getArg(coverage), mask);
++  auto *first = B.CreateAnd(live, B.CreateNeg(live));
++  auto *owner = B.CreateICmpEQ(first, B.CreateShl(B.getInt32(1), function->getArg(sample)));
++  for (auto *I : writes)
++    guard_write(I, owner);
++}
++
+ llvm::Error convert_dxbc_pixel_shader(
+   SM50ShaderInternal *pShaderInternal, const char *name,
+   llvm::LLVMContext &context, llvm::Module &module,
+@@ -507,6 +591,10 @@ llvm::Error convert_dxbc_pixel_shader(
+     module.getOrInsertNamedMetadata("dxmt.notes")
+       ->addOperand(llvm::MDNode::get(context, {llvm::MDString::get(context, "dxmt.rov.per_pixel")}));
+
++  if ((shader_flags & SM50_SHADER_FLAG_MULTISAMPLE) && !uses_ordered_view &&
++      !runs_at_sample_frequency(function_metadata))
++    guard_pixel_writes(func_signature, function, function_metadata, pso_sample_mask);
++
+   module.getOrInsertNamedMetadata("air.fragment")
+     ->addOperand(function_metadata);
+

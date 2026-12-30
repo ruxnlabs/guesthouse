@@ -174,26 +174,29 @@ impl Stream {
                 self.control &= !RUN;
                 return None;
             };
-            let left = entry.length.saturating_sub(self.offset).min(self.ring_bytes - self.position);
+            let left =
+                entry.length.saturating_sub(self.offset).min(self.ring_bytes.saturating_sub(self.position));
             if due == 0 {
                 let until = Duration::from_nanos((u64::from(left) * 1_000_000_000).div_ceil(pace));
                 return Some(until.clamp(SHORTEST_STEP, LONGEST_STEP));
             }
             let size = due.min(left.into()).min(CHUNK as u64) as usize;
-            let part = &mut buffer[..size];
-            let address = entry.address.saturating_add(self.offset.into());
-            if is_output {
-                if let Some(sound) = sound
-                    && mem.read_bytes(address, part).is_some()
-                {
-                    sound.play(format, part);
+            if size > 0 {
+                let part = &mut buffer[..size];
+                let address = entry.address.saturating_add(self.offset.into());
+                if is_output {
+                    if let Some(sound) = sound
+                        && mem.read_bytes(address, part).is_some()
+                    {
+                        sound.play(format, part);
+                    }
+                } else {
+                    part.fill(0);
+                    if let Some(sound) = sound {
+                        sound.record(format, part);
+                    }
+                    let _ = mem.write_bytes(address, part);
                 }
-            } else {
-                part.fill(0);
-                if let Some(sound) = sound {
-                    sound.record(format, part);
-                }
-                let _ = mem.write_bytes(address, part);
             }
             due -= size as u64;
             let has_told = self.go_on(size as u32, &entry);

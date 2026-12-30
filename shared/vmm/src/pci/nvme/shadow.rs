@@ -53,9 +53,9 @@ impl Shadow {
         u16::try_from(value).ok().filter(|value| *value < self.size)
     }
 
-    /// Whether `look` finds that the driver has gone on from `at`, as `there` has it.
-    pub(super) fn look(&self, look: &mut Look, at: u16, there: impl Fn(u16) -> bool) -> bool {
-        look.out(&self.mem, self.doorbell, at, there)
+    /// Even a hint must use the same atomic access width as a doorbell update.
+    pub(super) fn look(&self, look: &mut Look, at: u16, stopped: impl Fn() -> bool) -> bool {
+        look.until(&self.mem, at, || stopped() || self.read().is_some_and(|tail| tail != at))
     }
 
     /// The driver is to write to the register when it goes on from `at`. It may have done so already, so the

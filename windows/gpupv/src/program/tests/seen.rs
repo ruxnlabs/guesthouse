@@ -30,7 +30,7 @@ fn no_answer_of_this_pcs_about_a_screen_gets_to_a_guest() {
         let mut guest = Guest::new(vendor);
         guest.linux = linux;
         let caps: [&[u32]; 2] = match vendor {
-            Vendor::Amd => [&[0; 3], &[0]],
+            Vendor::Amd | Vendor::Intel => [&[0; 3], &[0]],
             Vendor::Nvidia => [&[400, 200, 0x1DF], &[0x30]],
         };
         let expected = [(5, [0, 31, 0].as_slice()), (17, caps[0]), (19, &[0]), (22, caps[1])];

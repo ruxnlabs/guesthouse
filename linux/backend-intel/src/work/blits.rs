@@ -36,6 +36,8 @@ pub const COPY_PATIENCE: Duration = Duration::from_secs(2);
 
 /// The batch's page.
 const BATCH_BYTES: u64 = 0x1000;
+/// Stack buffer capacity for packing a copy engine batch without heap allocation.
+const STACK_BATCH_BYTES: usize = 256;
 
 /// Where a move's window of addresses starts: a large page's alignment, so neither end's binding is
 /// split for want of it.
@@ -160,9 +162,12 @@ struct CopyEngine {
     engine: EngineInstance,
     /// Made when a copy first needs it, and again after xe banned the last one.
     queue: Option<u32>,
-    /// The timeline the runs signal, and the last point a run was sent to signal.
+    /// The timeline the runs signal, the last point sent, the last point confirmed ended, and the
+    /// highest `Space::bind_point` already waited on by an accepted exec on this queue.
     done: u32,
     sent: u64,
+    last_ended: u64,
+    last_bind_waited: u64,
     /// The page the batch is written in, and where it is mapped in the space.
     batch: MemoryId,
     batch_address: u64,
@@ -249,33 +254,65 @@ impl CardWork {
         self.blits.turn_after = None;
         self.copy_engine_in_space(host, space)?;
         let engine = self.blits.engine.as_ref().expect("made just above");
-        let (done, sent, batch_memory, batch_address) =
-            (engine.done, engine.sent, engine.batch, engine.batch_address);
+        let (done, sent, last_ended, last_bind_waited, batch_memory, batch_address) = (
+            engine.done,
+            engine.sent,
+            engine.last_ended,
+            engine.last_bind_waited,
+            engine.batch,
+            engine.batch_address,
+        );
         let (queue, instance) = (engine.queue, engine.engine);
         if engine.running.is_some() {
             return Err(BackendError::new("a copy is already under way on the copy engine"));
         }
         // The batch's page is written over, so the run before has to be done with it. Only one
         // that ran past its patience can still be going.
-        let earlier_done = sent == 0
-            || self
+        let earlier_done = if sent == last_ended {
+            true
+        } else {
+            let reached = self
                 .xe
                 .point_reached(done, sent, Duration::ZERO)
                 .map_err(|error| xe_error("asking whether the copy engine's last run ended", &error))?;
+            if reached && let Some(engine) = self.blits.engine.as_mut() {
+                engine.last_ended = sent;
+            }
+            reached
+        };
         if !earlier_done {
             return Err(BackendError::new(
                 "the copy engine is still on an earlier copy that ran past its time",
             ));
         }
-        let mut words = instructions.to_vec();
-        words.push(batch::BATCH_END);
-        if !self.cpu_view(batch_memory)?.write(0, &batch::bytes(&words)) {
+        let total_bytes = instructions
+            .len()
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| BackendError::new("the copy's batch doesn't fit its page"))?;
+        let written = if total_bytes <= STACK_BATCH_BYTES {
+            let mut stack = [0u8; STACK_BATCH_BYTES];
+            for (slot, &word) in stack.as_chunks_mut::<4>().0.iter_mut().zip(instructions.iter()) {
+                *slot = word.to_le_bytes();
+            }
+            let end_at = instructions.len() * 4;
+            stack[end_at..end_at + 4].copy_from_slice(&batch::BATCH_END.to_le_bytes());
+            self.cpu_view(batch_memory)?.write(0, &stack[..total_bytes])
+        } else {
+            let mut bytes = Vec::with_capacity(total_bytes);
+            for &word in instructions {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(&batch::BATCH_END.to_le_bytes());
+            self.cpu_view(batch_memory)?.write(0, &bytes)
+        };
+        if !written {
             return Err(BackendError::new("the copy's batch doesn't fit its page"));
         }
         let held = self.spaces.get(&space).ok_or(BackendError::new("the daemon's own space is closed"))?;
         let vm = held.vm;
-        let last_bind =
-            (held.bind_point > 0).then_some(Point { timeline: held.binds, point: held.bind_point });
+        let bind_point = if held.bind_point > last_bind_waited { held.bind_point } else { 0 };
+        let last_bind = (bind_point > 0).then_some(Point { timeline: held.binds, point: bind_point });
         let queue = match queue {
             Some(queue) => queue,
             None => {
@@ -295,7 +332,13 @@ impl CardWork {
             }
             return Err(xe_error("xe refused the copy engine's batch", &error));
         }
+        if let Some(held) = self.spaces.get_mut(&space) {
+            held.runs_sent += 1;
+        }
         let engine = self.blits.engine.as_mut().expect("made above");
+        if bind_point > engine.last_bind_waited {
+            engine.last_bind_waited = bind_point;
+        }
         engine.sent = point;
         engine.running = Some((point, Instant::now()));
         Ok(())
@@ -340,8 +383,15 @@ impl CardWork {
     /// Whether the copy engine has nothing still running, not even a copy that ran past its time.
     pub(super) fn copy_engine_idle(&mut self) -> bool {
         let Some(engine) = self.blits.engine.as_ref() else { return true };
-        let (done, sent) = (engine.done, engine.sent);
-        sent == 0 || self.xe.point_reached(done, sent, Duration::ZERO).unwrap_or(false)
+        let (done, sent, last_ended) = (engine.done, engine.sent, engine.last_ended);
+        if sent == last_ended {
+            return true;
+        }
+        let idle = self.xe.point_reached(done, sent, Duration::ZERO).unwrap_or(false);
+        if idle && let Some(engine) = self.blits.engine.as_mut() {
+            engine.last_ended = sent;
+        }
+        idle
     }
 
     /// The cache index the copy engine's copies use, where the card has one.
@@ -404,7 +454,9 @@ impl CardWork {
         self.blits.engine.as_mut().expect("found above").running = None;
         let turn = self.blits.turn_after.take();
         match reached {
-            Ok(true) => {}
+            Ok(true) => {
+                self.blits.engine.as_mut().expect("found above").last_ended = point;
+            }
             Ok(false) => {
                 return Some(Err(BackendError::new(format!(
                     "the copy engine had not finished a copy after {COPY_PATIENCE:?}"
@@ -488,6 +540,8 @@ impl CardWork {
                 queue: None,
                 done,
                 sent: 0,
+                last_ended: 0,
+                last_bind_waited: 0,
                 batch,
                 batch_address,
                 running: None,
@@ -529,7 +583,9 @@ impl CardWork {
 
     /// Lets the queue go, after xe banned it or lost it; the next copy makes another.
     fn drop_copy_queue(&mut self) {
-        let Some(queue) = self.blits.engine.as_mut().and_then(|engine| engine.queue.take()) else { return };
+        let Some(engine) = self.blits.engine.as_mut() else { return };
+        engine.last_bind_waited = 0;
+        let Some(queue) = engine.queue.take() else { return };
         if let Err(error) = self.xe.destroy_queue(queue) {
             log::warn!("intel work: destroying the copy engine's queue failed: {error}");
         }
@@ -848,5 +904,53 @@ mod tests {
         assert!(Blit::of_staging(&StagingCopy { source: other, ..copy }).is_err(), "Tile64 of 64-bit pixels");
         let empty = Blit::of_staging(&StagingCopy { right: 0, ..copy }).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn consecutive_blits_skip_pre_submit_poll_and_unchanged_bind_waits() {
+        let mut rig = rig(0x2_0000, 512 * 64);
+        let source = surface(128, 64, 512, Some(tile_mode::TILE4));
+        let copy = StagingCopy { own_space: rig.space, ..staging(source, surface(128, 64, 512, None)) };
+        let blit = Blit::of_staging(&copy).unwrap();
+        let has_after = |call: &Call| match call {
+            Call::Exec { syncs, .. } => {
+                syncs.iter().any(|sync| matches!(sync, crate::xe::abi::Sync::After { .. }))
+            }
+            _ => panic!("expected exec"),
+        };
+
+        // First blit waits for the initial space bindings (including the batch page).
+        rig.work.start_blit(&mut rig.host, rig.space, &blit).unwrap();
+        assert!(has_after(&rig.xe.calls_named("exec").pop().unwrap()));
+        assert_eq!(rig.xe.calls_named("point_reached").len(), 0);
+        assert!(rig.work.poll_blit(Instant::now()).unwrap().is_ok());
+        assert_eq!(rig.xe.calls_named("point_reached").len(), 1);
+        assert!(rig.work.copy_engine_idle());
+        assert_eq!(rig.xe.calls_named("point_reached").len(), 1);
+
+        // Second blit with unchanged mappings skips both pre-submit poll and Sync::After.
+        rig.work.start_blit(&mut rig.host, rig.space, &blit).unwrap();
+        assert!(!has_after(&rig.xe.calls_named("exec").pop().unwrap()));
+        assert_eq!(rig.xe.calls_named("point_reached").len(), 1);
+        assert!(rig.work.poll_blit(Instant::now()).unwrap().is_ok());
+        assert_eq!(rig.xe.calls_named("point_reached").len(), 2);
+
+        // A new mapping advances bind_point, so the next blit waits for it once.
+        let (extra, _) = rig.work.allocate(0x1000, BufferUse::Card).unwrap();
+        rig.work.map(&map_request(rig.space, extra, 0xC00_0000, 0, 0x1000)).unwrap();
+        rig.work.start_blit(&mut rig.host, rig.space, &blit).unwrap();
+        assert!(has_after(&rig.xe.calls_named("exec").pop().unwrap()));
+        assert!(rig.work.poll_blit(Instant::now()).unwrap().is_ok());
+
+        // A banned queue resets last_bind_waited so the recreated queue waits again.
+        rig.xe.hold_runs();
+        rig.work.start_blit(&mut rig.host, rig.space, &blit).unwrap();
+        assert!(!has_after(&rig.xe.calls_named("exec").pop().unwrap()));
+        rig.xe.lose_held_runs();
+        assert!(rig.work.poll_blit(Instant::now()).unwrap().is_err());
+        rig.xe.release_runs();
+        rig.work.start_blit(&mut rig.host, rig.space, &blit).unwrap();
+        assert!(has_after(&rig.xe.calls_named("exec").pop().unwrap()));
+        assert!(rig.work.poll_blit(Instant::now()).unwrap().is_ok());
     }
 }

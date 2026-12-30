@@ -26,6 +26,8 @@ use std::path::Path;
 const VM_MUST_BE_OFF: &str = "The VM must be off to change these.";
 const SOUND_NOTE: &str = "Off, the guest's sound card plays nothing, and QEMU gets no way to your audio server or \
                           any other socket of your desktop's.";
+const NATIVE_SOUND_NOTE: &str = "Off, the guest has no sound card, and no audio helper connects to your desktop's \
+                                 audio server.";
 const MICROPHONE_NOTE: &str = "Off by default. Gives Windows a microphone mapped to this PC's default \
                                audio input. Requires Sound to be on.";
 const VRAM_NOTE: &str = "The most video memory one program in Windows can have. A program that goes past it loses \
@@ -446,14 +448,17 @@ fn video_memory(
     })
 }
 
-/// Sound: only a GPU machine has ever had it, and macOS and Android guests count as one.
+/// Sound: Windows, macOS, Android, and plain/OwnLinux machines on the native backend have PipeWire
+/// audio. Existing native plain machines default to sound on; exposing the switch lets users turn it off.
 fn sound(machine: &Machine, status: &Status) -> Option<CardVm<DevicesRow>> {
-    if !(machine.kind == Kind::Windows || machine.macos() || machine.android()) {
+    let native = guesthouse_app_core::vmm_backend::runs_native(machine);
+    let native_plain = machine.kind == Kind::Plain && !machine.macos() && !machine.android() && native;
+    if !(machine.kind == Kind::Windows || machine.macos() || machine.android() || native_plain) {
         return None;
     }
     let off = is_off(status);
-    let mut rows =
-        vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off)];
+    let note = if native { NATIVE_SOUND_NOTE } else { SOUND_NOTE };
+    let mut rows = vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", note, machine.sound, off)];
     if machine.kind == Kind::Windows {
         rows.push(switch(
             DevicesSwitch::Microphone,
@@ -599,7 +604,7 @@ fn remove(
         destructive: true,
     });
     let mut rows = vec![DevicesRow::Note(row)];
-    if let Some(Asked::Remove { owned }) = asked {
+    if let Some(Asked::Remove { owned, .. }) = asked {
         let (title, mut body, label) = if *owned {
             (
                 format!("Delete {}?", machine.name),
@@ -788,12 +793,12 @@ fn usb(
                     Some(UsbFunction::Camera | UsbFunction::Microphone | UsbFunction::Gamepad)
                 )
             }) {
-                group.info = if models.is_none() || !facts.checked || status.slot.is_none() {
-                    "Could not check USB streaming support. Choose Look Again to retry."
-                } else {
-                    "This VM cannot stream all selected inputs. Your selection stays local."
-                }
-                .into();
+                group.info = match models {
+                    Some(caps) if facts.checked && status.slot.is_some() => {
+                        usb_stream_refusal(machine, caps, &state.group)
+                    }
+                    _ => "Could not check USB streaming support. Choose Look Again to retry.".into(),
+                };
             }
         }
         group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
@@ -881,24 +886,58 @@ fn usb(
     CardVm { title: "USB Devices".to_owned(), note: note.to_owned(), rows }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::vcache_said;
-
-    #[test]
-    fn the_pinning_row_says_why_there_is_nowhere_to_pin() {
-        assert_eq!(
-            vcache_said("On the performance cores, CPUs 0-15", None),
-            "On the performance cores, CPUs 0-15"
-        );
-        assert_eq!(vcache_said("", Some(96)), "Every core has the same 96 MiB of L3: nothing to pin to");
-        assert_eq!(
-            vcache_said("", Some(32)),
-            "This CPU has too few cores to keep some for this PC: nothing to pin to"
-        );
-        assert_eq!(
-            vcache_said("", None),
-            "This CPU has too few cores to keep some for this PC: nothing to pin to"
-        );
+fn join_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
+
+/// Explains which selected USB inputs this VM cannot stream and what is missing. Never recommends
+/// switching to QEMU (a normal release ships no USB streaming) and never suggests exclusive USB Attach
+/// here, as cameras and microphones are isochronous and do not pass through natively.
+fn usb_stream_refusal(
+    machine: &Machine,
+    caps: guesthouse_app_core::usb::models::Capabilities,
+    group: &[crate::actions::devices::usb::Member],
+) -> String {
+    use guesthouse_app_core::usb::UsbFunction;
+    let mut missing = Vec::new();
+    for member in group {
+        let Some(function) = member.function else { continue };
+        if caps.model(function).is_some() {
+            continue;
+        }
+        let name = match function {
+            UsbFunction::Camera => "camera",
+            UsbFunction::Microphone => "microphone",
+            UsbFunction::Gamepad => "gamepad",
+            _ => continue,
+        };
+        if !missing.contains(&name) {
+            missing.push(name);
+        }
+    }
+    if missing.is_empty() {
+        return "This VM cannot stream all selected inputs right now. Your selection stays local.".into();
+    }
+    let list = join_list(&missing);
+    let any_stream = caps.camera || caps.microphone || caps.gamepad.is_some();
+    let mut text = if guesthouse_app_core::vmm_backend::runs_native(machine) {
+        format!("The native backend can't stream {list}; a normal release has no USB streaming.")
+    } else if !any_stream {
+        format!("This QEMU build can't stream {list}; a normal release has no USB streaming.")
+    } else {
+        format!("This QEMU build doesn't include a USB stream model for {list}.")
+    };
+    if machine.kind == Kind::Windows && missing.contains(&"microphone") {
+        text.push_str(" For a microphone in Windows, you can also turn on Microphone under Sound.");
+    }
+    text.push_str(" Your selection stays local.");
+    text
+}
+
+#[cfg(test)]
+mod tests;

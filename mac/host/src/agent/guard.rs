@@ -82,6 +82,12 @@ impl Agent {
         Ok(())
     }
 
+    fn apply_lens_env(&self, id: &str, cmd: &mut std::process::Command) {
+        if crate::environment::lens_events_enabled() {
+            super::lens::apply_lens_env_for(cmd, true, id);
+        }
+    }
+
     /// Starts the graphics process and waits for its socket. If it ends first, the start
     /// fails with the last line it printed.
     pub(super) fn start_host(&self, id: &str, run: u64, launch: &Launch, host: &Path) -> Result<(), String> {
@@ -97,17 +103,16 @@ impl Agent {
         }
         let log = crate::agent_log::output(&run_dir.join(HOST_LOG), false)
             .map_err(|e| format!("cannot write {HOST_LOG}: {e}"))?;
-        let mut child = crate::environment::Child::Graphics
-            .command(host)
-            .args(launch::host_args(launch))
+        let mut cmd = crate::environment::Child::Graphics.command(host);
+        cmd.args(launch::host_args(launch))
             .current_dir(run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log)
             // Its own process group, so a signal meant for the agent does not reach it.
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("cannot run {}: {e}", host.display()))?;
+            .process_group(0);
+        self.apply_lens_env(id, &mut cmd);
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", host.display()))?;
         let pid = process::identify(child.id() as i32)
             .unwrap_or(Pid { pid: child.id() as i32, started: "0.000000".into() });
         let _ = process::write_file(&run_dir.join(HOST_PID_FILE), &pid);
@@ -156,6 +161,7 @@ impl Agent {
     /// If the graphics process exits before the VMM, try to restart it. On failure,
     /// report its last output line and stop the VMM.
     fn host_ended(&self, id: &str, run: u64, run_dir: &Path) {
+        let exited_ts = if self.lens_enabled_for(id) { guesthouse_helper_mac::lens_log::now_ns() } else { 0 };
         let (vmm, host) = {
             let mut slots = lock(&self.shared.slots);
             let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
@@ -171,8 +177,10 @@ impl Agent {
             return;
         };
         if self.restart_host(id, run, run_dir) {
+            self.lens_note_host_exited_at(id, run, exited_ts, false);
             return;
         }
+        self.lens_note_host_exited_at(id, run, exited_ts, true);
         let line = last_line(&run_dir.join(HOST_LOG)).unwrap_or_else(|| "it ended".into());
         eprintln!("guesthouse-agent: {id}: the graphics process ended first: {line}");
         // Told with the failure that follows.
@@ -226,17 +234,17 @@ impl Agent {
         }
         let line = last_line(&run_dir.join(HOST_LOG)).unwrap_or_else(|| "it ended".into());
         let spawned = crate::agent_log::output(&run_dir.join(HOST_LOG), true).and_then(|log| {
-            crate::environment::Child::Graphics
-                .command(&host)
-                .args(&args)
+            let mut cmd = crate::environment::Child::Graphics.command(&host);
+            cmd.args(&args)
                 .arg("--resume")
                 .arg(&keeper)
                 .current_dir(run_dir)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)
-                .process_group(0)
-                .spawn()
+                .process_group(0);
+            self.apply_lens_env(id, &mut cmd);
+            cmd.spawn()
         });
         let mut child = match spawned {
             Ok(child) => child,
@@ -347,4 +355,35 @@ fn is_socket(path: &Path) -> bool {
 /// The last line of a file that is not blank, cut to a reasonable length.
 fn last_line(path: &Path) -> Option<String> {
     diagnostics::last(path, 0, None, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::pause;
+    use crate::store;
+    use guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE;
+
+    #[test]
+    fn stale_host_ended_writes_nothing_into_a_replacement_run() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let run_dir = store::run_folder(&machines, "gfx");
+        fs::create_dir_all(&run_dir).unwrap();
+        let agent = Agent::new(pause::tests::config(machines));
+        let me = process::identify(std::process::id() as i32).unwrap();
+        {
+            let mut slots = lock(&agent.shared.slots);
+            let slot = slots.entry("gfx".to_owned()).or_default();
+            slot.run = 2;
+            slot.status = Some(Status::Running);
+            slot.pid = Some(me);
+        }
+        agent.set_lens_enabled_for_test("gfx", true);
+
+        // Watcher from run 1 finishes only after run 2 has started.
+        agent.host_ended("gfx", 1, &run_dir);
+        agent.flush_lens_for_test("gfx");
+        assert!(!run_dir.join(LENS_EVENTS_FILE).exists());
+    }
 }

@@ -153,6 +153,18 @@ Rasterizer ordered views are tested on the Mac with DXC and vkd3d-compiler, agai
 
 For the driver in Windows, build `dxmt-win/rov/rovwin.cpp` with llvm-mingw (`aarch64-w64-mingw32-clang++ -std=c++20 -O2 -static -s rovwin.cpp -o rovwin.exe -ld3d11 -ld3d12 -ld3dcompiler_47`) and put it beside `rov.hlsl` and the files of `OUT/shaders`. It has to end with `all ordered shaders are right`.
 
+## GPU work that does not end
+
+macOS ends an endless compute job neither with an error nor after a time. When a command buffer has been on the GPU for 10 s without an end, the driver hands over nothing more and reports the Direct3D 12 device as removed. Time in which the Mac still builds a pipeline, or in which the work waits for another program or the CPU, does not count. Windows itself allows 2 s on other drivers.
+
+A program whose GPU work legally takes longer needs a higher limit, in milliseconds from 1000 to 600000, set before it starts:
+
+    set RUXN_GPU_LOSS_MS=60000
+
+Anything but a number means 10 s. A second limit is fixed: when the Mac's helper has work of the program and gets no further with it for 600 s, it is taken to hang, and the device is removed too. The log names which of the two it was. Neither counts while the Mac sleeps or the virtual machine is paused.
+
+`d3d12guard.exe system submit` and `system wait` try the path with 4 s of short jobs and a limit of 1 s, `d3d12guard.exe system counts` the limits of indirect dispatches.
+
 ## Checking private placed buffers
 
 Winemetal can keep a Metal buffer view after the guest releases its
@@ -278,14 +290,34 @@ rasterizer through the same check. On Windows 11 build 26100 that one doesn't
 pass: it leaves out triangles smaller than a pixel behind a geometry shader and
 doesn't keep the order of ordered views everywhere.
 
+## Check texture copies between formats
+
+Metal has no copy between a depth format and a colour one. `CopyResource` and
+`CopyTextureRegion` take such a copy through a buffer. The test runs both
+functions of the patched DXMT with its own format table on textures in memory.
+It fails for a blit the Mac's side refuses, and for one between depth and
+colour. It needs the headers of step `airconv_mac`, no GPU and no Windows.
+
+    python3 dxmt-win/tests/check-copies.py ROOT/build/dxmt-win/src \
+        ROOT/.tools/airconv-mac/directx OUT
+
 ## Checking typed resource access in shaders
 
-After building airconv for the Mac, this translates eight small shaders and looks
+After building airconv for the Mac, this translates twelve small shaders and looks
 at the result. Six read and write typed buffers whose elements are narrower or
 wider than the shader's own type. Two sample a colour texture and a shadow map
-from the same range of descriptors.
+from the same range of descriptors. The other four copy buffers with three
+numbers an element and run on the CPU, with stand-ins for Metal's reads and
+writes. None of it needs a GPU.
 
     python3 dxmt-win/tests/check-typed.py ROOT OUT
+
+`texel_window.c` is for Windows. It writes two views in a buffer too large for
+one Metal texture and compares what a shader and the CPU read. Run it with
+`warp` and with `system`.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 dxmt-win/tests/texel_window.c \
+        -o texel_window.exe -ld3d12 -ld3dcompiler -ldxgi -ldxguid
 
 ## Checking D3D12 logic operations
 
@@ -309,6 +341,47 @@ results. It also checks RGBA8_UNORM and BGRA8_UNORM. For each of those
 formats the test expects either correct pixels when advertised or
 E_INVALIDARG on the first logic pipeline when unsupported.
 
+## Checking memory writes of pixel shaders under MSAA
+
+After building airconv for the Mac, this translates small pixel shaders and looks
+at the result:
+
+    python3 dxmt-win/tests/check-msaa.py ROOT OUT
+
+The test for Windows counts how often a shader writes at each of 4096 pixels.
+Build it with llvm-mingw and run it beside our DLLs with `dxmt`, with `system`
+for the installed driver, or with `warp` to compare. The number is 11 or 12.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/ps_uav.c -o ps_uav.exe -ld3d12 -ld3d11 -ld3dcompiler -ldxgi -ldxguid
+    ps_uav.exe system 12
+
+A shader writes once a pixel under 4x MSAA, and four times if it reads
+`SV_SampleIndex`. Only the first covered sample gets the old value of an atomic
+operation. A triangle cut at the edge of the viewport can write twice there.
+Rasterizer ordered views under MSAA are still refused.
+
+`probe` after the 12 draws with 8 samples a pixel into a target of six faces and
+resolves one of them. All 4096 pixels must be white. The Mac says which sample
+counts it has. Direct3D 11 still offers 2 and 4.
+
+    ps_uav.exe system 12 probe
+
+## Checking sample positions and resolves of a part
+
+Two tests run on the Mac:
+
+    cc -std=c11 -Wall -Wextra -Werror dxmt-win/tests/sample_positions_test.c -o positions && ./positions
+    c++ -std=c++17 -Wall -Wextra -Werror dxmt-win/tests/resolve_test.cpp -o resolve && ./resolve
+
+On Windows `ps_uav.exe system 12 positions` draws with moved samples, and
+`resolve_region` resolves a rectangle to another place in every mode and
+compares each pixel, those around the rectangle too:
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/resolve_region.c -o resolve_region.exe -ld3d12 -ld3dcompiler -ldxgi -ldxguid
+    resolve_region.exe system
+    resolve_region.exe system faces
 ## Checking ExecuteIndirect of many draws
 
 `d3d12multi.exe` (`d3d12multi-x64.exe` under Prism) draws 17 lists of
@@ -325,3 +398,58 @@ images. Each line should end with `ok` and the last with `PASS`. Add
 the count buffer says 100,000. `RUXN_MULTI_DRAW=0` goes back to one
 indirect draw a command, as on a Mac without the feature. Another number is
 the least MaxCommandCount handed over in one record (32 without it).
+
+## Checking that compiled shaders are freed
+
+Build this test for the wanted architecture and run it on Windows beside
+`winemetal.dll`, or `winemetal32.dll` on x86. It makes and releases 4096 copies
+of 8 KiB, needs no GPU, and fails if the process keeps more than 8 MiB of them.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/wm_data_test.c -o wm_data_test.exe -lpsapi
+
+## Shaders in the forms of their pipelines
+
+A shader is converted in another form when a geometry or hull shader follows,
+or for another kind of target. This takes each through all of them, and LLVM's
+verifier looks at what comes out. Metal's own compiler has no part in it.
+
+    python3 dxmt-win/tests/check-pipelines.py ROOT OUT [SHADERS [SIGNATURES]]
+
+It uses the shaders in `sm6/`. SHADERS is a folder of a program's instead, as
+`RUXNUMD_SHADER_DUMP` writes them, its root signatures too.
+
+## Check the experimental Direct3D ray tracing path
+
+Build `airconv`, `ruxnwddm` and DXMT from the same revision. The DXIL compiler
+and the Windows DLLs share a private pipeline format. After changing either set
+of patches, start with fresh source directories under the build root. On the
+Mac, run the geometry planning, command-stream wire, RDAT/association metadata,
+host capability, and shader-compiler tests after building `airconv_mac`:
+
+    sh dxmt-win/tests/check-dxr.sh ROOT OUT
+
+On an Apple GPU with ray tracing support in compute and fragment stages,
+`RUN_GPU=1 sh dxmt-win/tests/check-dxr.sh ROOT OUT` also runs the bounded
+rendering and indirect `DispatchRays` GPU tests.
+
+The installed Windows driver offers experimental DXR 1.1 only when
+`RUXN_RAYTRACING=1` is set before device creation. Both the WDDM adapter and
+direct DXMT `OPTIONS5` queries require Kosmodrom 1.12 with ray queries, RT v2
+structures, and render-stage queries; any missing feature or opt-in leaves the
+tier at `D3D12_RAYTRACING_TIER_NOT_SUPPORTED`. The selection does not raise the
+Direct3D feature level.
+
+GPU builds, refits, clones and compaction retain their inputs on the GPU for
+tools visualization and serialization with BLAS address relocation. The
+compiler bounds query traversal and source shader loops at 4096 steps and
+limits expanded shader size inside a linked kernel.
+
+## Tessellation with a geometry shader
+
+Direct3D 12 refuses to make a pipeline that has both. For work on a program
+that needs one, `RUXN_LEAVE_OUT_GEO_TESS=1` in its environment gives it a
+pipeline whose draws do nothing, and the log says so once. It is off for
+everybody else: a missing picture must not look like a finished driver.
+
+    python3 dxmt-win/tests/left-out.py ROOT/build/dxmt-win/src OUT

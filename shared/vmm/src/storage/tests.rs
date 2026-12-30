@@ -203,7 +203,9 @@ fn qcow2_extension_and_magic_are_rejected_before_raw_or_throwaway_use() {
 #[cfg(target_os = "linux")]
 #[test]
 fn uring_unsubmitted_submit_failure_retires_ring_and_falls_back_immediately() {
-    let Some(_probe) = uring::try_setup().unwrap() else { return };
+    let Some(_probe) = uring::try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let make_disabled = |mode: BlockFlushMode| {
         // An image each, as one serves a single writer at a time.
         let (_dir, path) = disk(&vec![0x42; 16384]);
@@ -289,7 +291,9 @@ fn short_transfers_retry_advance_across_iovecs_and_reject_no_progress() {
 fn restricted_uring_rejects_disallowed_opcodes_and_permits_block_ops() {
     use io_uring::opcode;
 
-    let Some(mut ring) = uring::try_setup().unwrap() else { return };
+    let Some(mut ring) = uring::try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
 
     // Disallowed SQE opcodes MUST be rejected by kernel restriction enforcement with -EACCES.
     let nop = opcode::Nop::new().build();
@@ -332,7 +336,9 @@ fn uring_flush_coalesces_retains_late_writes_and_never_forgets_a_failure() {
 
     let (_dir, path) = disk(&[0; 16384]);
     for mode in [BlockFlushMode::Barrier, BlockFlushMode::Full, BlockFlushMode::None] {
-        let Some(ring) = uring::try_setup().unwrap() else { return };
+        let Some(ring) = uring::try_setup().unwrap() else {
+            return crate::skipped::skipped("io_uring is unavailable");
+        };
         let file = open_image(&path, false).unwrap();
         let b = IoUringBlockBackend::with_ring(file, "flush".into(), mode, false, false, ring).unwrap();
         let calls = || b.sync_calls.load(Ordering::Relaxed);
@@ -364,7 +370,8 @@ fn uring_flush_coalesces_retains_late_writes_and_never_forgets_a_failure() {
         b.flush().unwrap();
         assert_eq!(calls(), 2);
         b.discard(8192, 4096).unwrap();
-        assert!(b.flush_with_sync(|| Err(io::Error::other("sync failed"))).is_err());
+        let error = b.flush_with_sync(|| Err(io::Error::from_raw_os_error(libc::ENOSPC))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
         // The sync succeeds now, and what the kernel has dropped would be taken for saved.
         assert!(b.flush().is_err());
         assert_eq!(calls(), 3);
@@ -673,7 +680,8 @@ fn cow_flush_never_forgets_a_failure() {
     let b = overlay(&path);
     write(&b, 0, &[2; 512]);
     b.flush().unwrap();
-    assert!(b.flush_with_sync(|_| Err(io::Error::other("sync failed"))).is_err());
+    let full = io::Error::from(io::ErrorKind::StorageFull);
+    assert_eq!(b.flush_with_sync(|_| Err(full)).unwrap_err().kind(), io::ErrorKind::StorageFull);
     // As with a raw disk. See there for macOS.
     assert_eq!(b.flush().is_err(), !cfg!(target_os = "macos"));
     assert_eq!(read(&b, 0, 512), [2; 512]);

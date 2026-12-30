@@ -14,11 +14,14 @@ mod limits;
 mod mapping;
 mod mirror;
 mod moved_out;
+mod opened;
 mod pause;
 mod recovery;
 mod reserving;
 #[cfg(test)]
 mod reserving_tests;
+mod signals;
+mod stand_in;
 mod statistics;
 mod sync;
 #[cfg(test)]
@@ -28,6 +31,8 @@ mod window_lock;
 mod zero_pages;
 #[cfg(test)]
 mod zero_pages_tests;
+#[cfg(test)]
+pub(crate) use limits::MOST_ALLOCATIONS;
 pub use window_lock::{OPEN_FLAG_WINDOW_MAPS, WINDOW_RESTORED_EVENT, WindowEvent};
 
 use crate::config::Config;
@@ -43,6 +48,7 @@ use crate::pending::{Gate, Pending, SharedWait};
 use crate::sync_table::SyncTable;
 use crate::tables::{Allocation, Mapping, Queue, ReservedRange};
 use crate::timing::Timings;
+use crate::waiting_room::WaitingRoom;
 use copies::{CopyJob, Parked};
 use guesthouse_backend::{
     AllocationShape, Backend, BackendError, GuestMemory, GuestSpan, HostServices, MemoryError, MemoryKind,
@@ -51,6 +57,7 @@ use guesthouse_backend::{
 use guesthouse_messages::notice::Notice;
 use guesthouse_messages::wire::{Malformed, put_u32};
 use guesthouse_messages::{Command, MessageHeader, Status};
+use opened::OpenedSurface;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -158,6 +165,9 @@ pub struct Session<B, M> {
     pub(crate) spaces: HashMap<u32, SpaceId>,
     /// The devices the guest has made and not destroyed.
     pub(crate) devices: HashSet<u32>,
+    /// The most of what is limited that the guest has had at once, and what the log last said of it.
+    pub(crate) most_held: limits::MostHeld,
+    pub(crate) most_said: limits::MostHeld,
     /// The daemon's own address space, apart from `spaces` so that no message can name it.
     own_space: Option<SpaceId>,
     pub(crate) closed_spaces: HashSet<SpaceId>,
@@ -172,6 +182,8 @@ pub struct Session<B, M> {
     pub(crate) global_shares: HashSet<u32>,
     /// Users of a resource, when more than the process that made it.
     pub(crate) resource_users: HashMap<u32, u32>,
+    /// Allocations opened on each `(process, device)` until the guest kernel maps them.
+    pub(crate) opened_surfaces: HashMap<(u32, u32), OpenedSurface>,
     /// Shared handle to the object behind it.
     pub(crate) shared_objects: HashMap<u32, u32>,
 
@@ -281,6 +293,8 @@ pub struct Session<B, M> {
     /// What the backend last said of its runs, as (sent, ended), for the message or poll at hand.
     pub(crate) runs_seen: Option<(u64, u64)>,
     pub(crate) pending: Vec<Pending>,
+    /// Counts what in `pending` and `gates` waits for the GPU, as the guest can send more meanwhile.
+    pub(crate) waiting_room: WaitingRoom,
     pub(crate) pending_spare: Vec<Pending>,
     pub(crate) notices: Vec<Notice>,
     /// Window ranges video memory holds, and what QEMU must do to them. See `window_lock`.
@@ -290,6 +304,7 @@ pub struct Session<B, M> {
     pub(crate) reply_first: bool,
     /// Doorbells to ring once the reply is out, as (queue, doorbell, fence, value), in order.
     pub(crate) rings_after_reply: Vec<(u32, u64, u64, u64)>,
+    pub(crate) lens_events: crate::LensEvents,
 }
 
 impl<B: Backend, M: GuestMemory> Session<B, M> {
@@ -309,6 +324,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             io_space: None,
             processes_32_bit: HashSet::new(),
             devices: HashSet::new(),
+            most_held: limits::MostHeld::default(),
+            most_said: limits::MostHeld::default(),
             guest_pids: HashMap::new(),
             programs: HashMap::new(),
             spaces: HashMap::new(),
@@ -318,6 +335,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             standard_data: VecDeque::new(),
             resources: HashMap::new(),
             resource_users: HashMap::new(),
+            opened_surfaces: HashMap::new(),
             shared_objects: HashMap::new(),
             global_shares: HashSet::new(),
             sync_objects: SyncTable::new(),
@@ -375,11 +393,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             deferred: Vec::new(),
             runs_seen: None,
             pending: Vec::new(),
+            waiting_room: WaitingRoom::default(),
             pending_spare: Vec::new(),
             notices: Vec::new(),
             window: window_lock::WindowLocks::default(),
             reply_first: false,
             rings_after_reply: Vec::new(),
+            lens_events: crate::LensEvents::new(),
         }
     }
 
@@ -412,6 +432,18 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Keeps this much video memory free on the card, for what the guest doesn't see.
     pub fn set_card_reserve(&mut self, bytes: u64) {
         self.config.card_reserve = bytes;
+    }
+
+    pub fn set_lens_events_enabled(&mut self, enabled: bool) {
+        self.lens_events.set_enabled(enabled);
+    }
+
+    pub fn lens_events_enabled(&self) -> bool {
+        self.lens_events.is_enabled()
+    }
+
+    pub fn drain_lens_events(&mut self) -> Vec<crate::StampedEvent> {
+        self.lens_events.drain()
     }
 
     /// How much is being kept, to show that it comes back down when processes finish.
@@ -551,11 +583,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
             Some(C::CreateProcess) => self.create_process(message, out)?,
             Some(C::DestroyProcess) => self.destroy_process(message, out)?,
-            Some(C::CreateDevice) => {
-                let handle = self.take_handle()?;
-                self.devices.insert(handle);
-                put_u32(out, handle);
-            }
+            Some(C::CreateDevice) => self.create_device(out)?,
 
             Some(C::CreateAllocation) => self.create_allocation(message, out)?,
             Some(C::DestroyAllocation) => self.destroy_allocation(message, out)?,
@@ -577,9 +605,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(C::MapGpuAddresses) => self.map_gpu_addresses(message, out)?,
             Some(C::ReserveGpuAddresses) => self.reserve_gpu_addresses(message, out)?,
             Some(C::UpdateGpuAddresses) => self.update_gpu_addresses(message, out)?,
-            Some(C::MakeResident | C::Evict) => {
-                guesthouse_messages::address::two_values_and_status(0, 0, Status::SUCCESS, out)
-            }
+            Some(C::MakeResident) => self.make_resident(message, out),
+            Some(C::Evict) => guesthouse_messages::address::two_values_and_status(0, 0, Status::SUCCESS, out),
 
             Some(C::CreateSyncObject) => self.create_sync_object(message, out)?,
             Some(C::OpenSyncObject) => self.open_sync_object(message, out)?,

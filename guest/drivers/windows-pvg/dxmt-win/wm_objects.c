@@ -9,7 +9,10 @@ struct object objects[MOST_OBJECTS];
 unsigned object_count = 1;   // handle 0 is no object
 
 // Leaf lock (Level 3) protecting objects[], object_count, and free_handles[].
-// Strict lock hierarchy: cb->cb_lock (1) -> global lock (2) -> obj_lock (3).
+// Strict lock hierarchy: cb->cb_lock (1) -> rt_encoding (wm_kosm_rt_encode.c)
+// -> global lock (2) -> obj_lock (3). The global lock alone is let go while its
+// holder waits for the Mac (wm_kosm_let_go), or for a thread that makes what it
+// needs (wm_kosm_make_begin). Nobody waits for such a thread holding the lock.
 SRWLOCK obj_lock = SRWLOCK_INIT;
 
 void wm_obj_read_lock(void)
@@ -187,6 +190,11 @@ static void destroy_object(obj_handle_t h)
 	}
 
 	switch (o->kind) {
+	case K_DATA:
+		// DispatchData_alloc_init owns a copy. Library creation has
+		// already staged the bytes by the time its caller releases it.
+		free(o->u.data.data);
+		break;
 	case K_STRING:
 	case K_ERROR:
 		free(o->u.string.text);
@@ -229,6 +237,11 @@ void NSObject_release(obj_handle_t obj)
 		if (InterlockedCompareExchange(&objects[obj].references, ref - 1, ref) == ref)
 			return;
 	}
+	// The thread that held the lock may be gone. Windows ends a process that
+	// waits for it at once, before other DLLs have put their things in order.
+	if (wm_process_ending())
+		return;
+	// Not wm_kosm_lock: with little room in the ring what goes is told later.
 	EnterCriticalSection(&lock);
 	release_locked(obj);
 	LeaveCriticalSection(&lock);

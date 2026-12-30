@@ -8,7 +8,7 @@
 
 Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardware video on your primary graphics card, without VFIO passthrough, dummy plugs, or losing your desktop display.
 
-[Website](https://guesthouse.ruxn.com) · [Packages](https://pkg.ruxn.com) · [Download](https://guesthouse.ruxn.com/#download) · [Card Support](docs/card-support.md) · [Architecture](ARCHITECTURE.md) · [Enterprise](https://ruxn.com/enterprise/) · [Discord](https://discord.gg/rN3VARayZV)
+[Website](https://ruxn.com/guesthouse/) · [Packages](https://pkg.ruxn.com) · [Download](https://ruxn.com/guesthouse/#download) · [Card Support](docs/card-support.md) · [Architecture](ARCHITECTURE.md) · [Enterprise](https://ruxn.com/enterprise/) · [Discord](https://discord.gg/rN3VARayZV)
 
 [![Checks](https://img.shields.io/github/actions/workflow/status/ruxnlabs/guesthouse/checks.yml?branch=main&style=flat-square&label=checks)](https://github.com/ruxnlabs/guesthouse/actions/workflows/checks.yml)
 [![Release](https://img.shields.io/github/v/release/ruxnlabs/guesthouse?style=flat-square&label=linux&color=2ea043)](https://github.com/ruxnlabs/guesthouse/releases/latest)
@@ -32,7 +32,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 | **Ubuntu guests** · `nvidia-smi`, CUDA, and Vulkan via `nvfwd` | **Windows 11 host** · RTX 5090 shared via Virtual Machine Platform |
 
 > [!NOTE]
-> **Early days.** Linux 0.26.0 is out, Windows 0.17.0 is a preview, and macOS has signed nightlies. NVIDIA and AMD cards are stable, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
+> **Early days.** Linux 0.26.0 is out, Windows 0.19.0 is a preview (EV-signed), and macOS 26+ has signed nightlies. NVIDIA and AMD cards are stable, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
 
 ## Install
 
@@ -52,16 +52,16 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 ### Linux native packages (`pkg.ruxn.com`)
 
 - **Signed distro repositories** for Debian 13 / Ubuntu 24.04+ (`apt`), Fedora (`dnf`), Arch (`pacman`), and Proxmox VE are published at **[pkg.ruxn.com](https://pkg.ruxn.com)** ([setup instructions](docs/install.md#packages)).
-- Prefer a single portable file? Download the GUI AppImage from [releases](https://github.com/ruxnlabs/guesthouse/releases/latest) or read [docs/install.md](docs/install.md) for what `install.sh` touches.
+- Prefer a single portable file? Download the GUI AppImage from [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download) (`https://files.ruxn.com/p/guesthouse/`) or read [docs/install.md](docs/install.md) for what `install.sh` touches.
 - NixOS users can use the [flake](docs/nixos.md); headless and CLI-only setups use `guesthouse-vm` ([docs/headless.md](docs/headless.md)).
 
 ### Windows 11 (Home or Pro, x64)
 
-- Grab the installer at [guesthouse.ruxn.com/#download](https://guesthouse.ruxn.com/#download) (requires Virtual Machine Platform; no Hyper-V Pro license needed). See [docs/windows-host.md](docs/windows-host.md).
+- Grab the EV-signed installer at [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download) (`https://files.ruxn.com/p/guesthouse/`; requires Virtual Machine Platform; no Hyper-V Pro license needed). See [docs/windows-host.md](docs/windows-host.md).
 
 ### macOS (Apple silicon Nightly Preview)
 
-- Install via `curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos` or download the signed and notarized nightly `.dmg` at [guesthouse.ruxn.com/#download](https://guesthouse.ruxn.com/#download).
+- Install via `curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos` or download the signed and notarized nightly `.dmg` at [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download) (`https://files.ruxn.com/p/guesthouse-nightly/`).
 - Requires Apple silicon and macOS 26 (Tahoe) or later. Windows and Linux guest driver packages are fetched automatically during install.
 - The guest's GPU is Kosmodrom, which runs the guest's work on Metal 4. See [docs/mac-host.md](docs/mac-host.md).
 

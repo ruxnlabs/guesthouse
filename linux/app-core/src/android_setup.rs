@@ -83,6 +83,8 @@ fn planned(context: &Context, new: &NewAndroid) -> Machine {
 /// Says why this Android machine can't be made now, before anything is copied.
 pub fn create_problems(context: &Context, new: &NewAndroid, machine: &Machine) -> Vec<String> {
     let mut found = machine.problems(crate::settings::max_vram_gib(context));
+    // Only QEMU runs it.
+    found.extend(crate::native_limits::check_new(Kind::Plain, false).err().map(|why| why.0));
     if new.name.trim().is_empty() {
         found.push("The machine needs a name.".to_owned());
     }
@@ -139,16 +141,12 @@ fn make_files(context: &Context, new: &NewAndroid, machine: &Machine) -> Result<
 
 /// Makes an Android machine's folder and disks, ready to start.
 pub fn create_android(context: &Context, new: &NewAndroid) -> Result<Machine> {
-    let machine = planned(context, new);
-    if let Some(problem) = create_problems(context, new, &machine).into_iter().next() {
-        return Err(Failure(problem));
-    }
-    fs::create_dir_all(machine.folder(context))?;
-    if let Err(failure) = make_files(context, new, &machine).and_then(|()| machine.save(context)) {
-        let _ = fs::remove_dir_all(machine.folder(context));
-        return Err(failure);
-    }
-    Ok(machine)
+    let plan = || {
+        let machine = planned(context, new);
+        let problem = create_problems(context, new, &machine).into_iter().next();
+        problem.map_or(Ok(machine), |problem| Err(Failure(problem)))
+    };
+    crate::new_folder::make_new(context, plan, |context, machine| make_files(context, new, machine))
 }
 
 #[cfg(test)]
@@ -204,5 +202,25 @@ mod tests {
         assert!(problems.iter().any(|problem| problem.contains("isn't an Android image")), "{problems:?}");
         assert!(create_android(&context, &new).is_err());
         assert!(!context.paths.machines.join("phone").exists());
+    }
+
+    #[test]
+    fn it_is_not_made_where_the_environment_has_its_start_refused() {
+        crate::testing::with_backend_overrides(|forced| {
+            let scratch = Scratch::new();
+            let context = scratch_context(&scratch);
+            let new = NewAndroid {
+                name: "Phone".into(),
+                cores: 2,
+                ram_gib: 2,
+                data_gib: 32,
+                play: false,
+                image: "/i".into(),
+            };
+            let is_said = |problem: &String| problem.contains("Unset GUESTHOUSE_VMM_BACKEND");
+            let problems = create_problems(&context, &new, &planned(&context, &new));
+            let native = forced == crate::vmm_backend::VmmBackend::Native;
+            assert_eq!(problems.iter().any(is_said), native, "{problems:?}");
+        });
     }
 }

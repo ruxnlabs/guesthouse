@@ -70,7 +70,8 @@ pub fn fill(app: &App, entry: &Entry, area: &mut StorageArea) {
     });
     area.extra_disks = can_have_extra_disks(machine).then(|| extra_disks(machine, read, off));
     // Ubuntu's are left out for now: a snapshot here keeps a firmware file, and it has none.
-    area.snapshots = (machine.kind != Kind::Linux).then(|| snapshots(machine, read, off));
+    area.snapshots = guesthouse_app_core::auto_snapshot::offers_start_snapshots(machine)
+        .then(|| snapshots(machine, read, off));
     area.asking = app
         .areas
         .storage
@@ -155,6 +156,7 @@ fn backend(machine: &Machine, read: Option<&Read>, off: bool) -> Option<BackendV
     };
     Some(BackendVm {
         native: machine.vmm_backend == VmmBackend::Native,
+        copy_only: guesthouse_app_core::backend_offer::copy_only(machine),
         subtitle: format!("Runs on {}", name_of(machine.vmm_backend)),
         can_change: why_not.is_none(),
         can_leave_virtio: why_not == Some(ON_VIRTIO),
@@ -292,7 +294,7 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
     let why_not = if on_drive {
         Some(ON_DRIVE)
     } else if machine.installing {
-        Some("Windows has not finished installing.")
+        Some("The install has not finished.")
     } else if !off {
         Some(SHUT_DOWN_FIRST)
     } else {
@@ -342,14 +344,21 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
             })
             .collect()
     });
+    let cost = read.and_then(|read| read.raw_snapshot_cost.as_deref());
+    let note = if is_raw(machine) { cost.unwrap_or(RAW_SNAPSHOTS_SHORT) } else { SNAPSHOTS_SHORT };
     SnapshotsVm {
-        note: if is_raw(machine) { RAW_SNAPSHOTS_SHORT } else { SNAPSHOTS_SHORT }.to_owned(),
+        note: note.to_owned(),
         auto,
         each_start: Some(each_start),
         snapshots,
         can_take: can_change,
         can_manage: can_change,
-        take_body: "This keeps the disk and the firmware settings as they are now.".into(),
+        take_body: format!(
+            "This keeps the main disk and firmware settings as they are now. {}",
+            cost.unwrap_or("")
+        )
+        .trim()
+        .to_owned(),
         why_not: cannot.or(why_not.map(str::to_owned)),
     }
 }

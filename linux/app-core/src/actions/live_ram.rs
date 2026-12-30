@@ -1,14 +1,17 @@
 //! One controller per successful Windows start in the preview build. The task has already
 //! reported completion and released its action lock. It has no authority over a replacement VM.
 use super::Task;
+use crate::context::Context;
 use crate::live_ram::DEVICE;
 use crate::monitor::{Command, ask_same_vm};
+use crate::own_socket::Full;
 use crate::process_stat::Seen;
 use crate::processes::running_machine;
 use crate::startup_ram::{growth_room, pressure};
+use crate::vmm_control::InputSessions;
 use guesthouse_daemon::handover::Part;
 use guesthouse_start_checks_core::dynamic_ram::{Controller, Sample};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
@@ -25,6 +28,11 @@ $p = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -Property PagesOutput
 $p.PagesOutputPersec
 $p.PercentCommittedBytesInUse
 "#;
+
+fn ask_vm(context: &Context, seen: Seen, command: &Command) -> Option<Value> {
+    let answer = ask_same_vm(context, None, seen, command, Full::Refuse, &InputSessions::new())?;
+    answer.get("return").cloned()
+}
 
 pub(super) struct Boot {
     seen: Seen,
@@ -66,7 +74,7 @@ impl Boot {
     }
 
     fn actual(&self, task: &Task) -> Option<u32> {
-        let answer = ask_same_vm(task.context, self.seen, &Command::bare("query-balloon"))?;
+        let answer = ask_vm(task.context, self.seen, &Command::bare("query-balloon"))?;
         let bytes = answer["actual"].as_u64()?;
         if !bytes.is_multiple_of(MIB) {
             return None;
@@ -77,7 +85,7 @@ impl Boot {
     fn sample(&self, task: &Task, origin: Duration, starting: bool) -> Option<Sample> {
         let context = task.context;
         let actual = self.actual(task)?;
-        let report = ask_same_vm(context, self.seen, &Command::bare("query-hv-balloon-status-report"))?;
+        let report = ask_vm(context, self.seen, &Command::bare("query-hv-balloon-status-report"))?;
         let available = u32::try_from(report["available"].as_u64()? / MIB).ok()?;
         let committed = u32::try_from(report["committed"].as_u64()? / MIB).ok()?;
         let text = windows_report(starting, |seconds| {
@@ -109,7 +117,7 @@ impl Boot {
             return None;
         }
         let command = Command::new("balloon", json!({"value":u64::from(target)*MIB}));
-        ask_same_vm(task.context, self.seen, &command)?.is_object().then_some(())
+        ask_vm(task.context, self.seen, &command)?.is_object().then_some(())
     }
 }
 

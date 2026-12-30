@@ -25,6 +25,8 @@ use guesthouse_bus_host::net::{
 };
 use guesthouse_folders::windows::start::Programs;
 use guesthouse_frames_core::memory;
+use guesthouse_gpupv::Which;
+use guesthouse_gpupv::starter::{GPU_STARTER, ToMeet};
 use guesthouse_hcs::handles::{Rights, copy, shared_memory};
 #[cfg(test)]
 use guesthouse_hcs::process::Process;
@@ -33,7 +35,7 @@ use guesthouse_relay::{Through, Way};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
-use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -131,7 +133,7 @@ impl Keeper {
         &self,
         program: &Path,
         (network, switch): (Option<&GuestNetwork>, Option<&dyn Switch>),
-        tpm: Option<(&Path, &Path)>,
+        (tpm, gpu): (Option<(&Path, &Path)>, Option<Which>),
         shares: Option<&Shares>,
         calls: Option<&Calls>,
         sink: &Arc<dyn Sink>,
@@ -139,6 +141,9 @@ impl Keeper {
         match self {
             Keeper::Jail { machine, .. } => {
                 let mut beside = Beside::start(program, network, switch, tpm, *machine, sink)?;
+                if let Some(which) = gpu {
+                    beside.start_gpu(program, which, *machine)?;
+                }
                 if let Some(shares) = shares {
                     beside.share(shares, *machine, sink)?;
                 }
@@ -204,6 +209,14 @@ impl Child {
         }
     }
 
+    pub(super) fn as_handle(&self) -> Option<BorrowedHandle<'_>> {
+        match self {
+            Child::Jailed(child) => Some(child.as_handle()),
+            #[cfg(test)]
+            Child::Free(_) => None,
+        }
+    }
+
     /// Its exit code, once it has ended.
     pub(super) fn try_wait(&self) -> io::Result<Option<u32>> {
         match self {
@@ -233,6 +246,8 @@ pub(super) struct Beside {
     /// The last to go, as it waits for the end of all who have a handle from above. Its state is free then, for the
     /// machine's next start.
     tpm: Option<BesideVmm>,
+    /// The GPU starter waiting to meet the VMM process once it has started.
+    gpu_to_meet: Option<(ToMeet, Which)>,
 }
 
 impl Beside {
@@ -298,6 +313,26 @@ impl Beside {
         self.handles.extend(handles);
         self.words.extend(words);
         Ok(())
+    }
+
+    fn start_gpu(&mut self, program: &Path, which: Which, machine: u128) -> Result<(), String> {
+        let (to_meet, vmms) = guesthouse_gpupv::starter::start(program, &[OsStr::new(GPU_STARTER)], machine)
+            .and_then(guesthouse_gpupv::starter::StarterHandles::for_vmm)
+            .map_err(|error| format!("The graphics card's starter didn't start: {error}"))?;
+        let (handles, option) = vmms.into_parts();
+        self.handles.extend(handles);
+        self.words.extend(["--gpu-starter-handles".to_owned(), option]);
+        self.gpu_to_meet = Some((to_meet, which));
+        Ok(())
+    }
+
+    /// Tells the GPU starter which VMM process to serve, once that process has been verified in its container.
+    pub(super) fn meet_gpu(&mut self, child: &Child) -> Result<(), String> {
+        let Some((to_meet, which)) = self.gpu_to_meet.take() else { return Ok(()) };
+        let Some(handle) = child.as_handle() else { return Ok(()) };
+        to_meet
+            .meet(handle, which)
+            .map_err(|error| format!("The graphics card's starter couldn't meet the VMM: {error}"))
     }
 }
 

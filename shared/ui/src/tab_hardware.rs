@@ -6,9 +6,9 @@ use crate::components::{
     BtnKind, Section, clickable_btn, notice_banner, section, segmented, setting_block, setting_row, stepper,
     toggle_switch,
 };
-use crate::model::{HardwareDraftVm, MachineVm, PlatformVm, UiAction};
+use crate::model::{HardwareDraftVm, MachineVm, NativeMoveVm, PlatformVm, UiAction};
 use crate::tabs::{page_column, start};
-use gpui::{AnyElement, Div, IntoElement, ParentElement};
+use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
 
 /// Draws the Hardware page.
 pub(crate) fn render_hardware(m: &MachineVm, cx: &PageCx) -> Div {
@@ -89,6 +89,7 @@ fn processor(hw: &HardwareDraftVm, locked: &str, cx: &PageCx) -> Section {
             cx,
         ))
         .children(hw.show_native.then(|| native(hw, cx)))
+        .children(hw.native_move.as_ref().map(|mv| native_move_row(mv, cx)))
         .children(hw.platform.as_ref().map(|platform| platform_row(platform, cx)))
         .children((hw.show_native && hw.native).then(|| {
             switch(
@@ -110,6 +111,30 @@ fn native(hw: &HardwareDraftVm, cx: &PageCx) -> Div {
     let action = cx.on(UiAction::HardwareToggleNative);
     let control = toggle_switch("hw-native", hw.native, hw.can_change_native, cx.p, action);
     setting_row("Native Backend (Experimental)", &hw.about_native(), control.into_any_element(), cx.p)
+}
+
+fn native_move_row(mv: &NativeMoveVm, cx: &PageCx) -> Div {
+    let primary = clickable_btn(
+        "hw-native-move",
+        &mv.primary_label,
+        BtnKind::Primary,
+        mv.can_press,
+        cx.p,
+        cx.on(mv.primary_action.clone()),
+    );
+    let mut controls = div().flex().items_center().gap(px(8.0));
+    if let (Some(label), Some(action)) = (&mv.secondary_label, &mv.secondary_action) {
+        controls = controls.child(clickable_btn(
+            "hw-native-move-back",
+            label,
+            BtnKind::Secondary,
+            mv.can_press,
+            cx.p,
+            cx.on(action.clone()),
+        ));
+    }
+    controls = controls.child(primary);
+    setting_row(&mv.title, &mv.about, controls.into_any_element(), cx.p)
 }
 
 fn platform_row(platform: &PlatformVm, cx: &PageCx) -> Div {

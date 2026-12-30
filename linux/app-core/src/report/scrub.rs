@@ -24,6 +24,8 @@ const EMAIL_MARK: &str = "<email>";
 const ADDRESS_MARK: &str = "<ip>";
 const GUEST_USER_MARK: &str = "<guest-user>";
 const DRIVE_MARK: &str = "<drive>";
+const INTERFACE_MARK: &str = "<interface>";
+const SHARE_MARK: &str = "<share>";
 /// Addresses that are the app's own constants or mean no address: the loopback, "any", and the guest's
 /// own network's.
 const KEPT_ADDRESSES: [&str; 5] = ["127.", "0.0.0.0", "10.0.2.", "::1", "::"];
@@ -74,9 +76,11 @@ pub struct Scrubber {
     /// Each pattern with what goes in its place, in the order they run. A home folder goes before
     /// the bare user name, so its path becomes `~` and not `/home/<user>`.
     rules: Vec<(Regex, String)>,
-    /// How many of the rules are for the home folder, which go before the machines' IDs.
+    /// How many of the rules are path prefixes (share and home) that run before machines' IDs.
     home_rules: usize,
+    home: String,
     machines: Vec<MachineId>,
+    interfaces: Vec<String>,
 }
 
 /// A machine's ID and what goes in its place.
@@ -96,12 +100,12 @@ impl Scrubber {
 
     pub fn new(user: &str, host: &str, home: &Path) -> Self {
         let mut rules = Vec::new();
-        let home = home.to_string_lossy();
+        let home_raw = home.to_string_lossy();
+        let home_trimmed = home_raw.trim_end_matches('/').to_owned();
         // A home of `/` or none would match every path.
-        if home.len() > 1 {
-            let home = home.trim_end_matches('/');
+        if home_trimmed.len() > 1 {
             // The path, followed by the end of it, so `/home/al` doesn't take a bite out of `/home/alex`.
-            let pattern = format!(r"{}(/|[^A-Za-z0-9._-]|$)", regex::escape(home));
+            let pattern = format!(r"{}(/|[^A-Za-z0-9._-]|$)", regex::escape(&home_trimmed));
             push_rule(&mut rules, &pattern, &format!("{HOME_MARK}$1"));
         }
         let home_rules = rules.len();
@@ -114,7 +118,7 @@ impl Scrubber {
         }
         push_rule(&mut rules, UUID_SHAPE, UUID_MARK);
         push_rule(&mut rules, MAC_SHAPE, MAC_MARK);
-        Self { rules, home_rules, machines: Vec::new() }
+        Self { rules, home_rules, home: home_trimmed, machines: Vec::new(), interfaces: Vec::new() }
     }
 
     /// Takes out the user's own name as the system's list of accounts gives it, wherever it stands as
@@ -174,13 +178,55 @@ impl Scrubber {
         self
     }
 
+    /// Takes out the machine's VPN interface name (e.g. `only_through`) wherever it stands as a
+    /// whole token, so `bus-net.log` does not leak it.
+    pub fn with_interface(mut self, name: &str) -> Self {
+        let name = name.trim();
+        if name.len() >= SHORTEST_BARE_NAME && !self.interfaces.iter().any(|seen| seen == name) {
+            self.interfaces.push(name.to_owned());
+            self.interfaces.sort_by_key(|seen| std::cmp::Reverse(seen.len()));
+        }
+        self
+    }
+
+    /// Takes out the machine's shared folder path (even when outside `$HOME`), preserving the
+    /// path-boundary rule used for `$HOME`.
+    pub fn with_share(mut self, share: &str) -> Self {
+        let share = share.trim().trim_end_matches('/');
+        if share.len() <= 1 || share == self.home {
+            return self;
+        }
+        let pattern = format!(r"{}(/|[^A-Za-z0-9._-]|$)", regex::escape(share));
+        let mark = format!("{SHARE_MARK}$1");
+        if let Ok(regex) = Regex::new(&pattern) {
+            // If `$HOME` sits under `share` (e.g. `share == "/home"`), run after `$HOME` so
+            // `$HOME/...` still becomes `~/...` rather than `<share>/<user>/...`.
+            if !self.home.is_empty() && Path::new(&self.home).starts_with(Path::new(share)) {
+                self.rules.insert(self.home_rules, (regex, mark));
+            } else {
+                self.rules.insert(0, (regex, mark));
+            }
+            self.home_rules += 1;
+        }
+        self
+    }
+
     pub fn scrub(&self, text: &str) -> String {
         let (home, rest) = self.rules.split_at(self.home_rules);
         let mut text = apply(home, text);
-        // Machines go after the home folder and before the user name, as an ID can hold the user's
-        // name and would otherwise be left half taken out.
+        // Machines and interfaces go after path prefixes and before the bare user name, so an ID
+        // or interface name holding the user's name is replaced whole rather than half scrubbed.
         text = self.scrub_machines(&text);
+        text = self.scrub_interfaces(&text);
         scrub_addresses(&apply(rest, &text))
+    }
+
+    fn scrub_interfaces(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for name in &self.interfaces {
+            text = replace_token(&text, name, INTERFACE_MARK);
+        }
+        text
     }
 
     /// Only the machines' IDs, for the tester's own words, which are otherwise sent as they wrote them.
@@ -211,6 +257,24 @@ fn replace_id(text: &str, machine: &MachineId) -> String {
         if at >= copied && (in_path || quoted || (machine.as_word && alone(before) && alone(after))) {
             out.push_str(&text[copied..at]);
             out.push_str(&machine.mark);
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn replace_token(text: &str, needle: &str, mark: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let alone = |byte: Option<u8>| byte.is_none_or(|byte| !is_name_byte(byte));
+    for (at, _) in text.match_indices(needle) {
+        let end = at + needle.len();
+        let before = text[..at].bytes().next_back();
+        let after = text[end..].bytes().next();
+        if at >= copied && alone(before) && alone(after) {
+            out.push_str(&text[copied..at]);
+            out.push_str(mark);
             copied = end;
         }
     }
@@ -431,5 +495,24 @@ mod tests {
     fn with_nothing_known_only_the_shapes_go() {
         let scrubber = Scrubber::new("", "", Path::new(""));
         assert_eq!(scrubber.scrub("/home/x 52:54:00:12:ab:cd"), "/home/x <mac>");
+    }
+
+    #[test]
+    fn vpn_interfaces_and_share_paths_are_scrubbed_with_boundaries() {
+        let scrubber = scrubber()
+            .with_interface("wg-quillon")
+            .with_interface("wg0")
+            .with_share("/home/quillon/work-share/");
+        assert_eq!(
+            scrubber.scrub("wg-quillon went away, wg0 wg0, keep my-wg0"),
+            "<interface> went away, <interface> <interface>, keep my-wg0"
+        );
+        assert_eq!(
+            scrubber.scrub("opened /home/quillon/work-share/doc and /home/quillon/.config/guesthouse"),
+            "opened <share>/doc and ~/.config/guesthouse"
+        );
+        // A share that is a parent of `$HOME` still lets `$HOME` become `~`.
+        let parent_share = scrubber.with_share("/home");
+        assert_eq!(parent_share.scrub("/home/quillon/x and /home/other/y"), "~/x and <share>/other/y");
     }
 }

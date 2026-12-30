@@ -14,6 +14,7 @@ previous=$root/var/lib/nvfwd/guest-files.previous
 staged=$installed.new
 # What a build runs. Only when one of these changes does the next build come out any different.
 build_scripts=(build-parts.sh common.sh distro.sh)
+exec_agent=guesthouse-exec-agent
 kept_a_copy=
 
 fail() {
@@ -32,6 +33,7 @@ fail() {
 # has no marker yet, and has nothing to take.
 installed_matches() {
     local name
+    [ -e "$here/$exec_agent" ] || [ ! -e "$installed/$exec_agent" ] || return 1
     while IFS= read -r -d '' name; do
         cmp -s "$here/$name" "$installed/$name" || return 1
     done < <(cd "$here" && find . -type f ! -path '*/__pycache__/*' -print0)
@@ -46,13 +48,16 @@ builds_differently() {
 }
 
 # Ubuntu's own install: these scripts over a copy of the installed ones, which keeps the files the
-# install's seed brought and the image has no copy of, such as the Xwayland wrapper. Then the settings.
+# install's seed brought and the image has no copy of, such as the Xwayland wrapper. The exec agent
+# comes from the image when it carries one, so an older copy is never kept when the image has none.
 refresh_ubuntu() {
     rm -rf "$staged"
-    if ! cp -a "$installed" "$staged" || ! cp -R "$here/." "$staged/"; then
+    if ! cp -a "$installed" "$staged" || ! rm -f "$staged/$exec_agent" || ! cp -R "$here/." "$staged/"; then
         fail "copying the scripts failed"
     fi
-    rm -rf "$staged/__pycache__" "$installed"
+    rm -rf "$staged/__pycache__"
+    sync -f "$staged" # or a power cut soon after leaves only empty scripts, and none to put that right
+    rm -rf "$installed"
     mv "$staged" "$installed" || fail "putting the scripts in place failed"
     "$installed/first-boot.sh" --refresh || fail "installing the settings failed"
 }
@@ -72,6 +77,7 @@ rm -rf "$previous"
 # Running scripts keep reading their old files, as these are moved or removed, never written over.
 cp -a "$installed" "$previous" || fail "keeping a copy of the scripts failed"
 kept_a_copy=1
+echo unfinished > "$guest_files_marker" # no image's id, so a refresh that's cut off is done again
 if [ -n "$own_family" ]; then
     bash "$here/setup-own.sh" --refresh || fail "setup-own.sh --refresh failed"
 else
@@ -83,6 +89,7 @@ if builds_differently; then
     rm -f "$root"/lib/modules/*/updates/nvfwd/built-for
 fi
 rm -rf "$previous" "$guest_files_problem"
+sync -f "$installed" "$root/etc" # or a power cut soon after leaves empty files that count as refreshed
 echo "$new_id" > "$guest_files_marker"
 # logind reads its settings again; the rest take effect as each part starts.
 systemctl reload systemd-logind 2>/dev/null || true

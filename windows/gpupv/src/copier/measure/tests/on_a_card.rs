@@ -42,7 +42,15 @@ fn run(card: Option<Vendor>, mut log: Log) {
     log.note(format_args!("  {name}"));
     let (luid, bytes) = (direct3d.luid(), SCREEN.0 as usize * SCREEN.1 as usize * PIXEL);
     let buffer = Some(View::of(section(bytes as u64).unwrap().as_handle()).unwrap());
-    let mut copier = Copier { direct3d, measure, told: 0, surfaces: Default::default(), buffer };
+    let mut copier = Copier {
+        direct3d,
+        measure,
+        told: 0,
+        surfaces: Default::default(),
+        buffer,
+        present_ring: None,
+        present_generations: 0,
+    };
     log.note("to do: ask what Direct3D writes about such a picture");
     let model = copier.model(&Model { number: 1, size: SCREEN, pitch: None }).unwrap();
     log.note(format_args!("  {} bytes", model.len()));

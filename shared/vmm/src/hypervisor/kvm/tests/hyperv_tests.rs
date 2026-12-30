@@ -30,7 +30,7 @@ const ENABLED: SynicMsrUpdate = SynicMsrUpdate {
 struct MockOps {
     routes: Mutex<Vec<kvm_irq_routing_entry>>,
     route_installs: AtomicUsize,
-    lines: Mutex<Vec<(u32, bool)>>,
+    raised: Mutex<Vec<u32>>,
     irqfds: Mutex<Vec<(u32, RawFd, RawFd)>>,
     fail_second_irqfd: AtomicBool,
     eventfds: Mutex<Vec<kvm_hyperv_eventfd>>,
@@ -48,8 +48,8 @@ impl SynicOps for MockOps {
         Ok(())
     }
 
-    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), VmmError> {
-        self.lines.lock().unwrap().push((gsi, level));
+    fn raise_irq_line(&self, gsi: u32) -> Result<(), VmmError> {
+        self.raised.lock().unwrap().push(gsi);
         Ok(())
     }
 
@@ -268,9 +268,9 @@ fn hyperv_resamplefd_drives_three_vmbus_offers_and_terminator_without_an_eom_exi
         mem.write_u32_le(slot, 0).unwrap();
         data[16..16 + usize::from(data[4])].to_vec()
     });
-    assert!(ops.lines.lock().unwrap().is_empty());
+    assert!(ops.raised.lock().unwrap().is_empty());
     hv.post_message(1, 3, 1, b"other SINT").unwrap();
-    assert_eq!(*ops.lines.lock().unwrap(), [(43, true), (43, false)]);
+    assert_eq!(*ops.raised.lock().unwrap(), [43]);
     drop(hv);
     assert!(ops.irqfds.lock().unwrap().is_empty());
 }
@@ -289,7 +289,7 @@ fn hyperv_message_publishes_header_and_payload_sets_pending_and_reuses_cleared_s
     assert_eq!(bytes[16..], payload);
     assert_eq!(mem.read_u32_le(slot - 4), Some(0));
     assert_eq!(mem.read_u32_le(slot + 256), Some(0));
-    assert_eq!(*ops.lines.lock().unwrap(), [(42, true), (42, false)]);
+    assert_eq!(*ops.raised.lock().unwrap(), [42]);
 
     // A busy slot must preserve the previous message, even other flags.
     mem.write_bytes(slot + 5, &[0x80]).unwrap();
@@ -298,7 +298,7 @@ fn hyperv_message_publishes_header_and_payload_sets_pending_and_reuses_cleared_s
     mem.read_bytes(slot, &mut busy).unwrap();
     bytes[5] = 0x81;
     assert_eq!(busy, bytes);
-    assert_eq!(ops.lines.lock().unwrap().len(), 2);
+    assert_eq!(ops.raised.lock().unwrap().len(), 1);
 
     mem.write_u32_le(slot, 0).unwrap();
     hv.on_synic_msr(SynicMsrUpdate { vcpu_idx: 1, msr: HV_X64_MSR_EOM, ..Default::default() });
@@ -307,7 +307,7 @@ fn hyperv_message_publishes_header_and_payload_sets_pending_and_reuses_cleared_s
     assert_eq!(&bytes[..8], &[1, 0, 0, 0, 5, 0, 0, 0]);
     assert_eq!(&bytes[16..21], b"later");
     assert!(bytes[21..].iter().all(|&b| b == 0));
-    assert_eq!(ops.lines.lock().unwrap().len(), 4);
+    assert_eq!(ops.raised.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn hyperv_message_writers_serialize_even_when_vps_share_a_page() {
     let mut payload = [0u8; HV_SYNIC_MAX_MSG_PAYLOAD];
     mem.read_bytes(slot + 16, &mut payload).unwrap();
     assert_eq!(payload, [owner as u8; HV_SYNIC_MAX_MSG_PAYLOAD]);
-    assert_eq!(ops.lines.lock().unwrap().len(), 2);
+    assert_eq!(ops.raised.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -405,13 +405,13 @@ fn hyperv_flags_interrupt_on_transition_only_and_address_the_last_bit_in_high_ra
     let last = high + 4092;
     assert_eq!(mem.read_u32_le(last), Some(1 << 31));
     assert_eq!(mem.read_u32_le(SIEFP + 4092), Some(0));
-    assert_eq!(*ops.lines.lock().unwrap(), [(55, true), (55, false)]);
+    assert_eq!(*ops.raised.lock().unwrap(), [55]);
     hv.signal_event_flag(1, 15, 2016).unwrap();
     assert_eq!(mem.read_u32_le(last), Some(0x8000_0001));
     mem.write_u32_le(last, 1).unwrap();
     hv.signal_event_flag(1, 15, 2047).unwrap();
     assert_eq!(mem.read_u32_le(last), Some(0x8000_0001));
-    assert_eq!(ops.lines.lock().unwrap().len(), 6);
+    assert_eq!(ops.raised.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -434,10 +434,7 @@ fn hyperv_concurrent_flag_updates_keep_every_bit_and_raise_one_interrupt_per_tra
     });
     assert_eq!(mem.read_u32_le(SIEFP + 512), Some(u32::MAX));
     assert_eq!(mem.read_u32_le(SIEFP + 516), Some(1 << 9));
-    let lines = ops.lines.lock().unwrap();
-    assert_eq!(lines.len(), 66);
-    assert!(lines.iter().all(|&(gsi, _)| gsi == 42));
-    assert_eq!(lines.iter().filter(|&&(_, level)| level).count(), 33);
+    assert_eq!(*ops.raised.lock().unwrap(), [42; 33]);
 }
 
 #[test]
@@ -464,7 +461,7 @@ fn hyperv_validates_indices_type_payload_and_per_vp_enable_bits_before_writing()
     }
     assert_eq!(mem.read_u32_le(SIMP), Some(0));
     assert_eq!(mem.read_u32_le(SIEFP), Some(0));
-    assert!(ops.lines.lock().unwrap().is_empty());
+    assert!(ops.raised.lock().unwrap().is_empty());
 
     hv.on_synic_msr(SynicMsrUpdate { msr: HV_X64_MSR_SIMP, evt_page: 0, ..ENABLED });
     hv.on_synic_msr(SynicMsrUpdate {
@@ -492,7 +489,7 @@ fn hyperv_dma_rejects_closed_aseg_tseg_holes_and_overflow_without_interrupts() {
         assert!(matches!(hv.post_message(1, 15, 1, b"x"), Err(VmmError::BadArgument(_))));
         assert!(matches!(hv.signal_event_flag(1, 15, 2047), Err(VmmError::BadArgument(_))));
     }
-    assert!(ops.lines.lock().unwrap().is_empty());
+    assert!(ops.raised.lock().unwrap().is_empty());
     mem.set_smm_dma_exclusions(false, None);
     for page in [SIMP, SIEFP, aseg, aseg + 4096] {
         let mut bytes = [0; 4096];

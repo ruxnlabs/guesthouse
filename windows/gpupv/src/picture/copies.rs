@@ -64,15 +64,17 @@ const FIRST_LOGGED: u32 = 10;
 pub enum Work {
     /// From one surface on the card to another.
     Card(Copy),
-    /// From the card to where the processor writes it.
+    /// From the card to where the processor writes it (the desktop's screen).
     Screen(Desktop),
+    /// A BLT window's picture, copied through the copier to a kernel staging surface.
+    Window(Desktop),
 }
 
 impl Work {
     fn queue(&self) -> u32 {
         match self {
             Self::Card(copy) => copy.part.queue,
-            Self::Screen(desktop) => desktop.part.queue,
+            Self::Screen(desktop) | Self::Window(desktop) => desktop.part.queue,
         }
     }
 
@@ -346,7 +348,7 @@ impl Worker {
             let ready = state.jobs.iter().position(|job| job.through.is_signaled());
             let job = ready.map(|at| state.jobs.remove(at));
             state.under_way = job.as_ref().map(|job| (job.number, job.work.queue()));
-            if let Some(Job { number, work: Work::Screen(_), .. }) = &job {
+            if let Some(Job { number, work: Work::Screen(_) | Work::Window(_), .. }) = &job {
                 // What came before it may have taken most of the time, and that isn't the copy's fault.
                 let owed = state.owed.iter_mut().find(|it| it.number == *number);
                 owed.into_iter().for_each(|it| it.until = Instant::now() + PATIENCE);
@@ -366,8 +368,9 @@ impl Worker {
             let status = match &work {
                 // One before it failed.
                 work if common.trouble.refuses(work.is_screen()) => Status::UNSUCCESSFUL,
-                Work::Card(copy) => self.copy(copy),
-                Work::Screen(desktop) => self.show(number, desktop, &mut written),
+                Work::Card(copy) => self.copy(number, copy),
+                Work::Screen(desktop) => self.show(number, desktop, true, &mut written),
+                Work::Window(desktop) => self.show(number, desktop, false, &mut written),
             };
             let mut state = common.state();
             state.under_way = None;
@@ -392,7 +395,7 @@ impl Worker {
         }
     }
 
-    fn copy(&mut self, Copy { part, what, about }: &Copy) -> Status {
+    fn copy(&mut self, number: u64, Copy { part, what, about }: &Copy) -> Status {
         let log = Arc::clone(&self.common.log);
         let driver = match self.by_driver(part) {
             Tried::Done(()) => {
@@ -414,6 +417,30 @@ impl Worker {
             Tried::Left => return Status::UNSUCCESSFUL,
             Tried::NotNow(why) | Tried::Refused(why) => why,
         };
+        // A BLT window targets a kernel staging surface with no Direct3D runtime data; copy through
+        // the copier readback path when one is present, without marking desktop copies failed on error.
+        let vendor = self.common.gpu.vendor();
+        let target_rows = (!part.source.primary
+            && !part.target.primary
+            && part.target.runtime_data.is_empty())
+        .then(|| {
+            super::describe::in_rows(vendor, &part.target.private_data)
+                .or_else(|| super::describe::rows_of_record(&part.target.private_data))
+        });
+        let source_size = super::describe::described(vendor, &part.source.private_data)
+            .map(|surface| (surface.width, surface.height));
+        if let (Some(Some(rows)), Some(whole)) = (target_rows, source_size)
+            && self.common.gpu.copier().is_some()
+        {
+            let desktop = Desktop { part: part.clone(), whole, target: Onto::Rows(rows) };
+            let mut written = None;
+            let status = self.show(number, &desktop, false, &mut written);
+            if status == Status::SUCCESS {
+                let text = format!("{about}: the copier copies it ({driver})");
+                log.note_of(format!("{what} by the copier"), &text);
+            }
+            return status;
+        }
         let text = format!("{about}: isn't copied. The graphics driver: {driver}. Direct3D: {direct3d}");
         log.note_of(format!("{what} not: {driver}, {direct3d}"), &text);
         // A line of its own, as one can only be so long.
@@ -432,18 +459,28 @@ impl Worker {
         format!("{locked}, {shared}, {layout}")
     }
 
-    /// The screen's picture gets to its target.
-    fn show(&mut self, number: u64, desktop: &Desktop, written: &mut Option<Written>) -> Status {
-        let (status, why) = match self.copy_by_copier(number, desktop) {
+    /// The screen's or a BLT window's picture gets to its target.
+    fn show(
+        &mut self,
+        number: u64,
+        desktop: &Desktop,
+        is_screen: bool,
+        written: &mut Option<Written>,
+    ) -> Status {
+        let (status, why) = match self.copy_by_copier(number, desktop, is_screen) {
             Ok(copied) => {
-                self.late = 0;
+                if is_screen {
+                    self.late = 0;
+                }
                 *written = copied;
                 return Status::SUCCESS;
             }
             Err((NotMade::Refused, why)) => (Status::NOT_SUPPORTED, why),
             Err((NotMade::NotYet, why)) => (Status::UNSUCCESSFUL, why),
             Err((NotMade::Failed, why)) => {
-                self.common.trouble.is_spent();
+                if is_screen {
+                    self.common.trouble.is_spent();
+                }
                 self.given.clear();
                 (Status::UNSUCCESSFUL, format!("{why}. The card gets no more copies from this process"))
             }
@@ -452,7 +489,8 @@ impl Worker {
             Onto::Pages(_) => "the guest's pages",
             Onto::Rows(_) => "the kernel's surface",
         };
-        self.common.log.note(format!("the screen's picture isn't copied to {what}: {why}"));
+        let label = if is_screen { "the screen's picture" } else { "a window's picture" };
+        self.common.log.note(format!("{label} isn't copied to {what}: {why}"));
         status
     }
 
@@ -498,6 +536,7 @@ impl Worker {
         &mut self,
         number: u64,
         desktop: &Desktop,
+        is_screen: bool,
     ) -> Result<Option<Written>, (NotMade, String)> {
         let failed = |why: String| (NotMade::Failed, why);
         let refused = |why: String| (NotMade::Refused, why);
@@ -526,24 +565,27 @@ impl Worker {
         let pitch = part.source.rows;
         let order = Order { number: next_number(), surface, size: *whole, part: part.from, pitch, within };
         let of_order = Arc::clone(&common);
-        copier.copy(
-            order,
-            Box::new(move |how| {
-                if matches!(how, Said::Begun) {
-                    return of_order.has_begun(number);
-                }
-                // Nobody listens any more if it took too long.
-                let _ = says.send(how);
-                ends.signal();
-            }),
-        );
+        let say = Box::new(move |how| {
+            if matches!(how, Said::Begun) {
+                return of_order.has_begun(number);
+            }
+            // Nobody listens any more if it took too long.
+            let _ = says.send(how);
+            ends.signal();
+        });
+        if is_screen {
+            copier.present_copy(order, say);
+        } else {
+            copier.copy(order, say);
+        }
         if !is_through(&common.over, &end, Some(begun + LEFT_AFTER)) {
             return Err(failed("a copy doesn't end".into()));
         }
         let (made, buffer) = match said.try_recv() {
             Ok(Said::Copied(made, buffer)) => (made, buffer),
+            Ok(Said::Presented) => return Ok(None),
             Ok(Said::Not(kind, why)) => return Err((kind, why)),
-            Ok(Said::Begun | Said::Model(_)) | Err(_) => {
+            Ok(Said::Begun | Said::Model(_) | Said::Primary(_)) | Err(_) => {
                 return Err(failed("nobody says how it went".into()));
             }
         };

@@ -45,9 +45,9 @@ const QUESTION_SECONDS: u64 = 5;
 const BETWEEN_QUESTIONS: Duration = Duration::from_secs(1);
 /// The service can wait a minute before it starts its agent again, and Windows may be busy.
 const NEW_AGENT_LIMIT: Duration = Duration::from_secs(150);
-/// As long as all of `handover.ps1` can take: 3 s before it begins, two waits of 90 s for an agent, and a
-/// minute for the services' stops and starts.
-const HANDOVER_LIMIT: Duration = Duration::from_secs(3 + 2 * 90 + 60);
+/// As long as all of `handover.ps1` can take: 3 s before it begins, a minute for a command of the host's that
+/// runs, two waits of 90 s for an agent, and a minute for the services' stops and starts.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(3 + 60 + 2 * 90 + 60);
 /// After this many hand-overs the tools are sent once more, and one after that is not followed.
 const MOST_HANDOVERS: usize = 2;
 /// The agent keeps one PowerShell, so another process means another agent.
@@ -85,7 +85,30 @@ pub(super) fn keep_guest_tools(task: &mut Task) -> bool {
         Outcome::Newer(has) => Some(has.clone()),
         _ => None,
     };
+    if matches!(outcome, Outcome::Current | Outcome::Newer(_)) {
+        note_agent_v2(task);
+    }
     matches!(outcome, Outcome::Current)
+}
+
+/// Notes that this machine's Windows answers sealed agent requests, once its tools are settled,
+/// the switch is enabled, this is not a throwaway run, and a direct sealed `'up'` check succeeds.
+fn note_agent_v2(task: &Task) {
+    if task.machine.throwaway || !crate::agent_link::switch_is_on() {
+        return;
+    }
+    let mark = crate::agent_link::mark_file(task.context, &task.machine);
+    if fs::symlink_metadata(&mark).is_ok_and(|meta| meta.is_file()) {
+        return;
+    }
+    let said = task.context.ask_guest_sealed(&task.machine, "'up'", QUESTION_SECONDS, None);
+    if !said.lines().any(|line| line.trim() == "up") {
+        log(task, "the agent did not answer a sealed request, so the sealed note was not written");
+        return;
+    }
+    if let Err(error) = crate::agent_link::write_mark(task.context, &task.machine) {
+        log(task, &format!("the sealed note could not be written: {error}"));
+    }
 }
 
 fn bring_tools(task: &Task) -> Outcome {

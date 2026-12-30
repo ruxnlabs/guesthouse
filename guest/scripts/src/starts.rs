@@ -6,6 +6,10 @@ use crate::{Said, Scratch, guest_script, moved, quote, run, shell};
 use std::fs;
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+mod recipe_run;
+mod recipe_stop;
+
 /// `steps` and `runner`, as the host sends them.
 const SENT: &str = "$data = 'c3RlcHM='\n$runner = 'cnVubmVy'\n";
 

@@ -55,13 +55,21 @@ fn a_native_throwaway_goes_on_within_a_task_and_starts_clean_in_the_next() {
     set_throwaway(&context, &mut machine, true).unwrap();
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
 
-    let [net_pid, tpm_pid, vmm_pid, ready, seen] =
-        ["net-pid", "swtpm-pid", "vmm-pid", "ready", "seen"].map(|name| scratch.path(name));
+    let [net_pid, usb_pid, tpm_pid, vmm_pid, ready, seen] =
+        ["net-pid", "usb-pid", "swtpm-pid", "vmm-pid", "ready", "seen"].map(|name| scratch.path(name));
     let net_helper = pretend_net_helper(&scratch, &net_pid);
+    let usb_helper = scratch.program(
+        "bin/pretend-usb-helper",
+        &format!(
+            "#!/bin/sh\necho $$ > {}\nwhile [ \"$1\" != --socket ]; do shift; done\ntouch \"$2\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+            usb_pid.display()
+        ),
+    );
     // A TPM and a VMM that say what they find and change it in place.
     let helper = format!(
         r#"#!/bin/sh
 [ "$1" = net-helper ] && exec {net} "$@"
+[ "$1" = usb-helper ] && exec {usb} "$@"
 for arg in "$@"; do
   [ "$prev" = --sock ] && sock="$arg"; [ "$prev" = --state-dir ] && state="$arg"; prev="$arg"
 done
@@ -70,6 +78,7 @@ echo mutated-tpm > "$state/tpm2-00.permall"
 echo $$ > {pid}; touch "$sock"; exec sleep {PRETEND_LIFE_SECONDS}
 "#,
         net = net_helper.display(),
+        usb = usb_helper.display(),
         seen = seen.display(),
         pid = tpm_pid.display()
     );
@@ -98,7 +107,7 @@ echo $$ > {pid}; touch {ready}; exec sleep {PRETEND_LIFE_SECONDS}
             scope.spawn(|| answer_once(&plan.run_folder.join(VMM_CONTROL_SOCKET), &ready));
             task.start_with_resolution(&plan, &machine, None, Some(binaries.clone())).unwrap();
         });
-        for pid in [&vmm_pid, &tpm_pid, &net_pid] {
+        for pid in [&vmm_pid, &tpm_pid, &net_pid, &usb_pid] {
             end_pretend_program(pid);
         }
         let said = fs::read_to_string(&seen).unwrap();

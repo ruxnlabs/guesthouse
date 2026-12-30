@@ -12,9 +12,8 @@ use guesthouse_hcs::{partitions, whp};
 use std::fs;
 use std::path::Path;
 
-/// Whether a Windows guest may be moved. Not before one was seen to start after it: the driver for its new disk
-/// has to be turned on in the guest just before it's shut down on Hyper-V, and nothing does that yet.
-const WINDOWS_MAY_MOVE: bool = false;
+/// Whether a Windows guest may be moved from Hyper-V to Guesthouse's own VMM.
+const WINDOWS_MAY_MOVE: bool = true;
 /// Enough of a partition to see BitLocker's mark, and whole blocks on every disk.
 const HEAD_BYTES: usize = 4096;
 
@@ -34,6 +33,7 @@ pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u6
         let refused = "A Windows machine can't be moved to Guesthouse's own VMM yet. It stays on Hyper-V.";
         return Err(refused.into());
     }
+    let super::gpu::Resolved { gpu_card, no_gpu_card, .. } = super::gpu::resolve(&settings.gpu)?;
     // As the machine will be there. A start would refuse it for the rest.
     let launch = Launch {
         start,
@@ -42,6 +42,8 @@ pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u6
         can_have_hyper_vs_devices: whp::has_hyper_vs_devices(),
         can_bridge: switch.is_some(),
         no_nesting: whp::can_nest().err(),
+        gpu_card,
+        no_gpu_card,
         has_few_rights: true,
         console_log: disk.with_extension("console.log"),
     };
@@ -59,7 +61,11 @@ pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u6
     #[allow(clippy::disallowed_methods)] // the host's own file, which the installer brings
     let variables = fs::read(first).map_err(|error| format!("{}: {error}", first.display()))?;
     let has_bitlocker = is_windows && any_has_bitlocker(disk)?;
-    let new = New { variables, make_tpm: &state::make_tpm };
+    let new = New {
+        variables,
+        make_tpm: &state::make_tpm,
+        prepare_disk: is_windows.then_some(&super::stornvme::enable_stornvme_on_disk),
+    };
     moving_over::move_over(disk, has_bitlocker, is_ready, new, now, &RealDisks)
 }
 

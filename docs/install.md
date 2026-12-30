@@ -1,20 +1,44 @@
 # Installer
 
+## Quick install by host OS
+
+Download links and checksums for every host live at [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download), backed by signed files on `files.ruxn.com` and signed package repositories on `pkg.ruxn.com`.
+
+### Linux (x86_64)
+
+```sh
+curl -fsSL https://pkg.ruxn.com/install.sh | sh
+```
+
+- Universal `install.sh` (read it first or inspect the plan with `sh install.sh --dry-run`; walkthrough in [the steps](#the-steps) below).
+- Signed `apt`, `dnf`, `pacman`, and Proxmox (`guesthouse-pve`) repositories at [pkg.ruxn.com](https://pkg.ruxn.com) ([setup instructions](#packages)).
+- Portable GUI AppImage (`guesthouse-installer-VERSION.AppImage`) from `https://files.ruxn.com/p/guesthouse/` via [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download) ([details](#the-appimage)).
+- NixOS users can use the [NixOS flake](nixos.md).
+
+### Windows 11 (Home or Pro, x64, Preview)
+
+- Download the EV-signed (`CN=RUXN LLC`) setup installer (`guesthouse-setup-VERSION.exe`) and matching `.sha256` checksum directly from [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download) (hosted on `https://files.ruxn.com/p/guesthouse/`).
+- Works on Windows 11 Home and Pro with Virtual Machine Platform (no Hyper-V Pro license needed). The installer enables Virtual Machine Platform during setup if it is off.
+- Bundles `remoteman` and WinFsp (GPLv3, source tarball published alongside the installer). See [Windows Host](windows-host.md).
+
+### macOS (Apple silicon, macOS 26+, Nightly Preview)
+
+```sh
+curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos
+```
+
+- Or download the signed and notarized nightly `.dmg` (`Guesthouse-nightly.dmg`) and JSON manifest (`guesthouse-macos-nightly.json`) from [ruxn.com/guesthouse/#download](https://ruxn.com/guesthouse/#download) (hosted on `https://files.ruxn.com/p/guesthouse-nightly/`).
+- Requires Apple silicon and macOS 26 or later. See [Mac Host](mac-host.md).
+
 ## Requirements
 
-### Host
-
-#### Windows 
-
-Head to [Releases](https://github.com/ruxnlabs/guesthouse/releases) and obtain the latest windows installer. You'll also need to enable Virtual Machine Platform in the optional features in Windows, which the guesthouse installer will do on setup. See [Windows Host](windows-host.md)
-
-#### Linux
+### Linux host
 
 On Linux hosts, NVIDIA requires `/dev/nvidiactl` and `nvidia-smi` on `PATH`; AMD requires access to `/dev/udmabuf` (usually via membership in `kvm`).
 
 Required host tools: `qemu-img`, `swtpm`, `genisoimage`, and `7z`.
 
-Continue with [the steps](#the-steps) below.
+Continue with [the steps](#the-steps) below for what `install.sh` does on Linux.
 
 ### GPU
 
@@ -23,14 +47,14 @@ GPU-accelerated guests require a compatible GPU and guest driver. See [Card Supp
 | Vendor | Minimum | Windows Guest Driver | Linux Guest Driver |
 |---|---|---|---|
 | NVIDIA | Turing or newer | 617.42 | `nvfwd` |
-| AMD | RDNA1 or newer | 26.10.2 (32.0.21045.20006) | `virtio-gpu` |
-| Intel | Lunar Lake or newer | 32.0.101.9175 | N/A |
+| AMD | RDNA1 or newer | 32.0.32015.12012 (26.10.2 / 32.0.21045.20006 also accepted) | `virtio-gpu` |
+| Intel (Experimental) | Lunar Lake or newer | 32.0.101.9175 | N/A |
 
 Select the downloaded Windows driver package during VM creation (or pass `--amd-driver` / `--intel-driver` in the [CLI](headless.md)). VMs without a GPU run in software on the CPU.
 
 ## The steps
 
-`install.sh` and `uninstall.sh` are at the top of this repo. They're plain `sh`, and they're meant to be read before you run them. Nothing runs until the last line, so a download that gets cut off does nothing. To read it first, download it, read it, and run it with `sh install.sh --dry-run`, which checks everything, shows the plan and stops.
+These steps describe the Linux `install.sh` installer (`install.sh` and `uninstall.sh` live at the top of this repo). They're plain `sh`, and they're meant to be read before you run them. Nothing runs until the last line, so a download that gets cut off does nothing. To read it first, download it, read it, and run it with `sh install.sh --dry-run`, which checks everything, shows the plan and stops.
 
 What `install.sh` does, in order:
 

@@ -81,6 +81,12 @@ pub enum Job {
     SetAllowMcp(String, bool),
     /// Capture one overwriting guest screen preview JPEG when no live viewer is open.
     CapturePreview(String),
+    /// Move a stopped Hyper-V machine to Guesthouse's own VMM (taking a rollback snapshot first).
+    MoveToNative(String),
+    /// Revert a moved machine back to Hyper-V.
+    MoveBackToHyperV(String),
+    /// Remove the pre-move rollback snapshot and Hyper-V state so the machine stays on native.
+    KeepOnNative(String),
 }
 
 impl Job {
@@ -103,7 +109,10 @@ impl Job {
             | Job::Move(name, _)
             | Job::Duplicate(name)
             | Job::SetAllowMcp(name, _)
-            | Job::CapturePreview(name) => name,
+            | Job::CapturePreview(name)
+            | Job::MoveToNative(name)
+            | Job::MoveBackToHyperV(name)
+            | Job::KeepOnNative(name) => name,
         }
     }
 
@@ -126,6 +135,9 @@ impl Job {
             Job::Duplicate(name) => Request::Duplicate { name, copy: None, folder: None },
             Job::SetAllowMcp(name, on) => Request::SetAllowMcp { name, on },
             Job::CapturePreview(name) => Request::CapturePreview { name },
+            Job::MoveToNative(name) => Request::MoveToNative { name, ready: true },
+            Job::MoveBackToHyperV(name) => Request::MoveBackToHyperV { name },
+            Job::KeepOnNative(name) => Request::KeepOnNative { name },
         }
     }
 }

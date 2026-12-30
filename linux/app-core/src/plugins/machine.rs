@@ -176,7 +176,11 @@ pub fn enable(context: &Context, machine: &Machine, id: &str, agreed: Option<&st
     let sha256 = folder_sha256(&entry.folder)?;
     let folder = machine.folder(context);
     let mut record = MachinePlugins::read(&folder);
-    match record.asks_again(&entry.manifest, &sha256) {
+    let asks = record.asks_again(&entry.manifest, &sha256);
+    if asks.is_none() || agreed == Some(sha256.as_str()) {
+        crate::lease::end_for_choice(context, machine)?;
+    }
+    match asks {
         None => {
             if let Some(kept) = record.plugins.get_mut(id) {
                 kept.enabled = true;

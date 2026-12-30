@@ -128,7 +128,10 @@ static D3D12DDI_RAYTRACING_TIER raytracing_tier(const UMD12_ADAPTER *a)
 	DWORD n = GetEnvironmentVariableA("RUXN_RAYTRACING", value, sizeof(value));
 
 	query_kosm_caps(a, &ver, &feat);
-	return (D3D12DDI_RAYTRACING_TIER)umd12_select_raytracing_tier(value, n, ver, feat);
+	UINT tier = umd12_select_raytracing_tier(value, n, ver, feat);
+	if (tier && !umd12_inner_raytracing())
+		tier = UMD12_RT_TIER_NONE;
+	return (D3D12DDI_RAYTRACING_TIER)tier;
 }
 
 static D3D12DDI_3DPIPELINELEVEL feature_level(const UMD12_ADAPTER *a)
@@ -137,15 +140,14 @@ static D3D12DDI_3DPIPELINELEVEL feature_level(const UMD12_ADAPTER *a)
 
 	if (!level) {
 		UINT ver = 0, feat = 0;
-		char env_pl[8], env_mesh[8], env_rt[8];
+		char env_pl[8], env_mesh[8];
 		DWORD n_pl = GetEnvironmentVariableA("RUXNUMD_PIPELINE12", env_pl, sizeof(env_pl));
 		DWORD n_mesh = GetEnvironmentVariableA("RUXN_MESH_SHADER", env_mesh, sizeof(env_mesh));
-		DWORD n_rt = GetEnvironmentVariableA("RUXN_RAYTRACING", env_rt, sizeof(env_rt));
 		UINT mesh_t, rt_t, offered;
 
 		query_kosm_caps(a, &ver, &feat);
 		mesh_t = umd12_select_mesh_tier(env_mesh, n_mesh, ver, feat);
-		rt_t = umd12_select_raytracing_tier(env_rt, n_rt, ver, feat);
+		rt_t = raytracing_tier(a);
 		offered = umd12_select_pipeline_level(env_pl, n_pl, ver, feat, mesh_t, rt_t);
 		umd_logf("umd12 feature level offered %u (mesh=%u rt=%u)",
 			 (ULONG64)offered, (ULONG64)mesh_t, (ULONG64)rt_t);
@@ -333,6 +335,7 @@ static HRESULT answer_caps12(const UMD12_ADAPTER *adapter, const D3D12DDIARG_GET
 		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0032)) {
 			D3D12DDI_D3D12_OPTIONS_DATA_0032 *c = args->pData;
 
+			c->ProgrammableSamplePositionsTier = D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
 			c->WriteBufferImmediateQueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_3D |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COPY;

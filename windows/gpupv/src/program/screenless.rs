@@ -25,7 +25,7 @@ pub(super) fn answer(kind: i32, vendor: Vendor) -> Option<Vec<u8>> {
         d3d::KMTQAITYPE_DIRECTFLIP_SUPPORT => put_u32(&mut out, 0),
         d3d::KMTQAITYPE_WDDM_1_2_CAPS | d3d::KMTQAITYPE_WDDM_1_2_CAPS_RENDER => {
             let words = match vendor {
-                Vendor::Amd => [0; 3],
+                Vendor::Amd | Vendor::Intel => [0; 3],
                 // A Linux host says this too, as a real install reported it.
                 Vendor::Nvidia => [400, 200, 0x1DF],
             };
@@ -33,7 +33,7 @@ pub(super) fn answer(kind: i32, vendor: Vendor) -> Option<Vec<u8>> {
         }
         d3d::KMTQAITYPE_WDDM_1_3_CAPS | d3d::KMTQAITYPE_WDDM_1_3_CAPS_RENDER => {
             let flags = match vendor {
-                Vendor::Amd => 0,
+                Vendor::Amd | Vendor::Intel => 0,
                 // As above.
                 Vendor::Nvidia => 0x30,
             };

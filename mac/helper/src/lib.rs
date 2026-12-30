@@ -16,6 +16,8 @@ pub mod jail;
 #[cfg(target_os = "macos")]
 pub mod keep;
 #[cfg(target_os = "macos")]
+pub mod lens_log;
+#[cfg(target_os = "macos")]
 mod memory;
 /// The guest's memory, from the files QEMU sends to the words a device reads and writes.
 #[cfg(target_os = "macos")]

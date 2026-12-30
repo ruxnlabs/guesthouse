@@ -9,8 +9,8 @@
 //   wait or wake of the guest; beside the user-mode driver's "signal to
 //   signal" line (RUXNUMD_FRAME_STATS) it tells a late host from a late
 //   guest. The thread spins: it takes one of the guest's processors.
-// - how long the calls that carry a completion to the program waited for
-//   winemetal's one lock (wm_gaps_lock).
+// - how long the threads that waited for a command buffer then waited for
+//   winemetal's one lock (wm_gaps_lock). Reading a fence takes no lock.
 // - in a build with -DWM_LOCK_TIMES (no script here passes it), the
 //   functions that held the lock for 2 ms or more.
 //
@@ -21,7 +21,7 @@
 static bool gaps_on;
 static char gaps_path[MAX_PATH];
 static const unsigned lock_edges_us[8] = { 100, 250, 500, 1000, 2000, 4000, 8000, 16000 };
-static volatile LONG lock_waits[3][9];
+static volatile LONG lock_waits[9];
 
 static unsigned us_between(LARGE_INTEGER from, LARGE_INTEGER to)
 {
@@ -31,7 +31,7 @@ static unsigned us_between(LARGE_INTEGER from, LARGE_INTEGER to)
 	return (unsigned)((to.QuadPart - from.QuadPart) * 1000000 / f.QuadPart);
 }
 
-void wm_gaps_lock(unsigned kind)
+void wm_gaps_lock(void)
 {
 	LARGE_INTEGER start, now;
 	unsigned us, b = 0;
@@ -46,7 +46,7 @@ void wm_gaps_lock(unsigned kind)
 	us = us_between(start, now);
 	while (b < 8 && us >= lock_edges_us[b])
 		b++;
-	InterlockedIncrement(&lock_waits[kind][b]);
+	InterlockedIncrement(&lock_waits[b]);
 }
 
 #ifdef WM_LOCK_TIMES
@@ -97,8 +97,6 @@ static void say(HANDLE file, const char *line, int n)
 static DWORD WINAPI gaps_thread(void *arg)
 {
 	static const unsigned edges_100us[8] = { 20, 40, 60, 80, 100, 120, 160, 240 };
-	static const char *const what[3] = { "a fence's value read", "an event bound",
-					     "a command buffer waited for or asked" };
 	unsigned long counts[9] = {0}, changes = 0, commits = 0;
 	LARGE_INTEGER last = {0}, said, now;
 	uint64_t seen = 0;
@@ -139,16 +137,14 @@ static DWORD WINAPI gaps_thread(void *arg)
 					 "<2 <4 <6 <8 <10 <12 <16 <24 more: %lu %lu %lu %lu %lu %lu %lu %lu %lu\r\n",
 					 (unsigned long long)seen, changes, commits, counts[0], counts[1], counts[2],
 					 counts[3], counts[4], counts[5], counts[6], counts[7], counts[8]));
-		for (unsigned k = 0; k < 3; k++) {
-			long c[9];
+		long c[9];
 
-			for (unsigned b = 0; b < 9; b++)
-				c[b] = InterlockedExchange(&lock_waits[k][b], 0);
-			say(file, line, snprintf(line, sizeof(line),
-						 "  the lock taken for %s; ms <0.1 <0.25 <0.5 <1 <2 <4 <8 <16 more: "
-						 "%ld %ld %ld %ld %ld %ld %ld %ld %ld\r\n",
-						 what[k], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]));
-		}
+		for (unsigned b = 0; b < 9; b++)
+			c[b] = InterlockedExchange(&lock_waits[b], 0);
+		say(file, line, snprintf(line, sizeof(line),
+					 "  the lock taken for a command buffer waited for; ms <0.1 <0.25 <0.5 <1 <2 <4 "
+					 "<8 <16 more: %ld %ld %ld %ld %ld %ld %ld %ld %ld\r\n",
+					 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]));
 #ifdef WM_LOCK_TIMES
 		for (unsigned i = 0; i < 24 && holders[i].who; i++) {
 			if (holders[i].times)

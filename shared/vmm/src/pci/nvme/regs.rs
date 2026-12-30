@@ -67,6 +67,7 @@ pub(super) const NVME_MQES: u16 = 255; // 256 entries max per I/O queue (0-based
 pub(super) const NVME_MPSMIN: u32 = 0; // 4 KiB
 pub(super) const NVME_MPSMAX: u32 = 4; // 64 KiB
 pub(super) const NVME_MDTS: u8 = 8; // 2^8 * 4 KiB = 1 MiB max recommended transfer
+pub(super) const NVME_RTD3E_US: u32 = 60_000_000;
 pub(super) const NVME_SECTOR_SIZE: u64 = 512;
 
 /// Bytes in one LBA of the namespace. Images and whole host drives have 512; a disk made around some of a
@@ -125,6 +126,7 @@ pub(super) const CC_IOCQES_MASK: u32 = 0xf;
 pub(super) const CSTS_RDY: u32 = 1 << 0;
 pub(super) const CSTS_CFS: u32 = 1 << 1;
 pub(super) const CSTS_SHST_MASK: u32 = 0x3 << 2;
+pub(super) const CSTS_SHST_OCCURRING: u32 = 0x1 << 2;
 pub(super) const CSTS_SHST_COMPLETE: u32 = 0x2 << 2;
 
 // Admin Command Opcodes.
@@ -574,6 +576,13 @@ pub(super) struct CtrlState {
     pub(super) qs_created: bool,
     pub(super) outstanding_aers: Vec<u16>,
     pub(super) features: NvmeFeatures,
+    /// Monotonic counter incremented on every controller reset/enable so an in-flight `CC.SHN`
+    /// flush from an earlier controller lifecycle never mutates the new controller's `CSTS`.
+    pub(super) reset_epoch: u64,
+    /// Monotonic shutdown notification generation counter.
+    pub(super) shutdown_gen: u64,
+    /// Generation currently awaiting `CSTS.SHST = COMPLETE` (cleared on completion, `SHN = 0`, or reset).
+    pub(super) shutdown_active: Option<u64>,
 }
 
 impl CtrlState {
@@ -591,6 +600,9 @@ impl CtrlState {
             qs_created: false,
             outstanding_aers: Vec::new(),
             features: NvmeFeatures::with_vwc(vwc_present),
+            reset_epoch: 0,
+            shutdown_gen: 0,
+            shutdown_active: None,
         }
     }
 }

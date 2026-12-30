@@ -128,6 +128,8 @@ fn size(context: &Context, machine: &Machine, allowed: &[u32]) -> Size {
     let per_core = if pairs { PAIR as u32 } else { 1 };
     let (most, why) = if machine.macos() {
         (MACOS_MOST_VCPUS, "the most macOS runs")
+    } else if crate::vmm_backend::runs_native(machine) {
+        (crate::native_limits::MAX_VCPUS, "the most the native backend runs")
     } else {
         (MOST_VCPUS, "the most a VM can have")
     };
@@ -444,6 +446,14 @@ mod tests {
             Some("Capped at 254 vCPUs, the most a VM can have")
         );
         assert_eq!(topology(&huge, &mac), (64, true));
+        let native_win = Machine { vmm_backend: crate::vmm_backend::VmmBackend::Native, ..windows.clone() };
+        assert_eq!(topology(&big, &native_win), (64, true));
+        assert_eq!(guest_cores(&big, &native_win), 32);
+        assert_eq!(
+            facts(&big, &native_win).cap.as_deref(),
+            Some("Capped at 64 vCPUs, the most the native backend runs")
+        );
+        assert_eq!(topology(&huge, &native_win), (64, true));
     }
 
     #[test]

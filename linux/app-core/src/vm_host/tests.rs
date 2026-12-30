@@ -1,3 +1,4 @@
+mod broker;
 mod native;
 
 use super::*;
@@ -23,7 +24,8 @@ pub(super) const PRETEND_LIFE_SECONDS: u32 = 60;
 const NOTICE_WITHIN: Duration = Duration::from_secs(1);
 
 /// Time that moves when something sleeps, so a test doesn't sit out the wait for an agent. A real
-/// process still needs a moment, so each sleep gives it a little of the real thing.
+/// process still needs a moment, so each sleep gives it a little of the real thing: the wait for a daemon
+/// is over a second then, which its script has long enough of on a busy PC too.
 #[derive(Default)]
 struct QuickClock(AtomicU64);
 
@@ -34,7 +36,7 @@ impl Clock for QuickClock {
 
     fn sleep(&self, time: Duration) {
         self.0.fetch_add(time.as_millis() as u64, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(4));
     }
 }
 
@@ -233,6 +235,67 @@ fn a_daemon_that_stops_says_why_and_no_qemu_is_started() {
     assert!(!marker.exists());
 }
 
+/// As when the card's driver hangs while the daemon opens the card.
+#[test]
+fn a_daemon_that_is_never_ready_ends_the_start_and_goes() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let (daemon_pid, qemu_pid) = pretend_programs(&scratch, &mut context);
+    let daemon =
+        format!("#!/bin/sh\necho $$ > {}\nexec sleep {PRETEND_LIFE_SECONDS}\n", daemon_pid.display());
+    scratch.program("bin/guesthouse-daemon", &daemon);
+    let (machine, plan) = windows_plan(&context);
+    let started = thread::scope(|scope| {
+        let start = scope.spawn(|| LocalHost::new(&context).start(&plan, &machine));
+        let end = Instant::now() + NOTICE_WITHIN * 10;
+        while !start.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let in_time = start.is_finished();
+        let left = left_running(&daemon_pid);
+        end_pretend_program(&daemon_pid);
+        assert!(in_time, "the start waited on and on");
+        assert_eq!(left, None, "the daemon was left running");
+        start.join().unwrap()
+    });
+    let said = started.unwrap_err().0;
+    assert!(said.contains("not ready after 60 seconds"), "{said}");
+    assert!(!qemu_pid.exists(), "QEMU was started without its daemon");
+}
+
+/// One inside its driver ends for no signal. A program that ignores them stands in for it.
+#[test]
+fn a_daemon_that_does_not_end_is_said_and_no_stop_passes_for_a_clean_one() {
+    use crate::processes::stand_in::fake_process;
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+    let ready = scratch.path("ready");
+    let script = format!("trap '' TERM; touch {}; sleep {PRETEND_LIFE_SECONDS}", ready.display());
+    let mut stuck = Command::new("sh").args(["-c", &script]).spawn().unwrap();
+    let end = Instant::now() + NOTICE_WITHIN;
+    while !ready.exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let daemon = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+    let runtime = context.paths.runtime.display().to_string();
+    fake_process(&context, stuck.id(), &[&daemon, &runtime], &["GUESTHOUSE_SLOT=0"], "");
+
+    let host = LocalHost::new(&context);
+    let released = host.release();
+    let stopped = host.stop(&gpu_machine(), 1);
+    fs::remove_dir_all(context.processes.join(stuck.id().to_string())).unwrap();
+    let after = host.release();
+    // Its sleep goes by itself.
+    let _ = stuck.kill();
+    let _ = stuck.wait();
+    assert!(released.unwrap_err().0.contains("has not ended"));
+    assert!(stopped.unwrap_err().0.contains("has not ended"));
+    assert_eq!(after, Ok(()), "once it has gone all is well");
+}
+
 #[test]
 fn release_frees_memory_only_when_no_other_vm_has_it() {
     let scratch = Scratch::new();
@@ -252,6 +315,69 @@ fn release_frees_memory_only_when_no_other_vm_has_it() {
     fs::remove_dir_all(context.processes.join("300")).unwrap();
     host.release().unwrap();
     assert!(!memory.exists());
+}
+
+#[test]
+fn release_never_stops_the_gpu_daemon_while_a_qemu_or_native_vm_runs() {
+    use crate::processes::stand_in::fake_process;
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+
+    let mut daemon_proc = Command::new("sleep").arg(PRETEND_LIFE_SECONDS.to_string()).spawn().unwrap();
+    let mut vm_proc = Command::new("sleep").arg(PRETEND_LIFE_SECONDS.to_string()).spawn().unwrap();
+
+    let daemon_bin = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+    let runtime = context.paths.runtime.display().to_string();
+    fake_process(&context, daemon_proc.id(), &[&daemon_bin, &runtime], &["GUESTHOUSE_SLOT=0"], "");
+
+    let run_dir = context.run_folder(None);
+    let qemu_bin = context.paths.qemu.display().to_string();
+    let qmp_sock = format!("unix:{}/qmp.sock,server=on", run_dir.display());
+    fake_process(&context, vm_proc.id(), &[&qemu_bin, "-qmp", &qmp_sock], &[], "");
+
+    let host = LocalHost::new(&context);
+    assert!(host.release().is_err(), "release must report an error while QEMU is running");
+    thread::sleep(Duration::from_millis(50));
+    let alive_with_qemu = daemon_proc.try_wait().unwrap().is_none();
+
+    let vmm_sock = run_dir.join(VMM_CONTROL_SOCKET).display().to_string();
+    let run_dir_str = run_dir.display().to_string();
+    fake_process(
+        &context,
+        vm_proc.id(),
+        &["/usr/libexec/guesthouse/guesthouse-vmm", "--run-dir", &run_dir_str, "--vmm-sock", &vmm_sock],
+        &[],
+        "",
+    );
+    assert!(host.release().is_err(), "release must report an error while native VMM is running");
+    thread::sleep(Duration::from_millis(50));
+    let alive_with_native = daemon_proc.try_wait().unwrap().is_none();
+
+    fs::remove_dir_all(context.processes.join(vm_proc.id().to_string())).unwrap();
+    // The pretend `/proc` goes on showing the daemon, so this says it is still there.
+    let _ = host.release();
+    let end = Instant::now() + NOTICE_WITHIN;
+    let mut ended_when_off = false;
+    while Instant::now() < end {
+        if daemon_proc.try_wait().unwrap().is_some() {
+            ended_when_off = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = vm_proc.kill();
+    let _ = vm_proc.wait();
+    let _ = daemon_proc.kill();
+    let _ = daemon_proc.wait();
+
+    assert!(alive_with_qemu, "release stopped the GPU daemon while QEMU was running");
+    assert!(alive_with_native, "release stopped the GPU daemon while native guesthouse-vmm was running");
+    assert!(ended_when_off, "release should stop the GPU daemon once no VM runs in the slot");
 }
 
 #[test]
@@ -445,26 +571,35 @@ fn a_machine_that_cant_be_jailed_doesnt_start_unless_allowed() {
     assert_eq!((read_pid(&daemon), read_pid(&qemu)), (None, None), "nothing ran");
 }
 
+/// A pretend daemon that writes its environment to the file that comes back.
+fn daemon_that_shows_its_environment(scratch: &Scratch, pid: &Path) -> PathBuf {
+    let seen = scratch.path("daemon-environment");
+    let program = format!(
+        "#!/bin/sh\nenv > {}\necho $$ > {}\ntouch \"$1/run/vgpu.sock\" \"$1/run/global.sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        seen.display(),
+        pid.display()
+    );
+    scratch.program("bin/guesthouse-daemon", &program);
+    seen
+}
+
 #[test]
 fn a_machine_allowed_to_start_unjailed_tells_the_daemon_and_its_row() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     let (daemon, qemu) = pretend_programs(&scratch, &mut context);
-    let seen = scratch.path("daemon-environment");
-    let daemon_program = format!(
-        "#!/bin/sh\nenv > {}\necho $$ > {}\ntouch \"$1/run/vgpu.sock\" \"$1/run/global.sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
-        seen.display(),
-        daemon.display()
-    );
-    scratch.program("bin/guesthouse-daemon", &daemon_program);
+    let seen = daemon_that_shows_its_environment(&scratch, &daemon);
     context.agent = Arc::new(ScriptedAgent::answering(&["up"]));
     let (machine, plan) = windows_plan(&context);
+    let machine = Machine { name: "Büro \"PC\" 1".into(), ..machine };
     let started = LocalHost::new(&context).start(&plan, &machine);
     left_running(&qemu);
     end_pretend_program(&qemu);
     end_pretend_program(&daemon);
     assert_eq!(started, Ok(()));
-    assert!(fs::read_to_string(&seen).unwrap().contains("GUESTHOUSE_JAIL=off"));
+    let environment = fs::read_to_string(&seen).unwrap();
+    assert!(environment.contains("GUESTHOUSE_JAIL=off"));
+    assert!(environment.lines().any(|line| line == "GUESTHOUSE_VM_NAME=Büro \"PC\" 1"), "{environment}");
     let note = crate::jailing::read_note(&plan.run_folder).unwrap();
     assert!(note.starts_with("Not jailed: "), "{note}");
 }
@@ -528,7 +663,7 @@ fn a_throwaway_run_keeps_its_overlay_for_the_task_and_the_next_task_gets_a_new_o
     machine.save(&context).unwrap();
     make_token(&context, &machine).unwrap();
     crate::throwaway::set_throwaway(&context, &mut machine, true).unwrap();
-    crate::throwaway::mark_for_deletion(&machine.folder(&context)).unwrap();
+    crate::lease::write(&machine.folder(&context), &machine.id, None, true).unwrap();
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
     let seen = |count: usize| {
         let end = Instant::now() + NOTICE_WITHIN;
@@ -544,8 +679,7 @@ fn a_throwaway_run_keeps_its_overlay_for_the_task_and_the_next_task_gets_a_new_o
     };
     let task = LocalHost::new(&context);
     task.start(&plan, &machine).unwrap();
-    let mark = machine.folder(&context).join(crate::throwaway::DELETE_MARK);
-    assert_eq!(fs::read_to_string(mark).unwrap(), "started", "its VM was up");
+    assert!(crate::lease::has_run_and_goes(&context, &machine).unwrap(), "its VM was up");
     // Each pretend QEMU is left to note its overlay before it is ended: on a slow PC it could be
     // ended first, and its line would never come.
     seen(1);
@@ -655,4 +789,64 @@ fn the_pattern_for_a_tpms_socket_takes_its_path_literally() {
     use super::local::swtpm_pattern;
     let pattern = swtpm_pattern(Path::new("/run/user/1000/a.b+c(d)/tpm.sock"));
     assert_eq!(pattern, r"^[^ ]*swtpm socket .*path=/run/user/1000/a\.b\+c\(d\)/tpm\.sock");
+}
+
+#[test]
+fn wait_for_agent_appends_the_marked_machines_reason_on_empty_close_and_bad_proof() {
+    use crate::network::GUEST_AGENT_PORT;
+    use crate::testing::act_as_qemu;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    for send_bad_proof in [false, true] {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.clock = Arc::new(QuickClock::default());
+        context.agent = Arc::new(ScriptedAgent::answering(&[]));
+        let machine = gpu_machine();
+        machine.save(&context).unwrap();
+        make_token(&context, &machine).unwrap();
+        crate::agent_link::write_mark(&context, &machine).unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut byte = [0u8; 1];
+                while let Ok(1) = stream.read(&mut byte) {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                if send_bad_proof {
+                    let wrong = "0".repeat(64);
+                    let _ = stream.write_all(format!("gh-agent-2 {} {wrong}\n", "a".repeat(32)).as_bytes());
+                }
+            }
+        });
+        let _qemu_monitor = act_as_qemu(&context, &machine, None, &[(GUEST_AGENT_PORT, port)]);
+
+        let mut qemu = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut daemon = Command::new("sleep").arg("60").spawn().unwrap();
+        let error = LocalHost::new(&context).wait_for_agent(&machine, &mut qemu, &mut daemon).unwrap_err();
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+
+        assert!(error.0.starts_with("The VM did not start: the agent never answered."), "{error}");
+        let mark = crate::agent_link::mark_file(&context, &machine).display().to_string();
+        if send_bad_proof {
+            assert!(
+                error.0.contains("Something answered on the agent's port without the machine's token."),
+                "{error}"
+            );
+            assert!(!error.0.contains(&mark), "{error}");
+        } else {
+            assert!(
+                error.0.contains(&format!("Only if you did that, move {mark} away and start it again.")),
+                "{error}"
+            );
+        }
+    }
 }

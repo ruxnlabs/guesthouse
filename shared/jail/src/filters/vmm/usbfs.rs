@@ -42,16 +42,8 @@ pub(super) const USB_HELPER_IOCTLS: [u32; 15] = [
     FIOCLEX as u32,
 ];
 
-/// File and descriptor I/O for `guesthouse-bus-helper usb-helper`.
-///
-/// `openat` is strictly Landlock-confined to `/dev/bus/usb` device nodes (or zero paths when no
-/// USB bus exists). Explicitly omits host path-stat and directory-listing syscalls (`newfstatat`,
-/// `statx`, `getdents64` — closing read-only host path-existence oracles), `memfd_create`, all
-/// path-mutation calls (`unlink*`, `rename*`, `mkdir*`, `rmdir`, `symlink*`, `link*`, `creat`),
-/// and all metadata-mutation calls (`chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `utimensat`,
-/// `chown*`, `truncate*`).
+/// The app hands over the open device. The helper has no reason to open or look up a path.
 const USB_HELPER_FILE_IO: &[c_long] = &[
-    SYS_openat,
     SYS_read,
     SYS_pread64,
     SYS_readv,
@@ -79,8 +71,8 @@ const USB_HELPER_FILE_IO: &[c_long] = &[
 /// request numbers used by `UsbFsBackend` (`USBDEVFS_CONTROL`, `USBDEVFS_SUBMITURB`,
 /// `USBDEVFS_DISCARDURB`, `USBDEVFS_REAPURBNDELAY`, `USBDEVFS_RESETEP`, `USBDEVFS_SETINTERFACE`, `USBDEVFS_SETCONFIGURATION`,
 /// `USBDEVFS_CLAIMINTERFACE`, `USBDEVFS_RELEASEINTERFACE`, `USBDEVFS_IOCTL`, `USBDEVFS_RESET`,
-/// `USBDEVFS_DISCONNECT_CLAIM`, `USBDEVFS_GET_SPEED`), `FIONBIO`, and `FIOCLEX`; Landlock-confined
-/// `openat` + descriptor I/O (zero path-stat/dir-listing syscalls, zero path or metadata
+/// `USBDEVFS_DISCONNECT_CLAIM`, `USBDEVFS_GET_SPEED`), `FIONBIO`, and `FIOCLEX`;
+/// descriptor I/O (zero path-stat/dir-listing syscalls, zero path or metadata
 /// mutations, zero `memfd_create`); pre-bound Unix socket ops (`accept`/`accept4`/`getsockopt`/
 /// `setsockopt`/`recvmsg`/`sendmsg`/`recvfrom`/`sendto`/`shutdown`) with **zero** `socket`/
 /// `socketpair`/`connect`/`bind`/`listen`; W^X (`PROT_EXEC == 0`) memory ops; self-only

@@ -344,11 +344,14 @@ fn give_remoteman(
     }
 }
 
-/// What Guesthouse's own VMM gives a Windows guest at each start. It refuses a machine with a card, and shows the
-/// screen in the app itself, so the guest needs nothing for those but the screen's helper. Other devices view it
-/// through remoteman, which it has as on Hyper-V.
+/// What Guesthouse's own VMM gives a Windows guest at each start. It shows the screen in the app itself, so the guest
+/// needs only the screen's helper there, plus the host GPU driver and NVAPI wrapper when a card is assigned. Other
+/// devices view it through remoteman, which it has as on Hyper-V.
 fn refresh_windows_report(
     disk: &Path,
+    card: Option<&Card>,
+    has_gpu_this_boot: bool,
+    nvapi_wrapper: bool,
     shares: &[Share],
     hosts: Option<&str>,
     sink: &dyn Sink,
@@ -359,11 +362,16 @@ fn refresh_windows_report(
     if let Some(windows) = &windows {
         remove_leftovers(windows, sink);
         clock::tell(disk, windows, true)?;
+        if let Some(card) = card
+            && let Some(folder) = card.driver_folder.as_ref()
+        {
+            copy_into(folder, windows, nvapi_wrapper, sink)?;
+        }
         give_share(windows, shares, sink)?;
         display::give_helper(windows, sink)?;
     }
-    give_report_if_it_can(windows.as_ref(), hosts, sink)?;
-    windows.map_or(Ok(()), |windows| give_remoteman(disk, &windows, None, sink))
+    give_report_if_it_can(windows.as_ref(), has_gpu_this_boot, hosts, sink)?;
+    windows.map_or(Ok(()), |windows| give_remoteman(disk, &windows, card, sink))
 }
 
 /// Removes what a cut-off write left on the guest's disk, before the guest starts. What can't be removed keeps no
@@ -379,11 +387,12 @@ fn remove_leftovers(guest: &GuestVolume, sink: &dyn Sink) {
 /// A guest that has locked its disk with BitLocker starts with what it was given before.
 fn give_report_if_it_can(
     windows: Option<&GuestVolume>,
+    has_gpu_this_boot: bool,
     hosts: Option<&str>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
     match windows {
-        Some(windows) => give_report(windows, false, hosts),
+        Some(windows) => give_report(windows, has_gpu_this_boot, hosts),
         None => {
             sink.problem(
                 "Windows can't be read on the machine's disk, as when BitLocker has locked it. The machine starts \
@@ -807,10 +816,10 @@ mod tests {
 
         // On Guesthouse's own VMM. One that can't be read keeps no machine from starting there.
         let sink = Kept::default();
-        give_report_if_it_can(Some(&guest), Some("shared\n"), &sink).unwrap();
+        give_report_if_it_can(Some(&guest), false, Some("shared\n"), &sink).unwrap();
         assert_eq!(read(crate::guest::HOSTS_PATH).unwrap(), "shared\n");
         assert!(sink.0.lock().unwrap().is_empty());
-        give_report_if_it_can(None, Some("shared\n"), &sink).unwrap();
+        give_report_if_it_can(None, false, Some("shared\n"), &sink).unwrap();
         assert!(matches!(&sink.0.lock().unwrap()[..], [Event::Problem(why)] if why.contains("BitLocker")));
         drop(guest);
         let _ = std::fs::remove_dir_all(disk.parent().unwrap());

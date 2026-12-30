@@ -23,7 +23,7 @@ fn move_with(
     is_ready: bool,
     make_tpm: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<u64, String> {
-    let new = New { variables: b"no entries".to_vec(), make_tpm };
+    let new = New { variables: b"no entries".to_vec(), make_tpm, prepare_disk: None };
     move_over(disk, has_bitlocker, is_ready, new, 1, &Fake::default())
 }
 

@@ -18,9 +18,28 @@ fn all() -> Vec<Word> {
         Word::Ready("a card".into()),
         Word::NoCard(String::new()),
         Word::Copied { number: 9, made },
+        Word::PresentCopy { number: 10, surface: 4, size: (1920, 1080), pitch: None, slot: 2, within: 1800 },
+        Word::PresentRing { generation: 1, width: 1920, height: 1080, format: 87, handles: [11, 12, 13] },
+        Word::Presented {
+            number: 10,
+            generation: 1,
+            slot: 2,
+            width: 1920,
+            height: 1080,
+            format: 87,
+            by_card: 250,
+        },
+        Word::ScreenCopy(copy),
+        Word::Primary { number: 11, size: (1920, 1080) },
+        Word::PrimaryData { number: 11, allocation: vec![1; 16], resource: vec![2; 8], runtime: vec![3; 12] },
     ];
     let at = Some(Place { bus: 3, device: 0, function: 1 });
-    let screens = [Screen::Card(Vendor::Amd, at), Screen::Card(Vendor::Nvidia, None), Screen::Warp];
+    let screens = [
+        Screen::Card(Vendor::Amd, at),
+        Screen::Card(Vendor::Nvidia, None),
+        Screen::Card(Vendor::Intel, at),
+        Screen::Warp,
+    ];
     all.extend(screens.map(Word::Start));
     let not = |kind| Word::NotCopied { number: 5, kind, why: "it can't".into() };
     all.extend([NotMade::Refused, NotMade::NotYet, NotMade::Failed].map(not));
@@ -57,7 +76,7 @@ fn a_word_that_is_cut_or_changed_is_an_error_and_no_panic() {
             }
         }
     }
-    assert!(Word::read(&mut &(LONGEST as u32 + 1).to_le_bytes()[..]).is_err());
+    assert!(Word::read(&mut &(MOST_WORD as u32 + 1).to_le_bytes()[..]).is_err());
     assert!(Word::read(&mut &[1, 0][..]).is_err());
 }
 

@@ -262,17 +262,59 @@ fn send_modes(modes: &[(u32, u32, u32)]) -> Result<(), String> {
     Ok(())
 }
 
+/// The GDI name (`\\.\DISPLAY1`) of the desktop's primary display, used when Guesthouse's virtual
+/// display driver is absent (such as on native VMM with Hyper-V's synthetic display).
+fn primary_display() -> Option<Vec<u16>> {
+    for index in 0.. {
+        let mut adapter = device();
+        // SAFETY: fills the struct given.
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut adapter, 0) } == 0 {
+            return None;
+        }
+        if adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0
+            && adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0
+        {
+            return Some(adapter.DeviceName.to_vec());
+        }
+    }
+    None
+}
+
+/// Picks the closest available mode to `(width, height)` from `modes`, preferring an exact match.
+fn nearest_mode(modes: &[(u32, u32, u32)], width: u32, height: u32, rate: u32) -> Option<(u32, u32, u32)> {
+    modes.iter().copied().min_by_key(|&(w, h, r)| {
+        let dist = (w as i64 - width as i64).abs() + (h as i64 - height as i64).abs();
+        let exact = u32::from(w != width || h != height);
+        let rate_diff = (r as i64 - rate as i64).abs();
+        (exact, dist, rate_diff)
+    })
+}
+
 /// Sizes the driver's monitor to `width` x `height` at `millihertz` (0 keeps the rate), adding the
-/// mode to the driver's list first if it isn't there. Says what happened, for the log.
+/// mode to the driver's list first if it isn't there. Falls back to the nearest mode on the
+/// primary display when Guesthouse's virtual display driver isn't installed.
 pub fn size(width: u32, height: u32, millihertz: u32) -> String {
-    let Some(display) = our_display() else { return "no driver display".into() };
+    let Some((display, can_add_modes)) =
+        our_display().map(|d| (d, true)).or_else(|| primary_display().map(|d| (d, false)))
+    else {
+        return "no display".into();
+    };
     let Some(now) = current(&display) else { return "no current mode".into() };
     let rate = if millihertz == 0 { now.dmDisplayFrequency } else { hertz(millihertz) };
+    let (width, height, rate) = if can_add_modes {
+        (width, height, rate)
+    } else {
+        let modes = listed(&display);
+        let Some(chosen) = nearest_mode(&modes, width, height, rate) else {
+            return "no listed modes".into();
+        };
+        chosen
+    };
     if (now.dmPelsWidth, now.dmPelsHeight, now.dmDisplayFrequency) == (width, height, rate) {
         return format!("already {width}x{height} at {rate} Hz");
     }
     let wanted = (width, height, rate);
-    if !listed(&display).contains(&wanted) {
+    if can_add_modes && !listed(&display).contains(&wanted) {
         let mut modes = listed(&display);
         modes.push(wanted);
         if let Err(error) = send_modes(&modes) {
@@ -289,7 +331,9 @@ pub fn size(width: u32, height: u32, millihertz: u32) -> String {
             }
         }
     }
-    let Some(display) = our_display() else { return "no driver display".into() };
+    let Some(display) = (if can_add_modes { our_display() } else { primary_display() }) else {
+        return "no display".into();
+    };
     let Some(mut next) = current(&display) else { return "no current mode".into() };
     next.dmPelsWidth = width;
     next.dmPelsHeight = height;
@@ -309,5 +353,19 @@ pub fn size(width: u32, height: u32, millihertz: u32) -> String {
         format!("set {width}x{height} at {rate} Hz")
     } else {
         format!("refused: {result}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest_mode;
+
+    #[test]
+    fn nearest_mode_prefers_exact_then_closest() {
+        let modes = [(800, 600, 60), (1360, 768, 60), (1680, 1050, 60), (1920, 1080, 60)];
+        assert_eq!(nearest_mode(&modes, 1360, 768, 60), Some((1360, 768, 60)));
+        assert_eq!(nearest_mode(&modes, 1366, 768, 60), Some((1360, 768, 60)));
+        assert_eq!(nearest_mode(&modes, 1920, 1080, 60), Some((1920, 1080, 60)));
+        assert_eq!(nearest_mode(&[], 1920, 1080, 60), None);
     }
 }

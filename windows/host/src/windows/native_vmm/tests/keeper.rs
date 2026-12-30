@@ -42,3 +42,32 @@ fn a_disk_that_is_set_aside_is_closed_to_the_machine() {
     let_in(&[(disk.clone(), Use::Changes)], std::slice::from_ref(&snapshot));
     assert!(is_let_at(&disk) && !is_let_at(&snapshot));
 }
+
+#[test]
+fn gpu_starter_hands_off_standin_to_jailed_vmm() {
+    let vmm_exe = std::env::var_os("GUESTHOUSE_TEST_VMM").map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/guesthouse-vmm.exe")
+    });
+    if !vmm_exe.is_file() {
+        assert!(std::env::var_os("GUESTHOUSE_TEST_ALL").is_none(), "missing {}", vmm_exe.display());
+        return;
+    }
+    let sink: Arc<dyn crate::events::Sink> = Arc::<Kept>::default();
+    let keeper = Keeper::of(new_id().unwrap());
+    let which = guesthouse_gpupv::Which {
+        kernel: guesthouse_gpupv::pipe::Kernel::StandIn,
+        vendor: guesthouse_gpupv::Vendor::Nvidia,
+        at: None,
+    };
+    let mut beside = keeper.beside(&vmm_exe, (None, None), (None, Some(which)), None, None, &sink).unwrap();
+    assert!(
+        beside.words.windows(2).any(|w| w[0] == "--gpu-starter-handles" && !w[1].is_empty()),
+        "{:?}",
+        beside.words
+    );
+    assert!(beside.handles.len() >= 2, "expected frame memory and GPU starter handles");
+    let benign = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\hostname.exe");
+    let vmm = Vmm::new().unwrap();
+    let (child, _errors) = keeper.start(&vmm, &benign, &[], std::mem::take(&mut beside.handles)).unwrap();
+    beside.meet_gpu(&child).unwrap();
+}

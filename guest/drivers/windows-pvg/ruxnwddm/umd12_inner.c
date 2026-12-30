@@ -24,14 +24,11 @@ static PFN_D3D12_SERIALIZE_VERSIONED_RS serialize_rs;
 typedef BOOL (WINAPI *HDR10_SUPPORTED)(void);
 static HDR10_SUPPORTED hdr10_supported;
 typedef _Bool (__cdecl *HAS_KOSM_FEATURE)(void);
-typedef _Bool (__cdecl *QUERY_AS_SIZES)(unsigned int shape, unsigned int count,
-					unsigned long long *result_bytes,
-					unsigned long long *scratch_bytes);
 static HAS_KOSM_FEATURE has_timestamps;
 static HAS_KOSM_FEATURE has_logic_op;
-static HAS_KOSM_FEATURE has_ray_query;
 static HAS_KOSM_FEATURE has_mesh_range;
-static QUERY_AS_SIZES query_as_sizes;
+static HAS_KOSM_FEATURE has_raytracing;
+static HAS_KOSM_FEATURE gpu_lost;
 static SURFACE_NEXT surface_next;
 static SURFACE_IMPORT_NEXT surface_import_next;
 static SURFACE_TOKEN surface_token;
@@ -103,9 +100,9 @@ static BOOL CALLBACK load12(PINIT_ONCE once, PVOID param, PVOID *context)
 	hdr10_supported = (HDR10_SUPPORTED)(void *)GetProcAddress(wm, "RuxnSurfaceHdr10");
 	has_logic_op = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasLogicOp");
 	has_timestamps = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasTimestamps");
-	has_ray_query = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasRayQuery");
 	has_mesh_range = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasMeshRange");
-	query_as_sizes = (QUERY_AS_SIZES)(void *)GetProcAddress(wm, "RuxnKosmQueryAsSizes");
+	has_raytracing = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasRaytracing");
+	gpu_lost = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmGpuLost");
 	surface_next = (SURFACE_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceNext");
 	surface_import_next = (SURFACE_IMPORT_NEXT)(void *)
 		GetProcAddress(wm, "RuxnSurfaceImportNext");
@@ -173,28 +170,17 @@ BOOL umd12_inner_timestamps(void)
 	return has_timestamps && has_timestamps();
 }
 
-BOOL umd12_inner_ray_query(void)
+BOOL umd12_inner_raytracing(void)
 {
-	return has_ray_query && has_ray_query();
+	// An adapter query can precede CreateDevice. Only a process that
+	// explicitly requested DXR and passed the kernel caps check gets here.
+	InitOnceExecuteOnce(&load12_once, load12, NULL, NULL);
+	return has_raytracing && has_raytracing();
 }
 
 BOOL umd12_inner_mesh_range(void)
 {
 	return has_mesh_range && has_mesh_range();
-}
-
-BOOL umd12_inner_query_as_sizes(UINT shape, UINT count, UINT64 *result_bytes, UINT64 *scratch_bytes)
-{
-	unsigned long long res = 0, scratch = 0;
-
-	InitOnceExecuteOnce(&load12_once, load12, NULL, NULL);
-	if (!query_as_sizes || !query_as_sizes(shape, count, &res, &scratch))
-		return FALSE;
-	if (result_bytes)
-		*result_bytes = res;
-	if (scratch_bytes)
-		*scratch_bytes = scratch;
-	return TRUE;
 }
 
 BOOL umd12_inner_surface_next(UINT width, UINT height)
@@ -216,11 +202,36 @@ BOOL umd12_inner_work_lost(UMD12_DEVICE *dev)
 {
 	if (!dev)
 		return FALSE;
-	if (!dev->removed && work_lost && work_lost()) {
-		dev->removed = TRUE;
+	if (!umd12_is_removed(dev) && work_lost && work_lost()) {
+		umd12_set_removed(dev);
 		umd_log("umd12 inner: device removed after lost work", 1);
 	}
-	return dev->removed;
+	return umd12_is_removed(dev);
+}
+
+// Asked while waiting for the GPU and before handing it more work, on any
+// thread. A commit that does not end is lost work for every device of the
+// process.
+BOOL umd12_inner_gpu_lost(UMD12_DEVICE *dev)
+{
+	if (!dev || !gpu_lost || !gpu_lost())
+		return FALSE;
+	umd12_set_removed(dev);
+	return TRUE;
+}
+
+// From the moment ExitProcess lets the DLLs go, with this the only thread.
+BOOL umd_process_ending(void)
+{
+	static BOOLEAN(NTAPI *known)(void);
+	BOOLEAN(NTAPI *shutting)(void) = __atomic_load_n(&known, __ATOMIC_RELAXED);
+
+	if (!shutting) {
+		shutting = (BOOLEAN(NTAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+									  "RtlDllShutdownInProgress");
+		__atomic_store_n(&known, shutting, __ATOMIC_RELAXED);
+	}
+	return shutting && shutting();
 }
 
 void umd12_lock(UMD12_DEVICE *dev)

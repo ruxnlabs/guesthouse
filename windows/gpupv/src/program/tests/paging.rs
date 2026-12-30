@@ -79,7 +79,7 @@ fn work_waits_for_what_is_still_pending() {
         let allocation = guest.allocation(device, SIZE);
         let context = guest.context(device);
         let (engine, work) = match vendor {
-            Vendor::Amd => (context, submit(context, &empty_work())),
+            Vendor::Amd | Vendor::Intel => (context, submit(context, &empty_work())),
             Vendor::Nvidia => {
                 let its = guest.allocation(device, PAGE);
                 let its = queue(&mut guest, context, its).handle;

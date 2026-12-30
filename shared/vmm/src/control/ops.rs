@@ -19,10 +19,13 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
     dispatch_rpc_with_fd(req, None, target)
 }
 
+/// Only keep a descriptor in the worker queue if the operation will take it.
+pub(super) fn takes_fd(req: &Value) -> bool {
+    req["use_fd"] == true
+        && (req["op"] == "disc_change" || (cfg!(target_os = "linux") && req["op"] == "usb_attach"))
+}
+
 /// Dispatch one parsed JSON-RPC object with an optional accompanying `SCM_RIGHTS` descriptor.
-///
-/// Any unexpected FD attached to an RPC other than `disc_change` with `use_fd: true` is closed
-/// immediately before executing the command.
 pub fn dispatch_rpc_with_fd(
     req: &Value,
     attached_fd: Option<OwnedObject>,
@@ -35,7 +38,8 @@ pub fn dispatch_rpc_with_fd(
     if let Some(why) = target.refuses(req) {
         return (json!({"ok": false, "error": why}), false);
     }
-    if op == "disc_change" && req["use_fd"].as_bool() == Some(true) {
+    let attached_fd = attached_fd.filter(|_| takes_fd(req));
+    if op == "disc_change" && takes_fd(req) {
         let force = req["force"].as_bool().unwrap_or(false);
         return match attached_fd {
             Some(fd) => ok_or_err(target.change_disc_fd(fd, force).map_err(|e| e.to_string())),
@@ -45,8 +49,6 @@ pub fn dispatch_rpc_with_fd(
             ),
         };
     }
-    // Close any unexpected FD immediately on all non-FD-passing RPCs.
-    drop(attached_fd);
 
     match op {
         "status" => {
@@ -69,6 +71,9 @@ pub fn dispatch_rpc_with_fd(
             reply["sandbox"] = json!(sandbox_state);
             if !sandbox_reasons.is_empty() {
                 reply["sandbox_reasons"] = json!(sandbox_reasons);
+            }
+            if let Some(err) = target.gpupv_error() {
+                reply["gpupv_error"] = json!(err);
             }
             if let Some(power) = target.power_state() {
                 reply["power_state"] = json!(power);
@@ -156,6 +161,12 @@ pub fn dispatch_rpc_with_fd(
             ) else {
                 return (json!({"ok": false, "error": "invalid 'vendor_id' or 'product_id'"}), false);
             };
+            #[cfg(target_os = "linux")]
+            match attached_fd {
+                Some(device) => ok_or_err(target.usb_attach(device_id, vid, pid, device)),
+                None => ok_or_err(Err("usb_attach requires the open USB device via SCM_RIGHTS".into())),
+            }
+            #[cfg(not(target_os = "linux"))]
             ok_or_err(target.usb_attach(device_id, vid, pid))
         }
         "usb_detach" => match req["device_id"].as_str() {
@@ -388,6 +399,44 @@ mod tests {
             assert!(!quit);
             assert_eq!(bad_rep["ok"], false, "expected rejection for {bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gamepad_stays_when_only_an_earlier_connection_of_it_ends() {
+        use std::io::{BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("vmm.sock");
+        let target = Arc::new(MockTarget::new(None));
+        let vm = Arc::clone(&target) as Arc<dyn VmControlTarget>;
+        let mut server = crate::control::ControlServer::start(sock.clone(), vm).unwrap();
+        let ask = |client: &UnixStream, request: Value| {
+            writeln!(&mut &*client, "{request}").unwrap();
+            let reply = guesthouse_basics::capped_line::read_capped_line(&mut BufReader::new(client), 4096);
+            assert!(reply.unwrap().unwrap().contains("\"ok\":true"));
+        };
+        let connect = || {
+            let client = UnixStream::connect(&sock).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client
+        };
+        let (first, second) = (connect(), connect());
+        for client in [&first, &second] {
+            ask(client, json!({"op": "gamepad", "pad": 0, "connected": true}));
+        }
+        drop(first);
+        // The server takes the end of one connection before a later request of another.
+        std::thread::sleep(Duration::from_millis(100));
+        ask(&second, json!({"op": "status"}));
+        assert_eq!(target.gamepads.lock().unwrap().len(), 2, "still plugged in");
+        drop(second);
+        server.shutdown();
+        let states = target.gamepads.lock().unwrap();
+        assert_eq!(states.iter().map(|s| s.connected).collect::<Vec<_>>(), [true, true, false]);
     }
 
     #[cfg(unix)]

@@ -48,6 +48,7 @@ impl Agent {
                     bus_helpers::stop_leftovers(&run_dir);
                     webdav::stop_leftover(&run_dir);
                     crate::rest::remove_note(&run_dir);
+                    crate::usb::kept::clear(&run_dir);
                 }
                 continue;
             };
@@ -60,9 +61,17 @@ impl Agent {
             if status.is_some() {
                 found.observe_pid(&run_dir, &pid);
             }
+            let pause_stamp = (status == Some(Status::Paused))
+                .then(|| self.read_pause_stamp_if_enabled(&id, &run_dir))
+                .flatten();
+            let Some(lens_binding) = self.bind_adopted_lens_for_pid(&id, &run_dir, &pid) else {
+                continue;
+            };
             let adopted = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
+                super::lens::reset_lens(slot, true);
+                super::lens::set_adopted_file_binding(slot, lens_binding);
                 slot.run += 1;
                 slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
                 slot.pid = Some(pid.clone());
@@ -72,6 +81,9 @@ impl Agent {
                 // none names one when the guest restarts: it goes on with the one the machine has.
                 let host = super::guard::started_program(&run_dir);
                 slot.started.pvg_host = crate::tools::requested(self.shared.config.signed, host);
+                if status == Some(Status::Paused) {
+                    super::lens::mark_adopted_paused(slot, pause_stamp);
+                }
                 AdoptedRun { run: slot.run, ticket: slot.ticket }
             };
             self.finish_adopted(&id, adopted, &pid, &run_dir, status.as_ref(), helpers);
@@ -118,18 +130,29 @@ impl Agent {
             if status.is_some() {
                 found.observe_pid(&run_dir, &pid);
             }
+            let pause_stamp = (status == Some(Status::Paused))
+                .then(|| self.read_pause_stamp_if_enabled(&id, &run_dir))
+                .flatten();
+            let Some(lens_binding) = self.bind_adopted_lens_for_pid(&id, &run_dir, &pid) else {
+                continue;
+            };
             let adopted = {
                 let mut slots = lock(&self.shared.slots);
                 if slots.get(&id).is_some_and(|slot| slot.status().is_alive() || slot.install.is_running()) {
                     None
                 } else {
                     let slot = slots.entry(id.clone()).or_default();
+                    super::lens::reset_lens(slot, true);
+                    super::lens::set_adopted_file_binding(slot, lens_binding);
                     slot.run += 1;
                     slot.pid = Some(pid.clone());
                     slot.adopted = Some(found);
                     slot.for_apps = crate::rest::read_note(&run_dir, &id);
                     let host = super::guard::started_program(&run_dir);
                     slot.started.pvg_host = crate::tools::requested(self.shared.config.signed, host);
+                    if status == Some(Status::Paused) {
+                        super::lens::mark_adopted_paused(slot, pause_stamp);
+                    }
                     let new_status = status.clone().unwrap_or(Status::Unresponsive);
                     self.set(&id, slot, new_status);
                     Some(AdoptedRun { run: slot.run, ticket: slot.ticket })
@@ -139,6 +162,21 @@ impl Agent {
             eprintln!("guesthouse-agent: {id}: adopted externally started machine, pid {}", pid.pid);
             self.finish_adopted(&id, adopted, &pid, &run_dir, status.as_ref(), helpers);
         }
+    }
+
+    /// Binds an adopted run's Lens log inode when enabled, then revalidates the exact VMM `Pid`
+    /// (including start time) so a replacement run started in between discards the stale adoption.
+    fn bind_adopted_lens_for_pid(
+        &self,
+        id: &str,
+        run_dir: &Path,
+        expected_pid: &Pid,
+    ) -> Option<super::lens::FileBinding> {
+        if !self.lens_enabled_for(id) {
+            return Some(super::lens::FileBinding::Unbound);
+        }
+        let binding = super::lens::bind_adopted_file_id(id, run_dir);
+        (crate::vmm::live_pid(run_dir).as_ref() == Some(expected_pid)).then_some(binding)
     }
 
     fn finish_adopted(
@@ -299,5 +337,33 @@ mod tests {
 
         agent.adopt_external();
         assert!(!lock(&agent.shared.slots).contains_key("other-vm"));
+    }
+
+    #[test]
+    fn bind_adopted_lens_discards_stale_adoption_when_vmm_pid_changes() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let agent = Agent::new(config(machines.clone()));
+        agent.set_lens_enabled_for_test("ext-pid", true);
+
+        let run = crate::store::run_folder(&machines, "ext-pid");
+        fs::create_dir_all(&run).unwrap();
+        let me = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&run.join(PID_FILE), &me).unwrap();
+
+        // Matching live PID binds the run's inode cleanly.
+        assert!(matches!(
+            agent.bind_adopted_lens_for_pid("ext-pid", &run, &me),
+            Some(super::super::lens::FileBinding::Bound(_))
+        ));
+
+        // If a replacement VMM wrote a different PID (or start time), stale adoption is discarded.
+        let mut other = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let replacement = process::identify(other.id() as i32).unwrap();
+        process::write_file(&run.join(PID_FILE), &replacement).unwrap();
+        let result = agent.bind_adopted_lens_for_pid("ext-pid", &run, &me);
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(result.is_none(), "expected stale adoption to be discarded, got {result:?}");
     }
 }

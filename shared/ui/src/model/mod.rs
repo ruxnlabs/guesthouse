@@ -17,7 +17,7 @@ mod tests;
 
 pub use actions::UiAction;
 pub(crate) use hardware::about_native;
-pub use hardware::{HardwareDraftVm, PlatformVm};
+pub use hardware::{HardwareDraftVm, NativeMoveVm, PlatformVm};
 pub use host::HostText;
 pub use icon::{GuestKind, MachineGlyph, MachineIcon, MachineTint, glyph_svg};
 pub use library::{

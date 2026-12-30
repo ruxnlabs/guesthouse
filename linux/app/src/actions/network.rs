@@ -17,6 +17,7 @@ use guesthouse_app_core::card_share::look::{self as share, CardShare, Looks, Run
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::library::unused_mac;
 use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::machine_save::change_saved;
 use guesthouse_app_core::network::{Mode, Protocol};
 use guesthouse_app_core::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_mac, set_network, set_only_through,
@@ -99,8 +100,8 @@ fn current(app: &App) -> Option<Machine> {
     app.current().map(|entry| entry.machine.clone())
 }
 
-/// Changes a machine with one of app-core's settings functions, which check what they're given and
-/// save the file, on a job's thread; the window shows the file as saved.
+/// Changes a machine with one of app-core's settings functions, which check what they're given, on its file
+/// as it is then and on a job's thread; the window shows the file as saved.
 fn save(
     app: &mut App,
     id: &str,
@@ -108,10 +109,9 @@ fn save(
     change: impl FnOnce(&Context, &mut Machine) -> Result<()> + Send + 'static,
 ) {
     app.writes += 1;
-    let id = id.to_owned();
+    let (id, which) = (id.to_owned(), app.which(id));
     app.jobs.spawn(format!("{what} {id}"), move |context| {
-        let saved =
-            load(context, &id).and_then(|mut machine| change(context, &mut machine).map(|()| machine));
+        let saved = change_saved(context, &which, |machine| change(context, machine));
         Message::Saved(id, saved.map(Box::new).map_err(|failure| failure.0))
     });
 }
@@ -133,12 +133,15 @@ pub fn act(app: &mut App, action: NetworkAction) {
         }
         NetworkAction::ChooseMode(n) => {
             let Some(mode) = Mode::ALL.get(n).copied() else { return };
-            save(app, &id, "network", move |context, machine| set_network(context, machine, mode));
+            save(app, &id, "network", move |context, machine| {
+                set_network(context, machine, mode);
+                Ok(())
+            });
         }
         NetworkAction::ChooseThrough(n) => {
             let names = facts::through_names(app.areas.network.facts.get(&id), &machine.only_through);
             let name = n.checked_sub(1).and_then(|at| names.get(at)).cloned().unwrap_or_default();
-            save(app, &id, "only through", move |context, machine| set_only_through(context, machine, &name));
+            save(app, &id, "only through", move |_, machine| set_only_through(machine, &name));
         }
         NetworkAction::Apply(field) => apply(app, &id, field),
         NetworkAction::BridgeHelp => app.areas.network.bridge_help_open ^= true,
@@ -149,7 +152,7 @@ pub fn act(app: &mut App, action: NetworkAction) {
             take_typed(app, &id, NetworkField::Mac);
             save(app, &id, "new mac", |context, machine| {
                 let mac = unused_mac(context);
-                set_mac(context, machine, &mac)
+                set_mac(machine, &mac)
             });
         }
         NetworkAction::StartAddingForward => app.areas.network.adding = Some((id, Protocol::ALL[0])),
@@ -163,7 +166,10 @@ pub fn act(app: &mut App, action: NetworkAction) {
         NetworkAction::AddForward => add(app, &id),
         NetworkAction::RemoveForward(n) => {
             let Some(item) = machine.forwards.get(n).cloned() else { return };
-            save(app, &id, "remove forward", move |context, machine| remove_forward(context, machine, &item));
+            save(app, &id, "remove forward", move |_, machine| {
+                remove_forward(machine, &item);
+                Ok(())
+            });
         }
         NetworkAction::ToggleService(n) => toggle_service(app, &machine, n),
         NetworkAction::ToggleLargeMtu => {}
@@ -199,11 +205,11 @@ pub fn act(app: &mut App, action: NetworkAction) {
 fn apply(app: &mut App, id: &str, field: NetworkField) {
     let Some(text) = take_typed(app, id, field) else { return };
     match field {
-        NetworkField::Dns => save(app, id, "dns", move |context, machine| set_dns(context, machine, &text)),
+        NetworkField::Dns => save(app, id, "dns", move |_, machine| set_dns(machine, &text)),
         NetworkField::Bridge => {
-            save(app, id, "bridge", move |context, machine| set_bridge(context, machine, &text));
+            save(app, id, "bridge", move |_, machine| set_bridge(machine, &text));
         }
-        NetworkField::Mac => save(app, id, "mac", move |context, machine| set_mac(context, machine, &text)),
+        NetworkField::Mac => save(app, id, "mac", move |_, machine| set_mac(machine, &text)),
         NetworkField::ForwardHost | NetworkField::ForwardGuest => {}
     }
 }
@@ -220,11 +226,11 @@ fn add(app: &mut App, id: &str) {
     let typed = |field| state.typed.get(&(id.to_owned(), field)).cloned().unwrap_or_default();
     let (host, guest) = (typed(NetworkField::ForwardHost), typed(NetworkField::ForwardGuest));
     app.writes += 1;
-    let id = id.to_owned();
+    let (id, which) = (id.to_owned(), app.which(id));
     app.jobs.spawn(format!("add forward {id}"), move |context| {
-        let added = load(context, &id).and_then(|mut machine| {
-            let item = read_forward(context, &machine, protocol, &host, &guest)?;
-            add_forward(context, &mut machine, item).map(|()| machine)
+        let added = change_saved(context, &which, |machine| {
+            let item = read_forward(context, machine, protocol, &host, &guest)?;
+            add_forward(context, machine, item)
         });
         Message::Network(NetworkMsg::ForwardAdded(id, added.map(Box::new).map_err(|failure| failure.0)))
     });
@@ -247,7 +253,6 @@ fn set_folder(app: &mut App, id: &str, path: String) {
             return Err(Failure(problem));
         }
         machine.share = path;
-        machine.save(context)?;
         if !machine.share.is_empty() {
             // The folder's address is shown from now on; the guest is given it at the next start.
             let _ = guesthouse_app_core::agent::share_key(context, machine);

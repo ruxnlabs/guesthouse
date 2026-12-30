@@ -16,7 +16,7 @@ use super::manager::{
 use super::mic::MicIngest;
 use super::render::{AudioShm, MappedAudioShm, MonotonicClock, PlaybackRenderState, clamp_audio_rate};
 use crate::os_fd::{validate_doorbell_fd, validate_pipe_fd};
-use crate::os_poll::Poller;
+use crate::os_poll::{AcceptListener, Poller};
 use crate::shm::{
     PipePair, UnixStreamListener, drain_doorbell_fd, is_peer_eof, set_cloexec, set_nonblock, set_nosigpipe,
     write_wake_byte,
@@ -78,7 +78,7 @@ impl AudioHelperStop {
 pub struct BoundAudioHelper {
     cfg: AudioHelperConfig,
     kq: Poller,
-    listener: UnixStreamListener,
+    listener: AcceptListener,
     mic_ingest: Option<MicIngest>,
     stop_pipe: Arc<PipePair>,
     vmm_connected: Arc<AtomicBool>,
@@ -200,7 +200,7 @@ impl AudioHelperServer {
         let listener = UnixStreamListener::bind(bind_path)?;
         set_sock_nosigpipe(listener.as_raw_fd())?;
 
-        let mic_ingest = if cfg.enable_capture {
+        let mut mic_ingest = if cfg.enable_capture {
             match cfg.mic_socket_path {
                 Some(ref mic_path) if !mic_path.as_os_str().is_empty() => {
                     Some(MicIngest::bind(mic_path.clone())?)
@@ -214,9 +214,9 @@ impl AudioHelperServer {
         let stop_pipe = Arc::new(PipePair::new()?);
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
-        kq.add_read(listener.as_raw_fd(), TAG_HELPER_LISTENER)?;
-        if let Some(ref mic) = mic_ingest {
-            kq.add_read(mic.listener_fd(), TAG_MIC_LISTENER)?;
+        let listener = AcceptListener::register(listener, &kq, TAG_HELPER_LISTENER)?;
+        if let Some(ref mut mic) = mic_ingest {
+            mic.register(&kq)?;
         }
 
         Ok(BoundAudioHelper {
@@ -327,7 +327,7 @@ impl ClientSession {
 struct HelperLoop {
     cfg: AudioHelperConfig,
     kq: Poller,
-    listener: UnixStreamListener,
+    listener: AcceptListener,
     mic_ingest: Option<MicIngest>,
     stop_pipe: Arc<PipePair>,
     vmm_connected: Arc<AtomicBool>,
@@ -363,6 +363,8 @@ impl HelperLoop {
         loop {
             let timeout =
                 self.client.as_ref().and_then(|c| c.active.as_ref()).and_then(|a| a.rt.next_timeout());
+            let timeout = self.listener.sync_timeout(&self.kq, timeout);
+            let timeout = self.mic_ingest.as_mut().map_or(timeout, |m| m.sync_timeout(&self.kq, timeout));
             let Ok(n) = self.kq.wait(&mut events, timeout) else {
                 break;
             };
@@ -480,7 +482,7 @@ impl HelperLoop {
     }
 
     fn accept_vmm_clients(&mut self) {
-        while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+        while let Some(peer_fd) = self.listener.accept(&self.kq) {
             // Drop already-closed readiness probes immediately so they never occupy `self.client`
             // ahead of a real VMM connection queued in the same accept backlog.
             if is_peer_eof(peer_fd.as_raw_fd()) {

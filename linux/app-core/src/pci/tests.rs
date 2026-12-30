@@ -334,7 +334,7 @@ fn setup_command_binds_group_grants_owner_only_and_raises_memlock() {
     let info = inspect_device(&context, "0000:31:00.3").unwrap();
     let cmd = access_command(&info);
     let uid = rustix::process::getuid().as_raw();
-    assert!(cmd.contains("sudo modprobe vfio-pci iommufd"), "{cmd}");
+    assert!(cmd.contains("sudo modprobe -a vfio-pci iommufd"), "{cmd}");
     assert!(cmd.contains("/sys/bus/pci/devices/0000:31:00.3/driver_override"), "{cmd}");
     assert!(cmd.contains("/sys/bus/pci/devices/0000:31:00.4/driver_override"), "{cmd}");
     assert!(cmd.contains(&format!("OWNER=\"{uid}\", MODE=\"0600\"")), "{cmd}");

@@ -7,9 +7,10 @@
 //! A running machine starts or ends the plugin at once.
 
 use super::args::PluginsChange;
+use super::json_out::Output;
 use super::pick::find;
 use crate::context::Context;
-use crate::failure::{Failure, Result};
+use crate::failure::Result;
 use crate::machine::Machine;
 use crate::plugins::{
     self, Enabling, OnMachine, PluginRun, disable, enable, install, listing, log_file, on_machine,
@@ -18,18 +19,18 @@ use crate::plugins::{
 use crate::processes::running_machine;
 use crate::slots;
 use guesthouse_plugins_core::{Entry, Run, Scope, SettingValue, and_list};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::Write;
 
 /// How much of a plugin's log `logs` prints.
 const LOG_LINES: usize = 40;
 
-pub(super) fn run(context: &Context, change: &PluginsChange<'_>, out: &mut dyn Write) -> Result<()> {
+pub(super) fn run(context: &Context, change: &PluginsChange<'_>, out: &mut Output<'_>) -> Result<()> {
     match *change {
-        PluginsChange::List { machine, json } => {
+        PluginsChange::List { machine } => {
             let machine = machine.map(|name| find(context, name)).transpose()?;
-            list(context, machine.as_ref(), json, out)
+            list(context, machine.as_ref(), out)
         }
         PluginsChange::Install { folder } => add(context, folder, out),
         PluginsChange::Enable { machine, plugin, yes } => {
@@ -38,19 +39,43 @@ pub(super) fn run(context: &Context, change: &PluginsChange<'_>, out: &mut dyn W
         PluginsChange::Disable { machine, plugin } => {
             let machine = find(context, machine)?;
             disable(context, &machine, plugin)?;
-            Ok(writeln!(out, "{plugin} is off for {}.", machine.name)?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "machine_id": machine.id,
+                    "machine_name": machine.name,
+                    "plugin": plugin,
+                    "enabled": false,
+                }));
+            }
+            Ok(writeln!(out.plain(), "{plugin} is off for {}.", machine.name)?)
         }
         PluginsChange::Set { machine, plugin, key, value } => {
             let machine = find(context, machine)?;
             let (value, scope) = set_setting(context, &machine, plugin, key, value)?;
+            if out.is_json() {
+                let scope_word = match scope {
+                    Scope::Machine => "machine",
+                    Scope::App => "app",
+                };
+                return out.write_json(&json!({
+                    "machine_id": machine.id,
+                    "machine_name": machine.name,
+                    "plugin": plugin,
+                    "key": key,
+                    "value": value,
+                    "scope": scope_word,
+                }));
+            }
             let whose = match scope {
                 Scope::Machine => machine.name.clone(),
                 Scope::App => "every machine".to_owned(),
             };
-            Ok(writeln!(out, "{plugin}'s {key} is {} on {whose}.", said_value(&value))?)
+            Ok(writeln!(out.plain(), "{plugin}'s {key} is {} on {whose}.", said_value(&value))?)
         }
         PluginsChange::Remove { plugin, yes } => remove(context, plugin, yes, out),
-        PluginsChange::Logs { machine, plugin } => logs(context, &find(context, machine)?, plugin, out),
+        PluginsChange::Logs { machine, plugin } => {
+            logs(context, &find(context, machine)?, plugin, &mut out.plain())
+        }
     }
 }
 
@@ -82,7 +107,7 @@ fn running(context: &Context, machine: &Machine) -> Option<(std::path::PathBuf, 
     Some((notes, state))
 }
 
-fn list(context: &Context, machine: Option<&Machine>, json: bool, out: &mut dyn Write) -> Result<()> {
+fn list(context: &Context, machine: Option<&Machine>, out: &mut Output<'_>) -> Result<()> {
     let listing = listing(context);
     let standing: Vec<Option<OnMachine>> = match machine {
         Some(machine) => on_machine(context, machine, &listing).into_iter().map(Some).collect(),
@@ -90,7 +115,7 @@ fn list(context: &Context, machine: Option<&Machine>, json: bool, out: &mut dyn 
     };
     let host = machine.and_then(|machine| running(context, machine));
     let run_of = |id: &str| host.as_ref().and_then(|(_, state)| state.plugins.get(id));
-    if json {
+    if out.is_json() {
         let items: Vec<Value> = listing
             .entries
             .iter()
@@ -123,8 +148,9 @@ fn list(context: &Context, machine: Option<&Machine>, json: bool, out: &mut dyn 
             })
             .collect();
         let all = json!({"plugins": items, "problems": listing.problems});
-        return Ok(writeln!(out, "{}", guesthouse_basics::json_text::compact(&all))?);
+        return out.write_json(&all);
     }
+    let mut plain = out.plain();
     let rows: Vec<[String; 4]> = listing
         .entries
         .iter()
@@ -142,18 +168,18 @@ fn list(context: &Context, machine: Option<&Machine>, json: bool, out: &mut dyn 
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0) + 1;
     let (ids, versions, sources) = (width(0), width(1), width(2));
     for [id, version, source, said] in &rows {
-        writeln!(out, "{id:ids$} {version:versions$} {source:sources$} {said}")?;
+        writeln!(plain, "{id:ids$} {version:versions$} {source:sources$} {said}")?;
     }
     if rows.is_empty() && listing.problems.is_empty() {
         let folder = context.paths.your_plugins();
         writeln!(
-            out,
+            plain,
             "There are no plugins yet. plugins install ZIP_OR_FOLDER adds one to {}.",
             folder.display()
         )?;
     }
     for problem in &listing.problems {
-        writeln!(out, "{}", guesthouse_basics::text::shown(problem, false))?;
+        writeln!(plain, "{}", guesthouse_basics::text::shown(problem, false))?;
     }
     Ok(())
 }
@@ -183,20 +209,31 @@ fn on_json(
     item
 }
 
-fn add(context: &Context, folder: &str, out: &mut dyn Write) -> Result<()> {
+fn add(context: &Context, folder: &str, out: &mut Output<'_>) -> Result<()> {
     let had = listing(context);
     let entry = install(context, std::path::Path::new(folder))?;
     let manifest = &entry.manifest;
     let replaced = had.find(&manifest.id).is_some_and(|before| before.source == entry.source);
-    writeln!(out, "Added {} {} as {}.", manifest.name, manifest.version, manifest.id)?;
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": manifest.id,
+            "name": manifest.name,
+            "version": manifest.version,
+            "folder": entry.folder,
+            "replaced": replaced,
+            "capabilities": manifest.capabilities,
+        }));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "Added {} {} as {}.", manifest.name, manifest.version, manifest.id)?;
     if replaced {
-        writeln!(out, "It takes the place of the copy before, so a machine that had that on asks again.")?;
+        writeln!(plain, "It takes the place of the copy before, so a machine that had that on asks again.")?;
     }
     let asks: Vec<String> = manifest.capabilities.clone();
     if !asks.is_empty() {
-        writeln!(out, "It asks for {}.", and_list(&asks))?;
+        writeln!(plain, "It asks for {}.", and_list(&asks))?;
     }
-    Ok(writeln!(out, "plugins enable MACHINE {} turns it on for a machine.", manifest.id)?)
+    Ok(writeln!(plain, "plugins enable MACHINE {} turns it on for a machine.", manifest.id)?)
 }
 
 fn turn_on(
@@ -204,20 +241,42 @@ fn turn_on(
     machine: &Machine,
     plugin: &str,
     yes: Option<&str>,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     match enable(context, machine, plugin, yes)? {
-        Enabling::Done => Ok(writeln!(out, "{plugin} is on for {}.", machine.name)?),
+        Enabling::Done => {
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "machine_id": machine.id,
+                    "machine_name": machine.name,
+                    "plugin": plugin,
+                    "enabled": true,
+                }));
+            }
+            Ok(writeln!(out.plain(), "{plugin} is on for {}.", machine.name)?)
+        }
         Enabling::Asks { why, sentences, sha256 } => {
-            let mut said = why.sentence(&plugin_name(context, plugin));
-            for sentence in sentences {
+            let name = plugin_name(context, plugin);
+            let reason = why.sentence(&name);
+            let mut said = reason.clone();
+            for sentence in &sentences {
                 said.push('\n');
-                said.push_str(&sentence);
+                said.push_str(sentence);
             }
             if yes.is_some() {
                 said.insert_str(0, "Its folder isn't the one --sha256 names any more, so it asks again.\n");
             }
-            Err(Failure(format!("{said}\nRun it again with --yes --sha256 {sha256} to turn it on.")))
+            let message = format!("{said}\nRun it again with --yes --sha256 {sha256} to turn it on.");
+            let mut fields = Map::new();
+            fields.insert("machine_id".to_owned(), json!(machine.id));
+            fields.insert("machine_name".to_owned(), json!(machine.name));
+            fields.insert("plugin".to_owned(), json!(plugin));
+            fields.insert("plugin_name".to_owned(), json!(name));
+            fields.insert("reason".to_owned(), json!(reason));
+            fields.insert("permissions".to_owned(), json!(sentences));
+            fields.insert("sha256".to_owned(), json!(sha256));
+            fields.insert("changed_since_sha256".to_owned(), json!(yes.is_some()));
+            out.confirm(fields, message)
         }
     }
 }
@@ -226,15 +285,26 @@ fn plugin_name(context: &Context, plugin: &str) -> String {
     listing(context).find(plugin).map_or_else(|| plugin.to_owned(), |entry| entry.manifest.name.clone())
 }
 
-fn remove(context: &Context, plugin: &str, yes: bool, out: &mut dyn Write) -> Result<()> {
+fn remove(context: &Context, plugin: &str, yes: bool, out: &mut Output<'_>) -> Result<()> {
     if !yes {
         let name = plugin_name(context, plugin);
-        return Err(Failure(format!(
+        let message = format!(
             "This takes {name} off every machine and deletes your copy of it. Run it again with --yes to go on."
-        )));
+        );
+        let mut fields = Map::new();
+        fields.insert("plugin".to_owned(), json!(plugin));
+        fields.insert("plugin_name".to_owned(), json!(name));
+        return out.confirm(fields, message);
     }
     let entry = plugins::remove(context, plugin)?;
-    Ok(writeln!(out, "Removed {}.", entry.manifest.name)?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "plugin": entry.manifest.id,
+            "plugin_name": entry.manifest.name,
+            "removed": true,
+        }));
+    }
+    Ok(writeln!(out.plain(), "Removed {}.", entry.manifest.name)?)
 }
 
 fn logs(context: &Context, machine: &Machine, plugin: &str, out: &mut dyn Write) -> Result<()> {

@@ -14,7 +14,7 @@ fn memory_is_given_back_while_its_device_has_work() {
             let (allocation, fence) = (guest.allocation(device, 0x1_0000), guest.fence(device));
             let context = guest.context(device);
             let engine = match vendor {
-                Vendor::Amd => context,
+                Vendor::Amd | Vendor::Intel => context,
                 Vendor::Nvidia => {
                     let its = guest.allocation(device, 0x1000);
                     queue(&mut guest, context, its).handle

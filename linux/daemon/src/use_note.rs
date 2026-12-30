@@ -33,12 +33,12 @@ impl UseNote {
         self.behind = true;
     }
 
-    /// Tells the app what `video` says, if it's due.
-    pub fn tell(&mut self, now: Instant, video: impl FnOnce() -> VideoUse) {
-        let Some(file) = &self.file else { return };
+    /// Tells the app what `video` says, if it's due. Returns the published value when updated.
+    pub fn tell(&mut self, now: Instant, video: impl FnOnce() -> VideoUse) -> Option<VideoUse> {
+        let file = self.file.as_ref()?;
         let due = self.told_at.is_none_or(|told| now.saturating_duration_since(told) >= INTERVAL);
         if !self.behind || !due {
-            return;
+            return None;
         }
         let video = video();
         file.publish(&GuestUse {
@@ -49,6 +49,7 @@ impl UseNote {
         });
         self.told_at = Some(now);
         self.behind = false;
+        Some(video)
     }
 
     /// How long the loop may sleep before a telling falls due, if one is waiting.

@@ -6,9 +6,8 @@
 //! What keeps the VMM from the rest of this PC is [`keeper`]'s. The command line, the files that it's let at,
 //! and what is refused before anything starts, are `crate::native_vmm`'s.
 
-use super::boot::{INSTALL_SILENCE, NEVER_SPOKE, end_earlier, keep_set_up, says_set_up};
+use super::boot::{INSTALL_SILENCE, end_earlier, keep_set_up, says_set_up};
 use super::linux::refresh_disk;
-use super::silence::Silence;
 use super::{print_guest_report, refresh_windows_report};
 use crate::events::{Event, Sink, State};
 use crate::firmware_state::{Held, held, held_beside_a_drive};
@@ -20,7 +19,6 @@ use crate::native_vmm::{
     Called, Firmware, GuestNetwork, HeldShares, Launch, Needs, Pipes, Start, Tpm, called, has_a_tpm,
     is_setting_up, needs,
 };
-use crate::printable::{LINE_LIMIT, printable};
 use crate::record::{Record, files_disk};
 use crate::screen::fingerprint_in;
 use crate::settings::{BootSettings, Share};
@@ -34,7 +32,9 @@ use camera::Films;
 use console::{Following, empty, lets_ask, read_guest};
 use guesthouse_bus_host::net::can_listen;
 use guesthouse_control::Forward;
+#[cfg(test)]
 use guesthouse_hcs::control::VmmControl;
+use guesthouse_hcs::gpu::Card;
 #[cfg(test)]
 use guesthouse_hcs::job::Job;
 use guesthouse_hcs::native_control::NativeControl;
@@ -54,19 +54,24 @@ use sound::{HeardBy, Plays, Sound, ThisPc};
 pub(super) use state::copy_tpm;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, PipeReader, Read};
+use std::io::PipeReader;
+#[cfg(test)]
+use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+#[cfg(test)]
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 pub use stopping::LAST_WRITES;
-use stopping::{LATE_AFTER, SaidUnless, Stopping, Unless, stop_at_once};
+#[cfg(test)]
+use stopping::{LATE_AFTER, Stopping, stop_at_once};
+use watch::{Waits, each_line, watch, words};
 use whole::is_whole;
 
 mod available;
@@ -74,6 +79,7 @@ mod bridge;
 mod calls;
 mod camera;
 mod console;
+mod gpu;
 mod keeper;
 pub mod move_over;
 mod partitions;
@@ -84,8 +90,10 @@ mod shares;
 mod sound;
 mod state;
 mod stopping;
+mod stornvme;
 #[cfg(test)]
 mod tests;
+mod watch;
 mod whole;
 
 /// The VMM, beside this program.
@@ -119,6 +127,8 @@ const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
 const PLAIN_DESKTOP: &str = "Its desktop has no graphics card on Guesthouse's own VMM, so the processor draws it, on a \
                              plain screen of 800 by 600.";
+const GPU_DESKTOP: &str =
+    "Its desktop runs on the plain display while its graphics card is available over /dev/dxg.";
 
 /// What machines are run with.
 #[derive(Debug, Clone)]
@@ -305,6 +315,10 @@ struct Vmm {
     hurries: AtomicBool,
     /// Whether this is the run in which Windows sets itself up, until the guest says that it's done.
     sets_windows_up: AtomicBool,
+    /// Whether this Windows guest has a GPU waiting for the next boot once setup finishes.
+    for_card: AtomicBool,
+    /// Asks `watch` to shut the guest down cleanly so `boot` restarts it with the GPU.
+    for_card_stop: AtomicBool,
     /// Whether the VMM presses the guest's power button at first and has Hyper-V's shutdown service to ask it by
     /// force, as for Linux.
     button_first: AtomicBool,
@@ -325,6 +339,8 @@ impl Vmm {
             ended: AtomicBool::new(false),
             hurries: AtomicBool::new(false),
             sets_windows_up: AtomicBool::new(false),
+            for_card: AtomicBool::new(false),
+            for_card_stop: AtomicBool::new(false),
             button_first: AtomicBool::new(false),
             reach: Mutex::default(),
             hold: Hold::default(),
@@ -385,45 +401,71 @@ pub fn boot(
     running: &Running,
 ) -> Result<(), String> {
     sink.state(State::Starting);
-    let ran = ready(settings, held, running).and_then(|mut ready| {
-        // One left on Hyper-V would still have the disk open.
-        end_earlier(&settings.name, sink.as_ref());
-        if let Some(choice) = &settings.drive {
-            // Locked until the machine has ended, also while its guest restarts.
-            ready.partitions = Some(Partitions::lock(choice, sink.as_ref())?);
-        } else if running.parts.is_none() {
-            // Those of a test are files that Windows takes for no disk.
-            let shares = ready.shares.as_ref().map(Shares::list).unwrap_or_default();
-            refresh(settings, &shares, sink.as_ref())?;
+    let ran = loop {
+        match boot_once(settings, held, &sink, &stop, &ctl, running) {
+            Ok(true) => continue,
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
         }
-        for event in &ready.told {
-            sink.event(event.clone());
-        }
-        let ran = run(&ready, &sink, &stop, &ctl, running);
-        // As on Hyper-V, once the VMM has let go of the disk.
-        if running.parts.is_none()
-            && Record::load(&settings.disk).is_ok_and(|record| record.guest == Guest::Windows)
-        {
-            print_guest_report(&settings.disk, sink.as_ref());
-        }
-        ran
-    });
+    };
     ctl.end();
     sink.state(State::Off);
     ran
 }
 
+fn boot_once(
+    settings: &BootSettings,
+    held: &HeldShares,
+    sink: &Arc<dyn Sink>,
+    stop: &Arc<AtomicBool>,
+    ctl: &GuestCtl,
+    running: &Running,
+) -> Result<bool, String> {
+    let mut ready = ready(settings, held, running)?;
+    // One left on Hyper-V would still have the disk open.
+    end_earlier(&settings.name, sink.as_ref());
+    if let Some(choice) = &settings.drive {
+        // Locked until the machine has ended, also while its guest restarts.
+        ready.partitions = Some(Partitions::lock(choice, sink.as_ref())?);
+    } else if running.parts.is_none() {
+        // Those of a test are files that Windows takes for no disk.
+        let shares = ready.shares.as_ref().map(Shares::list).unwrap_or_default();
+        refresh(settings, &ready, &shares, sink.as_ref())?;
+    }
+    for event in &ready.told {
+        sink.event(event.clone());
+    }
+    let restart_for_card = run(&ready, sink, stop, ctl, running)?;
+    // As on Hyper-V, once the VMM has let go of the disk.
+    if running.parts.is_none()
+        && Record::load(&settings.disk).is_ok_and(|record| record.guest == Guest::Windows)
+    {
+        print_guest_report(&settings.disk, sink.as_ref());
+    }
+    Ok(restart_for_card)
+}
+
 /// What the host gives a guest at each start, as on Hyper-V: who may sign in with a password or reach its Remote
-/// Desktop, which folders are shared with it, and to Windows its report too. Linux has it on its files disk, which also
-/// loses the account's password once the guest is set up, and Windows on its own.
-fn refresh(settings: &BootSettings, shares: &[Share], sink: &dyn Sink) -> Result<(), String> {
+/// Desktop, which folders are shared with it, its card's driver, and to Windows its report too. Linux has it on its
+/// files disk, which also loses the account's password once the guest is set up, and Windows on its own.
+fn refresh(settings: &BootSettings, ready: &Ready, shares: &[Share], sink: &dyn Sink) -> Result<(), String> {
     let record = Record::load(&settings.disk)?;
     let bridged = settings.bridge.is_some();
     let hosts = settings.host_addresses.as_ref().map(|addresses| hosts_file(bridged, addresses));
     let hosts = hosts.as_deref();
+    let card = ready.card.as_ref();
+    let has_gpu_this_boot = ready.gpu_card.is_some();
     match record.guest {
-        Guest::Windows => refresh_windows_report(&settings.disk, shares, hosts, sink),
-        Guest::Linux => refresh_disk(&files_disk(&settings.disk), None, shares, &record, hosts, sink),
+        Guest::Windows => refresh_windows_report(
+            &settings.disk,
+            card,
+            has_gpu_this_boot,
+            settings.nvapi_wrapper,
+            shares,
+            hosts,
+            sink,
+        ),
+        Guest::Linux => refresh_disk(&files_disk(&settings.disk), card, shares, &record, hosts, sink),
     }
 }
 
@@ -448,6 +490,12 @@ struct Ready {
     switch: Option<Arc<dyn Switch>>,
     /// The full TPM's program and its state, if the machine has that one.
     tpm: Option<(PathBuf, PathBuf)>,
+    /// The host's card, for driver copy and encoder selection.
+    card: Option<Card>,
+    /// The GPU attached to the VMM for this boot, if any.
+    gpu_card: Option<crate::native_vmm::GpuCard>,
+    /// Whether finishing Windows setup restarts the machine to attach its card.
+    restart_for_card: bool,
     /// The folders that it shares, if there are any.
     shares: Option<Shares>,
     /// The disk of a machine that starts from a drive's partitions, once they are locked.
@@ -497,6 +545,8 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         Some(_) => held_beside_a_drive(&settings.disk)?,
         None => held(&settings.disk, &before)?,
     };
+    let gpu::Resolved { card, gpu_card, no_gpu_card } =
+        if asks_windows { gpu::resolve(&settings.gpu)? } else { gpu::Resolved::default() };
     let launch = Launch {
         start: parts.start.clone(),
         held,
@@ -509,6 +559,8 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         can_have_hyper_vs_devices: !asks_windows || whp::has_hyper_vs_devices(),
         can_bridge: parts.switch.is_some(),
         no_nesting: if asks_windows { whp::can_nest().err() } else { None },
+        gpu_card,
+        no_gpu_card,
         has_few_rights: keeper.is_a_jail(),
         console_log: settings.disk.with_extension("console.log"),
     };
@@ -530,7 +582,7 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         Event::Problem(format!("There is no SSH to it, as {why}, which SSH without a network needs."))
     });
     let settings_now = BootSettings { forwards, shares: shared, ..settings.clone() };
-    let Needs { line, files, network, tpm } = needs(&settings_now, &record, &launch)?;
+    let Needs { line, files, network, tpm, gpu_card: boot_gpu } = needs(&settings_now, &record, &launch)?;
     let network = network.map(|network| GuestNetwork { listens_at, ..network });
     parts.has_vmm()?;
     let tpm = tpm.map(|state| parts.with_tpm(state)).transpose()?;
@@ -568,16 +620,30 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (camera, of_camera) =
         camera::that_may_film(wanted, &heard_by, host::has_few_rights(), &camera::windows_folder());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
-    let desktop = record.desktop.map(|_| Event::Note(PLAIN_DESKTOP.into()));
+    let desktop = record.desktop.is_some().then(|| {
+        if boot_gpu.is_none() { Event::Note(PLAIN_DESKTOP.into()) } else { Event::Note(GPU_DESKTOP.into()) }
+    });
+    let gpu_note = match (&card, boot_gpu) {
+        (Some(card), Some(_)) => Some(Event::Note(format!("It has {} by GPU-PV.", card.name))),
+        (Some(_), None) if record.guest == Guest::Windows && !record.installed => Some(Event::Note(
+            "This boot sets Windows up, with no card. It restarts once it's set up, and has the card from \
+             then on."
+                .into(),
+        )),
+        _ => None,
+    };
     let told = sets_up
         .into_iter()
         .chain(desktop)
+        .chain(gpu_note)
         .chain(ssh.map(Event::Note))
         .chain(of_calls)
         .chain(of_forwards)
         .chain(of_shares)
         .chain(of_camera)
         .collect();
+    let restart_for_card =
+        record.guest == Guest::Windows && !record.installed && card.is_some() && !settings.until_report;
     let button_first = record.guest == Guest::Linux && launch.gives_hyper_vs_devices(settings);
     Ok(Ready {
         name: settings.name.clone(),
@@ -592,6 +658,9 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
         network,
         switch: parts.switch,
         tpm,
+        card,
+        gpu_card: boot_gpu,
+        restart_for_card,
         shares,
         partitions: None,
         console_log: launch.console_log,
@@ -651,7 +720,7 @@ fn run(
     stop: &AtomicBool,
     ctl: &GuestCtl,
     running: &Running,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let listed = running.begin(&ready.name)?;
     let (vmm, mut restarts) = (&listed.vmm, Restarts::default());
     vmm.sets_windows_up.store(matches!(ready.to_set_up, Some((_, Guest::Windows))), Ordering::SeqCst);
@@ -665,7 +734,7 @@ fn run(
     while !vmm.was_ended() && !stop.swap(false, Ordering::SeqCst) {
         let started = Instant::now();
         if !once(ready, vmm, calls.as_ref(), sink, stop, ctl)? {
-            return Ok(());
+            return Ok(vmm.for_card.load(Ordering::SeqCst));
         }
         // Linux' installer turns the machine off. If it ever restarted it, the first disk would still be the one
         // that it starts from, and it would install again. Windows is on its own disk and may restart.
@@ -685,7 +754,7 @@ fn run(
         }
     }
     sink.note("The machine stopped.");
-    Ok(())
+    Ok(false)
 }
 
 impl Ready {
@@ -732,7 +801,9 @@ fn once(
     let disk = ready.partitions.as_ref().map(|partitions| partitions.serve(sink)).transpose()?;
     let (_serving, of_disk) = disk.unzip();
     let network = (ready.network.as_ref(), ready.switch.as_deref());
-    let mut beside = ready.keeper.beside(&ready.program, network, tpm, ready.shares.as_ref(), calls, sink)?;
+    let gpu_which = ready.gpu_card.map(gpu::to_which);
+    let mut beside =
+        ready.keeper.beside(&ready.program, network, (tpm, gpu_which), ready.shares.as_ref(), calls, sink)?;
     if let Some((handles, words)) = of_disk {
         beside.handles.extend(handles);
         beside.words.extend(words);
@@ -759,6 +830,7 @@ fn once(
         let (sink, ctl, jail, vmm) = (Arc::clone(sink), ctl.clone(), ready.jail, Arc::clone(vmm));
         let console = Following { file: console, over: Arc::clone(&over) };
         let mut to_set_up = ready.to_set_up.clone();
+        let restart_for_card = ready.restart_for_card;
         let (of_windows, mut screen_kept) =
             ((ready.guest == Guest::Windows).then(|| ready.disk.clone()), false);
         thread::spawn(move || {
@@ -775,6 +847,11 @@ fn once(
                 if let Some((disk, _)) = to_set_up.take_if(|(_, guest)| says_set_up(*guest, line)) {
                     vmm.sets_windows_up.store(false, Ordering::SeqCst);
                     match keep_set_up(&disk) {
+                        Ok(()) if restart_for_card => {
+                            sink.note("The guest is set up. It restarts now, and has its card from then on.");
+                            vmm.for_card.store(true, Ordering::SeqCst);
+                            vmm.for_card_stop.store(true, Ordering::SeqCst);
+                        }
                         Ok(()) => sink.note("The guest is set up."),
                         Err(error) => sink.problem(error),
                     }
@@ -840,6 +917,10 @@ fn start(
     let line: Vec<&OsStr> = ready.line.iter().map(OsString::as_os_str).chain(of_pipes).chain(given).collect();
     let handles = std::mem::take(&mut beside.handles);
     let started = ready.keeper.start(vmm, &ready.program, &line, handles)?;
+    if let Err(error) = beside.meet_gpu(&started.0) {
+        let _ = vmm.end();
+        return Err(error);
+    }
     // Ended before it was in the job.
     if vmm.was_ended() {
         let _ = vmm.end();
@@ -854,121 +935,4 @@ fn start_in(vmm: &Vmm, program: &Path, line: &[impl AsRef<OsStr>]) -> Result<(Pr
     let started = vmm.job.start(program, line, write.into());
     let process = started.map_err(|error| format!("{} didn't start: {error}", program.display()))?;
     Ok((process, errors))
-}
-
-/// What is waited for beside the VMM's end, and for how long.
-struct Waits<'a> {
-    /// See [`Ready`] for these three.
-    patience: Duration,
-    second_press_after: Duration,
-    silence: Option<Duration>,
-    /// The guest goes on without its network if that ends first, and no port leads to it then.
-    network_is_gone: &'a dyn Fn() -> bool,
-}
-
-/// Waits for the VMM's end, and stops it when that's asked for. How it ended, and whether it was asked.
-fn watch(
-    child: &Child,
-    vmm: &Vmm,
-    control: &dyn VmmControl,
-    sink: &dyn Sink,
-    stop: &AtomicBool,
-    waits: Waits<'_>,
-) -> Result<(u32, bool), String> {
-    let Waits { patience, second_press_after, mut silence, network_is_gone } = waits;
-    let mut has_network = true;
-    let started = Instant::now();
-    // Since the last key, too, and since the end of a pause.
-    let mut silent = Silence::from(started);
-    let unless = Unless { control, ended: stop };
-    let (mut up, mut stopping) = (false, Stopping::new(second_press_after, LATE_AFTER));
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return Ok((status, stopping.wished()));
-        }
-        // Said by the VMM, if it wasn't the VMM that let go of it as it ends.
-        if has_network && network_is_gone() {
-            has_network = false;
-            sink.forwards(&[]);
-        }
-        if !up {
-            up = match control.is_running() {
-                Ok(_) => true,
-                Err(_) if started.elapsed() < patience => false,
-                Err(error) => {
-                    sink.problem(format!("The VMM doesn't answer on its control pipe: {error}"));
-                    true
-                }
-            };
-            if up {
-                vmm.hold.is_up(sink);
-            }
-        }
-        if vmm.hold.is_silent() {
-            silent = Silence::from(Instant::now());
-        }
-        // Before the VMM is asked anything here, as one that doesn't answer isn't a PC that slept.
-        let quiet_for = silent.lasts(Instant::now());
-        // The VMM knows whether the installer has said something, as what the firmware or GRUB shows comes to the serial
-        // port too. If it doesn't answer it's asked again, and nothing is stopped for that.
-        if let Some(most) = silence
-            && quiet_for >= most
-            && let (Ok(said), Ok(typed)) = (unless.system_said(), unless.last_key())
-        {
-            if said != Some(false) {
-                silence = None;
-                continue;
-            }
-            // Somebody who works in the firmware's menu gets the whole time again with each key.
-            if let Some(ago) = typed.filter(|ago| *ago < most) {
-                silent.was_broken(ago);
-            } else {
-                sink.problem(NEVER_SPOKE);
-                silence = None;
-                stopping.is_ended(Instant::now());
-                stop_at_once(child, vmm, control, Instant::now)?;
-                continue;
-            }
-        }
-        if stop.swap(false, Ordering::SeqCst) {
-            if stopping.wished() {
-                sink.note("Stopping it now.");
-                stop_at_once(child, vmm, control, Instant::now)?;
-                continue;
-            }
-            stopping.wish(up, vmm, sink);
-        }
-        if up {
-            stopping.go_on(Instant::now(), vmm, &unless, &SaidUnless { sink, ended: stop });
-        }
-        thread::sleep(POLL);
-    }
-}
-
-/// Notes each line the VMM says. The last one comes back at its end, as why it failed if it did.
-fn words(errors: PipeReader, sink: &Arc<dyn Sink>) -> Receiver<String> {
-    let (send, last) = channel();
-    let sink = Arc::clone(sink);
-    thread::spawn(move || {
-        let mut said = String::new();
-        each_line(errors, |line| {
-            sink.note(line);
-            if let Some(line) = line.strip_prefix(PREFIX) {
-                said = line.to_owned();
-            }
-        });
-        let _ = send.send(said);
-    });
-    last
-}
-
-/// Each line made printable, as some of what the VMM says is the guest's doing.
-#[allow(clippy::disallowed_methods)] // each read is taken to LINE_LIMIT, and a longer line goes on as the next
-fn each_line(source: impl Read, mut then: impl FnMut(&str)) {
-    let (mut source, mut line) = (BufReader::new(source), Vec::new());
-    while source.by_ref().take(LINE_LIMIT as u64 + 1).read_until(b'\n', &mut line).is_ok_and(|read| read > 0)
-    {
-        then(&printable(&line));
-        line.clear();
-    }
 }

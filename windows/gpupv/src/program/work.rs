@@ -303,12 +303,18 @@ impl Session {
         };
         let ring = self.rules.hardware_queue(private, &|what| self.passed_on(what)).map_err(refuse)?;
         let mut ours = private.to_vec();
-        let handle = allocation_of(objects, &ring, context.device.handle)
-            .ok_or_else(|| refuse("no allocation of its device's is where its ring is".into()))?;
-        let guests = u32_at(private, ring.named_at)?;
-        let same = if guests == handle { "the same number" } else { "another number" };
-        self.say_once(format!("the allocation of a hardware queue's ring has {same} in the guest"));
-        set_u32(&mut ours, ring.named_at, handle);
+        let restored = match ring {
+            Some(ring) => {
+                let handle = allocation_of(objects, &ring, context.device.handle)
+                    .ok_or_else(|| refuse("no allocation of its device's is where its ring is".into()))?;
+                let guests = u32_at(private, ring.named_at)?;
+                let same = if guests == handle { "the same number" } else { "another number" };
+                self.say_once(format!("the allocation of a hardware queue's ring has {same} in the guest"));
+                set_u32(&mut ours, ring.named_at, handle);
+                Some((ring.named_at, guests))
+            }
+            None => None,
+        };
         // The card's driver would read the queue's data as it makes one, and nothing would ever raise its fence.
         if self.limits.hold_work {
             self.say_once("a hardware queue was refused, as work is held back".into());
@@ -354,7 +360,9 @@ impl Session {
         ask.begin_answer(m, &mut out.bytes);
         out.bytes[CreateHardwareQueue::PRIVATE..][..queue.private_data.len()]
             .copy_from_slice(&queue.private_data);
-        set_u32(&mut out.bytes, CreateHardwareQueue::PRIVATE + ring.named_at, guests);
+        if let Some((named_at, guests)) = restored {
+            set_u32(&mut out.bytes, CreateHardwareQueue::PRIVATE + named_at, guests);
+        }
         let gpu_address = queue.fence.gpu_address;
         CreateHardwareQueue::finish_answer(queue.handle, queue.sync_object, at, gpu_address, &mut out.bytes);
         set_u32(&mut out.bytes, STATUS, Status::SUCCESS.0);

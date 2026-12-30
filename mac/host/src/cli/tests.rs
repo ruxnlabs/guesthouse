@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
+use crate::network::NetworkMode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Scratch(std::path::PathBuf);
@@ -179,6 +180,27 @@ fn virtiofs_writes_are_explicit_and_limited_to_the_selected_folder() {
 }
 
 #[test]
+fn set_network_accepts_off_as_alias_for_none() {
+    let dir = scratch();
+    let machines = dir.0.join("Support/Machines");
+    let vm = machines.join("netvm");
+    fs::create_dir_all(&vm).unwrap();
+    fs::write(
+        vm.join(store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "netvm", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_str(&machines, &["set", "netvm", "network", "off"]).unwrap();
+    assert_eq!(store::find(&machines, "netvm").unwrap().network.mode, crate::network::NetworkMode::None);
+    let err = run_str(&machines, &["set", "netvm", "network", "bogus"]).unwrap_err();
+    assert!(err.to_string().contains("nat, none, off, or bridged"), "{err}");
+}
+
+#[test]
 fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
     let dir = scratch();
     let machines = dir.0.join("Machines");
@@ -256,6 +278,62 @@ fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
     assert!(share_show.contains(&format!("Shared folder:   {}", shared.0.display())), "{share_show}");
     let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
     assert!(share_cmd.contains("guesthouse-vmm"), "{share_cmd}");
+}
+
+#[test]
+fn duplicate_flags_and_network_off() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    let folder = machines.join("vm");
+    fs::create_dir_all(&folder).unwrap();
+    for file in ["disk.img", "code.fd", "vars.fd"] {
+        fs::write(folder.join(file), b"x").unwrap();
+    }
+    let settings = serde_json::json!({
+        "name": "vm", "kind": "linux", "cores": 2, "memory_mb": 2048,
+        "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+    });
+    fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+
+    let flags: [(&str, &[&str]); 3] =
+        [("plain", &[]), ("kept", &["--throwaway"]), ("gone", &["--throwaway", "--delete-when-stopped"])];
+    for (name, flags) in flags {
+        let words = [&["duplicate", "vm", "--name", name], flags, &["--json"]].concat();
+        let said: serde_json::Value = serde_json::from_str(&run_str(&machines, &words).unwrap()).unwrap();
+        let copy = store::find(&machines, said["copy_id"].as_str().unwrap()).unwrap();
+        assert_eq!((copy.throwaway, copy.delete_when_stopped), (name != "plain", name == "gone"), "{name}");
+        assert_eq!(said["throwaway"], copy.throwaway);
+        assert_eq!(said["delete_when_stopped"], copy.delete_when_stopped);
+    }
+
+    // Duplicating a throwaway machine without --throwaway still inherits throwaway=true and reports it.
+    let inherited: serde_json::Value = serde_json::from_str(
+        &run_str(&machines, &["duplicate", "kept", "--name", "kept-copy", "--json"]).unwrap(),
+    )
+    .unwrap();
+    let inherited_copy = store::find(&machines, inherited["copy_id"].as_str().unwrap()).unwrap();
+    assert!(inherited_copy.throwaway);
+    assert!(!inherited_copy.delete_when_stopped);
+    assert_eq!(inherited["throwaway"], true);
+    assert_eq!(inherited["delete_when_stopped"], false);
+
+    let mode = || store::find(&machines, "vm").unwrap().network.mode;
+    for word in ["off", "none"] {
+        run_str(&machines, &["set", "vm", "network", "nat"]).unwrap();
+        run_str(&machines, &["forward", "vm", "add", "tcp", "48222", "22"]).unwrap();
+        // Refuses to silently discard saved NAT forwards; user must remove them explicitly first.
+        let blocked = run_str(&machines, &["set", "vm", "network", word]).unwrap_err();
+        assert!(matches!(blocked, Problem::Failed(msg) if msg.contains("Port forwarding")));
+        assert_eq!(mode(), NetworkMode::Nat);
+        assert_eq!(store::find(&machines, "vm").unwrap().network.forwards.len(), 1);
+
+        run_str(&machines, &["forward", "vm", "remove", "tcp", "48222", "22"]).unwrap();
+        run_str(&machines, &["set", "vm", "network", word]).unwrap();
+        assert_eq!(mode(), NetworkMode::None);
+    }
+    let refused = run_str(&machines, &["set", "vm", "network", "sideways"]).unwrap_err();
+    assert!(matches!(refused, Problem::Usage(said) if said == "network expects nat, none, off, or bridged."));
+    assert_eq!(mode(), NetworkMode::None);
 }
 
 #[test]
@@ -721,4 +799,148 @@ fn command_enforces_share_restrictions_and_mandatory_confinement() {
     );
     let cmd = run_str(&machines, &["command", "confined-clean"]).unwrap();
     assert!(cmd.contains("--require-sandbox \\\n  1"), "{cmd}");
+}
+
+#[test]
+fn set_network_off_alias_selects_none_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let machines = temp.path().join("Machines");
+    let vm_dir = machines.join("net-test");
+    fs::create_dir_all(&vm_dir).unwrap();
+    fs::write(vm_dir.join("disk.img"), b"").unwrap();
+    fs::write(vm_dir.join("code.fd"), b"").unwrap();
+    fs::write(vm_dir.join("vars.fd"), b"").unwrap();
+    fs::write(
+        vm_dir.join("machine.json"),
+        serde_json::json!({
+            "name": "NetTest", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "network": { "mode": "nat" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = run_str(&machines, &["set", "net-test", "network", "off"]).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(vm_dir.join("machine.json")).unwrap()).unwrap();
+    assert_eq!(saved["network"]["mode"], "none");
+}
+
+#[test]
+fn stop_and_off_on_stopped_vm_succeed_with_already_off() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    let folder = machines.join("stopped");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join(store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Stopped", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for cmd in ["stop", "off"] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(&machines, &argv(&[cmd, "stopped"]), &mut out, &mut err, false);
+        assert_eq!(code, 0, "{cmd} text failed: {}", String::from_utf8_lossy(&err));
+        assert!(String::from_utf8_lossy(&out).contains("is already off."), "{cmd}: {:?}", out);
+
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        let code = run_cli_with_io(
+            &machines,
+            &argv(&[cmd, "stopped", "--json"]),
+            &mut json_out,
+            &mut json_err,
+            false,
+        );
+        assert_eq!(code, 0, "{cmd} json failed: {}", String::from_utf8_lossy(&json_err));
+        let val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(val["id"], "stopped");
+        assert_eq!(val["name"], "Stopped");
+        assert_eq!(val["state"], "off");
+        assert_eq!(val["forced"], cmd == "off");
+        assert_eq!(val["already_off"], true);
+        assert!(val["note"].is_null());
+    }
+}
+
+#[test]
+fn list_json_remote_view_reports_live_listener_and_null_when_stopped() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    for (id, rv, port) in [("plain", false, None), ("shared", true, Some(5900))] {
+        let folder = machines.join(id);
+        fs::create_dir_all(&folder).unwrap();
+        let mut cfg = serde_json::json!({
+            "name": id, "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "allow_remote_view": rv
+        });
+        if let Some(p) = port {
+            cfg["remote_port"] = p.into();
+        }
+        fs::write(folder.join(store::MACHINE_FILE), cfg.to_string()).unwrap();
+    }
+
+    let list_json = || -> serde_json::Value {
+        let text = run_str(&machines, &["list", "--json"]).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let find_item = |v: &serde_json::Value, id: &str| {
+        v.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone()
+    };
+
+    let initial = list_json();
+    assert!(find_item(&initial, "plain")["remote_view"].is_null());
+    assert_eq!(
+        find_item(&initial, "shared")["remote_view"],
+        serde_json::json!({ "port": 5900, "address": null, "fingerprint": null })
+    );
+
+    let run_dir = store::run_folder(&machines, "shared");
+    fs::create_dir_all(&run_dir).unwrap();
+    let me = crate::process::identify(std::process::id() as i32).unwrap();
+    crate::process::write_file(&run_dir.join(crate::remote::PID_FILE), &me).unwrap();
+    let fp = "ab".repeat(32);
+    fs::write(
+        run_dir.join(crate::remote::LOG_FILE),
+        format!(
+            "rmhost: remoteman host \"shared\" listening: 0.0.0.0:5907\t{fp} (address, fingerprint), pairing off\n"
+        ),
+    )
+    .unwrap();
+
+    let live = list_json();
+    let expected_addr = guesthouse_relay::lan_address().map(|ip| ip.to_string());
+    assert_eq!(
+        find_item(&live, "shared")["remote_view"],
+        serde_json::json!({ "port": 5907, "address": expected_addr, "fingerprint": fp })
+    );
+}
+
+#[test]
+fn missing_machines_folder_non_json_exec_returns_125() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report_missing_machines_folder(&argv(&["exec", "vm", "--", "id"]), &mut out, &mut err);
+    assert_eq!(code, 125);
+    assert!(out.is_empty());
+
+    let mut json_out = Vec::new();
+    let mut json_err = Vec::new();
+    let code = report_missing_machines_folder(
+        &argv(&["exec", "--json", "vm", "--", "id"]),
+        &mut json_out,
+        &mut json_err,
+    );
+    assert_eq!(code, 125);
+    let val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(val["error"], "start_failed");
+    assert!(val["exit_code"].is_null());
+    assert!(val.get("timed_out").is_none());
 }

@@ -31,6 +31,7 @@ use crate::machine::disks::pause::flush_disks;
 #[cfg(any(test, target_arch = "aarch64"))]
 use crate::machine::disks::saves::last_saves;
 use crate::machine::input::MachineInputRouter;
+use crate::machine::run_dir::RuntimePath;
 use crate::machine::{
     BootOrder, DiskController, HypervMode, IPA_BITS_ON_KVM, MachineConfig, PciSlotPlan, net_cards,
 };
@@ -47,7 +48,6 @@ use crate::smbios::{self, SmbiosConfig};
 #[cfg(any(test, target_arch = "aarch64"))]
 use crate::storage::last_saves::LastSaves;
 use crate::storage::open_machine_disk;
-use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{
     AccelStats, BlockStats, DiscError, IoeventRegistry, IrqChip, MmioDevice, Stage2Mapper, VmControlTarget,
     VmStatus, VmmInputEvent,
@@ -63,16 +63,20 @@ use guesthouse_bus_host::{
 };
 pub use plan::{Arm64BootInfo, Arm64KvmPlatformPlan, load_arm64_linux_image, plan_arm64_kvm_platform};
 use plan::{build_arm64_kvm_dtb, read_image};
-#[cfg(target_arch = "aarch64")]
-use sockets::RuntimePath;
 pub use sockets::{ArmPlatformWorker, BoundArmSocket};
 use sockets::{InteractiveUart, SerialTx, StreamDevice};
-use std::fs::{self, DirBuilder, OpenOptions};
+#[cfg(any(test, target_arch = "aarch64"))]
+use std::fs;
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(test)]
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// The PL011's end of the console log. A vCPU writes to it with the UART's lock held, so it never waits for the disk.
@@ -119,6 +123,8 @@ pub struct Arm64KvmAssembledTopology {
     pub blk_devices: Vec<Arc<VirtioBlkDevice>>,
     /// Each SATA disk's controller.
     pub sata_disks: Vec<Arc<AhciPci>>,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    disk_errors: crate::storage::write_errors::DiskErrors,
     pub xhci: Option<Arc<XhciPci>>,
     pub ahci: Option<Arc<AhciPci>>,
     pub guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
@@ -164,13 +170,16 @@ impl Arm64KvmAssembledTopology {
 
     fn flush(&self) -> Result<(), String> {
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        let mut errors =
-            flush_disks(PAUSE_PATIENCE, self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick);
-        if let Some(vars) = &self.pflash1
-            && let Err(e) = vars.sync()
-        {
-            errors.push(format!("NVRAM: {e}"));
-        }
+        let nvram = self.pflash1.clone().map(|vars| Box::new(move || vars.sync()) as _);
+        let errors = flush_disks(
+            self.disk_errors.flush_time()?,
+            self.nvme.iter(),
+            &self.blk_devices,
+            &self.sata_disks,
+            stick,
+            nvram,
+            &|| self.disk_errors.flush_time().err(),
+        );
         self.flush_console();
         if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
     }
@@ -381,12 +390,14 @@ pub fn assemble_arm64_kvm_platform(
     let mut nvme = Vec::new();
     let mut blk_devices = Vec::new();
     let mut sata_disks = Vec::new();
+    let disk_errors = crate::storage::write_errors::DiskErrors::for_machine(cfg.pause_on_disk_full);
     for (index, (disk, &bdf)) in cfg.disks.iter().zip(&plan.disk_bdfs).enumerate() {
         let serial = disk
             .serial
             .clone()
             .unwrap_or_else(|| if index == 0 { cfg.disk_serial.clone() } else { format!("extra{index}") });
         let backend = open_machine_disk(cfg, disk, serial.clone())?;
+        let backend = disk_errors.watch(index, backend);
         match disk.effective_controller(cfg.disk_controller) {
             DiskController::Nvme => {
                 let device = Arc::new(NvmePci::new(
@@ -431,6 +442,7 @@ pub fn assemble_arm64_kvm_platform(
                     answer_disc: cfg.answer_disc.clone(),
                     usb_stick: cfg.usb_stick.clone(),
                     relative_mouse: true,
+                    pointers_wait_for_system: false,
                     gamepad: false,
                 },
                 mem.clone(),
@@ -466,7 +478,7 @@ pub fn assemble_arm64_kvm_platform(
         None
     };
     let irq_of = |bdf| irqs.for_device(bdf);
-    let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of)?;
+    let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of, &deps.ioevent)?;
     let clock = deps.clock_offset.clone();
     let link_bus = net_cards::add_bus_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
     if cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some() {
@@ -548,6 +560,7 @@ pub fn assemble_arm64_kvm_platform(
         nvme,
         blk_devices,
         sata_disks,
+        disk_errors,
         xhci,
         ahci,
         guesthouse_bus,
@@ -605,9 +618,10 @@ pub struct Machine;
 impl Machine {
     /// Run one VM through the first PSCI shutdown, reset, host quit or fatal exit.
     pub fn run(mut cfg: MachineConfig) -> Result<ExitReason, String> {
+        // Declared first so even implicit device drops share the shutdown time limit.
+        let _teardown;
         use crate::control::ControlServer;
         use crate::control::qmp_input::BoundInputSocket;
-        use crate::devices::ramfb::FrameSocketRamFbSink;
         use crate::hypervisor::kvm::aarch64::{Arm64KvmIrqChip, Arm64KvmVcpuManager};
         use crate::hypervisor::kvm::{KvmCaps, KvmVm, KvmVmConfig};
         use crate::sandbox::{self, HelperIsolation, NamespaceIsolation, SandboxStatus};
@@ -616,6 +630,7 @@ impl Machine {
         use std::sync::OnceLock;
 
         cfg.validate()?;
+        super::linux_checks::check(&cfg)?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
             has_audio_helper: cfg.audio_helper_sock.is_some(),
@@ -685,10 +700,13 @@ impl Machine {
         let mem = Arc::new(
             match ram_fd {
                 Some(fd) => GuestMemory::from_sealed_memfd_split(RAM_BASE, bytes, PCIE_ECAM_BASE, bytes, fd),
-                None => GuestMemory::new(bytes),
+                None if cfg.shares_guest_ram() || !cfg.huge_pages => GuestMemory::new(bytes),
+                None => GuestMemory::new_split_own(RAM_BASE, bytes, PCIE_ECAM_BASE, bytes),
             }
             .map_err(|e| format!("allocate ARM64 RAM: {e}"))?,
         );
+        let gathers = cfg.huge_pages && cfg.ram_fd.is_none();
+        let gatherer = gathers.then(|| crate::mem::Gatherer::prepare(&mem)).flatten();
         let stage2 = Arc::new(vm.stage2_mapper());
         stage2.map_guest_memory(&mem).map_err(|e| format!("register ARM64 RAM: {e}"))?;
 
@@ -705,10 +723,9 @@ impl Machine {
             Arm64TerminationSignals::block().map_err(|e| format!("block termination signals: {e}"))?;
         let mut paths = Vec::new();
         let ramfb_sink = if let Some(path) = &cfg.frame_sock {
-            let sink =
-                FrameSocketRamFbSink::bind(path).map_err(|e| format!("bind {}: {e}", path.display()))?;
-            let inode = fs::symlink_metadata(path).map_err(|e| format!("stat frames socket: {e}"))?.ino();
-            paths.push(RuntimePath { path: path.clone(), inode });
+            let (sink, guard) =
+                RuntimePath::bind_frames(path).map_err(|e| format!("bind {}: {e}", path.display()))?;
+            paths.push(guard);
             Some(Arc::new(sink) as Arc<dyn RamFbFrameSink>)
         } else {
             None
@@ -766,22 +783,7 @@ impl Machine {
                     .create(dir)
                     .map_err(|e| format!("create PID directory: {e}"))?;
             }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .map_err(|e| format!("open --pid-file: {e}"))?;
-            let meta = file.metadata().map_err(|e| format!("stat --pid-file: {e}"))?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err("invalid --pid-file".into());
-            }
-            file.set_len(0)
-                .and_then(|_| writeln!(file, "{}", std::process::id()))
-                .map_err(|e| format!("write --pid-file: {e}"))?;
-            paths.push(RuntimePath { path, inode: meta.ino() });
+            paths.push(RuntimePath::write_pid_file(&path)?);
         }
 
         // No userspace workers exist yet. All device, control and vCPU threads
@@ -811,19 +813,30 @@ impl Machine {
         eprintln!("{}", report.startup_log_line(rules));
 
         let last_saves = platform.last_saves()?;
+        _teardown = last_saves.through_teardown();
+        if let Some(space) = &platform.disk_errors.space {
+            let _ = last_saves.space.set(space.clone());
+        }
         coord.limit_the_end(Arc::clone(&last_saves));
         let watcher = signals.start(coord.clone()).map_err(|e| format!("start signal watcher: {e}"))?;
         platform.start_workers()?;
+        let huge_pages = gatherer.and_then(crate::mem::Prepared::start);
         let streams = sockets
             .into_iter()
             .map(BoundArmSocket::start)
             .collect::<io::Result<Vec<_>>>()
             .map_err(|e| format!("start ARM sockets: {e}"))?;
-        let publisher = platform.ramfb.as_ref().map(|fb| fb.start_publisher(30));
-        let target: Arc<dyn VmControlTarget> =
-            Arc::new(Arm64LinuxControlTarget::new(&cfg, coord, platform.clone(), usb, report));
+        let publisher = platform
+            .ramfb
+            .as_ref()
+            .map(|fb| fb.try_start_publisher(30))
+            .transpose()
+            .map_err(|e| format!("start ramfb publisher: {e}"))?;
+        let mut target = Arm64LinuxControlTarget::new(&cfg, coord, platform.clone(), usb, report);
+        target.huge_pages = huge_pages.as_ref().map(crate::mem::Gatherer::parking);
+        let target: Arc<dyn VmControlTarget> = Arc::new(target);
         let control = bound
-            .map(|server| server.start(Arc::clone(&target)))
+            .map(|server| server.with_disk_errors(platform.disk_errors.clone()).start(Arc::clone(&target)))
             .transpose()
             .map_err(|e| format!("start vmm.sock: {e}"))?;
         let input = bound_input

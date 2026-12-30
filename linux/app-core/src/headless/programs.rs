@@ -4,6 +4,7 @@
 //! A program that is neither is still started by its name or path, which is also what `launcher add`
 //! takes of it.
 
+use super::json_out::Output;
 use super::windows::running_slot;
 use crate::app_windows::launcher::{self, Program};
 use crate::app_windows::{App, Launch, Request, connect_side, is_on, off_text, program_of};
@@ -12,6 +13,7 @@ use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
 use crate::tasks::{State, status};
 use crate::text::base64_decode;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -36,17 +38,36 @@ fn ask_apps(context: &Context, machine: &Machine, icons: bool) -> Result<Vec<App
     result
 }
 
-pub(super) fn apps(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+pub(super) fn apps(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     let found = ask_apps(context, machine, false)?;
+    if out.is_json() {
+        let items: Vec<Value> = found
+            .iter()
+            .map(|app| {
+                json!({
+                    "id": app.id,
+                    "name": app.name,
+                    "target": app.target,
+                    "minor": app.minor,
+                })
+            })
+            .collect();
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "apps": items,
+        }));
+    }
+    let mut plain = out.plain();
     if found.is_empty() {
-        return Ok(writeln!(out, "{} has no programs in its Start menu.", machine.name)?);
+        return Ok(writeln!(plain, "{} has no programs in its Start menu.", machine.name)?);
     }
     let width = found.iter().map(|app| app.id.chars().count()).max().unwrap_or(0);
     for app in &found {
         let minor = if app.minor { "  (uninstaller or help)" } else { "" };
-        writeln!(out, "{:width$} {}{minor}", app.id, app.name)?;
+        writeln!(plain, "{:width$} {}{minor}", app.id, app.name)?;
     }
-    writeln!(out, "launcher {} add takes an id from this list, or a program's path or name.", machine.id)?;
+    writeln!(plain, "launcher {} add takes an id from this list, or a program's path or name.", machine.id)?;
     Ok(())
 }
 
@@ -119,51 +140,99 @@ pub(super) fn launcher(
     machine: &Machine,
     action: &str,
     word: Option<&str>,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     let name = &machine.name;
     match (action, word) {
         ("list", _) => {
             let entries = launcher::list(context, machine);
+            if out.is_json() {
+                let items: Vec<Value> = entries
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "app_id": entry.app_id,
+                            "name": entry.name,
+                            "program": entry.program,
+                            "target": entry.target,
+                            "start_menu": entry.start_menu,
+                            "file": entry.file.display().to_string(),
+                        })
+                    })
+                    .collect();
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "entries": items,
+                }));
+            }
+            let mut plain = out.plain();
             if entries.is_empty() {
-                return Ok(writeln!(out, "{name} has no launcher entries.")?);
+                return Ok(writeln!(plain, "{name} has no launcher entries.")?);
             }
             for entry in entries {
                 let kind = if entry.start_menu { "Start menu program" } else { "program" };
-                writeln!(out, "{} {} {kind} {}", entry.app_id, entry.name, entry.program)?;
+                writeln!(plain, "{} {} {kind} {}", entry.app_id, entry.name, entry.program)?;
             }
             Ok(())
         }
         ("remove", Some(word)) => {
             let removed = launcher::remove(context, machine, word)?;
-            Ok(writeln!(out, "Removed {} from the launcher.", removed.name)?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "removed": true,
+                    "app_id": removed.app_id,
+                    "removed_name": removed.name,
+                    "program": removed.program,
+                    "file": removed.file.display().to_string(),
+                }));
+            }
+            Ok(writeln!(out.plain(), "Removed {} from the launcher.", removed.name)?)
         }
         ("add", Some(word)) => {
             windows_with_app_windows_on(context, machine)?;
             let running = status(context, machine).state == State::Running;
+            let mut offline_note = None;
             let program = if running {
                 program_for(word, &ask_apps(context, machine, true)?)?
             } else {
-                writeln!(
-                    out,
+                let note = format!(
                     "{name} is not running, so {word} is taken as a program's path or name, with no icon. \
                      Start it and add the program again to use its Start menu name and icon."
-                )?;
+                );
+                writeln!(out.progress(), "{note}")?;
+                offline_note = Some(note);
                 by_path(word)
             };
             let file = launcher::add(context, machine, &program)?;
-            let note = match (&program.launch, program.icon.is_some()) {
+            let entry_name = launcher::entry_name(&program.name, machine);
+            let no_icon_note = match (&program.launch, program.icon.is_some()) {
                 (Launch::Path { .. }, false) if running => {
-                    " It is not a Start menu program, so it has no icon."
+                    Some("It is not a Start menu program, so it has no icon.")
                 }
-                _ => "",
+                _ => None,
             };
-            writeln!(
-                out,
-                "Added {} to the launcher: {}.{note}",
-                launcher::entry_name(&program.name, machine),
-                file.display()
-            )?;
+            if out.is_json() {
+                let (program_id, start_menu) = match &program.launch {
+                    Launch::App(id) => (id.as_str(), true),
+                    Launch::Path { path, .. } => (path.as_str(), false),
+                };
+                let note = offline_note.or_else(|| no_icon_note.map(str::to_owned));
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "entry_name": entry_name,
+                    "program": program_id,
+                    "start_menu": start_menu,
+                    "has_icon": program.icon.is_some(),
+                    "file": file.display().to_string(),
+                    "note": note,
+                }));
+            }
+            let suffix = no_icon_note.map_or_else(String::new, |text| format!(" {text}"));
+            writeln!(out.plain(), "Added {entry_name} to the launcher: {}.{suffix}", file.display())?;
             Ok(())
         }
         (action, None) => Err(Failure(format!("launcher {action} needs a program."))),

@@ -294,7 +294,7 @@ fn with_no_sound_the_launcher_opens_every_unix_socket_and_qemu_makes_none() {
     let plan = VmPlan { jail: Some(jail), sound: None, ..plan };
     let command = plan.qemu_command();
     assert!(command.iter().any(|word| word == "--no-new-unix-sockets"));
-    assert_eq!(command.iter().filter(|word| *word == "--unix-listen").count(), 4);
+    assert_eq!(command.iter().filter(|word| *word == "--unix-listen").count(), 5);
     assert_eq!(command.iter().filter(|word| *word == "--unix-connect").count(), 3);
     let arguments = plan.qemu_arguments();
     assert!(
@@ -483,6 +483,7 @@ fn the_forwarded_gpu_gets_every_unix_socket_from_the_launcher_and_makes_none() {
             "forwarded-input.sock",
             "show.sock",
             "clipboard.sock",
+            "agent-guest.sock",
         ]
         .iter()
         .zip(20..)
@@ -676,4 +677,66 @@ fn a_qemu_beside_the_machines_gets_only_itself() {
         build.contains(&(Grant::Run, "/p/qemu/build".into()))
             && build.contains(&(Grant::Read, "/p/qemu/pc-bios".into()))
     );
+}
+
+#[test]
+fn plugin_unix_sockets_never_collide_with_handed_descriptors() {
+    use crate::host_drives::FIRST_DRIVE_FD;
+    use crate::machine::MAX_DRIVES;
+    use crate::pci::{FIRST_VFIO_FD, IOMMUFD_FD, MAX_PCI_DEVICES};
+    use crate::plugins::PlannedPort;
+    use crate::vm_args::{SERIAL_FD, THROWAWAY_FDS};
+    use guesthouse_daemon::handover::Part;
+    use guesthouse_plugins_core::{GuestPort, PortKind};
+    use std::collections::BTreeSet;
+
+    let mut reserved: BTreeSet<i32> =
+        [0, 1, 2, TAP_FD, PASST_FD, Part::Window.descriptor(), Part::Ram.descriptor(), SERIAL_FD, IOMMUFD_FD]
+            .into_iter()
+            .collect();
+    reserved.extend(FIRST_DRIVE_FD..FIRST_DRIVE_FD + 1 + MAX_DRIVES as i32);
+    reserved.extend(THROWAWAY_FDS);
+    reserved.extend(FIRST_VFIO_FD..FIRST_VFIO_FD + MAX_PCI_DEVICES as i32);
+
+    let plugin_ports: Vec<PlannedPort> = (0..29)
+        .map(|at| PlannedPort {
+            plugin: "echo".into(),
+            port: GuestPort { name: format!("p{at}"), kind: PortKind::Serial, guest: None },
+        })
+        .collect();
+
+    let (_ubuntu_scratch, ubuntu) = ubuntu_with_gpu(false);
+    let ubuntu = VmPlan { sound: None, plugin_ports: plugin_ports.clone(), ..ubuntu };
+
+    let (_win_scratch, win) = jailed(Machine { tpm: true, ..windows() }, false);
+    let win_jail = QemuJail { sound_socket: None, ..jail(false) };
+    let win = VmPlan { jail: Some(win_jail), sound: None, plugin_ports, ..win };
+
+    for plan in [&ubuntu, &win] {
+        let mut seen = BTreeSet::new();
+        for socket in plan.unix_sockets() {
+            assert!(seen.insert(socket.fd), "duplicate unix socket fd {}", socket.fd);
+            assert!(
+                !reserved.contains(&socket.fd),
+                "unix socket {} got reserved descriptor {}",
+                socket.path.display(),
+                socket.fd
+            );
+        }
+        assert!(plan.serial_log().is_some());
+        let command = plan.qemu_command();
+        let opened_fds: Vec<i32> = opened(&command, "--unix-listen")
+            .into_iter()
+            .chain(opened(&command, "--unix-connect"))
+            .map(|(_, fd)| fd.parse::<i32>().unwrap())
+            .collect();
+        assert!(!opened_fds.contains(&SERIAL_FD), "serial fd {SERIAL_FD} reused by launcher: {opened_fds:?}");
+        let args = plan.qemu_arguments();
+        for planned in &plan.plugin_ports {
+            let fd = plan.socket_fd(&planned.socket_file()).unwrap();
+            assert!(fd >= FIRST_PLUGIN_UNIX_FD, "plugin socket fd {fd}");
+            let chardev = format!("socket,id={},fd={fd},server=on,wait=off", planned.chardev());
+            assert!(args.contains(&chardev), "missing {chardev}");
+        }
+    }
 }

@@ -6,13 +6,15 @@
 
 mod support;
 
+use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::process;
 use guesthouse_core::protocol::{Response, ShareState};
 use guesthouse_core::vmm::{NATIVE_GAVE_UP, NATIVE_RESTART_LINE, NativeControl, VmmControl};
 use std::fs;
+use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread;
@@ -95,6 +97,16 @@ exec /bin/sleep 60"#)
     /// The guest restarts by itself: no one asks the agent.
     fn guest_restarts(&self) {
         NativeControl::new(self.run().join("vmm.sock")).reset().unwrap();
+    }
+
+    /// What the stand-in says it has of the Mac's USB devices.
+    fn usb_devices(&self) -> Vec<String> {
+        let Ok(mut stream) = UnixStream::connect(self.run().join("vmm.sock")) else { return Vec::new() };
+        let asked = stream.write_all(b"{\"op\":\"usb_list\"}\n");
+        let line = asked.and_then(|()| read_capped_line(&mut BufReader::new(stream), 4096));
+        let line = line.ok().flatten().unwrap_or_default();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        serde_json::from_value(reply["devices"].clone()).unwrap_or_default()
     }
 
     fn args(&self) -> Vec<String> {
@@ -445,6 +457,48 @@ fn a_machine_adopted_while_paused_shares_after_continue() {
     wait_state(&agent, "running");
     wait_for("share listening after continue", || sharing(&agent));
 
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
+}
+
+/// The VMM of the run before had them, and the next one starts with none.
+#[test]
+fn the_mac_s_usb_devices_come_back_when_the_guest_restarts() {
+    use guesthouse_core::usb;
+    let support = Support::new(serde_json::json!({}));
+    let config = support.config();
+    let machines = config.machines.clone();
+    let agent = Agent::new(config);
+    let (stays, goes) = ("usb-0781-5581-0x01210000", "usb-05ac-0322-0x01100000");
+    let has = || support.usb_devices();
+    ask(&agent, "start");
+    wait_state(&agent, "running");
+    usb::attach(&machines, "vm", 0x0781, 0x5581, stays).unwrap();
+    usb::attach(&machines, "vm", 0x05ac, 0x0322, goes).unwrap();
+    usb::detach(&machines, "vm", goes).unwrap();
+    // macOS still has it from the VMM before at the first two tries.
+    fs::write(support.run().join("usb-busy"), "1\n2\n").unwrap();
+    for _ in 0..3 {
+        support.restart(&agent);
+        wait_for("the device", || has() == [stays]);
+    }
+    // Restart from the app counts as off and on, so manually attached devices stay with the Mac.
+    let before = support.vmm();
+    ask(&agent, "restart");
+    wait_for("app restart replacement VMM", || {
+        let now = support.vmm();
+        now.is_some() && now != before && state_of(&agent).0 == "running"
+    });
+    thread::sleep(Duration::from_millis(700));
+    assert!(has().is_empty());
+    // Re-attach, then off and on again is a start of its own.
+    usb::attach(&machines, "vm", 0x0781, 0x5581, stays).unwrap();
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
+    ask(&agent, "start");
+    wait_state(&agent, "running");
+    thread::sleep(Duration::from_millis(700));
+    assert!(has().is_empty());
     ask(&agent, "force_off");
     wait_state(&agent, "off");
 }

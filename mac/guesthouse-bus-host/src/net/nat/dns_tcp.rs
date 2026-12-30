@@ -5,9 +5,10 @@
 //! DNS query, refusing arbitrary TCP tunneling over port 53 even when `/etc/resolv.conf`
 //! points to a host loopback stub resolver.
 
+use super::resolver::{TRY_NEXT, Upstreams};
 use super::sockets::{TcpTarget, end_sending, open_tcp_client, recv_some, send_some};
 use super::tags::{TAG_TCP_CONN, make_tag};
-use super::tcp::is_passing;
+use super::tcp::{TCP_HALF_OPEN_TIMEOUT, is_passing};
 use super::{ConnectionInstant, NetEngine};
 use crate::fd::AsRawFd;
 use crate::net::egress::{DNS_HEADER_LEN, MAX_DNS_MESSAGE_LEN, validate_dns_query, validate_dns_response};
@@ -15,35 +16,71 @@ use smoltcp::socket::tcp::{self, State as TcpState};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 const MAX_DNS_TCP_FRAME_BUF: usize = 2 + MAX_DNS_MESSAGE_LEN;
 const MAX_DNS_TCP_QUEUE_BYTES: usize = 16 * 1024;
 const MAX_DNS_TCP_PIPELINE: usize = 16;
 
+struct Question {
+    tx_id: u16,
+    frame: Box<[u8]>,
+    sent: usize,
+}
+
 /// RFC 1035 Section 4.2.2 length-prefixed DNS-over-TCP wire validator.
 pub(super) struct DnsTcpFilter {
-    upstream: SocketAddr,
+    upstreams: Upstreams,
     c2s_in: Vec<u8>,
-    c2s_out: VecDeque<u8>,
+    pending: VecDeque<Question>,
     s2c_in: Vec<u8>,
     s2c_out: VecDeque<u8>,
-    pending_tx_ids: VecDeque<u16>,
 }
 
 impl DnsTcpFilter {
-    pub(super) fn new(upstream: SocketAddr) -> Self {
+    pub(super) fn new(first: SocketAddr, servers: &[SocketAddr]) -> Self {
         Self {
-            upstream,
+            upstreams: Upstreams::new(first, servers),
             c2s_in: Vec::new(),
-            c2s_out: VecDeque::new(),
+            pending: VecDeque::new(),
             s2c_in: Vec::new(),
             s2c_out: VecDeque::new(),
-            pending_tx_ids: VecDeque::new(),
         }
+    }
+
+    pub(super) fn timeout(&self) -> Duration {
+        if !self.pending.is_empty() && self.upstreams.has_next() { TRY_NEXT } else { TCP_HALF_OPEN_TIMEOUT }
+    }
+
+    fn all_sent(&self) -> bool {
+        self.pending.iter().all(|q| q.sent == q.frame.len())
     }
 }
 
 impl NetEngine {
+    /// Discard a partial reply and replay only unanswered, validated questions, including
+    /// their length prefixes. A second resolver knows nothing about the first TCP stream.
+    pub(super) fn retry_dns_tcp(&mut self, id: usize) -> bool {
+        let Some(conn) = self.tcp_conns.get_mut(&id) else { return false };
+        let Some(filter) = conn.dns_filter.as_mut() else { return false };
+        if filter.pending.is_empty() || !filter.upstreams.advance() {
+            return false;
+        }
+        if let Some(fd) = conn.host_fd.take() {
+            self.kq.delete_read(fd.as_raw_fd());
+            self.kq.delete_write(fd.as_raw_fd());
+        }
+        filter.s2c_in.clear();
+        for question in &mut filter.pending {
+            question.sent = 0;
+        }
+        conn.guest_eof = false;
+        conn.host_eof = false;
+        conn.last_activity = ConnectionInstant::now();
+        self.pump_dns_tcp_conn(id);
+        true
+    }
+
     /// Pumps a DNS-over-TCP connection, validating RFC 1035 framing on every message in both
     /// directions and refusing non-DNS byte streams before opening any upstream socket.
     pub(super) fn pump_dns_tcp_conn(&mut self, id: usize) -> bool {
@@ -58,6 +95,7 @@ impl NetEngine {
         };
 
         let mut progress = false;
+        let mut answered = false;
         let mut invalid_dns = false;
         let mut fatal = false;
 
@@ -93,16 +131,16 @@ impl NetEngine {
                 invalid_dns = true;
                 break;
             };
-            if filter.pending_tx_ids.len() >= MAX_DNS_TCP_PIPELINE
-                || filter.c2s_out.len().saturating_add(2 + msg_len) > MAX_DNS_TCP_QUEUE_BYTES
+            let queued: usize = filter.pending.iter().map(|q| q.frame.len()).sum();
+            if filter.pending.len() >= MAX_DNS_TCP_PIPELINE || queued + 2 + msg_len > MAX_DNS_TCP_QUEUE_BYTES
             {
                 break;
             }
-            if conn.host_fd.is_none() && first_query.is_none() {
+            if conn.host_fd.is_none() && filter.pending.is_empty() {
                 first_query = Some(filter.c2s_in[2..2 + msg_len].to_vec());
             }
-            filter.c2s_out.extend(filter.c2s_in.drain(..2 + msg_len));
-            filter.pending_tx_ids.push_back(tx_id);
+            let frame = filter.c2s_in.drain(..2 + msg_len).collect();
+            filter.pending.push_back(Question { tx_id, frame, sent: 0 });
             progress = true;
         }
 
@@ -113,15 +151,17 @@ impl NetEngine {
         }
 
         // 3. Lazy-connect to upstream DNS resolver only after at least one valid DNS query.
-        if let Some(ref query_bytes) = first_query {
-            let candidates =
-                crate::net::dns_watch::servers_for_query(query_bytes, &self.split_dns, &self.upstream_dns);
-            if let Some(&resolved) = candidates.first() {
-                filter.upstream = resolved;
+        // A name with servers of its own goes to those, and only its first question decides: a later one must
+        // not send the ones still open back to a server that has already failed them.
+        if let Some(query) = first_query.filter(|_| !self.split_dns.is_empty()) {
+            let servers =
+                crate::net::dns_watch::servers_for_query(&query, &self.split_dns, &self.upstream_dns);
+            if let Some(&first) = servers.first() {
+                filter.upstreams = Upstreams::new(first, servers);
             }
         }
-        if conn.host_fd.is_none() && !filter.c2s_out.is_empty() {
-            let target = match filter.upstream {
+        if conn.host_fd.is_none() && !filter.pending.is_empty() {
+            let target = match filter.upstreams.current() {
                 SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),
                 SocketAddr::V6(v6) => TcpTarget::V6(v6),
             };
@@ -144,6 +184,9 @@ impl NetEngine {
                 }
                 Err(err) => {
                     self.note_if_cut(&err);
+                    if self.retry_dns_tcp(id) {
+                        return true;
+                    }
                     self.abort_and_remove_tcp_conn(id);
                     return true;
                 }
@@ -156,12 +199,12 @@ impl NetEngine {
 
         // 4. Flush validated queries to upstream DNS socket.
         if let Some(fd) = conn.host_fd.as_ref().map(AsRawFd::as_raw_fd) {
-            while !filter.c2s_out.is_empty() {
-                let (head, _) = filter.c2s_out.as_slices();
+            while let Some(question) = filter.pending.iter_mut().find(|q| q.sent < q.frame.len()) {
+                let head = &question.frame[question.sent..];
                 match send_some(fd, head) {
                     Ok(0) => break,
                     Ok(n) => {
-                        filter.c2s_out.drain(..n);
+                        question.sent += n;
                         progress = true;
                         conn.last_activity = ConnectionInstant::now();
                     }
@@ -183,7 +226,7 @@ impl NetEngine {
                 return true;
             }
 
-            if filter.c2s_out.is_empty() && conn.write_armed {
+            if filter.all_sent() && conn.write_armed {
                 self.kq.delete_write(fd);
                 conn.write_armed = false;
             }
@@ -199,7 +242,7 @@ impl NetEngine {
             if guest_closed_write
                 && !sock.can_recv()
                 && filter.c2s_in.is_empty()
-                && filter.c2s_out.is_empty()
+                && filter.all_sent()
                 && !conn.guest_eof
             {
                 end_sending(fd);
@@ -259,8 +302,10 @@ impl NetEngine {
                         break;
                     }
                     let msg = &filter.s2c_in[2..2 + msg_len];
-                    let matched_pos =
-                        filter.pending_tx_ids.iter().position(|&tx_id| validate_dns_response(msg, tx_id));
+                    let matched_pos = filter
+                        .pending
+                        .iter()
+                        .position(|q| q.sent == q.frame.len() && validate_dns_response(msg, q.tx_id));
                     let Some(pos) = matched_pos else {
                         invalid_dns = true;
                         break;
@@ -268,7 +313,8 @@ impl NetEngine {
                     if filter.s2c_out.len().saturating_add(2 + msg_len) > MAX_DNS_TCP_QUEUE_BYTES {
                         break;
                     }
-                    filter.pending_tx_ids.remove(pos);
+                    filter.pending.remove(pos);
+                    answered = true;
                     filter.s2c_out.extend(filter.s2c_in.drain(..2 + msg_len));
                     progress = true;
                 }
@@ -314,6 +360,8 @@ impl NetEngine {
         let state = sock.state();
         if state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof) {
             self.tcp_reap_needed = true;
+        } else if (answered && !filter.c2s_in.is_empty()) || (progress && sock.can_recv()) {
+            self.mark_tcp_ready(id);
         }
 
         progress

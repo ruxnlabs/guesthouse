@@ -32,6 +32,7 @@ use crate::display::Mode;
 use crate::export::Shown;
 use crate::guest_memory::GuestMemory;
 use crate::guest_ram::HostMem;
+use crate::lens::LensHandle;
 use crate::wire::MESSAGE_BYTES;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -173,6 +174,7 @@ pub struct Bypass {
     taken: Arc<Taken>,
     /// Whether HDR10 scanout is enabled for this VM (`--hdr` resolved against host display).
     hdr_enabled: bool,
+    lens: LensHandle,
 }
 
 /// The control socket's GPU reading is scoped to the guest's active Kosmodrom instance.
@@ -207,7 +209,17 @@ impl Bypass {
             export,
             epoch: 0,
             hdr_enabled,
+            lens: LensHandle::disabled(),
         }
+    }
+
+    pub fn set_lens(&mut self, lens: LensHandle) {
+        self.lens = lens;
+    }
+
+    /// Size in bytes of the mapped BAR 2 shared hostmem aperture, or `0` if unmapped.
+    pub fn hostmem_bytes(&self) -> u64 {
+        self.hostmem.as_ref().map_or(0, HostMem::len)
     }
 
     /// The doorbell's read end, from QEMU's DOORBELL.
@@ -272,6 +284,7 @@ impl Bypass {
                 self.export.clone(),
                 Arc::clone(&self.taken),
                 self.hdr_enabled,
+                self.lens.clone(),
             )
             .map(Consumer::Dylib),
             Taker::Stub => {
@@ -287,7 +300,12 @@ impl Bypass {
                 );
                 self.running = Some(running);
             }
-            Err(why) => eprintln!("pvg-host: kosm: no consumer: {why}"),
+            Err(why) => {
+                eprintln!("pvg-host: kosm: no consumer: {why}");
+                if matches!(self.taker, Taker::Dylib(_)) {
+                    self.lens.record_fault(None, true, "kosm_start_failed", None);
+                }
+            }
         }
         Ok(Outcome::Applied)
     }
@@ -317,6 +335,7 @@ impl Bypass {
             "pvg-host: kosm: the helper of epoch {} has gone: the guest's kernel is told, and sets up anew if it can",
             self.epoch
         );
+        self.lens.record_fault(None, false, "helper_restarted", None);
         (self.raise)();
         true
     }
@@ -493,5 +512,39 @@ mod tests {
         assert_eq!(STOPPED.load(Ordering::SeqCst), 1);
         assert!(bypass.running.is_none());
         assert!(!bypass.display_taken());
+    }
+
+    #[test]
+    fn bypass_records_lens_faults_on_dylib_start_failure_and_helper_restart() {
+        use crate::lens::LensSession;
+        use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+
+        const BASE: u64 = 0x1_0000_0000;
+        let dir = std::env::temp_dir().join(format!("gh-pvg-bypass-lens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        {
+            let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+            let memory = guesthouse_helper_mac::ram::for_test(BASE, 0x3_0000);
+            let mut bypass = Bypass::new(
+                Taker::Dylib("/nowhere/missing-libkosm_host.dylib".into()),
+                memory,
+                Arc::new(|| {}),
+                None,
+                true,
+            );
+            bypass.set_lens(session.handle());
+            let setup = wire_message(7, BASE + 0x4000, BASE, 0x2_0000);
+            bypass.message(&setup).unwrap();
+            assert!(bypass.left(&setup));
+        }
+
+        let text = std::fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"stopped\":true,\"reason\":\"kosm_start_failed\""));
+        assert!(lines[1].contains("\"stopped\":false,\"reason\":\"helper_restarted\""));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

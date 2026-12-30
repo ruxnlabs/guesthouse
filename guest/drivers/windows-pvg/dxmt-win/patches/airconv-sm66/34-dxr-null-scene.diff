@@ -1,0 +1,138 @@
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+index 86ba47a..d770068 100644
+--- a/src/airconv/nt/dxil_ray_query.cpp
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -21,6 +21,13 @@ objectType(IRBuilder<> &B, StringRef Name, unsigned Space) {
+   return T->getPointerTo(Space);
+ }
+ 
++// Keep the ray inputs available on a miss even when the descriptor
++// is null and there is no Metal query to ask for them.
++StructType *rayInputs(IRBuilder<> &B) {
++  auto *V3 = FixedVectorType::get(B.getFloatTy(), 3);
++  return StructType::get(B.getContext(), {B.getInt32Ty()->getPointerTo(1), V3, V3, B.getFloatTy()});
++}
++
+ Value *
+ query(IRBuilder<> &B, StringRef Method, Type *Result, ArrayRef<Value *> Args) {
+   SmallVector<Type *, 18> Types;
+@@ -48,7 +55,7 @@ Converter::PrepareRayQueries() {
+         return unsupported("dxil: expected static RayQuery flags");
+       auto *T = objectType(ir, "struct._intersection_query_t", 0);
+       auto *I32 = ir.getInt32Ty();
+-      queries_[C] = {query(ir, "allocate", T, {}), ir.CreateAlloca(I32->getPointerTo(1)),
++      queries_[C] = {query(ir, "allocate", T, {}), ir.CreateAlloca(rayInputs(ir)),
+                      ir.CreateAlloca(I32), ir.CreateAlloca(I32), uint32_t(Flags->getZExtValue())};
+     }
+   }
+@@ -77,6 +84,25 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+   auto *V3 = FixedVectorType::get(F32, 3);
+   auto *Void = ir.getVoidTy();
+   auto get = [&](StringRef Name, Type *T) { return query(ir, Name, T, {Q}); };
++  auto field = [&](unsigned I) { return ir.CreateStructGEP(rayInputs(ir), R.scene, I); };
++  auto header = [&] { return ir.CreateLoad(I32->getPointerTo(1), field(0)); };
++  auto active = [&] { return ir.CreateIsNotNull(header()); };
++  auto guarded = [&](Value *Test, Value *Fallback, auto Emit) -> Value * {
++    auto *Start = ir.GetInsertBlock();
++    auto *Run = BasicBlock::Create(ir.getContext(), "query.run", Start->getParent());
++    auto *Join = BasicBlock::Create(ir.getContext(), "query.done", Start->getParent());
++    ir.CreateCondBr(Test, Run, Join);
++    ir.SetInsertPoint(Run);
++    Value *Result = Emit();
++    ir.CreateBr(Join);
++    ir.SetInsertPoint(Join);
++    if (!Fallback)
++      return nullptr;
++    auto *Value = ir.CreatePHI(Fallback->getType(), 2);
++    Value->addIncoming(Fallback, Start);
++    Value->addIncoming(Result, Run);
++    return Value;
++  };
+   auto component = [&](Value *V) -> Expected<Value *> {
+     if (Call.arg_size() != 3)
+       return unsupported("dxil: bad RayQuery component");
+@@ -103,11 +129,13 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+       A[i] = *V;
+     }
+     auto *Header = ir.CreatePointerCast(D->Pointer, I32->getPointerTo(1));
+-    auto *ID = ir.CreatePointerCast(Header, ir.getInt64Ty()->getPointerTo(1));
+-    auto *Scene = ir.CreateIntToPtr(ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), ID, 1)),
+-                                   objectType(ir, "struct._instance_acceleration_structure_t", 1));
+     auto *Flags = ir.CreateOr(A[3], ir.getInt32(R.static_flags));
+-    ir.CreateStore(Header, R.scene);
++    auto *Origin = MakeVec({A[5], A[6], A[7]});
++    auto *Direction = MakeVec({A[9], A[10], A[11]});
++    ir.CreateStore(Header, field(0));
++    ir.CreateStore(Origin, field(1));
++    ir.CreateStore(Direction, field(2));
++    ir.CreateStore(A[8], field(3));
+     ir.CreateStore(Flags, R.flags);
+     ir.CreateStore(ir.getInt32(0), R.steps);
+     auto bits = [&](unsigned Offset, unsigned Mask) {
+@@ -117,19 +145,29 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+     auto *BothZero = ir.CreateAnd(ir.CreateFCmpOEQ(A[8], Zero), ir.CreateFCmpOEQ(A[12], Zero));
+     // Keep an AABB at the origin eligible even for the closed interval [0,0].
+     auto *Max = ir.CreateSelect(BothZero, ConstantFP::get(F32, std::numeric_limits<float>::min()), A[12]);
+-    return query(ir, "reset", Void, {
+-        Q, MakeVec({A[5], A[6], A[7]}), MakeVec({A[9], A[10], A[11]}), A[8], Max, Scene,
++    // A null AS is an immediate miss. Keep the resource-ID load inside
++    // real control flow, never a select between two speculative loads.
++    return guarded(ir.CreateIsNotNull(Header), nullptr, [&] {
++      auto *ID = ir.CreatePointerCast(Header, ir.getInt64Ty()->getPointerTo(1));
++      auto *Resource = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), ID, 1), true);
++      auto *Scene = ir.CreateIntToPtr(Resource, objectType(ir, "struct._instance_acceleration_structure_t", 1));
++      return query(ir, "reset", Void, {
++        Q, Origin, Direction, A[8], Max, Scene,
+         ir.CreateAnd(A[4], 255), ir.getInt32(0), ir.CreateOr(bits(5, 1), bits(3, 2)), bits(8, 3),
+         bits(6, 3), bits(0, 3), ir.getInt32(3), ir.getInt32(-1), ir.getInt32(-1), ir.getInt32(0),
+         ir.getFalse(), ir.CreateICmpNE(bits(2, 1), ir.getInt32(0))});
++    });
+   }
+   case kOpRayQuery_Proceed: {
+     // Limit traversal in experimental pipelines, including HLSL while (q.Proceed()).
+     auto *N = ir.CreateLoad(I32, R.steps);
+-    ir.CreateStore(ir.CreateAdd(N, ir.getInt32(1)), R.steps);
+-    return ir.CreateAnd(ir.CreateICmpULT(N, ir.getInt32(4096)), get("next", ir.getInt1Ty()));
++    auto *Run = ir.CreateAnd(active(), ir.CreateICmpULT(N, ir.getInt32(4096)));
++    return guarded(Run, ir.getFalse(), [&] {
++      ir.CreateStore(ir.CreateAdd(N, ir.getInt32(1)), R.steps);
++      return get("next", ir.getInt1Ty());
++    });
+   }
+-  case kOpRayQuery_Abort: return get("abort", Void);
++  case kOpRayQuery_Abort: return guarded(active(), nullptr, [&] { return get("abort", Void); });
+   case kOpRayQuery_CommitNonOpaqueTriangleHit: return get("commit_triangle_intersection", Void);
+   case kOpRayQuery_CommitProceduralPrimitiveHit: {
+     if (Call.arg_size() != 3)
+@@ -139,7 +177,8 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+       return T.takeError();
+     return query(ir, "commit_bounding_box_intersection", Void, {Q, *T});
+   }
+-  case kOpRayQuery_CommittedStatus: return get("get_committed_intersection_type", I32);
++  case kOpRayQuery_CommittedStatus:
++    return guarded(active(), ir.getInt32(0), [&] { return get("get_committed_intersection_type", I32); });
+   case kOpRayQuery_CandidateType: return ir.CreateSub(get("get_candidate_intersection_type", I32), ir.getInt32(1));
+   case kOpRayQuery_CandidateProceduralPrimitiveNonOpaque:
+     return get("is_candidate_non_opaque_bounding_box", ir.getInt1Ty());
+@@ -150,9 +189,9 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+   case kOpRayQuery_CommittedTriangleBarycentrics:
+     return component(get("get_committed_triangle_barycentric_coord", FixedVectorType::get(F32, 2)));
+   case kOpRayQuery_RayFlags: return ir.CreateLoad(I32, R.flags);
+-  case kOpRayQuery_WorldRayOrigin: return component(get("get_world_space_ray_origin", V3));
+-  case kOpRayQuery_WorldRayDirection: return component(get("get_world_space_ray_direction", V3));
+-  case kOpRayQuery_RayTMin: return get("get_ray_min_distance", F32);
++  case kOpRayQuery_WorldRayOrigin: return component(ir.CreateLoad(V3, field(1)));
++  case kOpRayQuery_WorldRayDirection: return component(ir.CreateLoad(V3, field(2)));
++  case kOpRayQuery_RayTMin: return ir.CreateLoad(F32, field(3));
+   case kOpRayQuery_CandidateTriangleRayT: return get("get_candidate_triangle_distance", F32);
+   case kOpRayQuery_CommittedRayT: return get("get_committed_distance", F32);
+   case kOpRayQuery_CandidateInstanceIndex: return get("get_candidate_instance_id", I32);
+@@ -171,7 +210,7 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+   case kOpRayQuery_CommittedInstanceContributionToHitGroupIndex: {
+     bool Candidate = Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex;
+     auto *Index = get(Candidate ? "get_candidate_instance_id" : "get_committed_instance_id", I32);
+-    auto *Header = ir.CreateLoad(I32->getPointerTo(1), R.scene);
++    auto *Header = header();
+     return ir.CreateLoad(I32, ir.CreateGEP(I32, Header, ir.CreateAdd(Index, ir.getInt32(16))));
+   }
+   case kOpRayQuery_CandidateObjectToWorld3x4:

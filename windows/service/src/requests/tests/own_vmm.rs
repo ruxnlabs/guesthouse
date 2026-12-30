@@ -153,19 +153,14 @@ fn a_new_machine_is_made_for_it_if_it_can_run_there() {
     let folder = setup.root.join("shared");
     fs::create_dir_all(&folder).unwrap();
     let share = Share { folder, read_only: true };
-    // One that somebody chose a card for, which "Auto" is too.
-    for (machine, lacks) in [
-        (native("card"), "it has a graphics card. Change that, or have Hyper-V run it."),
-        (NewMachine { card: Some(Card::None), processors: 65, ..native("many") }, "more than 64 processors"),
-    ] {
-        let refused = make(machine);
-        assert!(refused_with(&refused).contains(lacks), "{refused:?}");
-    }
+    // A machine with a card is now allowed on native VMM; processor limit is still enforced.
+    let refused = make(NewMachine { card: Some(Card::None), processors: 65, ..native("many") });
+    assert!(refused_with(&refused).contains("more than 64 processors"), "{refused:?}");
     assert_eq!(status(service).len(), 0, "nothing is made for one that is refused");
     assert!(service.work.prepared.lock().unwrap().is_empty());
 
     assert_eq!(
-        make(NewMachine { card: Some(Card::None), shares: vec![share], ..native("own") }).last(),
+        make(NewMachine { card: Some(Card::Default), shares: vec![share], ..native("own") }).last(),
         Some(&Answer::Done { reason: None })
     );
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::Native);
@@ -226,11 +221,11 @@ fn a_new_machine_from_a_drive_is_made_for_it_and_waits_for_a_setup_on_hyper_v() 
 }
 
 #[test]
-fn a_new_machine_whose_card_is_left_out_has_none_on_it_and_the_best_on_hyper_v() {
+fn a_new_machine_whose_card_is_left_out_gets_the_best_on_both_backends() {
     let setup = setup("new-native-card", pc(HyperV::On));
     let service = &setup.service;
     for (name, vmm_backend, card, gpu) in [
-        ("own", VmmBackend::Native, Card::None, GpuChoice::None),
+        ("own", VmmBackend::Native, Card::Default, GpuChoice::Default),
         ("other", VmmBackend::HyperV, Card::Default, GpuChoice::Default),
     ] {
         let machine = NewMachine { vmm_backend, card: None, ..new_machine(&setup, name) };
@@ -265,20 +260,16 @@ fn what_it_has_nothing_for_is_refused_as_it_is_chosen() {
     let service = &setup.service;
     ask(service, Request::Create { machine: new_machine(&setup, "win") });
     let native = |card| MachineSettings { vmm_backend: VmmBackend::Native, ..hardware(8192, card) };
-    let refused = change(service, native(Card::Default));
-    assert!(refused_with(&refused).contains("it has a graphics card"), "{refused:?}");
+    // Graphics card is allowed on native VMM; nested virtualization for Windows is still refused.
     let nested = MachineSettings { nested_virtualization: true, ..native(Card::Default) };
     let refused = change(service, nested.clone());
-    assert!(refused_with(&refused).contains("a graphics card; it may run virtual machines"), "{refused:?}");
+    assert!(refused_with(&refused).contains("yet: it may run virtual machines"), "{refused:?}");
     assert_eq!(status(service)[0].vmm_backend, VmmBackend::HyperV);
 
-    // Both at once: the card goes as the switch goes on.
-    assert_eq!(change(service, native(Card::None)), [Answer::Ok]);
-    let refused = change(service, MachineSettings { card: Card::None, ..nested.clone() });
+    assert_eq!(change(service, native(Card::Default)), [Answer::Ok]);
+    let refused = change(service, nested.clone());
     assert!(refused_with(&refused).contains("yet: it may run virtual machines"), "{refused:?}");
 
-    // One that has a card from before still takes other changes, but nothing more that it can't have.
-    service.machines().lock().get_mut("win").unwrap().settings.card = Card::Default;
     assert_eq!(change(service, MachineSettings { memory_mb: 4096, ..native(Card::Default) }), [Answer::Ok]);
     let refused = change(service, nested.clone());
     assert!(refused_with(&refused).contains("yet: it may run virtual machines"), "{refused:?}");

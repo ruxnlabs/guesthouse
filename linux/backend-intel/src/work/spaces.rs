@@ -10,7 +10,7 @@ use super::choices;
 use crate::xe::abi::{BindOp, Sync};
 use crate::xe::plan::{self, BindVerdict};
 use guesthouse_backend::{BackendError, GpuRange, MapRequest, MemoryId, SpaceId, UnmapRequest};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,8 +21,8 @@ pub(super) struct Mapping {
     pub memory: MemoryId,
     /// Bytes into the memory.
     pub offset: u64,
-    /// The bind that made it, kept to make it again in the ring's VM.
-    op: BindOp,
+    /// The bind that made it, kept to make it again in the ring's VM or when promoting a BO.
+    pub(super) op: BindOp,
 }
 
 /// How many changes to a space's mappings are remembered, so that a banned run can be told what
@@ -69,12 +69,14 @@ pub(super) struct Space {
     pub binds: u32,
     pub bind_point: u64,
     pub ring: Option<Ring>,
-    ranges: Vec<GpuRange>,
+    pub(super) ranges: Vec<GpuRange>,
     pub mappings: BTreeMap<u64, Mapping>,
     /// A queue of this process was banned, or its work was lost: nothing more of it runs.
     pub failed: bool,
     /// Its xe address spaces were destroyed, as xe would not take back a mapping.
-    gone: bool,
+    pub(super) gone: bool,
+    /// Number of accepted `xe.exec` submissions sent in this space's VM.
+    pub(super) runs_sent: u64,
     /// The latest changes to `mappings`, at most [`CHANGES_KEPT`], and how many were ever made.
     pub changes: VecDeque<Change>,
     pub changes_made: u64,
@@ -100,7 +102,7 @@ impl Space {
         (start + mapping.length).checked_sub(address).filter(|&left| left > 0)
     }
 
-    fn overlaps(&self, address: u64, length: u64) -> bool {
+    pub(super) fn overlaps(&self, address: u64, length: u64) -> bool {
         let before = self.mappings.range(..address.saturating_add(length)).next_back();
         before.is_some_and(|(&start, mapping)| start.saturating_add(mapping.length) > address)
     }
@@ -171,6 +173,7 @@ impl CardWork {
                 mappings: BTreeMap::new(),
                 failed: false,
                 gone: false,
+                runs_sent: 0,
                 changes: VecDeque::new(),
                 changes_made: 0,
             },
@@ -187,6 +190,22 @@ impl CardWork {
             self.queues.iter().filter(|(_, queue)| queue.space == space).map(|(id, _)| *id).collect();
         for queue in queues {
             self.close_queue(queue);
+        }
+        if self.spaces.contains_key(&space) {
+            let surviving: Vec<MemoryId> = self
+                .blocks
+                .iter()
+                .filter(|(_, block)| block.owner == Some(space))
+                .map(|(&id, _)| id)
+                .collect();
+            for memory in surviving {
+                if let Err(error) = self.make_shared(memory, "owning space destroyed") {
+                    log::warn!(
+                        "intel work: promoting surviving VM-private buffer {memory:?} before destroying \
+                         {space:?} failed: {error}"
+                    );
+                }
+            }
         }
         let Some(gone) = self.spaces.remove(&space) else { return };
         let vms = if gone.gone { [None, None] } else { [Some(gone.vm), gone.ring.map(|ring| ring.vm)] };
@@ -212,7 +231,7 @@ impl CardWork {
     }
 
     /// Sends one change to a space's own VM alone.
-    fn bind_in_vm(&mut self, space_id: SpaceId, op: &BindOp) -> io::Result<()> {
+    pub(super) fn bind_in_vm(&mut self, space_id: SpaceId, op: &BindOp) -> io::Result<()> {
         let space = self.spaces.get_mut(&space_id).ok_or(io::ErrorKind::NotFound)?;
         if space.gone {
             return Err(io::ErrorKind::NotFound.into());
@@ -226,7 +245,7 @@ impl CardWork {
     /// Ends what a space's work can reach, as xe did not take a mapping back: its queues go, its
     /// address spaces are destroyed, and nothing of it runs again. Its books are emptied, as no
     /// address is bound any more.
-    fn lose_bindings(&mut self, space_id: SpaceId, why: &str) {
+    pub(super) fn lose_bindings(&mut self, space_id: SpaceId, why: &str) {
         let queues: Vec<u32> =
             self.queues.iter().filter(|(_, queue)| queue.space == space_id).map(|(id, _)| *id).collect();
         for queue in queues {
@@ -276,6 +295,20 @@ impl CardWork {
         if space.overlaps(request.address, request.length) {
             return Err(BackendError::new("these addresses are taken"));
         }
+        if let Some(owner) = block.owner
+            && (owner != request.space || space.ring.is_some())
+        {
+            let why = if owner != request.space {
+                "mapped in another space"
+            } else {
+                "mapped in a long-running address space"
+            };
+            self.make_shared(request.memory, why)?;
+        }
+        let block = self
+            .blocks
+            .get(&request.memory)
+            .ok_or_else(|| BackendError::new("mapping memory that does not exist"))?;
         let backing = block.backing.kind();
         let op = plan::bind_for(request, &block.backing).map_err(|refused| {
             BackendError::new(format!("a mapping at {:#x}: {refused}", request.address))
@@ -303,6 +336,13 @@ impl CardWork {
         let space = self.spaces.get_mut(&request.space).expect("found above");
         space.mappings.insert(request.address, mapping);
         space.note(request.address, request.length, true, backing);
+        let runs_sent = space.runs_sent;
+        if let Some(block) = self.blocks.get_mut(&request.memory)
+            && block.owner == Some(request.space)
+            && block.mapped_since_run.is_none()
+        {
+            block.mapped_since_run = Some(runs_sent);
+        }
         Ok(())
     }
 
@@ -311,14 +351,17 @@ impl CardWork {
             return Err(BackendError::new("unmapping memory that does not exist"));
         }
         let Some(space) = self.spaces.get_mut(&unmap.space) else { return Ok(()) };
+        if unmap.length == 0 {
+            return Ok(());
+        }
         let end = unmap.address.saturating_add(unmap.length);
         let removed: Vec<(u64, Mapping)> = space
             .mappings
-            .iter()
-            .filter(|&(&start, mapping)| start >= unmap.address && start + mapping.length <= end)
+            .range(unmap.address..end)
+            .filter(|&(&start, mapping)| start.saturating_add(mapping.length) <= end)
             .map(|(&start, &mapping)| (start, mapping))
             .collect();
-        if removed.is_empty() || unmap.length == 0 {
+        if removed.is_empty() {
             return Ok(());
         }
         if let Err(error) = self.bind(unmap.space, &plan::unbind_for(unmap)) {
@@ -378,6 +421,26 @@ impl CardWork {
 
     /// A space's long-running VM, made on its first use with every mapping the space has.
     pub(super) fn ring_vm(&mut self, space_id: SpaceId) -> Result<u32, BackendError> {
+        let private: Vec<MemoryId> = {
+            let space =
+                self.spaces.get(&space_id).ok_or(BackendError::new("this address space is closed"))?;
+            if let Some(ring) = &space.ring {
+                return Ok(ring.vm);
+            }
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for mapping in space.mappings.values() {
+                if self.blocks.get(&mapping.memory).is_some_and(|block| block.owner == Some(space_id))
+                    && seen.insert(mapping.memory)
+                {
+                    ids.push(mapping.memory);
+                }
+            }
+            ids
+        };
+        for memory in private {
+            self.make_shared(memory, "mapped in a long-running address space")?;
+        }
         let space =
             self.spaces.get_mut(&space_id).ok_or(BackendError::new("this address space is closed"))?;
         if let Some(ring) = &space.ring {
@@ -579,5 +642,23 @@ mod tests {
         let word = unsafe { &*(word as *const AtomicU64) };
         word.store(7, Ordering::Release);
         assert_eq!(word.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn unmap_handles_zero_length_and_multiple_mappings_in_range() {
+        let (mut work, xe) = testing::work(Stage::Compute);
+        let space = work.create_space(&GPU_RANGES).unwrap();
+        let (memory, _) = work.allocate(0x4000, BufferUse::Card).unwrap();
+        work.map(&map_request(space, memory, 0x400_0000, 0, 0x1000)).unwrap();
+        work.map(&map_request(space, memory, 0x400_1000, 0x1000, 0x1000)).unwrap();
+        work.map(&map_request(space, memory, 0x400_4000, 0x2000, 0x1000)).unwrap();
+
+        let binds_before = xe.calls_named("bind").len();
+        work.unmap(&UnmapRequest { space, memory, address: 0x400_0000, length: 0 }).unwrap();
+        assert_eq!(xe.calls_named("bind").len(), binds_before);
+
+        work.unmap(&UnmapRequest { space, memory, address: 0x400_0000, length: 0x2000 }).unwrap();
+        assert_eq!(work.spaces[&space].mappings.len(), 1);
+        assert!(work.spaces[&space].mappings.contains_key(&0x400_4000));
     }
 }

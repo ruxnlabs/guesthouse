@@ -5,9 +5,12 @@
 //! the TPM, which Windows may have sealed its disk's key in. What would clash with the original
 //! while both run is new: the id, the MAC, and the agent's token, which both are moved to at their
 //! next start. Extra disks come along from the machine's own folders, and one that is anywhere else
-//! stays with the original. Host drives do too, as two guests can't share a whole drive, and so
-//! does the remote view's switch with its port on the network: the copy starts with it off, and
-//! gets a port of its own when it is turned on.
+//! stays with the original. Host drives and passed-through PCI devices do too, as two guests can't
+//! share a whole drive or PCI device, and so does the remote view's switch with its port on the
+//! network: the copy starts with it off, and gets a port of its own when it is turned on.
+
+pub(crate) use left_over::is_being_built;
+pub use left_over::sweep_abandoned;
 
 use crate::actions::Task;
 use crate::context::Context;
@@ -15,22 +18,30 @@ use crate::disk_image::backing::check_before_use;
 use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::hold::{HeldDisk, hold};
 use crate::disk_image::names_data_file;
+use crate::disk_image::whole::match_nocow_flag;
 use crate::disk_users::others_in_folder;
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE, new_id, unused_mac};
 use crate::log::write_log;
-use crate::machine::{MACHINE_FILE, Machine, sorted_names};
+use crate::machine::{MACHINE_FILE, Machine};
+use crate::new_folder::{put_in_its_place, with_a_free_name};
+use crate::one_folder::planned_elsewhere;
 use crate::random::random_hex;
 use crate::settings::{max_vram_gib_for, write_json};
-use crate::snapshots::{files_of_others, list_snapshots, raw::DISK_SUFFIX, snapshot_file};
+use crate::snapshots::{files_of_others, raw::DISK_SUFFIX, read_snapshots, snapshot_file};
 use crate::tasks::{State, status};
 use crate::token_change::{next_token_file_at, plan_token_change_at};
-use rustix::fs::{FlockOperation, flock};
-use std::fs::{self, File};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use crate::which_machine::ReadFrom;
+use left_over::{Lock, OtherDrive};
+use rustix::fs::ioctl_ficlone;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+
+mod left_over;
 
 pub const DUPLICATE_TASK: &str = "duplicate";
 /// The task's word after the name for a copy that is a throwaway.
@@ -39,18 +50,16 @@ pub const THROWAWAY_WORD: &str = "throwaway";
 pub const DELETE_WORD: &str = "delete-when-stopped";
 /// Where copies are built, in the machines folder, hidden from the library.
 const STAGING_ROOT: &str = ".duplicating";
-/// In each copy's own place in there: the copy itself, a lock its task holds, and where its disk is
-/// being built on another drive.
+/// In each copy's own place in there: the copy itself, a lock its task holds, and what [`left_over`] notes of
+/// a disk on another drive.
 const STAGED_FOLDER: &str = "machine";
 const LOCK_FILE: &str = "lock";
-const OTHER_DRIVE_NOTE: &str = "other-drive";
-/// A disk being built on another drive, beside where it goes.
-const OTHER_DRIVE_PREFIX: &str = ".duplicate-";
 /// What stays with the original: what an install or a report left, caches the guest makes again, a
 /// token change that's the original's own, the remote view's switch, whose port two machines
 /// can't both listen on, the plugins the original agreed to, which a copy asks for itself, what it keeps
 /// from before its last change of backend, and what belongs to a drive of this PC it was set to start from.
-pub(crate) const NOT_COPIED: [&str; 17] = [
+pub(crate) const NOT_COPIED: [&str; 18] = [
+    crate::reserved::LOCK_FILE,
     crate::token_change::LOCK_FILE,
     crate::token_change::REFUSED_FILE,
     crate::throwaway::DELETE_MARK,
@@ -77,9 +86,15 @@ const PROBE_RANDOM_BYTES: usize = 4;
 /// Left free beside a full copy, so the drive isn't filled to its last byte.
 const SPARE_GIB: f64 = 2.0;
 const SECTOR_BYTES: u64 = 512;
-const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
+pub(crate) const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
+/// Less than whoever waits for a machine's settings does.
+const LOOK_SECONDS: &str = "10";
+/// What `timeout` ends with when it had to end what it ran.
+const TIMED_OUT: i32 = 124;
 /// How qemu-img ends when somebody else's locks are on a disk.
 const HELD_BY_QEMU: &str = "Is another process using the image";
+const NO_LEASE: &str =
+    "Only a throwaway copy can have a lease, and a lease is 32 to 64 digits of 0-9 and a-f.";
 pub(crate) const DISK_IN_USE: &str = "Its disk is in use by a VM. Stop that VM first.";
 
 /// What a copy is to be, before anything is made.
@@ -95,11 +110,35 @@ pub struct DuplicatePlan {
     pub disks_left_out: Vec<String>,
     /// Host drives the original has, which the copy doesn't.
     pub drives_left_out: usize,
+    /// Passed-through PCI devices the original has, which the copy doesn't.
+    pub pci_devices_left_out: usize,
     /// A throwaway copy that's deleted once it has run and stopped.
     pub delete_when_stopped: bool,
+    /// The lease of the program the copy is for ([`crate::lease`]).
+    pub(crate) lease: Option<String>,
 }
 
 impl DuplicatePlan {
+    /// Whether the copy can be deleted without its user's being asked: see [`crate::lease`].
+    fn goes_again(&self) -> bool {
+        self.delete_when_stopped || self.lease.is_some()
+    }
+
+    /// Refuses a copy that is to go by itself, and that would have a disk or another file of its own outside of
+    /// its folder, as such a one is never deleted by itself.
+    pub(crate) fn check_goes_again(&self, context: &Context) -> Result<()> {
+        if !self.goes_again() {
+            return Ok(());
+        }
+        planned_elsewhere(context, &self.copy)?.map_or(Ok(()), |path| {
+            Err(Failure(format!(
+                "Nothing was copied, as this copy could not be deleted by itself: it would have {} outside of its \
+                 own folder. Have it made without that, and delete it yourself once you don't need it.",
+                path.display()
+            )))
+        })
+    }
+
     /// What the copy costs, for the question before it's made.
     pub fn cost_text(&self) -> String {
         let gib = self.disk_gib;
@@ -114,10 +153,13 @@ impl DuplicatePlan {
             let disks = self.disks_left_out.join(", ");
             cost.push_str(&format!(" Not copied, as they are outside the machine's folders: {disks}."));
         }
-        match self.drives_left_out {
-            0 => cost,
-            _ => format!("{cost} Host drives stay with the original."),
+        if self.drives_left_out > 0 {
+            cost.push_str(" Host drives stay with the original.");
         }
+        if self.pci_devices_left_out > 0 {
+            cost.push_str(" PCI devices stay with the original.");
+        }
+        cost
     }
 }
 
@@ -145,6 +187,9 @@ fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
     if !Path::new(&source.disk).is_file() {
         return Some(Failure(format!("Its disk, {}, is missing.", source.disk)));
     }
+    if let Err(why) = crate::qcow2::close_leftovers(context, source) {
+        return Some(why);
+    }
     if !disk_is_free(&source.disk, DiskFormat::of_main(source)) {
         return Some(Failure::new(DISK_IN_USE));
     }
@@ -166,8 +211,14 @@ pub(crate) fn disk_is_free(disk: &str, format: DiskFormat) -> bool {
     if format == DiskFormat::Raw || names_data_file(disk, format) {
         return hold(Path::new(disk)).is_ok();
     }
-    let looked = Command::new("qemu-img").args(["info", "-f", format.word(), "--output=json", disk]).output();
-    looked.is_ok_and(|done| done.status.success())
+    look("qemu-img", LOOK_SECONDS, disk, format).is_ok_and(|done| done.status.success())
+}
+
+/// What `qemu-img` says of a disk it opens as a VM would, for as long as `seconds`: whoever asks can hold the
+/// machine's settings, and a drive that hangs would keep them from everybody.
+fn look(qemu_img: &str, seconds: &str, disk: &str, format: DiskFormat) -> io::Result<Output> {
+    let words = [seconds, qemu_img, "info", "-f", format.word(), "--output=json", disk];
+    Command::new("timeout").args(words).output()
 }
 
 /// `in_use` if a QEMU or another program has the disk open to write, which qemu-img says by refusing it.
@@ -178,8 +229,22 @@ pub(crate) fn disk_in_use(disk: &str, format: DiskFormat, in_use: &str) -> Optio
         let disk = Path::new(disk);
         return hold(disk).err().map(|why| why.failure(disk, in_use));
     }
-    let looked =
-        Command::new("qemu-img").args(["info", "-f", format.word(), "--output=json", disk]).output().ok()?;
+    match look("qemu-img", LOOK_SECONDS, disk, format) {
+        // A program that has it open has locks on it, whatever is wrong with what is in it.
+        Ok(looked) if looked.status.success() => None,
+        Ok(looked) => in_use_by(&looked, disk, in_use)
+            .or_else(|| hold(Path::new(disk)).err().map(|why| why.failure(Path::new(disk), in_use))),
+        Err(why) => Some(Failure(format!("Whether {disk} is in use could not be asked: {why}."))),
+    }
+}
+
+/// What a [`look`] says of it. One that did not come to its end says nothing, so the disk may be in use.
+fn in_use_by(looked: &Output, disk: &str, in_use: &str) -> Option<Failure> {
+    if looked.status.code() == Some(TIMED_OUT) {
+        return Some(Failure(format!(
+            "Whether {disk} is in use could not be read, as its drive doesn't answer."
+        )));
+    }
     // The disk's own path is in there too, and can have any word in it.
     let locked = !looked.status.success() && String::from_utf8_lossy(&looked.stderr).contains(HELD_BY_QEMU);
     locked.then(|| Failure::new(in_use))
@@ -191,6 +256,10 @@ pub(crate) fn removal_problem(context: &Context, machine: &Machine) -> Option<Fa
     let current = status(context, machine);
     let busy = current.state != State::Off || current.busy;
     busy.then(|| Failure::new(SHUT_DOWN_FIRST))
+        .or_else(|| {
+            crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
+        })
+        .or_else(|| crate::qcow2::close_leftovers(context, machine).err())
         .or_else(|| {
             crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
         })
@@ -220,18 +289,32 @@ pub(crate) fn hold_disks_to_delete(context: &Context, machine: &Machine) -> Resu
 pub(crate) fn hold_snapshot_disks(context: &Context, machine: &Machine) -> Result<Vec<HeldDisk>> {
     let held =
         |disk: String| hold(Path::new(&disk)).map_err(|why| why.failure(Path::new(&disk), DISK_IN_USE));
-    snapshot_disks(context, machine).into_iter().map(held).collect()
+    snapshot_disks(context, machine)?.into_iter().map(held).collect()
+}
+
+/// Holds all of the machine's disks, so that no VM starts with one until this is dropped, whichever program
+/// starts it. For whoever has no more use for qemu-img, which wouldn't open the qcow2 ones either.
+pub(crate) fn hold_every_disk(context: &Context, machine: &Machine) -> Result<Vec<HeldDisk>> {
+    let mut held = hold_disks(machine, |_| true)?;
+    held.extend(hold_snapshot_disks(context, machine)?);
+    Ok(held)
 }
 
 /// Holds the machine's own disk and the extra ones that are `wanted`, as far as they are raw, so that no VM
-/// starts with one until this is dropped. Refuses if one is in use. qcow2 disks are left out: qemu-img,
-/// which works on those, has locks of its own.
+/// starts with one until this is dropped. qcow2 disks are left out: qemu-img, which works on those, has locks
+/// of its own.
 fn hold_raw_disks(machine: &Machine, wanted: impl Fn(&str) -> bool) -> Result<Vec<HeldDisk>> {
+    let is_raw = |disk: &str| DiskFormat::of(machine, disk) == DiskFormat::Raw;
+    hold_disks(machine, |disk| is_raw(disk) && (disk == machine.disk || wanted(disk)))
+}
+
+/// Holds those of the machine's disks that are `wanted`. Refuses if one is in use.
+fn hold_disks(machine: &Machine, wanted: impl Fn(&str) -> bool) -> Result<Vec<HeldDisk>> {
     let extra = machine.extra_disks.iter().map(|disk| disk.path.as_str());
     let mut seen = Vec::new();
     std::iter::once(machine.disk.as_str())
-        .chain(extra.filter(|disk| wanted(disk)))
-        .filter(|disk| DiskFormat::of(machine, disk) == DiskFormat::Raw)
+        .chain(extra)
+        .filter(|disk| wanted(disk))
         // A file two of the machine's disks lead to can't be held twice.
         .filter(|disk| {
             let file = fs::metadata(disk).ok().map(|found| (found.dev(), found.ino()));
@@ -302,6 +385,7 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         .collect();
     Machine {
         id,
+        read_from: ReadFrom::default(),
         name: name.trim().to_owned(),
         disk,
         disk_folder,
@@ -312,9 +396,16 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         mac: unused_mac(context),
         drives: Vec::new(),
         system_drive: None,
+        pci_devices: Vec::new(),
         extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,
+        // `allow_mcp` stays as it is, so a program that made a throwaway copy can use it. What reaches
+        // further, into the guest's commands and this PC's folders, was allowed for the original alone.
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
+        mcp_cp_max_mib: None,
         ..source.clone()
     }
 }
@@ -324,19 +415,28 @@ pub(crate) fn taken_gib(path: &str) -> f64 {
     fs::metadata(path).map_or(0.0, |found| (found.blocks() * SECTOR_BYTES) as f64 / GIB as f64)
 }
 
-/// Whether a file next to `disk` can be copied into `place` by sharing its blocks. Tried on a small
-/// file of its own, which goes again either way.
+/// Whether a file next to `disk` can be copied into `place` by sharing its blocks. Matches the
+/// source's `+C` (`FS_NOCOW_FL`) flag on both empty probe files before testing `FICLONE` so btrfs
+/// reflinks succeed even when the source and destination folders differ in NOCOW defaults.
 fn shares_blocks(disk: &Path, place: &Path) -> bool {
     let Some(folder) = disk.parent() else { return false };
-    let name = format!("{PROBE_PREFIX}{}", random_hex::<PROBE_RANDOM_BYTES>());
-    let (probe, copy) = (folder.join(&name), place.join(&name));
-    if fs::write(&probe, vec![0; PROBE_BYTES]).is_err() {
-        return false;
-    }
-    let shared = Command::new("cp").arg("--reflink=always").arg("--").arg(&probe).arg(&copy).output();
+    let hex = random_hex::<PROBE_RANDOM_BYTES>();
+    let (probe, copy) =
+        (folder.join(format!("{PROBE_PREFIX}{hex}")), place.join(format!("{PROBE_PREFIX}{hex}-copy")));
+    let cloned = (|| {
+        let mut probe_file = OpenOptions::new().read(true).write(true).create_new(true).open(&probe).ok()?;
+        if let Ok(disk_file) = File::open(disk) {
+            match_nocow_flag(&probe_file, &disk_file);
+        }
+        probe_file.write_all(&vec![0u8; PROBE_BYTES]).ok()?;
+        let copy_file = OpenOptions::new().write(true).create_new(true).open(&copy).ok()?;
+        match_nocow_flag(&copy_file, &probe_file);
+        Some(ioctl_ficlone(&copy_file, &probe_file).is_ok())
+    })()
+    .unwrap_or(false);
     let _ = fs::remove_file(&probe);
     let _ = fs::remove_file(&copy);
-    shared.is_ok_and(|done| done.status.success())
+    cloned
 }
 
 /// The folder the copy's disk goes in.
@@ -345,18 +445,18 @@ fn disk_place(copy: &Machine) -> PathBuf {
 }
 
 /// The disks of a raw machine's snapshots. A qcow2 holds its own.
-pub(crate) fn snapshot_disks(context: &Context, machine: &Machine) -> Vec<String> {
+pub(crate) fn snapshot_disks(context: &Context, machine: &Machine) -> Result<Vec<String>> {
     if !is_raw(machine) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let snapshots = list_snapshots(context, machine);
+    let snapshots = read_snapshots(context, machine)?;
     let disk = |tag: &str| snapshot_file(context, machine, tag, DISK_SUFFIX).to_string_lossy().into_owned();
-    snapshots.iter().map(|snapshot| disk(&snapshot.tag)).collect()
+    Ok(snapshots.iter().map(|snapshot| disk(&snapshot.tag)).collect())
 }
 
 /// What a copy's disks take, all of them, and where that has to be free: in each folder, what the ones
 /// that go there take on its drive, but for those whose blocks can be shared.
-fn disk_costs(context: &Context, source: &Machine, place: &Path) -> (f64, Vec<(PathBuf, f64)>) {
+fn disk_costs(context: &Context, source: &Machine, place: &Path) -> Result<(f64, Vec<(PathBuf, f64)>)> {
     let machines = &context.paths.machines;
     let extra = source.extra_disks.iter().map(|disk| disk.path.as_str());
     let extra = extra.filter(|disk| is_in_own_folders(context, source, disk)).map(|disk| {
@@ -364,7 +464,7 @@ fn disk_costs(context: &Context, source: &Machine, place: &Path) -> (f64, Vec<(P
         (disk, if near { machines.as_path() } else { place })
     });
     // A raw disk's snapshots are files beside it, each as large as what was on the disk then.
-    let kept = snapshot_disks(context, source);
+    let kept = snapshot_disks(context, source)?;
     let kept = kept.iter().map(|disk| (disk.as_str(), machines.as_path()));
     let mut whole = 0.0;
     let mut needed: Vec<(PathBuf, f64)> = Vec::new();
@@ -380,7 +480,7 @@ fn disk_costs(context: &Context, source: &Machine, place: &Path) -> (f64, Vec<(P
             None => needed.push((folder.to_owned(), gib)),
         }
     }
-    (whole, needed)
+    Ok((whole, needed))
 }
 
 /// What a copy of `source` called `name` would be, or why there can't be one. Nothing is made.
@@ -393,6 +493,9 @@ pub fn plan_duplicate(
 ) -> Result<DuplicatePlan> {
     if name.trim().is_empty() {
         return Err(Failure::new("The copy needs a name."));
+    }
+    if throwaway {
+        crate::qcow2::check_throwaway(source)?;
     }
     if let Some(problem) = refusal(context, source) {
         return Err(problem);
@@ -415,7 +518,7 @@ pub fn plan_duplicate(
         place
     };
     fs::create_dir_all(&place)?;
-    let (disk_gib, needed) = disk_costs(context, source, &place);
+    let (disk_gib, needed) = disk_costs(context, source, &place)?;
     for (folder, gib) in &needed {
         let free = free_gib(folder)?;
         if free < gib + SPARE_GIB {
@@ -433,14 +536,18 @@ pub fn plan_duplicate(
         disk_gib,
         disks_left_out: extra.filter(|disk| !is_in_own_folders(context, source, disk)).cloned().collect(),
         drives_left_out: source.drives.len(),
+        pci_devices_left_out: source.pci_devices.len(),
         delete_when_stopped: false,
+        lease: None,
     })
 }
 
-/// A copy being built, and the lock that says its task is still at it.
+/// A copy, an import or a new machine being built, and the lock that says its task is still at it.
 pub(crate) struct Staging {
     pub(crate) root: PathBuf,
-    _lock: File,
+    /// Where the disk is built if it goes on another drive.
+    other: Option<OtherDrive>,
+    _lock: Lock,
 }
 
 impl Staging {
@@ -448,27 +555,98 @@ impl Staging {
         self.root.join(STAGED_FOLDER)
     }
 
-    pub(crate) fn new(context: &Context, copy: &Machine) -> Result<Self> {
+    /// Nothing if the copy's name is another's by now: see [`crate::new_folder`].
+    pub(crate) fn new(context: &Context, copy: &Machine) -> Result<Option<Self>> {
         let root = staging_root(context).join(&copy.id);
-        fs::create_dir_all(&root)?;
-        let lock = File::create(root.join(LOCK_FILE))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| Failure::new("This copy is being made already."))?;
-        let staging = Self { root, _lock: lock };
-        let _ = fs::remove_dir_all(staging.folder());
-        fs::create_dir(staging.folder())?;
-        if let Some(other) = other_drive_staging(copy) {
-            fs::write(staging.root.join(OTHER_DRIVE_NOTE), other.to_string_lossy().as_bytes())?;
-            let _ = fs::remove_dir_all(&other);
-            fs::create_dir(&other)?;
+        let Some(lock) = Self::take(context, &root)? else { return Ok(None) };
+        let mut staging = Self { root, other: None, _lock: lock };
+        let begun = staging.begin(context, copy);
+        if !matches!(begun, Ok(true)) {
+            staging.take_away(context);
         }
-        Ok(staging)
+        Ok(begun?.then_some(staging))
+    }
+
+    fn begin(&mut self, context: &Context, copy: &Machine) -> Result<bool> {
+        if copy.folder(context).exists() {
+            return Ok(false);
+        }
+        fs::create_dir(self.folder())?;
+        if !copy.disk_folder.is_empty() {
+            let made = OtherDrive::make(Path::new(&copy.disk_folder))?;
+            // Noted once it is there, as a sweep goes by which folder it is.
+            made.note(&self.root).inspect_err(|_| made.remove())?;
+            self.other = Some(made);
+        }
+        Ok(true)
+    }
+
+    /// What is built, as a machine in a context of its own: its folder is here, and so are its files.
+    pub(crate) fn as_a_machine(&self, context: &Context, copy: &Machine) -> (Context, Machine) {
+        let mut there = context.clone();
+        there.paths.machines.clone_from(&self.root);
+        let (from, to) = (copy.folder(context), self.folder());
+        let inside = |path: &str| rerooted(path, &from, &to);
+        let mut built = Machine {
+            id: STAGED_FOLDER.to_owned(),
+            disk: inside(&copy.disk),
+            vars: inside(&copy.vars),
+            iso: inside(&copy.iso),
+            opencore: inside(&copy.opencore),
+            android_data: inside(&copy.android_data),
+            ..copy.clone()
+        };
+        if let Some(other) = &self.other {
+            built.disk = rerooted(&copy.disk, Path::new(&copy.disk_folder), &other.path);
+            built.disk_folder = other.path.to_string_lossy().into_owned();
+        }
+        (there, built)
+    }
+
+    /// Puts what was built in place: its disk on another drive first, then the machine, which the library sees
+    /// from then on.
+    pub(crate) fn put_in_place(&self, context: &Context, copy: &Machine) -> Result<()> {
+        if let Some(other) = &self.other {
+            put_in_its_place(&other.path, Path::new(&copy.disk_folder))?;
+        }
+        put_in_its_place(&self.folder(), &copy.folder(context)).inspect_err(|_| {
+            // Back to where it goes with the rest.
+            if let Some(other) = &self.other {
+                let _ = fs::rename(&copy.disk_folder, &other.path);
+            }
+        })
+    }
+
+    /// Takes away what is still here, which after [`Staging::put_in_place`] is nothing of the machine.
+    pub(crate) fn take_away(&self, context: &Context) {
+        if let Some(other) = &self.other {
+            other.remove();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir(staging_root(context));
+    }
+
+    /// Makes `root` and has its lock, unless somebody has one of that name. Another copy that has ended takes
+    /// the folder that all are in away if it finds nothing there, and a sweep one that has no owner yet.
+    fn take(context: &Context, root: &Path) -> Result<Option<Lock>> {
+        fs::create_dir_all(staging_root(context))?;
+        let file = root.join(LOCK_FILE);
+        let made = fs::create_dir(root).and_then(|()| File::create(&file));
+        let lock = match made {
+            Err(why) if matches!(why.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {
+                return Ok(None);
+            }
+            made => made?,
+        };
+        Ok(left_over::take(lock, &file))
     }
 
     /// Where an extra disk of the copy's is built. None for one whose way there isn't plain.
     fn extra_disk(&self, copy: &Machine, context: &Context, disk: &str) -> Option<PathBuf> {
-        let (home, staged) = match other_drive_staging(copy) {
-            Some(other) if is_beside_far_disk(copy, disk) => (PathBuf::from(&copy.disk_folder), other),
+        let (home, staged) = match &self.other {
+            Some(other) if is_beside_far_disk(copy, disk) => {
+                (PathBuf::from(&copy.disk_folder), other.path.clone())
+            }
             _ => (copy.folder(context), self.folder()),
         };
         let inside = Path::new(disk).strip_prefix(home).ok()?;
@@ -479,53 +657,13 @@ impl Staging {
     /// Where the disk is built.
     fn disk(&self, copy: &Machine, context: &Context) -> PathBuf {
         let name = Path::new(&copy.disk).file_name().unwrap_or_default();
-        match other_drive_staging(copy) {
-            Some(other) => other.join(name),
+        match &self.other {
+            Some(other) => other.path.join(name),
             None => self
                 .folder()
                 .join(Path::new(&copy.disk).strip_prefix(copy.folder(context)).unwrap_or(name.as_ref())),
         }
     }
-}
-
-/// The folder a disk on another drive is built in, beside the one it becomes.
-fn other_drive_staging(copy: &Machine) -> Option<PathBuf> {
-    let folder = Path::new(&copy.disk_folder);
-    let name = folder.file_name()?.to_string_lossy();
-    (!copy.disk_folder.is_empty()).then(|| folder.with_file_name(format!("{OTHER_DRIVE_PREFIX}{name}")))
-}
-
-/// Takes away what a copy cut short left: one whose lock nobody holds. A disk built on another drive
-/// goes with it. One already moved into place there, whose machine never came, stays: by now it can hold
-/// disks of the user's or of another machine, and nothing in there says whose they are.
-pub fn sweep_abandoned(context: &Context) {
-    let root = staging_root(context);
-    for id in sorted_names(&root) {
-        let place = root.join(&id);
-        let Ok(lock) = File::open(place.join(LOCK_FILE)) else {
-            let _ = fs::remove_dir_all(&place);
-            continue;
-        };
-        if flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
-            continue;
-        }
-        if let Ok(other) = fs::read_to_string(place.join(OTHER_DRIVE_NOTE)) {
-            let other = PathBuf::from(other);
-            let named_by_us =
-                other.file_name().is_some_and(|name| name.to_string_lossy().starts_with(OTHER_DRIVE_PREFIX));
-            if named_by_us {
-                let _ = fs::remove_dir_all(&other);
-                let placed = other.with_file_name(&id);
-                if placed.exists() && !context.paths.machines.join(&id).exists() {
-                    let why = "may be of a copy that was cut short, and was kept";
-                    let _ = write_log(context, &format!("{} {why}", placed.display()));
-                }
-            }
-        }
-        let _ = fs::remove_dir_all(&place);
-        let _ = write_log(context, &format!("Took away a copy of a machine that was cut short: {id}"));
-    }
-    let _ = fs::remove_dir(&root);
 }
 
 /// Copies one file, sharing its blocks where the drive can, keeping what it's allowed to be.
@@ -538,7 +676,21 @@ fn copy_file(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// A disk goes this way whatever its size, as it may be nearly all holes, which stay holes.
+/// Tries a direct `FICLONE` with matched `+C` (`FS_NOCOW_FL`) first so btrfs reflinks succeed
+/// across mixed COW/NOCOW directories, falling back to `cp --reflink=auto --preserve=mode`.
 fn copy_with_cp(from: &Path, to: &Path) -> Result<()> {
+    let mode = fs::metadata(from)?.mode() & 0o7777;
+    if let Ok(src) = File::open(from)
+        && let Ok(dst) = OpenOptions::new().write(true).create_new(true).mode(mode).open(to)
+    {
+        match_nocow_flag(&dst, &src);
+        if ioctl_ficlone(&dst, &src).is_ok() {
+            fs::set_permissions(to, fs::Permissions::from_mode(mode))?;
+            return Ok(());
+        }
+        drop(dst);
+        let _ = fs::remove_file(to);
+    }
     let done = Command::new("cp")
         .args(["--reflink=auto", "--preserve=mode"])
         .arg("--")
@@ -654,13 +806,14 @@ fn copy_far_disks(context: &Context, source: &Machine, copy: &Machine, staging: 
 
 /// What of the machine's folder is no part of the machine as it is, and goes in no copy and no export: any disk
 /// that isn't one of its own, snapshots of such a disk, and what only its own next task needs.
-pub(crate) fn no_part_of_it(context: &Context, machine: &Machine) -> Vec<PathBuf> {
+pub(crate) fn no_part_of_it(context: &Context, machine: &Machine) -> Result<Vec<PathBuf>> {
     let is_attached = |file: &PathBuf| machine.extra_disks.iter().any(|disk| Path::new(&disk.path) == file);
-    let mut found = others_in_folder(context, machine);
+    let mut found = others_in_folder(context, machine)?;
     found.retain(|file| !is_attached(file));
-    found.extend(files_of_others(context, machine));
+    found.extend(files_of_others(context, machine)?);
     found.extend(crate::own_files::notes(context, machine));
-    found
+    found.extend(crate::lease::file_in(&machine.folder(context))?);
+    Ok(found)
 }
 
 /// The copy's files, all in the staging folder.
@@ -688,8 +841,12 @@ fn build(
     let from = source.folder(context);
     if from.is_dir() {
         fs::set_permissions(staging.folder(), fs::metadata(&from)?.permissions())?;
-        let mut files = no_part_of_it(context, source);
+        let mut files = no_part_of_it(context, source)?;
         files.push(PathBuf::from(&source.disk));
+        if plan.goes_again() {
+            // Somebody's own of that name stays with the original.
+            files.push(from.join(crate::lease::LEASE_FILE));
+        }
         // Nor an earlier one of any size, whose name the copy's disk can have, unless it is an extra one.
         let earlier =
             [DISK_FILE, RAW_DISK_FILE].into_iter().filter(|name| !is_extra_disk(source, &from, name));
@@ -703,9 +860,6 @@ fn build(
     if copy.throwaway && !source.throwaway {
         crate::throwaway::keep_notes(&staging.folder())?;
     }
-    if plan.delete_when_stopped {
-        crate::throwaway::mark_for_deletion(&staging.folder())?;
-    }
     let token_file = staging.folder().join(copy.token_file(context).file_name().unwrap_or_default());
     if !waiting_before {
         // The original's waiting token was made by this duplicate, while it was off, so no guest can
@@ -717,49 +871,73 @@ fn build(
     if let Some(problem) = copy.problems(max_vram_gib_for(context, copy)).into_iter().next() {
         return Err(Failure(problem));
     }
-    write_json(&staging.folder().join(MACHINE_FILE), copy)
-}
-
-/// Puts the copy in place: its disk on another drive first, then the machine, which the library
-/// sees from then on.
-fn put_in_place(context: &Context, copy: &Machine, staging: &Staging) -> Result<()> {
-    if let Some(other) = other_drive_staging(copy) {
-        fs::rename(&other, &copy.disk_folder)?;
+    write_json(&staging.folder().join(MACHINE_FILE), copy)?;
+    if plan.goes_again() {
+        // Last, as it holds for the settings as they are now.
+        crate::lease::write(&staging.folder(), &copy.id, plan.lease.as_deref(), plan.delete_when_stopped)?;
     }
-    fs::rename(staging.folder(), copy.folder(context))?;
     Ok(())
 }
 
-/// The duplicate task: makes the copy called `name`. The original is only read, but for a new token
+/// Builds the copy and puts it in place, with the original's disks held.
+fn make(
+    context: &Context,
+    task: &Task,
+    source: &Machine,
+    plan: &DuplicatePlan,
+    staging: &Staging,
+) -> Result<()> {
+    let _held = hold_raw_disks(source, |disk| is_in_own_folders(context, source, disk))?;
+    let _snapshots = hold_snapshot_disks(context, source)?;
+    // A waiting token from before may be the original guest's already, after a change cut short, so
+    // the copy keeps it to reach its guest, and both move on from it once more.
+    let waiting_before = crate::token_change::next_token_file(context, source).exists();
+    // Before the copy, so a crash once it's in place can't leave the original on the shared token.
+    // A copy that then fails costs the original no more than a change of token it didn't need.
+    crate::token_change::plan_token_change(context, source)?;
+    build(context, task, source, plan, staging, waiting_before)?;
+    staging.put_in_place(context, &plan.copy)
+}
+
+/// The duplicate task, by its words: the copy's name, which can be any, and after it what the copy is to be.
+pub(crate) fn run(task: &mut Task, words: &[String]) -> Result<()> {
+    let (name, rest) = words.split_first().map_or(("", words), |(name, rest)| (name.as_str(), rest));
+    let said = |word: &str| rest.iter().any(|given| given == word);
+    duplicate_for(task, name, said(THROWAWAY_WORD), said(DELETE_WORD), crate::lease::said(rest))
+}
+
+/// Makes the copy called `name`. The original is only read, but for a new token
 /// its guest is moved to at its next start.
 pub fn duplicate(task: &mut Task, name: &str, throwaway: bool, delete_when_stopped: bool) -> Result<()> {
+    duplicate_for(task, name, throwaway, delete_when_stopped, None)
+}
+
+/// The same for a program that gets `lease` for the copy, which is a throwaway then.
+fn duplicate_for(
+    task: &mut Task,
+    name: &str,
+    throwaway: bool,
+    delete_when_stopped: bool,
+    lease: Option<&str>,
+) -> Result<()> {
     let (context, source) = (task.context, task.machine.clone());
     sweep_abandoned(context);
     if delete_when_stopped && !throwaway {
         return Err(Failure::new("Only a throwaway copy can be deleted once it has stopped."));
     }
-    let plan = DuplicatePlan { delete_when_stopped, ..plan_duplicate(context, &source, name, throwaway)? };
-    let _held = hold_raw_disks(&source, |disk| is_in_own_folders(context, &source, disk))?;
-    let _snapshots = hold_snapshot_disks(context, &source)?;
-    // A waiting token from before may be the original guest's already, after a change cut short, so
-    // the copy keeps it to reach its guest, and both move on from it once more.
-    let waiting_before = crate::token_change::next_token_file(context, &source).exists();
-    // Before the copy, so a crash once it's in place can't leave the original on the shared token.
-    // A copy that then fails costs the original no more than a change of token it didn't need.
-    crate::token_change::plan_token_change(context, &source)?;
-    let staging = Staging::new(context, &plan.copy)?;
-    let made = build(context, task, &source, &plan, &staging, waiting_before)
-        .and_then(|()| put_in_place(context, &plan.copy, &staging));
-    if let Err(failure) = made {
-        if let Some(other) = other_drive_staging(&plan.copy) {
-            let _ = fs::remove_dir_all(other);
-        }
-        let _ = fs::remove_dir_all(&staging.root);
-        let _ = fs::remove_dir(staging_root(context));
-        return Err(failure);
+    if lease.is_some_and(|lease| !throwaway || !crate::lease::is_lease(lease)) {
+        return Err(Failure::new(NO_LEASE));
     }
-    let _ = fs::remove_dir_all(&staging.root);
-    let _ = fs::remove_dir(staging_root(context));
+    let plan = || {
+        let plan = plan_duplicate(context, &source, name, throwaway)?;
+        let plan = DuplicatePlan { delete_when_stopped, lease: lease.map(str::to_owned), ..plan };
+        plan.check_goes_again(context)?;
+        Ok(plan)
+    };
+    let (plan, staging) = with_a_free_name(plan, |plan| Staging::new(context, &plan.copy))?;
+    let made = make(context, task, &source, &plan, &staging);
+    staging.take_away(context);
+    made?;
     let _ = write_log(context, &format!("{} was copied to {}", source.id, plan.copy.id));
     for disk in &plan.disks_left_out {
         let _ = write_log(context, &format!("Its disk {disk} was not copied"));

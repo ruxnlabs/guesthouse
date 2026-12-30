@@ -182,7 +182,8 @@ mod tests {
     const SLOT: u64 = 0x1f_0000;
 
     fn buffer(xe: &mut FakeXe, vm: u32, size: u64, address: u64) -> u32 {
-        let new = NewBuffer { size, placement: 1, flags: 0, cpu_caching: abi::CPU_CACHING_WRITE_BACK };
+        let new =
+            NewBuffer { size, placement: 1, flags: 0, vm_id: 0, cpu_caching: abi::CPU_CACHING_WRITE_BACK };
         let handle = xe.create_buffer(&new).unwrap();
         let op = BindOp {
             op: abi::BIND_MAP,

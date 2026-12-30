@@ -43,6 +43,8 @@ pub const IO_AT_START_GIB: u64 = 1;
 /// the host can go there. On a 16 GiB PC every GiB kept here is one a program can't have open.
 pub const FREE_AT_START_GIB: u64 = 1;
 const KIB: u64 = 1024;
+/// Where ZFS says how much RAM its cache of files has, below `/proc`: a name, a type and a number on a line.
+const ZFS_CACHE: &str = "spl/kstat/zfs/arcstats";
 
 /// Where the kernel says what it keeps time by, from the folder of the CPUs beside it.
 const CLOCK_SOURCE_FOLDER: &str = "clocksource/clocksource0";
@@ -358,6 +360,69 @@ pub fn fits_now(context: &Context, ram_bytes: u64) -> Option<String> {
     (!room_for(ram_bytes, available, swap)).then(|| short_now(ram_bytes, available))
 }
 
+/// How a machine with no GPU fits in what is free now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlainRoom {
+    Fits,
+    /// It can start, and the PC gets short of RAM once the guest has used all of its own.
+    Tight(String),
+    None(String),
+}
+
+/// Whether `ram_bytes` for a machine with no GPU fit in what's free now. Its RAM is ordinary memory, taken as
+/// the guest uses it: swap can back it, and what ZFS keeps of files makes room for it. Few guests use all of
+/// theirs, so there is only no room if not even half of it fits, or not all of it for a machine that takes its
+/// RAM `whole` as it starts. What can't be asked refuses nothing.
+pub fn plain_room(context: &Context, ram_bytes: u64, whole: bool) -> PlainRoom {
+    plain_room_for(context, ram_bytes, whole, None)
+}
+
+/// A live installer has its own RAM budget. Changing the machine's setting won't make it smaller.
+pub(crate) fn plain_room_for(
+    context: &Context,
+    ram_bytes: u64,
+    whole: bool,
+    fixed: Option<&str>,
+) -> PlainRoom {
+    if context.ram_limit.is_some_and(|limit| ram_bytes <= limit * GIB) {
+        return PlainRoom::Fits;
+    }
+    let text = fs::read_to_string(&context.meminfo).unwrap_or_default();
+    let Some(available) = field_bytes(&text, "MemAvailable") else { return PlainRoom::Fits };
+    let free = available + zfs_can_give(context);
+    let room = free + field_bytes(&text, "SwapFree").unwrap_or_default();
+    let wanted = ram_bytes.div_ceil(GIB);
+    if room < if whole { ram_bytes } else { ram_bytes / 2 } {
+        let subject = fixed.unwrap_or("This machine");
+        let less = if fixed.is_some() { "" } else { " Or give it less RAM." };
+        return PlainRoom::None(format!(
+            "{subject} needs {wanted} GiB of RAM, and {} {NO_ROOM_WORDS} right now, swap included. Close some \
+             programs, like a browser or a game, or stop another VM, and start it again.{less}",
+            room / GIB,
+        ));
+    }
+    if free < ram_bytes + FREE_AT_START_GIB * GIB {
+        let subject = fixed.unwrap_or("It");
+        let less = if fixed.is_some() { "" } else { ", or give the machine less" };
+        return PlainRoom::Tight(format!(
+            "{subject} has {wanted} GiB of RAM, and this PC had {} GiB free as it started. If both get slow, \
+             close some programs{less}.",
+            free / GIB,
+        ));
+    }
+    PlainRoom::Fits
+}
+
+/// What ZFS holds of files in RAM and gives back when it is needed, which `MemAvailable` doesn't count.
+fn zfs_can_give(context: &Context) -> u64 {
+    let text = fs::read_to_string(context.processes.join(ZFS_CACHE)).unwrap_or_default();
+    let value = |name: &str| {
+        let line = text.lines().find(|line| line.split_whitespace().next() == Some(name))?;
+        line.split_whitespace().nth(2)?.parse::<u64>().ok()
+    };
+    value("size").zip(value("c_min")).map_or(0, |(size, least)| size.saturating_sub(least))
+}
+
 /// Whether the guest's RAM and IO space fit in RAM, with what has to stay free beside them in RAM
 /// or swap.
 fn room_for(ram_bytes: u64, available: u64, swap: u64) -> bool {
@@ -399,9 +464,13 @@ pub fn plain_ram_limit(context: &Context) -> u64 {
     (total.saturating_sub(host_keeps(total, host_use(context))) / GIB).max(1)
 }
 
-/// The most RAM this machine can have. A GPU machine that's running counts its own as free.
+/// The most RAM this machine can have. A GPU machine that's running counts its own as free. A PC that doesn't
+/// say how much it has sets no limit to one with no GPU.
 pub fn ram_limit_for(context: &Context, machine: &Machine) -> Result<u64> {
     if !machine.has_gpu() {
+        if total_ram(context) == 0 {
+            return Ok(u64::MAX);
+        }
         return Ok(plain_ram_limit(context));
     }
     if let Some(limit) = context.ram_limit {

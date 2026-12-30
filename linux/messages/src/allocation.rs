@@ -323,11 +323,13 @@ impl<'a> DestroyAllocation<'a> {
 /// A request to open a resource another process made.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenResource {
+    pub device: u32,
     pub shared: u32,
     pub count: usize,
 }
 
 impl OpenResource {
+    const DEVICE: usize = HEADER_SIZE;
     const SHARED: usize = 0x20;
     const COUNT: usize = 0x24;
     const ANSWER_FIXED_SIZE: usize = 0xF;
@@ -335,7 +337,7 @@ impl OpenResource {
 
     pub fn parse(message: &[u8]) -> Result<Self, Malformed> {
         let count = declared_count(message, Self::COUNT, HANDLE_SIZE)?;
-        Ok(Self { shared: u32_at(message, Self::SHARED)?, count })
+        Ok(Self { device: u32_at(message, Self::DEVICE)?, shared: u32_at(message, Self::SHARED)?, count })
     }
 
     fn answer_size(&self) -> usize {
@@ -354,6 +356,22 @@ impl OpenResource {
         handles.iter().for_each(|&handle| put_u32(out, handle));
         pad_to(out, self.answer_size());
     }
+}
+
+/// If a `MakeResident` request is the guest kernel's own single-allocation call for a device
+/// (non-zero device, zero paging queue, one allocation), returns `(device, allocation)`.
+/// Short or paging-queue requests return `None`.
+pub fn kernel_make_resident(message: &[u8]) -> Option<(u32, u32)> {
+    const DEVICE: usize = HEADER_SIZE;
+    const PAGING_QUEUE: usize = HEADER_SIZE + 4;
+    const COUNT: usize = HEADER_SIZE + 12;
+    const FIRST_ALLOCATION: usize = HEADER_SIZE + 16;
+    let device = u32_at(message, DEVICE).ok().filter(|&device| device != 0)?;
+    if u32_at(message, PAGING_QUEUE).ok()? != 0 || u32_at(message, COUNT).ok()? != 1 {
+        return None;
+    }
+    let allocation = u32_at(message, FIRST_ALLOCATION).ok().filter(|&handle| handle != 0)?;
+    Some((device, allocation))
 }
 
 /// The allocation in a lock request.
@@ -557,7 +575,7 @@ mod tests {
 
     #[test]
     fn open_resource_answers_have_room_for_every_handle() {
-        let request = OpenResource { shared: 1, count: 3 };
+        let request = OpenResource { device: 0, shared: 1, count: 3 };
         let mut out = Vec::new();
         request.answer(9, &[1, 2, 3], &mut out);
         assert_eq!(out.len(), 24);
@@ -565,5 +583,46 @@ mod tests {
         request.refuse(&mut out);
         assert_eq!(out.len(), 24);
         assert_eq!(u32_at(&out, 4), Ok(Status::INVALID_PARAMETER.0));
+    }
+
+    #[test]
+    fn open_resource_reads_device_and_kernel_make_resident_parses_single_no_queue() {
+        let mut open = vec![0; 0x30];
+        set_u32(&mut open, 0x18, 0x4000_4980);
+        set_u32(&mut open, 0x20, 0x4001_fd80);
+        set_u32(&mut open, 0x24, 1);
+        let parsed = OpenResource::parse(&open).unwrap();
+        assert_eq!((parsed.device, parsed.shared, parsed.count), (0x4000_4980, 0x4001_fd80, 1));
+
+        let mut resident = vec![0; 0x30];
+        set_u32(&mut resident, 0x18, 0x4000_4980);
+        set_u32(&mut resident, 0x1C, 0);
+        set_u32(&mut resident, 0x20, 3);
+        set_u32(&mut resident, 0x24, 1);
+        set_u32(&mut resident, 0x28, 0x4001_fd40);
+        assert_eq!(kernel_make_resident(&resident), Some((0x4000_4980, 0x4001_fd40)));
+
+        // Short message.
+        assert_eq!(kernel_make_resident(&resident[..HEADER_SIZE]), None);
+
+        // Zero device.
+        let mut no_device = resident.clone();
+        set_u32(&mut no_device, 0x18, 0);
+        assert_eq!(kernel_make_resident(&no_device), None);
+
+        // Non-zero paging queue.
+        let mut with_queue = resident.clone();
+        set_u32(&mut with_queue, 0x1C, 0x4000_1100);
+        assert_eq!(kernel_make_resident(&with_queue), None);
+
+        // Count != 1.
+        let mut multi = resident.clone();
+        set_u32(&mut multi, 0x24, 2);
+        assert_eq!(kernel_make_resident(&multi), None);
+
+        // Zero allocation.
+        let mut zero_alloc = resident;
+        set_u32(&mut zero_alloc, 0x28, 0);
+        assert_eq!(kernel_make_resident(&zero_alloc), None);
     }
 }

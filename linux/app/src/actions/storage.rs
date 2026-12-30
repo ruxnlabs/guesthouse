@@ -21,14 +21,15 @@ use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::disk_image::format::DiskFormat;
 use guesthouse_app_core::extra_disks::{
-    add_virtual_disk, attach_virtual_disk, grow_virtual_disk, mount_iso, remove_virtual_disk,
+    ChosenDisk, add_virtual_disk, attach_virtual_disk, grow_chosen_disk, mount_iso, remove_chosen_disk,
 };
 use guesthouse_app_core::host_drives::{
     OtherMachines, add_drive, host_drives, partitions_access_command, remove_drive, remove_partition,
     why_not_offered, why_partition_not_offered,
 };
 use guesthouse_app_core::library::eject;
-use guesthouse_app_core::machine::{Drive, Machine, load};
+use guesthouse_app_core::machine::{Drive, Machine, load_known};
+use guesthouse_app_core::snapshots::stays_in_going_back;
 use guesthouse_app_core::system_drive::use_image;
 use guesthouse_app_core::tasks::launch;
 use guesthouse_ui::areas::storage::{
@@ -49,6 +50,8 @@ pub struct StorageState {
     pub stale: BTreeSet<String>,
     /// The open question, and the machine it is about.
     pub asking: Option<(String, StorageAsk)>,
+    /// Which disk an open question about an extra one is for, as its user saw it.
+    asked_disk: Option<ChosenDisk>,
     /// The open explanation, by its id.
     pub explained: Option<String>,
 }
@@ -67,7 +70,7 @@ pub enum StorageMsg {
     /// The step that needs root for a drive to start from, or why there is none.
     StartAccess(String, Result<StorageAsk, String>),
     /// What a switch of the machine's backend takes, or why there can't be one.
-    SwitchPlanned(String, Result<String, String>),
+    SwitchPlanned(String, bool, Result<String, String>),
     /// What a copy costs, or why there can't be one.
     Planned(String, Result<String, String>),
     /// The export fits where it was asked to go, or why not.
@@ -118,6 +121,7 @@ pub fn act(app: &mut App, action: StorageAction) {
         StorageAction::AskGrowExtra(path) => {
             let Some(Some(size)) = read.and_then(|read| read.extra.get(&path).copied()) else { return };
             let smallest = size.trunc() as u32 + 1;
+            ask_about(app, &machine, &path);
             ask(app, &id, StorageAsk::Grow { path: Some(path), smallest, size: smallest.to_string() });
         }
         StorageAction::ChooseIso => {
@@ -147,11 +151,17 @@ pub fn act(app: &mut App, action: StorageAction) {
             let asker = crate::actions::PathFor::Storage(PathFor::AttachDisk(id));
             app.choose_paths_as(open_file("Attach"), "Attach Virtual Disk", filter, asker);
         }
-        StorageAction::AskRemoveDisk(path) => ask(app, &id, StorageAsk::RemoveDisk { path }),
+        StorageAction::AskRemoveDisk(path) => {
+            ask_about(app, &machine, &path);
+            ask(app, &id, StorageAsk::RemoveDisk { path });
+        }
         StorageAction::RemoveDisk { delete } => {
-            if let Some(StorageAsk::RemoveDisk { path }) = take_ask(app, &id) {
+            if let Some(StorageAsk::RemoveDisk { path }) = take_ask(app, &id)
+                && let Some(disk) = asked_about(app, &path)
+            {
                 change(app, &id, "remove disk", move |context, machine| {
-                    remove_virtual_disk(context, machine, &path, delete)
+                    *machine = remove_chosen_disk(context, &disk, delete)?;
+                    Ok(())
                 });
             }
         }
@@ -189,16 +199,21 @@ pub fn act(app: &mut App, action: StorageAction) {
             app.areas.storage.asking = None;
             change(app, &id, "use disk image", use_image);
         }
-        StorageAction::AskSwitchBackend => backend::plan_switch(app, &machine),
+        StorageAction::AskSwitchBackend => backend::plan_switch(app, &machine, false),
+        StorageAction::AskCopyBackend => backend::plan_switch(app, &machine, true),
         StorageAction::LeaveVirtio => backend::leave_virtio(app, &machine),
         StorageAction::AskPutOldDiskBack => backend::ask_put_back(app, &machine),
         StorageAction::AskForgetOldDisk => backend::ask_forget(app, &machine),
         StorageAction::TakeSnapshot => ask(app, &id, StorageAsk::TakeSnapshot { name: String::new() }),
         StorageAction::AskGoBack(tag) => {
             let Some((snapshot, when)) = find_snapshot(read, &tag) else { return };
+            let mut stays = stays_in_going_back(&machine);
+            if !stays.is_empty() {
+                stays.push(' ');
+            }
             let body = format!(
                 "Everything done on {} since {when} is lost: files, programs and changes to the guest. If the \
-                 disk grew since then, it shrinks back. Other snapshots stay. This cannot be undone.",
+                 disk grew since then, it shrinks back. Other snapshots stay. {stays}This cannot be undone.",
                 machine.name
             );
             ask(app, &id, StorageAsk::GoBack { tag, title: format!("Go Back to {}?", snapshot), body });
@@ -233,6 +248,26 @@ pub fn act(app: &mut App, action: StorageAction) {
         StorageAction::Import => copies::ask_import(app),
         StorageAction::Confirm => confirm(app, &machine),
         StorageAction::Cancel => app.areas.storage.asking = None,
+    }
+}
+
+/// Keeps which extra disk the next question is for: the one the page shows, as it was read for that.
+fn ask_about(app: &mut App, machine: &Machine, path: &str) {
+    let shown = app.areas.storage.reads.get(&machine.id).and_then(|read| read.chosen.get(path));
+    app.areas.storage.asked_disk = Some(shown.cloned().unwrap_or_else(|| ChosenDisk::of(machine, path)));
+}
+
+/// The disk the question that was just answered is for.
+fn asked_about(app: &mut App, path: &str) -> Option<ChosenDisk> {
+    app.areas.storage.asked_disk.take().filter(|disk| disk.path == path)
+}
+
+/// Another machine has this id now. Nothing that was read of the one before is its, and no question.
+pub fn forget(app: &mut App, id: &str) {
+    let state = &mut app.areas.storage;
+    state.reads.remove(id);
+    if state.asking.as_ref().is_some_and(|(about, _)| about == id) {
+        (state.asking, state.asked_disk) = (None, None);
     }
 }
 
@@ -274,11 +309,10 @@ fn confirm(app: &mut App, machine: &Machine) {
             match path {
                 None => launch_with(app, machine, "grow", vec![gib.to_string()]),
                 Some(path) => {
-                    let machine = machine.clone();
+                    let Some(disk) = asked_about(app, &path) else { return };
                     app.jobs.spawn(format!("grow disk {id}"), move |context| {
-                        let grown =
-                            grow_virtual_disk(context, &machine, &path, gib).map_err(|failure| failure.0);
-                        Message::Storage(StorageMsg::Changed(machine.id.clone(), grown))
+                        let grown = grow_chosen_disk(context, &disk, gib).map_err(|failure| failure.0);
+                        Message::Storage(StorageMsg::Changed(disk.which.id, grown))
                     });
                 }
             }
@@ -382,8 +416,8 @@ fn give_access(app: &mut App, machine: &Machine, drive: &str) {
     }
 }
 
-/// Changes machine `id` with an `app-core` call that saves it, on a job's thread; the machine comes
-/// back as `Message::Saved`, and what refused it as a problem.
+/// Changes the machine the window has as `id` with an `app-core` call that saves it, on a job's thread, and no
+/// other that got the id by then; the machine comes back as `Message::Saved`, and what refused it as a problem.
 fn change(
     app: &mut App,
     id: &str,
@@ -391,10 +425,10 @@ fn change(
     change: impl FnOnce(&Context, &mut Machine) -> guesthouse_app_core::Result<()> + Send + 'static,
 ) {
     app.writes += 1;
-    let id = id.to_owned();
+    let (id, which) = (id.to_owned(), app.which(id));
     app.jobs.spawn(format!("{what} {id}"), move |context| {
-        let saved =
-            load(context, &id).and_then(|mut machine| change(context, &mut machine).map(|()| machine));
+        let saved = load_known(context, &which)
+            .and_then(|mut machine| change(context, &mut machine).map(|()| machine));
         Message::Saved(id, saved.map(Box::new).map_err(|failure| failure.0))
     });
 }
@@ -464,7 +498,7 @@ pub fn chosen(app: &mut App, what: PathFor, paths: Vec<PathBuf>) {
 
 /// Whether the machine's extra disks are raw ones, as on the native backend.
 fn takes_raw(app: &App, id: &str) -> bool {
-    app.entry(id).is_some_and(|entry| DiskFormat::on(entry.machine.vmm_backend) == DiskFormat::Raw)
+    app.entry(id).is_some_and(|entry| DiskFormat::of_main(&entry.machine) == DiskFormat::Raw)
 }
 
 /// Whether the file's name ends in `.extension`, in any case.
@@ -503,7 +537,7 @@ pub fn took(app: &mut App, msg: StorageMsg) {
         StorageMsg::StartOffered(id, list) => start_drive::offered(app, &id, list),
         StorageMsg::StartsFromDrive(id, set) => start_drive::set(app, &id, set),
         StorageMsg::StartAccess(id, step) => start_drive::step(app, &id, step),
-        StorageMsg::SwitchPlanned(id, planned) => backend::planned(app, &id, planned),
+        StorageMsg::SwitchPlanned(id, keep, planned) => backend::planned(app, &id, keep, planned),
         StorageMsg::Planned(id, planned) => copies::planned(app, &id, planned),
         StorageMsg::ExportPlanned(id, path, planned) => copies::export_planned(app, &id, path, planned),
         StorageMsg::Imported(made) => copies::imported(app, made),

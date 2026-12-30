@@ -55,39 +55,46 @@ pub fn needs_image(machine: &Machine, what: &str) -> Result<()> {
 
 /// Has the machine start from the drive `given`, by any path to it or its name.
 pub fn use_drive(context: &Context, machine: &mut Machine, given: &str) -> Result<()> {
-    must_be_off(context, machine)?;
-    if machine.installing {
-        return Err(Failure::new(FINISH_INSTALL));
-    }
-    if crate::vmm_backend::runs_native(machine) {
-        return Err(Failure::new(NOT_NATIVE));
-    }
-    // What is wrong with the machine is said before anything about the drive.
-    let system_drive = choose(context, machine, given)?;
-    look_at_system_drive(context, &system_drive)?;
-    save_with(context, machine, Some(system_drive))
+    let choose_for = |machine: &Machine| {
+        must_be_off(context, machine)?;
+        if machine.installing {
+            return Err(Failure::new(FINISH_INSTALL));
+        }
+        if crate::vmm_backend::runs_native(machine) {
+            return Err(Failure::new(NOT_NATIVE));
+        }
+        choose(context, machine, given)
+    };
+    // What is wrong with the machine is said before anything about the drive, which has to be opened.
+    let looked_at = choose_for(machine)?;
+    look_at_system_drive(context, &looked_at)?;
+    machine.change(context, |machine| {
+        if choose_for(machine)? != looked_at {
+            return Err(Failure(format!("The drive {given} was changed meanwhile. Try again.")));
+        }
+        start_from(context, machine, Some(looked_at))
+    })
 }
 
 /// Has the machine start from its disk image again.
 pub fn use_image(context: &Context, machine: &mut Machine) -> Result<()> {
-    must_be_off(context, machine)?;
-    save_with(context, machine, None)
+    machine.change(context, |machine| {
+        must_be_off(context, machine)?;
+        start_from(context, machine, None)
+    })
 }
 
-/// Saves the machine with this drive, or leaves it as it was.
-fn save_with(context: &Context, machine: &mut Machine, drive: Option<SystemDrive>) -> Result<()> {
+/// Sets the drive in settings that are held. What a start from it needs is made first: with no settings that
+/// name the drive, it is only there.
+fn start_from(context: &Context, machine: &mut Machine, drive: Option<SystemDrive>) -> Result<()> {
     // With 0.20 to 0.22 the drive's Windows had the image's token, and it still knows only that one.
     let known = machine.system_drive.as_ref().filter(|before| {
         !before.is_whole_and_known() && drive.as_ref().is_some_and(|now| now.id == before.id)
     });
     let its_token = known.map(|_| machine.token_file(context)).filter(|file| file.is_file());
-    let before = std::mem::replace(&mut machine.system_drive, drive);
-    let saved = machine.save(context).and_then(|()| prepare(context, machine, its_token.as_deref()));
-    if saved.is_err() {
-        machine.system_drive = before;
-        let _ = machine.save(context);
-    }
-    saved
+    machine.system_drive = drive;
+    machine.check_to_save(context)?;
+    prepare(context, machine, its_token.as_deref())
 }
 
 /// Makes what a start from the drive needs beside it, where it isn't there yet: firmware settings with
@@ -119,7 +126,7 @@ pub fn make_firmware(context: &Context, machine: &Machine) -> Result<()> {
 }
 
 /// What a drive's Windows can have in its folder.
-const ITS_FILES: [&str; 10] = [
+const ITS_FILES: [&str; 11] = [
     "vars.fd",
     "guest.token",
     "guest.token.next",
@@ -130,6 +137,7 @@ const ITS_FILES: [&str; 10] = [
     "gpu-identity.json",
     "display.json",
     "guest-driver-version",
+    crate::agent_link::MARK_FILE,
 ];
 
 /// Takes away what every drive's Windows has in the machine's folder. Anything else in there stays.
@@ -159,7 +167,7 @@ mod tests {
     fn saved(context: &Context) -> Machine {
         let machine = Machine { tpm: true, ..Machine::new("win", "Win", "/d.qcow2", "/v.fd") };
         machine.save(context).unwrap();
-        machine
+        machine.with_its_folder(context)
     }
 
     #[test]
@@ -186,19 +194,34 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_that_went_native_since_it_was_read_is_set_to_no_drive() {
+        let scratch = Scratch::new();
+        let context = pc_with_windows(&scratch);
+        let mut read = saved(&context);
+        let to_native = |machine: &mut Machine| {
+            machine.vmm_backend = crate::vmm_backend::VmmBackend::Native;
+            Ok(())
+        };
+        let native = read.clone().change(&context, to_native);
+        native.unwrap();
+        assert_eq!(use_drive(&context, &mut read, DRIVE).unwrap_err().0, NOT_NATIVE);
+        assert_eq!(load(&context, "win").unwrap().system_drive, None);
+    }
+
+    #[test]
     fn an_entry_that_goes_takes_only_what_the_drives_windows_had() {
         let scratch = Scratch::new();
         let context = pc_with_windows(&scratch);
         let mut machine = saved(&context);
         use_drive(&context, &mut machine, DRIVE).unwrap();
         let folder = machine.folder(&context);
-        crate::library::remove_entry(&context, &machine).unwrap();
+        crate::library::remove_entry(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
         assert!(!folder.exists());
         machine = saved(&context);
         use_drive(&context, &mut machine, DRIVE).unwrap();
         let theirs = machine.windows_folder(&context).join("notes.txt");
         fs::write(&theirs, "the user's").unwrap();
-        crate::library::remove_entry(&context, &machine).unwrap();
+        crate::library::remove_entry(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
         assert_eq!(fs::read_to_string(&theirs).unwrap(), "the user's");
         assert!(!machine.token_file(&context).exists() && !folder.join("machine.json").exists());
     }
@@ -211,6 +234,7 @@ mod tests {
         let mut machine = before.clone();
         assert!(use_drive(&context, &mut machine, "gone").is_err());
         machine.throwaway = true;
+        machine.save(&context).unwrap();
         let said = use_drive(&context, &mut machine, DRIVE).unwrap_err().0;
         assert!(said.contains("throwaway"), "{said}");
         assert_eq!(machine.system_drive, None);
@@ -271,5 +295,26 @@ mod tests {
         machine.system_drive = chosen();
         let said = needs_image(&machine, "It can't be exported").unwrap_err().0;
         assert!(said.starts_with("It can't be exported, as this machine starts from a drive"), "{said}");
+    }
+
+    #[test]
+    fn forgetting_a_drive_removes_its_sealed_agent_note_without_touching_the_images() {
+        let scratch = Scratch::new();
+        let context = pc_with_windows(&scratch);
+        let mut machine = saved(&context);
+        let image_mark = crate::agent_link::mark_file(&context, &machine);
+        crate::agent_link::write_mark(&context, &machine).unwrap();
+
+        use_drive(&context, &mut machine, DRIVE).unwrap();
+        let drive_mark = crate::agent_link::mark_file(&context, &machine);
+        assert_ne!(drive_mark, image_mark);
+        assert!(!drive_mark.exists());
+        crate::agent_link::write_mark(&context, &machine).unwrap();
+        assert!(drive_mark.is_file());
+
+        forget_drives(&context, &machine);
+        assert!(!drive_mark.exists());
+        assert!(!machine.folder(&context).join(DRIVES_FOLDER).exists());
+        assert!(image_mark.is_file(), "the image's own sealed note stays");
     }
 }

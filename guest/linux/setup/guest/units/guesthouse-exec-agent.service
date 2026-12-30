@@ -1,0 +1,27 @@
+[Unit]
+Description=Run what guesthouse-vm exec and cp on the host ask for
+# udev starts this once the host's port is there (71-guesthouse-exec-agent.rules), so it isn't enabled, and
+# a guest without the port never runs it.
+BindsTo=dev-virtio\x2dports-com.ruxn.guesthouse.agent.v2.device
+After=dev-virtio\x2dports-com.ruxn.guesthouse.agent.v2.device
+# A driver image from before the agent takes the program away again.
+ConditionFileIsExecutable=/usr/lib/nvfwd/guesthouse-exec-agent
+# A program that can't run here at all isn't tried for ever.
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=exec
+# As root: a command with --admin runs as root, and every other one as the user in /etc/nvfwd/account.conf.
+ExecStart=/usr/lib/nvfwd/guesthouse-exec-agent --protocol v2 --port /dev/virtio-ports/com.ruxn.guesthouse.agent.v2
+# Each command gets a cgroup of its own below the service's, by which all it started is ended with it.
+Delegate=yes
+# The agent ends its commands itself, and what is left after that goes with the service.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+# Whoever waits for a command of the last one only hears of its end from the next one.
+RestartSec=500ms
+# How the program ends when it gave way to a newer one, for which exec-agent.sh asks it.
+RestartForceExitStatus=75
+SuccessExitStatus=75

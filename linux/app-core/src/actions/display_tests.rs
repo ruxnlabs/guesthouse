@@ -618,7 +618,8 @@ fn a_driver_file_that_cant_be_read_is_no_package_at_all() {
 #[test]
 fn a_state_that_cant_be_saved_doesnt_stop_the_machine_and_is_said() {
     let (rig, _guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));
-    fs::create_dir_all(rig.machine.folder(&rig.context).join("display.json.new")).unwrap();
+    // Its name is taken by a folder.
+    fs::create_dir_all(rig.machine.folder(&rig.context).join("display.json/kept")).unwrap();
     let host = RecordingHost::default();
     let mut task = Task::new(&rig.context, &host, "start", rig.machine.clone());
     boot_display(&mut task).unwrap();

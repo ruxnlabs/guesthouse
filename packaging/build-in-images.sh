@@ -27,7 +27,11 @@ die() {
 }
 
 find_engine() {
-    ENGINE=$(command -v podman || command -v docker) || die "this needs podman or docker."
+    if [ -n "${CONTAINER_ENGINE:-}" ]; then
+        ENGINE=$(command -v "$CONTAINER_ENGINE") || die "$CONTAINER_ENGINE was not found."
+    else
+        ENGINE=$(command -v podman || command -v docker) || die "this needs podman or docker."
+    fi
     case ${ENGINE##*/} in
         podman) AS_USER=--userns=keep-id ;;
         *) AS_USER=--user=$(id -u):$(id -g) ;;
@@ -55,41 +59,56 @@ find_tree() {
 }
 
 in_image() {
-    driver_mount=
-    driver_flag=
+    run_image=$1
+    run_stage=$2
+    set -- run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home"
+    if [ -n "${CARGO_BUILD_JOBS:-${BUILD_JOBS:-}}" ]; then
+        set -- "$@" -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$BUILD_JOBS}"
+    fi
+    if [ -n "${BUILD_JOBS:-}" ]; then
+        set -- "$@" -e "BUILD_JOBS=$BUILD_JOBS"
+    fi
+    if [ -n "${XZ_OPT:-}" ]; then
+        set -- "$@" -e "XZ_OPT=$XZ_OPT"
+    fi
+    set -- "$@" -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE"
     if [ -n "$DISPLAY_DRIVER" ]; then
-        driver_mount="-v $DISPLAY_DRIVER:$DISPLAY_DRIVER:ro"
-        driver_flag="--display-driver $DISPLAY_DRIVER"
+        set -- "$@" -v "$DISPLAY_DRIVER:$DISPLAY_DRIVER:ro"
     fi
-    mcp_mount=
-    mcp_env=
     if [ -n "$MCP_DIR" ]; then
-        mcp_mount="-v $MCP_DIR:$MCP_DIR:ro"
-        mcp_env="-e GUESTHOUSE_MCP_DIR=$MCP_DIR"
+        set -- "$@" -v "$MCP_DIR:$MCP_DIR:ro" -e "GUESTHOUSE_MCP_DIR=$MCP_DIR"
     fi
-    tools_mount=
-    tools_env=
     if [ -n "$TOOLS" ]; then
-        tools_mount="-v $TOOLS:$TOOLS:ro"
-        tools_env="-e GUESTHOUSE_TOOLS=$TOOLS"
+        set -- "$@" -v "$TOOLS:$TOOLS:ro" -e "GUESTHOUSE_TOOLS=$TOOLS"
     fi
-    # BUILD_JOBS keeps a build to that many jobs at once, cargo's and ninja's, so a PC someone is using
-    # keeps room. CARGO_BUILD_JOBS alone still goes to cargo.
-    jobs_env=
-    [ -z "${CARGO_BUILD_JOBS:-${BUILD_JOBS:-}}" ] || jobs_env="-e CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$BUILD_JOBS}"
-    [ -z "${BUILD_JOBS:-}" ] || jobs_env="$jobs_env -e BUILD_JOBS=$BUILD_JOBS"
-    # shellcheck disable=SC2086 # empty, or a flag and its value, and no folder here has a space
-    "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" $jobs_env \
-        -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env \
-        $tools_mount $tools_env -w "$TREE" "$1" \
-        nice -n 19 sh packaging/build-release.sh --out "$OUT" $driver_flag "$2"
+    if [ -n "$DISPLAY_DRIVER" ]; then
+        set -- "$@" -w "$TREE" "$run_image" nice -n 19 sh packaging/build-release.sh --out "$OUT" --display-driver "$DISPLAY_DRIVER" "$run_stage"
+    else
+        set -- "$@" -w "$TREE" "$run_image" nice -n 19 sh packaging/build-release.sh --out "$OUT" "$run_stage"
+    fi
+    "$ENGINE" "$@"
 }
 
-image_for() {
+# Sets STAGE_IMAGE in the current shell so each image is inspected or built at most once, and only
+# when a requested stage needs it.
+ensure_image() {
     case $1 in
-        qemu | bundled | installer-libs) printf '%s' "$QEMU_IMAGE" ;;
-        window) printf '%s' "$WINDOW_IMAGE" ;;
-        *) printf '%s' "$APP_IMAGE" ;;
+        qemu | bundled | installer-libs)
+            [ -n "${QEMU_IMAGE:-}" ] || QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
+            STAGE_IMAGE=$QEMU_IMAGE
+            ;;
+        window)
+            [ -n "${WINDOW_IMAGE:-}" ] || WINDOW_IMAGE=$(make_image window Containerfile.window)
+            STAGE_IMAGE=$WINDOW_IMAGE
+            ;;
+        guest-shaders)
+            [ -n "${SHADERS_IMAGE:-}" ] || SHADERS_IMAGE=$(make_image shaders Containerfile.shaders)
+            STAGE_IMAGE=$SHADERS_IMAGE
+            ;;
+        *)
+            [ -n "${APP_IMAGE:-}" ] || APP_IMAGE=$(make_image app Containerfile)
+            STAGE_IMAGE=$APP_IMAGE
+            ;;
     esac
 }
 
@@ -174,16 +193,16 @@ main() {
     refuse_a_release_with_no_driver "$@"
     refuse_a_payload_with_no_app "$@"
     find_engine
-    QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
-    APP_IMAGE=$(make_image app Containerfile)
-    WINDOW_IMAGE=$(make_image window Containerfile.window)
-    SHADERS_IMAGE=$(make_image shaders Containerfile.shaders)
     mkdir -p "$OUT/home"
     find_tree
     for stage in "$@"; do
         # The payload's window app for the guest takes GPUI's shaders compiled, which only this image does.
-        [ "$stage" != payload ] || in_image "$SHADERS_IMAGE" guest-shaders
-        in_image "$(image_for "$stage")" "$stage"
+        if [ "$stage" = payload ] && [ ! -s "$OUT/gpui-shaders/polychrome_sprite_ps.cso" ]; then
+            ensure_image guest-shaders
+            in_image "$STAGE_IMAGE" guest-shaders
+        fi
+        ensure_image "$stage"
+        in_image "$STAGE_IMAGE" "$stage"
     done
     check_glibc_ceiling
     check_guest_window_app

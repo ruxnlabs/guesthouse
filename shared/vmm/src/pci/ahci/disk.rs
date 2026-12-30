@@ -91,6 +91,7 @@ enum DiskWork {
     Read { offset: u64, len: u64 },
     Write { offset: u64, len: u64, through: bool },
     Flush,
+    DisableCache,
     Trim { len: usize },
 }
 
@@ -254,11 +255,7 @@ impl AtaDisk {
             ATA_CMD_SET_FEATURES => {
                 match cfis[3] {
                     FEATURE_WRITE_CACHE_ON => self.write_cache = true,
-                    FEATURE_WRITE_CACHE_OFF => {
-                        // What the cache holds is on the disk before the guest goes on without one.
-                        self.write_cache = false;
-                        return Ok(self.job(DiskWork::Flush, false));
-                    }
+                    FEATURE_WRITE_CACHE_OFF => return Ok(self.job(DiskWork::DisableCache, false)),
                     FEATURE_TRANSFER_MODE | FEATURE_READ_AHEAD_ON | FEATURE_READ_AHEAD_OFF => {}
                     _ => return abort,
                 }
@@ -398,6 +395,12 @@ pub(super) fn complete(
     let moved = prdt.bytes_written();
     match outcome {
         Ok(()) => {
+            // Only a successful flush that the guest hasn't cancelled changes the cache setting.
+            if matches!(job.work, DiskWork::DisableCache)
+                && let Some(disk) = &mut port.disk
+            {
+                disk.write_cache = false;
+            }
             succeed(port, mem, hdr_gpa, moved, job.pio_in, 0);
             if prdt.saw_interrupt() {
                 port.is |= PXIS_DPS;
@@ -427,7 +430,9 @@ impl DiskJob {
     ) -> Option<Result<(), DiskError>> {
         let backend = self.backend.as_ref();
         let (mut offset, mut left, writes) = match self.work {
-            DiskWork::Flush => return Some(backend.flush().map_err(|_| DiskError::Disk(ATA_ERR_ABRT))),
+            DiskWork::Flush | DiskWork::DisableCache => {
+                return Some(backend.flush().map_err(|_| DiskError::Disk(ATA_ERR_ABRT)));
+            }
             DiskWork::Trim { len } => return self.trim(memory, prdt, &mut buffer[..len]),
             DiskWork::Read { offset, len } => (offset, len, false),
             DiskWork::Write { offset, len, .. } => (offset, len, true),

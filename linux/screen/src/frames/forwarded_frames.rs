@@ -21,7 +21,8 @@ const CLAIMED: u64 = 0x50;
 const READING: u64 = 0x58;
 const PRESENT: u64 = 0x80;
 const KEPT: usize = 3;
-const MOST_SLOTS: usize = 16;
+/// The numbers a guest may give its surfaces, which it goes through in turn for as long as it runs.
+const MOST_SLOTS: usize = 32;
 const BUFFERS_MESSAGE: usize = 16;
 const SURFACE_MESSAGE: usize = 32;
 const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -198,6 +199,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn every_number_a_guest_may_give_a_surface_is_known_and_none_past_them() {
+        assert_eq!(known_slot(7 << 8 | 31), Some(31));
+        assert_eq!((known_slot(7 << 8 | 32), known_slot(7 << 8 | 0xFF)), (None, None));
+    }
 
     #[test]
     fn frames_come_from_this_vm_s_own_socket_and_page() {

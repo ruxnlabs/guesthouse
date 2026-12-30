@@ -29,6 +29,7 @@ use crate::handed::{self, Later};
 use crate::link::Link;
 use crate::measure::Measure;
 use crate::pill::Content;
+use crate::to_helper::ToHelper;
 use crate::vmm_input::VmmInput;
 use crate::window::{
     TOLD, active_work_area, capture, client_size, is_fullscreen, is_maximized, is_minimized, make_window,
@@ -52,6 +53,7 @@ pub type Report<'a> = &'a mut dyn FnMut(&str);
 pub struct Connection {
     pub screen: Option<Link>,
     pub helper: Option<Link>,
+    pub to_helper: Option<ToHelper>,
     pub later: Option<Later>,
     pub card: Option<String>,
 }
@@ -63,7 +65,7 @@ impl Connection {
         let screen = Link::connect(vm)?;
         // A Linux guest has no helper, and says so quickly.
         let helper = Link::connect_to(vm, SESSION_PORT, Duration::from_millis(500)).ok();
-        Ok(Self { screen: Some(screen), helper, later: None, card: None })
+        Ok(Self { screen: Some(screen), helper, to_helper: None, later: None, card: None })
     }
 }
 
@@ -109,7 +111,7 @@ pub fn run(
     // out for.
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
-    let Connection { screen: mut link, mut helper, later, .. } = connection;
+    let Connection { screen: mut link, mut helper, mut to_helper, later, .. } = connection;
     // Text is copied and pasted between this PC and a Linux guest on Guesthouse's own VMM, by this machine's
     // setting.
     let mut clipboard = None;
@@ -138,6 +140,7 @@ pub fn run(
     let mut pictures: Vec<Option<Picture>> = Vec::new();
     // Where the own VMM puts them, when that's in memory, and what was wrong there last.
     let mut places: Vec<u64> = Vec::new();
+    let mut ring_in_memory = false;
     let mut not_loaded: Option<String> = None;
     // A Windows guest's ring, which this side makes, and the one before it while its frames are
     // still out; and whether the frame to draw waits for the guest to let go of its slot.
@@ -187,7 +190,7 @@ pub fn run(
             *last_saved = Some(next);
         }
     };
-    send(&mut view, &mut link, &mut helper, report)?;
+    send(&mut view, &mut link, &mut helper, &mut to_helper, report)?;
     loop {
         // SAFETY: waits on two events this owns and the thread's messages.
         let mut timeout = if key_wait {
@@ -410,48 +413,46 @@ pub fn run(
                     pictures = handles.iter().map(|_| None).collect();
                     report(&format!("ring {generation}: {} places in memory", handles.len()));
                     places = handles;
+                    ring_in_memory = true;
                     retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                 }
                 Ok(Change::Buffers { generation, handles }) => {
-                    pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
-                    // None opened here, and nothing of this card's is held yet: the guest's card is
-                    // another, so the window draws on that one (one swap chain to a window, so the
-                    // old one goes first).
-                    if pictures.iter().all(Option::is_none)
-                        && current.is_none()
-                        && retiring.is_empty()
-                        && guest_slots.is_none()
-                        && let Some(&first) = handles.first()
-                        && let Some(other) = Device::on_card_opening(first, &device.adapter)
-                    {
-                        report(&format!("the guest's buffers are on {}: drawing there", other.adapter));
-                        let sdr_white = draw.sdr_white;
-                        drop(draw);
-                        device = other;
-                        draw =
-                            Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
-                        draw.sdr_white = sdr_white;
-                        let (cw, _) = client_size(window);
-                        let ws = scale(window);
-                        if let Ok(layout) = draw.bar_layout(cw as f32, ws, name) {
-                            TOLD.with(|told| {
-                                *told.layout.borrow_mut() = layout;
-                                told.scale.set(ws);
-                            });
-                            laid_out = (cw, ws);
-                        } else {
-                            laid_out = (0, 0.0);
-                        }
-                        pictures =
-                            handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
-                    }
-                    if let Some(link) = &link {
-                        let opened = handles.iter().zip(&pictures).filter(|(_, picture)| picture.is_some());
-                        link.close_opened(opened.map(|(&handle, _)| handle));
-                    }
-                    let opened = pictures.iter().flatten().count();
-                    report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
-                    retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
+                    ring_in_memory = false;
+                    (device, draw) = open_ring_buffers(
+                        generation,
+                        handles,
+                        false,
+                        device,
+                        draw,
+                        window,
+                        name,
+                        &mut laid_out,
+                        &mut pictures,
+                        &mut current,
+                        &mut retiring,
+                        &guest_slots,
+                        &link,
+                        report,
+                    )?;
+                }
+                Ok(Change::GpuBuffers { generation, handles }) => {
+                    ring_in_memory = false;
+                    (device, draw) = open_ring_buffers(
+                        generation,
+                        handles,
+                        true,
+                        device,
+                        draw,
+                        window,
+                        name,
+                        &mut laid_out,
+                        &mut pictures,
+                        &mut current,
+                        &mut retiring,
+                        &guest_slots,
+                        &link,
+                        report,
+                    )?;
                 }
                 Ok(Change::MakeSlots(wanted)) => match GuestSlots::make(&device, &draw, vm, wanted) {
                     Ok((made, handles)) => {
@@ -547,7 +548,7 @@ pub fn run(
         let mut replaced = None;
         let mut arrived = None;
         if let Some(frame) = view.next_frame() {
-            if let Some(memory) = link.as_ref().and_then(Link::memory) {
+            if ring_in_memory && let Some(memory) = link.as_ref().and_then(Link::memory) {
                 let slot = frame.slot as usize;
                 let loaded = load(&draw, &device, memory, &places, &mut pictures, &frame);
                 if let Err(error) = loaded {
@@ -675,13 +676,13 @@ pub fn run(
                 continue;
             }
             if own_vmm && translate.is_capture_key(raw, m_key()) {
-                send(&mut view, &mut link, &mut helper, report)?;
+                send(&mut view, &mut link, &mut helper, &mut to_helper, report)?;
                 toggle_capture(window, &link);
                 continue;
             }
             if let Raw::Moved(x, y) = raw {
                 // After what came before it.
-                send(&mut view, &mut link, &mut helper, report)?;
+                send(&mut view, &mut link, &mut helper, &mut to_helper, report)?;
                 if let Some(input) = link.as_ref().and_then(Link::vmm_input) {
                     input.moved(x, y);
                 }
@@ -692,7 +693,7 @@ pub fn run(
                 && let Some(pause) = clipboard.pressed(chord, Instant::now())
             {
                 // The guest gets the text, and only then the key that pastes it.
-                send(&mut view, &mut link, &mut helper, report)?;
+                send(&mut view, &mut link, &mut helper, &mut to_helper, report)?;
                 if let Some(input) = link.as_ref().and_then(Link::vmm_input) {
                     input.pause(pause.length, pause.answer);
                 }
@@ -701,7 +702,7 @@ pub fn run(
                 view.input(input);
             }
         }
-        send(&mut view, &mut link, &mut helper, report)?;
+        send(&mut view, &mut link, &mut helper, &mut to_helper, report)?;
         if TOLD.with(|told| told.capture_asked.take()) {
             toggle_capture(window, &link);
         }
@@ -773,6 +774,7 @@ fn send(
     view: &mut GuestView,
     link: &mut Option<Link>,
     helper: &mut Option<Link>,
+    to_helper: &mut Option<ToHelper>,
     report: Report,
 ) -> Result<(), String> {
     // Until the guest's screen answers there's no one to tell; it gets a new view when it does.
@@ -784,7 +786,23 @@ fn send(
         .outgoing()
         .into_iter()
         .partition(|packet| helper.is_some() && matches!(packet, Packet::Input(_) | Packet::Mode(_)));
+    let (mode_for_pipe, for_guest): (Vec<Packet>, Vec<Packet>) = if helper.is_none() && to_helper.is_some() {
+        for_guest.into_iter().partition(|packet| matches!(packet, Packet::Mode(_)))
+    } else {
+        (Vec::new(), for_guest)
+    };
     link.send(for_guest).map_err(|error| format!("writing to the guest: {error}"))?;
+    if let Some(way) = to_helper {
+        for packet in mode_for_pipe {
+            if let Packet::Mode(mode) = packet
+                && let Err(error) = way.set_mode(mode)
+            {
+                report(&format!("the session helper pipe went: {error}"));
+                *to_helper = None;
+                break;
+            }
+        }
+    }
     if let Some(session) = helper
         && let Err(error) = session.send(for_helper)
     {
@@ -865,6 +883,64 @@ fn load(
         *picture = Some(draw.picture_of(texture).map_err(|error| format!("a picture: {error}"))?);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_ring_buffers(
+    generation: u32,
+    handles: Vec<u64>,
+    gpu_handles: bool,
+    mut device: Device,
+    mut draw: Draw,
+    window: HWND,
+    name: &str,
+    laid_out: &mut (u32, f32),
+    pictures: &mut Vec<Option<Picture>>,
+    current: &mut Option<Frame>,
+    retiring: &mut Vec<(u64, Frame)>,
+    guest_slots: &Option<GuestSlots>,
+    link: &Option<Link>,
+    report: Report,
+) -> Result<(Device, Draw), String> {
+    *pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
+    if pictures.iter().all(Option::is_none)
+        && current.is_none()
+        && retiring.is_empty()
+        && guest_slots.is_none()
+        && let Some(&first) = handles.first()
+        && let Some(other) = Device::on_card_opening(first, &device.adapter)
+    {
+        report(&format!("the guest's buffers are on {}: drawing there", other.adapter));
+        let sdr_white = draw.sdr_white;
+        drop(draw);
+        device = other;
+        draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
+        draw.sdr_white = sdr_white;
+        let (cw, _) = client_size(window);
+        let ws = scale(window);
+        if let Ok(layout) = draw.bar_layout(cw as f32, ws, name) {
+            TOLD.with(|told| {
+                *told.layout.borrow_mut() = layout;
+                told.scale.set(ws);
+            });
+            *laid_out = (cw, ws);
+        } else {
+            *laid_out = (0, 0.0);
+        }
+        *pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
+    }
+    if let Some(link) = link {
+        let opened = handles.iter().zip(pictures.iter()).filter(|(_, picture)| picture.is_some());
+        if gpu_handles {
+            link.close_gpu_handles(opened.map(|(&handle, _)| handle));
+        } else {
+            link.close_opened(opened.map(|(&handle, _)| handle));
+        }
+    }
+    let opened = pictures.iter().flatten().count();
+    report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
+    retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
+    Ok((device, draw))
 }
 
 fn open(draw: &Draw, device: &Device, handle: u64, report: Report) -> Option<Picture> {

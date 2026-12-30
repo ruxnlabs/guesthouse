@@ -28,7 +28,9 @@ mod throwaway;
 mod tpm_jail;
 mod ubuntu;
 
+pub use agent_controller::{AGENT_V2_CHARDEV, AGENT_V2_PORT_NAME, AGENT_V2_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
+pub(crate) use amd::{mesa_egl, vulkan_manifest_for};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use arguments::XHCI_PORTS;
 pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};
@@ -48,6 +50,7 @@ pub use ubuntu::{FORWARDED_INPUT_SOCKET, FRAMES_PREFIX, INSTALL_LOG, ssh_port};
 
 use crate::context::Context;
 use crate::disk_image::backing::BackingFile;
+use crate::disk_image::format::DiskFormat;
 use crate::firmware::Firmware;
 use crate::gpu_identity::{PciIdentity, shown_identity};
 use crate::jailing::LAUNCHER;
@@ -184,6 +187,8 @@ pub struct VmPlan {
     pub refresh_hz: u32,
     /// Path to the VM disk image. Empty for a machine that starts from a drive of this PC.
     pub disk: String,
+    /// Format of the persistent disk, even when `disk` names a disposable qcow2 overlay.
+    pub disk_format: DiskFormat,
     /// The drive it starts from in place of an image, which the app opens as it does `drives`.
     pub system_drive: Option<SystemDisk>,
     /// Attaches the disk via NVMe instead of SATA.
@@ -217,7 +222,7 @@ pub struct VmPlan {
     /// The host's drives the guest has. The app opens each and hands it to QEMU: see
     /// [`crate::host_drives::OpenDrives`].
     pub drives: Vec<Drive>,
-    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`.
+    /// Extra virtual disks, sharing the controller's free ports with `drives`.
     pub extra_disks: Vec<ExtraDisk>,
     /// Host PCI devices passed through via VFIO (`iommufd` + cdev FD handover).
     pub pci_devices: Vec<String>,
@@ -314,6 +319,8 @@ impl VmPlan {
         };
         let mac = card_address(context, machine, &boot);
         let plugin_ports = plugin_ports::plugin_ports_for(context, machine, &boot);
+        let ram_gib =
+            if matches!(boot, Boot::UbuntuInstall(_)) { UbuntuInstall::RAM_GIB } else { machine.ram_gib };
         let plan = Self {
             boot,
             slot,
@@ -328,7 +335,7 @@ impl VmPlan {
                 .then(remote_view_forward::free_loopback_udp_port)
                 .flatten(),
             cores,
-            ram: format!("{}G", machine.ram_gib),
+            ram: format!("{ram_gib}G"),
             #[cfg(feature = "live-ram-preview")]
             live_ram: None,
             refresh_hz: machine.screen_refresh_hz(),
@@ -339,6 +346,7 @@ impl VmPlan {
                 machine.basic_screen().to_owned()
             },
             disk: machine.disk.clone(),
+            disk_format: DiskFormat::of_main(machine),
             system_drive: None,
             nvme: machine.nvme,
             virtio_disk: machine.kind == Kind::Windows && machine.virtio_disk,

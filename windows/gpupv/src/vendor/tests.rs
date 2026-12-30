@@ -1,4 +1,5 @@
 use super::amd::{Amd, DESCRIPTION_SIZE, family, private_data};
+use super::intel::Intel;
 use super::nvidia::Nvidia;
 use super::*;
 use private_data::adapter::*;
@@ -20,13 +21,15 @@ fn adapter_answer() -> Vec<u8> {
 fn a_vendor_is_known_by_its_number_on_the_bus() {
     assert_eq!(Vendor::from_pci(0x1002), Some(Vendor::Amd));
     assert_eq!(Vendor::from_pci(0x10DE), Some(Vendor::Nvidia));
-    assert_eq!(Vendor::from_pci(0x8086), None);
+    assert_eq!(Vendor::from_pci(0x8086), Some(Vendor::Intel));
+    assert_eq!(Vendor::from_pci(0x1234), None);
 }
 
 #[test]
 fn only_the_vendor_that_doesnt_work_yet_is_called_that() {
     assert_eq!(Vendor::Amd.caution(), "");
     assert_eq!(Vendor::Nvidia.caution(), " (only tried on one card so far)");
+    assert_eq!(Vendor::Intel.caution(), " (only tried on one card so far)");
 }
 
 #[test]
@@ -272,8 +275,16 @@ fn a_queues_data_says_where_its_ring_is() {
     };
     let look = |address, bytes, named| Nvidia.hardware_queue(&with(address, bytes, named), &odd);
     let ring = Ring { named_at: 0x24, address: 0x2_0000_0008, bytes: 0x2000 };
-    assert_eq!(look(0x2_0000_0008, 0x2000, 0x4000_0040), Ok(ring));
+    assert_eq!(look(0x2_0000_0008, 0x2000, 0x4000_0040), Ok(Some(ring)));
     assert_eq!(said.take().len(), 2, "its form, and where an address is");
+    // List-mode queues bring no ring unless `PLACE_OWN_RING` is set.
+    assert_eq!(look(0, 0, 0), Ok(None));
+    let mut own_ring_missing = with(0, 0, 0);
+    put_dword(&mut own_ring_missing, 0x10, 1 << 11);
+    assert_eq!(
+        Nvidia.hardware_queue(&own_ring_missing, &odd),
+        Err("it doesn't say where its ring is".into())
+    );
     for (address, bytes, named) in [(0, 0x2000, 1), (0x2_0000_0008, 0, 1), (0x2_0000_0008, 0x2000, 0)] {
         assert_eq!(look(address, bytes, named), Err("it doesn't say where its ring is".into()));
     }
@@ -312,4 +323,61 @@ fn an_escape_of_amds_that_nobody_knows_is_answered_as_failed() {
     assert_eq!(Amd::default().escape(&mut data), Escape::Answered);
     assert_ne!(dword(&data, 0x48), Some(0), "not as done");
     assert!(matches!(Amd::default().escape(&mut [0; 8]), Escape::Refused(_)));
+}
+
+#[test]
+fn intel_rules_validate_context_zero_pointers_and_refuse_escapes() {
+    use guesthouse_messages::standard::StandardSurface;
+    use guesthouse_surface_data_core::intel::{allocation, command_header, context};
+
+    let said = std::cell::RefCell::new(Vec::new());
+    let odd = |what: String| said.borrow_mut().push(what);
+
+    // Our own standard record is rejected.
+    let surface = StandardSurface {
+        kind: 2,
+        width: 640,
+        height: 480,
+        format: 21,
+        pitch: 2560,
+        refresh: (60, 1),
+        source: 0,
+    };
+    assert!(Intel.allocation(&surface.record_data(), &odd).is_err());
+
+    // Valid GmmResourceInfo defers sizing to Windows; absurd size is rejected; unknown length logs and returns Ok(None).
+    let mut alloc = vec![0u8; allocation::OBJECT_SIZE];
+    alloc[allocation::at::SURFACE..][..4].copy_from_slice(&allocation::RESOURCE_2D.to_le_bytes());
+    alloc[allocation::at::SIZE..][..8].copy_from_slice(&0x1234u64.to_le_bytes());
+    assert_eq!(Intel.allocation(&alloc, &odd), Ok(None));
+    alloc[allocation::at::SIZE..][..8].copy_from_slice(&(allocation::LARGEST + 1).to_le_bytes());
+    assert!(Intel.allocation(&alloc, &odd).is_err());
+    assert_eq!(Intel.allocation(&[0; 32], &odd), Ok(None));
+    assert!(said.borrow().iter().any(|s| s.contains("32 bytes")));
+
+    // Context requires >= 0x90 bytes and zeroes HW_CONTEXT_ID_POINTER and count.
+    assert_eq!(Intel.context(&[], &odd), Ok(&[][..]));
+    assert!(Intel.context(&[0; context::SIZE - 1], &odd).is_err());
+    let named = Intel.context(&[0; context::SIZE], &odd).unwrap();
+    assert_eq!(
+        named,
+        &[
+            Named { at: context::at::HW_CONTEXT_ID_POINTER, what: Names::Zero(8) },
+            Named { at: context::at::HW_CONTEXT_ID_COUNT, what: Names::Zero(4) },
+            Named { at: context::at::PROCESS_ID, what: Names::Program },
+            Named { at: context::at::PREEMPT_EVENT, what: Names::Event(0) },
+        ]
+    );
+
+    // Hardware queue brings no ring handle to translate.
+    assert_eq!(Intel.hardware_queue(&[0; 0x18], &odd), Ok(None));
+
+    // Submission accepts and logs command header verdict.
+    assert_eq!(Intel.submission(&[0; command_header::COMPACT_SIZE], 0, &odd), Ok(()));
+    assert_eq!(Intel.queue_submission(&[0; command_header::COMPACT_SIZE], &odd), Ok(()));
+
+    // Escapes are refused with code and length.
+    let mut esc = vec![0u8; 24];
+    put_dword(&mut esc, 8, 0x02);
+    assert!(matches!(Intel.escape(&mut esc), Escape::Refused(msg) if msg.contains("0x2")));
 }

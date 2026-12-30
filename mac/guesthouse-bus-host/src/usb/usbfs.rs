@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Linux usbfs passthrough via `/dev/bus/usb` and `linux/usbdevice_fs.h`.
+//! Linux usbfs passthrough on a device opened by the app.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -82,30 +81,18 @@ fn is_gone(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENODEV | libc::ESHUTDOWN))
 }
 
-/// Only ever construct the path from two validated numbers. In particular, do not let
-/// Path normalization hide repeated separators, trailing slashes or dot components.
-fn parse_usbfs_device_path(id: &str) -> Result<PathBuf, String> {
-    let invalid = || "invalid usbfs device ID (expected bus:dev or /dev/bus/usb/BBB/DDD)".to_owned();
-    let (bus, dev) = if let Some(path) = id.strip_prefix("/dev/bus/usb/") {
-        let (bus, dev) = path.split_once('/').ok_or_else(invalid)?;
-        if bus.len() != 3 || dev.len() != 3 {
-            return Err(invalid());
-        }
-        (bus, dev)
-    } else {
-        id.split_once(':').ok_or_else(invalid)?
-    };
-    let number = |s: &str| {
-        if !(1..=3).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        s.parse::<u8>().map_err(|_| invalid())
-    };
-    let (bus, dev) = (number(bus)?, number(dev)?);
-    if bus == 0 || !(1..=127).contains(&dev) {
-        return Err(invalid());
-    }
-    Ok(PathBuf::from(format!("/dev/bus/usb/{bus:03}/{dev:03}")))
+/// Linux assigns usbfs 128 consecutive minors per bus, starting at bus 1, address 1.
+/// Check the device number before reading even the first byte from a descriptor the VMM sent.
+fn matches_usb_device(id: &str, number: libc::dev_t) -> bool {
+    const USB_DEVICE_MAJOR: u32 = 189;
+    const MINORS_PER_BUS: u32 = 128;
+    let minor = libc::minor(number);
+    let bus = minor / MINORS_PER_BUS + 1;
+    let address = minor % MINORS_PER_BUS + 1;
+    libc::major(number) == USB_DEVICE_MAJOR
+        && bus <= 255
+        && address <= 127
+        && id == format!("{bus}:{address}")
 }
 
 fn verify_descriptor(desc: &[u8; 18], vendor_id: u16, product_id: u16) -> Result<(), String> {
@@ -167,24 +154,10 @@ struct OpenUsbDevice {
 }
 
 impl OpenUsbDevice {
-    fn open(path: &Path, vendor_id: u16, product_id: u16) -> Result<(Self, UsbDeviceSpeed), String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| match e.raw_os_error() {
-                Some(libc::ENOENT | libc::ENODEV) => UNPLUGGED.to_owned(),
-                _ => format!("open {}: {e}", path.display()),
-            })?;
-        // SAFETY: all-zero stat is valid storage for fstat.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: fstat fills stat from the opened descriptor, without resolving the path again.
-        if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } < 0 {
-            return Err(format!("fstat {}: {}", path.display(), io::Error::last_os_error()));
-        }
-        if stat.st_mode & libc::S_IFMT != libc::S_IFCHR {
-            return Err(format!("{} is not a character device", path.display()));
+    fn open(file: File, id: &str, vendor_id: u16, product_id: u16) -> Result<(Self, UsbDeviceSpeed), String> {
+        let stat = rustix::fs::fstat(&file).map_err(|e| format!("fstat USB device: {e}"))?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFCHR || !matches_usb_device(id, stat.st_rdev) {
+            return Err("descriptor is not the selected USB device".to_owned());
         }
         // Verify identity on this fd before any ioctl can alter the device or detach its driver.
         let mut desc = [0; 18];
@@ -462,14 +435,18 @@ impl UsbFsBackend {
 }
 
 impl UsbHostBackend for UsbFsBackend {
-    fn open(
+    fn open(&self, _: &str, _: u16, _: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+        Err("the app must hand over an open USB device".into())
+    }
+
+    fn open_fd(
         &self,
         device_id: &str,
         vendor_id: u16,
         product_id: u16,
+        fd: OwnedFd,
     ) -> Result<(u32, UsbDeviceSpeed), String> {
-        let path = parse_usbfs_device_path(device_id)?;
-        let (device, speed) = OpenUsbDevice::open(&path, vendor_id, product_id)?;
+        let (device, speed) = OpenUsbDevice::open(fd.into(), device_id, vendor_id, product_id)?;
         Ok((self.insert(device)?, speed))
     }
 

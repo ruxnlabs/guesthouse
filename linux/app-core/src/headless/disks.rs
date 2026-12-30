@@ -1,12 +1,14 @@
 //! `disk`: manage extra virtual disks on a machine that is off.
 
 use super::args::DiskChange;
+use super::json_out::Output;
 use crate::context::Context;
 use crate::disk_image::disk_size_gib;
 use crate::disk_image::format::DiskFormat;
 use crate::extra_disks::{add_virtual_disk, attach_virtual_disk, grow_virtual_disk, remove_virtual_disk};
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
 
@@ -19,17 +21,33 @@ pub(super) fn run(
     context: &Context,
     mut machine: Machine,
     change: &DiskChange<'_>,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     match change {
         DiskChange::List => {
+            if out.is_json() {
+                let disks: Vec<Value> = machine
+                    .extra_disks
+                    .iter()
+                    .map(|disk| match disk_size_gib(&disk.path, DiskFormat::of(&machine, &disk.path)) {
+                        Ok(size) => json!({"path": disk.path, "size_gib": size, "missing": false}),
+                        Err(_) => json!({"path": disk.path, "size_gib": Value::Null, "missing": true}),
+                    })
+                    .collect();
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "disks": disks,
+                }));
+            }
+            let mut plain = out.plain();
             if machine.extra_disks.is_empty() {
-                return Ok(writeln!(out, "{} has no extra virtual disks.", machine.name)?);
+                return Ok(writeln!(plain, "{} has no extra virtual disks.", machine.name)?);
             }
             for disk in &machine.extra_disks {
                 match disk_size_gib(&disk.path, DiskFormat::of(&machine, &disk.path)) {
-                    Ok(size) => writeln!(out, "{} ({size} GiB)", disk.path)?,
-                    Err(_) => writeln!(out, "{} (missing)", disk.path)?,
+                    Ok(size) => writeln!(plain, "{} ({size} GiB)", disk.path)?,
+                    Err(_) => writeln!(plain, "{} (missing)", disk.path)?,
                 }
             }
             Ok(())
@@ -37,21 +55,56 @@ pub(super) fn run(
         DiskChange::Add { gib, folder } => {
             let gib = gib_word(gib)?;
             let added = add_virtual_disk(context, &mut machine, gib, folder.map(Path::new))?;
-            Ok(writeln!(out, "Added {} ({gib} GiB).", added.path)?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "add",
+                    "path": added.path,
+                    "size_gib": gib,
+                }));
+            }
+            Ok(writeln!(out.plain(), "Added {} ({gib} GiB).", added.path)?)
         }
         DiskChange::Attach { path } => {
             let attached = attach_virtual_disk(context, &mut machine, path)?;
-            Ok(writeln!(out, "Attached {}.", attached.path)?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "attach",
+                    "path": attached.path,
+                }));
+            }
+            Ok(writeln!(out.plain(), "Attached {}.", attached.path)?)
         }
         DiskChange::Grow { path, gib } => {
             let gib = gib_word(gib)?;
             grow_virtual_disk(context, &machine, path, gib)?;
-            Ok(writeln!(out, "Grew {path} to {gib} GiB.")?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "grow",
+                    "path": path,
+                    "size_gib": gib,
+                }));
+            }
+            Ok(writeln!(out.plain(), "Grew {path} to {gib} GiB.")?)
         }
         DiskChange::Remove { path, delete } => {
             remove_virtual_disk(context, &mut machine, path, *delete)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "remove",
+                    "path": path,
+                    "deleted": *delete,
+                }));
+            }
             let verb = if *delete { "Removed and deleted" } else { "Detached" };
-            Ok(writeln!(out, "{verb} {path}.")?)
+            Ok(writeln!(out.plain(), "{verb} {path}.")?)
         }
     }
 }

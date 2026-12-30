@@ -20,7 +20,7 @@ pub use window::GpupvIomemWindow;
 /// Default guest physical base address for the 64 GiB GPU-PV VMBus MMIO window (1 TiB).
 pub const GPUPV_VMBUS_WINDOW_BASE: u64 = 0x100_0000_0000;
 /// Default size of the GPU-PV VMBus MMIO window (64 GiB).
-pub const GPUPV_VMBUS_WINDOW_SIZE: u64 = 0x10_0000_0000;
+pub const GPUPV_VMBUS_WINDOW_SIZE: u64 = guesthouse_transport::WINDOW_SIZE;
 /// Wire header size shared with `guesthouse-daemon` via `guesthouse-transport`.
 pub const GPUPV_FRAME_HEADER_SIZE: usize = guesthouse_transport::HEADER_SIZE;
 

@@ -270,7 +270,7 @@ fn a_closed_udmabuf_does_not_take_the_gpu_from_a_pc() {
 fn kvm_must_be_there_and_open() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
-    context.kvm = scratch.path("kvm");
+    context.kvm = scratch.path("no-kvm");
     let found = check_kvm(&context);
     assert!(found.state == CheckState::Failed && found.fix.contains("firmware"));
     fs::write(&context.kvm, "").unwrap();

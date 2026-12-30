@@ -91,12 +91,10 @@ fn one_that_was_made_without_a_card_on_a_pc_with_none_cannot_be_given_one() {
 }
 
 #[test]
-fn it_can_be_put_on_the_own_vmm_once_it_goes_without_its_card() {
+fn it_can_be_put_on_the_own_vmm_with_its_card() {
     let setup = linux("linux-card-own", Card::Default);
-    let refused = change(&setup, Card::Default, VmmBackend::Native).unwrap_err();
-    assert!(refused.contains("it has a graphics card. Change that"), "{refused}");
-    assert_eq!(change(&setup, Card::None, VmmBackend::Native), Ok(()));
-    assert_eq!(started(&setup), (GpuChoice::None, VmmBackend::Native));
+    assert_eq!(change(&setup, Card::Default, VmmBackend::Native), Ok(()));
+    assert_eq!(started(&setup), (GpuChoice::Default, VmmBackend::Native));
     assert_eq!(change(&setup, Card::Default, VmmBackend::HyperV), Ok(()), "and back, with its card");
     assert_eq!(started(&setup), (GpuChoice::Default, VmmBackend::HyperV));
 }

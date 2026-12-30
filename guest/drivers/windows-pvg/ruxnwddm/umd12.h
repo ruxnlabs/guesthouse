@@ -45,12 +45,15 @@ typedef struct umd12_device {
 	ID3D12Device *inner;
 	CRITICAL_SECTION lock;
 	BOOL lock_ready;
-	BOOL removed;
+	// umd12_loss.c, set and read by any thread: the device is removed, a
+	// report is queued, made, and by which thread.
+	volatile LONG removed, loss_told, loss_teller;
 	struct umd12_command_queue *last_queue;
 	ID3D12Resource *query_answers;	// umd12_query.c
 	// Queues that complete fences without a drain (umd12_async.c), for a
 	// present to wait on; under async_lock.
 	SRWLOCK async_lock;
+	SRWLOCK tiles_lock;	// umd12_remap.c
 	struct umd12_command_queue *async_queues[UMD12_ASYNC_QUEUES];
 	// RTV descriptors targeting shared display surfaces (umd_surfsync.c).
 	SRWLOCK surf_rtv_lock;
@@ -149,6 +152,7 @@ typedef struct umd12_command_list {
 	BOOL has_present;
 	BOOL closed;
 	struct umd12_tr_list *trace;	// its record and targets (umd12_trace_rec.c)
+	ID3D12GraphicsCommandList4 *inner4;	// DXR, owned until list destruction
 	ID3D12GraphicsCommandList2 *inner2;	// owned on first use, retained across Reset
 	ULONG64 write_tokens[UMD12_CL_SYNC_MAX];
 	UINT write_token_count;
@@ -320,13 +324,20 @@ HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC 
 BOOL umd12_inner_hdr10(void);
 BOOL umd12_inner_logic_op(void);
 BOOL umd12_inner_timestamps(void);
-BOOL umd12_inner_ray_query(void);
 BOOL umd12_inner_mesh_range(void);
-BOOL umd12_inner_query_as_sizes(UINT shape, UINT count, UINT64 *result_bytes, UINT64 *scratch_bytes);
+BOOL umd12_inner_raytracing(void);
 BOOL umd12_inner_surface_next(UINT width, UINT height);
 BOOL umd12_inner_surface_import_next(ULONG64 token, UINT width, UINT height);
 ULONG64 umd12_inner_surface_token(void);
 BOOL umd12_inner_work_lost(UMD12_DEVICE *dev);
+BOOL umd12_inner_gpu_lost(UMD12_DEVICE *dev);
+
+// umd12_loss.c: a removed device, and who tells the runtime.
+BOOL umd12_report_loss(UMD12_DEVICE *dev);
+void umd12_tell_removed(UMD12_DEVICE *dev);
+BOOL umd12_is_removed(UMD12_DEVICE *dev);
+void umd12_set_removed(UMD12_DEVICE *dev);
+void umd12_queue_loss_report(UMD12_DEVICE *dev);
 void umd12_lock(UMD12_DEVICE *dev);
 void umd12_unlock(UMD12_DEVICE *dev);
 HRESULT umd12_error(UMD12_DEVICE *dev, HRESULT hr, const char *what);
@@ -381,7 +392,8 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 
 // umd12_cmdqueue.c
 void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
-void umd12_queue_drain(UMD12_COMMAND_QUEUE *q);
+BOOL umd12_queue_drain(UMD12_COMMAND_QUEUE *q);
+BOOL umd12_queue_end(UMD12_COMMAND_QUEUE *q);
 void umd12_cl_note_write(UMD12_COMMAND_LIST *cl, ULONG64 token);
 void umd12_cl_note_release(UMD12_COMMAND_LIST *cl, ULONG64 token);
 void umd12_cl_note_transition(UMD12_COMMAND_LIST *cl, const UMD12_RESOURCE *r,

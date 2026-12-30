@@ -93,6 +93,11 @@ enable_services() {
     systemctl set-default graphical.target
 }
 
+# For guesthouse-vm exec and cp on the host. Nothing else needs it, so it's no reason to stop.
+install_exec_agent() {
+    "$here/exec-agent.sh" || echo "guesthouse-vm exec and cp won't reach this guest's agent: its service couldn't be set up."
+}
+
 # A later driver image's scripts and settings, once refresh.sh has put the scripts in place: the same
 # files as a first boot installs, with no packages, no Firefox and no restart.
 refresh() {
@@ -110,6 +115,7 @@ refresh() {
     ln -sf "$here/check.sh" "$root/usr/local/sbin/nvfwd-check"
     systemctl daemon-reload
     systemctl enable "$here/units/nvfwd-gpu.service" "$here/units/nvfwd-desktop.service"
+    install_exec_agent
 }
 
 if [ "${1:-}" = --refresh ]; then
@@ -131,6 +137,7 @@ install_firefox
 mkdir -p "$log_folder" "$(dirname "$done_marker")"
 ln -sf "$here/check.sh" /usr/local/sbin/nvfwd-check
 enable_services
+install_exec_agent
 touch "$done_marker"
 # With no reload: a reload would forget this unit while it runs, and with it the timeout, and systemd
 # would kill this script. The marker already keeps it from running again.

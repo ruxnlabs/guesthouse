@@ -36,6 +36,7 @@ impl Own {
                         place.copy_from_slice(&(event.expose_provenance() as u64).to_le_bytes());
                     }
                 }
+                Names::Zero(len) => data[*at..][..*len].fill(0),
             }
         }
         Ok(())
@@ -64,7 +65,12 @@ impl Own {
 pub(super) fn put_back(data: &mut [u8], ours: &[u8], guests: &[u8], named: &[Named]) -> bool {
     let mut is_changed = false;
     for Named { at, what } in named {
-        let place = *at..*at + if matches!(what, Names::Program) { 4 } else { 8 };
+        let len = match what {
+            Names::Program => 4,
+            Names::Event(_) => 8,
+            Names::Zero(len) => *len,
+        };
+        let place = *at..*at + len;
         is_changed |= data[place.clone()] != ours[place.clone()];
         data[place.clone()].copy_from_slice(&guests[place]);
     }
@@ -130,5 +136,19 @@ mod tests {
         assert_ne!(unsafe { SetEvent(own.events().unwrap()[1].as_raw_handle()) }, 0);
         assert_eq!(own.signaled(), [1]);
         assert!(own.signaled().is_empty());
+    }
+
+    #[test]
+    fn zeroed_fields_are_cleared_for_the_driver_and_restored_for_the_guest() {
+        let own = Own::default();
+        let named = [Named { at: 0, what: Names::Zero(8) }, Named { at: 8, what: Names::Zero(4) }];
+        let guests: Vec<u8> = (1..=16).collect();
+        let mut data = guests.clone();
+        own.put(&mut data, &named).unwrap();
+        assert_eq!(&data[..12], &[0u8; 12]);
+        assert_eq!(&data[12..], &guests[12..]);
+        let ours = data.clone();
+        assert!(!put_back(&mut data, &ours, &guests, &named));
+        assert_eq!(data, guests);
     }
 }

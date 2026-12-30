@@ -40,10 +40,10 @@ Subcommands:
                  [--lib-dir <dir>]... [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
                  -- <swtpm-args...>";
 
-#[cfg(any(debug_assertions, target_arch = "x86_64"))]
+#[cfg(any(debug_assertions, target_arch = "x86_64", target_arch = "aarch64"))]
 const JAIL_ENV_VAR: &str = "GUESTHOUSE_JAIL";
 
-#[cfg(any(debug_assertions, target_arch = "x86_64"))]
+#[cfg(any(debug_assertions, target_arch = "x86_64", target_arch = "aarch64"))]
 const JAIL_ENV_OFF: &str = "off";
 
 static SIG_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
@@ -243,7 +243,7 @@ pub(super) fn jail_wanted() -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn should_jail(label: &str, require_sandbox: bool, min_abi: u32) -> bool {
     if !jail_wanted() {
         return false;
@@ -266,7 +266,7 @@ pub(super) fn should_jail(label: &str, require_sandbox: bool, min_abi: u32) -> b
     true
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(super) fn should_jail(label: &str, require_sandbox: bool, _min_abi: u32) -> bool {
     if !jail_wanted() {
         return false;
@@ -274,6 +274,27 @@ pub(super) fn should_jail(label: &str, require_sandbox: bool, _min_abi: u32) -> 
     if !require_sandbox {
         eprintln!(
             "guesthouse-bus-helper {label}: warning: skipping sandbox (--require-sandbox 0 on unsupported architecture)"
+        );
+        return false;
+    }
+    true
+}
+
+/// Gate for helpers whose external runtime libraries (`libpipewire`, `swtpm`/`libtpms`/`libseccomp`)
+/// are currently verified under Linux Landlock + seccomp on `x86_64` only.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn should_jail_x86_only(label: &str, require_sandbox: bool, min_abi: u32) -> bool {
+    should_jail(label, require_sandbox, min_abi)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(super) fn should_jail_x86_only(label: &str, require_sandbox: bool, _min_abi: u32) -> bool {
+    if !jail_wanted() {
+        return false;
+    }
+    if !require_sandbox {
+        eprintln!(
+            "guesthouse-bus-helper {label}: warning: skipping sandbox (--require-sandbox 0; Linux sandbox for {label} requires x86_64)"
         );
         return false;
     }
@@ -292,7 +313,7 @@ pub(super) fn parse_bool(flag: &str, v: &str) -> Result<bool, String> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn check_guestfwd_landlock_abi(abi: u32) -> Result<(), String> {
     if abi < 9 {
         return Err(format!(
@@ -302,7 +323,7 @@ fn check_guestfwd_landlock_abi(abi: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn check_linux_jail_prereqs_abi(require_seccomp: bool, min_abi: u32) -> Result<(), String> {
     match guesthouse_jail::only_thread() {
         Ok(true) => {}
@@ -339,7 +360,7 @@ pub(super) fn check_linux_jail_prereqs(require_seccomp: bool) -> Result<(), Stri
     check_linux_jail_prereqs_abi(require_seccomp, 4)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn apply_landlock_and_seccomp(
     label: &str,
     min_abi: u32,
@@ -355,9 +376,9 @@ fn apply_landlock_and_seccomp(
     Ok(())
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn fail_unsupported_arch(label: &str) -> Result<(), String> {
-    Err(format!("{label}: strict Linux Landlock/seccomp confinement requires x86_64"))
+    Err(format!("{label}: strict Linux Landlock/seccomp confinement requires x86_64 or aarch64"))
 }
 
 /// The app waits here because the socket has to exist before the jail can be entered.
@@ -546,7 +567,7 @@ fn run_fs_supervisor(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), S
     // `"gh-fs-sup"` and every spawned `guesthouse-fsd` child inherit confinement (strictly zero
     // Landlock grants on `run_dir`).
     if should_jail("fs-supervisor", require_sandbox, 6) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             use guesthouse_jail::{Grant, Network, Plan, system};
 
@@ -567,7 +588,7 @@ fn run_fs_supervisor(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), S
             let filter = guesthouse_jail::filters::bus_fs_supervisor(writable);
             apply_landlock_and_seccomp("fs-supervisor", 6, &plan, &filter)?;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             fail_unsupported_arch("fs-supervisor")?;
         }
@@ -646,13 +667,13 @@ fn run_audio_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
     let bound = AudioHelperServer::bind(cfg).map_err(|e| format!("bind audio-helper: {e}"))?;
 
     if should_jail("audio-helper", require_sandbox, 4) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
             let filter = guesthouse_jail::filters::bus_audio_helper();
             apply_landlock_and_seccomp("audio-helper", 4, &plan, &filter)?;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             fail_unsupported_arch("audio-helper")?;
         }
@@ -722,14 +743,14 @@ fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
     let listener = super::sound::listen(&canonicalize_parent(args.socket_path))
         .map_err(|e| format!("bind sound-helper: {e}"))?;
 
-    let is_jailed = should_jail("sound-helper", !args.skips_sandbox, 4);
+    let is_jailed = should_jail_x86_only("sound-helper", !args.skips_sandbox, 4);
     // Without the user's socket a library probe can outlast the app's entire startup timeout.
     // A standalone, unconfined client may have its own PipeWire configuration.
     let socket = super::pipewire::socket();
     let no_server = socket.is_none() && (is_jailed || args.one_session);
     #[cfg(not(target_arch = "x86_64"))]
     if is_jailed {
-        fail_unsupported_arch("sound-helper")?;
+        return Err("sound-helper: strict Linux Landlock/seccomp confinement requires x86_64".to_owned());
     }
     #[cfg(target_arch = "x86_64")]
     let filter = guesthouse_jail::filters::bus_audio_helper();
@@ -759,22 +780,6 @@ fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
     }
     report_ready()?;
     super::sound::run(&listener, lines, args.one_session).map_err(|e| format!("run sound-helper: {e}"))
-}
-
-#[cfg(target_arch = "x86_64")]
-fn build_usb_helper_landlock_plan(usb_bus_root: &Path) -> guesthouse_jail::Plan {
-    use guesthouse_jail::{Grant, Network, Plan};
-
-    let mut plan = Plan { paths: Vec::new(), network: Network::none() };
-    if let Ok(real_usb) = std::fs::canonicalize(usb_bus_root)
-        && real_usb.is_dir()
-    {
-        // Confine filesystem access exclusively to `/dev/bus/usb` device nodes (`READ_FILE`,
-        // `WRITE_FILE`, and on Landlock ABI >= 5 `IOCTL_DEV`); no directory listing (`Grant::List`)
-        // and zero access to `run_dir` or any other host path.
-        plan.grant(Grant::Device, &real_usb);
-    }
-    plan
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -832,13 +837,13 @@ fn run_usb_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), Stri
         .map_err(|e| format!("bind usb-helper: {e}"))?;
 
     if should_jail("usb-helper", require_sandbox, 4) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            let plan = build_usb_helper_landlock_plan(Path::new("/dev/bus/usb"));
+            let plan = guesthouse_jail::Plan::default();
             let filter = guesthouse_jail::filters::bus_usb_helper();
             apply_landlock_and_seccomp("usb-helper", 4, &plan, &filter)?;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             fail_unsupported_arch("usb-helper")?;
         }

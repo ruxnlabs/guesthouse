@@ -3,12 +3,16 @@
 
 use std::io::{Error, Result};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+};
 
 /// A handle, closed once with this. What uses one on several threads shares it, so it stays open, and
 /// its number its own, until the last of them is done.
@@ -48,13 +52,37 @@ impl Event {
         Owned::new(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }).map(Self)
     }
 
+    /// The same with a name, for another process to [`open`](Self::open). An error if there is one already,
+    /// whoever made that.
+    pub fn with_name(name: &str) -> Result<Self> {
+        let name = wide(name);
+        // SAFETY: the name ends with a nul, and the rules are the default ones of this process's user.
+        let event = Owned::new(unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) });
+        // It says so beside a handle that is as good as any.
+        let why = Error::last_os_error();
+        let event = event?;
+        if why.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) { Err(why) } else { Ok(Self(event)) }
+    }
+
+    /// Another process's, only to be set.
+    pub fn open(name: &str) -> Result<Self> {
+        let name = wide(name);
+        // SAFETY: the name ends with a nul.
+        Owned::new(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).map(Self)
+    }
+
     pub fn raw(&self) -> HANDLE {
         self.0.raw()
     }
 
     pub fn set(&self) {
+        let _ = self.try_set();
+    }
+
+    /// The same for one that Windows may refuse, as another process's.
+    pub fn try_set(&self) -> Result<()> {
         // SAFETY: the event is open as long as `self`.
-        unsafe { SetEvent(self.raw()) };
+        if unsafe { SetEvent(self.raw()) } == 0 { Err(Error::last_os_error()) } else { Ok(()) }
     }
 
     /// Whether it is set, waiting for that until then.
@@ -65,6 +93,12 @@ impl Event {
 
     pub fn is_set(&self) -> bool {
         self.is_set_by(Instant::now())
+    }
+
+    /// Waits for as long as that takes. False if Windows can't.
+    pub fn wait(&self) -> bool {
+        // SAFETY: as in `set`.
+        unsafe { WaitForSingleObject(self.raw(), INFINITE) == WAIT_OBJECT_0 }
     }
 }
 

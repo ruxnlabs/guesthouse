@@ -99,9 +99,8 @@ fn usb_helper_filter_enforces_least_privilege_boundaries() {
         )));
     }
 
-    // Required syscalls for Landlock-confined usbfs access and pre-bound Unix socket IPC.
+    // Required syscalls for handed usbfs descriptors and pre-bound Unix socket IPC.
     for required in [
-        SYS_openat,
         SYS_read,
         SYS_pread64,
         SYS_write,
@@ -146,6 +145,8 @@ fn usb_helper_filter_enforces_least_privilege_boundaries() {
 
     // Strictly omitted syscalls (must fail closed with EPERM).
     for forbidden in [
+        SYS_openat,
+        SYS_openat2,
         #[cfg(target_arch = "x86_64")]
         SYS_stat,
         #[cfg(target_arch = "x86_64")]

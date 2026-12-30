@@ -14,6 +14,11 @@ The app does the host's side of this: the install, the driver image, the QEMU ar
 - **`layer/`** has two Vulkan layers. `wsi_*.c` answers surface calls, as NVIDIA's own WSI wants its X driver: a Vulkan app on Wayland turns it on with `ENABLE_NVFWD_WSI=1`. `zink_on_nvidia.c` corrects a few things for a compositor on Zink.
 - **`cast/`** carries the viewer's keys and pointer into the session, and text for its clipboard from a program on the host that asks (`fwdcast_clipboard.c`), and has a GLX vendor and the Xwayland wrapper for X11 clients, and for a Linux installed by hand an EGL vendor that does the wrapper's job. `session_manager.c` answers for gnome-session, which Ubuntu's desktop here doesn't run, so the shell's menu has Power Off and Restart.
 - **`setup/`** is the guest's side of the install: the seed, first boot, and `gpu-up.sh`, which brings the GPU up on each boot or turns it off and says why.
+- **`exec-agent/`** runs the commands of `guesthouse-vm exec` and `cp`: see [Commands and files from the host](#commands-and-files-from-the-host).
+
+On Guesthouse's own VMM the device is in two halves. `guesthouse-vmm` has its registers, its window and its interrupt, and `guesthouse-nvfwd-worker` does the rest in a jailed process of its own: it takes a call from the slot, checks it and makes it, and hands the VMM the file for a mapping. A UVM file belongs to the process that sets it up, unless it's set up as one that several share, which the worker does, as the VMM is the one that maps its memory. The window's upper half is for those mappings. So both kinds have 32 GiB each of the 64. A program that maps more of the card's memory at once than that gets an error for the rest.
+
+The worker turns down one call that is on the list, `0x3d0c`, with which CUDA takes in several of Vulkan's allocations at once: that isn't supported on this backend yet. What it asks for one by one works.
 
 A program that ends has its memory unmapped before its files are closed, and the card may still be at work for it. So the guest's module keeps UVM's memory mapped on the host until the control files are closed whose clients registered channels with it, which ends that work. Another process can have been left one, so a program's place among UVM's addresses is the next one's only once nothing is mapped there. Otherwise the work runs into memory that is gone, and the host logs Xid 31.
 
@@ -71,13 +76,66 @@ A new kernel needs a new build. Each boot builds for its kernel if it has to, an
 
 With GDM, the login screen and your desktop go on the GPU too, the way Ubuntu's does: nvidia-drm on the stand-in, and GNOME on Zink over NVIDIA's Vulkan driver. That covers Fedora Workstation, Debian and Ubuntu with GNOME. Plasma goes on the GPU the same way, with KWin told which card is the GPU's, behind Plasma Login (Fedora's KDE) or SDDM's Wayland login screen. The settings live in `/run/environment.d` for that boot only, so a boot without the GPU gets plain Mesa on the plain screen. If the login screen doesn't light the GPU's screen within 90 seconds, the guest boots again on the plain screen, and later boots with the same driver and kernel start there. Delete `/var/lib/nvfwd/desktop-failed` to try again, or put `desktop=plain` in `/etc/nvfwd/own-install.conf` to keep it plain. Any other display manager, and SDDM with its X11 login screen, stays on the plain screen for now, and there the GPU is for programs: CUDA, Vulkan, NVENC and NVDEC, `nvidia-smi`. On the GPU's desktop, X11 programs get the GPU too, through Xwayland on Zink as in Ubuntu, and a Vulkan program on Wayland needs `ENABLE_NVFWD_WSI=1` to show a window.
 
-The viewer shows the GPU's frames once there are some, and the plain screen until then or when the guest says its desktop is there. The keyboard and mouse are QEMU's either way, and a Linux machine has the relative mouse that capturing it needs. The app's Shut Down is the VM's power button, so the setup makes that button shut down: logind acts on it, GNOME does by itself in a VM, and Plasma is told to in `/etc/xdg/powerdevilrc` unless you have one.
+The viewer shows the GPU's frames once there are some, and the plain screen until then or when the guest says its desktop is there. A screenshot through `ruxn-mcp` goes by the same rule, with no viewer open. Both get the frames through the card's render node, `/dev/dri/renderD*`, which the user who starts the machine must be allowed to open: on most systems by being in the group `render`. Without that right the desktop runs all the same, the viewer stays on the plain screen, and a screenshot says why there is none. The keyboard and mouse are QEMU's either way, and a Linux machine has the relative mouse that capturing it needs. The app's Shut Down is the VM's power button, so the setup makes that button shut down: logind acts on it, GNOME does by itself in a VM, and Plasma is told to in `/etc/xdg/powerdevilrc` unless you have one.
 
 `nvfwd-check` says which parts work, and while the VM runs its row in the app says whether the guest brought its GPU up, and where its desktop is. Every network mode and a shared folder work with the GPU, in the same jail as Ubuntu's. The network card is the plain machine's Intel e1000e. With the machine off, `guesthouse-vm set MACHINE virtio-net on` makes it a virtio card in the same slot, which is several times faster into the guest and costs the host about half at the same rate. Every Linux has the driver, and the card keeps its name where the name comes from the slot. A disc you put in the drive while it runs can't be read in the jail.
 
 Like Ubuntu's, it uses the card setup chose on a PC with more than one, and gets only that card's device files: see [Which card](#which-card).
 
 What's tested: Fedora 45 Workstation and Fedora 45 KDE Plasma, installed by hand, with SELinux enforcing. The setup, `nvfwd-check`, CUDA, Vulkan and `nvidia-smi` all passed. GDM and GNOME, and Plasma Login and Plasma, came up on the GPU in the viewer, with automatic login and without, a Vulkan window and an X11 GL window drew, and Shut Down worked. After `dnf upgrade kernel` the next boot fetched the new kernel's headers and built for it. The build also passed in Debian 13 and Arch containers against their kernel headers. Debian, Ubuntu, Arch and openSUSE haven't run in a real guest yet, and openSUSE not even in a container.
+
+## Commands and files from the host
+
+`guesthouse-vm exec` and `cp` reach a Linux guest over a virtio-serial port of its own, `com.ruxn.guesthouse.agent.v2`, so they need no network and no SSH. In the guest, `guesthouse-exec-agent` ([`exec-agent/`](exec-agent)) serves it. On QEMU, Ubuntu machines have the port, and so does a Linux you installed yourself while its Linux GPU switch is on, with the GPU up or not. A plain machine without the switch doesn't, as it may hold anything. The port is one PCI device more, in slot `0x1d`, and every other device stays where it was. A guest that doesn't know the port runs as before. A machine has it from its next start on, and a restart inside the guest isn't one.
+
+The agent is a program of the host's build, beside `guesthouse-vm`, and comes into the guest with the scripts: on the driver image, on an AMD card's image, and on the seed of Ubuntu's install. `exec-agent.sh` sets it up, from `setup-own.sh`, the first boot and each refresh, so a new image replaces the agent as it does the scripts. One that runs commands or copies just then goes on until none is left, and at the longest until the next boot. Its service, `guesthouse-exec-agent.service`, is started by udev when the port is there and by nothing else. It runs as root in a cgroup it may divide (`Delegate=yes`), with one for each command, and starts again after a failure. A host build without the agent makes images without it, and the guest's scripts say so and go on.
+
+A command with `--admin` runs as root. Any other runs as the user in `/etc/nvfwd/account.conf`, a line `user=NAME`. Ubuntu's install writes it. In a Linux you installed, the setup writes whoever ran it with `sudo`, or else the only person with an account, and never changes a name that is there. With several people and no `sudo` it writes nothing, says so, and then only `--admin` works until you write the line yourself. Without the file the agent looks for the user `desk` of the first Ubuntu guests, and if there's none the command isn't run. It never falls back to root.
+
+The host doesn't hear that the agent has gone, as at a restart of the guest. The next agent tells it, half a second after it has the port. What ran until then ends with `connection_lost`, and the next `exec` or `cp` works.
+
+### Putting it into a guest by hand
+
+A machine that runs with the GPU of an NVIDIA card gets the agent at its next boot by itself. By hand is for a first test, for a guest on an AMD card, whose image is only read when you run its setup, and for one that has no image at all. You need the host's side from the same build: `guesthouse-agent-broker` and `guesthouse-exec-agent` beside `guesthouse-vm`.
+
+On the host, in the repository:
+
+```sh
+cargo build --release -p guesthouse-exec-agent
+cp target/release/guesthouse-exec-agent guest/linux/setup/guest/units/guesthouse-exec-agent.service \
+    guest/linux/setup/guest/files/71-guesthouse-exec-agent.rules /a/folder/the/guest/can/read/
+```
+
+The program needs a glibc in the guest at least as new as the one it was built with. In the guest, in the folder with the three files:
+
+```sh
+sudo install -D -m 755 guesthouse-exec-agent /usr/lib/nvfwd/guesthouse-exec-agent
+sudo install -m 644 guesthouse-exec-agent.service /etc/systemd/system/
+sudo install -m 644 71-guesthouse-exec-agent.rules /etc/udev/rules.d/
+sudo mkdir -p /etc/nvfwd
+grep -s '^user=' /etc/nvfwd/account.conf || echo "user=$USER" | sudo tee -a /etc/nvfwd/account.conf
+sudo systemctl daemon-reload
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=virtio-ports
+```
+
+With SELinux on, `sudo restorecon -v /usr/lib/nvfwd/guesthouse-exec-agent` comes before the trigger, in a guest that `setup-own.sh` has set up. If the machine was started before the host had this build, shut it down and start it again. Then `systemctl status guesthouse-exec-agent` in the guest says `active (running)`, and on the host:
+
+```sh
+guesthouse-vm exec NAME -- id
+guesthouse-vm exec NAME --admin -- id
+```
+
+To take it out again, in the guest:
+
+```sh
+sudo systemctl stop guesthouse-exec-agent
+sudo rm /etc/systemd/system/guesthouse-exec-agent.service /etc/udev/rules.d/71-guesthouse-exec-agent.rules /usr/lib/nvfwd/guesthouse-exec-agent
+sudo systemctl daemon-reload
+sudo udevadm control --reload
+```
+
+and `/etc/nvfwd/account.conf`, if it wasn't there before. The next image with the agent brings it back.
 
 ## Flips and adaptive sync
 
@@ -184,6 +242,6 @@ QEMU still opens `/dev/nvidia*` itself, and its filter doesn't look at ioctl num
 
 `python3 -m unittest discover -s guest/linux/setup/tests -p 'test_*.py'` needs Python and bash.
 
-`make -C guest/linux/tests/device QEMU=/path/to/patched/qemu BUILD=/somewhere` runs the device's checks with no GPU and no VM, under ASan and UBSan. It needs `libasan`, `libubsan` and glib's headers. `make -C guest/linux/tests/module BUILD=/somewhere check` does the same for the guest module's bookkeeping of UVM's addresses, and needs no headers.
+`make -C guest/linux/tests/device QEMU=/path/to/patched/qemu BUILD=/somewhere` runs the device's checks with no GPU and no VM, under ASan and UBSan. It needs `libasan`, `libubsan` and glib's headers. `make -C guest/linux/tests/module BUILD=/somewhere check` does the same for what the guest module has the host map, UVM's addresses above all, and needs no headers.
 
 `tests/` has small programs for CUDA, Vulkan and OpenGL, and `sensorrate`, which shows that sensor calls wait for the call rate. The CUDA and Vulkan ones count wrong values, `cudawait` whether work that takes seconds is done when CUDA says so, and `glbench` writes an image to compare with a run on the host. `cudavec` goes through CUDA's driver API and `cudartcheck` through the CUDA runtime, which is what a program built with `nvcc` uses and which asks the driver for more as it starts. The runtime comes with a CUDA toolkit, not the driver, so on a guest without one `nvfwd-check` skips it and says so.

@@ -22,6 +22,8 @@ enum Held {
 
 #[derive(Default)]
 pub(crate) struct HeldDisk {
+    #[cfg(target_os = "linux")]
+    raw: Option<Arc<super::IoUringBlockBackend>>,
     held: Mutex<Held>,
     answer: Condvar,
     asked: AtomicU32,
@@ -41,6 +43,13 @@ impl Drop for Hold {
 }
 
 impl HeldDisk {
+    /// Keep pool requests blocked while a queue can still read via its ring.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_ring() -> Option<Arc<Self>> {
+        let raw = super::IoUringBlockBackend::for_queue_test()?;
+        Some(Arc::new(Self { raw: Some(raw), ..Self::default() }))
+    }
+
     /// Reads and writes.
     pub(crate) fn hold(self: &Arc<Self>) -> Hold {
         *self.held.lock().unwrap() = Held::Requests;
@@ -57,7 +66,7 @@ impl HeldDisk {
         until("the disk was not asked", || self.asked.load(Ordering::Acquire) >= count);
     }
 
-    fn request(&self) {
+    pub(super) fn request(&self) {
         self.asked.fetch_add(1, Ordering::AcqRel);
         self.wait_while(Held::Requests);
     }
@@ -77,6 +86,11 @@ pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
 }
 
 impl BlockBackend for HeldDisk {
+    #[cfg(target_os = "linux")]
+    fn raw_image(&self) -> Option<super::RawImage<'_>> {
+        self.raw.as_ref()?.raw_image()
+    }
+
     fn capacity_bytes(&self) -> u64 {
         4 << 20
     }

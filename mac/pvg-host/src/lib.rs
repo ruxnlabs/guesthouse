@@ -59,6 +59,9 @@ mod keep;
 /// The process's work: Kosmodrom's device for one guest.
 #[cfg(target_os = "macos")]
 mod kosm_only;
+/// Optional, off-by-default L0 host-GPU telemetry buffering and flushing.
+#[cfg(target_os = "macos")]
+pub mod lens;
 /// Surfaces Kosmodrom's library keeps itself, copied for the frame export.
 #[cfg(target_os = "macos")]
 mod own;

@@ -396,23 +396,30 @@ fn is_partition(context: &Context, drive: &Drive) -> bool {
 }
 
 pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Result<()> {
-    if machine.android() {
-        return Err(Failure::new("Android has no driver for the controller a drive goes on."));
-    }
-    let (others, _) = crate::machine::load_all(context);
-    if let Some(other) =
-        others.iter().find(|other| other.id != machine.id && other.drives.iter().any(|d| d.id == drive.id))
-    {
-        return Err(Failure::new(format!("{} is already attached to {}.", drive.title(), other.name)));
-    }
-    if let Some(other) = system_drive::started_by(context, &drive.id, &others) {
-        let who = if other.id == machine.id { "This machine" } else { &other.name };
-        return Err(Failure(format!("{who} starts from the drive {}, so it can't be given.", drive.id)));
-    }
-    let before = machine.drives.clone();
+    machine.change(context, |machine| {
+        if machine.android() {
+            return Err(Failure::new("Android has no driver for the controller a drive goes on."));
+        }
+        let (others, _) = crate::machine::load_all(context);
+        if let Some(other) = others
+            .iter()
+            .find(|other| other.id != machine.id && other.drives.iter().any(|d| d.id == drive.id))
+        {
+            return Err(Failure::new(format!("{} is already attached to {}.", drive.title(), other.name)));
+        }
+        if let Some(other) = system_drive::started_by(context, &drive.id, &others) {
+            let who = if other.id == machine.id { "This machine" } else { &other.name };
+            return Err(Failure(format!("{who} starts from the drive {}, so it can't be given.", drive.id)));
+        }
+        give(&mut machine.drives, drive);
+        Ok(())
+    })
+}
+
+fn give(drives: &mut Vec<Drive>, drive: Drive) {
     // A drive is one disk in the guest, whatever of it is given, as two disks made from it would have the
     // same GUID: more partitions of it join those it has.
-    let had = machine.drives.iter_mut().find(|had| had.id == drive.id);
+    let had = drives.iter_mut().find(|had| had.id == drive.id);
     match had {
         Some(had) if !had.partitions.is_empty() && !drive.partitions.is_empty() => {
             let new = drive
@@ -423,32 +430,31 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
                 .collect::<Vec<_>>();
             had.partitions.extend(new);
         }
-        _ => machine.drives.push(drive),
+        _ => drives.push(drive),
     }
-    let saved = machine.save(context);
-    if saved.is_err() {
-        machine.drives = before;
-    }
-    saved
 }
 
 pub fn remove_drive(context: &Context, machine: &mut Machine, id: &str) -> Result<()> {
-    machine.drives.retain(|drive| drive.id != id);
-    machine.save(context)
+    machine.change(context, |machine| {
+        machine.drives.retain(|drive| drive.id != id);
+        Ok(())
+    })
 }
 
 /// Takes one partition out of those the machine has of drive `id`, and the drive with its last one.
 pub fn remove_partition(context: &Context, machine: &mut Machine, id: &str, partition: &str) -> Result<()> {
     let has = |drive: &Drive| drive.id == id && drive.partitions.iter().any(|part| part == partition);
-    if let Some(at) = machine.drives.iter().position(has) {
-        let drive = &mut machine.drives[at];
-        drive.partitions.retain(|part| part != partition);
-        // An entry with none left would be the whole drive.
-        if drive.partitions.is_empty() {
-            machine.drives.remove(at);
+    machine.change(context, |machine| {
+        if let Some(at) = machine.drives.iter().position(has) {
+            let drive = &mut machine.drives[at];
+            drive.partitions.retain(|part| part != partition);
+            // An entry with none left would be the whole drive.
+            if drive.partitions.is_empty() {
+                machine.drives.remove(at);
+            }
         }
-    }
-    machine.save(context)
+        Ok(())
+    })
 }
 
 /// The machine's drives, opened by the app for QEMU or `guesthouse-vmm`. A jailed one can't open them
@@ -478,13 +484,17 @@ impl OpenDrives {
         Ok(Self(opened))
     }
 
+    pub(crate) fn descriptors(&self) -> impl Iterator<Item = (&OwnedFd, RawFd)> {
+        self.0.iter().zip(FIRST_DRIVE_FD..)
+    }
+
     /// Leaves each open in what this command starts, at the numbers [`FIRST_DRIVE_FD`] and on. The
     /// app's own copies close on exec as before.
     pub fn hand_to(&self, command: &mut Command) {
         if self.0.is_empty() {
             return;
         }
-        let placed: Vec<(&OwnedFd, RawFd)> = self.0.iter().zip(FIRST_DRIVE_FD..).collect();
+        let placed: Vec<(&OwnedFd, RawFd)> = self.descriptors().collect();
         leave_open_at(command, &placed);
     }
 }
@@ -946,6 +956,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut machine = Machine { kind: crate::machine::Kind::Plain, ..machine_with(&[]) };
+        machine.save(&context).unwrap();
         add_drive(&context, &mut machine, Drive::new("a")).unwrap();
         add_drive(&context, &mut machine, Drive::new("b")).unwrap();
         assert_eq!(crate::machine::load(&context, "vm").unwrap().drives, machine.drives);
@@ -959,6 +970,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut machine = machine_with(&["a", "b", "c"]);
+        machine.save(&context).unwrap();
         let error = add_drive(&context, &mut machine, Drive::new("d")).unwrap_err();
         assert!(error.0.contains("3 drives at most"), "{error}");
         assert_eq!(machine.drives.len(), 3);

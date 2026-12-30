@@ -79,8 +79,14 @@ fn vulkan_manifest(maker: GpuMaker, folders: &[&Path]) -> PathBuf {
     }
 }
 
+/// The one Vulkan driver QEMU or the virgl worker may load for this maker's card: RADV, or ANV for Intel's.
+pub(crate) fn vulkan_manifest_for(maker: GpuMaker) -> PathBuf {
+    let folders: Vec<&Path> = VULKAN_DRIVER_FOLDERS.iter().map(Path::new).collect();
+    vulkan_manifest(maker, &folders)
+}
+
 /// Mesa's EGL manifest on this PC, or where most distributions keep it.
-pub(super) fn mesa_egl() -> &'static str {
+pub(crate) fn mesa_egl() -> &'static str {
     MESA_EGL.into_iter().find(|path| Path::new(path).exists()).unwrap_or(MESA_EGL[0])
 }
 
@@ -241,8 +247,8 @@ mod tests {
             assert!(command.iter().any(|word| word == "--no-new-unix-sockets"), "{mode:?}");
             assert_eq!(
                 command.iter().filter(|word| *word == "--unix-listen").count(),
-                5,
-                "the monitors and clipboard"
+                6,
+                "the monitors, the clipboard and the agent's port"
             );
             assert!(!command.iter().any(|word| word == "--unix-connect"));
             let arguments = plan.qemu_arguments();

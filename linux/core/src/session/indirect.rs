@@ -296,6 +296,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.end_indirect_ring("the driver wrote a slot it wasn't given");
             return self.reply(Outcome::StaleGeneration, None);
         }
+        self.lens_events.record(|| crate::SessionEvent::FrameDone {
+            windows_frame: u64::from(done.windows_frame),
+            present_time: done.present_time,
+            slot: done.slot,
+        });
         let next = self.grant_slot();
         self.reply(Outcome::Accepted, next)
     }

@@ -1,0 +1,64 @@
+diff --git a/src/airconv/dxil_rt_share.cpp b/src/airconv/dxil_rt_share.cpp
+index f3eb17e..7236c7d 100644
+--- a/src/airconv/dxil_rt_share.cpp
++++ b/src/airconv/dxil_rt_share.cpp
+@@ -172,6 +172,21 @@ void Kernel::repair() {
+     }
+   if (!sharedCalls)
+     return;
++  // An inline query is known by the call that makes it, so no slot can hold it.
++  // It gets its name at the start, and is a new one where it was declared.
++  auto &Entry = Main->getEntryBlock();
++  for (auto &BB : *Main)
++    for (auto &I : make_early_inc_range(BB)) {
++      auto *Query = dyn_cast<CallInst>(&I);
++      if (&BB == &Entry || opcode(Query) != kOpAllocateRayQuery)
++        continue;
++      auto *Name = Query->clone();
++      Name->insertBefore(&*Entry.getFirstInsertionPt());
++      B.SetInsertPoint(Query);
++      op(kOpPvgNewRayQuery, Void, {Name});
++      Query->replaceAllUsesWith(Name);
++      Query->eraseFromParent();
++    }
+   DominatorTree DT(*Main);
+   SmallVector<Use *, 32> Handles;
+   auto lost = [&](Instruction &I) {
+diff --git a/src/airconv/nt/dxil_constants.hpp b/src/airconv/nt/dxil_constants.hpp
+index d874207..5a0b6ec 100644
+--- a/src/airconv/nt/dxil_constants.hpp
++++ b/src/airconv/nt/dxil_constants.hpp
+@@ -219,6 +219,7 @@ constexpr uint32_t kOpRayQuery_CommittedObjectRayDirection = 212;
+ constexpr uint32_t kOpGeometryIndex = 213;
+ // Only emitted inside the DXR pipeline lowerer.
+ constexpr uint32_t kOpPvgSceneAddress = 0x80000001u;
++constexpr uint32_t kOpPvgNewRayQuery = 0x80000002u;
+ constexpr uint32_t kOpRayQuery_CandidateInstanceContributionToHitGroupIndex = 214;
+ constexpr uint32_t kOpRayQuery_CommittedInstanceContributionToHitGroupIndex = 215;
+ constexpr uint32_t kOpAnnotateHandle = 216;
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 92caa65..72f0d72 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -998,7 +998,8 @@ Converter::EmitDxilOp(CallInst &Call) {
+     return ir.CreatePtrToInt(Buffer->Pointer, ir.getInt64Ty());
+   }
+ 
+-  if (*Op == kOpPvgSceneAddress || (*Op >= kOpAllocateRayQuery && *Op <= kOpRayQuery_CommittedObjectRayDirection) ||
++  if (*Op == kOpPvgSceneAddress || *Op == kOpPvgNewRayQuery ||
++      (*Op >= kOpAllocateRayQuery && *Op <= kOpRayQuery_CommittedObjectRayDirection) ||
+       *Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex ||
+       *Op == kOpRayQuery_CommittedInstanceContributionToHitGroupIndex)
+     return EmitRayQuery(Call, *Op);
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+index f71d400..fd9c1b3 100644
+--- a/src/airconv/nt/dxil_ray_query.cpp
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -144,6 +144,7 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+   };
+   switch (Op) {
+   case kOpAllocateRayQuery:
++  case kOpPvgNewRayQuery:
+     // The Metal object is made once for the shader. In a loop the query is a
+     // new one each time round and must not know the last ray.
+     ir.CreateStore(Constant::getNullValue(rayInputs(ir)), R.scene);

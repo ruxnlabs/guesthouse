@@ -370,6 +370,7 @@ fn write_entry(context: &Context, machine: &Machine, program: &Program, hidden: 
 
 /// Writes the entry the user asked for, replacing a hidden one or an older one of the same program.
 pub fn add(context: &Context, machine: &Machine, program: &Program) -> Result<PathBuf> {
+    crate::lease::end(context, machine)?;
     write_entry(context, machine, program, false)
 }
 

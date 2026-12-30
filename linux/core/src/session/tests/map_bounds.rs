@@ -57,3 +57,16 @@ fn an_update_copies_mappings_only_to_inside_the_ranges() {
     update_with_flags(&mut session, sync, 1, 1, &over_a_range_end);
     assert_eq!(session.allocations[&handle].mappings.len(), 1, "nothing was copied there");
 }
+
+#[test]
+fn growing_a_private_allocation_on_its_first_map_keeps_it_in_its_space() {
+    let mut session = session();
+    let (_, private_handle) = allocate(&mut session, private(0x1000));
+    let space = session.space_for(PROCESS).unwrap();
+    assert_eq!(map(&mut session, private_handle, CHOSEN, 0, 2), (CHOSEN, SUCCESS));
+    assert_eq!(session.backend().allocated_for.last(), Some(&Some(space)));
+
+    let (_, shared_handle) = super::opening::shared_by_global_handle(&mut session);
+    assert_eq!(map(&mut session, shared_handle, CHOSEN + 0x10_000, 0, 2), (CHOSEN + 0x10_000, SUCCESS));
+    assert_eq!(session.backend().allocated_for.last(), Some(&None));
+}

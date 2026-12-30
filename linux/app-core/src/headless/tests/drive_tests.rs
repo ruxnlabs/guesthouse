@@ -70,7 +70,7 @@ fn none_goes_back_to_the_image_which_was_left_as_it_was() {
         (out.as_str(), result),
         ("Win starts from its disk image, which is as it was left.\n", Ok(()))
     );
-    assert_eq!(load(&context, "win").unwrap(), before);
+    assert_eq!(load(&context, "win").unwrap(), before.with_its_folder(&context));
 }
 
 #[test]
@@ -92,7 +92,11 @@ fn a_drive_is_only_set_on_a_windows_machine_that_is_off_and_installed() {
     for value in [DRIVE, "none"] {
         assert_eq!(refused(&context, &format!("set win system-drive {value}")), "Shut the VM down first.");
     }
-    assert_eq!(load(&context, "win").unwrap(), machine, "a refusal changes nothing");
+    assert_eq!(
+        load(&context, "win").unwrap(),
+        machine.with_its_folder(&context),
+        "a refusal changes nothing"
+    );
 }
 
 #[test]
@@ -135,6 +139,7 @@ fn an_earlier_versions_setting_stays_and_asks_for_the_drive_once_more() {
     let (context, machine) = pc(&scratch);
     let earlier = Machine { system_drive: Some(SystemDrive::new(DRIVE, "")), ..machine };
     earlier.save(&context).unwrap();
+    let earlier = earlier.with_its_folder(&context);
     let (out, _) = said(&context, "show win");
     let again = format!("guesthouse-vm set win system-drive {DRIVE}");
     assert!(out.contains(&again), "{out}");

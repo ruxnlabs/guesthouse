@@ -34,6 +34,7 @@ use guesthouse_hcs::serial::{OpenError, SerialPort, Server};
 use guesthouse_hcs::system::ComputeSystem;
 use guesthouse_host_windows::windows::native_vmm::{Now, Reach, Run, Running};
 
+use super::frame_proxy;
 use super::mcp_screen::MCP_PIPE;
 use super::session::{self, Viewer};
 use super::shown::{Begun, By, Shown};
@@ -341,13 +342,21 @@ pub fn own_handoff(
     gets: Gets,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
     let (mut handoff, input) = OpenVmm::open(name, reach, gets)?.put_into(name, pid)?;
-    if let Some(OwnVmm::Open { helper: its, .. }) = &mut handoff.own_vmm
-        && let Some(helper) = reach.helper.as_ref().filter(|_| gets == Gets::InputAndHelper)
+    if let Some(OwnVmm::Open { helper: its, clipboard: clip, .. }) = &mut handoff.own_vmm
+        && let Some(helper) =
+            reach.helper.as_ref().filter(|_| matches!(gets, Gets::Input | Gets::InputAndHelper))
     {
-        // Without it, all but the clipboard works.
-        *its = to_helper::start(helper.clone(), pid)
-            .inspect_err(|error| super::log(&format!("{name}'s way to its screen helper: {error}")))
-            .ok();
+        let with_clipboard = gets == Gets::Input && clip.is_none();
+        // Without it, all but the clipboard and dynamic resize work.
+        match to_helper::start_with_clipboard(helper.clone(), pid, with_clipboard) {
+            Ok((pipes, clip_handle)) => {
+                *its = Some(pipes);
+                if clip_handle.is_some() {
+                    *clip = clip_handle;
+                }
+            }
+            Err(error) => super::log(&format!("{name}'s way to its screen helper: {error}")),
+        }
     }
     Ok((handoff, input))
 }
@@ -361,6 +370,7 @@ pub(crate) enum OpenVmm {
     /// The viewer opens this one's pipes itself.
     Named(OwnVmm),
     Open {
+        vmm_pid: u32,
         frames: SerialPort,
         input: Option<SerialPort>,
         memory: Arc<OwnedHandle>,
@@ -407,24 +417,26 @@ impl OpenVmm {
             opened.inspect_err(|error| super::log(&format!("{name}'s clipboard: {error}"))).ok()
         });
         let machine = machine.map(|machine| machine.0);
-        Ok(Self::Open { frames, input, memory: Arc::clone(memory), clipboard, machine })
+        Ok(Self::Open { vmm_pid: *process, frames, input, memory: Arc::clone(memory), clipboard, machine })
     }
 
     /// Puts it into the viewer of process `pid`, where it stays open until that ends. So it's done once for a VMM.
     /// This side keeps a copy of the input alone: the viewer has the only ones of the others, so the VMM knows at once
     /// when it goes.
     pub(crate) fn put_into(self, name: &str, pid: u32) -> Result<(Handoff, Option<SerialPort>), String> {
-        let (frames, input, memory, clipboard, machine) = match self {
+        let (vmm_pid, frames, input, memory, clipboard, machine) = match self {
             Self::Named(named) => return Ok((own_record(name, named), None)),
-            Self::Open { frames, input, memory, clipboard, machine } => {
-                (frames, input, memory, clipboard, machine)
+            Self::Open { vmm_pid, frames, input, memory, clipboard, machine } => {
+                (vmm_pid, frames, input, memory, clipboard, machine)
             }
         };
         let put = |handle: BorrowedHandle, rights, what: &str| {
             give(handle, pid, rights).map_err(|error| format!("{name}'s {what}: {error}"))
         };
+        let frames = frame_proxy::start(vmm_pid, pid, frames)
+            .map_err(|error| format!("{name}'s screen proxy: {error}"))?;
         let own_vmm = OwnVmm::Open {
-            frames: put(frames.as_handle(), Rights::Same, "screen")?,
+            frames,
             input: input
                 .as_ref()
                 .map(|input| put(input.as_handle(), Rights::Same, "keyboard and pointer"))

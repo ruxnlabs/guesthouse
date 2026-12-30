@@ -211,6 +211,13 @@ pub struct Palette {
     pub at: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmmMoveAsk {
+    ToNative(String),
+    BackToHyperV(String),
+    KeepNative(String),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct SnapshotAsk {
     pub machine: String,
@@ -280,6 +287,8 @@ pub struct Main {
     pub bridge_ask: bool,
     /// The feature of Windows that the person is asked about before it's turned on.
     pub feature_ask: Option<Feature>,
+    /// Confirmation dialog for moving a machine between Hyper-V and the native backend.
+    pub vmm_move_ask: Option<VmmMoveAsk>,
     /// The one that the service was asked to turn on, until it has answered.
     pub feature_asking: Option<Feature>,
     pub assigning: Option<String>,
@@ -353,6 +362,7 @@ impl Main {
             drive_confirm: None,
             bridge_ask: false,
             feature_ask: None,
+            vmm_move_ask: None,
             feature_asking: None,
             assigning: None,
             watch_waits_for_owner: false,

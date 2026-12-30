@@ -192,6 +192,14 @@ pub enum Request {
     McpScreen { name: String },
     /// Saves a single fresh JPEG preview thumbnail for `name` (only when no live viewer is open).
     CapturePreview { name: String },
+    /// Moves a stopped machine that Hyper-V has run to Guesthouse's own VMM, taking a rollback
+    /// snapshot first. `ready` confirms the guest is prepared for the native backend.
+    MoveToNative { name: String, ready: bool },
+    /// Moves a stopped machine back to Hyper-V by reverting to its pre-move snapshot.
+    MoveBackToHyperV { name: String },
+    /// Removes the pre-move rollback snapshot and Hyper-V state so a moved machine stays on the
+    /// native backend.
+    KeepOnNative { name: String },
 }
 
 /// The Windows feature `EnableHyperV` turns on, with its parents, as Microsoft's own instructions
@@ -530,13 +538,9 @@ pub enum Card {
 }
 
 impl Card {
-    /// What a new machine has if nobody chooses a card: none on Guesthouse's own VMM, which has no card for a machine
-    /// yet, so that what is refused there is only ever a card that somebody chose.
-    pub fn by_default(vmm_backend: VmmBackend) -> Card {
-        match vmm_backend {
-            VmmBackend::HyperV => Card::Default,
-            VmmBackend::Native => Card::None,
-        }
+    /// What a new machine has if nobody chooses a card.
+    pub fn by_default(_vmm_backend: VmmBackend) -> Card {
+        Card::Default
     }
 }
 
@@ -724,6 +728,12 @@ pub struct Machine {
     /// Whether local MCP clients (`ruxn-mcp`) may inspect and control this machine. Off by default.
     #[serde(default)]
     pub allow_mcp: bool,
+    /// Whether this machine can be moved from Hyper-V to Guesthouse's own VMM.
+    #[serde(default)]
+    pub can_move_to_native: bool,
+    /// Whether this machine was moved from Hyper-V and still has a rollback snapshot to go back.
+    #[serde(default)]
+    pub can_move_back_to_hyper_v: bool,
 }
 
 /// One of a machine's snapshots.

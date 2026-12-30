@@ -129,11 +129,60 @@ fn a_plain_machine_prints_qemu_alone() {
 fn a_machine_that_cannot_be_started_this_way_says_why() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
+
     make(&context, "ubu", "Ubu", Kind::Linux);
     let refusal = refused(&context, "command ubu");
-    assert!(refusal.starts_with("Ubu is a Linux machine with a GPU, and command is for Windows machines"));
+    assert!(
+        refusal.contains("Ubuntu machine with a forwarded Linux GPU")
+            && refusal.contains("guesthouse-vm start ubu")
+            && !refusal.contains("is for Windows machines"),
+        "{refusal}"
+    );
+
+    Machine { gpu_preview: false, ..make(&context, "ubu-plain", "Ubu Plain", Kind::Linux) }
+        .save(&context)
+        .unwrap();
+    let nogpu = refused(&context, "command ubu-plain");
+    assert!(
+        nogpu.contains("Ubuntu machine")
+            && !nogpu.contains("GPU")
+            && nogpu.contains("guesthouse-vm start ubu-plain"),
+        "{nogpu}"
+    );
+
+    Machine { linux_gpu: true, ..make(&context, "arch", "Arch", Kind::Plain) }.save(&context).unwrap();
+    let own_linux = refused(&context, "command arch");
+    assert!(
+        own_linux.contains("plain Linux machine with Linux GPU")
+            && own_linux.contains("guesthouse-vm start arch")
+            && own_linux.contains("turn off Linux GPU")
+            && !own_linux.contains("is for Windows machines"),
+        "{own_linux}"
+    );
+
+    Machine { opencore: "/d/opencore.qcow2".into(), ..make(&context, "mac", "Mac", Kind::Plain) }
+        .save(&context)
+        .unwrap();
+    let macos = refused(&context, "command mac");
+    assert!(
+        macos.contains("macOS machine")
+            && macos.contains("OpenCore")
+            && macos.contains("guesthouse-vm start mac"),
+        "{macos}"
+    );
+    assert_eq!(said(&context, "command mac").0, "", "no generic PC QEMU line is printed for macOS");
+
     Machine { installing: true, ..make(&context, "new", "New", Kind::Windows) }.save(&context).unwrap();
     assert!(refused(&context, "command new").contains("isn't installed yet"));
+
+    Machine { installing: true, ..make(&context, "new-ubu", "New Ubu", Kind::Linux) }.save(&context).unwrap();
+    let ubu_installing = refused(&context, "command new-ubu");
+    assert!(
+        ubu_installing.contains("isn't installed yet")
+            && ubu_installing.contains("install New Ubu")
+            && !ubu_installing.contains("guesthouse-vm start"),
+        "{ubu_installing}"
+    );
 }
 
 #[test]
@@ -211,12 +260,26 @@ fn partitions_are_only_for_a_qemu_the_app_starts() {
 
 #[test]
 fn a_native_machine_gets_no_qemu_line() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    let native = crate::vmm_backend::VmmBackend::Native;
-    for (id, kind) in [("win", Kind::Windows), ("work", Kind::Plain)] {
-        Machine { vmm_backend: native, ..make(&context, id, "Native", kind) }.save(&context).unwrap();
-        assert!(refused(&context, &format!("command {id}")).starts_with("Native runs on the native backend"));
-        assert_eq!(said(&context, &format!("command {id}")).0, "", "nothing is printed");
-    }
+    use crate::vmm_backend::VmmBackend;
+
+    crate::testing::whatever_the_backend_override(|forced| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let native = VmmBackend::Native;
+        for (id, kind) in [("win", Kind::Windows), ("work", Kind::Plain)] {
+            let disk = scratch.write(&format!("{id}.raw"), vec![0; 4096]).display().to_string();
+            let machine = make(&context, id, "Native", kind);
+            Machine { vmm_backend: native, disk, ..machine }.save(&context).unwrap();
+            let why = refused(&context, &format!("command {id}"));
+            assert!(why.starts_with("Native runs on the native backend"), "{why}");
+            let is_other = matches!(forced, Some(VmmBackend::Qemu | VmmBackend::Auto));
+            assert_eq!(why.contains("GUESTHOUSE_VMM_BACKEND"), is_other, "{why}");
+            assert_eq!(said(&context, &format!("command {id}")).0, "", "nothing is printed");
+        }
+        // One of QEMU's still gets its line, as that is what it runs on.
+        make(&context, "old", "Old", Kind::Plain);
+        let (out, result) = said(&context, "command old");
+        assert_eq!(result, Ok(()));
+        assert!(out.contains("qemu-system-x86_64"), "{out}");
+    });
 }

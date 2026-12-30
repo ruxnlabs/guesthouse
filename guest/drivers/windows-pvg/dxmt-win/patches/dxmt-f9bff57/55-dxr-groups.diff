@@ -1,0 +1,12 @@
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index 179f77e..b89f8b6 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -156,6 +156,6 @@
+     }
+     auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+     cmd.type = WMTComputeCommandDispatch;
+-    cmd.size = {(desc->Width + 7) / 8, (desc->Height + 7) / 8, desc->Depth};
++    cmd.size = {(desc->Width + 15) / 16, (desc->Height + 3) / 4, desc->Depth};
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   }

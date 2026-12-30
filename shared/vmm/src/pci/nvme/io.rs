@@ -2,10 +2,15 @@
 //! NVMe PRP1/PRP2/chained-PRP-list walker, zero-hop QD=1 fast path, controller-shared bounded
 //! parallel I/O worker pool dispatch, DSM range coalescing, and NVM I/O command execution.
 
+#[cfg(target_os = "linux")]
+mod ring;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
-use super::queues::{CompletionQueue, CqSlotReservation, CqePayload, IrqCoordinator, PostCqeOutcome};
+use super::queues::{
+    Completion, CompletionQueue, CqSlotReservation, CqePayload, IrqCoordinator, PostCqeOutcome,
+};
 use super::regs::*;
 use super::wake::SqWake;
 use crate::mem::GuestMemory;
@@ -445,7 +450,8 @@ fn execute_nvme_pool_job(job: NvmeIoJob, mut ctx: PoolJobContext, scratch: &mut 
     stats.leave_op();
     counters.add_rd(rd_add);
     counters.add_wr(wr_add);
-    cq.post_reserved_cqe_io(slot, &mem, &sq_head_atomic, sqid, cmd.cid, dw0, status, &irq, is_fast);
+    let completion = if is_fast { Completion::Fast } else { Completion::Immediate };
+    cq.post_reserved_cqe_io(slot, &mem, &sq_head_atomic, sqid, cmd.cid, dw0, status, &irq, completion);
     // `cq`, `slot`, `sq_head_atomic`, and `ctx` drop here BEFORE the pool signals `sq_inflight.finish()`.
 }
 
@@ -501,7 +507,45 @@ pub(super) fn io_sq_worker(
     let mut scratch = IoScratch::new();
     let mut look = Look::default();
 
-    'queue: while let Some(mut tail) = wake.wait_for_work(head, &mut look) {
+    #[cfg(target_os = "linux")]
+    let notify = || cq.flush_coalesced_irq(&irq);
+    #[cfg(target_os = "linux")]
+    let mut batch = crate::storage::uring::Batch::new(backend.as_ref(), &wake.ring_kick, &notify);
+    #[cfg(target_os = "linux")]
+    let queue = ring::Queue {
+        sqid,
+        page_size,
+        cq: &cq,
+        head: &sq_head_atomic,
+        mem: &mem,
+        irq: &irq,
+        counters: &counters,
+        backend: backend.as_ref(),
+        barrier: io_pool.barrier(),
+        vwc: &vwc_enabled,
+    };
+    #[cfg(target_os = "linux")]
+    let done = |c| queue.complete(c);
+
+    'queue: while !wake.is_stopped() {
+        // Never announce idle (or take a second, possibly different
+        // shadow-tail sample and sleep) with kernel completions pending.
+        #[cfg(target_os = "linux")]
+        let pending = if let Some(r) = &mut batch
+            && !r.idle()
+        {
+            let tail = wake.tail();
+            if tail == head {
+                r.wait(&wake.ring_kick, || wake.arm_for_ring(head), &done);
+                continue;
+            }
+            Some(tail)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pending = None;
+        let Some(mut tail) = pending.or_else(|| wake.wait_for_work(head, &mut look)) else { break };
         let mut force_pool_next_read = false;
         while head != tail && !wake.is_stopped() {
             let avail = if tail >= head { tail - head } else { size - head + tail };
@@ -517,7 +561,12 @@ pub(super) fn io_sq_worker(
             // Recheck the doorbell tail and avoid consecutive inline reads once a staggered
             // arrival lands while a prior inline read is in flight.
             let is_read = first_cmd.opcode == IO_READ;
+            #[cfg(target_os = "linux")]
+            let ring_idle = batch.as_ref().is_none_or(|r| r.idle());
+            #[cfg(not(target_os = "linux"))]
+            let ring_idle = true;
             if avail == 1
+                && ring_idle
                 && sq_inflight.is_empty()
                 && !(is_read && force_pool_next_read)
                 && wake.tail() == tail
@@ -527,6 +576,8 @@ pub(super) fn io_sq_worker(
                 sq_head_atomic.store(head, Ordering::Release);
                 // Pair registration and this load with the admin's store and queue scan.
                 // Either the scan sees us or we see write-through, even on a weakly ordered host.
+                #[cfg(target_os = "linux")]
+                let _ticket = (first_cmd.opcode == IO_WRITE).then(|| io_pool.barrier().begin_write());
                 let write = (first_cmd.opcode == IO_WRITE).then(|| wake.direct_writes.begin());
                 let vwc = vwc_enabled.load(Ordering::SeqCst);
                 stats.record_inline_dispatch();
@@ -542,6 +593,8 @@ pub(super) fn io_sq_worker(
                     Some(stats),
                 );
                 drop(write); // A full completion queue must not hold up the flush.
+                #[cfg(target_os = "linux")]
+                drop(_ticket);
                 stats.leave_op();
                 counters.add_rd(rd_add);
                 counters.add_wr(wr_add);
@@ -562,8 +615,8 @@ pub(super) fn io_sq_worker(
                 continue;
             }
 
-            // Burst (`avail > 1`), staggered read arrival, or blocking command
-            // (`FLUSH`/`DSM`/`WRITE_ZEROES`/FUA): dispatch onto the bounded parallel I/O pool.
+            // Burst, staggered read arrival or blocking command. The ring
+            // and pool can both have commands from this SQ in flight.
             force_pool_next_read = false;
             cq.begin_fast_batch();
             let mut dispatched = 0u32;
@@ -588,7 +641,16 @@ pub(super) fn io_sq_worker(
 
                 // Reserve a CQ slot before consuming the SQE so pool workers never block on CQ
                 // backpressure or starve sibling SQs.
-                let Some(slot) = cq.reserve_slot(&irq, &wake) else {
+                #[cfg(target_os = "linux")]
+                let can_wait = batch.as_ref().is_none_or(|r| r.idle());
+                #[cfg(not(target_os = "linux"))]
+                let can_wait = true;
+                let Some(slot) = cq.reserve_slot(&irq, &wake, can_wait) else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(r) = &mut batch {
+                        // Our own reservations may be filling the CQ.
+                        r.drain(&done);
+                    }
                     break;
                 };
 
@@ -596,6 +658,24 @@ pub(super) fn io_sq_worker(
                 head = adv_head;
                 sq_head_atomic.store(head, Ordering::Release);
 
+                #[cfg(target_os = "linux")]
+                let slot = if let Some(r) = &mut batch {
+                    match queue.enqueue(r, slot, &cmd, &mut scratch) {
+                        Ok(()) => {
+                            dispatched += 1;
+                            tail = wake.tail();
+                            continue;
+                        }
+                        Err(slot) => {
+                            if !r.idle() {
+                                r.submit(&done);
+                            }
+                            slot
+                        }
+                    }
+                } else {
+                    slot
+                };
                 let (kind, is_fast) = classify_nvme_job(&cmd, backend.as_ref(), &vwc_enabled);
                 if is_fast {
                     cq.begin_fast_op();
@@ -614,7 +694,18 @@ pub(super) fn io_sq_worker(
                     counters: Arc::clone(&counters),
                     vwc_enabled: Arc::clone(&vwc_enabled),
                 };
-                match io_pool.submit(job, kind, Arc::clone(&sq_inflight), &wake.stop) {
+                match io_pool.submit(
+                    job,
+                    kind,
+                    Arc::clone(&sq_inflight),
+                    &wake.stop,
+                    #[cfg(target_os = "linux")]
+                    || {
+                        if let Some(r) = &mut batch {
+                            r.drain(&done);
+                        }
+                    },
+                ) {
                     SubmitOutcome::Accepted => {
                         stats.record_pool_dispatch();
                         dispatched += 1;
@@ -630,11 +721,19 @@ pub(super) fn io_sq_worker(
                 tail = wake.tail();
             }
 
+            #[cfg(target_os = "linux")]
+            if let Some(r) = &mut batch {
+                r.submit(&done);
+            }
             cq.end_fast_batch(&irq);
             tail = wake.tail();
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(r) = &mut batch {
+        r.drain(&done);
+    }
     // Drain every in-flight pool job from this SQ so `delete_sq()` / `reset()` observe zero
     // lingering `Arc<CompletionQueue>` / `Arc<SqWake>` references (`T-PCI-1`).
     sq_inflight.wait_all_done();

@@ -616,8 +616,9 @@ fn mic_ingest_security_single_client_overflow_and_odd_byte_framing() {
     // SAFETY: `geteuid` is always safe to call.
     let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
     let mut bad_uid_mic = MicIngest::bind_with_expected_uid(bad_uid_path.clone(), wrong_uid).unwrap();
+    let kq = Poller::new().unwrap();
     let _foreign = UnixStream::connect(&bad_uid_path).unwrap();
-    assert!(bad_uid_mic.on_listener_readable().is_none());
+    assert!(bad_uid_mic.on_listener_readable(&kq).is_none());
     assert!(!bad_uid_mic.is_host_connected());
     drop(bad_uid_mic);
     assert!(!bad_uid_path.exists());
@@ -630,13 +631,13 @@ fn mic_ingest_security_single_client_overflow_and_odd_byte_framing() {
     assert!(!mic.is_host_connected());
 
     let mut c1 = UnixStream::connect(&sock_path).unwrap();
-    assert!(mic.on_listener_readable().is_some());
+    assert!(mic.on_listener_readable(&kq).is_some());
     assert!(mic.is_host_connected());
 
     // Second viewer connects while c1 is active -> closed cleanly, c1 stays active.
     let mut c2 = UnixStream::connect(&sock_path).unwrap();
     c2.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    assert!(mic.on_listener_readable().is_none());
+    assert!(mic.on_listener_readable(&kq).is_none());
     assert!(mic.is_host_connected());
     let mut probe = [0u8; 4];
     let n2 = std::io::Read::read(&mut c2, &mut probe).unwrap_or(0);
@@ -790,4 +791,57 @@ fn mic_host_gate_capture_channels_formats_and_disconnect_silence() {
 
     drop(svc);
     assert!(!mic_path.exists(), "AudioService::drop must unlink mic.sock");
+}
+
+#[test]
+fn reset_restores_corrupted_audio_and_ring_headers_from_host_state() {
+    use guesthouse_bus_proto::{GH_AUDIO_MAGIC, GH_AUDIO_VERSION, GH_BUS_RING_MAGIC};
+
+    let dir = TempAudioDir::new("hdr_reset");
+    let cfg = AudioConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        initial_volume: 180,
+        initial_muted: true,
+        enable_capture: true,
+    };
+    let svc = AudioService::start_internal(
+        dir.path(),
+        &cfg,
+        None,
+        Arc::new(HostCallbacks::default()),
+        BackendPreference::SoftwareSinkOnly,
+        SILENCE_TIMEOUT_NS,
+    )
+    .unwrap();
+    let hdr = svc.shm.audio_header();
+    let pb_ring = svc.shm.ring_hdr_at(GH_AUDIO_PLAYBACK_RING_OFF as usize);
+    let cap_ring = svc.shm.ring_hdr_at(GH_AUDIO_CAPTURE_RING_OFF as usize);
+
+    hdr.magic.store(0xdead_beef, Ordering::Release);
+    hdr.version.store(99, Ordering::Release);
+    hdr.capabilities.store(0, Ordering::Release);
+    hdr.playback_ring_off.store(0, Ordering::Release);
+    hdr.capture_ring_off.store(0, Ordering::Release);
+    hdr.playback_active.store(1, Ordering::Release);
+    hdr.capture_active.store(1, Ordering::Release);
+    pb_ring.magic.store(0xbad1, Ordering::Release);
+    pb_ring.capacity.store(0, Ordering::Release);
+    cap_ring.magic.store(0xbad2, Ordering::Release);
+    cap_ring.capacity.store(0, Ordering::Release);
+
+    svc.reset();
+
+    assert_eq!(hdr.magic.load(Ordering::Acquire), GH_AUDIO_MAGIC);
+    assert_eq!(hdr.version.load(Ordering::Acquire), GH_AUDIO_VERSION);
+    assert_eq!(hdr.playback_ring_off.load(Ordering::Acquire), GH_AUDIO_PLAYBACK_RING_OFF);
+    assert_eq!(hdr.capture_ring_off.load(Ordering::Acquire), GH_AUDIO_CAPTURE_RING_OFF);
+    assert_eq!(hdr.playback_active.load(Ordering::Acquire), 0);
+    assert_eq!(hdr.capture_active.load(Ordering::Acquire), 0);
+    assert_eq!(hdr.mixer_volume.load(Ordering::Acquire), 180);
+    assert_eq!(hdr.mixer_muted.load(Ordering::Acquire), 1);
+    assert_eq!(pb_ring.magic.load(Ordering::Acquire), GH_BUS_RING_MAGIC);
+    assert_eq!(pb_ring.capacity.load(Ordering::Acquire), GH_AUDIO_PLAYBACK_RING_CAP);
+    assert_eq!(cap_ring.magic.load(Ordering::Acquire), GH_BUS_RING_MAGIC);
+    assert_eq!(cap_ring.capacity.load(Ordering::Acquire), GH_AUDIO_CAPTURE_RING_CAP);
 }

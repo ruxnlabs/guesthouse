@@ -20,7 +20,7 @@ use super::supervisor_proto::{
 };
 use super::watcher::{FsEventWatcher, InvalEvent, InvalQueue};
 use crate::FsConfig;
-use crate::os_poll::Poller;
+use crate::os_poll::{AcceptListener, Poller};
 use crate::shm::{PipePair, UnixStreamListener, is_peer_eof};
 use guesthouse_bus_proto::{GH_BUS_BAR4_FS_SIZE, GH_FS_INVAL_PATH_MAX, GH_FS_INVAL_RING};
 use std::collections::VecDeque;
@@ -106,7 +106,7 @@ impl BoundFsdSupervisor {
 
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
-        kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
+        let listener = AcceptListener::register(listener, &kq, TAG_LISTENER)?;
         kq.add_read(inval_pipe.read_fd(), TAG_INVAL)?;
 
         let loop_state = SupervisorLoop {

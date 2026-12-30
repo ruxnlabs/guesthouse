@@ -1,0 +1,30 @@
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 36aed01..cb58296 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -424,6 +424,10 @@ public:
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
++      // An AS SRV has no resource object. Its location is the GPU address
++      // of the header, which may be built or copied after descriptor creation.
++      if (pDesc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
++        gpu_storage.SRVBuffer.pointer = pDesc->RaytracingAccelerationStructure.Location;
+     }
+     return S_OK;
+   }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 18a2088..a25fa4e 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -548,7 +548,9 @@ public:
+   CreateShaderResourceView(
+       ID3D12Resource *pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
+   ) {
+-    if (!pResource) {
++    // The address in an AS SRV is authoritative. Some callers supply
++    // the backing buffer too, which must not turn it into a typed view.
++    if (!pResource || (pDesc && pDesc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)) {
+       auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
+       Heap->AddShaderResourceView(Index, pDesc);
+       return;

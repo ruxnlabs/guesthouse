@@ -4,27 +4,33 @@
 mod going_back;
 pub(crate) mod raw;
 
-pub(crate) use going_back::finish_cut_short;
+pub(crate) use going_back::{finish_cut_short, is_going_back};
 
 use crate::actions::Task;
 use crate::auto_snapshot;
 use crate::context::Context;
 use crate::disk_image::backing::check_before_use;
 use crate::disk_image::format::DiskFormat;
+use crate::disk_image::whole::{sync_folder, sync_tree, taken_bytes};
 use crate::disk_image::{disk_info, qemu_img};
 use crate::failure::{Failure, Result};
-use crate::machine::{Machine, sorted_names};
+use crate::machine::{Machine, names_in};
 use crate::native_limits::check_snapshots;
+use crate::native_vmm::card_problem;
 use crate::own_files;
 use crate::processes::running_vms;
 use crate::random::random_hex;
 use crate::settings::with_suffix;
 use crate::snapshot_state;
+use crate::vmm_backend::{VmmBackend, runs_native};
+use guesthouse_basics::json_file::write_text;
 pub use guesthouse_snapshot_core::linux_host::{MAX_SNAPSHOT_NAME, SNAPSHOT_TAG};
 use guesthouse_snapshot_core::linux_host::{
-    NAME_TAKEN, Note, Place, TAG_RANDOM_BYTES, checked_name, name_taken, note_text, read_note,
+    NAME_TAKEN, Note, Place, TAG_RANDOM_BYTES, checked_name, is_snapshot_tag, name_taken, note_text,
+    read_note,
 };
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,54 +54,129 @@ pub fn snapshot_file(context: &Context, machine: &Machine, tag: &str, suffix: &s
     snapshots_folder(context, machine).join(format!("{tag}{suffix}"))
 }
 
-/// Oldest first. Only what the disk holds and has the machine's firmware file beside it: anything else was made
-/// some other way, or is what a crash left of an unfinished snapshot.
+/// Oldest first, for whoever shows them. A list that can't be read is empty: see [`read_snapshots`].
 pub fn list_snapshots(context: &Context, machine: &Machine) -> Vec<Snapshot> {
+    read_snapshots(context, machine).unwrap_or_default()
+}
+
+/// Oldest first. Only what the disk holds and has the machine's firmware file beside it: anything else was made
+/// some other way, or is what a crash left of an unfinished snapshot, or has a note that makes no sense
+/// ([`damaged_note`]). Fails if the disk or its folder can't be read, which is never taken for a machine
+/// without any by whoever deletes or replaces something. A disk that isn't there holds none that could be
+/// listed: see [`has_files`].
+pub(crate) fn read_snapshots(context: &Context, machine: &Machine) -> Result<Vec<Snapshot>> {
     let folder = snapshots_folder(context, machine);
-    if check_snapshots(machine).is_err() || !folder.is_dir() {
-        return Vec::new();
+    if check_snapshots(machine).is_err() || !folder.try_exists()? {
+        return Ok(Vec::new());
     }
-    let tags = match DiskFormat::of_main(machine) {
-        DiskFormat::Raw => raw::tags(&folder, |tag| snapshot_file(context, machine, tag, ".json")),
-        DiskFormat::Qcow2 => tags_inside(&machine.disk),
-    };
-    let mut snapshots: Vec<Snapshot> = tags
-        .into_iter()
-        .filter_map(|(tag, taken)| {
-            let saved = fs::read_to_string(snapshot_file(context, machine, &tag, ".json")).ok()?;
-            let Note { name, automatic } = read_note(&saved)?;
-            // Ubuntu boots with no firmware file of its own.
-            let whole = machine.vars.is_empty() || snapshot_file(context, machine, &tag, ".fd").exists();
-            whole.then_some(Snapshot { tag, name, taken, automatic })
-        })
-        .collect();
+    let mut snapshots = Vec::new();
+    for (tag, taken) in tags_of(context, machine)? {
+        if let Some(Note { name, automatic }) = listed_note(context, machine, &tag)? {
+            snapshots.push(Snapshot { tag, name, taken, automatic });
+        }
+    }
     snapshots.sort_by_key(|snapshot| snapshot.taken);
-    snapshots
+    Ok(snapshots)
+}
+
+fn listed_note(context: &Context, machine: &Machine, tag: &str) -> Result<Option<Note>> {
+    // An internal snapshot name need not be ours. It must still be a single file name.
+    if tag.contains('/') {
+        return Ok(None);
+    }
+    let Some(saved) = read_note_of(context, machine, tag)? else { return Ok(None) };
+    let Some(note) = read_note(&saved) else { return Ok(None) };
+    // Ubuntu boots with no firmware file of its own.
+    if !machine.vars.is_empty() && !snapshot_file(context, machine, tag, ".fd").try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(note))
+}
+
+/// A conversion leaves behind even unnamed snapshots. Only the main disk can have
+/// matching notes, even if an extra disk is an exact copy of it.
+pub(crate) fn internal_counts(
+    context: &Context,
+    machine: &Machine,
+    disk: &str,
+    main: bool,
+) -> Result<(usize, usize)> {
+    let info = disk_info(disk, DiskFormat::Qcow2)?;
+    let Some(entries) = info["snapshots"].as_array() else { return Ok((0, 0)) };
+    let mut unlisted = entries.len();
+    if main {
+        for entry in entries {
+            if let Some(tag) = entry["name"].as_str()
+                && listed_note(context, machine, tag)?.is_some()
+            {
+                unlisted -= 1;
+            }
+        }
+    }
+    Ok((entries.len(), unlisted))
+}
+
+/// The tags of the snapshots there are of the machine's disk, each with when it was taken.
+fn tags_of(context: &Context, machine: &Machine) -> Result<Vec<(String, i64)>> {
+    match DiskFormat::of_main(machine) {
+        DiskFormat::Raw => raw::tags(&snapshots_folder(context, machine), |tag| {
+            snapshot_file(context, machine, tag, ".json")
+        }),
+        DiskFormat::Qcow2 if !Path::new(&machine.disk).try_exists()? => Ok(Vec::new()),
+        DiskFormat::Qcow2 => tags_inside(&machine.disk),
+    }
+}
+
+/// What is written beside a snapshot, if anything is.
+fn read_note_of(context: &Context, machine: &Machine, tag: &str) -> Result<Option<String>> {
+    match fs::read_to_string(snapshot_file(context, machine, tag, ".json")) {
+        Err(why) if why.kind() == ErrorKind::NotFound => Ok(None),
+        saved => Ok(Some(saved?)),
+    }
+}
+
+/// The note of a snapshot that is there and that no list has, as it makes no sense.
+pub(crate) fn damaged_note(context: &Context, machine: &Machine) -> Result<Option<PathBuf>> {
+    if !snapshots_folder(context, machine).try_exists()? {
+        return Ok(None);
+    }
+    for (tag, _) in tags_of(context, machine)? {
+        let saved = read_note_of(context, machine, &tag)?;
+        if is_snapshot_tag(&tag) && saved.is_some_and(|saved| read_note(&saved).is_none()) {
+            return Ok(Some(snapshot_file(context, machine, &tag, ".json")));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether files of snapshots are kept beside the machine's disk, whatever the disk itself says.
+pub(crate) fn has_files(context: &Context, machine: &Machine) -> Result<bool> {
+    Ok(!names_in(&snapshots_folder(context, machine))?.is_empty())
 }
 
 /// What the snapshots' folder has that is of none of [`list_snapshots`]. It is of one of a disk kept from
 /// before a switch of the backend, or not whole, and no copy or export has a use for it.
-pub(crate) fn files_of_others(context: &Context, machine: &Machine) -> Vec<PathBuf> {
+pub(crate) fn files_of_others(context: &Context, machine: &Machine) -> Result<Vec<PathBuf>> {
     let folder = snapshots_folder(context, machine);
-    let listed = list_snapshots(context, machine);
+    let listed = read_snapshots(context, machine)?;
     let is_ours = |name: &String| listed.iter().any(|one| name.split('.').next() == Some(&one.tag));
-    let names = sorted_names(&folder).into_iter();
-    names.filter(|name| !is_ours(name)).map(|name| folder.join(name)).collect()
+    let names = names_in(&folder)?.into_iter();
+    Ok(names.filter(|name| !is_ours(name)).map(|name| folder.join(name)).collect())
 }
 
 /// The tags of the snapshots a qcow2 holds, whoever made them, each with when it was taken.
-pub(crate) fn tags_inside(disk: &str) -> Vec<(String, i64)> {
-    let Ok(info) = disk_info(disk, DiskFormat::Qcow2) else { return Vec::new() };
+pub(crate) fn tags_inside(disk: &str) -> Result<Vec<(String, i64)>> {
+    let info = disk_info(disk, DiskFormat::Qcow2)?;
     let entries = info["snapshots"].as_array().cloned().unwrap_or_default();
     let tag = |entry: &serde_json::Value| {
         Some((entry["name"].as_str()?.to_owned(), entry["date-sec"].as_i64().unwrap_or(0)))
     };
-    entries.iter().filter_map(tag).collect()
+    Ok(entries.iter().filter_map(tag).collect())
 }
 
 fn find_snapshot(context: &Context, machine: &Machine, tag: &str) -> Result<Snapshot> {
     check_snapshots(machine)?;
-    let found = list_snapshots(context, machine).into_iter().find(|snapshot| snapshot.tag == tag);
+    let found = read_snapshots(context, machine)?.into_iter().find(|snapshot| snapshot.tag == tag);
     found.ok_or_else(|| Failure::new("That snapshot is gone."))
 }
 
@@ -109,7 +190,12 @@ fn snapshot_problem(context: &Context, machine: &Machine) -> Option<Failure> {
     if running {
         return Some(Failure::new("Shut the VM down first."));
     }
-    machine.installing.then(|| Failure::new("Windows has not finished installing here."))
+    machine.installing.then(|| {
+        Failure::new(match machine.kind {
+            crate::machine::Kind::Windows => "Windows has not finished installing here.",
+            _ => "The install has not finished here.",
+        })
+    })
 }
 
 fn change_snapshots(context: &Context, machine: &Machine, arguments: &[&str]) -> Result<()> {
@@ -147,7 +233,7 @@ pub(crate) fn make_snapshot(task: &mut Task, name: &str, automatic: bool) -> Res
     let (context, machine) = (task.context, task.machine.clone());
     let name = checked_name(name).map_err(Failure)?;
     if !automatic
-        && name_taken(name, list_snapshots(context, &machine).iter().map(|snapshot| &*snapshot.name))
+        && name_taken(name, read_snapshots(context, &machine)?.iter().map(|snapshot| &*snapshot.name))
     {
         return Err(Failure::new(NAME_TAKEN));
     }
@@ -164,9 +250,12 @@ pub(crate) fn make_snapshot(task: &mut Task, name: &str, automatic: bool) -> Res
     };
     let kept = keep_beside(context, &machine, &tag, name, automatic).and_then(|()| match &held {
         Some(held) => raw::keep(task, &machine, held, &tag),
-        None => auto_snapshot::record::keeping_back_to(context, &machine, || {
-            change_snapshots(context, &machine, &["-c", &tag])
-        }),
+        None => {
+            sync_beside(&snapshots_folder(context, &machine), &tag)?;
+            auto_snapshot::record::keeping_back_to(context, &machine, || {
+                change_snapshots(context, &machine, &["-c", &tag])
+            })
+        }
     });
     if let Err(failure) = kept {
         // Whichever of them were made. What went wrong is the first failure, not one here.
@@ -183,15 +272,28 @@ fn keep_beside(context: &Context, machine: &Machine, tag: &str, name: &str, auto
         fs::copy(&machine.vars, snapshot_file(context, machine, tag, ".fd"))?;
     }
     let tpm = machine.tpm_folder(context);
-    if tpm.is_dir() {
+    if tpm.try_exists()? {
         copy_tree(&tpm, &snapshot_file(context, machine, tag, ".tpm"))?;
     }
     snapshot_state::keep(context, machine, &snapshot_file(context, machine, tag, ".state"))?;
     let place =
         Place { nvme: machine.nvme, virtio_disk: machine.virtio_disk, virtio_net: machine.virtio_net };
-    let note = note_text(name, automatic, place);
-    let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
-    Ok(fs::write(snapshot_file(context, machine, tag, ".json"), if raw { raw::dated(&note) } else { note })?)
+    let text = note_text(name, automatic, place);
+    let mut note: serde_json::Value = serde_json::from_str(&text).map_err(|why| Failure(why.to_string()))?;
+    note["backend"] = backend_of(machine).as_str().into();
+    if DiskFormat::of_main(machine) == DiskFormat::Raw {
+        note[raw::TAKEN] = jiff::Timestamp::now().as_microsecond().into();
+    }
+    let text = guesthouse_basics::json_text::compact(&note);
+    Ok(write_text(&snapshot_file(context, machine, tag, ".json"), &text)?)
+}
+
+/// Puts what [`keep_beside`] kept on the drive. The snapshot counts from the moment the disk has its part.
+fn sync_beside(folder: &Path, tag: &str) -> Result<()> {
+    for name in names_in(folder)?.iter().filter(|name| name.starts_with(tag)) {
+        sync_tree(&folder.join(name))?;
+    }
+    Ok(sync_folder(folder)?)
 }
 
 fn remove_snapshot_files(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
@@ -206,18 +308,143 @@ fn remove_snapshot_files(context: &Context, machine: &Machine, tag: &str) -> Res
     Ok(())
 }
 
+fn backend_of(machine: &Machine) -> VmmBackend {
+    if machine.vmm_backend == VmmBackend::Native { VmmBackend::Native } else { VmmBackend::Qemu }
+}
+
+/// Windows only loads the virtio boot driver for the controller it has seen. A restore must
+/// not strand it on the other one, with no way to boot to prepare the move back to NVMe.
+fn check_controller(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    if machine.kind != crate::machine::Kind::Windows {
+        return Ok(());
+    }
+    let text = fs::read_to_string(snapshot_file(context, machine, tag, ".json"))?;
+    let note: serde_json::Value = serde_json::from_str(&text).map_err(|why| Failure(why.to_string()))?;
+    if note["virtio_disk"] != true {
+        return Ok(());
+    }
+    let origin = match note.get("backend") {
+        Some(value) if value == "qemu" => VmmBackend::Qemu,
+        Some(value) if value == "native" => VmmBackend::Native,
+        Some(_) => return Err(Failure::new("This snapshot names an unknown backend.")),
+        // Before the backend was recorded, only native machines had raw snapshots.
+        None if DiskFormat::of_main(machine) == DiskFormat::Raw => VmmBackend::Native,
+        None => VmmBackend::Qemu,
+    };
+    if origin != backend_of(machine) {
+        return Err(Failure(format!(
+            "Windows in this snapshot starts from the {} backend's virtio disk. Switch to {} first, \
+             then go back to the snapshot.",
+            origin.as_str(),
+            origin.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a snapshot whose Windows has no usable network card after going back, on the backend the
+/// machine is on. Its next start would be refused, with the disk of today gone by then. One that
+/// cannot start with a network today either can't lose it.
+fn check_card(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    if !runs_native(machine) || card_problem(context, machine, false).is_some() {
+        return Ok(());
+    }
+    let note = fs::read_to_string(snapshot_file(context, machine, tag, ".json"))?;
+    let after = Machine { virtio_net: snapshot_state::card_after(machine, &note), ..machine.clone() };
+    let Some(problem) = card_problem(context, &after, false) else {
+        return Ok(());
+    };
+    // Back to one that starts from the native virtio disk only goes from the native backend.
+    let on_virtio =
+        serde_json::from_str::<serde_json::Value>(&note).is_ok_and(|note| note["virtio_disk"] == true);
+    let can_switch_qemu = !on_virtio
+        && !machine.virtio_disk
+        && !machine.installing
+        && !crate::backend_switch::first_start_is_due(context, machine)
+        && crate::old_disk::old_disk(context, machine).is_none();
+    if after.netvsp {
+        let qemu_hint = if can_switch_qemu {
+            format!(" Or switch the machine to QEMU first: guesthouse-vm backend {} qemu.", machine.id)
+        } else {
+            String::new()
+        };
+        return Err(Failure(format!(
+            "Windows in this snapshot would need the Hyper-V network card on the native backend. \
+             {problem}{qemu_hint}"
+        )));
+    }
+    let netvsp = if card_problem(context, &Machine { netvsp: true, ..after }, false).is_none() {
+        format!(
+            " Or enable the Hyper-V network card (Windows includes the driver): guesthouse-vm set {} netvsp on.",
+            machine.id
+        )
+    } else {
+        String::new()
+    };
+    let qemu = if can_switch_qemu {
+        format!(
+            " Switch the machine to QEMU first: guesthouse-vm backend {} qemu. Then go back to the snapshot.",
+            machine.id
+        )
+    } else if machine.virtio_disk && !on_virtio {
+        format!(
+            " Move Windows off the native virtio disk first (guesthouse-vm set {} virtio-disk off, start \
+             and shut it down once), then switch to QEMU before going back to the snapshot.",
+            machine.id
+        )
+    } else {
+        String::new()
+    };
+    Err(Failure(format!(
+        "Windows in this snapshot has no driver yet for a network card of the native backend.{qemu}{netvsp}"
+    )))
+}
+
+/// What going back to a snapshot leaves as it is: those disks of the machine's that no snapshot holds. Empty
+/// if it has none.
+pub fn stays_in_going_back(machine: &Machine) -> String {
+    let own = [
+        (machine.android(), "Android's data is on a disk of its own, which stays as it is."),
+        (machine.macos(), "The OpenCore disk a Mac boots with stays as it is."),
+        (!machine.extra_disks.is_empty(), "The machine's extra disks stay as they are."),
+    ];
+    own.iter().filter(|(has, _)| *has).map(|(_, text)| *text).collect::<Vec<_>>().join(" ")
+}
+
 /// Everything that can fail comes before the disk changes, and the firmware file then goes across in
 /// one step. The TPM goes with them: Windows may have sealed its disk's key in it. So do the notes
 /// the machine keeps about its guest, as they would otherwise say what the disk no longer holds.
 pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
     let snapshot = find_snapshot(context, &machine, tag)?;
+    check_controller(context, &machine, tag)?;
+    check_card(context, &machine, tag)?;
+    snapshot_state::check_kept(context, &machine, &snapshot_file(context, &machine, tag, ".state"))?;
     task.step(&format!("Going back to {}", snapshot.name));
     if DiskFormat::of_main(&machine) == DiskFormat::Raw {
         return going_back::go_back(task, &snapshot);
     }
     prepare_snapshot_firmware(context, &machine, tag)?;
-    if let Err(failure) = change_snapshots(context, &machine, &["-a", tag]) {
+    // A QEMU snapshot may have kept qcow2 VARS. Convert the staged settings before
+    // touching the disk, so a failed conversion leaves the current disk, VARS and TPM together.
+    let restore = || -> Result<()> {
+        if let Some(problem) = snapshot_problem(context, &machine) {
+            return Err(problem);
+        }
+        if crate::qcow2::uses_helper(&machine) && !machine.vars.is_empty() {
+            let staged = with_suffix(Path::new(&machine.vars), ".new");
+            crate::backend_switch::native_settings(context, &machine, &staged)?;
+            crate::native_vmm::resolve_native_firmware_path(&staged, "UEFI NVRAM vars", false)?;
+        }
+        let state = snapshot_file(context, &machine, tag, ".state");
+        let cleared = snapshot_state::clear_mark_before_switch(context, &machine, &state)?;
+        let changed = change_snapshots(context, &machine, &["-a", tag]);
+        if changed.is_err() {
+            cleared.put_back();
+        }
+        changed
+    };
+    if let Err(failure) = restore() {
         drop_firmware(context, &machine);
         return Err(failure);
     }
@@ -239,7 +466,7 @@ pub(crate) fn prepare_firmware(context: &Context, machine: &Machine, vars: &Path
         fs::copy(vars, with_suffix(Path::new(&machine.vars), ".new"))?;
     }
     let _ = fs::remove_dir_all(&new_tpm);
-    if tpm.is_dir() {
+    if tpm.try_exists()? {
         copy_tree(tpm, &new_tpm)?;
     }
     Ok(())
@@ -332,6 +559,23 @@ pub(crate) fn delete_tag(context: &Context, machine: &Machine, tag: &str) -> Res
 
 #[cfg(test)]
 mod pins;
+
+/// Where blocks cannot be shared, each snapshot needs room for the allocated part of the main disk.
+pub fn raw_cost(machine: &Machine) -> Option<String> {
+    if DiskFormat::of_main(machine) != DiskFormat::Raw || machine.starts_from_drive() {
+        return None;
+    }
+    let path = std::path::Path::new(&machine.disk);
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = taken_bytes(path).ok()?;
+    let mib = bytes.div_ceil(1 << 20);
+    Some(format!(
+        "A snapshot of the main disk needs about {mib} MiB on ext4 at its current size. \
+         Drives that can share blocks may need less."
+    ))
+}
 
 #[cfg(test)]
 mod tests {
@@ -557,6 +801,31 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_switch_names_every_disk_with_internal_snapshots_including_unlisted_ones() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut machine = make(&context, &scratch);
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
+        take_snapshot(&mut task, "listed").unwrap();
+        let listed = crate::backend_switch::check_no_snapshots(&context, &machine).unwrap_err().0;
+        assert!(listed.contains("Delete") && listed.contains("in Guesthouse"), "{listed}");
+        assert!(!listed.contains("snapshot -d"), "{listed}");
+        let extra = scratch.path("data.qcow2").display().to_string();
+        fs::copy(&machine.disk, &extra).unwrap();
+        machine.extra_disks.push(crate::machine::ExtraDisk::attached(extra.clone()));
+        qemu_img(&["snapshot", "-c", "by-hand"], &[machine.disk.as_ref()]).unwrap();
+        let why = crate::backend_switch::check_no_snapshots(&context, &machine).unwrap_err().0;
+        assert!(why.contains(&machine.disk) && why.contains(&extra), "{why}");
+        assert!(why.contains("2 internal qcow2 snapshots (1 not listed by Guesthouse)"), "{why}");
+        assert!(why.contains("1 internal qcow2 snapshot (1 not listed by Guesthouse)"), "{why}");
+        assert!(why.contains("current state") && why.contains("qemu-img snapshot -d"), "{why}");
+        assert!(why.find("Delete").unwrap() < why.find("qemu-img").unwrap(), "{why}");
+        assert!(!why.contains("switch a copy"), "{why}");
+        assert_eq!(list_snapshots(&context, &machine).len(), 1);
+    }
+
+    #[test]
     fn a_running_or_installing_machine_keeps_its_snapshots_as_they_are() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -574,9 +843,9 @@ mod tests {
         assert!(take_snapshot(&mut task, "on").unwrap_err().0.contains("Shut the VM down"));
         fs::remove_dir_all(context.processes.join("61")).unwrap();
         task.machine.installing = true;
-        assert!(take_snapshot(&mut task, "early").unwrap_err().0.contains("finished installing"));
+        assert_eq!(take_snapshot(&mut task, "early").unwrap_err().0, "The install has not finished here.");
         task.machine.installing = false;
-        delete(&context, &machine).unwrap();
+        delete(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
         assert!(!machine.folder(&context).exists(), "a machine's snapshots go with it");
     }
 
@@ -598,10 +867,15 @@ mod tests {
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, "take_snapshot", entry.clone());
         take_snapshot(&mut task, "kept").unwrap();
-        assert!(remove_entry(&context, &entry).unwrap_err().0.contains("snapshots first"));
+        assert!(
+            remove_entry(&context, &crate::library::Removal::of(&context, &entry))
+                .unwrap_err()
+                .0
+                .contains("snapshots first")
+        );
         let tag = list_snapshots(&context, &entry)[0].tag.clone();
         delete_snapshot(&mut task, &tag).unwrap();
-        remove_entry(&context, &entry).unwrap();
+        remove_entry(&context, &crate::library::Removal::of(&context, &entry)).unwrap();
         assert!(!entry.folder(&context).exists());
     }
 }

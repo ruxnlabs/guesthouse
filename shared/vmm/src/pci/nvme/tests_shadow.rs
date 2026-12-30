@@ -375,6 +375,36 @@ fn a_pause_wakes_a_thread_that_waits_for_room_the_guest_has_made() {
 }
 
 #[test]
+fn a_pause_waits_for_a_write_while_the_admin_worker_deletes_its_queue() {
+    let disk = Arc::new(HeldDisk::default());
+    let mut h = NvmeTestHarness::with_backend(4, Arc::clone(&disk) as _);
+    h.asq_size = 64;
+    h.acq_size = 64;
+    h.enable_controller(0);
+    create_io_q1(&mut h, QUEUE);
+    assert_eq!(configure(&mut h, DOORBELLS, EVENTS), NVME_SUCCESS);
+    let hold = disk.hold();
+    h.write_sqe(IO_SQ1_GPA, 0, IO_WRITE, 0, 1, WR_DATA_BASE, 0, 0, 0, 7, 0);
+    put(&h.mem, SQ_TAIL, 0, 1);
+    h.reg_write(REG_DOORBELL_BASE + SQ_TAIL, 4, 1);
+    disk.wait_asked(1);
+
+    // The vCPU returns before the delete begins, so it can be paused while the queue is gone.
+    let first = h.mem.read_u32_le(DOORBELLS).unwrap() as u16;
+    let last = first + super::ADMIN_SYNC_BUDGET as u16;
+    for i in first..last {
+        h.write_sqe(ASQ_GPA, i, ADM_IDENTIFY, i, 0, IDENT_BUF_GPA, 0, 1, 0, 0, 0);
+    }
+    h.write_sqe(ASQ_GPA, last, ADM_DELETE_IO_SQ, last, 0, 0, 0, 1, 0, 0, 0);
+    h.reg_write(REG_DOORBELL_BASE, 4, u64::from(last + 1));
+    until("queue still present", || h.nvme.test_queue_refs(1).1.is_none());
+    assert!(!h.nvme.is_quiet());
+    drop(hold);
+    h.nvme.sync(SOON).unwrap();
+    assert_eq!(*disk.flushes.lock().unwrap(), [1]);
+}
+
+#[test]
 fn a_pause_a_reset_and_the_end_of_a_queue_come_while_the_thread_looks() {
     let mut driver = Driver::new(true);
     for round in 1..=400 {

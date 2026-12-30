@@ -102,6 +102,25 @@ if [ -f "$helper" ] && [ -f "$work/guesthouse-guest-agent.py" ]; then
 fi
 # <<< guest helper
 
+# Optional v2 exec/copy agent and its systemd unit, installed when the package carries both.
+exec_agent=/usr/local/sbin/guesthouse-exec-agent
+exec_unit=/etc/systemd/system/guesthouse-exec-agent.service
+if [ -f "$work/guesthouse-exec-agent" ] && [ -f "$work/guesthouse-exec-agent.service" ]; then
+	if install -m 0755 "$work/guesthouse-exec-agent" "$exec_agent.new" &&
+		mv -f "$exec_agent.new" "$exec_agent" &&
+		install -m 0644 "$work/guesthouse-exec-agent.service" "$exec_unit.new" &&
+		mv -f "$exec_unit.new" "$exec_unit"; then
+		restorecon "$exec_agent" "$exec_unit" 2> /dev/null || true
+		systemctl daemon-reload
+		if systemctl is-active --quiet guesthouse-exec-agent.service; then
+			systemctl try-restart guesthouse-exec-agent.service
+		else
+			systemctl enable --now guesthouse-exec-agent.service
+		fi
+		note "guest exec agent installed"
+	fi
+fi
+
 chosen=$(cat /etc/guesthouse/desktop 2>/dev/null || true)
 case ${1:-} in --gnome) chosen=gnome ;; --plasma) chosen=plasma ;; esac
 case ${GUESTHOUSE_DESKTOP:-} in gnome | plasma) chosen=$GUESTHOUSE_DESKTOP ;; esac

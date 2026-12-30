@@ -2,6 +2,7 @@
 //! disk image, and what a terminal says of such a machine. The checks and the change are the app's own:
 //! see [`crate::system_drive`].
 
+use super::json_out::Output;
 use crate::agent::read_token;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
@@ -9,6 +10,7 @@ use crate::host_drives::system_drive::system_drive_problems;
 use crate::machine::Machine;
 use crate::system_drive::{first_steps, needs_image, use_drive, use_image};
 use crate::tasks::{State, status};
+use serde_json::{Value, json};
 use std::io::Write;
 
 pub(super) const SETTING: &str = "system-drive";
@@ -43,10 +45,21 @@ pub(super) fn refuse_setting(machine: &Machine, key: &str) -> Result<()> {
 
 /// `set NAME system-drive DRIVE`, or `none`. What to do in that Windows first is said with the token its
 /// agent needs, as nothing can be put on the drive from here.
-pub(super) fn set(context: &Context, machine: &mut Machine, value: &str, out: &mut dyn Write) -> Result<()> {
+pub(super) fn set(context: &Context, machine: &mut Machine, value: &str, out: &mut Output<'_>) -> Result<()> {
     if value.eq_ignore_ascii_case(NO_DRIVE) {
         use_image(context, machine)?;
-        writeln!(out, "{} starts from its disk image, which is as it was left.", machine.name)?;
+        let note = format!("{} starts from its disk image, which is as it was left.", machine.name);
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": machine.name,
+                "setting": SETTING,
+                "value": NO_DRIVE,
+                "drive": Value::Null,
+                "note": note,
+            }));
+        }
+        writeln!(out.plain(), "{note}")?;
         return Ok(());
     }
     use_drive(context, machine, value)?;
@@ -54,17 +67,31 @@ pub(super) fn set(context: &Context, machine: &mut Machine, value: &str, out: &m
     let token = read_token(context, machine)
         .ok_or_else(|| Failure(format!("Its agent's token could not be read from {}.", file.display())))?;
     let drive = machine.system_drive.as_ref().map_or("", |system| &system.id);
-    writeln!(out, "{} starts from the drive {drive} from now on.\n", machine.name)?;
-    writeln!(out, "{}\n", first_steps(context))?;
-    writeln!(out, "The token is {token}")?;
-    writeln!(out, "This PC keeps it in {}", file.display())?;
+    if out.is_json() {
+        writeln!(out.progress(), "{}", first_steps(context))?;
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "setting": SETTING,
+            "value": drive,
+            "drive": drive,
+            "token": token,
+            "token_file": file.display().to_string(),
+            "note": Value::Null,
+        }));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "{} starts from the drive {drive} from now on.\n", machine.name)?;
+    writeln!(plain, "{}\n", first_steps(context))?;
+    writeln!(plain, "The token is {token}")?;
+    writeln!(plain, "This PC keeps it in {}", file.display())?;
     Ok(())
 }
 
 /// The drive, and while the machine is off, what stands against a start from it now.
 pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
     let Some(system) = &machine.system_drive else { return Ok(()) };
-    super::change::line(out, SETTING, &system.drive().title())?;
+    super::show::line(out, SETTING, &system.drive().title())?;
     // Its own QEMU has the drive while it runs.
     if status(context, machine).state != State::Off {
         return Ok(());

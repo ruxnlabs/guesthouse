@@ -242,6 +242,26 @@ fn a_command_past_the_end_or_past_its_memory_touches_nothing() {
 }
 
 #[test]
+fn a_failed_flush_leaves_the_write_cache_on() {
+    let disk = Disk::new();
+    let harness = started(&disk);
+    *disk.fails.lock().unwrap() = "flush".into();
+    let off = feature(ATA_CMD_SET_FEATURES, 0x82, 0);
+    assert_ne!(harness.submit_cmd(0, 0, &off, None, &[]).0 & PXIS_TFES, 0);
+    harness.stop_port(0);
+    harness.start_port(0, true);
+    disk.fails.lock().unwrap().clear();
+    let sector = [(DATA_BASE_P0, 512, false)];
+    let identify = command(ATA_CMD_IDENTIFY, 0, 0);
+    assert_eq!(harness.submit_cmd(0, 0, &identify, None, &sector).0 & PXIS_TFES, 0);
+    let mut page = [0; 512];
+    harness.mem.read_bytes(DATA_BASE_P0, &mut page).unwrap();
+    assert_ne!(word(&page, 85) & (1 << 5), 0);
+    harness.submit_cmd(0, 0, &command(WRITE_DMA_EXT, 1, 1), None, &sector);
+    assert_eq!(disk.asked(), ["flush", "write 512"]);
+}
+
+#[test]
 fn what_the_guest_was_told_is_kept_reaches_the_hosts_disk() {
     let disk = Disk::new();
     let harness = started(&disk);
@@ -568,4 +588,24 @@ fn a_pause_that_waits_for_a_disk_ends_with_the_machine() {
     });
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
     assert_eq!(disk.asked(), ["read 0", "flush"]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_keeps_the_sata_slot_and_its_fua_until_continue() {
+    let full = crate::storage::write_errors::space_tests::FullDisk::new();
+    let h = AhciHarness::with_disk(full.disk.clone());
+    let _hold = full.hold();
+    h.start_port(0, true);
+    h.mem.write_bytes(DATA_BASE_P0, &[0xaa; 512]).unwrap();
+    h.submit_cmd_nowait(0, 0, &command(WRITE_DMA_FUA_EXT, 0, 1), None, &[(DATA_BASE_P0, 512, false)]);
+    full.still_full();
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_CI)) & 1, 1);
+    assert!(h.ahci.wait_quiet(Duration::ZERO).is_err());
+    h.mem.write_bytes(DATA_BASE_P0, &[0xbb; 512]).unwrap();
+    full.resume(|| h.ahci.sync_disk(Duration::from_secs(2)).map_err(|e| e.to_string()));
+    h.wait_slot_done(0, 0);
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_IS)) & PXIS_TFES, 0);
+    full.inner.check(512, 0xaa);
+    assert!(full.inner.flushes() >= 2);
 }

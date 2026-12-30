@@ -2,7 +2,7 @@
 //! and no forwarding: the guest's Mesa draws through virgl and Venus, which run on the card's own
 //! drivers here. Its QEMU opens the card itself, so it starts jailed when it can, as a GPU machine does.
 
-use super::{Task, plan_for};
+use super::{Task, plan_for, start_plan};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
@@ -80,8 +80,7 @@ pub fn start(task: &mut Task) -> Result<()> {
     let choice = choose(task.context, &task.machine, &plan, &(task.context.jail_offer)(&plan))?;
     plan.jail = choice.qemu.map(|jail| plan.with_backing_files(jail)).transpose()?;
     plan.jail_note = choice.note;
-    task.step("Starting the VM");
-    task.host.start(&plan, &task.machine)
+    start_plan(task, &plan)
 }
 
 #[cfg(test)]

@@ -46,9 +46,11 @@ impl App {
         self.watch.reading = false;
         self.vm_running = report.vm_running;
         self.ram = report.ram;
-        for gone in &report.deleted {
-            self.removed(&gone.id);
-            self.left_behind(gone.left.clone());
+        for id in &report.finished.deleted {
+            self.removed(id);
+        }
+        for said in &report.finished.stay {
+            self.left_behind(Some(said.clone()));
         }
         self.take_saved(&report);
         if report.checked && !self.look_only {
@@ -82,6 +84,7 @@ impl App {
                 entry.picture = Some((written, guesthouse_ui::png_image(png)));
             }
         }
+        self.no_slot = report.no_slot;
         self.watch.looked = true;
         self.tell_the_tray();
     }
@@ -105,8 +108,8 @@ impl App {
         }
     }
 
-    /// Says which files of a machine that has gone are still there. It is a banner, which stays until the user has
-    /// read it, as nothing else in the app names them any more.
+    /// Says which files of a machine that has gone are still there, or which copy stays that was to go. It is a
+    /// banner, which stays until the user has read it, as nothing else in the app says it again.
     pub fn left_behind(&mut self, left: Option<String>) {
         let Some(left) = left else { return };
         let offers_an_update = super::updates::offer_button(self).is_some();
@@ -123,6 +126,10 @@ impl App {
         for machine in &report.saved {
             // A task made it, as a copy is: it's only seen once it's whole.
             let whole = machine.folder(&self.context).join(MACHINE_FILE).exists();
+            let another = |entry: &Entry| entry.machine.which().is_another(&machine.which());
+            if !stale && self.entry(&machine.id).is_some_and(another) {
+                self.is_another(&machine.id);
+            }
             match self.entry_mut(&machine.id) {
                 Some(entry) if !stale => entry.machine = machine.clone(),
                 Some(_) => {}
@@ -130,6 +137,20 @@ impl App {
                 None => {}
             }
         }
+    }
+
+    /// The machine with this id was deleted, and another one got its name. What was asked and read about the
+    /// first is not about this one, and a yes to it would be done to a machine nobody asked about.
+    fn is_another(&mut self, id: &str) {
+        let about = |question: &Question| match question {
+            Question::StartAnyway { id: asked, .. } | Question::ForceOff(asked) => asked == id,
+            Question::Told { .. } | Question::Update { .. } => false,
+        };
+        if self.question.as_ref().is_some_and(about) {
+            self.question = None;
+        }
+        crate::actions::storage::forget(self, id);
+        crate::actions::devices::forget(self, id);
     }
 
     /// What is only looked at now and then. Twice in a row counts, as something can stop the VM for a
@@ -250,6 +271,14 @@ impl App {
                 self.launch_on(id, PAUSE_TASK);
             }
             PowerAsk::Continue if state == State::Paused && !busy => self.launch_on(id, CONTINUE_TASK),
+            PowerAsk::Continue if entry.status.waits_under_a_task() => {
+                let (machine, seen) = (entry.machine.clone(), entry.status.clone());
+                self.jobs.spawn(format!("go on {id}"), move |context| {
+                    let done = guesthouse_app_core::pause::go_on_from_full_disk(context, &machine, &seen);
+                    Message::Done(done.map(drop).map_err(|failure| failure.0))
+                });
+                self.look_soon();
+            }
             PowerAsk::ForceRestart if matches!(state, State::Running | State::Starting) => {
                 self.launch_on(id, "force_restart");
             }

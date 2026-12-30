@@ -1,0 +1,31 @@
+diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
+index 0d7eaeb..5bc506c 100644
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -270,7 +270,26 @@ AIRBuilder::CreateAtomicCmpXchg(
+
+   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getBoolTy(), Tys, false), Attrs);
+
++  // Metal has only the weak one, which may fail though the texel is the wanted
++  // one, and it may compare all four channels, of which the caller knows one.
++  // Then the call left the texel in Ptr, and that is tried. Not for ever.
++  auto *Before = builder.GetInsertBlock();
++  auto *Function = Before->getParent();
++  auto *Try = BasicBlock::Create(Context, "exchange", Function);
++  auto *Look = BasicBlock::Create(Context, "exchange.failed", Function);
++  auto *Done = BasicBlock::Create(Context, "exchange.done", Function);
++  builder.CreateBr(Try);
++  builder.SetInsertPoint(Try);
++  auto *Times = builder.CreatePHI(getIntTy(), 2);
++  Times->addIncoming(getInt(0), Before);
+   auto Ret = builder.CreateCall(Fn, Ops);
++  builder.CreateCondBr(Ret, Done, Look);
++  builder.SetInsertPoint(Look);
++  auto *Seen = builder.CreateExtractElement(builder.CreateLoad(TyTexel, Ptr), uint64_t(0));
++  auto *Wanted = builder.CreateICmpEQ(Seen, builder.CreateExtractElement(CmpVec4, uint64_t(0)));
++  Times->addIncoming(builder.CreateAdd(Times, getInt(1)), Look);
++  builder.CreateCondBr(builder.CreateAnd(Wanted, builder.CreateICmpULT(Times, getInt(64))), Try, Done);
++  builder.SetInsertPoint(Done);
+
+   return {builder.CreateLoad(TyTexel, Ptr), Ret};
+ }

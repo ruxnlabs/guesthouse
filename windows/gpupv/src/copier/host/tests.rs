@@ -563,3 +563,105 @@ fn one_that_never_reads_holds_nobody_up() {
     let Some(State::Ended { why, .. }) = states.last() else { panic!("{states:?}") };
     assert!(why.contains("doesn't listen"), "{why}");
 }
+
+#[test]
+fn present_calls_free_slot_once_cancels_on_refusal_and_drops_when_busy() {
+    use std::sync::atomic::AtomicBool;
+    struct FakePresenter {
+        has_viewers: AtomicBool,
+        free_calls: AtomicU32,
+        cancels: AtomicU32,
+        published: AtomicU32,
+        next_slot: Mutex<Option<u32>>,
+    }
+    impl Presenter for FakePresenter {
+        fn has_viewers(&self) -> bool {
+            self.has_viewers.load(Ordering::SeqCst)
+        }
+        fn free_slot(&self) -> Option<u32> {
+            self.free_calls.fetch_add(1, Ordering::SeqCst);
+            self.next_slot.lock().unwrap().take()
+        }
+        fn set_ring(&self, _: u32, _: u32, _: u32, _: u32, _: [OwnedHandle; 3]) {}
+        fn publish_frame(&self, _: u32, _: u32, _: u32, _: u32, _: u32) {
+            self.published.fetch_add(1, Ordering::SeqCst);
+        }
+        fn cancel_in_flight(&self) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
+        fn clear(&self) {}
+    }
+
+    static HEARD: Mutex<Vec<Word>> = Mutex::new(Vec::new());
+    fn presenter_worker(mut input: Box<dyn Read + Send>, mut output: Box<dyn Write + Send>, _: &Life) {
+        ready(&mut output);
+        while let Ok(Some(word)) = Word::read(&mut input) {
+            HEARD.lock().unwrap().push(word.clone());
+            match word {
+                Word::PresentCopy { number, slot, .. } if number == 100 || slot == 1 => {
+                    Word::NotCopied { number, kind: NotMade::Refused, why: "test refusal".into() }
+                        .send(&mut output)
+                        .unwrap();
+                }
+                Word::PresentCopy { number, slot, size, .. } => {
+                    Word::Presented {
+                        number,
+                        generation: 1,
+                        slot,
+                        width: size.0,
+                        height: size.1,
+                        format: 87,
+                        by_card: 1,
+                    }
+                    .send(&mut output)
+                    .unwrap();
+                }
+                Word::Copy(Order { number, .. }) => {
+                    let made = Made { format: 87, has_red_first: false, by_card: 1, by_processor: 1 };
+                    Word::Copied { number, made }.send(&mut output).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    HEARD.lock().unwrap().clear();
+    let presenter = Arc::new(FakePresenter {
+        has_viewers: AtomicBool::new(true),
+        free_calls: AtomicU32::new(0),
+        cancels: AtomicU32::new(0),
+        published: AtomicU32::new(0),
+        next_slot: Mutex::new(Some(1)),
+    });
+    let life = Arc::new(Life::default());
+    let host = Host::new_with_presenter(
+        Pretend(presenter_worker, Arc::clone(&life)),
+        Screen::Warp,
+        Guests(Arc::clone(&life)),
+        Some(presenter.clone()),
+    )
+    .unwrap();
+    let (caller, heard) = one_more(&host, &life);
+    caller.open(1, section(0x1000).unwrap());
+
+    // 1. Refused present copy cancels in-flight reservation and calls free_slot exactly once.
+    caller.present(order(1, 1));
+    let ans = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(ans, Word::NotCopied { number: 1, kind: NotMade::Refused, .. }), "{ans:?}");
+    assert_eq!(presenter.free_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(presenter.cancels.load(Ordering::SeqCst), 1);
+
+    // 2. Busy ring (free_slot == None) drops the tick without CPU Word::Copy fallback.
+    caller.present(order(2, 1));
+    let ans = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(ans, Word::Presented { number: 2, generation: 0, slot: 0, .. }), "{ans:?}");
+    assert_eq!(presenter.free_calls.load(Ordering::SeqCst), 2);
+    assert!(!HEARD.lock().unwrap().iter().any(|w| matches!(w, Word::Copy(_))));
+
+    // 3. No viewers falls back to CPU Word::Copy.
+    presenter.has_viewers.store(false, Ordering::SeqCst);
+    caller.present(order(3, 1));
+    let ans = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(ans, Word::Copied { number: 3, .. }), "{ans:?}");
+    assert!(HEARD.lock().unwrap().iter().any(|w| matches!(w, Word::Copy(_))));
+}

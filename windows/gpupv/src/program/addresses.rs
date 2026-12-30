@@ -11,7 +11,9 @@ use guesthouse_messages::address::{
 use guesthouse_messages::sync::{first_handle, paging_queue_answer};
 use guesthouse_messages::wire::{Malformed, U32List, declared_count, i32_at, put_u64, u32_at, u64_at};
 use guesthouse_messages::{Command, HEADER_SIZE, Status};
-use windows_sys::Wdk::Graphics::Direct3D::D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS;
+use windows_sys::Wdk::Graphics::Direct3D::{
+    D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS, D3DDDIGPUVIRTUALADDRESS_RESERVE_ZERO,
+};
 
 use super::allocations::LARGE_PAGE;
 use super::notes::{Mapped, Noted};
@@ -335,13 +337,19 @@ impl Session {
             driver_protection,
         };
         let taken = self.room_to_set_aside(ask.size)?;
-        let reserved = self.driver.reserve_addresses(self.card.adapter, &reserve);
+        let queue = if kind == D3DDDIGPUVIRTUALADDRESS_RESERVE_ZERO as u64 {
+            Some(Arc::clone(objects.paging_queue(handle)?))
+        } else {
+            None
+        };
+        let target = queue.as_ref().map_or(self.card.adapter, |queue| queue.handle);
+        let reserved = self.driver.reserve_addresses(target, &reserve);
         if self.card.vendor == Vendor::Nvidia && objects.reservations_told < MOST_TOLD {
             objects.reservations_told += 1;
             let status = reserved.err().unwrap_or(Status::SUCCESS);
             self.say(format_args!("{}", reservation_in_words(&ask, kind, handle, status)));
         }
-        let address = reserved.inspect_err(|_| {
+        let (address, fence_value) = reserved.inspect_err(|_| {
             let has = if is_set_aside(objects, ask.base, ask.size) {
                 ", which it has set aside already"
             } else {
@@ -352,9 +360,15 @@ impl Session {
                 ask.size, ask.base, ask.lowest, ask.limit
             ));
         })?;
+        let value = match queue {
+            Some(queue) => {
+                self.value_for(&queue, Command::ReserveGpuAddresses, Status::SUCCESS, Some(fence_value))
+            }
+            None => 0,
+        };
         objects.reserved.insert(address, (ask.size, taken));
         put_u64(&mut out.bytes, address);
-        put_u64(&mut out.bytes, 0);
+        put_u64(&mut out.bytes, value);
         Ok(())
     }
 
@@ -397,7 +411,13 @@ impl Session {
         if ask.allocation != 0 {
             let (allocation, ..) = objects.host_allocation(ask.allocation, device)?;
             let offset = ask.first_page.checked_mul(PAGE_SIZE).ok_or(INVALID)?;
-            check_part(offset, bytes, allocation.reach)?;
+            if self.card.vendor == Vendor::Intel {
+                // Intel's driver maps trailing guard/padding pages beyond its reported size; let Windows validate them.
+                offset.checked_add(bytes).ok_or(INVALID)?;
+                check_part(offset, PAGE_SIZE, allocation.reach)?;
+            } else {
+                check_part(offset, bytes, allocation.reach)?;
+            }
         }
         // What others have mapped there goes only if they are seen to be through with it before this is given.
         objects.changers().iter().for_each(Changer::settle);
@@ -492,7 +512,7 @@ impl Session {
         // which is this one.
         let kind = D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS;
         let reserve = Reserve { base: 0, lowest, limit, bytes, kind, driver_protection: 0 };
-        let base = self.driver.reserve_addresses(self.card.adapter, &reserve).inspect_err(|status| {
+        let (base, _) = self.driver.reserve_addresses(self.card.adapter, &reserve).inspect_err(|status| {
             self.say(format_args!(
                 "no {bytes:#x} bytes of addresses with nothing behind them: {:#x}",
                 status.0

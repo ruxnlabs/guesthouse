@@ -68,6 +68,8 @@ fn main() {
 mod swtpm;
 
 #[cfg(target_os = "macos")]
+mod agent_broker;
+#[cfg(target_os = "macos")]
 mod dns_register;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -101,7 +103,7 @@ mod macos {
     };
 
     const USAGE: &str = "\
-Usage: guesthouse-bus-helper <fs-supervisor|audio-helper|net-helper|usb-helper|dns-register|swtpm-jail> [OPTIONS]
+Usage: guesthouse-bus-helper <fs-supervisor|audio-helper|net-helper|usb-helper|agent-broker|dns-register|swtpm-jail> [OPTIONS]
 
 Subcommands:
   fs-supervisor  --sock <path> --share-path <path> [--fsd-bin <path>] [--tag <str>]
@@ -115,6 +117,7 @@ Subcommands:
                  [--dns-watch-sock <path> | --dns-watch-fd <fd>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
   usb-helper     --sock <path>
+  agent-broker   --guest-socket <path> --client-socket <path> [--vmm-pid-file <path>]
   dns-register   --name <hostname> (--vmm-pid <pid> | --vmm-pid-file <path>) [--ready-file <path>]
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock <sock> --log <log>
                  [--lib-dir <dir>]... -- <swtpm-args...>";
@@ -175,13 +178,13 @@ Subcommands:
     /// Pre-armed signal pipe and handlers installed BEFORE socket bind / Seatbelt entry so an
     /// early `SIGTERM`/`SIGINT` right after a client sees the socket is safely queued in the pipe
     /// instead of terminating with `SIG_DFL` (exit 143) before `SignalRelay` spawns its watcher.
-    struct ArmedSignalRelay {
+    pub(super) struct ArmedSignalRelay {
         read_fd: Option<OwnedFd>,
         write_fd: Option<OwnedFd>,
     }
 
     impl ArmedSignalRelay {
-        fn arm() -> Result<Self, String> {
+        pub(super) fn arm() -> Result<Self, String> {
             let mut fds = [0 as libc::c_int; 2];
             // SAFETY: `fds` is a valid 2-element array.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -222,7 +225,7 @@ Subcommands:
             self.start_inner(initial_ppid, keep_alive, None, on_signal)
         }
 
-        fn start_with_vmm_pid_file<F>(
+        pub(super) fn start_with_vmm_pid_file<F>(
             self,
             initial_ppid: libc::pid_t,
             vmm_pid_file: Option<PathBuf>,
@@ -602,6 +605,7 @@ Subcommands:
             "audio-helper" => run_audio_helper(initial_ppid, &args[1..]),
             "net-helper" => run_net_helper(initial_ppid, &args[1..]),
             "usb-helper" => run_usb_helper(initial_ppid, &args[1..]),
+            "agent-broker" => crate::agent_broker::run(initial_ppid, &args[1..]),
             "dns-register" => crate::dns_register::run(initial_ppid, &args[1..]),
             "vmnet-bridge" => crate::vmnet_bridge::run(&args[1..]),
             "swtpm-jail" => run_swtpm_jail(&args[1..]),

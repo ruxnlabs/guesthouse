@@ -6,10 +6,6 @@ use guesthouse_ui::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOpti
 
 use super::{CHOICES, Choice, DESKTOPS, EDITIONS, Main, Page, downloading, drive_candidate, plan};
 
-/// Beside the cards while none is chosen by itself.
-const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. It goes back to \
-                           Auto when Native Backend is turned off.";
-
 /// Beside the cards of a Linux machine that is made without one on a PC that has none, as its files disk is then made
 /// with no room for a driver. Elsewhere it has room for the PC's default card, which can be given to it later.
 const STAYS_WITHOUT: &str = "A Linux machine that is made without a card can't be given one later.";
@@ -50,10 +46,8 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
     let card_choices = main.card_choices();
     let given_card = f.given_card();
     let card_index = card_choices.iter().position(|c| *c == given_card).unwrap_or(0);
-    let changed = (f.card.is_none() && given_card == Card::None).then_some(NO_CARD_YET);
-    let stays = (is_linux && given_card == Card::None && main.cards().is_empty()).then_some(STAYS_WITHOUT);
-    let card_notes: Vec<&str> = changed.into_iter().chain(stays).collect();
-    let card_note = (!card_notes.is_empty()).then(|| card_notes.join(" "));
+    let card_note =
+        (is_linux && given_card == Card::None && main.cards().is_empty()).then(|| STAYS_WITHOUT.to_owned());
     let cards: Vec<String> = card_choices
         .into_iter()
         .map(|c| match c {

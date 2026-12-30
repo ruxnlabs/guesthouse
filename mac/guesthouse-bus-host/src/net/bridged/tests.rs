@@ -226,6 +226,29 @@ fn checksum_completion_handles_vlan_qinq_and_ipv6_extension_headers_and_icmpv6()
     complete_l3_l4_checksums(&mut short_vlan);
     let mut short_ext = build_ipv6_frame(IPV6_NEXT_HOP_BY_HOP, &[IPPROTO_TCP, 4, 0, 0, 0, 0, 0, 0]);
     complete_l3_l4_checksums(&mut short_ext);
+
+    // 6. `complete_tcp_checksum` updates IPv4/IPv6 TCP checksums (including VLAN/ext headers)
+    //    without disturbing UDP or IPv4 header checksums.
+    let mut tcp4 = build_ipv4_frame(IPPROTO_TCP, &tcp_hdr);
+    complete_tcp_checksum(&mut tcp4);
+    assert_eq!(tcp_v4_checksum(src4, dst4, &tcp4[ETH_HLEN + 20..]), 0);
+    assert_eq!(&tcp4[ETH_HLEN + 10..ETH_HLEN + 12], &[0, 0]);
+
+    let mut tcp6 = insert_vlan_tags(&build_ipv6_frame(IPV6_NEXT_HOP_BY_HOP, &v6_chain), &[(ETH_P_8021Q, 77)]);
+    complete_tcp_checksum(&mut tcp6);
+    assert_eq!(
+        ipv6_pseudo_checksum(
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::LOCALHOST,
+            IPPROTO_TCP,
+            &tcp6[ETH_HLEN + 4 + 40 + ext_bytes..]
+        ),
+        0
+    );
+
+    let mut udp_untouched = build_ipv4_frame(IPPROTO_UDP, &[0, 53, 0, 53, 0, 8, 0xaa, 0xbb]);
+    complete_tcp_checksum(&mut udp_untouched);
+    assert_eq!(&udp_untouched[ETH_HLEN + 26..ETH_HLEN + 28], &[0xaa, 0xbb]);
 }
 
 #[test]
@@ -373,6 +396,67 @@ fn bridged_engine_stops_promptly_under_continuous_rx_flood() {
     drop(bridge);
 }
 
+#[test]
+fn bridged_reset_restores_corrupted_net_header() {
+    use guesthouse_bus_proto::{
+        GH_NET_F_HOST_LOOPBACK_OFF, GH_NET_MAGIC, net_arena_size_for_queues, net_rx_ring_offset,
+        net_tx_ring_offset,
+    };
+
+    let dir = TempDir::new("bridged_reset_hdr");
+    let sock_path = dir.path().join("net-sup.sock");
+    let (shared, backend) = MockBridgedBackend::new_pair();
+    let guest_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+
+    let bound = BoundNetHelper::bind_with_bridged(
+        NetHelperConfig {
+            socket_path: sock_path.clone(),
+            net: NetConfig { num_queues: 1, ..NetConfig::default() },
+            bridge_interface: Some("mock0".to_owned()),
+        },
+        backend,
+    )
+    .expect("bind bridged helper");
+    let stop = bound.stop_handle();
+    let worker = thread::spawn(move || bound.run());
+
+    let bridge =
+        NetHelperFrameBridge::connect(dir.path(), &sock_path, guest_mac, 1500, false, Arc::new(|| {}))
+            .expect("connect frame bridge to bridged helper");
+
+    let hdr = bridge.net_header();
+    hdr.magic.store(0xdead_beef, Ordering::Release);
+    hdr.mtu.store(0, Ordering::Release);
+    hdr.num_queues.store(99, Ordering::Release);
+    hdr.features.store(0, Ordering::Release);
+    hdr.set_mac([0; 6]);
+    hdr.tx_ring_off[0].store(0, Ordering::Release);
+    hdr.rx_ring_off[0].store(0, Ordering::Release);
+    hdr.tx_arena_size.store(0, Ordering::Release);
+
+    bridge.reset();
+
+    assert_eq!(hdr.magic.load(Ordering::Acquire), GH_NET_MAGIC);
+    assert_eq!(hdr.mtu.load(Ordering::Acquire), 1500);
+    assert_eq!(hdr.num_queues.load(Ordering::Acquire), 1);
+    assert_eq!(hdr.mac_bytes(), guest_mac);
+    assert_ne!(hdr.features.load(Ordering::Acquire) & GH_NET_F_HOST_LOOPBACK_OFF, 0);
+    assert_eq!(hdr.tx_ring_off[0].load(Ordering::Acquire), net_tx_ring_offset(0).unwrap());
+    assert_eq!(hdr.rx_ring_off[0].load(Ordering::Acquire), net_rx_ring_offset(0).unwrap());
+    assert_eq!(hdr.tx_arena_size.load(Ordering::Acquire), net_arena_size_for_queues(1).unwrap());
+
+    let tx_after = vec![0xdd; 64];
+    assert!(bridge.send_frame(&tx_after));
+    wait_until("post-reset tx frame reaches bridged backend", Duration::from_secs(2), || {
+        shared.tx_to_lan.lock().unwrap().front().is_some()
+    });
+    assert_eq!(shared.tx_to_lan.lock().unwrap().pop_front().unwrap(), tx_after);
+
+    drop(bridge);
+    stop.stop();
+    assert!(worker.join().expect("join helper").is_ok());
+}
+
 struct BatchMockState {
     rx_queue: VecDeque<Vec<u8>>,
     tx_frames: Vec<Vec<u8>>,
@@ -490,7 +574,7 @@ fn bridged_engine_batches_rx_tx_completes_gso_and_csum_in_place_and_filters_leng
         Arc::new(AtomicBool::new(false)),
         Arc::new(NetStats::default()),
         backend,
-        1500,
+        (1500, NetConfig::default().mac, false),
     )
     .unwrap_or_else(|(_, e)| panic!("create BridgedNetEngine: {e}"));
 
@@ -643,6 +727,10 @@ fn tx_batch_flush_handles_partial_writes_failing_frame_and_wouldblock() {
         fn wake_fd(&self) -> RawFd {
             self.wake.read_fd()
         }
+        #[cfg(target_os = "linux")]
+        fn write_wake_fd(&self) -> Option<RawFd> {
+            Some(self.wake.read_fd())
+        }
         fn drain_wake(&self) {}
         fn read_packet(&mut self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
             Ok(None)
@@ -714,13 +802,194 @@ fn tx_batch_flush_handles_partial_writes_failing_frame_and_wouldblock() {
     batch.flush(&mut backend);
     assert_eq!(backend.written.iter().map(|f| f[0]).collect::<Vec<_>>(), vec![20, 22]);
 
-    // Verify WouldBlock halts flush cleanly without spinning.
-    for b in 10u8..16 {
-        batch.push_copy(&[b; 64]);
+    // On Linux (where `write_wake_fd` is pollable), WouldBlock preserves the unsent suffix in order.
+    #[cfg(target_os = "linux")]
+    {
+        for b in 10u8..16 {
+            batch.push_copy(&[b; 64]);
+        }
+        backend.written.clear();
+        backend.would_block_after = Some(2);
+        assert!(batch.flush(&mut backend));
+        assert_eq!(batch.len(), 4);
+        assert_eq!(backend.written.iter().map(|f| f[0]).collect::<Vec<_>>(), vec![10, 11]);
+
+        // Unblocking delivers the preserved 4-frame tail in exact order.
+        backend.would_block_after = None;
+        assert!(!batch.flush(&mut backend));
+        assert!(batch.is_empty());
+        assert_eq!(backend.written.iter().map(|f| f[0]).collect::<Vec<_>>(), vec![10, 11, 12, 13, 14, 15]);
+
+        // Also test WouldBlock during per-frame fallback after an all-or-nothing batch failure.
+        backend.written.clear();
+        backend.max_per_call = 5;
+        backend.would_block_after = Some(2);
+        batch.push_copy(&[30u8; 64]);
+        batch.push_copy(&[0xffu8; 64]); // bad frame isolated and skipped
+        batch.push_copy(&[31u8; 64]);
+        batch.push_copy(&[32u8; 64]); // hits WouldBlock here
+        batch.push_copy(&[33u8; 64]);
+        assert!(batch.flush(&mut backend));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(backend.written.iter().map(|f| f[0]).collect::<Vec<_>>(), vec![30, 31]);
+        backend.would_block_after = None;
+        assert!(!batch.flush(&mut backend));
+        assert!(batch.is_empty());
+        assert_eq!(backend.written.iter().map(|f| f[0]).collect::<Vec<_>>(), vec![30, 31, 32, 33]);
     }
-    backend.written.clear();
-    backend.would_block_after = Some(2);
-    batch.flush(&mut backend);
-    assert!(batch.is_empty());
-    assert_eq!(backend.written.iter().map(|f| f[0]).collect::<Vec<_>>(), vec![10, 11]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bridged_engine_preserves_batch_tail_on_wouldblock_and_resumes_on_write_readiness() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+
+    struct BackpressureBackend {
+        wake: PipePair,
+        /// Non-blocking stream socket filled up to simulate TAP TX backpressure; draining its peer
+        /// makes `write_wake_fd()` writable (`EPOLLOUT`/`EVFILT_WRITE`) immediately.
+        tx_sock: UnixStream,
+        blocked: Arc<AtomicBool>,
+        blocked_once: AtomicBool,
+        delivered: Arc<Mutex<Vec<u8>>>,
+        write_attempts: Arc<AtomicUsize>,
+    }
+
+    impl BridgedBackend for BackpressureBackend {
+        fn wake_fd(&self) -> RawFd {
+            self.wake.read_fd()
+        }
+        fn write_wake_fd(&self) -> Option<RawFd> {
+            Some(self.tx_sock.as_raw_fd())
+        }
+        fn drain_wake(&self) {
+            self.wake.drain();
+        }
+        fn read_packet(&mut self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn write_packet(&mut self, frame: &[u8]) -> io::Result<()> {
+            self.write_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.blocked.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            self.delivered.lock().unwrap().push(frame[0]);
+            Ok(())
+        }
+        fn write_packets_batch(&mut self, frames: &[&[u8]]) -> io::Result<usize> {
+            self.write_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.blocked.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let mut out = self.delivered.lock().unwrap();
+            let mut n = 0;
+            for frame in frames {
+                // Accept 5 frames first, then trigger backpressure mid-batch once.
+                if out.len() == 5 && !self.blocked_once.swap(true, Ordering::AcqRel) {
+                    self.blocked.store(true, Ordering::Release);
+                    return if n > 0 { Ok(n) } else { Err(io::Error::from(io::ErrorKind::WouldBlock)) };
+                }
+                out.push(frame[0]);
+                n += 1;
+            }
+            Ok(n)
+        }
+        fn max_packet_size(&self) -> usize {
+            1514
+        }
+        fn mtu(&self) -> u32 {
+            1500
+        }
+    }
+
+    let (mut tx_sock, mut peer_sock) = UnixStream::pair().unwrap();
+    tx_sock.set_nonblocking(true).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    // Fill `tx_sock`'s kernel send buffer so `EPOLLOUT` is NOT asserted until `peer_sock` drains.
+    let filler = [0x55u8; 4096];
+    let mut filled = 0usize;
+    while let Ok(n) = tx_sock.write(&filler) {
+        filled += n;
+        if n == 0 {
+            break;
+        }
+    }
+    assert!(filled > 0, "expected to fill UnixStream send buffer");
+
+    let blocked = Arc::new(AtomicBool::new(false));
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let write_attempts = Arc::new(AtomicUsize::new(0));
+    let backend = Box::new(BackpressureBackend {
+        wake: PipePair::new().unwrap(),
+        tx_sock,
+        blocked: Arc::clone(&blocked),
+        blocked_once: AtomicBool::new(false),
+        delivered: Arc::clone(&delivered),
+        write_attempts: Arc::clone(&write_attempts),
+    });
+
+    let dir = TempDir::new("bridged_wouldblock");
+    let sock_path = dir.path().join("net-sup.sock");
+    let bound = BoundNetHelper::bind_with_bridged(
+        NetHelperConfig {
+            socket_path: sock_path.clone(),
+            net: NetConfig { num_queues: 1, ..NetConfig::default() },
+            bridge_interface: Some("mock0".to_owned()),
+        },
+        backend,
+    )
+    .expect("bind bridged helper");
+    let stop = bound.stop_handle();
+    let worker = thread::spawn(move || bound.run());
+
+    let bridge = NetHelperFrameBridge::connect(
+        dir.path(),
+        &sock_path,
+        [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc],
+        1500,
+        false,
+        Arc::new(|| {}),
+    )
+    .expect("connect frame bridge");
+
+    // Push 80 frames (> TX_WRITE_BATCH_LIMIT = 64) in one burst so batching hits both
+    // mid-batch WouldBlock AND the 64-frame cap with remaining frames still in SHM.
+    {
+        let mut batch = bridge.tx_batch();
+        for i in 0u8..80 {
+            assert_eq!(batch.push(&[i; 64]), crate::net::FramePush::Sent);
+        }
+    }
+
+    wait_until("first 5 frames delivered before WouldBlock", Duration::from_secs(2), || {
+        blocked.load(Ordering::Acquire) && delivered.lock().unwrap().len() == 5
+    });
+
+    // While backpressured and `tx_sock` is not writable, the engine must sleep instead of spinning.
+    thread::sleep(Duration::from_millis(30));
+    let attempts_before = write_attempts.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(80));
+    let attempts_after = write_attempts.load(Ordering::Relaxed);
+    assert!(
+        attempts_after.saturating_sub(attempts_before) <= 2,
+        "engine busy-spun while blocked on TX: {attempts_before} -> {attempts_after}"
+    );
+
+    // Clear backpressure and drain `peer_sock` to assert `EPOLLOUT`/`EVFILT_WRITE`.
+    blocked.store(false, Ordering::Release);
+    let mut drain_buf = [0u8; 8192];
+    while peer_sock.read(&mut drain_buf).is_ok_and(|n| n > 0) {}
+
+    wait_until("all 80 frames delivered in order without drops", Duration::from_secs(2), || {
+        delivered.lock().unwrap().len() == 80
+    });
+    let expected: Vec<u8> = (0u8..80).collect();
+    assert_eq!(*delivered.lock().unwrap(), expected);
+
+    drop(bridge);
+    stop.stop();
+    assert!(worker.join().expect("join helper").is_ok());
 }

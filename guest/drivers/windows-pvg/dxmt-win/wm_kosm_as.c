@@ -279,7 +279,7 @@ WINEMETAL_API bool RuxnKosmQueryAsSizes(uint32_t shape, uint32_t count,
 {
 	bool ok;
 
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	ok = wm_kosm_query_as_sizes(shape, count, result_bytes, scratch_bytes);
 	LeaveCriticalSection(&lock);
 	return ok;
@@ -291,7 +291,7 @@ WINEMETAL_API obj_handle_t RuxnKosmCreateAs(uint32_t bytes,
 {
 	obj_handle_t h;
 
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_as(bytes, gpu_resource_id_out, token_out);
 	LeaveCriticalSection(&lock);
 	return h;

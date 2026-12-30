@@ -23,8 +23,9 @@ if [ "${1:-}" = --inside-bus ]; then
     sleep 1
     wireplumber &
     sleep 1
+    # For check.sh, and for guesthouse-exec-agent, which gives it to the commands of guesthouse-vm exec --desktop.
     {
-        env | grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|XDG_SESSION_ID|__EGL_VENDOR_LIBRARY_FILENAMES|GBM_BACKEND|GALLIUM_DRIVER|MESA_LOADER_DRIVER_OVERRIDE|VK_DRIVER_FILES|ZINK_DEBUG|__GLX_VENDOR_LIBRARY_NAME)='
+        env | grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|XDG_SESSION_ID|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|GTK_A11Y|GTK_USE_PORTAL|__EGL_VENDOR_LIBRARY_FILENAMES|GBM_BACKEND|GALLIUM_DRIVER|MESA_LOADER_DRIVER_OVERRIDE|VK_DRIVER_FILES|ZINK_DEBUG|__GLX_VENDOR_LIBRARY_NAME)='
         echo WAYLAND_DISPLAY=wayland-0
     } > "$session_env"
     if [ "$(value_of "$state_file" gpu)" = on ]; then

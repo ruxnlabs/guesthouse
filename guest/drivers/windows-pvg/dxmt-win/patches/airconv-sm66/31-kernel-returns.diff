@@ -1,0 +1,28 @@
+diff --git a/src/airconv/dxbc_converter_gs_compute.cpp b/src/airconv/dxbc_converter_gs_compute.cpp
+index 28c0286..44bd1fe 100644
+--- a/src/airconv/dxbc_converter_gs_compute.cpp
++++ b/src/airconv/dxbc_converter_gs_compute.cpp
+@@ -118,7 +118,8 @@ convert_vertex_for_gs_compute(
+     });
+   uint32_t out_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_VS_OUTPUT, "vs_out", true));
+
+-  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  // the outputs go into the buffer: a kernel returns nothing
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
+   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
+   auto active = llvm::BasicBlock::Create(context, "active", function);
+   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index e5328d2..c73cb91 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -336,7 +336,8 @@ convert_dxbc_vertex_hull_shader(
+     });
+   }
+
+-  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, !kernel);
++  // neither an object function nor a kernel returns the vertex shader's outputs
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
+
+   auto entry_bb_global = llvm::BasicBlock::Create(context, "entry", function);
+   auto vertex_stage_end = llvm::BasicBlock::Create(context, "vertex_end", function);

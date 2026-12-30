@@ -306,6 +306,30 @@ fn kosm_message(
     Ok(())
 }
 
+fn open_lens_session(socket: &Path, resuming: bool) -> io::Result<Option<crate::lens::LensSession>> {
+    if !guesthouse_helper_mac::environment::lens_events_enabled() {
+        return Ok(None);
+    }
+    let run_dir = socket.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let fallback_vm = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("vm");
+    let vm_name = guesthouse_helper_mac::environment::lens_vm_name(fallback_vm);
+    resolve_lens_open(crate::lens::LensSession::open_if_enabled(run_dir, &vm_name), resuming)
+}
+
+fn resolve_lens_open(
+    opened: io::Result<Option<crate::lens::LensSession>>,
+    resuming: bool,
+) -> io::Result<Option<crate::lens::LensSession>> {
+    match opened {
+        Ok(session) => Ok(session),
+        Err(err) if !resuming || guesthouse_helper_mac::lens_log::is_unsafe_path_error(&err) => Err(err),
+        Err(err) => {
+            eprintln!("pvg-host: lens: disabled on --resume after open error: {err}");
+            Ok(None)
+        }
+    }
+}
+
 /// Runs until QEMU goes, which is a guest's ordinary end.
 pub fn run(options: &Options) -> io::Result<()> {
     // The name first: one another process has already is a mistake to hear of before QEMU starts.
@@ -346,6 +370,17 @@ pub fn run(options: &Options) -> io::Result<()> {
         Some(path) => Some(bind_private(path)?),
         None => None,
     };
+    // Open the optional Lens event log FD strictly before Seatbelt locks down file opens.
+    let mut lens_session = open_lens_session(&options.socket, options.resume.is_some())?;
+    let lens_handle = lens_session
+        .as_ref()
+        .map_or_else(crate::lens::LensHandle::disabled, crate::lens::LensSession::handle);
+    let mut kosm = kosm;
+    let resumed_hostmem = kosm.hostmem_bytes();
+    if resumed_hostmem > 0 {
+        lens_handle.set_hostmem_bytes(resumed_hostmem);
+    }
+    kosm.set_lens(lens_handle.clone());
     // Redirect Metal's shader/modules/gpuarchiver caches into this VM's private archive folder
     // strictly BEFORE `MTLCreateSystemDefaultDevice()` (`warm_up_metal`) initializes cache paths.
     let prepared = sandbox::prepare(&taker, options);
@@ -353,10 +388,16 @@ pub fn run(options: &Options) -> io::Result<()> {
     // Enter Seatbelt after all startup/dlopen/socket-bind/keeper-spawn/Metal-init work and
     // strictly before processing any untrusted guest command streams.
     sandbox::enter(prepared)?;
+    if let Some(session) = lens_session.as_mut() {
+        session.start_flusher();
+    }
     // Drop order on exit: `kosm` stops first (signaling any pending `show_event` in `ctx_finish`
-    // and shutting the gate), then `_exporter` drains and drops all Metal textures, and `memory`
-    // stays mapped until the export thread has joined.
-    let (counts, thread) = export::start(publisher, own_queue, to_export.clone(), exported);
+    // and shutting the gate), then `_exporter` drains and drops all Metal textures, then
+    // `_lens_session` joins its flusher and flushes all final telemetry events, and `memory` stays
+    // mapped until the export thread has joined.
+    let _lens_session = lens_session;
+    let (counts, thread) =
+        export::start(publisher, own_queue, to_export.clone(), exported, lens_handle.clone());
     let _exporter = Exporter::new(to_export.clone(), thread);
     let mut kosm = kosm;
     let mut wanted = modes(&options.modes);
@@ -427,6 +468,7 @@ pub fn run(options: &Options) -> io::Result<()> {
             let mapped = HostMem::map(file, bytes)?;
             eprintln!("pvg-host: hostmem BAR 2 mapped, {bytes:#x} bytes");
             kosm.set_hostmem(mapped);
+            lens_handle.set_hostmem_bytes(bytes);
             continue;
         }
         feed.note(&message);
@@ -511,6 +553,53 @@ mod clock_tests {
         assert_eq!(Answer::read(&reply), Some(Answer::Reply(0)));
         kosm_message(&mut kosm, &setup, Some(&helper)).unwrap();
         assert_eq!(published(), (10, 1000));
+    }
+}
+
+#[cfg(test)]
+mod lens_resume_tests {
+    use super::resolve_lens_open;
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+    use std::fs;
+    use std::io::{self, ErrorKind};
+
+    #[test]
+    fn fresh_start_fails_closed_on_all_errors_while_resume_only_degrades_on_transient_errors() {
+        for raw in [libc::ELOOP, libc::ENXIO, libc::EISDIR] {
+            assert!(resolve_lens_open(Err(io::Error::from_raw_os_error(raw)), false).is_err());
+            assert!(resolve_lens_open(Err(io::Error::from_raw_os_error(raw)), true).is_err());
+        }
+        assert!(resolve_lens_open(Err(io::Error::new(ErrorKind::InvalidInput, "hardlink")), false).is_err());
+        assert!(resolve_lens_open(Err(io::Error::new(ErrorKind::InvalidInput, "hardlink")), true).is_err());
+
+        for raw in [libc::ENOSPC, libc::EMFILE, libc::ENFILE] {
+            assert!(resolve_lens_open(Err(io::Error::from_raw_os_error(raw)), false).is_err());
+            assert!(resolve_lens_open(Err(io::Error::from_raw_os_error(raw)), true).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn resume_still_fails_closed_for_real_symlink_and_directory_at_log_path() {
+        let root = std::env::temp_dir().join(format!("gh-pvg-resume-lens-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let target = root.join("target.jsonl");
+        fs::write(&target, "untouched\n").unwrap();
+        let sym_dir = root.join("sym");
+        fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.join(LENS_EVENTS_FILE)).unwrap();
+        let opened = LensSession::open_with_limit(&sym_dir, "vm", DEFAULT_MAX_FILE_BYTES).map(Some);
+        assert!(resolve_lens_open(opened, true).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+
+        let dir_case = root.join("dir");
+        fs::create_dir_all(dir_case.join(LENS_EVENTS_FILE)).unwrap();
+        let opened = LensSession::open_with_limit(&dir_case, "vm", DEFAULT_MAX_FILE_BYTES).map(Some);
+        assert!(resolve_lens_open(opened, true).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 

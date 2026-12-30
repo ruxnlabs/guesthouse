@@ -174,7 +174,8 @@ fn zero_copy_reader_release_fence_soak_prevents_guest_reader_overlap() {
 
         // Wait until the fence queue acknowledges `seq` (driven by reader release wakeups).
         loop {
-            let out = fences.poll(Instant::now(), |_, s| reader_holds[s as usize].load(Ordering::Acquire));
+            let out =
+                fences.poll(Instant::now(), |_, s| reader_holds[s as usize].load(Ordering::Acquire), |_| {});
             assert_eq!(out.fence_timeouts, 0, "unexpected fence timeout during normal soak");
             if acked.load(Ordering::Acquire) == seq {
                 break;
@@ -189,4 +190,157 @@ fn zero_copy_reader_release_fence_soak_prevents_guest_reader_overlap() {
     reader.join().unwrap();
     assert_eq!(overlaps.load(Ordering::Relaxed), 0, "detected reader/writer overlap on zero-copy buffer");
     assert_eq!(acked.load(Ordering::Acquire), FRAMES);
+}
+
+#[test]
+fn deferred_and_noslot_retried_surface_retains_original_seq() {
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+
+    unsafe extern "C" {
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+    }
+
+    let Some(queue) = own::Queue::new() else {
+        return;
+    };
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("gh-pvg-export-seq-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src_pub = Publisher::open(&format!("guesthouse.test-seq-src-{pid}")).unwrap();
+    // SAFETY: `queue.metal_device()` lives as long as `queue`.
+    let src_made = unsafe { src_pub.resize(queue.metal_device(), own::SLOT_USAGE, 64, 64, FORMAT_BGRA) };
+    assert!(src_made > 0);
+    let src_slot = src_pub.acquire().unwrap();
+    // SAFETY: `src_slot.texture` is a live `MTLTexture`; `CFRetain` yields a +1 handle for `Texture`.
+    let texture =
+        Arc::new(unsafe { own::Texture::from_retained(CFRetain(src_slot.texture).cast_mut()) }.unwrap());
+
+    let dst_pub = Arc::new(Publisher::open(&format!("guesthouse.test-seq-dst-{pid}")).unwrap());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let session = LensSession::open_with_limit(&dir, "seq-vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+    let counts = Arc::new(Counts::default());
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut export = Export {
+        publisher: Arc::clone(&dst_pub),
+        release_wake: ReleaseWake(std::ptr::null_mut()),
+        fences: DirectFenceQueue::default(),
+        next_fence_deadline: None,
+        own: Some(queue),
+        texture: None,
+        iosurface: None,
+        wait: None,
+        counts: Arc::clone(&counts),
+        in_flight: Arc::clone(&in_flight),
+        gpu_sync: false,
+        zero_copy_enabled: false,
+        wake: wake_tx,
+        plan: Plan::default(),
+        idle_export: true,
+        snapshot: None,
+        cursor_shown: false,
+        cursor_dirty: false,
+        kosm_cursor: None,
+        size: None,
+        surface: None,
+        surface_seq: 0,
+        surface_format: FORMAT_BGRA,
+        untold: None,
+        copied: Arc::new(Mutex::new(None)),
+        early: None,
+        early_seen: false,
+        lens: session.handle(),
+    };
+
+    let make_show = |seq: u64, told: ShowTold| {
+        Shown::Surface(Show {
+            surface: ShownSurface { mapping: own::OWN | 1, width: 64, height: 64, pitch: 256 },
+            format: FORMAT_BGRA,
+            seq,
+            told,
+            texture: Some(Arc::clone(&texture)),
+            iosurface: None,
+            wait: None,
+        })
+    };
+    let acks = Arc::new(Mutex::new(Vec::new()));
+    let acks_c = Arc::clone(&acks);
+    let told: ShowTold = Arc::new(move |seq, ok| acks_c.lock().unwrap().push((seq, ok)));
+
+    // 1. Force `Outcome::NoSlot` via `in_flight == MAX_IN_FLIGHT`: `try_now` answers `untold`
+    // immediately while keeping `surface_seq == 41` for the retry publish.
+    in_flight.store(MAX_IN_FLIGHT, Ordering::Release);
+    export.take(make_show(41, Arc::clone(&told)));
+    export.try_now(true);
+    assert!(export.untold.is_none());
+    assert!(export.plan.try_again());
+    assert_eq!(export.surface_seq, 41);
+
+    in_flight.store(0, Ordering::Release);
+    export.try_now(false);
+    export.drain_in_flight(&wake_rx);
+    assert!(!export.plan.try_again());
+
+    // 2. Immediately send `seq = 42` with 0 readers -> `Outcome::Deferred`: `untold` is taken
+    // while `surface_seq` remains `42` until the snapshot forces publication.
+    export.take(make_show(42, Arc::clone(&told)));
+    export.try_now(true);
+    assert!(export.untold.is_none());
+    assert!(export.plan.try_again());
+    assert_eq!(export.surface_seq, 42);
+
+    let (snap_tx, _snap_rx) = std::sync::mpsc::channel();
+    export.request(snap_tx);
+    export.try_now(false);
+    export.drain_in_flight(&wake_rx);
+
+    // 3. `forget` and `display_takes_over` both reset `surface_seq` to 0.
+    export.forget(own::OWN | 1);
+    assert_eq!(export.surface_seq, 0);
+    export.take(make_show(99, Arc::clone(&told)));
+    assert_eq!(export.surface_seq, 99);
+    export.display_takes_over(false);
+    assert_eq!(export.surface_seq, 0);
+
+    drop(export);
+    drop(session);
+    src_pub.cancel(src_slot);
+
+    assert_eq!(*acks.lock().unwrap(), vec![(41, true), (42, true), (99, false)]);
+    let text = std::fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+    let presents: Vec<&str> = text.lines().filter(|l| l.contains("\"kind\":\"gpu.present\"")).collect();
+    assert_eq!(presents.len(), 2, "{text}");
+    assert!(presents[0].contains("\"seq\":41,"), "{}", presents[0]);
+    assert!(presents[1].contains("\"seq\":42,"), "{}", presents[1]);
+    assert!(!text.contains("\"seq\":0,"), "retried frame lost original seq:\n{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn new_slots_failure_distinguishes_missing_queue_from_slot_alloc_without_cap_exceeded() {
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+
+    let dir = std::env::temp_dir().join(format!("gh-pvg-export-slots-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let h = session.handle();
+        record_new_slots_failure(&h, 0, 1080, 0, false);
+        record_new_slots_failure(&h, 1920, 1080, 8, true);
+        record_new_slots_failure(&h, 1920, 1080, 0, false);
+        record_new_slots_failure(&h, 1920, 1080, 0, true);
+    }
+
+    let text = std::fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+    assert!(!text.contains("\"cap_exceeded\""), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].contains("\"reason\":\"export_metal_queue_unavailable\""));
+    assert!(lines[1].contains("\"reason\":\"export_slot_alloc_failed\""));
+    std::fs::remove_dir_all(dir).unwrap();
 }

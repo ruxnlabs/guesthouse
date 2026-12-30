@@ -92,6 +92,9 @@ impl Machine {
         if let Some(sock) = cfg.serial_sock.take() {
             cfg.serial_sock = Some(canonicalize_parent_for_unlink(sock));
         }
+        for port in &mut cfg.virtio_serial.ports {
+            port.socket = canonicalize_parent_for_unlink(std::mem::take(&mut port.socket));
+        }
 
         // 1. Create Hypervisor.framework VM with the widest supported IPA layout (36- or 40-bit).
         let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
@@ -415,6 +418,7 @@ impl Machine {
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
                         relative_mouse: true,
+                        pointers_wait_for_system: false,
                         gamepad: true,
                     },
                     Arc::clone(&mem),
@@ -618,6 +622,15 @@ impl Machine {
         };
 
         // 9. Build lock-free MMIO router.
+        let virtio_serial =
+            crate::virtio::serial::attach(&cfg.virtio_serial, slot_plan.virtio_serial_bdf, |bdf, dev| {
+                pci_bus.add_device(Arc::new(VirtioPciDevice::new(
+                    bdf,
+                    dev,
+                    Arc::clone(&mem),
+                    pci_irqs.for_device(bdf),
+                )))
+            })?;
         let mut router_b = MmioRouter::builder();
         router_b
             .register(PFLASH0_BASE, PFLASH0_SIZE, pflash0.clone())
@@ -743,6 +756,9 @@ impl Machine {
         if let Some(ref tpm) = tpm {
             tpm.start_up();
         }
+        if let Some(ref serial) = virtio_serial {
+            serial.start_worker().map_err(|e| format!("start virtio-serial: {e}"))?;
+        }
         start_guard.release();
         let exit_reason = vcpus.wait();
 
@@ -758,6 +774,10 @@ impl Machine {
         }
         drop(control);
         drop(serial_sock_guard);
+        if let Some(ref serial) = virtio_serial {
+            serial.shutdown();
+        }
+        drop(virtio_serial);
         ged.shutdown();
         if let Some(ref pvg) = pvg_fwd {
             pvg.begin_shutdown();
@@ -912,6 +932,7 @@ fn collect_strict_unlink_paths(
     if let Some(ref p) = cfg.serial_sock {
         paths.push(p.clone());
     }
+    paths.extend(cfg.virtio_serial.socket_paths().map(Path::to_path_buf));
     if !cfg.run_dir.as_os_str().is_empty() {
         if (bus_svc_mask & GH_BUS_HOST_SVC_INPUT) != 0 {
             paths.push(cfg.run_dir.join(GH_INPUT_SHM_FILE));

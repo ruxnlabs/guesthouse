@@ -487,3 +487,28 @@ fn stale_snapshot_hold_is_rejected_on_stop_and_cont_cannot_pause_a_newer_run() {
     cur_cont_hold.cont();
     assert_eq!(world.state(), "paused");
 }
+
+#[test]
+fn lens_records_flush_failed_rollback_pair_and_skips_unconfirmed_lost_stop() {
+    // 1. Lost stop without `paused: true` must emit neither `paused` nor `resumed`.
+    let lost = World::new(Status::Running, Fakes { refuse: "lost-stop", ..UP });
+    let lost_run = crate::store::run_folder(&lost.agent.shared.config.machines, "m");
+    lost.agent.set_lens_enabled_for_test("m", true);
+    assert_eq!(lost.ask("Lost")["ok"], false);
+    lost.agent.flush_lens_for_test("m");
+    assert!(!lost_run.join(guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE).exists());
+
+    // 2. Flush failure with `paused: true` followed by compensation `cont()` emits paused -> resumed.
+    let flush = World::new(Status::Running, Fakes { refuse: "flush-failed", ..UP });
+    let flush_run = crate::store::run_folder(&flush.agent.shared.config.machines, "m");
+    flush.agent.set_lens_enabled_for_test("m", true);
+    assert_eq!(flush.ask("Flush")["ok"], false);
+    flush.agent.flush_lens_for_test("m");
+    let text =
+        std::fs::read_to_string(flush_run.join(guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE)).unwrap();
+    let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    assert_eq!(rows[0]["data"], json!({"state": "paused"}));
+    assert_eq!(rows[1]["data"]["state"], "resumed");
+    assert!(rows[1]["data"]["paused_ms"].is_u64(), "{rows:?}");
+}

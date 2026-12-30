@@ -27,6 +27,8 @@ const OWN_LENGTH: usize = 8;
 /// many bytes that has, and in which allocation it is.
 const QUEUE_LENGTH: usize = 180;
 const QUEUE_VERSION: u32 = 0x10000;
+const PLACE: usize = 0x10;
+const PLACE_OWN_RING: u32 = 1 << 11;
 const RING_ADDRESS: usize = 0x18;
 const RING_BYTES: usize = 0x20;
 const RINGS_ALLOCATION: usize = 0x24;
@@ -117,7 +119,7 @@ impl Rules for Nvidia {
     }
 
     /// Only data in this one form is taken, as its places are known.
-    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Ring, Why> {
+    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Option<Ring>, Why> {
         check("a hardware queue", private, odd)?;
         let places = places_of_addresses(private);
         if !places.is_empty() {
@@ -138,10 +140,17 @@ impl Rules for Nvidia {
         }
         let address = u64_at(private, RING_ADDRESS).map_err(|_| "its private data is too short")?;
         let bytes = u64::from(word(RING_BYTES)?);
-        if word(RINGS_ALLOCATION)? == 0 || address == 0 || bytes == 0 {
+        let named = word(RINGS_ALLOCATION)?;
+        if address == 0 && bytes == 0 && named == 0 {
+            if word(PLACE)? & PLACE_OWN_RING != 0 {
+                return Err("it doesn't say where its ring is".into());
+            }
+            return Ok(None);
+        }
+        if named == 0 || address == 0 || bytes == 0 {
             return Err("it doesn't say where its ring is".into());
         }
-        Ok(Ring { named_at: RINGS_ALLOCATION, address, bytes })
+        Ok(Some(Ring { named_at: RINGS_ALLOCATION, address, bytes }))
     }
 
     fn queue_submission(&self, private: &[u8], odd: Odd<'_>) -> Result<(), Why> {

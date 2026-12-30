@@ -23,11 +23,14 @@
  *   rootsig: a serialized root signature, for the bindings of Direct3D 12
  * Builds for macOS (native) and for aarch64-w64-mingw32; see airconv-build.sh.
  */
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "airconv_public.h"
+#include "pvg_dxr_pipeline.h"
 
 static void *read_file(const char *path, size_t *size) {
   FILE *f = fopen(path, "rb");
@@ -68,7 +71,35 @@ static int program_type(const unsigned char *dxbc, size_t size) {
   return -1;
 }
 
+extern bool pvg_dxr_library_exports(const void *, uint32_t, void *, bool (*)(void *, const char *));
+
+static bool print_export(void *unused, const char *name) {
+  (void)unused;
+  return puts(name) >= 0;
+}
+
+extern bool pvg_dxr_library_facts(const void *, uint32_t, void *, bool (*)(void *, const struct pvg_dxr_facts *));
+
+static bool print_facts(void *unused, const struct pvg_dxr_facts *f) {
+  (void)unused;
+  return printf("%u %u %u\n", f->selector, f->stage, f->runs) >= 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--dxr-exports")) {
+    size_t size;
+    void *lib = read_file(argv[2], &size);
+    bool ok = lib && size <= UINT32_MAX && pvg_dxr_library_exports(lib, (uint32_t)size, NULL, print_export);
+    free(lib);
+    return ok ? 0 : 1;
+  }
+  if (argc == 3 && !strcmp(argv[1], "--dxr-facts")) {
+    size_t size;
+    void *lib = read_file(argv[2], &size);
+    bool ok = lib && size <= UINT32_MAX && pvg_dxr_library_facts(lib, (uint32_t)size, NULL, print_facts);
+    free(lib);
+    return ok ? 0 : 1;
+  }
   if (argc < 3) {
     fprintf(stderr, "usage: %s input.dxbc output.metallib [function_name [rootsig]]\n", argv[0]);
     return 2;
@@ -87,7 +118,8 @@ int main(int argc, char **argv) {
   struct SM50_SHADER_COMMON_DATA common = {0};
   common.type = SM50_SHADER_COMMON;
   common.metal_version = SM50_SHADER_METAL_320;
-  common.flags = (enum SM50_SHADER_FLAG)0;
+  const char *msaa = getenv("AIRCONVTEST_MSAA");
+  common.flags = msaa && !strcmp(msaa, "1") ? SM50_SHADER_FLAG_MULTISAMPLE : (enum SM50_SHADER_FLAG)0;
   common.next = NULL;
 
   struct SM50_SHADER_GS_PASS_THROUGH_DATA vs = {0};

@@ -282,20 +282,28 @@ int map_unmap(struct nvf_map *m)
 	return rc;
 }
 
+/* One the host refuses to unmap keeps its part of the window there, so no other can get it. */
+static void map_drop(struct nvf_map *m)
+{
+	if (m->uvm) {
+		uvm_unmap(m);
+		return;
+	}
+	if (map_unmap(m))
+		pr_warn_ratelimited("nvfwd: the host kept a mapping of the card's at %llx\n", m->off);
+	kfree(m);
+}
+
 static void map_close(struct vm_area_struct *vma)
 {
 	struct nvf_map *m = vma->vm_private_data;
 
 	if (!refcount_dec_and_test(&m->refs))
 		return;
-	if (m->uvm) {
+	if (m->uvm)
 		uvm_map_closed(vma, m);
-		return;
-	}
-	/* One the host refuses to unmap keeps its part of the window there, so no other can get it. */
-	if (map_unmap(m))
-		pr_warn_ratelimited("nvfwd: the host kept a mapping of the card's at %llx\n", m->off);
-	kfree(m);
+	else
+		map_drop(m);
 }
 
 static const struct vm_operations_struct map_ops = {
@@ -310,6 +318,23 @@ static pgprot_t host_prot(pgprot_t prot, u64 caching)
 	if (caching == NVFWD_MAP_WRITE_COMBINED)
 		return pgprot_writecombine(prot);
 	return pgprot_noncached(prot);
+}
+
+/*
+ * The last step of a mapping. When it fails, the kernel has taken back the pages it had set up, and drops the
+ * area without calling close. So only an area that has all its pages gets one, and the host unmaps any other here.
+ */
+static int map_pages(struct vm_area_struct *vma, struct nvf_map *m, pgprot_t prot)
+{
+	int rc = remap_pfn_range(vma, vma->vm_start, (nv.win_base + m->off) >> PAGE_SHIFT, m->len, prot);
+
+	if (rc) {
+		map_drop(m);
+		return rc;
+	}
+	vma->vm_private_data = m;
+	vma->vm_ops = &map_ops;
+	return 0;
 }
 
 static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
@@ -351,12 +376,10 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 	m->off = off;
 	m->len = len;
 	m->uvm = nf->kind == NVFWD_DEV_UVM;
-	vma->vm_private_data = m;
 	m->addr = vma->vm_start;
-	vma->vm_ops = &map_ops;
 	if (m->uvm) {
 		vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
-		return remap_pfn_range(vma, vma->vm_start, (nv.win_base + off) >> PAGE_SHIFT, len, vma->vm_page_prot);
+		return map_pages(vma, m, vma->vm_page_prot);
 	}
 	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	/* A mapping made without write stays so: the host maps its side with the same protection. */
@@ -380,7 +403,7 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 		prot = pgprot_noncached(vma->vm_page_prot);
 	pr_info_ratelimited("nvfwd: mmap kind %d len %llx caching %u flags %x host %llx\n", nf->kind, len, caching,
 			    nf->map_flags, host_caching);
-	return remap_pfn_range(vma, vma->vm_start, (nv.win_base + off) >> PAGE_SHIFT, len, prot);
+	return map_pages(vma, m, prot);
 }
 
 const struct file_operations nvf_fops = {

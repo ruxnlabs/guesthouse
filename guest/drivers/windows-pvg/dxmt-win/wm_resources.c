@@ -24,7 +24,7 @@ obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	alone = visibility_next;
 	visibility_next = false;
 	h = wm_kosm_new_buffer(info, alone);
@@ -77,7 +77,7 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_texture(info);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -89,7 +89,7 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 	obj_handle_t h;
 
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_buffer_new_texture(buffer, info, offset, bytes_per_row);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -100,7 +100,7 @@ void MTLTexture_replaceRegion(obj_handle_t texture, struct WMTOrigin origin, str
 			      uint64_t bytes_per_image)
 {
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	wm_kosm_texture_cpu_copy(texture, origin, size, level, slice, data, bytes_per_row,
 				 bytes_per_image, true);
 	LeaveCriticalSection(&lock);
@@ -111,7 +111,7 @@ void MTLTexture_getBytes(obj_handle_t texture, struct WMTOrigin origin, struct W
 			 uint64_t bytes_per_image)
 {
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	wm_kosm_texture_cpu_copy(texture, origin, size, level, slice, data, bytes_per_row,
 				 bytes_per_image, false);
 	LeaveCriticalSection(&lock);

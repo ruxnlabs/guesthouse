@@ -15,7 +15,7 @@ use super::helper_client::NetHelperClient;
 #[cfg(unix)]
 use super::helper_client::spawn_irq_thread;
 #[cfg(unix)]
-use super::helper_proto::NET_HELLO_F_TCP_TX_CSUM;
+use super::helper_proto::{NET_HELLO_F_OMIT_TCP_TX_CSUM, NET_HELLO_F_TCP_TX_CSUM};
 use super::ring::{MAX_ACCEPT_FRAME_LEN, align_arena_len, alloc_arena_slot};
 use super::{InitializedNetShm, init_net_shm};
 use crate::fd::{AsRawFd, OwnedFd, RawFd};
@@ -35,7 +35,7 @@ use std::io;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(unix)]
 use std::thread;
 use std::thread::JoinHandle;
@@ -47,6 +47,8 @@ const RESET_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct TxProducerState {
     arena_head: u32,
+    tail: u64,
+    arena_tail: u32,
     /// Both rings' epochs when the helper was asked for a reset that hasn't shown in them yet.
     #[cfg(windows)]
     asked_at: Option<(u32, u32)>,
@@ -60,6 +62,16 @@ pub enum FramePush {
     Full,
     /// No Ethernet frame has this length.
     Invalid,
+}
+
+/// Optional L4 checksum and segmentation metadata carried in a TX ring descriptor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxOffload {
+    pub flags: u16,
+    pub hdr_len: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
+    pub gso_size: u16,
 }
 
 /// Raw Ethernet frame bridge talking to an out-of-process `net-helper` over queue 0
@@ -84,6 +96,8 @@ pub struct NetHelperFrameBridge {
     irq_worker: Option<JoinHandle<()>>,
     /// The helper's wakes, for a caller that waits for them itself.
     wake_rd: Option<OwnedFd>,
+    /// True when connected to a NAT helper that omits software TCP TX checksums on RX frames.
+    rx_tcp_csum_omitted: bool,
 }
 
 impl NetHelperFrameBridge {
@@ -126,7 +140,47 @@ impl NetHelperFrameBridge {
         mtu: u32,
         host_loopback: bool,
     ) -> io::Result<Self> {
-        let (mut bridge, irq_rd) = Self::open(run_dir, helper_socket, mac, mtu, host_loopback)?;
+        Self::connect_unwatched_with_flags(
+            run_dir,
+            helper_socket,
+            mac,
+            mtu,
+            host_loopback,
+            NET_HELLO_F_TCP_TX_CSUM,
+        )
+    }
+
+    /// [`Self::connect_unwatched`] for cards that negotiate `VIRTIO_NET_F_GUEST_CSUM` and complete
+    /// TCP checksums locally if a guest driver declines the feature after reset.
+    #[cfg(unix)]
+    pub fn connect_unwatched_offload(
+        run_dir: &Path,
+        helper_socket: &Path,
+        mac: [u8; 6],
+        mtu: u32,
+        host_loopback: bool,
+    ) -> io::Result<Self> {
+        Self::connect_unwatched_with_flags(
+            run_dir,
+            helper_socket,
+            mac,
+            mtu,
+            host_loopback,
+            NET_HELLO_F_OMIT_TCP_TX_CSUM,
+        )
+    }
+
+    #[cfg(unix)]
+    fn connect_unwatched_with_flags(
+        run_dir: &Path,
+        helper_socket: &Path,
+        mac: [u8; 6],
+        mtu: u32,
+        host_loopback: bool,
+        hello_flags: u8,
+    ) -> io::Result<Self> {
+        let (mut bridge, irq_rd) =
+            Self::open_with_flags(run_dir, helper_socket, mac, mtu, host_loopback, hello_flags)?;
         set_cloexec(irq_rd.as_raw_fd())?;
         set_nonblock(irq_rd.as_raw_fd())?;
         bridge.wake_rd = Some(irq_rd);
@@ -140,6 +194,18 @@ impl NetHelperFrameBridge {
         mac: [u8; 6],
         mtu: u32,
         host_loopback: bool,
+    ) -> io::Result<(Self, OwnedFd)> {
+        Self::open_with_flags(run_dir, helper_socket, mac, mtu, host_loopback, NET_HELLO_F_TCP_TX_CSUM)
+    }
+
+    #[cfg(unix)]
+    fn open_with_flags(
+        run_dir: &Path,
+        helper_socket: &Path,
+        mac: [u8; 6],
+        mtu: u32,
+        host_loopback: bool,
+        hello_flags: u8,
     ) -> io::Result<(Self, OwnedFd)> {
         let cfg = NetConfig {
             mac,
@@ -157,22 +223,47 @@ impl NetHelperFrameBridge {
 
         let hello_fds = [init.shm.as_raw_fd(), irq_wr.as_raw_fd(), tx_rd.as_raw_fd(), rx_rd.as_raw_fd()];
 
-        let client = NetHelperClient::connect_and_hello_with_flags(
+        let (client, effective_flags) = match NetHelperClient::connect_and_hello_with_flags(
             helper_socket,
             1,
             init.mtu,
             init.mac,
             host_loopback,
-            NET_HELLO_F_TCP_TX_CSUM,
+            hello_flags,
             &hello_fds,
-        )?;
+        ) {
+            Ok(client) => (client, hello_flags),
+            Err(err)
+                if hello_flags == NET_HELLO_F_OMIT_TCP_TX_CSUM
+                    && err.raw_os_error() == Some(libc::EINVAL) =>
+            {
+                // Older net helpers (0.24.0 and before) reject unknown HELLO request flags
+                // with EINVAL while keeping their listener alive; fall back to requesting full
+                // software TCP TX checksums from the helper.
+                let client = NetHelperClient::connect_and_hello_with_flags(
+                    helper_socket,
+                    1,
+                    init.mtu,
+                    init.mac,
+                    host_loopback,
+                    NET_HELLO_F_TCP_TX_CSUM,
+                    &hello_fds,
+                )?;
+                (client, NET_HELLO_F_TCP_TX_CSUM)
+            }
+            Err(err) => return Err(err),
+        };
+        let rx_tcp_csum_omitted =
+            (effective_flags & NET_HELLO_F_OMIT_TCP_TX_CSUM) != 0 && client.rx_tcp_csum_omitted();
 
         // Drop VMM copies of helper-owned pipe ends so EOF propagates cleanly on teardown.
         drop(irq_wr);
         drop(tx_rd);
         drop(rx_rd);
 
-        Ok((Self::over(init, client, tx_wr, rx_wr)?, irq_rd))
+        let mut bridge = Self::over(init, client, tx_wr, rx_wr)?;
+        bridge.rx_tcp_csum_omitted = rx_tcp_csum_omitted;
+        Ok((bridge, irq_rd))
     }
 
     /// The bridge over rings the helper has too, which nobody watches yet.
@@ -203,6 +294,8 @@ impl NetHelperFrameBridge {
             rx_db_wr,
             tx_state: Mutex::new(TxProducerState {
                 arena_head: 0,
+                tail: 0,
+                arena_tail: 0,
                 #[cfg(windows)]
                 asked_at: None,
             }),
@@ -211,7 +304,15 @@ impl NetHelperFrameBridge {
             stop_pipe: Arc::new(PipePair::new()?),
             irq_worker: None,
             wake_rd: None,
+            rx_tcp_csum_omitted: false,
         })
+    }
+
+    /// True when connected to a NAT helper that skipped software TCP TX checksums on host->guest
+    /// frames because they travel exclusively through shared memory.
+    #[inline]
+    pub fn rx_csum_valid_in_shm(&self) -> bool {
+        self.rx_tcp_csum_omitted
     }
 
     /// Readable when the helper wants the caller, of a bridge that has no thread for that.
@@ -237,75 +338,15 @@ impl NetHelperFrameBridge {
 
     /// [`Self::send_frame`] for a caller that keeps a frame there is no room for yet.
     pub fn push_frame(&self, eth_frame: &[u8]) -> FramePush {
-        let len = eth_frame.len();
-        if len < GH_NET_MIN_FRAME_LEN as usize || len > MAX_ACCEPT_FRAME_LEN {
-            return FramePush::Invalid;
-        }
-        let Some(aligned) = align_arena_len(len) else {
-            return FramePush::Invalid;
-        };
+        self.tx_batch().push(eth_frame)
+    }
 
-        let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
-        let hdr = self.shm.ring_hdr_at(self.tx_ring_off);
-        let ctrl = self.shm.net_ring_ctrl_at(self.tx_ctrl_off);
-        let cap = u64::from(GH_NET_RING_ENTRIES);
-        let mask = cap - 1;
-
-        let (head, data_off, arena_next, wrapped) = loop {
-            let head = hdr.head.load(Ordering::Relaxed);
-            let tail = hdr.tail.load(Ordering::Acquire);
-            if head.wrapping_sub(tail) < cap {
-                let arena_tail = ctrl.arena_tail.load(Ordering::Acquire);
-                if let Some((data_off, arena_next, wrapped)) =
-                    alloc_arena_slot(tx.arena_head, arena_tail, self.arena_size, aligned)
-                {
-                    break (head, data_off, arena_next, wrapped);
-                }
-            }
-
-            // Dekker check before reporting ring/arena full so helper wakes us on drain.
-            dekker_mark_sleeping(&hdr.prod_sleeping);
-            let tail2 = hdr.tail.load(Ordering::Acquire);
-            let arena_tail2 = ctrl.arena_tail.load(Ordering::Acquire);
-            if head.wrapping_sub(tail2) < cap
-                && alloc_arena_slot(tx.arena_head, arena_tail2, self.arena_size, aligned).is_some()
-            {
-                dekker_clear_sleeping(&hdr.prod_sleeping);
-                continue;
-            }
-            hdr.prod_full.fetch_add(1, Ordering::Relaxed);
-            return FramePush::Full;
-        };
-
-        let Some(dst_ptr) = self.shm.ptr_at(self.tx_arena_off + data_off as usize, len) else {
-            return FramePush::Invalid;
-        };
-        // SAFETY: `dst_ptr` lies inside our producer-owned unoccupied arena span before `head`
-        // is published with `Release` ordering.
-        unsafe { shm_write_bytes(dst_ptr, eth_frame) };
-
-        let desc = GhNetDesc {
-            data_off,
-            data_len: len as u32,
-            arena_next,
-            flags: if wrapped { GH_NET_DESC_F_WRAPPED } else { 0 },
-            ..Default::default()
-        };
-        let slot = (head & mask) as usize;
-        let desc_off = self.tx_desc_base_off + slot * size_of::<GhNetDesc>();
-        let Some(desc_ptr) = self.shm.ptr_at(desc_off, size_of::<GhNetDesc>()) else {
-            return FramePush::Invalid;
-        };
-        // SAFETY: `desc_ptr` is 8-byte aligned within mapped SHM; we own `slot` before `head` release.
-        unsafe { std::ptr::write_volatile(desc_ptr.cast::<GhNetDesc>(), desc) };
-
-        tx.arena_head = arena_next;
-        hdr.head.store(head.wrapping_add(1), Ordering::Release);
-        fence(Ordering::SeqCst);
-        if hdr.cons_sleeping.load(Ordering::Acquire) != 0 {
-            kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
-        }
-        FramePush::Sent
+    /// Locks queue 0 TX ring for a batch of frames, publishing `head`, running the `SeqCst`
+    /// barrier, and checking the helper's sleep state once when the batch is flushed or dropped.
+    pub fn tx_batch(&self) -> TxBatch<'_> {
+        let tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+        let head = self.shm.ring_hdr_at(self.tx_ring_off).head.load(Ordering::Relaxed);
+        TxBatch { bridge: self, tx, head, pending: 0 }
     }
 
     /// Re-arms coalesced RX and TX-drain IRQ notifications (`GH_IRQ_ARMED` + `SeqCst` fence)
@@ -327,76 +368,17 @@ impl NetHelperFrameBridge {
     /// cursors with `Release` ordering and kicking the RX replenish doorbell when needed). `false`
     /// also after a whole ring of descriptors without a frame, so ask [`Self::has_rx_frames`] before a wait.
     pub fn recv_frame(&self, dst: &mut Vec<u8>) -> bool {
-        let _rx_guard = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+        self.rx_batch().recv(dst)
+    }
+
+    /// Locks queue 0 RX ring for a batch of frames, publishing `arena_tail` and `tail`, running
+    /// the `SeqCst` barrier, and checking the helper's sleep state once when flushed or dropped.
+    pub fn rx_batch(&self) -> RxBatch<'_> {
+        let rx = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
         let hdr = self.shm.ring_hdr_at(self.rx_ring_off);
-        let ctrl = self.shm.net_ring_ctrl_at(self.rx_ctrl_off);
-        let cap = u64::from(GH_NET_RING_ENTRIES);
-        let mask = cap - 1;
-
-        // The helper may write on while its descriptors are left out, and the caller has to be able to stop.
-        for _ in 0..cap {
-            let tail = hdr.tail.load(Ordering::Relaxed);
-            let head = hdr.head.load(Ordering::Acquire);
-            if head == tail {
-                return false;
-            }
-            if head.wrapping_sub(tail) > cap {
-                // Helper ring desync: snap tail safely to head and wake producer if sleeping.
-                hdr.tail.store(head, Ordering::Release);
-                fence(Ordering::SeqCst);
-                if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
-                    kick_doorbell_fd(self.rx_db_wr.as_raw_fd());
-                }
-                return false;
-            }
-
-            let slot = (tail & mask) as usize;
-            let desc_off = self.rx_desc_base_off + slot * size_of::<GhNetDesc>();
-            let Some(desc_ptr) = self.shm.ptr_at(desc_off, size_of::<GhNetDesc>()) else {
-                return false;
-            };
-            // SAFETY: `desc_ptr` is aligned and within mapped SHM; volatile copy avoids TOCTOU.
-            let desc = unsafe { std::ptr::read_volatile(desc_ptr.cast::<GhNetDesc>()) };
-
-            let data_off = desc.data_off as usize;
-            let data_len = desc.data_len as usize;
-            let arena_size = self.arena_size as usize;
-            let bounds_ok = data_len >= GH_NET_MIN_FRAME_LEN as usize
-                && data_len <= MAX_ACCEPT_FRAME_LEN
-                && data_off.checked_add(data_len).is_some_and(|end| end <= arena_size)
-                && desc.arena_next < self.arena_size;
-
-            if !bounds_ok {
-                if desc.arena_next < self.arena_size {
-                    ctrl.arena_tail.store(desc.arena_next, Ordering::Release);
-                }
-                hdr.tail.store(tail.wrapping_add(1), Ordering::Release);
-                fence(Ordering::SeqCst);
-                if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
-                    kick_doorbell_fd(self.rx_db_wr.as_raw_fd());
-                }
-                continue;
-            }
-
-            let Some(src_ptr) = self.shm.ptr_at(self.rx_arena_off + data_off, data_len) else {
-                hdr.tail.store(tail.wrapping_add(1), Ordering::Release);
-                continue;
-            };
-
-            dst.clear();
-            dst.resize(data_len, 0);
-            // SAFETY: `src_ptr` covers `data_len` bytes within mapped SHM, validated above.
-            unsafe { shm_read_bytes(src_ptr, dst) };
-
-            ctrl.arena_tail.store(desc.arena_next, Ordering::Release);
-            hdr.tail.store(tail.wrapping_add(1), Ordering::Release);
-            fence(Ordering::SeqCst);
-            if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
-                kick_doorbell_fd(self.rx_db_wr.as_raw_fd());
-            }
-            return true;
-        }
-        false
+        let tail = hdr.tail.load(Ordering::Relaxed);
+        let head = hdr.head.load(Ordering::Acquire);
+        RxBatch { bridge: self, _rx: rx, tail, head, arena_tail: None, dirty: false }
     }
 
     /// Sends `NET_REQ_RESET` over `NetHelperClient`, waits for the helper's ring epoch bump,
@@ -435,8 +417,15 @@ impl NetHelperFrameBridge {
     /// Tells the helper that the guest is held, or goes on. The time of its connections stands still meanwhile, so
     /// none is given up because a paused guest doesn't answer.
     pub fn hold_guest(&self, held: bool) {
-        self.shm.net_header().held().store(u8::from(held), Ordering::Release);
-        kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
+        #[cfg(unix)]
+        if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            client.set_paused(held);
+        }
+        #[cfg(windows)]
+        {
+            self.shm.net_header().held().store(u8::from(held), Ordering::Release);
+            kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
+        }
     }
 
     /// This side's part of a reset, with both rings locked.
@@ -445,6 +434,8 @@ impl NetHelperFrameBridge {
         let rx_hdr = self.shm.ring_hdr_at(self.rx_ring_off);
         let rx_ctrl = self.shm.net_ring_ctrl_at(self.rx_ctrl_off);
         tx.arena_head = 0;
+        tx.tail = 0;
+        tx.arena_tail = 0;
         let rx_head = rx_hdr.head.load(Ordering::Acquire);
         rx_hdr.tail.store(rx_head, Ordering::Release);
         if rx_head == 0 {
@@ -452,6 +443,10 @@ impl NetHelperFrameBridge {
         }
         irq_arm(&rx_hdr.irq_state);
         irq_arm(&tx_hdr.irq_state);
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn net_header(&self) -> &guesthouse_bus_proto::GhNetHeader {
+        self.shm.net_header()
     }
 }
 
@@ -465,6 +460,236 @@ impl Drop for NetHelperFrameBridge {
         if let Some(handle) = self.irq_worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Batched producer handle for queue 0 TX ring; flushes `head` and wakes the helper once on drop.
+pub struct TxBatch<'a> {
+    bridge: &'a NetHelperFrameBridge,
+    tx: MutexGuard<'a, TxProducerState>,
+    head: u64,
+    pending: u64,
+}
+
+impl TxBatch<'_> {
+    pub fn push(&mut self, eth_frame: &[u8]) -> FramePush {
+        self.push_with_offload(eth_frame, TxOffload::default())
+    }
+
+    pub fn push_with_offload(&mut self, eth_frame: &[u8], offload: TxOffload) -> FramePush {
+        let len = eth_frame.len();
+        if len < GH_NET_MIN_FRAME_LEN as usize || len > MAX_ACCEPT_FRAME_LEN {
+            return FramePush::Invalid;
+        }
+        let Some(aligned) = align_arena_len(len) else {
+            return FramePush::Invalid;
+        };
+
+        let hdr = self.bridge.shm.ring_hdr_at(self.bridge.tx_ring_off);
+        let ctrl = self.bridge.shm.net_ring_ctrl_at(self.bridge.tx_ctrl_off);
+        let cap = u64::from(GH_NET_RING_ENTRIES);
+        let mask = cap - 1;
+
+        let (data_off, arena_next, wrapped) = if self.head.wrapping_sub(self.tx.tail) < cap
+            && let Some(slot) =
+                alloc_arena_slot(self.tx.arena_head, self.tx.arena_tail, self.bridge.arena_size, aligned)
+        {
+            slot
+        } else {
+            loop {
+                let tail = hdr.tail.load(Ordering::Acquire);
+                let arena_tail = ctrl.arena_tail.load(Ordering::Acquire);
+                self.tx.tail = tail;
+                self.tx.arena_tail = arena_tail;
+                if self.head.wrapping_sub(tail) < cap
+                    && let Some(slot) =
+                        alloc_arena_slot(self.tx.arena_head, arena_tail, self.bridge.arena_size, aligned)
+                {
+                    break slot;
+                }
+
+                // Publish any frames already staged in this batch so the helper can drain them
+                // before we mark `prod_sleeping` and report backpressure.
+                if self.pending > 0 {
+                    self.flush();
+                }
+
+                // Dekker check before reporting ring/arena full so helper wakes us on drain.
+                dekker_mark_sleeping(&hdr.prod_sleeping);
+                let tail2 = hdr.tail.load(Ordering::Acquire);
+                let arena_tail2 = ctrl.arena_tail.load(Ordering::Acquire);
+                self.tx.tail = tail2;
+                self.tx.arena_tail = arena_tail2;
+                if self.head.wrapping_sub(tail2) < cap
+                    && alloc_arena_slot(self.tx.arena_head, arena_tail2, self.bridge.arena_size, aligned)
+                        .is_some()
+                {
+                    dekker_clear_sleeping(&hdr.prod_sleeping);
+                    continue;
+                }
+                hdr.prod_full.fetch_add(1, Ordering::Relaxed);
+                return FramePush::Full;
+            }
+        };
+
+        let Some(dst_ptr) = self.bridge.shm.ptr_at(self.bridge.tx_arena_off + data_off as usize, len) else {
+            return FramePush::Invalid;
+        };
+        // SAFETY: `dst_ptr` lies inside our producer-owned unoccupied arena span before `head`
+        // is published with `Release` ordering.
+        unsafe { shm_write_bytes(dst_ptr, eth_frame) };
+
+        let desc = GhNetDesc {
+            data_off,
+            data_len: len as u32,
+            arena_next,
+            flags: offload.flags | if wrapped { GH_NET_DESC_F_WRAPPED } else { 0 },
+            hdr_len: offload.hdr_len,
+            csum_start: offload.csum_start,
+            csum_offset: offload.csum_offset,
+            gso_size: offload.gso_size,
+            ..Default::default()
+        };
+        let slot = (self.head & mask) as usize;
+        let desc_off = self.bridge.tx_desc_base_off + slot * size_of::<GhNetDesc>();
+        let Some(desc_ptr) = self.bridge.shm.ptr_at(desc_off, size_of::<GhNetDesc>()) else {
+            return FramePush::Invalid;
+        };
+        // SAFETY: `desc_ptr` is 8-byte aligned within mapped SHM; we own `slot` before `head` release.
+        unsafe { std::ptr::write_volatile(desc_ptr.cast::<GhNetDesc>(), desc) };
+
+        self.tx.arena_head = arena_next;
+        self.head = self.head.wrapping_add(1);
+        self.pending += 1;
+        FramePush::Sent
+    }
+
+    pub fn flush(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        let hdr = self.bridge.shm.ring_hdr_at(self.bridge.tx_ring_off);
+        hdr.head.store(self.head, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if hdr.cons_sleeping.load(Ordering::Acquire) != 0 {
+            kick_doorbell_fd(self.bridge.tx_db_wr.as_raw_fd());
+        }
+        self.pending = 0;
+    }
+}
+
+impl Drop for TxBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Batched consumer handle for queue 0 RX ring; flushes `tail` and wakes the helper once on drop.
+pub struct RxBatch<'a> {
+    bridge: &'a NetHelperFrameBridge,
+    _rx: MutexGuard<'a, ()>,
+    tail: u64,
+    head: u64,
+    arena_tail: Option<u32>,
+    dirty: bool,
+}
+
+impl RxBatch<'_> {
+    pub fn recv(&mut self, dst: &mut Vec<u8>) -> bool {
+        let Some(len) = self.recv_into(dst) else {
+            return false;
+        };
+        dst.truncate(len);
+        true
+    }
+
+    /// Reads the next RX frame into the front of `dst` without zero-filling already-initialized
+    /// storage, returning its byte length.
+    pub fn recv_into(&mut self, dst: &mut Vec<u8>) -> Option<usize> {
+        let hdr = self.bridge.shm.ring_hdr_at(self.bridge.rx_ring_off);
+        let cap = u64::from(GH_NET_RING_ENTRIES);
+        let mask = cap - 1;
+
+        // The helper may write on while its descriptors are left out, and the caller has to be able to stop.
+        for _ in 0..cap {
+            if self.tail == self.head {
+                self.head = hdr.head.load(Ordering::Acquire);
+                if self.head == self.tail {
+                    return None;
+                }
+            }
+            if self.head.wrapping_sub(self.tail) > cap {
+                // Helper ring desync: snap tail safely to head and wake producer if sleeping.
+                self.tail = self.head;
+                self.dirty = true;
+                self.flush();
+                return None;
+            }
+
+            let slot = (self.tail & mask) as usize;
+            let desc_off = self.bridge.rx_desc_base_off + slot * size_of::<GhNetDesc>();
+            let desc_ptr = self.bridge.shm.ptr_at(desc_off, size_of::<GhNetDesc>())?;
+            // SAFETY: `desc_ptr` is aligned and within mapped SHM; volatile copy avoids TOCTOU.
+            let desc = unsafe { std::ptr::read_volatile(desc_ptr.cast::<GhNetDesc>()) };
+
+            let data_off = desc.data_off as usize;
+            let data_len = desc.data_len as usize;
+            let arena_size = self.bridge.arena_size as usize;
+            let bounds_ok = data_len >= GH_NET_MIN_FRAME_LEN as usize
+                && data_len <= MAX_ACCEPT_FRAME_LEN
+                && data_off.checked_add(data_len).is_some_and(|end| end <= arena_size)
+                && desc.arena_next < self.bridge.arena_size;
+
+            if !bounds_ok {
+                if desc.arena_next < self.bridge.arena_size {
+                    self.arena_tail = Some(desc.arena_next);
+                }
+                self.tail = self.tail.wrapping_add(1);
+                self.dirty = true;
+                continue;
+            }
+
+            let Some(src_ptr) = self.bridge.shm.ptr_at(self.bridge.rx_arena_off + data_off, data_len) else {
+                self.tail = self.tail.wrapping_add(1);
+                self.dirty = true;
+                continue;
+            };
+
+            if dst.len() < data_len {
+                dst.resize(data_len, 0);
+            }
+            // SAFETY: `src_ptr` covers `data_len` bytes within mapped SHM, validated above.
+            unsafe { shm_read_bytes(src_ptr, &mut dst[..data_len]) };
+
+            self.arena_tail = Some(desc.arena_next);
+            self.tail = self.tail.wrapping_add(1);
+            self.dirty = true;
+            return Some(data_len);
+        }
+        None
+    }
+
+    pub fn flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let hdr = self.bridge.shm.ring_hdr_at(self.bridge.rx_ring_off);
+        let ctrl = self.bridge.shm.net_ring_ctrl_at(self.bridge.rx_ctrl_off);
+        if let Some(arena_tail) = self.arena_tail.take() {
+            ctrl.arena_tail.store(arena_tail, Ordering::Release);
+        }
+        hdr.tail.store(self.tail, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
+            kick_doorbell_fd(self.bridge.rx_db_wr.as_raw_fd());
+        }
+        self.dirty = false;
+    }
+}
+
+impl Drop for RxBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -543,5 +768,213 @@ mod tests {
         tx_ctrl.arena_tail.store(0, Ordering::Release);
         assert!(guesthouse_bus_proto::dekker_try_wake(&tx_ring.prod_sleeping));
         assert!(guesthouse_bus_proto::irq_try_fire(&tx_ring.irq_state));
+    }
+
+    #[test]
+    fn tx_batch_publishes_and_kicks_once_and_flushes_before_full() {
+        let dir = TempDir::new("tx-batch");
+        let init = init_net_shm(dir.path(), &NetConfig { num_queues: 1, ..NetConfig::default() }).unwrap();
+        let (tx_rd, tx_wr) = crate::shm::doorbell_fds().unwrap();
+        let (_rx_rd, rx_wr) = crate::shm::doorbell_fds().unwrap();
+        set_nonblock(tx_rd.as_raw_fd()).unwrap();
+        let bridge = NetHelperFrameBridge::over(init, NetHelperClient::of_nobody(), tx_wr, rx_wr).unwrap();
+
+        let tx_ring = bridge.shm.ring_hdr_at(bridge.tx_ring_off);
+        tx_ring.cons_sleeping.store(1, Ordering::Release);
+
+        let frame = [0x11u8; 64];
+        {
+            let mut batch = bridge.tx_batch();
+            for _ in 0..8 {
+                assert_eq!(batch.push(&frame), FramePush::Sent);
+            }
+            // Nothing published or kicked yet while the batch is still open.
+            assert_eq!(tx_ring.head.load(Ordering::Acquire), 0);
+            let mut probe = [0u8; 8];
+            // SAFETY: non-blocking read into stack buffer.
+            let n = unsafe { libc::read(tx_rd.as_raw_fd(), probe.as_mut_ptr().cast(), probe.len()) };
+            assert!(n < 0);
+        }
+        // Dropping the batch publishes all 8 frames and delivers one wakeup.
+        assert_eq!(tx_ring.head.load(Ordering::Acquire), 8);
+        let mut wake = [0u8; 8];
+        // SAFETY: non-blocking read into stack buffer.
+        let n = unsafe { libc::read(tx_rd.as_raw_fd(), wake.as_mut_ptr().cast(), wake.len()) };
+        assert!(n > 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(u64::from_ne_bytes(wake), 1, "eventfd must be kicked exactly once per batch");
+
+        // Fill the rest of the ring inside one batch until Full: staged frames must flush first.
+        tx_ring.cons_sleeping.store(1, Ordering::Release);
+        {
+            let mut batch = bridge.tx_batch();
+            for _ in 8..GH_NET_RING_ENTRIES {
+                assert_eq!(batch.push(&frame), FramePush::Sent);
+            }
+            assert_eq!(batch.push(&frame), FramePush::Full);
+            assert_eq!(tx_ring.head.load(Ordering::Acquire), u64::from(GH_NET_RING_ENTRIES));
+            assert_eq!(tx_ring.prod_sleeping.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn rx_batch_publishes_tail_and_kicks_once_for_multiple_frames() {
+        let dir = TempDir::new("rx-batch");
+        let init = init_net_shm(dir.path(), &NetConfig { num_queues: 1, ..NetConfig::default() }).unwrap();
+        let (_tx_rd, tx_wr) = crate::shm::doorbell_fds().unwrap();
+        let (rx_rd, rx_wr) = crate::shm::doorbell_fds().unwrap();
+        set_nonblock(rx_rd.as_raw_fd()).unwrap();
+        let bridge = NetHelperFrameBridge::over(init, NetHelperClient::of_nobody(), tx_wr, rx_wr).unwrap();
+
+        let rx_ring = bridge.shm.ring_hdr_at(bridge.rx_ring_off);
+        let rx_ctrl = bridge.shm.net_ring_ctrl_at(bridge.rx_ctrl_off);
+        let aligned = align_arena_len(64).unwrap();
+        for i in 0..6u32 {
+            let off = i * aligned;
+            let payload = [0x20 + i as u8; 64];
+            let dst = bridge.shm.ptr_at(bridge.rx_arena_off + off as usize, 64).unwrap();
+            // SAFETY: staged producer slot before head publication.
+            unsafe { shm_write_bytes(dst, &payload) };
+            let desc = GhNetDesc {
+                data_off: off,
+                data_len: 64,
+                arena_next: off + aligned,
+                flags: 0,
+                ..Default::default()
+            };
+            let dptr = bridge
+                .shm
+                .ptr_at(bridge.rx_desc_base_off + i as usize * size_of::<GhNetDesc>(), size_of::<GhNetDesc>())
+                .unwrap();
+            // SAFETY: 8-byte aligned descriptor slot in SHM.
+            unsafe { std::ptr::write_volatile(dptr.cast::<GhNetDesc>(), desc) };
+        }
+        rx_ring.head.store(6, Ordering::Release);
+        rx_ring.prod_sleeping.store(1, Ordering::Release);
+
+        let mut got = Vec::new();
+        {
+            let mut batch = bridge.rx_batch();
+            for i in 0..6u8 {
+                assert!(batch.recv(&mut got));
+                assert_eq!(got, vec![0x20 + i; 64]);
+            }
+            assert!(!batch.recv(&mut got));
+            assert_eq!(rx_ring.tail.load(Ordering::Acquire), 0);
+            assert_eq!(rx_ctrl.arena_tail.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(rx_ring.tail.load(Ordering::Acquire), 6);
+        assert_eq!(rx_ctrl.arena_tail.load(Ordering::Acquire), 6 * aligned);
+        let mut wake = [0u8; 8];
+        // SAFETY: non-blocking read into stack buffer.
+        let n = unsafe { libc::read(rx_rd.as_raw_fd(), wake.as_mut_ptr().cast(), wake.len()) };
+        assert!(n > 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(u64::from_ne_bytes(wake), 1, "RX replenish eventfd must be kicked once per batch");
+    }
+
+    #[test]
+    fn connect_unwatched_offload_falls_back_to_tcp_tx_csum_on_legacy_helper() {
+        use super::super::helper_proto::{
+            NET_REQ_HELLO, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES, NetHelperRep, NetHelperReq, RecvMsgOutcome,
+            recv_msg_with_fds, send_frame_timeout,
+        };
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new("legacy-hello-fallback");
+        let socket_path = dir.path().join("net.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let mut seen_flags = Vec::new();
+            let mut keep_alive = None;
+            for _ in 0..2 {
+                let (peer, _) = listener.accept().unwrap();
+                let mut raw = [0u8; NET_SUP_MSG_BYTES];
+                let RecvMsgOutcome::Data { bytes, fds } =
+                    recv_msg_with_fds(peer.as_raw_fd(), &mut raw, NET_SUP_MAX_FDS).unwrap()
+                else {
+                    panic!("expected HELLO frame");
+                };
+                assert_eq!(bytes, NET_SUP_MSG_BYTES);
+                assert_eq!(fds.len(), 4);
+                let req = NetHelperReq::from_bytes(&raw);
+                assert_eq!(req.op, NET_REQ_HELLO);
+                seen_flags.push(req.flags);
+                // A helper of 0.24.0 or before: rejects any flag bit other than NET_HELLO_F_TCP_TX_CSUM
+                // with EINVAL, drops the pre-HELLO peer, and stays listening for the next connection.
+                if (req.flags & !NET_HELLO_F_TCP_TX_CSUM) != 0 {
+                    let err = NetHelperRep::err(NET_REQ_HELLO, 0, libc::EINVAL).to_bytes();
+                    send_frame_timeout(peer.as_raw_fd(), &err, &[], Duration::from_secs(2)).unwrap();
+                    drop(fds);
+                    drop(peer);
+                    continue;
+                }
+                // Legacy v0.24.0 reply: aux carries only num_queues (no NET_HELLO_CLOCK, no offload confirm).
+                let ok = NetHelperRep::ok(NET_REQ_HELLO, 0, u64::from(req.num_queues)).to_bytes();
+                send_frame_timeout(peer.as_raw_fd(), &ok, &[], Duration::from_secs(2)).unwrap();
+                keep_alive = Some((peer, fds));
+                break;
+            }
+            (seen_flags, keep_alive)
+        });
+
+        let bridge = NetHelperFrameBridge::connect_unwatched_offload(
+            dir.path(),
+            &socket_path,
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            1500,
+            false,
+        )
+        .unwrap();
+        let (seen_flags, _keep) = server.join().unwrap();
+        assert!(
+            !bridge.rx_csum_valid_in_shm(),
+            "unconfirmed legacy helper must not enable omitted RX TCP checksums"
+        );
+        assert_eq!(
+            seen_flags.last().copied(),
+            Some(NET_HELLO_F_TCP_TX_CSUM),
+            "legacy helper must receive NET_HELLO_F_TCP_TX_CSUM so it computes valid TCP checksums, got {seen_flags:?}"
+        );
+    }
+
+    #[test]
+    fn nat_helper_confirms_omitted_csum_and_rejects_contradictory_hello_flags() {
+        let dir = TempDir::new("hello-csum-confirm");
+        let socket_path = dir.path().join("net.sock");
+        let net = NetConfig { num_queues: 1, ..NetConfig::default() };
+        let mac = net.mac;
+        let _helper = NetHelperServer::start(NetHelperConfig {
+            socket_path: socket_path.clone(),
+            net,
+            bridge_interface: None,
+        })
+        .unwrap();
+
+        // Contradictory flags (requesting both software TCP TX checksums AND omitting them) -> EINVAL.
+        let err = NetHelperFrameBridge::connect_unwatched_with_flags(
+            dir.path(),
+            &socket_path,
+            mac,
+            1500,
+            false,
+            NET_HELLO_F_TCP_TX_CSUM | NET_HELLO_F_OMIT_TCP_TX_CSUM,
+        )
+        .err()
+        .expect("contradictory HELLO flags must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+        // Explicit offload negotiation succeeds and helper confirms via NET_HELLO_NO_TCP_TX_CSUM.
+        let offload =
+            NetHelperFrameBridge::connect_unwatched_offload(dir.path(), &socket_path, mac, 1500, false)
+                .unwrap();
+        assert!(offload.rx_csum_valid_in_shm());
+        drop(offload);
+
+        // Plain connect_unwatched requests full TCP TX checksums -> helper does NOT set confirmation bit.
+        let full =
+            NetHelperFrameBridge::connect_unwatched(dir.path(), &socket_path, mac, 1500, false).unwrap();
+        assert!(!full.rx_csum_valid_in_shm());
     }
 }

@@ -3,7 +3,7 @@
 use super::{Handled, Session, answer_status};
 use crate::deferred::{DeferredAction, FreedAllocation};
 use crate::gpu_addresses::{ADDRESSES_END, ALLOCATION_ALIGN, AddressUse, LARGE_ALIGN, Window};
-use crate::pending::{MOST_WAITING, MOST_WAITING_UPDATE_BYTES, Pending};
+use crate::pending::{MOST_WAITING, MOST_WAITING_BYTES, Pending};
 use crate::tables::{Allocation, Mapping};
 use guesthouse_backend::{Backend, BackendError, GuestMemory, MapRequest, MemoryId, SpaceId, UnmapRequest};
 use guesthouse_messages::address::{
@@ -51,7 +51,8 @@ fn range_end(address: u64, size: u64) -> Result<u64, BackendError> {
 impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn map_gpu_addresses(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = GuestMap::parse(message)?;
-        let handle = request.allocation;
+        let process = MessageHeader::process_of(message)?;
+        let mut handle = request.allocation;
         if handle == 0 {
             // No memory: the range goes to the zero state or to nothing, by the protection asked for.
             let protection = GuestMap::protections(message).unwrap_or_default().0;
@@ -60,7 +61,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 && length != 0
                 && self.gpu_addresses.guest_may_map(request.address, length)
             {
-                let space = self.space_for(MessageHeader::process_of(message)?)?;
+                let space = self.space_for(process)?;
                 // Answered as done either way, as before: a guest told otherwise gives up on the
                 // resource, and a backend that couldn't has said why.
                 self.map_no_allocation(request.address, length, protection, space);
@@ -74,11 +75,43 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             map_answer(request.address, Status::SUCCESS, out);
             return Ok(());
         }
+        if let Some(device) = request.kernel_map_device(message) {
+            let key = (process, device);
+            let opened = if let Some(entry) = self.opened_surfaces.get_mut(&key) {
+                let opened = entry.take_for_kernel_map();
+                if entry.is_empty() {
+                    self.opened_surfaces.remove(&key);
+                }
+                opened
+            } else {
+                None
+            };
+            match opened.filter(|opened| self.allocations.contains_key(opened)) {
+                Some(opened) => {
+                    log::debug!(
+                        "a kernel map on device {device:#x} for opened allocation {opened:#x} came with {handle:#x}"
+                    );
+                    handle = opened;
+                }
+                None => {
+                    log::debug!(
+                        "a kernel map on device {device:#x} came with {handle:#x}, with no opened surface waiting"
+                    );
+                }
+            }
+        } else if !self.opened_surfaces.is_empty() && self.allocations.contains_key(&handle) {
+            self.opened_surfaces.retain(|&(owner, _), entry| {
+                if owner == process {
+                    entry.forget(handle);
+                }
+                !entry.is_empty()
+            });
+        }
         let Some(memory) = self.allocations.get(&handle).and_then(|allocation| allocation.memory) else {
             map_answer(0, Status::INVALID_PARAMETER, out);
             return Ok(());
         };
-        let space = self.space_for(MessageHeader::process_of(message)?)?;
+        let space = self.space_for(process)?;
         let allocation = &self.allocations[&handle];
         let Some((first, length, needed)) = mapped_span(&request, allocation.size) else {
             map_answer(0, Status::INVALID_PARAMETER, out);
@@ -98,6 +131,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             // A vendor's size can be too small, and nothing is stored here yet. Growing is held to
             // the guest's video memory cap like any new allocation.
             let held = if allocation.spilled { 0 } else { allocation.size };
+            let alone = !self.global_shares.contains(&allocation.resource)
+                && !allocation.primary
+                && allocation.owner == process;
+            let kind = allocation.kind;
             if self.refuse_over_video_cap(needed - held) {
                 map_answer(0, Status::NO_VIDEO_MEMORY, out);
                 return Ok(());
@@ -105,8 +142,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.backend.release_memory(memory);
             let allocation = self.allocations.get_mut(&handle).expect("read above");
             allocation.memory = None;
-            let kind = allocation.kind;
-            let (grown, size, spilled) = self.card_or_spill_memory(needed, kind)?;
+            let (grown, size, spilled) =
+                self.card_or_spill_memory_in(needed, kind, alone.then_some(space))?;
             let allocation = self.allocations.get_mut(&handle).expect("read above");
             allocation.memory = Some(grown);
             allocation.size = size;
@@ -544,19 +581,25 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// addresses are there. Its commands are already on the GPU behind the update's fence, so holding
     /// the fence down only lasts until a queue times out and that raises it. Closing the channels
     /// first means nothing of this process can run, so its fences can go up, and the guest isn't left
-    /// waiting. The app draws nothing from here on, and other processes carry on. It hears of this at
-    /// its next submission, which fails. A failed update isn't a fault, so it doesn't count towards
-    /// stopping all work.
+    /// waiting. Where the card finishes what it has all the same, they go up after that. The app draws
+    /// nothing from here on, and other processes carry on. It hears of this at its next submission,
+    /// which fails. A failed update isn't a fault, so it doesn't count towards stopping all work.
     pub(crate) fn stop_space(&mut self, space: SpaceId) {
         let in_space = self.queues.iter().filter(|(_, queue)| queue.space == space);
         let handles: Vec<u32> = in_space.map(|(&handle, _)| handle).collect();
+        let runs_go_on = self.runs_on_card().is_some();
         for handle in handles {
             self.backend.close_queue(handle);
+            self.drop_gate(handle);
             let queue = self.queues.get_mut(&handle).expect("just found");
             queue.failed = true;
             if let Some(value) = queue.last_fence {
                 let fence = queue.fence;
-                self.store_fence(fence, value);
+                if runs_go_on {
+                    self.stand_in(handle, value);
+                } else {
+                    self.raise_fence(fence, value);
+                }
             }
         }
     }
@@ -592,7 +635,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         } else {
             let bytes = request.raw_operations().len();
             if self.fence_waits() >= MOST_WAITING
-                || self.waiting_update_bytes().saturating_add(bytes) > MOST_WAITING_UPDATE_BYTES
+                || self.fence_wait_bytes().saturating_add(bytes) > MOST_WAITING_BYTES
             {
                 log::warn!("refused an address update, as too many are waiting for their fences already");
                 answer_status(Status::NO_MEMORY, out);

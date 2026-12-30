@@ -3,26 +3,37 @@
 `guesthouse-vm` makes, starts and stops machines from a terminal. It has no window, so it runs on a PC with no desktop, over ssh. It's in the same folder as the app, which is `~/.local/lib/guesthouse/current` after `install.sh`. `install.sh` also puts a `guesthouse-vm` command in `~/.local/bin`, so it runs by name where that folder is on your PATH. It makes the same calls the app does, so a machine made or started here is the app's too, and the other way round.
 
 ```
-guesthouse-vm list
-guesthouse-vm status NAME
-guesthouse-vm start NAME [--no-wait]
-guesthouse-vm stop NAME
-guesthouse-vm off NAME
+guesthouse-vm list [--json]
+guesthouse-vm status NAME [--json]
+guesthouse-vm start NAME [--no-wait] [--json]
+guesthouse-vm stop NAME [--json]
+guesthouse-vm off NAME [--lease LEASE] [--json]
+guesthouse-vm pause NAME [--json]
+guesthouse-vm continue NAME [--json]
 guesthouse-vm log NAME
 guesthouse-vm command NAME
-guesthouse-vm snapshots NAME
-guesthouse-vm take-snapshot NAME SNAPSHOT
-guesthouse-vm go-back NAME [SNAPSHOT] [--yes]
-guesthouse-vm delete-snapshot NAME SNAPSHOT [--yes]
-guesthouse-vm idle NAME [--minutes N]
+guesthouse-vm backend NAME [native|qemu [--keep-old]]
+guesthouse-vm old-disk NAME [go-back|forget] [--yes]
+guesthouse-vm snapshots NAME [--json]
+guesthouse-vm take-snapshot NAME SNAPSHOT [--json]
+guesthouse-vm go-back NAME [SNAPSHOT] [--yes] [--json]
+guesthouse-vm delete-snapshot NAME SNAPSHOT [--yes] [--json]
+guesthouse-vm refresh-clean NAME [--json]
+guesthouse-vm idle NAME [--minutes N] [--json]
 guesthouse-vm windows NAME [--json]
-guesthouse-vm app NAME PROGRAM [--start-menu]
-guesthouse-vm apps NAME
-guesthouse-vm launcher NAME list
-guesthouse-vm launcher NAME add PROGRAM
-guesthouse-vm launcher NAME remove PROGRAM
-guesthouse-vm share
-guesthouse-vm host-ram [desktop|server]
+guesthouse-vm app NAME PROGRAM [--start-menu] [--json]
+guesthouse-vm apps NAME [--json]
+guesthouse-vm launcher NAME list [--json]
+guesthouse-vm launcher NAME add PROGRAM [--json]
+guesthouse-vm launcher NAME remove PROGRAM [--json]
+guesthouse-vm share [--json]
+guesthouse-vm host-ram [desktop|server] [--json]
+guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--wait [DUR]] [--json] -- CMD [ARGS...]
+guesthouse-vm cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]
+guesthouse-vm mcp-agent NAME
+guesthouse-vm mcp-folder NAME list [--json]
+guesthouse-vm mcp-folder NAME add FOLDER PATH read|write|read-write [--hidden] [--json]
+guesthouse-vm mcp-folder NAME remove FOLDER [--json]
 
 guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                        [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -30,24 +41,29 @@ guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--
                        [--remote-desktop on|off] [--ssh on|off]
                        [--set-up-for RECIPE [--yes]] [--lean on|off]
                        [--skip-scanning on|off] [--windows-server-index INDEX]
-                       [--backend native|qemu]
-guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
-guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
-guesthouse-vm install NAME [--no-wait]
-guesthouse-vm remove NAME [--yes]
-guesthouse-vm recipes
-guesthouse-vm recipe NAME [--no-wait]
-guesthouse-vm duplicate NAME [--name NAME] [--throwaway [--delete-when-stopped]] [--no-wait]
-guesthouse-vm export NAME FILE [--no-wait]
-guesthouse-vm import FILE [--name NAME]
-guesthouse-vm lean NAME [--no-wait]
-guesthouse-vm scan-all NAME [--no-wait]
+                       [--backend native|qemu] [--json]
+guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB] [--json]
+guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB] [--json]
+guesthouse-vm install NAME [--no-wait] [--json]
+guesthouse-vm remove NAME [--yes] [--lease LEASE] [--json]
+guesthouse-vm recipes [--json]
+guesthouse-vm recipe NAME [--no-wait] [--json]
+guesthouse-vm duplicate NAME [--name NAME] [--throwaway [--delete-when-stopped] [--lease new|LEASE]] [--no-wait] [--json]
+guesthouse-vm export NAME FILE [--no-wait] [--json]
+guesthouse-vm import FILE [--name NAME] [--json]
+guesthouse-vm lean NAME [--no-wait] [--json]
+guesthouse-vm scan-all NAME [--no-wait] [--json]
 
-guesthouse-vm show NAME
-guesthouse-vm set NAME SETTING VALUE
-guesthouse-vm forward NAME add|remove tcp|udp HOST GUEST
+guesthouse-vm show NAME [--json]
+guesthouse-vm set NAME SETTING VALUE [--json]
+guesthouse-vm set NAME cores|ram|vram VALUE --lease LEASE [--json]
+guesthouse-vm old-disk NAME [go-back|forget] [--yes] [--json]
+guesthouse-vm forward NAME add|remove tcp|udp HOST GUEST [--json]
+guesthouse-vm disk NAME list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete] [--json]
+guesthouse-vm pci list [NAME]|add NAME BDF|remove NAME BDF [--json]
+guesthouse-vm pci setup BDF
 
-guesthouse-vm setup [--driver PATH] [--card PCI]
+guesthouse-vm setup [--driver PATH] [--card PCI] [--json]
 ```
 
 NAME is a machine's id, or its name in any case. If a name fits two machines, it lists them, and the id picks one.
@@ -58,12 +74,12 @@ On Linux, install a ZIP or a folder for this account, then review its permission
 
 ```text
 guesthouse-vm plugins list [MACHINE] [--json]
-guesthouse-vm plugins install ZIP_OR_FOLDER
-guesthouse-vm plugins enable MACHINE ID [--yes --sha256 HASH]
-guesthouse-vm plugins set MACHINE ID KEY VALUE
+guesthouse-vm plugins install ZIP_OR_FOLDER [--json]
+guesthouse-vm plugins enable MACHINE ID [--yes --sha256 HASH] [--json]
+guesthouse-vm plugins set MACHINE ID KEY VALUE [--json]
 guesthouse-vm plugins logs MACHINE ID
-guesthouse-vm plugins disable MACHINE ID
-guesthouse-vm plugins remove ID [--yes]
+guesthouse-vm plugins disable MACHINE ID [--json]
+guesthouse-vm plugins remove ID [--yes] [--json]
 ```
 
 Run `enable` first without confirmation. After reviewing the permissions, repeat with `--yes --sha256 HASH` using the digest printed by Guesthouse. It covers the unpacked files, including private dependencies. Replacing any file requires a fresh review. Disabling applies to one machine. Removing a package affects every machine using this account's copy.
@@ -76,6 +92,61 @@ Run `enable` first without confirmation. After reviewing the permissions, repeat
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
 
+### Pausing on a full host disk
+
+On Linux, when the host has no space left for a write, a machine on the native backend pauses and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. That works too while the machine is starting or shutting down. If `stop` runs out of time over it, the machine stays paused: continue it, then stop it again. `off` loses the write.
+
+While Windows Setup or Ubuntu's installer runs, the guest gets the write error instead.
+
+If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends.
+
+To have the guest get the error at any time, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0` for one start. `1` has an install wait for room too. Its task still waits only as long as it always does, and what it leaves then can be a paused machine:
+
+```sh
+GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0 guesthouse-vm start NAME
+```
+
+### Trying Hyper-V sockets on Linux
+
+For a Windows machine using the native x86_64 VMM, set `GUESTHOUSE_VMM_HVSOCK=1` for one start. The default is off. When the machine also carries an `agent-v2` note and `GUESTHOUSE_AGENT_V2` is not `0`, Guesthouse tries `hv-agent.sock` first for sealed `gh-agent-2` agent requests and falls back to sealed TCP if the socket is unavailable or does not verify before a request starts; without both, and for the clipboard and shared folder, the app reaches the guest as before.
+
+```sh
+GUESTHOUSE_VMM_HVSOCK=1 guesthouse-vm start NAME
+```
+
+When running `guesthouse-vmm` directly, add `--hvsock 1` and give it a private `--run-dir` (mode `0700`). Keep Hyper-V enabled. The sockets work with `--no-net 1`. The VMM binds these Unix stream sockets in that folder with mode `0600` before entering its sandbox. Each accepts only peers running as the same user.
+
+| Socket | Service | Port | Who connects over VMBus |
+| --- | --- | ---: | --- |
+| `hv-agent.sock` | Agent | 8765 | Host to guest |
+| `hv-clipboard.sock` | Clipboard | 8766 | Host to guest |
+| `hv-session.sock` | Windows session helper | 18249 | Host to guest |
+| `hv-share.sock` | Windows Plan 9 share | 50001 | Guest to host |
+
+A Windows program uses `AF_HYPERV` with the port as eight hexadecimal digits followed by `-facb-11e6-bd58-64006a7986d3`. On Linux, connect to the Unix socket and exchange raw bytes. For the first three services start the guest listener first. For the share, connect the local server to `hv-share.sock` first, once per connection, then have the guest connect to `HV_GUID_PARENT`. The VMM refuses other services and share requests without a waiting server. A successful Unix connect only queues the local end. The application still has to check its peer before sending secrets.
+
+A machine accepts up to 32 simultaneous connections. Each Unix socket queues up to 32 more. Every service keeps at least four slots; host-initiated services allow at most four unopened or unreleased offers at once. Each service holds up to 32 live waiting peers before leaving further peers in the socket backlog, while closed waiting peers are dropped promptly. Waiting clients have no VMM timeout; the ten-second open timeout starts only once the VMM sends an offer to the guest, so host programs need a timeout on `connect` (such as `SO_SNDTIMEO` or a nonblocking connect). The VMM allows 60 seconds without progress for a blocked or half-closed stream. Paused time does not count. A guest restart disconnects existing and waiting clients. The [echo test](../shared/vmm/tests/hvsock/README.md) exercises both directions without a network card.
+
+**Check the full response before closing the write side.** Give each request and response a length or an explicit end marker. A Unix socket can report EOF even when Windows closed the channel without a FIN, a timeout expired or the guest restarted. Treat an early EOF as a failed transfer. The VMM logs the first missing guest FIN. For long commands, keep both directions open until the reply is complete.
+
+### Sealed agent requests on Linux
+
+Set `GUESTHOUSE_AGENT_V2=1` to use the `gh-agent-2` protocol on a Windows machine's agent port. It works with both QEMU and the native backend, independently of `GUESTHOUSE_VMM_HVSOCK`. Each end proves it holds the machine's token with fresh per-connection nonces before any script or answer is sent, and each request and answer frame is authenticated and encrypted under one-use keys for that connection.
+
+```sh
+GUESTHOUSE_AGENT_V2=1 guesthouse-vm start NAME
+```
+
+The default is off for machines without a note. Once a non-throwaway Windows machine's guest tools are up to date under `GUESTHOUSE_AGENT_V2=1` and answer a direct sealed check, Guesthouse writes an empty `agent-v2` file (mode `0600`) beside `guest.token`.
+
+| `GUESTHOUSE_AGENT_V2` | Without `agent-v2` | With `agent-v2` |
+| --- | --- | --- |
+| unset | older single-line format | sealed requests only |
+| `1` | try sealed first, fall back if an older agent closes without a reply | sealed requests only |
+| `0` | older single-line format | older single-line format |
+
+Snapshots, throwaway clean states, copies, exports and Windows on a drive of this PC carry `agent-v2` with the disk state it belongs to, and reinstalling Windows removes it. If Windows or its tools were put back or installed by an older Guesthouse or outside of it and are older than `agent-v2` says, starting the machine stops with a message naming that file. Moving `agent-v2` away returns the machine to the older single-line format until a start with `GUESTHOUSE_AGENT_V2=1` writes it again. On the native x86_64 VMM started with `GUESTHOUSE_VMM_HVSOCK=1`, a machine using sealed requests only (`agent-v2` present and `GUESTHOUSE_AGENT_V2` not `0`) tries `hv-agent.sock` before TCP; the older single-line format never uses Hyper-V sockets.
+
 ## Pausing a machine
 
 ```
@@ -86,7 +157,7 @@ guesthouse-vm continue NAME
 - `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an Intel card, as pause has only been tried on AMD's and NVIDIA's so far. A machine with no GPU and a macOS machine can be paused.
 - A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. Once work already on the card finishes, the daemon moves the guest's video memory into host RAM when enough host RAM is available, and back to the card on continue. It says it is paused first and moves the memory in steps, so a machine with a lot of it can be continued at any time. On NVIDIA cards what is smaller than 1 MiB stays, and so do the screen's buffers, what the guest's CPU has locked, and what NVIDIA's driver keeps for each program. All of it is back before the machine goes on there, which takes about a second for each 9 GiB on an RTX 5090. What finds no room, as when a game on this PC has filled the card meanwhile, stays in host RAM and is slower there, until a later pause and continue finds room for it. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
 - `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent and that of an Ubuntu guest it installed through SSH; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
-- While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app` or `recipe`, says the machine is paused rather than wait.
+- While a machine is paused with `pause`, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app` or `recipe`, says the machine is paused rather than wait.
 - The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
 - Per-machine pause triggers can be set with `guesthouse-vm set NAME on-close default|keep|pause|shutdown`, `pause-on-sleep on|off` (holds a systemd-logind delay lock while the app is open), `idle-action off|pause|shutdown` (off by default; runs a detached watcher that outlives the app and never forces a shut down), and `idle-minutes 5..1440`. `idle-action` is only for a Windows machine, as no other guest says when it was last used. A machine that was continued has its whole `idle-minutes` before it counts as idle again. A setting that would pause a machine that can't be paused is refused.
 
@@ -151,11 +222,23 @@ A GPU machine's RAM is claimed whole when it starts, and what the GPU uses of it
 
 `server` is for a Linux that only runs machines, with no desktop, browser or viewer of its own. It makes no difference whether that Linux is a PC or itself a VM: what counts is the RAM it sees. `host-ram` with no word says which it is and what that comes to.
 
-It's one setting for the whole PC, the app goes by it too, and it counts from the next start of a machine. A start still checks what is free at that moment, and refuses a machine that doesn't fit. On Proxmox VE, where Proxmox starts the VMs, it changes nothing: the hookscript there only asks that 2 GiB stay free.
+It's one setting for the whole PC, the app goes by it too, and it counts from the next start of a machine. A start still checks what is free at that moment, and refuses a machine that doesn't fit. A machine with no GPU can have its RAM in swap, so free swap counts for it too. On Proxmox VE, where Proxmox starts the VMs, it changes nothing: the hookscript there only asks that 2 GiB stay free.
 
 ## Making a machine
 
-The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
+The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. Windows needs the GPU part for its guided install. Ubuntu needs the guest setup files and can start with a plain screen if the GPU is unavailable.
+
+On Linux x86-64 with KVM, you can choose the native backend for a guided Ubuntu Server install. It needs `guesthouse-vmm`, `guesthouse-bus-helper`, OVMF and internet access. For example, with the Ubuntu Server 26.04 live ISO in the current folder, run
+
+```sh
+guesthouse-vm new desk --kind ubuntu --backend native --iso "$PWD/ubuntu-26.04.1-live-server-amd64.iso"
+guesthouse-vm install desk
+guesthouse-vm status desk
+```
+
+The installer uses 8 GiB of RAM and shuts down when it finishes. Guesthouse then starts Ubuntu from its raw disk with the RAM chosen for the machine. The guest installs desktop packages on its first boot and restarts. SSH goes to guest port 22 through a loopback port on this PC, 2228 plus the slot number. To use a different port, set `SSH_PORT` for the install and subsequent commands.
+
+With `install desk --no-wait`, you can close the terminal and follow the same install with `status desk`. If you cut the power during installation, `install desk` starts the install over and replaces the unfinished disk.
 
 To try **Windows Server 2025** with GPU-PV, pass `--windows-server-index INDEX` to `new` with `--iso PATH` and `--kind windows`. Use the numeric WIM image index for x64 Standard or Datacenter with Desktop Experience, including Evaluation. Server Core is outside this path. Supply trusted media that can install without an interactive product key. The selected image must be build 26100.
 
@@ -181,7 +264,81 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 
 `duplicate` copies a machine that is off. It says what the copy costs, then follows the copy like `start`, and the copy is called NAME Copy unless `--name` says otherwise. `--throwaway` makes the copy a throwaway, which starts clean every time, and `--delete-when-stopped` has it deleted once it has run and stopped, as `set NAME throwaway on` does for any installed machine. [Copies](copies.md) says what a copy keeps and what's new, and how a throwaway works.
 
+### Copies a program makes for itself
+
+A program that makes a copy, and is to take it away again by itself, can't go by the copy's name or id: by then they can be another machine's, or somebody can have the copy to keep. `duplicate NAME --throwaway --lease new` gives the copy a lease, a random word that is kept in its folder and comes back as `lease` with `--json`. `show ID --json` says it too, for as long as the copy has it.
+
+`set ID cores|ram|vram VALUE --lease LEASE`, `off ID --lease LEASE` and `remove ID --yes --lease LEASE` do their work only if the machine still has that lease. They take the copy's id, not its name. They look and do the work in one go: from the look on, nobody can change the machine or make it one to keep until they are done.
+
+Guesthouse deletes such a copy only if everything of it lies in its own folder: its disk, its firmware settings, its extra disks and all else that is the copy's own. What it only reads or shares, such as an ISO, a backing file or a shared folder, isn't the copy's, and no deletion touches it. So `duplicate` with `--lease` or `--delete-when-stopped` refuses a machine whose copy would have its disk on another drive, before anything is copied. With `--json` the answer has `"reason":"disk_elsewhere"` beside `"error":"failed"`. Make that copy without them, and delete it yourself.
+
+If a file of a copy comes to be elsewhere later, as by a link in its place or a drive mounted in its folder, `off` still turns the copy off. `remove` with the lease then deletes nothing, says that the copy stays and why, ends the lease and exits with code `3`. `remove` without a lease is a person's own word, and deletes such a machine as ever.
+
+The lease ends for good with the first thing that isn't known to say nothing of the copy's being kept:
+
+- any change of its settings without the lease, such as turning Throwaway off, which turning it on again doesn't undo, or giving it another name,
+- any change of them by something else than this Guesthouse: an earlier version, an editor, or a backup that is put back,
+- a copy, an export or a snapshot of it, a refresh of its clean state, an install, a larger disk or another backend,
+- adding one of its programs to the desktop's menu, or changing what is kept beside its settings, such as its app windows or its plugins.
+
+Starting, stopping, pausing and using it leaves the lease, also where a start moves the disk to another controller, and so does what the program sets with it. So does a `duplicate` of the copy that has a `--lease` itself, as that is a program's own copy again. No copy and no export has the original's lease.
+
+The lease and what `--delete-when-stopped` asks for are one file in the copy's folder, `lease`, which names the settings file it was written for. Without it, or with settings that aren't those, nothing deletes the copy but its user. The folder leaves the library in one step and is looked at once more there before anything in it goes. If it changed at the last moment, it gets its place back whole.
+
+After that, and once the machine is gone, `set`, `off` and `remove` with the lease do nothing and exit with code `3`. The program can forget the copy then. Any other failure exits with `1` as ever, one that leaves open whether the lease has ended too: the copy may still have it, so try again.
+
+A program that has to find its copy even if it is ended while the copy is made can choose the lease itself, note it first, and pass it in place of `new`. It takes 32 to 64 digits of `0-9` and `a-f`. Use a new random one for each copy. The lease is no secret that protects anything: whoever can run `guesthouse-vm` can remove the machine without it.
+
 `export` writes a machine that is off to one file, for Guesthouse on another PC, and follows the task like `start`. `import` makes a machine of such a file, called what it was called there unless `--name` says otherwise, and says what it changed on the way. [Copies](copies.md) says what goes in the file and how an import checks it.
+
+## Switching between QEMU and the native backend on Linux
+
+`guesthouse-vm backend NAME` shows the saved backend and the disk format. A guided Ubuntu machine stays on the backend chosen when it was made. QEMU, the default, installs for BIOS. The native backend installs for UEFI. To use the other backend, make a new Ubuntu machine.
+
+Shut down the guest before switching. In the app, use **Advanced → Backend**. For a machine with raw disks, the following commands use the same main and extra disks throughout.
+
+```sh
+guesthouse-vm backend work qemu
+guesthouse-vm start work
+guesthouse-vm stop work
+guesthouse-vm backend work native
+```
+
+Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. If `GUESTHOUSE_VMM_BACKEND` disagrees with the saved backend, a start is refused until you unset it. A switch still goes through and says so.
+
+A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
+
+To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This works without the experimental qcow2 helper. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
+
+For Windows on virtio, first run `guesthouse-vm set NAME virtio-disk off`, start Windows once on its current backend and shut it down. The next switch uses NVMe. If a Windows snapshot boots from virtio, restore it on the backend that created it. A machine on the native backend does not go back to a snapshot whose Windows has no driver yet for a network card there. Switch it to QEMU first. Guesthouse treats older raw snapshots as native and older qcow2 snapshots as QEMU.
+
+If BitLocker is on in the guest, have its recovery key at hand before you switch. Guesthouse reminds you, but can't see how BitLocker is set up. The TPM and the firmware settings stay the machine's. `manage-bde -protectors -get C:` in the guest shows what BitLocker is bound to. Bound to Secure Boot, which shows as PCR 7 and 11, it has started on the other backend without asking. Bound to PCR 0, 2, 4 and 11, it can ask for the key at the first start after a switch, in either direction, and after going back to kept disks or to a snapshot from the other backend. On the native backend, a recovery screen nobody answers can turn the machine off after about a minute. To avoid the question, suspend BitLocker in the guest with the first of these as an administrator, shut it down and switch. Turn it on again with the second once Windows is up on the other backend:
+
+```powershell
+manage-bde -protectors -disable C: -RebootCount 1
+manage-bde -protectors -enable C:
+```
+
+Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Extra disks are separate. On ext4, each copy needs about as much space as the main disk currently uses. The app and `take-snapshot` show the estimate before copying. A direct switch keeps existing snapshots. When `--keep-old` leaves two raw disk sets, subsequent snapshots belong to the active one. Save any you need in an export and remove them before going back to the other set.
+
+### Reusing qcow2 disks on the native backend
+
+On x86-64 Linux, you can opt in to an experimental storage helper for existing qcow2 disks. Back up important data first. Shut down the machine and use the following commands. For the desktop app, set the same variable when starting Guesthouse.
+
+```sh
+GUESTHOUSE_VMM_QCOW2=1 guesthouse-vm backend work native
+GUESTHOUSE_VMM_QCOW2=1 guesthouse-vm start work
+guesthouse-vm stop work
+guesthouse-vm backend work qemu
+```
+
+The option is off by default. Each native start with these disks needs the option, working isolation, `qemu-storage-daemon`, `bwrap` and an `env` that supports `--block-signal`, `--ignore-signal` and `--default-signal`. Guesthouse looks in `/usr/bin`, `/bin` and `/run/current-system/sw/bin`, then in absolute system directories on `PATH`. It checks that root owns the programs and their directories and that other users cannot replace them. A package can supply the tools from `/nix/store`, which Guesthouse mounts read-only in the storage sandbox when the daemon or its jail launcher runs from there.
+
+Guesthouse checks the actual disks in a read-only sandbox before switching. If the check fails, keep using QEMU or choose a separate raw copy. You can switch back to QEMU with the option off or the storage helper uninstalled.
+
+One isolated daemon opens each disk. Its single client is the native VMM. Backing files must be listed in the machine's settings and stay read-only. External qcow2 data files are unsupported. The switch preserves internal snapshots. Restore a snapshot on the backend that created it, especially for Windows on virtio. Allow the VM and its storage helpers to stop before using the images elsewhere. If Guesthouse reports that a save failed, check the disk before starting the machine again.
+
+With [Throwaway](copies.md) on, the helper opens the main disk read-only. The native VMM keeps changes in a temporary file on the same drive until the run ends. The main disk can be up to 16 TiB. Extra disks keep their changes.
 
 ## Settings
 
@@ -190,9 +347,9 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | Setting | Value | Machines |
 |---|---|---|
 | `cores` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
-| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows VMs | all |
+| `ram` | whole GiB within what this PC allows (at most 255 GiB on the native backend), or `auto` for installed Windows VMs | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
-| `sound` | on or off | Windows |
+| `sound` | on or off (PipeWire audio; on native plain/OwnLinux machines this toggles the audio helper) | Windows, macOS, Android, native plain |
 | `microphone` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
 | `dlss` | on or off: whether Guesthouse's NVAPI wrapper, which DLSS needs, is in System32 in place of NVIDIA's. Off for a game whose anti-cheat refuses the unsigned wrapper | Windows on an NVIDIA card |
@@ -201,8 +358,9 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `screen` | 1920x1080, 2560x1440 or 3840x2160 | Windows or a powered-off [macOS machine](macos.md#screen-size-and-refresh-rate) with a compatible part |
 | `refresh` | 30 to 360 Hz on Windows, [presets by screen size on macOS](macos.md#screen-size-and-refresh-rate) | Windows or a powered-off macOS machine with a compatible part |
 | `network` | nat, none or bridged | not Ubuntu |
-| `passt` | on or off, with NAT | not Ubuntu |
-| `virtio-net` | on or off: on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. It's faster and costs the host less, and the guest needs the driver, which every Linux has. Only while it's off | plain |
+| `passt` | on or off, with NAT on QEMU (the native backend uses its own network helper instead of passt and refuses turning passt on) | not Ubuntu (QEMU) |
+| `virtio-net` | on or off on plain machines: on QEMU, on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. On the native backend a plain machine uses virtio, or Hyper-V NetVSP when `netvsp` is on, with no e1000e. Without `guesthouse-bus-helper` it uses Guesthouse-Net on plain NAT if `start-unjailed` is on, has no card if `network` is none and it has no port forwards, sound or shared folder, and otherwise the start can be refused. On Windows, takes `retry` to clear a failed virtio-net trial so the next QEMU start tries again. Only while it's off | plain, Windows (`retry`) |
+| `netvsp` | on or off: on x86-64, uses the Hyper-V network card and Hyper-V settings on the native backend. Windows includes the driver (both for GPU-PV machines without NetKVM and for plain Windows VMs without GPU-PV); other guests need a Hyper-V NetVSP driver (such as Linux `hv_netvsc`). Requires `guesthouse-bus-helper`. Not for Ubuntu, macOS, Android, or Linux GPU machines. Older versions of Guesthouse can't open the machine while this is on, so turn it off before going back to one. Only while it's off | Windows, plain |
 | `bridge` | the bridge's name | not Ubuntu |
 | `only-through` | an interface's name such as wg0, or off, with NAT | not Ubuntu |
 | `dns` | an IPv4 address, or auto | not Ubuntu |
@@ -216,9 +374,13 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `ssh` | on or off | Windows |
 | `vendor-id` | `retry`: a machine kept on Microsoft's vendor ID after starts without its GPU has its card maker's tried again at the next start. Some games will not start on Microsoft's. It counts from the next start. | Windows |
 | `system-drive` | a whole drive of this PC to start from in place of the disk image, by its name under `/dev/disk/by-id` or any path to it, or `none` for the image. Only while it's off. See [Starting from a drive of this PC](#starting-from-a-drive-of-this-pc) | Windows on an NVIDIA card |
+| `allow-mcp` | on or off: whether `ruxn-mcp` may see and control the machine's screen. Nothing below counts without it | all |
+| `allow-mcp-exec` | on or off: whether `ruxn-mcp` may run commands in the guest. See [Commands and files for ruxn-mcp](#commands-and-files-for-ruxn-mcp) | all |
+| `allow-mcp-admin` | on or off: whether those commands may ask for administrator rights, with `allow-mcp-exec` on | all |
+| `mcp-cp-max-mib` | the largest file `ruxn-mcp` may copy, from 1 to 512 MiB, or `default` for 64 | all |
 | `backing-files` | the files a disk built by hand on another file is built on, nearest first, with a colon between them, or `none`. See [A disk built on another file](#a-disk-built-on-another-file) | all |
 
-These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
+These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks`, `vendor-id` and the ones for `ruxn-mcp`, which count from its next request. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
 
 `auto-snapshot` can be changed at any time, and it counts from the next start. A machine that was never told is off, and `show` says which. A throwaway takes none, whatever it says, and `show` says so.
 
@@ -335,11 +497,11 @@ shut down fully and turn the switch off.
 
 ## A snapshot before every start
 
-`set NAME start-snapshots N` has a Windows or plain machine take a snapshot as every `start` begins and keep the last N of them, from 1 to 30; `off` stops it. The app has it as Snapshot Before Every Start in the machine's Snapshots settings. Each is named `Automatic: before a start`, or for the change it is before where the setting above has one due, and the oldest is deleted as a new one comes. Snapshots you took are never touched, and turning it off leaves the ones it took.
+`set NAME start-snapshots N` takes a snapshot before every start and keeps the last N, from 1 to 30. It works for Windows and plain machines and for Ubuntu installed on the native backend. Use `off` to stop it. The app has it as Snapshot Before Every Start in the machine's Snapshots settings. Each is named `Automatic: before a start`, or for the change it is before where the setting above has one due, and the oldest is deleted as a new one comes. Snapshots you took are never touched, and turning it off leaves the ones it took.
 
-The rest is as above. If a start fails, the newest one is offered and `go-back NAME` goes back to it. The next start takes none over it, as the disk may hold part of what the failed start did. A start right after going back takes none. One that can't be taken is said as a note and the start goes on. A snapshot holds what the guest has changed since it was taken, so the disk file is larger for each one kept. A throwaway, a machine that starts from a drive, and an Ubuntu machine take none.
+The rest is as above. If a start fails, the newest one is offered and `go-back NAME` goes back to it. The next start takes none over it, as the disk may hold part of what the failed start did. A start right after going back takes none. One that can't be taken is said as a note and the start goes on. A snapshot holds what the guest has changed since it was taken, so the disk file is larger for each one kept. On a raw disk each one is a copy of the disk in a file of its own, which takes as much room again on a drive that can't share the blocks. Only the main disk, the firmware settings and the TPM go back: Android's data, a Mac's OpenCore disk and extra disks stay as they are, which `go-back` says. A throwaway, a machine that starts from a drive, and Ubuntu on QEMU take none before starting. A plain machine's start counts as done once its VM runs, as nothing in its guest says more.
 
-`snapshots NAME` gives each snapshot's tag in brackets. `take-snapshot NAME SNAPSHOT` takes one by that name, as Take Snapshot does in the app. `go-back NAME SNAPSHOT` goes back to the snapshot of that name, or of that tag when two share a name, and `delete-snapshot NAME SNAPSHOT` deletes it. Both say what is lost and do it only with `--yes`. All three refuse where the app's Snapshots page does: while the machine is running, a throwaway's run included, or busy with a task, and before its install has finished. On a throwaway, which is off, they change its clean state, as [Copies](copies.md) says. Linux machines (Ubuntu) and plain machines take none: an Ubuntu machine has no firmware file for a snapshot to keep, and a plain machine has no change that the app makes to its guest.
+`snapshots NAME` gives each snapshot's tag in brackets. `take-snapshot NAME SNAPSHOT` takes one by that name, as Take Snapshot does in the app. `go-back NAME SNAPSHOT` goes back to the snapshot of that name, or of that tag when two share a name, and `delete-snapshot NAME SNAPSHOT` deletes it. Both say what is lost and do it only with `--yes`. All three refuse where the app's Snapshots page does: while the machine is running, a throwaway's run included, or busy with a task, and before its install has finished. On a throwaway, which is off, they change its clean state, as [Copies](copies.md) says. For Ubuntu on the native backend, the snapshot includes the raw disk and its UEFI settings.
 
 A change made to a running Windows with no start after it, such as installing the display driver from the settings, takes no snapshot, as there is no moment to take one. Starting a machine with your own QEMU command from `command` takes none either.
 
@@ -351,7 +513,7 @@ I couldn't run `setup` on a real card, because the PC I tried this on has none. 
 
 ## What it doesn't do yet
 
-I've run a plain machine this way on a PC with no desktop session, from `new` to `remove`. I haven't tried a GPU machine with no window, or an install of Windows or Ubuntu with `install`.
+Headless tests covered a plain machine from `new` to `remove` and a guided Ubuntu Server install on the native backend without a GPU. GPU operation without a window and headless Windows installation remain unverified here.
 
 A plain VM that you install by hand has no screen here either, and a disc that waits for a key, as Windows' does, gets no key. QEMU's own monitor socket in the machine's run folder can send one, but Guesthouse doesn't wrap that yet.
 
@@ -369,6 +531,87 @@ A machine made before this version keeps what its Windows has until you choose. 
 
 Remote Desktop signs into the same session the machine's screen shows, so in the app the window shows Windows' lock screen while you're connected, and after you leave, until you sign in there again.
 
+## Running commands and copying files
+
+`exec` runs one command directly inside a running guest without a shell, streaming raw stdout and stderr (or emitting a single JSON object with `--json`) and passing the guest's exit status back to the caller, as [Exit codes](#exit-codes) says. `cp` copies one regular file to or from a running guest (`NAME:PATH` on one side and a local path on the other). Pass `-r`, `-R` or `--recursive` to copy a directory tree in either direction over `agent.sock` v2 as an uncompressed PAX `tar` stream once the guest advertises the `cp_dir` feature; only regular files and directories are copied (source files with multiple hard links are serialized as independent regular files), while symbolic links, archive link records, special files, absolute or escaping paths, Windows-unsafe names and overwrites of existing targets are refused, entry counts and total bytes are bounded while streaming, and unfinished staging folders are removed on abort. Older guests or non-`agent.sock` transports fail cleanly before anything is transferred.
+
+`--env K=V` sets an environment variable for the guest command, which places `V` in `guesthouse-vm`'s command line where other local users can read it from the process list. For secrets, set the variable in your own environment and pass `--env K` instead: `guesthouse-vm` reads `K` from its own environment and fails with an error if it is not set there.
+
+Without `--stdin`, the guest command gets immediate EOF on standard input and `guesthouse-vm` does not read its own standard input. With `--stdin`, `guesthouse-vm` streams raw binary standard input to the command over `agent.sock` v2 alongside `stdout` and `stderr`, using bounded buffers and backpressure, and marks end-of-file with an empty `DATA` frame. It works in both live and `--json` modes, finishes cleanly when a guest command exits early without reading all input, and requires a listening `agent.sock` with up-to-date Guesthouse Tools (older guests, older brokers, a dead `agent.sock`, and non-`agent.sock` v1 transports fail with `start_failed` before reading standard input or starting the command).
+
+When the machine is running and its run folder contains a listening `<run_dir>/agent.sock` — verified not to be a symbolic link, confirmed to be a Unix socket, and owned by the current user — both `exec` and `cp` connect over `agent.sock` using the v2 broker protocol for any machine kind (Windows, Linux, or plain). Otherwise — including when a dead `agent.sock` is left behind after the broker was killed, with no live broker waiting on it — they fall back to the verified loopback TCP agent forward on port 8765 (`frames1` upgrade) for Windows guests, or hardened SSH stdio (`guesthouse-exec-agent`) for Linux guests, without deleting the socket file.
+
+When the guest's agent ends, what ran through `agent.sock`, or may have been started, ends with `connection_lost`. Until the next agent is there, as after an update of Guesthouse Tools or a restart of the guest, `exec` and `cp` wait for it for up to 40 seconds, and a command no longer than its `--timeout`. They end with `agent_unreachable` if it doesn't come, which says that nothing was started, so asking again is safe. A command's time counts from when you ask, with the way to the guest and that wait in it, and the guest has what is left of it. If it is up before the command was sent, `exec` ends with `timeout` and the message says that nothing was started. Ctrl+C ends the wait at once. A machine whose agent hasn't been there since its start isn't waited for, unless you say so. The wait is for the machine as it runs when you ask: if it is turned off meanwhile, `exec` and `cp` end with `vm_not_running`, also if it has been started again or another machine has its name by then.
+
+### Waiting for a machine that starts
+
+With `--wait`, `exec` and `cp` wait until the machine's agent answers, for 2 minutes at most, or for as long as the duration after it says (`--wait 5m`). It is for a machine that is starting, or on its way back:
+
+```sh
+guesthouse-vm start NAME --no-wait
+guesthouse-vm exec NAME --wait --desktop -- konsole
+```
+
+- The wait doesn't count as the command's time: `--timeout` begins once the command is on its way. A try that is under way when the wait is over still goes on for a moment, as it may be the one that comes through.
+- With `--desktop` it goes on until the desktop session is there too. On Windows it always does, as each command runs in that session.
+- `--wait` starts no machine. One that is off, or is turned off once it ran, ends with `vm_not_running` at once, and a plain machine without the Linux GPU, which has no agent, with `agent_unreachable`.
+- Only what is sure not to have started is asked again: no agent, no session, or no VM yet, or an agent that is `busy` with as many commands and copies as it takes at once, as when many waited for it. When the time is over, you get the last of these.
+- A restart of the guest is waited out, also while it signs its user out and shuts down. What had already got to the guest's agent by then and was at work, or about to start, ends with `connection_lost` and isn't asked again. That is also what you may get for a command that was only on its way there, if the agent can't say any more that it didn't start it: when the guest crashes or is reset, when many commands were cancelled right before, or in a guest with older Guesthouse Tools.
+- Ctrl+C ends the wait.
+
+A word right after `--wait` that reads as a duration is one, so for a machine or a file with such a name put `--wait` last.
+
+### Programs of the desktop
+
+A command in a Linux guest has the user's rights, but none of what a program of the desktop finds in its environment, so it can't open a window. With `--desktop` it has that: `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, the language, and what else the session's own systemd has about the look, the toolkits and the graphics driver. Other variables of the session, which may hold tokens, stay out. What you set with `--env` counts before all of it.
+
+- The session is the one that logind calls active, on Wayland or X11, of the user that commands run as. Another user's is never taken. A login screen is no session, and a locked session is one. Without a session nothing is started, and the error is `no_desktop_session`.
+- Someone who is signed in to two desktops at once, as on the screen and over the network, has one systemd for both, and it has the display of the one that started last. If that isn't the session the command would run in, and that session's display can't be told otherwise, nothing is started either, and the message says so.
+- The command isn't a part of the session's own scope. It ends with its `--timeout` or your Ctrl+C, and all it started with it, windows too. What another program starts for it, as when it asks the desktop to open something, isn't its own and goes on.
+- `--desktop` and `--admin` don't go together.
+- On Windows every command runs in the desktop session, so there it changes nothing.
+- The guest needs up-to-date Guesthouse Tools. An older one is never asked to run the command without the desktop: the error is `start_failed`, and the message says what to update.
+
+On macOS, `exec` and `cp` use only the owner-only (`0600`) `<run_dir>/agent-v2.sock` served by `guesthouse-bus-helper agent-broker` from `guesthouse-vmm`'s `--virtio-serial-session-port com.ruxn.guesthouse.agent.v2=<run_dir>/agent-v2g.sock`, with no TCP or SSH fallback (exiting `125` when unavailable). Because it travels over virtio-serial rather than guest networking, it keeps working when the machine runs with `network none` / `off`.
+
+## Commands and files for ruxn-mcp
+
+`ruxn-mcp` can run commands in a guest, and copy files or directory trees between the guest and folders of this PC that you name. Both are off for every machine until you turn them on, and both need `allow-mcp`:
+
+```
+guesthouse-vm set NAME allow-mcp on
+guesthouse-vm set NAME allow-mcp-exec on
+guesthouse-vm mcp-folder NAME add project ~/project read
+```
+
+`mcp-folder` keeps the folders. Each has a name of up to 64 letters, digits, `_` and `-`, which is all that `ruxn-mcp` is told: `list --json` gives names, modes and whether hidden names are allowed, and only `mcp-folder` and `show` give paths. `read` lets files in the folder be copied into the guest, `write` lets files of the guest be copied into the folder, and `read-write` is both. The folder has to be there, and can't be a symbolic link, your home folder, a hidden folder in it, or one that holds a machine's files or is inside of Guesthouse's own. Copying needs no `allow-mcp-exec`, and a folder is of no use to a command.
+
+Any part of `host_path` that starts with `.` (such as `.env` or `.git/config`) is refused with `permission_denied` unless `--hidden` was given when the folder was added. Hidden files often hold secrets or tool configuration, and writing into `.git/` can make your next `git` command run a program on this PC. Even without `--hidden`, giving `write` or `read-write` access on a git checkout is a risk because tracked files, build scripts or tool configuration in the checkout can affect commands you run on this PC; prefer `read` on a checkout or a separate output folder for `write`. `mcp-folder list`, `list --json` and `show` report when `--hidden` is set.
+
+`mcp-agent NAME` is what `ruxn-mcp` starts. It reads one line of JSON of at most 256 KiB, does the one thing it asks for, and answers with one line:
+
+```
+{"op": "exec", "command": "ls", "args": ["-l"], "cwd": "/tmp", "env": {"A": "1"}, "admin": false, "desktop": false, "stdin_base64": "aGkK", "timeout_ms": 600000, "wait_ms": 60000}
+{"op": "cp_in", "folder": "project", "host_path": "src/main.c", "guest_path": "/tmp/main.c", "timeout_ms": 120000}
+{"op": "cp_in", "folder": "project", "host_path": ".", "guest_path": "/tmp/project", "recursive": true}
+{"op": "cp_out", "folder": "project", "host_path": "out.log", "guest_path": "/tmp/out.log"}
+{"op": "cp_out", "folder": "project", "host_path": "artifacts", "guest_path": "/tmp/artifacts", "recursive": true}
+```
+
+- `cp_in` copies from this PC into the guest and `cp_out` the other way. `host_path` starts at the folder. A folder that isn't there isn't made, and for single-file copies (`recursive` omitted or `false`) a file that is there is replaced once the new one is whole.
+- Pass `"recursive": true` on `cp_in` or `cp_out` to copy a directory tree over `agent.sock` v2 once the guest advertises `cp_dir`. Only regular files and directories are transferred; symlinks, special files, absolute or escaping paths, and hidden entries (unless `--hidden` was set on the folder) are refused across the entire tree (`permission_denied`). Total payload bytes are bounded by `mcp-cp-max-mib` and total entries are capped at 10,000 (`size_limit_exceeded`). On recursive `cp_in`, `host_path: "."` copies the allowlisted folder root itself (requiring a concrete `guest_path` not ending with `/` or `\`). Recursive `cp_out` refuses `"."` and refuses to overwrite or merge into any existing `host_path` (`invalid_argument`), staging into a temporary sibling folder until verified EOF and cleaning up on abort. Older guests or non-`agent.sock` transports return `{"ok": true, "result": {"bytes": 0, "error": "start_failed", "files": 0, "message": "..."}}` before transferring anything.
+- `stdin_base64`, for `exec`, is optional standard RFC 4648 base64 (padded, no whitespace) holding at most 128 KiB (`131072` decoded bytes) to stream to the command's standard input (`""` sends explicit empty stdin and EOF; omitted or `null` keeps the default immediate EOF without requiring guest stdin support). Invalid base64 is refused with `invalid_argument` and decoded input above 128 KiB with `size_limit_exceeded`, without echoing input contents. An older guest, older broker, or non-`agent.sock` transport without `exec_stdin` answers with `{"ok": true, "result": {"error": "start_failed", ...}}` before starting the command (while missing `unprivileged` support still fails first with `permission_denied`).
+- A command without `admin` never has administrator rights. If the guest's user has nothing less, as in a Windows with UAC off or signed in as the built-in Administrator, it is refused with `permission_denied` before it starts. The guest has to promise that, which needs `agent.sock` or a Linux guest over SSH and up-to-date Guesthouse Tools. If the guest or the broker beside its VM is from an older Guesthouse, nothing is sent to it, and the message says what to update or restart. Your own `guesthouse-vm exec` without `--admin` runs with the rights that the guest's user has.
+- What the machine allows counts when the request comes and again each time that it is sent to the guest, as it may wait for the guest's agent in between. A permission or a folder that you take back meanwhile ends it with `permission_denied`, and nothing is sent.
+- `timeout_ms` is at most 600000. Without it a command has 600 seconds and a copy 120. It counts from when the request comes, and the answer is there at most 8 seconds after it is up. With `wait_ms` it counts from when the agent is there.
+- `desktop` is `--desktop`, and not to be had together with `admin`. `wait_ms`, for commands and copies, is `--wait`, at most 600000, and without it there is no such wait. An `mcp-agent` from before them refuses a request that has one, as any field that it doesn't know, with `invalid_argument` and before it does anything.
+- `{"ok": true, "result": {...}}` says it was allowed and tried. The result is what `--json` prints for `exec` and `cp`, without a `message` when there is none, and with at most 32 KiB each of `stdout` and `stderr`. Its `error` is `null` if it went well, and with an error there is no `exit_code`.
+- `{"ok": false, "code": "...", "message": "..."}` says it was not. The code is `permission_denied`, `invalid_argument`, `not_found`, `size_limit_exceeded`, `cancelled` or `error`.
+- It ends with 0 in both cases, and with 2 only when the words it was started with are wrong.
+- Keep its input open until the answer comes. Once the input ends, or it gets SIGTERM or SIGINT, it cancels what still runs.
+
+A machine's copy made with `duplicate` keeps `allow-mcp`, so that a throwaway made through `ruxn-mcp` can be used by it, and has none of the rest. An export carries none of these settings, and an import takes none.
+
 ## Starting it by hand
 
 `guesthouse-vm command NAME` prints what would start a machine: the daemon with its environment, then QEMU's words, as a script. It starts nothing. It is for running the machine from your own script or from libvirt, and [standalone](standalone.md) says how.
@@ -376,3 +619,100 @@ Remote Desktop signs into the same session the machine's screen shows, so in the
 ## Logging in over ssh
 
 A VM's sockets are in `$XDG_RUNTIME_DIR/guesthouse`. If that variable isn't set, Guesthouse uses `/run/user/<your user id>` when the system has made that folder for you, and only then your state folder. So a login over ssh finds the same machines as the desktop does, as long as the folder is there. With `sudo loginctl enable-linger $USER` systemd keeps your user's folder when nobody is logged in.
+
+## JSON output and exit codes
+
+Most `guesthouse-vm` commands accept `--json` for scripts and automation.
+
+### Output rules
+
+- **Stdout is JSON only:** When `--json` is passed, `stdout` receives a single line of compact UTF-8 JSON with deterministically sorted object keys (except `windows --json`, which passes through the guest helper's raw JSON line and preserves the helper's original key order, and `exec` and `cp`, whose keys come in the order of the table below), bypassing terminal control-character escaping so string values round-trip verbatim.
+- **Progress and diagnostics go to stderr:** Task steps, reading notices, driver extraction progress, recipe previews, cost estimates, and warnings are routed to `stderr` (sanitized for terminals) and never mixed into `stdout`.
+- **Confirmation refusals:** Destructive or review-gated commands invoked without `--yes` (or without `--yes --sha256 HASH` for `plugins enable`) exit with code `1` and print a structured JSON object on `stdout` with `"error": "confirmation_required"`, `"message"`, and command-specific review fields (such as `"sha256"` and `"permissions"` for `plugins enable`, or `"snapshot"` / `"files"` / `"recipe"`).
+- **Runtime failures:** Except for `exec`, `cp` and `mcp-folder` below, runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
+- **Leases:** `set`, `off` and `remove` with `--lease` exit with code `3` when the machine doesn't have that lease or is gone, and print `{"error":"lease_ended","machines":"...","message":"..."}`. `machines` is the folder they looked in. If its drive isn't there, the copy isn't either: only a folder that is the one from before says that the copy is gone. Nothing was deleted then, or the copy is gone already. `message` says which files are the reason if the copy stays because of them, and is worth showing to a person. See [Copies a program makes for itself](#copies-a-program-makes-for-itself).
+- **`exec` and `cp`:** They always answer with their own result object, whose `error` says why there is no result (such as `vm_not_running` or `timeout`), and exit with the codes below. An unknown machine is `start_failed`.
+- **`mcp-folder`:** A runtime failure exits with code `1`, writes the reason to `stderr` only and leaves `stdout` empty. Control characters in a folder's path are shown as codes, as in its text output.
+- **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, `exec` and `cp` answer with `start_failed` and code `125`, `mcp-agent` answers with code `error`, and every other command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
+- **Usage errors:** Unknown commands, unknown options (including passing `--json` to an exception command), or missing positional arguments fail during argument parsing with exit code `2`, usage text on `stderr`, and empty `stdout`.
+- **`list --json` housekeeping:** Like plain `list`, `list --json` still performs its existing abandoned-duplicate sweep, finished-throwaway cleanup, and pause reconciliation before printing the machine array; no new side effects are added. A machine whose settings can't be read is not in the array: the reason is on `stderr`, as is what the cleanup deleted, and the exit code is still `0`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Command succeeded. For `exec`, `0` to `122` are the guest command's own |
+| `1` | Runtime failure or confirmation required (`--yes` / `--yes --sha256` needed) |
+| `2` | Usage error (bad command, unknown option, or wrong argument count) |
+| `3` | `set`, `off`, `remove` with `--lease`: the machine doesn't have that lease, or is gone |
+| `123` | `exec`: the guest command ended with a code that isn't passed on |
+| `124` | `exec`, `cp`: the time was up |
+| `125` | `exec`, `cp`: this PC or the guest's agent couldn't do it |
+| `130` | `exec`, `cp`: cancelled |
+
+### Exceptions (commands without `--json`)
+
+These commands intentionally do not accept `--json` (passing `--json` returns exit code `2`):
+
+- `help` / `-h` / `--help`: human usage text
+- `command`: runnable standalone shell script
+- `pci setup`: shell commands for host VFIO/udev setup
+- `log` and `plugins logs`: raw log tails
+- `mcp-agent`, `mcp-screen` and `mcp-pair`: already structured internal stdio JSON protocols. The last two stay for many requests, and are for the machine as it runs when they start. Once it is turned off, `mcp-screen` answers each request with the code `vm_not_running` and `mcp-pair` ends, also if the machine has been started again or another one has its slot or its name by then. A restart of the guest from inside is no such end. Turning `allow-mcp` off counts from the next request, and from the next step of an input under way.
+
+### JSON payloads by command
+
+| Command | Top-level shape / fields |
+|---|---|
+| `list --json` | Array of `{id, name, os, running, paused, allow_mcp, allow_mcp_exec, allow_mcp_admin, mcp_cp_max_mib, mcp_folders, remote_view}` (`remote_view` is `null` or `{port, address, fingerprint}`, and `mcp_folders` is `[{name, mode, hidden}]`, with no paths) |
+| `status NAME --json` | `{id, name, kind, state, step, busy, action, slot, error, display_problem, identity_note, jail_note, card_note, guest_gpu, network_cut, restore_point}` |
+| `show NAME --json` | `{id, name, kind, folder, cores, entire_cpu, ram_gib, automatic_ram, ram_label, backend, made_for_native, old_disk, profile, start_unjailed, allow_mcp, allow_mcp_exec, allow_mcp_admin, mcp_cp_max_mib, mcp_cp_max_mib_is_default, mcp_folders: [{name, mode, path, hidden}], on_close, pause_on_sleep, idle_action, idle_minutes, throwaway, lease, system_drive, iso, extra_disks, pci, backing_files, recipe, installing, token_refused_note, ...}` plus kind-specific fields (`vram_gib`, `screen`, `refresh_hz`, `sound`, `microphone`, `window_speed`, `auto_snapshot`, `virtio_disk`, `virtio_disk_leaving`, `dlss`, `stream_clocks`, `display_driver`, `vendor_id`, `remote_desktop`, `ssh`, `app_windows`, `remote_view`, `lean`, `lean_detail`, `defender`, `start_snapshots`, `virtio_net`, `network`, `passt`, `only_through`, `dns`, `bridge`, `share`, `share_read_only`, `share_address`, `forwards`, `ram_*`) |
+| `start NAME [--no-wait] --json` | `{id, name, state, slot, already_running, waited, warning, note}` |
+| `stop NAME --json` / `off NAME --json` | `{id, name, state, forced, already_off, note}` |
+| `pause NAME --json` | `{id, name, state, already_paused, note}` |
+| `continue NAME --json` | `{id, name, state, already_running, note}` |
+| `snapshots NAME --json` | `{id, name, snapshots: [{tag, name, taken, automatic}], unsupported_reason}` |
+| `take-snapshot NAME SNAPSHOT --json` | `{id, name, snapshot, tag}` |
+| `go-back NAME [SNAPSHOT] [--yes] --json` | `{id, name, snapshot}` (without `--yes`: `confirmation_required` with `id`, `name`, `snapshot`) |
+| `delete-snapshot NAME SNAPSHOT [--yes] --json` | `{id, name, deleted, snapshot}` (without `--yes`: `confirmation_required` with `id`, `name`, `snapshot`) |
+| `refresh-clean NAME --json` | `{id, name, refreshed}` |
+| `idle NAME [--minutes N] --json` | `{id, name, verdict, busy, cannot_tell, signals: {input, remote_sessions, power_requests, network, vcpu}, limits: {input_quiet_seconds, vcpu_cores, network_bytes_per_second}}` |
+| `windows NAME --json` | Guest helper layout JSON (`{t, seq, screen, cells}`; preserves the helper's original key order rather than sorting keys) |
+| `app NAME PROGRAM [--start-menu] --json` | `{id, name, program, start_menu, started}` |
+| `apps NAME --json` | `{id, name, apps: [{id, name, target, minor}]}` |
+| `launcher NAME list --json` | `{id, name, entries: [{app_id, name, program, target, start_menu, file}]}` |
+| `launcher NAME add PROGRAM --json` | `{id, name, entry_name, program, start_menu, has_icon, file, note}` |
+| `launcher NAME remove PROGRAM --json` | `{id, name, removed, app_id, removed_name, program, file}` |
+| `share --json` | `{cards: [{name, maker, pci, per_process, note, whole: {load_percent, video_percent, memory_used_bytes, memory_total_bytes}, machines: [{name, gpu_time, video, card_bytes}]}]}` |
+| `host-ram [desktop\|server] --json` | `{mode, total_bytes, total_gib, keeps_bytes, keeps_gib, limit_gib}` |
+| `exec NAME ... --json -- CMD` | `{exit_code, error, message, duration_ms, stdout, stderr, truncated, killed_children}` (`exit_code` is `null` with an `error`) |
+| `cp [-r] SRC DST --json` | `{error, message, files, bytes, skipped}` |
+| `mcp-folder NAME list --json` | Array of `{name, mode, path, hidden}` |
+| `mcp-folder NAME add\|remove ... --json` | `{name, mode, path, hidden}` |
+| `new NAME ... --json` | `{id, name, kind, macos, android, folder, disk, disk_folder, cores, ram_gib, backend, made_for_native, installing, remote_desktop, ssh, lean, scan_exclusions, recipe, notes}` (custom recipe without `--yes`: `confirmation_required` with `recipe`) |
+| `install NAME [--no-wait] --json` | `{id, name, installed, manual_completion_required, waited, macos, warning, note, ...}` (`state` with `--no-wait`; `backend`, `old_disk` when waited; macOS emits `installed: false` and `manual_completion_required: true` because Apple's installer must be finished in its window) |
+| `remove NAME [--yes] --json` | `{id, name, removed, deleted_files, left_behind}` (without `--yes`: `confirmation_required` with `id`, `name`, `deletes_files`, `disk`) |
+| `recipes --json` | `{recipes: [{key, name, description, guest, source, file, lean, scan_exclusions}], problems}` |
+| `recipe NAME [--no-wait] --json` | `{id, name, recipe, waited, ran}` |
+| `lean NAME [--no-wait] --json` | `{id, name, waited, ran}` |
+| `scan-all NAME [--no-wait] --json` | `{id, name, waited, ran}` |
+| `duplicate NAME ... --json` | `{source_id, source_name, copy_id, copy_name, throwaway, delete_when_stopped, lease, waited}` (`lease` is `null` without one, `copy_id` is resolved from the created copy when waiting; `--no-wait` emits `provisional_copy_id` instead of `copy_id` because the background task replans when it runs) |
+| `export NAME FILE [--no-wait] --json` | `{id, name, file, waited}` |
+| `import FILE [--name NAME] --json` | `{id, name, backend, file, notes}` |
+| `set NAME SETTING VALUE --json` | `{id, name, setting, value, note, ...}` (extra fields where relevant: `cores`/`ram_gib`/`detail` for `profile`, `port` for `remote-view`, `already_maker` for `vendor-id`, `drive`/`token`/`token_file` for `system-drive`, `old_disks` for `backend`) |
+| `old-disk NAME --json` | `{id, name, backend, disks}` |
+| `old-disk NAME go-back [--yes] --json` | `{id, name, backend, kept_disks, note}` (without `--yes`: `confirmation_required` with `id`, `name`, `backend`, `disks`, `current_disk`, `left_behind`) |
+| `old-disk NAME forget [--yes] --json` | `{id, name, forgotten, files: [{path, gib}], note}` (without `--yes`: `confirmation_required` with `id`, `name`, `files`) |
+| `forward NAME add\|remove PROTO HOST GUEST --json` | `{id, name, action, protocol, host, guest}` |
+| `disk NAME list --json` | `{id, name, disks: [{path, size_gib, missing}]}` |
+| `disk NAME add\|attach\|grow\|remove ... --json` | `{id, name, action, path, ...}` (`size_gib` for `add`/`grow`, `deleted` for `remove`) |
+| `pci list [NAME] --json` | `{devices: [{bdf, vendor, device, class, class_label, name, driver, iommu_group, vfio_cdev, peers, blocks, ready, status, missing, usb_devices}]}` (plus `id`, `name` when scoped to a machine; a configured device not found on the host uses the reduced shape `{bdf, missing: true, status: "missing"}`) |
+| `pci add NAME BDF --json` | `{id, name, action, bdf, device_name, ready, setup_commands}` |
+| `pci remove NAME BDF --json` | `{id, name, action, bdf}` |
+| `plugins list [MACHINE] --json` | `{plugins: [...], problems: [...]}` (same shape as before, with optional `machine` block) |
+| `plugins install ZIP_OR_FOLDER --json` | `{id, name, version, folder, replaced, capabilities}` |
+| `plugins enable MACHINE ID [--yes --sha256 HASH] --json` | `{machine_id, machine_name, plugin, enabled}` (when review is needed: `confirmation_required` with `machine_id`, `machine_name`, `plugin`, `plugin_name`, `reason`, `permissions`, `sha256`, `changed_since_sha256`) |
+| `plugins disable MACHINE ID --json` | `{machine_id, machine_name, plugin, enabled}` |
+| `plugins set MACHINE ID KEY VALUE --json` | `{machine_id, machine_name, plugin, key, value, scope}` |
+| `plugins remove ID [--yes] --json` | `{plugin, plugin_name, removed}` (without `--yes`: `confirmation_required` with `plugin`, `plugin_name`) |
+| `setup [--driver PATH] [--card PCI] --json` | `{ready, checks: [{title, state, text, fix, part}], driver, card, note}` (includes `"checks"` on host-check failure or when NVIDIA's driver is missing and `--driver` was omitted; later failures such as a bad `--driver` installer or unknown `--card` emit only `{"error":"failed","message":"..."}`) |

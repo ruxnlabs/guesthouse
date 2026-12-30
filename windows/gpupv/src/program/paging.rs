@@ -29,7 +29,9 @@ const SLOW: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 })
 /// whatever the status says, and that it's 0 if there is nothing to wait for. Other values count only if it says that
 /// they do.
 pub(super) fn done_at(command: Command, status: Status, value: u64) -> Option<u64> {
-    (status == PENDING || (command == Command::MapGpuAddresses && value != 0)).then_some(value)
+    (status == PENDING
+        || (matches!(command, Command::MapGpuAddresses | Command::ReserveGpuAddresses) && value != 0))
+        .then_some(value)
 }
 
 /// What a paging queue's guest was told so far.

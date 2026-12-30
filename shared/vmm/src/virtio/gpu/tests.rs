@@ -436,6 +436,32 @@ fn gpu_shutdown_interrupts_in_flight_worker_read() {
 }
 
 #[test]
+fn gpu_shutdown_during_in_flight_reset_skips_reset_rpc_and_sends_shutdown() {
+    let gpu = Gpu::new();
+    gpu.activate();
+    gpu.request(0);
+    thread::scope(|s| {
+        // Start a guest reset while the worker holds the in-flight command open;
+        // reset blocks inside stop() waiting for the dispatcher thread.
+        let reset = s.spawn(|| gpu.pci.bar_write(4, 0x14, 1, 0));
+        let start = Instant::now();
+        while !gpu.backend.dispatch.stopping.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::yield_now();
+        }
+        // Shutdown interrupts the blocked worker read. Once stop() returns,
+        // reset() must see closing == true and bail out instead of sending
+        // VIRGL_OP_RESET and disconnecting before shutdown() sends VIRGL_OP_SHUTDOWN.
+        gpu.backend.shutdown();
+        reset.join().unwrap();
+    });
+    assert!(
+        gpu.peer.recv().unwrap().expect(VIRGL_OP_SHUTDOWN).unwrap().is_empty(),
+        "worker should receive VIRGL_OP_SHUTDOWN rather than VIRGL_OP_RESET"
+    );
+}
+
+#[test]
 fn gpu_oversize_reply_does_not_touch_guest_and_requests_reset() {
     let gpu = Gpu::new();
     gpu.activate();

@@ -418,7 +418,17 @@ fn unblock_sigusr1_on_current_thread() {
 // Pause/resume barrier, exit-reason latch, and live telemetry coordinator
 // ---------------------------------------------------------------------------
 
+/// A host pause or resume and a warm reset must each have the devices to themselves.
+/// A vCPU requesting a reset only sets the latch. It must still be free to park.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Idle,
+    AfterReset { stop: bool },
+    Active,
+}
+
 struct KvmPauseState {
+    control: Control,
     paused: bool,
     peer_quiesced: bool,
     quiesce_caller: Option<u32>,
@@ -427,6 +437,8 @@ struct KvmPauseState {
     exited: Vec<bool>,
     /// Latched reset. Holds every vCPU, independently of `paused`, until it is carried out.
     reset: Option<ResetCause>,
+    /// A guest reset holds the CPUs immediately, but the disk still needs stop and continue.
+    reset_waiting_for: Option<Arc<crate::storage::write_errors::Space>>,
     /// vCPUs that have yet to reload their power-on state for the current reset.
     reload: Vec<bool>,
     reload_error: Option<VmmError>,

@@ -153,6 +153,7 @@ pub fn choose(context: &Context, machine: &Machine, service: Service, on: bool) 
     {
         return Err(Failure::new(problem));
     }
+    crate::lease::end_for_choice(context, machine)?;
     let mut access = read_access(context, machine);
     access.set(service, on);
     write_access(context, machine, &access)

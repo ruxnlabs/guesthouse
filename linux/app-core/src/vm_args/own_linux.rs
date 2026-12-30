@@ -148,16 +148,20 @@ mod tests {
     }
 
     #[test]
-    fn with_no_gpu_it_is_the_plain_line_and_the_reason() {
+    fn with_no_gpu_it_is_the_plain_line_the_reason_and_the_agents_port() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let plain = plan(&context, Boot::Plain { iso: "/iso/Fedora.iso".into() }).qemu_arguments();
         let off = plan(&context, own(UbuntuBoot::NoGpu { reason_file: "/r/gpu-off-reason".into() }));
         let arguments = off.qemu_arguments();
-        assert_eq!(
-            &arguments[plain.len()..],
-            ["-device", RELATIVE_MOUSE, "-fw_cfg", "name=opt/nvfwd/gpu-off-reason,file=/r/gpu-off-reason"]
-        );
+        let mut added = words(&[
+            "-device",
+            RELATIVE_MOUSE,
+            "-fw_cfg",
+            "name=opt/nvfwd/gpu-off-reason,file=/r/gpu-off-reason",
+        ]);
+        added.extend(off.linux_agent_port_arguments());
+        assert_eq!(&arguments[plain.len()..], added);
         assert_eq!(
             off.qemu_command()[0],
             context.paths.qemu.display().to_string(),

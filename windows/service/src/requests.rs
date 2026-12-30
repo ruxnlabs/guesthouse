@@ -112,6 +112,18 @@ pub trait Work: Send + Sync + 'static {
     fn disk_size_gb(&self, disk: &Path) -> Option<u64>;
     /// Snapshots' disks.
     fn disks(&self) -> &dyn Disks;
+    /// Moves a stopped Hyper-V machine to Guesthouse's own VMM and returns the rollback snapshot ID.
+    fn move_to_native(&self, _settings: &BootSettings, _is_ready: bool, _now: u64) -> Result<u64, String> {
+        Err("Moving a machine to Guesthouse's own VMM isn't supported here.".into())
+    }
+    /// Moves a stopped machine back to Hyper-V by reverting to its pre-move snapshot.
+    fn move_back_to_hyper_v(&self, disk: &Path) -> Result<(), String> {
+        guesthouse_host_windows::moving_over::go_back(disk, self.disks())
+    }
+    /// Removes the pre-move rollback snapshot and Hyper-V state so the machine stays on the native VMM.
+    fn keep_on_native(&self, disk: &Path) -> Result<(), String> {
+        guesthouse_host_windows::moving_over::keep(disk, self.disks())
+    }
     /// The host's files for a bug report, each by name with its text or why it couldn't be read: the
     /// service's own log, the installer's, and facts about this PC.
     fn report_parts(&self) -> Vec<(String, Result<String, String>)>;
@@ -414,6 +426,9 @@ impl<W: Work> Service<W> {
             Request::SetAllowMcp { name, on } => self.set_allow_mcp(&name, on),
             Request::McpScreen { name } => self.mcp_screen(&name),
             Request::CapturePreview { name } => self.capture_preview(&name),
+            Request::MoveToNative { name, ready } => self.move_to_native(&name, ready),
+            Request::MoveBackToHyperV { name } => self.move_back_to_hyper_v(&name),
+            Request::KeepOnNative { name } => self.keep_on_native(&name),
         };
         let _ = connection.send(&answer);
     }
@@ -962,6 +977,7 @@ mod forwards;
 mod guest_address;
 mod hyper_v;
 pub(crate) mod mcp;
+mod move_vmm;
 mod moving;
 mod own_vmm;
 mod owners;

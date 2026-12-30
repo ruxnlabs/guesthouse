@@ -104,6 +104,9 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::SetAllowMcp { name, .. }
         | Request::McpScreen { name }
         | Request::CapturePreview { name }
+        | Request::MoveToNative { name, .. }
+        | Request::MoveBackToHyperV { name }
+        | Request::KeepOnNative { name }
         | Request::ConfirmDrive { name, .. }
         | Request::DriveSetupPlan { name, .. }
         | Request::DriveSetup { name, .. } => Some(name),

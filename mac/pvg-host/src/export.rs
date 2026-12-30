@@ -39,11 +39,12 @@ mod publisher;
 pub use counts::Counts;
 use counts::{note_copied, note_zero_copy};
 use fence::{ActiveDirect, DirectFenceQueue, MIN_DIRECT_SURFACES};
-use plan::{Outcome, Plan};
+use plan::{Outcome, Plan, ReplyAction, idle_export_enabled, needs_new_slots, reply_action};
 pub use publisher::Publisher;
 use publisher::{DirectCheck, pvg_export_defer, pvg_export_fill_slot, pvg_export_readers};
 
 use crate::display::{Glyph, Showing, ShownSurface};
+use crate::lens::LensHandle;
 use crate::own;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -176,6 +177,7 @@ struct Export {
     size: Option<(u32, u32, u32)>,
     /// The surface Kosmodrom's display shows.
     surface: Option<ShownSurface>,
+    surface_seq: u64,
     surface_format: u32,
     /// The guest's newest word of such a surface that has no answer yet.
     untold: Option<(u64, ShowTold)>,
@@ -186,6 +188,7 @@ struct Export {
     early: Option<(early::Picture, Option<std::time::Instant>)>,
     /// Keep track of the first announcement across driver takeover and warm restarts.
     early_seen: bool,
+    lens: LensHandle,
 }
 
 impl Drop for Export {
@@ -206,8 +209,20 @@ impl Drop for Export {
 
 impl Export {
     fn poll_fences(&mut self) {
-        let pub_ref = &self.publisher;
-        let out = self.fences.poll(Instant::now(), |g, slot| pub_ref.slot_in_use_gen(g, slot));
+        let (pub_ref, lens) = (&self.publisher, &self.lens);
+        let out = self.fences.poll(
+            Instant::now(),
+            |g, slot| pub_ref.slot_in_use_gen(g, slot),
+            |f| {
+                lens.record_queue_stall(
+                    Some(0),
+                    Some(f.seq),
+                    "reader_fence_timeout",
+                    f.slot,
+                    Some(f.timeout_ms),
+                );
+            },
+        );
         if out.answered_ok > 0 {
             self.counts.shown.fetch_add(out.answered_ok, Ordering::Relaxed);
         }
@@ -281,6 +296,7 @@ impl Export {
         if event.is_some() != self.gpu_sync && self.in_flight.load(Ordering::Acquire) != 0 {
             return Outcome::NoSlot;
         }
+        let show_seq = self.surface_seq;
         // Try zero-copy direct publish first when the shown surface is already backed by a
         // compatible, uncontended helper-owned IOSurface, at least two distinct scanout surfaces
         // are registered (so single-buffered guests never tear), and no reader is stalled.
@@ -316,6 +332,7 @@ impl Export {
                 if event.is_none() && self.wait.is_none() {
                     self.publisher.publish_slot(index, generation);
                     note_zero_copy(&self.counts, &self.copied, index, surface);
+                    self.lens.present_now(show_seq, index, surface, true, None);
                     self.fences.on_committed(Some(next_active), self.untold.take(), true, Instant::now());
                     self.poll_fences();
                     return Outcome::Published;
@@ -328,6 +345,7 @@ impl Export {
                     in_flight.fetch_add(1, Ordering::AcqRel);
                     let copied = Arc::clone(&self.copied);
                     let wait_gated = self.wait.is_some();
+                    let wait_value = self.wait.as_ref().map(|(_, val)| *val);
                     let fence_seq = wait_gated.then(|| self.untold.as_ref().map(|(seq, _)| *seq)).flatten();
                     let wait = self.wait.as_ref().map(|(ev, val)| (ev, *val));
                     let drawn = if let Some((event, signal_value)) = event {
@@ -344,13 +362,22 @@ impl Export {
                         let done_flight = Arc::clone(&self.in_flight);
                         let done_wake = self.wake.clone();
                         let done_seq = Arc::clone(&seq_cell);
-                        let done = Box::new(move |completed: bool, _gpu_ns: u64| {
+                        let done_lens = self.lens.clone();
+                        let done = Box::new(move |completed: bool, gpu_ns: u64, err: i32| {
                             let seq = done_seq.load(Ordering::Acquire);
                             done_publisher.complete_gpu(index, generation, host_time, seq, completed);
                             if !completed {
                                 done_counts.failed.fetch_add(1, Ordering::Relaxed);
+                                done_lens.record_metal_failure(wait_value, Some(index), err);
                             } else {
                                 note_zero_copy(&done_counts, &copied, index, surface);
+                                done_lens.present_now(
+                                    show_seq,
+                                    index,
+                                    surface,
+                                    true,
+                                    (gpu_ns > 0).then_some(gpu_ns),
+                                );
                             }
                             if let Some(show_seq) = fence_seq {
                                 let _ = done_wake.send(Shown::GpuDone { seq: show_seq, completed });
@@ -364,13 +391,22 @@ impl Export {
                         let publisher = Arc::clone(&self.publisher);
                         let counts = Arc::clone(&self.counts);
                         let wake = self.wake.clone();
-                        let done = Box::new(move |completed: bool, _gpu_ns: u64| {
+                        let lens = self.lens.clone();
+                        let done = Box::new(move |completed: bool, gpu_ns: u64, err: i32| {
                             if completed {
                                 publisher.publish_slot(index, generation);
                                 note_zero_copy(&counts, &copied, index, surface);
+                                lens.present_now(
+                                    show_seq,
+                                    index,
+                                    surface,
+                                    true,
+                                    (gpu_ns > 0).then_some(gpu_ns),
+                                );
                             } else {
                                 publisher.cancel_slot(index, generation);
                                 counts.failed.fetch_add(1, Ordering::Relaxed);
+                                lens.record_metal_failure(wait_value, Some(index), err);
                             }
                             if let Some(show_seq) = fence_seq {
                                 let _ = wake.send(Shown::GpuDone { seq: show_seq, completed });
@@ -391,6 +427,9 @@ impl Export {
                         );
                         self.poll_fences();
                         return Outcome::Published;
+                    }
+                    if drawn == Showing::Failed {
+                        self.lens.record_fault(None, false, "metal_command_buffer_failed", None);
                     }
                     self.in_flight.fetch_sub(1, Ordering::Release);
                 }
@@ -416,6 +455,7 @@ impl Export {
         }
         let copied = Arc::clone(&self.copied);
         let wait_gated = self.wait.is_some();
+        let wait_value = self.wait.as_ref().map(|(_, val)| *val);
         let use_fence = self.fences.needs_fence();
         let fence_seq =
             (use_fence && wait_gated).then(|| self.untold.as_ref().map(|(seq, _)| *seq)).flatten();
@@ -443,13 +483,16 @@ impl Export {
             let done_wake = self.wake.clone();
             let done_seq = Arc::clone(&seq_cell);
             let done_told = Arc::clone(&deferred_told);
-            let done = Box::new(move |completed: bool, gpu_ns: u64| {
+            let done_lens = self.lens.clone();
+            let done = Box::new(move |completed: bool, gpu_ns: u64, err: i32| {
                 let seq = done_seq.load(Ordering::Acquire);
                 done_publisher.complete_gpu(index, generation, host_time, seq, completed);
                 if !completed {
                     done_counts.failed.fetch_add(1, Ordering::Relaxed);
+                    done_lens.record_metal_failure(wait_value, Some(index), err);
                 } else if let Some(surface) = surface {
                     note_copied(&done_counts, &copied, index, surface, format, gpu_ns);
+                    done_lens.present_now(show_seq, index, surface, false, (gpu_ns > 0).then_some(gpu_ns));
                 }
                 if let Some(show_seq) = fence_seq {
                     let _ = done_wake.send(Shown::GpuDone { seq: show_seq, completed });
@@ -472,15 +515,18 @@ impl Export {
             let counts = Arc::clone(&self.counts);
             let wake = self.wake.clone();
             let done_told = Arc::clone(&deferred_told);
-            let done = Box::new(move |completed: bool, gpu_ns: u64| {
+            let lens = self.lens.clone();
+            let done = Box::new(move |completed: bool, gpu_ns: u64, err: i32| {
                 if completed {
                     publisher.publish_slot(index, generation);
                     if let Some(surface) = surface {
                         note_copied(&counts, &copied, index, surface, format, gpu_ns);
+                        lens.present_now(show_seq, index, surface, false, (gpu_ns > 0).then_some(gpu_ns));
                     }
                 } else {
                     publisher.cancel_slot(index, generation);
                     counts.failed.fetch_add(1, Ordering::Relaxed);
+                    lens.record_metal_failure(wait_value, Some(index), err);
                 }
                 if let Some(show_seq) = fence_seq {
                     let _ = wake.send(Shown::GpuDone { seq: show_seq, completed });
@@ -507,6 +553,9 @@ impl Export {
                 self.poll_fences();
             }
             return Outcome::Published;
+        }
+        if drawn == Showing::Failed && surface.is_some() {
+            self.lens.record_fault(None, false, "metal_command_buffer_failed", None);
         }
         if self.untold.is_none() {
             self.untold = deferred_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
@@ -556,6 +605,7 @@ impl Export {
         self.iosurface = None;
         self.wait = None;
         self.surface = None;
+        self.surface_seq = 0;
         if let Some((to, _)) = self.snapshot.take() {
             let _ = to.send(None);
         }
@@ -572,6 +622,7 @@ impl Export {
         match event {
             Shown::Surface(show) => {
                 self.surface = Some(show.surface);
+                self.surface_seq = show.seq;
                 self.surface_format = show.format;
                 self.texture = show.texture;
                 self.iosurface = show.iosurface;
@@ -597,6 +648,7 @@ impl Export {
             self.publisher.resize(metal, usage, width, height, format)
         });
         eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
+        record_new_slots_failure(&self.lens, width, height, made, place.is_some());
         self.size = (made > 0).then_some((width, height, format));
         self.counts.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
         self.fences.on_resize();
@@ -613,6 +665,7 @@ impl Export {
                 self.display_takes_over(false);
             }
             self.surface = None;
+            self.surface_seq = 0;
             self.texture = None;
             self.iosurface = None;
             self.wait = None;
@@ -781,6 +834,7 @@ impl Export {
                     "pvg-host: export shutdown timed out with {} copy(s) still in flight",
                     self.in_flight.load(Ordering::Acquire)
                 );
+                self.lens.record_queue_stall(Some(0), None, "export_drain_timeout", None, Some(3000));
                 return;
             }
             // Once stopped, a late snapshot must not submit another delayed draw.
@@ -861,6 +915,7 @@ pub fn start(
     own: Option<own::Queue>,
     wake: Sender<Shown>,
     shown: Receiver<Shown>,
+    lens: LensHandle,
 ) -> (Arc<Counts>, std::thread::JoinHandle<()>) {
     let counts = Arc::new(Counts::default());
     let idle_export = idle_export_enabled(
@@ -901,50 +956,27 @@ pub fn start(
         kosm_cursor: None,
         size: None,
         surface: None,
+        surface_seq: 0,
         surface_format: FORMAT_BGRA,
         untold: None,
         copied: Arc::new(Mutex::new(None)),
         early: None,
         early_seen: false,
+        lens,
     };
     let thread = std::thread::spawn(move || export.run(&shown));
     (counts, thread)
 }
 
-/// Decides whether `GUESTHOUSE_KOSM_IDLE_EXPORT` enables unwatched export coalescing.
-/// `1` requires the frame sync broker to be disabled; `sync` enables it unconditionally.
-fn idle_export_enabled(idle_var: Option<&str>, no_broker_var: Option<&str>) -> bool {
-    match idle_var {
-        Some("1") => no_broker_var == Some("1"),
-        Some("sync") => true,
-        _ => false,
+fn record_new_slots_failure(lens: &LensHandle, width: u32, height: u32, made: u32, has_queue: bool) {
+    if width == 0 || height == 0 || made > 0 {
+        return;
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ReplyAction {
-    Refused,
-    HoldForSlot,
-    AnswerNow,
-}
-
-/// Decides how `try_now` answers `self.untold` for a given `hand_out()` outcome.
-/// A `NoSlot` on a wait-pipelined frame waits for a free slot so `told` stays ordered after GPU
-/// work, whereas `Deferred` (unwatched idle coalescing) answers immediately so guest flips never
-/// hang when no reader is attached.
-fn reply_action(outcome: &Outcome, has_wait: bool) -> ReplyAction {
-    match outcome {
-        Outcome::Refused => ReplyAction::Refused,
-        Outcome::NoSlot if has_wait => ReplyAction::HoldForSlot,
-        Outcome::Published | Outcome::Deferred | Outcome::NoSlot | Outcome::NotDrawn => {
-            ReplyAction::AnswerNow
-        }
+    if has_queue {
+        lens.record_slot_alloc_failed();
+    } else {
+        lens.record_fault(None, false, "export_metal_queue_unavailable", None);
     }
-}
-
-/// Returns whether slots need to be recreated for `(width, height, format)`.
-fn needs_new_slots(current: Option<(u32, u32, u32)>, width: u32, height: u32, format: u32) -> bool {
-    current != Some((width, height, format))
 }
 
 #[cfg(test)]

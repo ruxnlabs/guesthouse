@@ -10,18 +10,20 @@ use std::time::{Duration, Instant};
 
 use crate::os::{AsRawObject, EventPoller, OwnedObject, PollEvent, RawObject, WakePipe, take_event};
 
+use super::data::{DataBuffer, Transfer, read_direct};
 use super::gpadl::{GuestBuffer, Ready};
 use super::ring::Rings;
 use super::{
-    BufferRange, Bus, SynicBackend, VMBUS_MESSAGE_SINT, VmbusBridge, VmbusChannelHandle,
+    BufferRange, Bus, GpaRange, SynicBackend, VMBUS_MESSAGE_SINT, VmbusBridge, VmbusChannelHandle,
     VmbusChannelTransport, VmbusDevice, VmbusPacket, VmbusPacketKind, VmmError,
 };
 
-struct Channel {
+pub(super) struct Channel {
     relid: u32,
     open_id: u32,
     vp: AtomicU32,
     synic: Arc<dyn SynicBackend>,
+    bus: Weak<Mutex<Bus>>,
     rings: Mutex<Option<Rings>>,
     /// The guest hasn't heard of what is in its ring. Only used with the rings locked.
     owes_signal: AtomicBool,
@@ -78,6 +80,18 @@ impl VmbusChannelTransport for Channel {
         self.rings.lock().unwrap().is_some()
     }
 
+    fn guest_drained(&self) -> bool {
+        self.rings.lock().unwrap().as_ref().is_some_and(|r| r.to_guest.is_empty())
+    }
+
+    fn guest_pending_bytes(&self) -> usize {
+        self.rings.lock().unwrap().as_ref().map_or(0, |r| r.from_guest.used())
+    }
+
+    fn send_ring_capacity(&self) -> usize {
+        self.rings.lock().unwrap().as_ref().map_or(0, |r| r.to_guest.capacity())
+    }
+
     fn can_send(&self, len: usize) -> bool {
         self.rings.lock().unwrap().as_ref().is_some_and(|r| r.to_guest.can_send(len))
     }
@@ -115,6 +129,29 @@ impl VmbusChannelTransport for Channel {
         open.as_ref().and_then(|_| self.buffers.buffer(self.relid, handle))
     }
 
+    fn data_buffer(&self, handle: u32) -> Result<DataBuffer, VmmError> {
+        self.rings.lock().unwrap().as_ref().ok_or_else(closed)?.data.lookup(handle)
+    }
+
+    fn read_buffer(&self, buffer: &DataBuffer, offset: usize, dst: &mut [u8]) -> Result<(), VmmError> {
+        let guard = self.rings.lock().unwrap();
+        guard.as_ref().ok_or_else(closed)?.data.read(buffer, offset, dst)
+    }
+
+    fn read_direct(&self, ranges: &[GpaRange], dst: &mut [u8]) -> Result<(), VmmError> {
+        let guard = self.rings.lock().unwrap();
+        let ring = &guard.as_ref().ok_or_else(closed)?.from_guest;
+        read_direct(ring.memory(), ranges, dst)
+    }
+
+    fn send_transfer(&self, transfer: Transfer<'_>) -> Result<bool, VmmError> {
+        let guard = self.rings.lock().unwrap();
+        let rings = guard.as_ref().ok_or_else(closed)?;
+        let sent = rings.data.send(&rings.to_guest, transfer)?;
+        self.tell(sent == Some(true));
+        Ok(sent.is_some())
+    }
+
     fn try_recv_packet(&self) -> Result<Option<VmbusPacket>, VmmError> {
         let guard = self.rings.lock().unwrap();
         let ring = &guard.as_ref().ok_or_else(closed)?.from_guest;
@@ -132,6 +169,20 @@ impl VmbusChannelTransport for Channel {
     fn set_host_interrupt_mask(&self, masked: bool) {
         if let Some(rings) = self.rings.lock().unwrap().as_ref() {
             let _ = rings.from_guest.mask(masked);
+        }
+    }
+
+    fn close(&self) {
+        self.rings.lock().unwrap().take();
+        if let Some(bus) = self.bus.upgrade() {
+            bus.lock().unwrap().close_from_device(self.relid, self);
+        }
+    }
+
+    fn rescind(&self) {
+        self.rings.lock().unwrap().take();
+        if let Some(bus) = self.bus.upgrade() {
+            bus.lock().unwrap().rescind_from_device(self.relid, self, self.synic.as_ref());
         }
     }
 }
@@ -200,6 +251,7 @@ impl Binding {
         rings: Rings,
         device: Arc<dyn VmbusDevice>,
         synic: Arc<dyn SynicBackend>,
+        bus: Weak<Mutex<Bus>>,
         worker: Option<&Worker>,
     ) -> Result<Arc<Self>, VmmError> {
         let event = bind_event(synic.as_ref(), request.relid)?;
@@ -208,6 +260,7 @@ impl Binding {
             open_id: request.open_id,
             vp: AtomicU32::new(request.vp),
             synic,
+            bus,
             rings: Mutex::new(Some(rings)),
             owes_signal: AtomicBool::new(false),
             late: request.late,
@@ -271,6 +324,21 @@ impl Binding {
             }
             let _ = self.channel.synic.unregister_eventfd(self.channel.relid, fd);
         }
+    }
+
+    pub fn is_channel(&self, channel: *const Channel) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.channel), channel)
+    }
+
+    pub fn close_from_device(&self, worker: Option<&Worker>) {
+        self.channel.rings.lock().unwrap().take();
+        let _callback = self.callback.lock().unwrap();
+        self.unbind(worker);
+    }
+
+    pub fn guest_closing(&self) {
+        let _callback = self.callback.lock().unwrap();
+        self.device.on_guest_closing();
     }
 
     pub fn close(&self, worker: Option<&Worker>, reset: bool) {
@@ -351,10 +419,10 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(
+    pub fn start<'a>(
         bus: Weak<Mutex<Bus>>,
         synic: Arc<dyn SynicBackend>,
-        offers: &[Offer],
+        offers: impl Iterator<Item = &'a Offer>,
         late: Arc<Late>,
     ) -> io::Result<Self> {
         let dispatch = Arc::new(Dispatch {
@@ -367,7 +435,7 @@ impl Worker {
         for (_, fd) in synic.eom_resample_fds() {
             dispatch.poller.register(fd, EOM_TAG | fd as u64, true, false)?;
         }
-        for binding in offers.iter().filter_map(|offer| offer.open.as_ref()) {
+        for binding in offers.filter_map(|offer| offer.open.as_ref()) {
             dispatch.register(binding)?;
         }
         late.0.lock().unwrap().1 = Some(dispatch.clone());

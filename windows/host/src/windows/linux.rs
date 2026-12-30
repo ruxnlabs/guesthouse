@@ -370,7 +370,7 @@ fn refresh(
             copied.kept
         ));
     }
-    if !guest.is_file(lib.join(DXCORE)) {
+    if card.is_some() && !guest.is_file(lib.join(DXCORE)) {
         sink.problem(format!(
             "This host has no {DXCORE}, which comes with WSL, so nvidia-smi and CUDA won't run in the \
              guest. Installing WSL gives it."
@@ -486,6 +486,7 @@ mod link_tests {
             service: "card".into(),
             driver_folder: Some(driver),
             memory: None,
+            pci_bdf: None,
         };
         (base, root, host, card)
     }
@@ -559,6 +560,31 @@ mod link_tests {
         assert!(!old.exists(), "the old driver went");
         let new = root.join(r"wsl\drivers\card.inf_amd64_0123456789abcdef\card.dll");
         assert_eq!(fs::read_to_string(new).unwrap(), "driver");
+
+        drop(guest);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn missing_dxcore_is_only_reported_when_a_card_is_attached() {
+        let (base, root, _, card) = scratch("dxcore");
+        let guest = GuestVolume::open(&root).unwrap();
+        let has_dxcore_problem =
+            |kept: &Kept| {
+                kept.0.lock().unwrap().iter().any(
+                    |event| matches!(event, crate::events::Event::Problem(text) if text.contains(DXCORE)),
+                )
+            };
+
+        let without_card = Kept::default();
+        refresh(&guest, None, &[], &without_card).unwrap();
+        assert!(!has_dxcore_problem(&without_card));
+
+        if !library_folders().iter().any(|folder| folder.join(DXCORE).is_file()) {
+            let with_card = Kept::default();
+            refresh(&guest, Some(&card), &[], &with_card).unwrap();
+            assert!(has_dxcore_problem(&with_card));
+        }
 
         drop(guest);
         let _ = fs::remove_dir_all(base);

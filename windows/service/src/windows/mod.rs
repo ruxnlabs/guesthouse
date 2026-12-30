@@ -6,6 +6,7 @@ mod collect;
 mod console_certificate;
 mod curl;
 mod folder;
+mod frame_proxy;
 mod mcp_screen;
 mod pipe;
 mod scm;
@@ -207,6 +208,10 @@ impl Work for HostWork {
 
     fn disks(&self) -> &dyn guesthouse_host_windows::snapshots::Disks {
         &host_work::RealDisks
+    }
+
+    fn move_to_native(&self, settings: &BootSettings, is_ready: bool, now: u64) -> Result<u64, String> {
+        guesthouse_host_windows::windows::native_vmm::move_over::move_over(settings, is_ready, now)
     }
 
     fn report_parts(&self) -> Vec<(String, Result<String, String>)> {
@@ -487,7 +492,7 @@ mod tests {
         let refused = HostWork::default()
             .boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new())
             .unwrap_err();
-        assert!(refused.contains("Guesthouse's own VMM isn't ready"), "{refused}");
+        assert!(refused.contains("Guesthouse's own VMM"), "{refused}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

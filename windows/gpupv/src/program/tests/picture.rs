@@ -173,7 +173,7 @@ fn each_present_gets_its_token_back() {
         guest.standin.hold_work(true);
         for number in 1..=3 {
             guest.status(&match vendor {
-                Vendor::Amd => submit(context, &empty_work()),
+                Vendor::Amd | Vendor::Intel => submit(context, &empty_work()),
                 Vendor::Nvidia => super::work::submit_to_queue(queue, number, 0x1000, &[]),
             });
             let token =
@@ -322,5 +322,41 @@ fn the_stand_in_answers_what_a_windows_guest_asks() {
             _ => assert_eq!(first, engine, "{kind}"),
         }
     }
+    guest.finish();
+}
+
+#[test]
+fn a_swapchain_backbuffer_is_made_shareable_and_requests_model_data() {
+    const SWAP_CHAIN_BACK_BUFFER: u32 = 0x400;
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let device = guest.device();
+    let private = description(&mut guest, SHARED_PRIMARY);
+    let answer = guest.ask(&surface(device, NEW_RESOURCE | SWAP_CHAIN_BACK_BUFFER, 0, &private));
+    assert_eq!(status_at(&answer, 0), Status::SUCCESS);
+    let resource = u32_at(&answer, 4).unwrap();
+    // Stand-in only shares resources created with `SHARED | SHARED_BY_HANDLE`.
+    assert!(guest.program.session.driver.share(resource).is_ok());
+    guest.finish();
+}
+
+#[test]
+fn a_resourceless_swapchain_backbuffer_is_promoted_to_a_shareable_host_resource() {
+    use crate::picture::Gpu;
+    const SWAP_CHAIN_BACK_BUFFER: u32 = 0x400;
+    let mut guest = Guest::new(Vendor::Nvidia);
+    let device = guest.device();
+    let private = description(&mut guest, SHARED_PRIMARY);
+    let answer = guest.ask(&surface(device, SWAP_CHAIN_BACK_BUFFER, 0, &private));
+    assert_eq!(status_at(&answer, 0), Status::SUCCESS);
+    // Guest never sees the synthetic host resource handle.
+    assert_eq!(u32_at(&answer, 4).unwrap(), 0);
+    let alloc = entry(&answer, 0).handle;
+    let held = guest.program.session.hold(alloc).expect("allocation is held");
+    assert!(guest.program.session.share(&held).is_ok());
+    drop(held);
+    let destroy =
+        Message::new(Command::DestroyAllocation).u32(0, device).u32(4, 0).u32(8, 1).u32(12, 0).u32(16, alloc);
+    let destroyed = guest.ask(&destroy);
+    assert_eq!(status_at(&destroyed, 0), Status::SUCCESS);
     guest.finish();
 }

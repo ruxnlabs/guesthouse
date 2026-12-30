@@ -6,7 +6,7 @@ use super::display;
 use super::identity::set_up_identity;
 use super::native_after_install;
 use super::recipe;
-use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room};
+use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room, virtio_serial};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
 use crate::disk_image::disk_size_gib;
@@ -25,25 +25,29 @@ use crate::setup::guest_driver::guest_driver;
 use crate::start_checks::start_problems;
 use crate::vm_args::Boot;
 use crate::vm_host::{last_words, send_key};
+use crate::vmm_backend::{VmmBackend, runs_native};
 use crate::writable_copy::copy_writable;
 use crate::zones;
 use guesthouse_answers_core::linux_host::windows_guest::{self, PASSWORD_MARK, USER_MARK};
 use serde_json::json;
 use std::fs;
+use std::io::Read;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+#[path = "native_setup.rs"]
+mod native_setup;
+pub(crate) use native_setup::clear_interrupted_setup;
+
 /// With Guesthouse Tools' setup, which installs the agent, its service and the rest, and the program by
 /// itself ([`guest_tools::PROGRAM`]), which a guest whose setup failed runs as the agent from a task,
 /// so the install can still say why.
 pub(super) const INSTALL_FILES: [&str; 3] = ["autounattend.xml", "SetupComplete.cmd", "setup.ps1"];
 const SYSTEM_FILES_SCRIPT: &str = "nv-files.ps1";
-/// Each wait's length and how often it looks, the rule that a disk which stops growing means Setup is
-/// stuck, the steps said and every sentence, as the Linux host has them in every host's
-/// `guesthouse_install_steps_core`.
+/// The shared install steps set how long a disk can stay quiet and how often to look.
 use guesthouse_install_steps_core::linux_host::windows_guest::{
     self as steps, ALL_THERE, BOOT_PROMPT_SECONDS, CHECK_SCRIPT_SECONDS, FINISHED, FIRMWARE_WAIT,
     INSTALL_HOURS, INSTALL_STOP_SECONDS, QuietDisk, SETUP_POLL, SETUP_SCRIPT_SECONDS, SHORT_POLL,
@@ -54,6 +58,7 @@ use guesthouse_install_steps_core::linux_host::{NOT_IN_FOLDER, disc_missing};
 pub use guesthouse_serial_words_core::linux_host::{INSTALL_STEPS, install_step};
 /// The agent's file and the time zone both go through these.
 const ANSWER_DISC: &str = "answer.iso";
+const ANSWER_FILES: &str = "answer-disc.new";
 const ANSWER_LABEL: &str = "GPUPV_SETUP";
 const SETMODE_FILE: &str = "setmode.ps1";
 /// What only SYSTEM and administrators may change in the guest: setup runs it from the disc, and every
@@ -184,7 +189,7 @@ pub fn answer_disc_path(context: &Context, machine: &Machine) -> PathBuf {
 /// Everything Windows setup needs from here: the answer file, what it runs, and the driver's files.
 /// It holds the agent's token, so it's for this user only, and it goes once the install is done.
 pub fn make_answer_disc(context: &Context, machine: &Machine) -> Result<()> {
-    let files = machine.folder(context).join("answer-disc.new");
+    let files = machine.folder(context).join(ANSWER_FILES);
     let _ = fs::remove_dir_all(&files);
     fs::create_dir_all(&files)?;
     fs::set_permissions(&files, fs::Permissions::from_mode(0o700))?;
@@ -245,6 +250,14 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
     if access.is_on(Service::Ssh) {
         copy_writable(context.paths.openssh_installer(), files.join(INSTALLER_ON_DISC))?;
     }
+    // Setup puts it in, so the host's commands have their port from the first start on.
+    if let Some(folder) = virtio_serial::driver_folder(context) {
+        let on_disc = files.join(virtio_serial::ON_DISC);
+        fs::create_dir_all(&on_disc)?;
+        for name in virtio_serial::DRIVER_FILES {
+            copy_writable(folder.join(name), on_disc.join(name))?;
+        }
+    }
     let zone = zones::host_zone(zones::HOST_ZONE_LINK);
     let mut answers = if let Some(server) = &machine.windows_server {
         // The ISO may have changed since 'new'. Never fall back to the default Windows 11 image.
@@ -301,7 +314,11 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
 }
 
 fn serial_log(task: &Task) -> Vec<u8> {
-    fs::read(task.run_file(SERIAL_FILE)).unwrap_or_default()
+    let mut log = Vec::new();
+    if let Ok(file) = fs::File::open(task.run_file(SERIAL_FILE)) {
+        let _ = file.take(crate::capped_log::SERIAL_MOST_BYTES).read_to_end(&mut log);
+    }
+    log
 }
 
 /// A Windows disc only boots if a key is pressed in its first seconds, and starting the same way
@@ -318,8 +335,14 @@ fn pass_boot_prompt(task: &Task) {
     }
 }
 
-fn disk_written(machine: &Machine) -> u64 {
-    fs::metadata(&machine.disk).map_or(0, |found| found.blocks())
+fn setup_step(serial: &[u8], native: bool) -> &'static str {
+    if !native {
+        return install_step(serial);
+    }
+    // OVMF can start the disk by its device path before it calls it Windows Boot Manager.
+    // The first successful boot is the CD. Later boots happen inside the same VMM.
+    let from_disk = count(serial, BOOT_LINE).saturating_sub(1);
+    INSTALL_STEPS[from_disk.min(INSTALL_STEPS.len() - 1)]
 }
 
 /// Waits for the agent, and then for the user account, which Windows makes late.
@@ -327,19 +350,30 @@ pub fn wait_for_setup(task: &mut Task) -> Result<()> {
     let finish = account_script(task, "finish.ps1")?;
     let end = task.now() + Duration::from_secs(INSTALL_HOURS * 3600);
     let mut step = "";
-    let mut disk = QuietDisk::new(task.now());
+    let mut qcow2 = QuietDisk::new(task.now());
+    let mut raw = native_setup::DiskWatch::new(task.now());
+    let native = runs_native(&task.machine);
     while task.now() < end {
-        if task.pid().is_none() {
+        if task.pid().is_none() || (native && task.context.run_state(None).as_deref() == Some("shutdown")) {
             return Err(Failure(steps::stopped_during(&last_words(task.context))));
         }
-        let written = disk_written(&task.machine);
-        if disk.stuck(task.now(), written) {
+        let stuck = if native {
+            raw.stuck(task.now(), &task.machine)
+        } else {
+            let blocks = fs::metadata(&task.machine.disk).map_or(0, |file| file.blocks());
+            qcow2.stuck(task.now(), blocks).then(steps::stuck)
+        };
+        if let Some(why) = stuck {
             let file = task.run_file(STUCK_SCREEN);
             let command = Qmp::new("screendump", json!({"filename": file}));
-            task.context.ask_monitor(None, &command);
-            return Err(Failure(steps::stuck()));
+            // A failed capture leaves an earlier picture at this path, so check the reply.
+            let reply = task.context.ask_monitor(None, &command);
+            if native && reply.is_some_and(|answer| answer.get("return").is_some()) {
+                return Err(Failure(format!("{why} The last setup screen was saved in {}.", file.display())));
+            }
+            return Err(Failure(why));
         }
-        let current = install_step(&serial_log(task));
+        let current = setup_step(&serial_log(task), native);
         if current != step {
             step = current;
             task.step(step);
@@ -349,7 +383,11 @@ pub fn wait_for_setup(task: &mut Task) -> Result<()> {
         }
         task.sleep(SETUP_POLL);
     }
-    Err(Failure(steps::not_finished()))
+    Err(Failure(if native {
+        format!("Windows setup did not finish in {INSTALL_HOURS} hours.")
+    } else {
+        steps::not_finished()
+    }))
 }
 
 /// The version of NVIDIA's driver setup put in the guest's driver store, from the disc's own files, so
@@ -394,14 +432,71 @@ fn check_guest(task: &Task) -> Result<()> {
     Ok(())
 }
 
-/// Takes a new machine from its ISO to the first boot with its GPU. Each run starts again from
-/// nothing, as a half-finished Windows isn't worth keeping.
+/// Takes a new machine from its ISO to the first boot with its GPU.
 pub fn install(task: &mut Task) -> Result<()> {
+    let vm = &task.machine;
+    clear_interrupted_setup(task.context, vm)?;
+    let direct = vm.netvsp && vm.vmm_backend == VmmBackend::Native;
+    let mut attempt = native_setup::Attempt::default();
+    if direct && (!vm.installing || !vm.nvme || vm.virtio_disk || vm.virtio_net) {
+        let why = Failure::new(
+            "A direct Windows install needs a new machine with NVMe and the Hyper-V network card.",
+        );
+        return Err(attempt.failed(task, why));
+    }
+    let tight = match install_windows(task, &mut attempt) {
+        Ok(tight) => tight,
+        Err(why) => return Err(if direct { attempt.failed(task, why) } else { why }),
+    };
+    // Its other settings can have been changed while Windows was installed.
+    let installed = |machine: &mut Machine| {
+        (machine.installing, machine.windows_server) = (false, None);
+        machine.iso.clear();
+        Ok(())
+    };
+    if direct {
+        // Force Off can kill the task during shutdown, even before Windows replies.
+        // The next action must already be a start, or it would erase this Windows.
+        task.machine = attempt.finished(task.context, &task.machine, installed)?;
+    } else {
+        shut_down(task)?;
+        fs::remove_file(answer_disc_path(task.context, &task.machine))?;
+        task.machine.change(task.context, installed)?;
+    }
+    crate::throwaway::installed(task.context, &task.machine)?;
+    if direct {
+        shut_down(task)?;
+    }
+    if !task.context.second_instance() {
+        if tight.as_deref() == Some(task.error.as_str()) {
+            task.error.clear();
+        }
+        start_if_there_is_room(task, "Windows").map_err(|why| {
+            if direct {
+                Failure(format!(
+                    "Windows is installed on the native backend. Its first start failed. {}",
+                    why.0
+                ))
+            } else {
+                native_after_install::first_start_failed(task, why)
+            }
+        })?;
+    }
+    if !direct {
+        native_after_install::after_install(task);
+    }
+    // Last, and after all of it has succeeded: what a recipe's steps do can't undo the install.
+    recipe::after_install(task);
+    Ok(())
+}
+
+fn install_windows(task: &mut Task, attempt: &mut native_setup::Attempt) -> Result<Option<String>> {
     let context = task.context;
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
     }
     crate::native_limits::check_install(context, &task.machine)?;
+    super::slot_cleanup::clear_leftover_helpers(context);
     let mut found: Vec<String> = start_problems(context, &task.machine)?;
     found.retain(|problem| !problem.contains("is missing"));
     if !Path::new(&task.machine.iso).exists() {
@@ -410,26 +505,58 @@ pub fn install(task: &mut Task) -> Result<()> {
     if let Some(problem) = found.into_iter().next() {
         return Err(Failure(problem));
     }
-    task.step(steps::PREPARING);
-    recipe::reset(task);
-    // The answer file counts on it, and all that was here goes anyway.
-    task.machine.tpm = true;
-    task.machine.save(context)?;
-    let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
-    complete_host_driver(task)?;
-    make_answer_disc(context, &task.machine)?;
-    make_disk(context, &task.machine, size)?;
+    let tight = super::room::check_without_gpu(task)?;
+    if let Some(note) = &tight {
+        task.error = [task.error.as_str(), note.as_str()].join(" ").trim().to_owned();
+    }
+    let ran = (|| -> Result<()> {
+        task.step(steps::PREPARING);
+        recipe::reset(task);
+        // The answer file counts on it, and all that was here goes anyway.
+        task.machine.change(context, |machine| {
+            machine.tpm = true;
+            Ok(())
+        })?;
+        let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
+        complete_host_driver(task)?;
+        if task.machine.netvsp && task.machine.vmm_backend == VmmBackend::Native {
+            attempt.before_disc(task)?;
+        }
+        make_answer_disc(context, &task.machine)?;
+        make_disk(context, &task.machine, size)?;
+        attempt.disk_gib = Some(size);
+        forget_previous_windows(task);
+        task.step(steps::STARTING);
+        let answer = answer_disc_path(context, &task.machine);
+        let boot = Boot::Install { iso: task.machine.iso.clone(), answer };
+        let plan = plan_for(context, &task.machine, boot);
+        task.host.start(&plan, &task.machine)?;
+        attempt.started = true;
+        finish_setup(task)?;
+        Ok(())
+    })();
+    if let Err(Failure(why)) = ran {
+        let combined = match &tight {
+            Some(note) if !why.contains(note.as_str()) => format!("{why} {note}"),
+            _ => why,
+        };
+        return Err(Failure(combined));
+    }
+    Ok(tight)
+}
+
+fn forget_previous_windows(task: &Task) {
+    let context = task.context;
     // What's written down about the Windows that was on the disk would be believed of the new one,
     // which then gets no package for its vendor number and no display driver.
     crate::gpu_identity::forget_state(context, &task.machine);
     crate::display::forget_state(context, &task.machine);
     crate::auto_snapshot::record::forget(context, &task.machine);
     let _ = fs::remove_file(guest_driver_store::record_file(context, &task.machine));
-    task.step(steps::STARTING);
-    let answer = answer_disc_path(context, &task.machine);
-    let boot = Boot::Install { iso: task.machine.iso.clone(), answer: answer.clone() };
-    let plan = plan_for(context, &task.machine, boot);
-    task.host.start(&plan, &task.machine)?;
+    crate::agent_link::remove_mark(context, &task.machine);
+}
+
+fn finish_setup(task: &mut Task) -> Result<()> {
     pass_boot_prompt(task);
     wait_for_setup(task)?;
     task.step(steps::WAITING_FOR_DESKTOP);
@@ -444,8 +571,15 @@ pub fn install(task: &mut Task) -> Result<()> {
     super::scan_exclusions::after_install(task);
     // Here, so the first start is already on the card maker's vendor number and needs no second VM.
     set_up_identity(task);
+    Ok(())
+}
+
+fn shut_down(task: &Task) -> Result<()> {
     task.step(steps::SHUTTING_DOWN);
     task.ask_guest("Stop-Computer -Force", QUICK_SECONDS);
+    if runs_native(&task.machine) {
+        return native_setup::wait_for_shutdown(task);
+    }
     let end = task.now() + Duration::from_secs(INSTALL_STOP_SECONDS);
     while task.pid().is_some() && task.now() < end {
         task.sleep(KEY_POLL);
@@ -453,19 +587,6 @@ pub fn install(task: &mut Task) -> Result<()> {
     if task.pid().is_some() {
         return Err(Failure::new(steps::WOULD_NOT_SHUT_DOWN));
     }
-    fs::remove_file(&answer)?;
-    task.machine.installing = false;
-    task.machine.windows_server = None;
-    task.machine.iso.clear();
-    task.machine.save(context)?;
-    crate::throwaway::installed(task.context, &task.machine)?;
-    if !context.second_instance() {
-        start_if_there_is_room(task, "Windows")
-            .map_err(|why| native_after_install::first_start_failed(task, why))?;
-    }
-    native_after_install::after_install(task);
-    // Last, and after all of it has succeeded: what a recipe's steps do can't undo the install.
-    recipe::after_install(task);
     Ok(())
 }
 
@@ -486,6 +607,57 @@ fn server_setup_uses_an_index_without_a_client_key() {
     let client = windows_guest::fill(template, "UTC", "gpupv", "a&b", None);
     assert!(client.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
     assert!(client.contains("<ProductKey>") && !client.contains("<AdministratorPassword>"));
+}
+
+#[test]
+fn a_windows_install_keeps_the_tight_ram_note_when_memory_is_low() {
+    let scratch = crate::testing::Scratch::new();
+    let mut context = super::tests::plain_task_context(&scratch);
+    context.ram_limit = None;
+    context.install_room = Some(0);
+    // 4 GiB machine with 4 GiB free (< 4 + 1 GiB) -> PlainRoom::Tight.
+    context.meminfo =
+        scratch.write("meminfo", "MemTotal: 16777216 kB\nMemAvailable: 4194304 kB\nSwapFree: 0 kB\n");
+    fs::create_dir_all(crate::settings::driver_folder(&context)).unwrap();
+    let iso = scratch.write("win.iso", "disc").display().to_string();
+    let new = crate::library::NewMachine {
+        name: "TightWin".into(),
+        iso,
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        refresh_hz: None,
+        user: String::new(),
+        password: String::new(),
+        amd_gpu: None,
+        disk_place: String::new(),
+        gpu_maker: None,
+        access: crate::remote_access::Access::NEW,
+    };
+    let vm = crate::library::create(&context, &new).unwrap();
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm.clone());
+    // Stops after PREPARING when install files are absent; the tight RAM note must be kept both
+    // during the task and in the failure reported through run_task.
+    let err = install(&mut task).unwrap_err().0;
+    assert!(
+        task.error.contains("It has 4 GiB of RAM") && task.error.contains("free as it started"),
+        "{}",
+        task.error
+    );
+    assert!(err.contains("It has 4 GiB of RAM") && err.contains("free as it started"), "{err}");
+    let recorded = crate::tasks::read_task(&context, None);
+    assert_eq!(recorded.error, task.error);
+
+    let via_runner = super::run_task(&context, &host, "install", &vm.id, &[]).unwrap_err().0;
+    assert!(
+        via_runner.contains("It has 4 GiB of RAM") && via_runner.contains("free as it started"),
+        "{via_runner}"
+    );
+    let final_record = crate::tasks::read_task(&context, None);
+    assert_eq!(final_record.error, via_runner);
 }
 
 #[cfg(test)]

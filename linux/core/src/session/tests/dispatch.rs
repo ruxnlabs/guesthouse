@@ -86,6 +86,7 @@ fn priority_message(command: Command, resource: u32, handles: &[u32], priorities
     let mut request = message(command, HEADER_SIZE + 4);
     request.extend_from_slice(&resource.to_le_bytes());
     request.extend_from_slice(&(handles.len() as u32).to_le_bytes());
+    request.extend_from_slice(&0u32.to_le_bytes());
     for word in handles.iter().chain(priorities) {
         request.extend_from_slice(&word.to_le_bytes());
     }

@@ -59,7 +59,7 @@ pub struct KvmHypervCaps {
 /// also run in tests, with just these ioctls replaced.
 pub(super) trait SynicOps: Send + Sync {
     fn set_routing(&self, routing: &KvmIrqRouting) -> Result<(), VmmError>;
-    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), VmmError>;
+    fn raise_irq_line(&self, gsi: u32) -> Result<(), VmmError>;
     fn register_irqfd_resample(&self, irqfd: RawFd, resamplefd: RawFd, gsi: u32) -> Result<(), VmmError>;
     fn unregister_irqfd(&self, irqfd: RawFd, gsi: u32) -> Result<(), VmmError>;
     fn hyperv_eventfd(&self, req: &kvm_hyperv_eventfd) -> Result<(), VmmError>;
@@ -78,8 +78,8 @@ impl SynicOps for VmFd {
         self.set_gsi_routing(routing).map_err(kvm_err)
     }
 
-    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), VmmError> {
-        VmFd::set_irq_line(self, gsi, level).map_err(kvm_err)
+    fn raise_irq_line(&self, gsi: u32) -> Result<(), VmmError> {
+        self.set_irq_line(gsi, true).map_err(kvm_err)
     }
 
     fn register_irqfd_resample(&self, irqfd: RawFd, resamplefd: RawFd, gsi: u32) -> Result<(), VmmError> {
@@ -158,8 +158,8 @@ impl SynicOps for SynicRouterOps {
         self.router.install_sint_routes(sints)
     }
 
-    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), VmmError> {
-        <VmFd as SynicOps>::set_irq_line(&self.vm, gsi, level)
+    fn raise_irq_line(&self, gsi: u32) -> Result<(), VmmError> {
+        <VmFd as SynicOps>::raise_irq_line(&self.vm, gsi)
     }
 
     fn register_irqfd_resample(&self, irqfd: RawFd, resamplefd: RawFd, gsi: u32) -> Result<(), VmmError> {
@@ -390,10 +390,10 @@ impl KvmSynicBackend {
         });
     }
 
+    /// Every raise is an interrupt of its own. A SINT route has no level, so KVM ignores the lowering, and
+    /// that call would double what an event costs.
     fn raise_sint(&self, vp: u32, sint: u8) -> Result<(), VmmError> {
-        let gsi = sint_gsi(vp, sint);
-        self.ops.set_irq_line(gsi, true)?;
-        self.ops.set_irq_line(gsi, false)
+        self.ops.raise_irq_line(sint_gsi(vp, sint))
     }
 
     fn eventfd_request(&self, conn_id: u32, fd: RawFd, flags: u32) -> Result<kvm_hyperv_eventfd, VmmError> {

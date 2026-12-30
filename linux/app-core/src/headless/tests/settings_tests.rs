@@ -61,9 +61,14 @@ fn a_setting_a_kind_of_machine_does_not_have_is_refused() {
         refused(&context, "set work screen 1920x1080"),
         "screen is only for a Windows machine with GPU-PV or a macOS machine."
     );
+    assert_eq!(said(&context, "set desk network none").1, Ok(()));
+    assert_eq!(load(&context, "desk").unwrap().network_mode, Mode::None);
+    assert_eq!(said(&context, "set desk network nat").1, Ok(()));
+    assert_eq!(said(&context, "set desk network off").1, Ok(()));
+    assert_eq!(load(&context, "desk").unwrap().network_mode, Mode::None);
     assert_eq!(
-        refused(&context, "set desk network none"),
-        "An Ubuntu machine's network is fixed, with its SSH port forwarded."
+        refused(&context, "set desk network bridged"),
+        "An Ubuntu machine's network can be nat or none, not bridged."
     );
     assert_eq!(
         refused(&context, "forward desk add tcp 8080 80"),
@@ -86,7 +91,10 @@ fn the_network_the_bridge_and_the_shared_folder_are_set_by_the_pages_calls() {
     assert!(!machine.mac.is_empty(), "a bridged machine gets an address of its own");
     assert_eq!(said(&context, "set work bridge br1").1, Ok(()));
     assert_eq!(load(&context, "work").unwrap().bridge, "br1");
-    assert_eq!(refused(&context, "set work network wifi"), "The network is nat, none or bridged.");
+    assert_eq!(refused(&context, "set work network wifi"), "The network is nat, none (or off) or bridged.");
+    assert_eq!(said(&context, "set work network off").1, Ok(()));
+    assert_eq!(load(&context, "work").unwrap().network_mode, Mode::None);
+    assert_eq!(said(&context, "set work network bridged").1, Ok(()));
     assert_eq!(refused(&context, "set work passt on"), "passt is for the NAT network.");
     let folder = scratch.path("home/shared");
     fs::create_dir_all(&folder).unwrap();
@@ -446,37 +454,125 @@ fn vendor_id_retry_gets_a_machine_kept_on_microsofts_number_tried_again() {
     assert_eq!(read_state(&context, &machine), settled);
 }
 
+/// The command reads the machine, looks at a few things and then saves, and a switch of its backend or the
+/// app can come to its end between.
 #[test]
-fn a_change_made_here_stays_when_the_app_saves_one_of_its_own_from_an_older_copy() {
+fn a_setting_changes_nothing_else_the_file_has_got_since_the_command_read_it() {
+    use crate::disk_image::format::DiskFormat;
+    use crate::extra_disks::remove_virtual_disk;
+    use crate::machine::ExtraDisk;
+    use crate::network::{Forward, Protocol};
+    use crate::network_settings::add_forward;
+    use crate::vmm_backend::VmmBackend;
+
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    make(&context, "work", "Office PC", Kind::Plain);
-    // The app's copy, as it read the machine when it opened.
-    let known = load(&context, "work").unwrap();
-    assert_eq!(said(&context, "set work network none").1, Ok(()));
-    assert_eq!(said(&context, "set work cores 2").1, Ok(()));
-    // Then a switch in the app's viewer, on its copy.
-    let mut copy = known.clone();
-    copy.bar_stays = !known.bar_stays;
-    let saved = copy.save_changes(&context, &known).unwrap();
+    let extra = |path: &str| ExtraDisk { path: path.to_owned(), made: false };
+    let mut read = make(&context, "work", "Office PC", Kind::Plain);
+    read.extra_disks = vec![extra("/old.qcow2")];
+    read.save(&context).unwrap();
+    read.clone()
+        .change(&context, |machine| {
+            (machine.vmm_backend, machine.disk_format) = (VmmBackend::Native, Some(DiskFormat::Raw));
+            machine.disk = "/new.raw".into();
+            machine.extra_disks = vec![extra("/new-extra.raw")];
+            machine.name = "Renamed".into();
+            Ok(())
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    for (key, value) in [("start-snapshots", "2"), ("network", "none"), ("cores", "3")] {
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut out),
+        )
+        .unwrap();
+    }
+    for host in [2222, 2223] {
+        let item = Forward::new(Protocol::Tcp, host, 22);
+        read.clone().change(&context, |machine| add_forward(&context, machine, item)).unwrap();
+    }
+    let gone = remove_virtual_disk(&context, &mut read.clone(), "/old.qcow2", false).unwrap_err();
+    assert!(gone.0.contains("is not attached"), "{gone}");
+    Machine { nvme: true, ..read.clone() }.save_disk_place(&context).unwrap();
     let file = load(&context, "work").unwrap();
-    assert_eq!((file.network_mode, file.cores), (Mode::None, 2), "what was set here stays");
-    assert_eq!(file.bar_stays, !known.bar_stays, "and the app's switch is saved");
-    assert_eq!(saved, file, "the app's copy is the file now");
+    assert_eq!(
+        (file.vmm_backend, file.disk.as_str(), file.name.as_str()),
+        (VmmBackend::Native, "/new.raw", "Renamed")
+    );
+    assert_eq!(file.extra_disks, [extra("/new-extra.raw")]);
+    assert_eq!((file.start_snapshots, file.network_mode, file.cores), (2, Mode::None, 3));
+    assert_eq!(file.forwards.len(), 2, "both forwards");
+    assert!(file.nvme);
+}
+
+/// Another command or the app saves between this one's look at the machine and its own change.
+#[test]
+fn a_command_sets_all_it_says_whatever_the_machine_was_when_it_was_read() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.meminfo = scratch.write("meminfo", "MemTotal: 100000000 kB\nMemAvailable: 100000000 kB\n");
+    let read = Machine { ram_gib: 6, ..make(&context, "win", "Win", Kind::Windows) };
+    read.save(&context).unwrap();
+    let later = |machine: &mut Machine| {
+        (machine.ram_gib, machine.automatic_ram, machine.start_snapshots) = (8, true, 3);
+        Ok(())
+    };
+    crate::machine_save::change_saved(&context, &read.which(), later).unwrap();
+    let set = |key: &str, value: &str| {
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut Vec::new()),
+        )
+    };
+    // Each is what the command read, and not what the file has.
+    set("ram", "6").unwrap();
+    set("start-snapshots", "off").unwrap();
+    let file = load(&context, "win").unwrap();
+    assert_eq!((file.ram_gib, file.automatic_ram, file.start_snapshots), (6, false, 0));
 }
 
 #[test]
-fn the_apps_copy_catches_up_with_the_file_and_keeps_what_it_has_not_saved() {
+fn what_a_machine_must_be_for_a_setting_is_asked_of_the_file_and_not_of_the_copy() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    make(&context, "work", "Office PC", Kind::Plain);
-    let known = load(&context, "work").unwrap();
-    assert_eq!(said(&context, "set work network none").1, Ok(()));
-    let file = load(&context, "work").unwrap();
-    assert_eq!(known.caught_up(&known, &file).unwrap(), file);
-    let copy = Machine { cores: 3, ..known.clone() };
-    let caught_up = copy.caught_up(&known, &file).unwrap();
-    assert_eq!((caught_up.network_mode, caught_up.cores), (Mode::None, 3));
+    let read = make(&context, "win", "Win", Kind::Windows);
+    crate::machine_save::change_saved(&context, &read.which(), |machine| {
+        machine.installing = true;
+        Ok(())
+    })
+    .unwrap();
+    let refused = crate::throwaway::set_throwaway(&context, &mut read.clone(), true).unwrap_err();
+    assert!(refused.0.contains("not finished installing"), "{refused}");
+    let set = |key: &str, value: &str| {
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut Vec::new()),
+        )
+        .unwrap_err()
+        .0
+    };
+    assert_eq!(set("throwaway", "on"), refused.0);
+    crate::machine_save::change_saved(&context, &read.which(), |machine| {
+        machine.installing = false;
+        machine.kind = Kind::Plain;
+        Ok(())
+    })
+    .unwrap();
+    assert!(set("microphone", "on").contains("only for a Windows machine"));
+    assert!(!load(&context, "win").unwrap().throwaway);
 }
 
 /// A disk built on a file by hand is started once its settings name that file, and only that one.
@@ -685,7 +781,7 @@ fn microphone_is_opt_in_and_follows_sound_for_windows() {
 #[test]
 fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten_with_a_yes() {
     use crate::actions::Task;
-    use crate::backend_switch::{SWITCH_TASK, switch};
+    use crate::backend_switch::{COPY_TASK as SWITCH_TASK, switch_keeping as switch};
     use crate::vmm_backend::VmmBackend;
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -694,7 +790,7 @@ fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten
     fs::create_dir_all(&folder).unwrap();
     let vars = scratch.write("work.fd", "firmware").display().to_string();
     let disk = folder.join("disk.qcow2").display().to_string();
-    let machine = Machine { kind: Kind::Plain, ..Machine::new("work", "Office PC", &disk, &vars) };
+    let machine = Machine { kind: Kind::Plain, tpm: true, ..Machine::new("work", "Office PC", &disk, &vars) };
     machine.save(&context).unwrap();
     crate::library::make_disk(&context, &machine, 1).unwrap();
     assert!(said(&context, "show work").0.contains("\nbackend   qemu\n"));
@@ -706,6 +802,10 @@ fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten
     running(&context, &machine, 40);
     assert_eq!(refused(&context, "set work backend native"), "The VM must be off to change this.");
     fs::remove_dir_all(context.processes.join("40")).unwrap();
+    // Said before the work, which this task program doesn't do.
+    let warned = |words: &str| said(&context, words).0.starts_with(crate::backend_offer::BITLOCKER);
+    assert!(warned("set work backend native"));
+    assert_eq!(load(&context, "work").unwrap().vmm_backend, VmmBackend::Qemu);
     let host = crate::vm_host::stand_in::RecordingHost::default();
     let mut task = Task::new(&context, &host, SWITCH_TASK, machine);
     switch(&mut task, VmmBackend::Native).unwrap();
@@ -716,6 +816,7 @@ fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten
     assert_eq!(old, format!("Office PC ran on QEMU before, and what it had there is kept: {disk}.\n"));
     let back = refused(&context, "old-disk work go-back");
     assert!(back.contains(&disk) && back.ends_with("Run it again with --yes to go on."), "{back}");
+    assert!(warned("old-disk work go-back") && warned("old-disk work go-back --yes"));
     let (listed, forgotten) = said(&context, "old-disk work forget");
     assert!(listed.contains(&format!("  {disk} (0.0 GiB)\n")), "{listed}");
     let why = forgotten.unwrap_err().to_string();
@@ -732,7 +833,7 @@ fn a_windows_disk_is_sent_off_virtio_and_let_back() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = Machine { nvme: true, virtio_disk: true, ..make(&context, "win", "Win", Kind::Windows) };
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     let shows = |words: &str| said(&context, "show win").0.contains(&format!("\nvirtio-disk {words}\n"));
     assert!(shows("on"));
     let (out, result) = said(&context, "set win virtio-disk off");
@@ -741,9 +842,102 @@ fn a_windows_disk_is_sent_off_virtio_and_let_back() {
     assert!(shows("on, and off from its next start"));
     assert_eq!(said(&context, "set win virtio-disk on").1, Ok(()));
     assert!(shows("on"));
-    Machine { virtio_disk: false, ..machine }.save_disk_place(&context).unwrap();
+    Machine { virtio_disk: false, ..machine }.save_whole(&context).unwrap();
     assert!(said(&context, "set win virtio-disk off").0.starts_with("Its disk is not on virtio"));
     assert!(shows("off"));
     make(&context, "work", "Office PC", Kind::Plain);
     assert!(refused(&context, "set work virtio-disk off").contains("only for a Windows machine"));
+}
+
+#[test]
+fn backend_shows_the_format_and_only_an_explicit_option_keeps_a_copy() {
+    use crate::headless::args::{Command, parse};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    make(&context, "work", "Office PC", Kind::Plain);
+    assert_eq!(said(&context, "backend work"), ("qemu (qcow2)\n".into(), Ok(())));
+    for input in ["backend work native --keep-old", "set work backend native --keep-old"] {
+        assert!(matches!(
+            parse(&words(input)).map(|parsed| parsed.command),
+            Ok(Command::Backend { name: "work", to: Some("native"), keep_old: true })
+        ));
+    }
+    assert!(matches!(
+        parse(&words("backend work qemu")).map(|parsed| parsed.command),
+        Ok(Command::Backend { name: "work", to: Some("qemu"), keep_old: false })
+    ));
+    for input in ["backend work --keep-old", "set work cores 1 --keep-old", "backend work qemu --copy"] {
+        assert!(parse(&words(input)).is_err());
+    }
+    let disk = scratch.write("disk.raw", [0; 8192]).display().to_string();
+    let raw = Machine {
+        disk_format: Some(crate::disk_image::format::DiskFormat::Raw),
+        disk,
+        ..load(&context, "work").unwrap()
+    };
+    raw.save(&context).unwrap();
+    let (shown, done) = said(&context, "backend work");
+    assert_eq!(done, Ok(()));
+    assert!(shown.contains("qemu (raw)") && shown.contains("MiB on ext4"), "{shown}");
+}
+
+/// Reading what a disk is built on takes as long as the drives do, and others want the settings meanwhile.
+#[test]
+fn the_files_a_disk_is_built_on_are_read_before_the_settings_are_held() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = make(&context, "win", "Win", Kind::Windows);
+    let held = fs::File::open(machine.folder(&context).join(crate::machine::MACHINE_FILE)).unwrap();
+    held.lock().unwrap();
+    let began = std::time::Instant::now();
+    let missing = scratch.path("missing.qcow2").display().to_string();
+    super::super::change::set(
+        &context,
+        machine,
+        "backing-files",
+        &missing,
+        None,
+        &mut super::super::json_out::Output::text(&mut Vec::new()),
+    )
+    .unwrap_err();
+    assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+/// The disk is another one by the time the settings are had, which nobody has looked at.
+#[test]
+fn the_files_a_disk_is_built_on_are_kept_only_for_the_disk_they_were_read_from() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let [base, disk, other] = ["base", "disk", "other"].map(|name| scratch.path(&format!("{name}.qcow2")));
+    let create = |words: &[&str]| {
+        let words = [&["create", "-q", "-f", "qcow2"], words].concat();
+        assert!(std::process::Command::new("qemu-img").args(words).status().unwrap().success());
+    };
+    let [base_path, disk_path] = [&base, &disk].map(|path| path.to_str().unwrap());
+    create(&[base_path, "1G"]);
+    create(&["-F", "qcow2", "-b", base_path, disk_path]);
+    create(&[other.to_str().unwrap(), "1G"]);
+    let machine = Machine { kind: Kind::Plain, ..Machine::new("work", "Work", disk_path, "/v") };
+    machine.save(&context).unwrap();
+    let held = fs::File::open(machine.folder(&context).join(crate::machine::MACHINE_FILE)).unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|scope| {
+        let set = scope.spawn(|| {
+            super::super::change::set(
+                &context,
+                machine.clone(),
+                "backing-files",
+                base_path,
+                None,
+                &mut super::super::json_out::Output::text(&mut Vec::new()),
+            )
+        });
+        // It has read them by then, and waits. Where it is slower it reads the other disk, and refuses too.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::rename(&other, &disk).unwrap();
+        drop(held);
+        set.join().unwrap().unwrap_err();
+    });
+    assert!(load(&context, "work").unwrap().backing_files.is_empty());
+    crate::disk_image::backing::checked_chain(&disk, &[]).unwrap();
 }

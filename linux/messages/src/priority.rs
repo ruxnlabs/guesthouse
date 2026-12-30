@@ -18,7 +18,8 @@ pub struct PriorityRequest<'a> {
 impl<'a> PriorityRequest<'a> {
     const RESOURCE: usize = HEADER_SIZE + 4;
     const COUNT: usize = HEADER_SIZE + 8;
-    const HANDLES: usize = HEADER_SIZE + 12;
+    // Four bytes of flags/reserved follow AllocationCount before the handle array.
+    const HANDLES: usize = HEADER_SIZE + 16;
     const HANDLE_SIZE: usize = 4;
 
     pub fn parse(message: &'a [u8]) -> Result<Self, Malformed> {
@@ -56,8 +57,22 @@ mod tests {
         let mut bytes = vec![0; HEADER_SIZE + 4];
         put_u32(&mut bytes, resource);
         put_u32(&mut bytes, handles.len() as u32);
+        put_u32(&mut bytes, 0);
         handles.iter().chain(priorities).for_each(|&word| put_u32(&mut bytes, word));
         bytes
+    }
+
+    #[test]
+    fn a_windows_11_single_handle_priority_request_reads_past_the_reserved_word() {
+        let mut bytes = vec![0; HEADER_SIZE];
+        for word in [0x4000_0100u32, 0, 1, 0, 0x4000_1280, 0xc800_0000] {
+            put_u32(&mut bytes, word);
+        }
+        assert_eq!(bytes.len(), 48);
+        let parsed = PriorityRequest::parse(&bytes).unwrap();
+        assert_eq!(parsed.resource, 0);
+        assert_eq!(parsed.handles.iter().collect::<Vec<_>>(), [0x4000_1280]);
+        assert_eq!(parsed.priorities().unwrap().iter().collect::<Vec<_>>(), [0xc800_0000]);
     }
 
     #[test]

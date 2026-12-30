@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Synchronous block requests on independently checked-out Linux io_uring queues.
+//! Restricted Linux rings, leased to a queue worker or borrowed for a single command.
+
+mod batch;
+mod kick;
+pub(crate) use batch::{Batch, Done, Spans};
+pub(crate) use kick::RingKick;
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
 
 use io_uring::register::Restriction;
 use io_uring::{IoUring, opcode, squeue, types};
@@ -60,14 +65,8 @@ pub(super) fn try_setup() -> io::Result<Option<IoUring>> {
     }
 }
 
-struct PoolState {
-    idle: Vec<IoUring>,
-    live: usize,
-}
-
 struct RingPool {
-    state: Mutex<PoolState>,
-    available: Condvar,
+    idle: Mutex<Vec<IoUring>>,
 }
 
 struct CheckoutGuard<'a> {
@@ -80,33 +79,19 @@ impl CheckoutGuard<'_> {
         self.ring.as_mut()
     }
 
-    /// Retire an unusable ring slot immediately so waiting threads wake up and
-    /// `Drop` does not double-decrement `live`.
     fn retire(&mut self) {
-        if let Some(ring) = self.ring.take() {
-            drop(ring);
-            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.live = state.live.saturating_sub(1);
-            self.pool.available.notify_all();
-        }
+        self.ring = None;
     }
 }
 
 impl Drop for CheckoutGuard<'_> {
     fn drop(&mut self) {
-        if let Some(mut ring) = self.ring.take() {
-            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            if ring.submission().is_empty() {
-                state.idle.push(ring);
-                self.pool.available.notify_one();
-            } else {
-                // An unsubmitted SQE was left in the submission queue (enter failed prior to
-                // kernel consumption or the operation panicked mid-submit). Retire this slot
-                // without calling `io_uring_setup` post-jail so stale pointers are never replayed.
-                drop(ring);
-                state.live = state.live.saturating_sub(1);
-                self.pool.available.notify_all();
-            }
+        // Never reuse a ring that could submit a stale pointer after an
+        // enter error or an interrupted transfer.
+        if let Some(mut ring) = self.ring.take()
+            && ring.submission().is_empty()
+        {
+            self.pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push(ring);
         }
     }
 }
@@ -123,39 +108,23 @@ impl RingPool {
                 Err(_) => break,
             }
         }
-        let live = idle.len();
-        Self { state: Mutex::new(PoolState { idle, live }), available: Condvar::new() }
+        Self { idle: Mutex::new(idle) }
     }
 
     #[cfg(test)]
     fn single(ring: IoUring) -> Self {
-        Self { state: Mutex::new(PoolState { idle: vec![ring], live: 1 }), available: Condvar::new() }
-    }
-
-    #[cfg(test)]
-    fn live_count(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).live
-    }
-
-    fn checkout(&self) -> Option<IoUring> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(ring) = state.idle.pop() {
-                return Some(ring);
-            }
-            if state.live == 0 {
-                return None;
-            }
-            state = self.available.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        Self { idle: Mutex::new(vec![ring]) }
     }
 
     fn checkout_guard(&self) -> Option<CheckoutGuard<'_>> {
-        Some(CheckoutGuard { pool: self, ring: Some(self.checkout()?) })
+        // A queue can keep its ring until reset. Never wait for one in
+        // the synchronous path, which can use positioned I/O immediately.
+        let ring = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+        Some(CheckoutGuard { pool: self, ring: Some(ring) })
     }
 }
 
-/// Positioned `preadv`/`pwritev` fallback used if all pre-allocated ring slots were retired.
+/// Positioned fallback when the restricted rings are busy or retired.
 ///
 /// # Safety
 /// `fd` must be a valid open file descriptor and every `iovec` must point to live memory readable
@@ -239,7 +208,7 @@ pub(super) unsafe fn execute(ring: &mut IoUring, entry: squeue::Entry) -> io::Re
     }
 }
 
-/// Raw sparse disk with one outstanding operation per borrowed ring.
+/// Raw sparse disk with a fixed supply of restricted rings.
 pub struct IoUringBlockBackend {
     file: File,
     _beside: Option<File>,
@@ -252,7 +221,9 @@ pub struct IoUringBlockBackend {
     flushed_gen_fast: CacheLinePadded<AtomicU64>,
     flush_lock: CacheLinePadded<Mutex<Flushed>>,
     #[cfg(test)]
-    pub(super) sync_calls: AtomicU64,
+    pub(crate) sync_calls: AtomicU64,
+    #[cfg(test)]
+    pub(crate) batches: std::sync::Arc<super::held_disk::HeldDisk>,
 }
 
 impl IoUringBlockBackend {
@@ -302,8 +273,17 @@ impl IoUringBlockBackend {
     }
 
     #[cfg(test)]
+    pub(crate) fn for_queue_test() -> Option<std::sync::Arc<Self>> {
+        let ring = try_setup().unwrap()?;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(4 << 20).unwrap();
+        let disk = Self::with_single_ring(file, "raw".into(), BlockFlushMode::Barrier, false, false, ring);
+        Some(std::sync::Arc::new(disk.unwrap()))
+    }
+
+    #[cfg(test)]
     pub(super) fn live_rings(&self) -> usize {
-        self.pool.live_count()
+        self.pool.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     fn with_pool(
@@ -333,6 +313,8 @@ impl IoUringBlockBackend {
             flush_lock: CacheLinePadded::new(Mutex::new(Flushed::default())),
             #[cfg(test)]
             sync_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            batches: Default::default(),
         })
     }
 
@@ -457,7 +439,23 @@ impl IoUringBlockBackend {
     }
 }
 
+/// A regular file, optionally with pre-confined rings.
+pub struct RawImage<'a> {
+    pub(super) backend: Option<&'a IoUringBlockBackend>,
+    pub(super) watched: Option<&'a super::write_errors::Watched>,
+}
+
+impl RawImage<'_> {
+    pub(crate) fn file() -> Self {
+        Self { backend: None, watched: None }
+    }
+}
+
 impl BlockBackend for IoUringBlockBackend {
+    fn raw_image(&self) -> Option<RawImage<'_>> {
+        Some(RawImage { backend: Some(self), watched: None })
+    }
+
     fn capacity_bytes(&self) -> u64 {
         self.capacity
     }

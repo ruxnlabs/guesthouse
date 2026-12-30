@@ -6,6 +6,28 @@ use super::*;
 use crate::machine::{SecureBoot, resolve_smm_enabled};
 use crate::pci::PciBdf;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_installer_can_start_its_kernel_under_the_same_uefi_as_its_disk() {
+    let firmware = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--smm", "on"];
+    let installer = ["--uefi-kernel", "/vm/vmlinuz", "--initrd", "/vm/initrd", "--append", "autoinstall"];
+    let args = firmware.into_iter().chain(installer);
+    let CliParseOutcome::Run(cfg) = MachineConfig::parse_args(args).unwrap() else { panic!() };
+    assert_eq!(cfg.uefi_kernel.as_deref(), Some(Path::new("/vm/vmlinuz")));
+    assert!(cfg.kernel.is_none());
+    assert_eq!(cfg.initrd.as_deref(), Some(Path::new("/vm/initrd")));
+    assert_eq!(cfg.append.as_deref(), Some("autoinstall"));
+    assert_eq!(resolve_smm_enabled(&cfg, true), Ok(true));
+    assert!(MachineConfig::parse_args(installer).is_err());
+    for bad in [["--kernel", "/other"], ["--uefi-kernel", ""]] {
+        assert!(MachineConfig::parse_args(firmware.into_iter().chain(installer).chain(bad)).is_err());
+    }
+    for option in ["--initrd", "--append"] {
+        let why = MachineConfig::parse_args(firmware.into_iter().chain([option, "value"])).unwrap_err();
+        assert!(why.contains(option) && why.contains("--kernel") && why.contains("--uefi-kernel"), "{why}");
+    }
+}
+
 #[test]
 fn smm_mode_cli_parsing_and_resolve_smm_enabled_matrix() {
     assert_eq!(SmmMode::default(), SmmMode::Auto);
@@ -239,6 +261,50 @@ fn a_host_drive_is_handed_by_descriptor_and_never_beside_a_path_or_without_a_ser
         assert!(error.contains(why), "{bad}: {error}");
     }
     assert!(parse(&[whole, whole]).unwrap_err().contains("same file descriptor"));
+
+    let image = r#"{"fd":42,"kind":"nbd-image","controller":"nvme","serial":"win0"}"#;
+    let image_ro = r#"{"fd":43,"kind":"nbd-image","read_only":true}"#;
+    let cfg = parse(&[image, image_ro]).unwrap();
+    assert_eq!(cfg.disks[1].handed, None);
+    assert_eq!(cfg.disks[1].nbd_image_fd, Some(42));
+    assert!(!cfg.disks[1].read_only);
+    assert_eq!(cfg.disks[2].handed, None);
+    assert_eq!(cfg.disks[2].nbd_image_fd, Some(43));
+    assert!(cfg.disks[2].read_only);
+    assert!(!cfg.has_whole_host_drive());
+    assert!(parse(&[image, image]).unwrap_err().contains("same file descriptor"));
+    let dup_with_handed = r#"{"fd":40,"kind":"nbd-image"}"#;
+    assert!(parse(&[whole, dup_with_handed]).unwrap_err().contains("same file descriptor"));
+    assert!(parse(&[r#"{"fd":2,"kind":"nbd-image"}"#]).unwrap_err().contains("must be >= 3"));
+
+    let mut both = parse(&[image]).unwrap();
+    both.disks[1].handed = Some(HandedDrive { fd: 44, kind: HandedDriveKind::Nbd });
+    assert!(both.validate().unwrap_err().contains("both a host drive and an NBD image fd"));
+
+    let cow_err = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--disk-cow",
+        "overlay",
+        "--disk-spec",
+        image,
+    ])
+    .unwrap_err();
+    assert!(cow_err.contains("--disk-cow"), "{cow_err}");
+
+    let cow_ro = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--disk-cow",
+        "overlay",
+        "--disk-spec",
+        image_ro,
+    ]);
+    assert!(cow_ro.is_ok(), "{cow_ro:?}");
 }
 
 /// Only as the two ends of its pipes, which are no other option's.
@@ -637,6 +703,52 @@ fn nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
 }
 
 #[test]
+fn netvsp_is_explicit_and_needs_a_helper_and_hyperv() {
+    let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--run-dir", "/vm"];
+    let parse = |extra: &[&str]| MachineConfig::parse_args(base.iter().chain(extra).copied());
+    let CliParseOutcome::Run(ordinary) = parse(&[]).unwrap() else { panic!() };
+    assert_eq!(ordinary.net_card, crate::machine::NetCard::Virtio);
+    assert!(!ordinary.hyperv_enabled());
+    assert!(parse(&["--net-card", "unknown"]).is_err());
+    assert!(parse(&["--net-card", "netvsp"]).is_err());
+    let card = ["--net-card", "netvsp", "--net-helper-sock", "/vm/network"];
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let CliParseOutcome::Run(enabled) = parse(&card).unwrap() else { panic!() };
+        assert!(enabled.net_card == crate::machine::NetCard::HyperV && enabled.hyperv_enabled());
+        assert!(!enabled.has_any_gpupv_option());
+        assert_eq!(enabled.mtu, 1500);
+        for conflict in
+            [["--hyperv", "off"], ["--no-net", "1"], ["--guesthouse-bus", "net"], ["--mtu", "9000"]]
+        {
+            assert!(parse(&[card.as_slice(), &conflict].concat()).is_err(), "{conflict:?}");
+        }
+    } else {
+        assert!(parse(&card).is_err());
+    }
+}
+
+#[test]
+fn hvsock_requires_an_explicit_windows_run_folder_and_hyperv_but_no_network() {
+    let parse = |extra: &[&str]| {
+        let base = ["--guest", "windows", "--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--no-net", "1"];
+        MachineConfig::parse_args(base.into_iter().chain(extra.iter().copied()))
+    };
+    let CliParseOutcome::Run(cfg) = parse(&[]).unwrap() else { panic!() };
+    assert!(!cfg.hvsock);
+    assert!(parse(&["--hvsock", "1"]).is_err());
+    assert!(parse(&["--run-dir", "/run/vm", "--hvsock", "maybe"]).is_err());
+    assert!(parse(&["--run-dir", "/run/vm", "--hvsock", "1", "--hyperv", "off"]).is_err());
+    assert!(parse(&["--run-dir", "/run/vm", "--hvsock", "1", "--guest", "linux"]).is_err());
+    let enabled = parse(&["--run-dir", "/run/vm", "--hvsock", "1"]);
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let CliParseOutcome::Run(cfg) = enabled.unwrap() else { panic!() };
+        assert!(cfg.no_net && cfg.hvsock && cfg.hyperv_enabled());
+    } else {
+        assert!(enabled.is_err());
+    }
+}
+
+#[test]
 fn a_guest_with_vms_of_its_own_has_no_vmbus() {
     // What every host takes.
     let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
@@ -710,9 +822,12 @@ fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
     // The one that has hardly been tried has a note where it's chosen.
     assert!(CLI_USAGE.contains("nvidia (only tried on"));
 
-    for (name, choice) in
-        [("amd", GpuCardChoice::Amd), ("nvidia", GpuCardChoice::Nvidia), ("standin", GpuCardChoice::StandIn)]
-    {
+    for (name, choice) in [
+        ("amd", GpuCardChoice::Amd),
+        ("nvidia", GpuCardChoice::Nvidia),
+        ("intel", GpuCardChoice::Intel),
+        ("standin", GpuCardChoice::StandIn),
+    ] {
         let asked = with(&["--guest", "linux", "--gpu-card", name, "--gpu-hold-submissions", "/held"]);
         if cfg!(windows) {
             let cfg = asked.unwrap();
@@ -724,7 +839,7 @@ fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
         }
     }
     let refused: [(&[&str], &str); 7] = [
-        (&["--gpu-card", "intel"], "expected amd, nvidia, or standin"),
+        (&["--gpu-card", "other"], "expected amd, nvidia, intel, or standin"),
         (&["--gpu-card"], "--gpu-card"),
         (&["--gpu-hold-submissions", "/held"], "needs --gpu-card"),
         (&["--gpu-memory-mb", "64"], "needs --gpu-card"),
@@ -830,4 +945,11 @@ fn vfio_iommufd_cli_flags_validate_fds_and_platform() {
                 .contains("only supported on Linux x86_64")
         );
     }
+}
+
+#[test]
+fn disk_full_help_warns_about_flush_errors_even_when_pausing() {
+    let (_, usage) = CLI_USAGE.split_once("--on-disk-full").unwrap();
+    let (disk, _) = usage.split_once("--disk-flush").unwrap();
+    assert!(disk.contains("flush") && disk.contains("unsaved"), "{disk}");
 }

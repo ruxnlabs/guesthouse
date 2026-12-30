@@ -3,8 +3,12 @@
 //! QEMU-compatible `fw_cfg` MMIO+DMA, PL061 GPIO / DT powerdown, ACPI GED (`ACPI0013`),
 //! and TCG PTP TPM 2.0 as CRB (`MSFT0101`) or TIS/FIFO (`tcg,tpm-tis-mmio`).
 
+#[cfg(unix)]
+pub(crate) mod accept_backoff;
 pub mod acpi_ged;
 pub mod capped_log;
+#[cfg(target_os = "linux")]
+mod connect;
 pub mod fw_cfg;
 pub mod ged;
 #[cfg(target_os = "linux")]
@@ -13,7 +17,9 @@ pub mod gpupv;
 pub mod gpupv_ids;
 #[cfg(windows)]
 pub mod gpupv_windows;
+pub mod hvsock;
 pub mod log_writer;
+pub mod netvsp;
 pub mod pl011;
 pub mod pl031;
 pub mod ramfb;

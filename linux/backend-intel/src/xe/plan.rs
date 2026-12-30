@@ -156,18 +156,29 @@ impl Placements {
                 size,
                 placement: vram.bit | self.system,
                 flags: scanout | if vram.all_cpu_visible { 0 } else { abi::BUFFER_NEEDS_VISIBLE_VRAM },
+                vm_id: 0,
                 cpu_caching: abi::CPU_CACHING_WRITE_COMBINED,
             },
             (BufferUse::Scanout, None) => NewBuffer {
                 size,
                 placement: self.system,
                 flags: scanout,
+                vm_id: 0,
                 cpu_caching: abi::CPU_CACHING_WRITE_COMBINED,
             },
-            _ => {
-                NewBuffer { size, placement: self.system, flags: 0, cpu_caching: abi::CPU_CACHING_WRITE_BACK }
-            }
+            _ => NewBuffer {
+                size,
+                placement: self.system,
+                flags: 0,
+                vm_id: 0,
+                cpu_caching: abi::CPU_CACHING_WRITE_BACK,
+            },
         }
+    }
+
+    /// As [`Self::buffer`], owned by `vm_id` (`0` for a shared/exportable buffer).
+    pub fn buffer_in(&self, size: u64, usage: BufferUse, vm_id: u32) -> NewBuffer {
+        NewBuffer { vm_id, ..self.buffer(size, usage) }
     }
 }
 

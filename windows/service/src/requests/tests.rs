@@ -68,10 +68,13 @@ struct Pretend {
     keeps: Mutex<Option<String>>,
     /// Pauses its machines for real, where a test says how.
     pauses: Option<Box<Pauses>>,
+    /// Moves a Hyper-V machine to the native VMM, where a test says how.
+    moves: Option<Box<Moves>>,
 }
 
 type Ways = dyn Fn(&str) -> Option<Through> + Send + Sync;
 type Pauses = dyn Fn(&str, bool, &dyn Sink) -> Result<(), String> + Send + Sync;
+type Moves = dyn Fn(&BootSettings, bool, u64) -> Result<u64, String> + Send + Sync;
 type Boots =
     dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
@@ -348,6 +351,13 @@ impl Work for Pretend {
             return &guesthouse_host_windows::windows::RealDisks;
         }
         &self.disks
+    }
+
+    fn move_to_native(&self, settings: &BootSettings, is_ready: bool, now: u64) -> Result<u64, String> {
+        match &self.moves {
+            Some(moves) => moves(settings, is_ready, now),
+            None => Err("Moving a machine to Guesthouse's own VMM isn't supported here.".into()),
+        }
     }
 
     fn report_parts(&self) -> Vec<(String, Result<String, String>)> {
@@ -913,6 +923,7 @@ mod linux_card;
 mod mcp;
 #[cfg(windows)]
 mod move_live;
+mod move_vmm;
 mod native_vmm;
 #[cfg(windows)]
 mod native_vmm_live;

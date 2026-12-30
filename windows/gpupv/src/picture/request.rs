@@ -30,6 +30,9 @@ const LEAST_PIXEL_BYTES: u64 = 4;
 pub enum Request {
     /// The screen's, to the guest's pages or to a surface of the kernel's on the card.
     Screen(Desktop),
+    /// A BLT window's picture, to a staging surface of the kernel's. Routed through the copier
+    /// separately from desktop copies so a window never stalls the screen.
+    Window(Desktop),
     /// For the card to make.
     Copy(Copy),
 }
@@ -89,10 +92,12 @@ pub fn read(gpu: &dyn Gpu, log: &Log, copy: &CopyToStaging) -> Result<Request, S
     let on_card = |held: &Held| matches!(held.backing, Backing::Host { .. });
     // A program's driver may have nothing to say either, and only a screen's surface is a primary.
     let of_screen = source.primary && copy.private_size == 0;
-    if of_screen && on_card(&source) && !on_card(&target) {
+    let is_blt_window = !source.primary && !target.primary && target.runtime_data.is_empty();
+    if (of_screen || is_blt_window) && on_card(&source) && !on_card(&target) {
+        let label = if of_screen { "the screen's picture" } else { "a window's picture" };
         let refused = |status, why: String| {
-            let text = format!("the screen's picture isn't copied to the guest's pages: {why}");
-            log.note_of("the screen's picture not to the guest's pages".into(), &text);
+            let text = format!("{label} isn't copied to the guest's pages: {why}");
+            log.note_of(format!("{label} not to the guest's pages"), &text);
             Err(status)
         };
         if is_too_small(&source, size) {
@@ -112,7 +117,8 @@ pub fn read(gpu: &dyn Gpu, log: &Log, copy: &CopyToStaging) -> Result<Request, S
             Err(why) => return refused(Status::INVALID_PARAMETER, why),
         };
         let part = Part { queue: copy.context, source, target, from, to };
-        return Ok(Request::Screen(Desktop { part, whole: size, target: onto }));
+        let desktop = Desktop { part, whole: size, target: onto };
+        return Ok(if of_screen { Request::Screen(desktop) } else { Request::Window(desktop) });
     }
 
     let what = if of_screen { "the screen's picture for a program" } else { "a window's picture" };

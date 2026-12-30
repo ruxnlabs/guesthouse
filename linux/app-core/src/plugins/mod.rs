@@ -55,8 +55,8 @@ pub use payloads::{
     read_key, take_out_now, touches_guest,
 };
 pub use ports::{
-    FirewallRule, PlannedPort, SERIAL_PORTS_MOST, firewall_rules, has_serial_ports, keep_started_ports,
-    planned_ports,
+    FirewallRule, PlannedPort, SERIAL_PORTS_MOST, VIRTIO_SERIAL_PORTS_MOST, firewall_rules, has_serial_ports,
+    keep_started_ports, planned_ports, serial_port_problem,
 };
 pub use process::{end, pid, reap, start, write_pid_file};
 pub use shelf::{install, listing, remove};

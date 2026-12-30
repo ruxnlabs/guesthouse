@@ -23,7 +23,7 @@ pub(super) struct Ready(Arc<Mutex<Lists>>);
 type Lists = HashMap<(u32, u32), Arc<Gpadl>>;
 
 impl Ready {
-    fn get(&self, relid: u32, handle: u32) -> Option<Arc<Gpadl>> {
+    pub(super) fn get(&self, relid: u32, handle: u32) -> Option<Arc<Gpadl>> {
         self.0.lock().unwrap().get(&(relid, handle)).cloned()
     }
 
@@ -149,7 +149,7 @@ fn invalid() -> VmmError {
 
 // The guest can alias any PFN with another ring's controls or a SynIC page.
 // Even payload and hypercall copies must use the same aligned atomic width.
-fn with_words<T>(
+pub(super) fn with_words<T>(
     mem: &GuestMemory,
     gpa: u64,
     len: usize,
@@ -191,7 +191,7 @@ pub(super) struct Gpadl {
     pages: Vec<u64>,
     whole_pages: bool,
     /// Until the guest takes the pages back. Who uses them as a device's buffer holds this meanwhile.
-    lent: RwLock<bool>,
+    pub(super) lent: RwLock<bool>,
 }
 
 /// Whole pages that the guest lends a device for its data, beside the ring. Once the guest has them back,
@@ -279,7 +279,7 @@ impl Gpadl {
         Ok(self.pages.len())
     }
 
-    fn at(&self, offset: usize) -> Result<u64, VmmError> {
+    pub(super) fn at(&self, offset: usize) -> Result<u64, VmmError> {
         let base = self.pages.get(offset / PAGE).ok_or_else(invalid)?;
         Ok(base + (offset % PAGE) as u64)
     }

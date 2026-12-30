@@ -8,7 +8,7 @@
 use crate::context::Context;
 use crate::duplicate::snapshot_disks;
 use crate::failure::{Failure, Result};
-use crate::machine::{DRIVES_FOLDER, MACHINE_FILE, Machine, is_inside, sorted_names};
+use crate::machine::{DRIVES_FOLDER, MACHINE_FILE, Machine, is_inside, names_in};
 use crate::old_disk::{FOLDERS, RECORD_FILE, old_disk};
 use crate::snapshots::{SNAPSHOTS, raw::DISK_SUFFIX};
 use guesthouse_snapshot_core::linux_host::is_snapshot_tag;
@@ -35,10 +35,10 @@ fn real(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Every full path in it, whatever names it.
-fn paths_in(value: &Value, found: &mut Vec<PathBuf>) {
+/// Every full path in it, as it is written there.
+pub(crate) fn paths_in(value: &Value, found: &mut Vec<PathBuf>) {
     match value {
-        Value::String(text) if text.starts_with('/') => found.push(real(Path::new(text))),
+        Value::String(text) if text.starts_with('/') => found.push(text.into()),
         Value::Array(all) => all.iter().for_each(|value| paths_in(value, found)),
         Value::Object(all) => all.values().for_each(|value| paths_in(value, found)),
         _ => {}
@@ -59,7 +59,7 @@ fn read(file: &Path) -> Result<Value> {
 }
 
 /// What the machine in this folder keeps from before a switch, as its settings were.
-fn kept_settings(folder: &Path) -> Result<Vec<Value>> {
+pub(crate) fn kept_settings(folder: &Path) -> Result<Vec<Value>> {
     let read = |kept: &&str| Ok(read(&folder.join(kept).join(RECORD_FILE))?["kept"].clone());
     FOLDERS.iter().map(read).collect()
 }
@@ -67,7 +67,7 @@ fn kept_settings(folder: &Path) -> Result<Vec<Value>> {
 /// Refuses if a machine needs a file that `goes` says is about to. It is asked about where each really is.
 pub(crate) fn check_unneeded(context: &Context, goes: &dyn Fn(&Path) -> bool, but: But<'_>) -> Result<()> {
     let machines = &context.paths.machines;
-    for id in sorted_names(machines) {
+    for id in names_in(machines)? {
         let folder = machines.join(&id);
         let is = |machine: &Machine| machine.id == id;
         // A hidden folder is the app's own work in progress.
@@ -83,9 +83,10 @@ pub(crate) fn check_unneeded(context: &Context, goes: &dyn Fn(&Path) -> bool, bu
         let mut needed = Vec::new();
         paths_in(&settings, &mut needed);
         kept_settings(&folder)?.iter().for_each(|kept| paths_in(kept, &mut needed));
+        needed.iter_mut().for_each(|path| *path = real(path));
         if !matches!(but, But::SnapshotsOf(machine) if is(machine)) {
             let snapshots = folder.join(SNAPSHOTS);
-            let disks = sorted_names(&snapshots).into_iter().filter(|name| name.ends_with(DISK_SUFFIX));
+            let disks = names_in(&snapshots)?.into_iter().filter(|name| name.ends_with(DISK_SUFFIX));
             needed.extend(disks.map(|name| real(&snapshots.join(name))));
         }
         if let Some(file) = needed.iter().find(|file| goes(file)) {
@@ -106,7 +107,7 @@ pub(crate) fn is_same_file(one: &Path, other: &Path) -> bool {
 /// built on, or part of a snapshot.
 pub(crate) fn check_stands_by_itself(context: &Context, file: &Path) -> Result<()> {
     let machines = &context.paths.machines;
-    for id in sorted_names(machines).into_iter().filter(|id| !id.starts_with('.')) {
+    for id in names_in(machines)?.into_iter().filter(|id| !id.starts_with('.')) {
         let folder = machines.join(&id);
         if !folder.is_dir() {
             continue;
@@ -119,7 +120,7 @@ pub(crate) fn check_stands_by_itself(context: &Context, file: &Path) -> Result<(
         kept_settings(&folder)?.iter().for_each(|kept| paths_in(&kept["backing_files"], &mut inner));
         inner.extend(FOLDERS.map(|kept| folder.join(kept).join("vars.fd")));
         let snapshots = folder.join(SNAPSHOTS);
-        inner.extend(sorted_names(&snapshots).iter().map(|name| snapshots.join(name)));
+        inner.extend(names_in(&snapshots)?.iter().map(|name| snapshots.join(name)));
         if inner.iter().any(|inner| is_same_file(inner, file)) {
             let name = settings["name"].as_str().unwrap_or(&id);
             return Err(Failure(format!("{} is a part of {name}, and no disk by itself.", file.display())));
@@ -169,20 +170,22 @@ fn is_known(path: &Path) -> bool {
     }
 }
 
-fn large_files_in(folder: &Path, found: &mut Vec<PathBuf>) {
-    for path in sorted_names(folder).into_iter().map(|name| folder.join(name)) {
+fn large_files_in(folder: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+    for path in names_in(folder)?.into_iter().map(|name| folder.join(name)) {
         match fs::symlink_metadata(&path) {
-            Ok(inner) if inner.is_dir() => large_files_in(&path, found),
+            Ok(inner) if inner.is_dir() => large_files_in(&path, found)?,
             Ok(file) if file.is_file() && file.len() >= LARGE_BYTES => found.push(path),
+            Err(why) if why.kind() != ErrorKind::NotFound => return Err(why.into()),
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// What in the machine's folder may be somebody's disk: every large file that Guesthouse didn't make for the
 /// machine as it is. The user put it there, or took it off the machine, or it is kept from before a switch of
-/// its backend.
-pub(crate) fn others_in_folder(context: &Context, machine: &Machine) -> Vec<PathBuf> {
+/// its backend. Fails where that can't be told.
+pub(crate) fn others_in_folder(context: &Context, machine: &Machine) -> Result<Vec<PathBuf>> {
     let folder = machine.folder(context);
     let (made, attached): (Vec<_>, Vec<_>) = machine.extra_disks.iter().partition(|disk| disk.made);
     let mut own = vec![&machine.disk, &machine.vars, &machine.opencore, &machine.android_data];
@@ -191,12 +194,13 @@ pub(crate) fn others_in_folder(context: &Context, machine: &Machine) -> Vec<Path
         // A Mac's installer is a disk of its own.
         own.push(&machine.iso);
     }
-    let snapshots = snapshot_disks(context, machine);
+    let snapshots = snapshot_disks(context, machine)?;
     let own: Vec<PathBuf> = own.into_iter().chain(&snapshots).map(|path| real(Path::new(path))).collect();
     let mut found = Vec::new();
-    large_files_in(&folder, &mut found);
+    large_files_in(&folder, &mut found)?;
     found.retain(|path| !path.strip_prefix(&folder).is_ok_and(is_known));
-    // These whatever their size.
+    // These whatever their size. A record that can't be read says nothing of them.
+    kept_settings(&folder)?;
     let kept = old_disk(context, machine).map(|old| old.kept);
     let kept = kept.iter().flat_map(|kept| kept.disks());
     let named = attached.iter().map(|disk| disk.path.as_str()).chain(kept);
@@ -204,5 +208,5 @@ pub(crate) fn others_in_folder(context: &Context, machine: &Machine) -> Vec<Path
     found.retain(|path| !own.contains(&real(path)));
     found.sort();
     found.dedup();
-    found
+    Ok(found)
 }

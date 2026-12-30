@@ -2,6 +2,7 @@
 //! COM1 on a Unix socket. Only this thread touches client sockets.
 
 use super::*;
+use crate::devices::accept_backoff::{AcceptBackoff, is_accept_retryable_now};
 use crate::devices::pl011::MAX_SERIAL_CLIENTS;
 use crate::os::{EventPoller, PollEvent, disable_sigpipe, get_random_bytes, verify_peer_euid};
 use std::ffi::CString;
@@ -23,8 +24,7 @@ struct Client {
 }
 
 impl Client {
-    fn accept(listener: &UnixListener, poller: &EventPoller) -> io::Result<Self> {
-        let (stream, _) = listener.accept()?;
+    fn from_stream(stream: UnixStream, poller: &EventPoller) -> io::Result<Self> {
         let fd = stream.as_raw_fd();
         verify_peer_euid(fd)?;
         disable_sigpipe(fd);
@@ -105,8 +105,11 @@ fn socket_loop(serial: Arc<Com1Serial>, hub: Arc<SocketHub>, listener: UnixListe
     let mut clients: Vec<Client> = Vec::new();
     let mut events = [PollEvent::default(); 16];
     let mut tx = VecDeque::new();
+    let listener_fd = listener.as_raw_fd();
+    let mut accept_backoff = AcceptBackoff::new(true);
     while !hub.stopped.load(Ordering::Acquire) {
-        let count = match poller.wait(&mut events, None) {
+        let timeout = accept_backoff.sync_timeout(&poller, listener_fd, listener_fd as u64, true, None);
+        let count = match poller.wait(&mut events, timeout) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -124,18 +127,30 @@ fn socket_loop(serial: Arc<Com1Serial>, hub: Arc<SocketHub>, listener: UnixListe
             }
             keep
         });
-        if batch.iter().any(|e| e.token == listener.as_raw_fd() as u64) {
+        if batch.iter().any(|e| e.token == listener_fd as u64) {
             // Accept after processing the batch so a reused fd cannot inherit
             // a dead client's events. Both poller backends are level-triggered.
-            if clients.len() == MAX_SERIAL_CLIENTS
-                && let Some(gone) = clients.iter().position(|client| client.gone)
-            {
-                clients.remove(gone);
-            }
-            if clients.len() == MAX_SERIAL_CLIENTS {
-                let _ = listener.accept();
-            } else if let Ok(client) = Client::accept(&listener, &poller) {
-                clients.push(client);
+            for _ in 0..32 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if clients.len() == MAX_SERIAL_CLIENTS
+                            && let Some(gone) = clients.iter().position(|client| client.gone)
+                        {
+                            clients.remove(gone);
+                        }
+                        if clients.len() < MAX_SERIAL_CLIENTS
+                            && let Ok(client) = Client::from_stream(stream, &poller)
+                        {
+                            clients.push(client);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_accept_retryable_now(&e) => continue,
+                    Err(_) => {
+                        accept_backoff.arm(&poller, listener_fd);
+                        break;
+                    }
+                }
             }
         }
         hub.clients.store(clients.len(), Ordering::Release);

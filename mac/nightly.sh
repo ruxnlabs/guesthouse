@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
         --helpers) helpers=${2:?--helpers wants a folder}; shift 2 ;;
         --stage) stage_to=${2:?--stage wants a folder}; shift 2 ;;
         --from-stage) stage_from=${2:?--from-stage wants a folder}; shift 2 ;;
-        -h | --help) sed -n 2,34p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) awk 'NR>1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$here/$(basename "$0")"; exit 0 ;;
         *) echo "nightly.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -224,7 +224,12 @@ if [ -n "$helpers" ]; then
             *) ditto "$item" "$app/Contents/Helpers/$(basename "$item")" ;;
         esac
     done
-    say "helpers: $(ls "$app/Contents/Helpers" | tr '\n' ' ')"
+    helper_list=
+    for helper_item in "$app/Contents/Helpers"/*; do
+        [ -e "$helper_item" ] || continue
+        helper_list="${helper_list:+$helper_list }$(basename "$helper_item")"
+    done
+    say "helpers: $helper_list"
     if [ -d "$helpers/Resources" ]; then
         say "resources: $(find "$helpers/Resources" -type f | wc -l | tr -d ' ') files"
     fi
@@ -255,9 +260,10 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
     echo "Guesthouse nightly $version, built from commit $commit of https://github.com/ruxnlabs/guesthouse"
     echo
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-vmm,"
-    echo "guesthouse-bus-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is"
-    echo "licensed under the RUXN Personal Use License 1.1 (LicenseRef-RUXN-Personal-1.1). The"
-    echo "licence is Contents/Resources/licences/Guesthouse-License.txt."
+    echo "guesthouse-bus-helper, guesthouse-fsd, guesthouse-pvg-host, guesthouse-share and"
+    echo "guesthouse-vm) is licensed under the RUXN Personal Use License 1.1"
+    echo "(LicenseRef-RUXN-Personal-1.1). The licence is"
+    echo "Contents/Resources/licences/Guesthouse-License.txt."
     if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
         echo
         echo "The Alpine APKs in Contents/Resources/alpine contain the Linux graphics driver from"
@@ -438,7 +444,13 @@ while IFS= read -r file; do
             ent=
             ident=com.ruxn.guesthouse.bus-helper
             ;;
+        guesthouse-vm)
+            # Zero entitlements: matches XPCServer.swift's peer code-signing requirement.
+            ent=
+            ident=com.ruxn.guesthouse.vm
+            ;;
         guesthouse-fsd)
+            ent=
             ident=com.ruxn.guesthouse.fsd
             ;;
         swtpm)

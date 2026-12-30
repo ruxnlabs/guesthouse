@@ -31,7 +31,7 @@ pub(crate) mod stand_in;
 mod tests;
 
 pub(crate) use qmp::{
-    InputSessions, ask_qmp, ask_qmp_handing, ask_qmp_with_listener, existing_sibling_vmm_socket,
+    InputSessions, ask_qmp, ask_qmp_handing, ask_qmp_of, ask_qmp_with_listener, existing_sibling_vmm_socket,
     is_vmm_socket, read_native_forwards,
 };
 
@@ -169,16 +169,24 @@ impl VmmControlClient {
             .unwrap_or_default())
     }
 
-    /// Attaches a host USB device (`{"op": "usb_attach", ...}`).
-    pub fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> io::Result<()> {
+    /// The device the user chose goes with the request. Its address can be reused after unplug.
+    pub fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: BorrowedFd<'_>,
+    ) -> io::Result<()> {
         let req = json!({
             "op": "usb_attach",
+            "use_fd": true,
             "device_id": device_id,
             "vendor_id": vendor_id,
             "product_id": product_id,
         });
         let timeout = self.timeout.max(STOP_TIMEOUT);
-        self.exchange_ok(&req, timeout).map(|_| ()).map_err(io::Error::from)
+        parse_ok(self.session(timeout)?.exchange_handing(&req, device)?)?;
+        Ok(())
     }
 
     /// Detaches a host USB device (`{"op": "usb_detach", "device_id": ...}`).
@@ -219,14 +227,14 @@ impl VmmControlClient {
     }
 }
 
-#[cfg(test)]
 impl VmmControlClient {
-    /// As if this process had answered it before.
+    /// Speaks to this process alone, as if it had answered before.
     pub(crate) fn answered_before_by(self, pid: u32) -> Self {
         Self { peer: OnceLock::from(pid), ..self }
     }
 
     /// As if the VMM had to run as this user.
+    #[cfg(test)]
     pub(crate) fn of_user(self, uid: Uid) -> Self {
         Self { uid, ..self }
     }
@@ -246,9 +254,9 @@ pub struct VmmControlSession {
 
 /// A stream read until a given time. A socket's own timeout starts again with each byte, and so would
 /// wait for ever for a peer that sends one now and then.
-struct Timed {
-    stream: UnixStream,
-    end: Instant,
+pub(crate) struct Timed {
+    pub(crate) stream: UnixStream,
+    pub(crate) end: Instant,
 }
 
 impl Read for Timed {

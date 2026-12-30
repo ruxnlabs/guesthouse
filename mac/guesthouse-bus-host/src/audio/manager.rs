@@ -6,14 +6,17 @@ use super::coreaudio::{CoreAudioOutput, DefaultOutputListener};
 use super::mic::MicIngest;
 use super::render::{
     AudioShm, CaptureRingState, PacingClock, PlaybackRenderState, clamp_audio_period, clamp_audio_rate,
-    playback_ring_unread_bytes, produce_capture_frames, render_playback_frames,
+    init_audio_ring, playback_ring_unread_bytes, produce_capture_frames, render_playback_frames,
+    write_audio_header,
 };
 use crate::HostCallbacks;
 use crate::os_poll::Poller;
 use crate::shm::{Doorbell, PipePair};
 use guesthouse_bus_proto::{
-    GH_AUDIO_CAPTURE_RING_OFF, GH_AUDIO_NUM_QUEUES, GH_AUDIO_PLAYBACK_RING_OFF, GH_AUDIO_QUEUE_CAPTURE,
-    GH_AUDIO_QUEUE_PLAYBACK, GH_BUS_MSIX_AUDIO_PLAYBACK, GH_IRQ_ALWAYS,
+    GH_AUDIO_CAPTURE_REGION_SIZE, GH_AUDIO_CAPTURE_RING_CAP, GH_AUDIO_CAPTURE_RING_OFF, GH_AUDIO_NUM_QUEUES,
+    GH_AUDIO_PLAYBACK_REGION_SIZE, GH_AUDIO_PLAYBACK_RING_CAP, GH_AUDIO_PLAYBACK_RING_OFF,
+    GH_AUDIO_QUEUE_CAPTURE, GH_AUDIO_QUEUE_PLAYBACK, GH_BUS_MSIX_AUDIO_CAPTURE, GH_BUS_MSIX_AUDIO_PLAYBACK,
+    GH_BUS_RING_F_GUEST_TO_HOST, GH_BUS_RING_F_HOST_TO_GUEST,
 };
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
@@ -236,7 +239,7 @@ impl ManagerRuntime {
                     static LOGGED_LISTENER_ERR: AtomicBool = AtomicBool::new(false);
                     if !LOGGED_LISTENER_ERR.swap(true, Ordering::Relaxed) {
                         eprintln!(
-                            "kosm-audio: default output listener registration failed (OSStatus {status})"
+                            "guesthouse-audio: default output listener registration failed (OSStatus {status})"
                         );
                     }
                     None
@@ -467,29 +470,45 @@ impl ManagerRuntime {
             self.stop_capture();
             let _ = self.render_state.take_playback_irq_pending();
 
-            let hdr = self.shm.audio_header();
-            hdr.playback_active.store(0, Ordering::Release);
-            hdr.capture_active.store(0, Ordering::Release);
-            hdr.mixer_volume.store(self.render_state.mixer_volume.load(Ordering::Acquire), Ordering::Release);
-            hdr.mixer_muted
-                .store(u32::from(self.render_state.mixer_muted.load(Ordering::Acquire)), Ordering::Release);
-
             self.render_state.pb_tail.store(0, Ordering::Release);
             self.pb_epoch = self.pb_epoch.wrapping_add(1).max(1);
             let pb_ring = self.shm.ring_hdr_at(GH_AUDIO_PLAYBACK_RING_OFF as usize);
-            pb_ring.head.store(0, Ordering::Release);
-            pb_ring.tail.store(0, Ordering::Release);
-            pb_ring.irq_state.store(GH_IRQ_ALWAYS, Ordering::Release);
+            init_audio_ring(
+                pb_ring,
+                GH_AUDIO_QUEUE_PLAYBACK,
+                GH_AUDIO_PLAYBACK_RING_CAP,
+                GH_AUDIO_PLAYBACK_REGION_SIZE,
+                GH_BUS_RING_F_GUEST_TO_HOST,
+                GH_BUS_MSIX_AUDIO_PLAYBACK,
+            );
             pb_ring.epoch.store(self.pb_epoch, Ordering::Release);
 
             self.cap_state.head = 0;
             self.cap_state.frames_since_irq = 0;
             self.cap_epoch = self.cap_epoch.wrapping_add(1).max(1);
             let cap_ring = self.shm.ring_hdr_at(GH_AUDIO_CAPTURE_RING_OFF as usize);
-            cap_ring.head.store(0, Ordering::Release);
-            cap_ring.tail.store(0, Ordering::Release);
-            cap_ring.irq_state.store(GH_IRQ_ALWAYS, Ordering::Release);
+            init_audio_ring(
+                cap_ring,
+                GH_AUDIO_QUEUE_CAPTURE,
+                GH_AUDIO_CAPTURE_RING_CAP,
+                GH_AUDIO_CAPTURE_REGION_SIZE,
+                GH_BUS_RING_F_HOST_TO_GUEST,
+                GH_BUS_MSIX_AUDIO_CAPTURE,
+            );
             cap_ring.epoch.store(self.cap_epoch, Ordering::Release);
+
+            write_audio_header(
+                self.shm.audio_header(),
+                self.render_state.sample_rate,
+                self.render_state.channels as u16,
+                self.enable_capture,
+                self.render_state.mixer_volume.load(Ordering::Acquire),
+                self.render_state.mixer_muted.load(Ordering::Acquire),
+                self.render_state.pb_frames_consumed.load(Ordering::Acquire),
+                self.render_state.pb_underruns.load(Ordering::Acquire),
+                self.cap_state.frames_produced,
+                self.cap_state.overruns,
+            );
 
             self.render_state.frames_since_irq.store(0, Ordering::Relaxed);
         }
@@ -639,7 +658,7 @@ impl Drop for ManagerRuntime {
 }
 
 pub(super) fn handle_mic_listener_event(kq: &Poller, mic: &mut MicIngest) {
-    if let Some(client_fd) = mic.on_listener_readable() {
+    if let Some(client_fd) = mic.on_listener_readable(kq) {
         if kq.add_read(client_fd, TAG_MIC_CLIENT).is_err() {
             mic.disconnect_client();
         } else {
@@ -668,6 +687,7 @@ pub(super) fn audio_manager_loop(
 
     loop {
         let timeout = rt.next_timeout();
+        let timeout = mic_ingest.as_mut().map_or(timeout, |m| m.sync_timeout(&kq, timeout));
         let Ok(n) = kq.wait(&mut events, timeout) else {
             break;
         };

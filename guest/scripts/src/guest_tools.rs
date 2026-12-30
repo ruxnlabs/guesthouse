@@ -160,6 +160,7 @@ impl Tools {
                 Uninstall(more) => writeln!(text, "Invoke-Uninstall {more}").unwrap(),
             }
         }
+        text.push_str("foreach ($process in @($global:processes)) { End-Process $process.ProcessId }\n");
         // By a file, as it is longer than a command line may be.
         let file = self.scratch.path(&format!("story-{cut_at}.ps1"));
         fs::write(&file, text).unwrap();

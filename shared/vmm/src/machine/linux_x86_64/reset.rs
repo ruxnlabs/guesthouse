@@ -13,7 +13,7 @@ use crate::hypervisor::kvm::reset::KvmChipState;
 use crate::hypervisor::kvm::{KvmVcpuManager, KvmVm};
 use crate::machine::q35::boot::X86Boot;
 use crate::machine::q35::reset::{QUIET_TIMEOUT, RESET_PHASE_TIMEOUT, log_reset};
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMemory, Parking};
 use crate::psci::ExitReason;
 
 impl AssembledQ35Platform {
@@ -51,6 +51,7 @@ pub(super) struct WarmReset<'a> {
     pub(super) vm: &'a KvmVm,
     pub(super) boot: &'a X86Boot,
     pub(super) mem: &'a GuestMemory,
+    pub(super) huge_pages: Option<&'a Parking>,
 }
 
 impl WarmReset<'_> {
@@ -70,6 +71,7 @@ impl WarmReset<'_> {
         while let Some(cause) = vcpus.wait_for_reset() {
             let started = Instant::now();
             let coordinator = vcpus.coordinator();
+            let _parked = self.huge_pages.map(Parking::for_reset);
             let result = coordinator
                 .perform_reset(RESET_PHASE_TIMEOUT, || self.reset_machine(|| coordinator.is_shutting_down()));
             match result {

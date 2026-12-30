@@ -14,7 +14,7 @@ use super::shm::{
     FUSE_BATCH_FORGET_OP, FUSE_FORGET_OP, FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, FsCtrlAuthority,
     FuseOutHeader, GHFS_DB_FLAG_FORGET, GHFS_DB_FLAG_JUMBO, GHFS_DB_NOTIFY, GHFS_DB_REP, GHFS_DB_REQ,
     GHFS_MAX_REQ_LEN, GhfsDoorbell, LINUX_EBUSY, LINUX_ECONNRESET, LINUX_EINVAL, LINUX_ENODEV, PshmRegion,
-    restore_fs_ring_headers,
+    empty_fs_rings, restore_fs_ring_headers,
 };
 use super::supervisor_client::SupervisorEvent;
 use super::supervisor_proto::{RESPAWN_REASON_CRASH, RESPAWN_REASON_RESET};
@@ -34,7 +34,7 @@ use std::io;
 use std::mem::{align_of, size_of};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 // Readiness event tags
@@ -46,6 +46,11 @@ pub(super) const TAG_FSD_REP: usize = 5;
 const TAG_FSD_REQ: usize = 6;
 pub(super) const TAG_SUP_SOCK: usize = 7;
 const TAG_SUP_SOCK_WR: usize = 8;
+
+// What `reset_pending` holds. A machine's reset does all that a service's does, so the higher one wins.
+pub(super) const NO_RESET: u8 = 0;
+pub(super) const RESET_SERVICE: u8 = 1;
+pub(super) const RESET_MACHINE: u8 = 2;
 
 const TX_QUEUE_CAP: usize = (GH_FS_DEPTH + GH_FS_INVAL_RING + 32) as usize;
 const INVAL_TX_HIGH_WATERMARK: usize = 256;
@@ -71,7 +76,7 @@ pub(super) struct FsWorker {
     doorbells: Arc<[Doorbell; GH_FS_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     inval_pipe: Arc<PipePair>,
-    reset_pending: Arc<AtomicBool>,
+    reset_pending: Arc<AtomicU8>,
     telemetry: FsWorkerTelemetry,
     callbacks: Arc<HostCallbacks>,
     on_epoch_bump: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -116,7 +121,7 @@ impl FsWorker {
         doorbells: Arc<[Doorbell; GH_FS_NUM_QUEUES as usize]>,
         stop_pipe: Arc<PipePair>,
         inval_pipe: Arc<PipePair>,
-        reset_pending: Arc<AtomicBool>,
+        reset_pending: Arc<AtomicU8>,
         telemetry: FsWorkerTelemetry,
         callbacks: Arc<HostCallbacks>,
         on_epoch_bump: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -176,9 +181,7 @@ impl FsWorker {
                 Err(_) => break,
             };
 
-            if self.reset_pending.swap(false, Ordering::AcqRel) {
-                self.handle_host_reset();
-            }
+            self.handle_pending_reset();
 
             let mut should_stop = false;
             for ev in &events[..n] {
@@ -199,9 +202,7 @@ impl FsWorker {
                     }
                     TAG_INVAL => {
                         self.inval_pipe.drain();
-                        if self.reset_pending.swap(false, Ordering::AcqRel) {
-                            self.handle_host_reset();
-                        }
+                        self.handle_pending_reset();
                         self.drain_local_inval_queue();
                     }
                     TAG_FSD_REP => {
@@ -846,6 +847,20 @@ impl FsWorker {
     fn request_supervised_respawn(&mut self, reason: u64) {
         if !self.backend.request_supervised_respawn(&self.kq, TAG_SUP_SOCK_WR, reason) {
             self.handle_supervisor_disconnect();
+        }
+    }
+
+    fn handle_pending_reset(&mut self) {
+        let kind = self.reset_pending.swap(NO_RESET, Ordering::AcqRel);
+        if kind == RESET_MACHINE {
+            // First of all, and before the old helper is waited for: the next guest is starting.
+            self.in_flight.fill(None);
+            self.jumbo_busy = false;
+            self.notify_acked_tail = self.notify_head;
+            empty_fs_rings(&self.shm, self.req_tail, self.rep_head, self.notify_head);
+        }
+        if kind != NO_RESET {
+            self.handle_host_reset();
         }
     }
 

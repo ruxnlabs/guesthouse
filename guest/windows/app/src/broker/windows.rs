@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 mod console;
-mod launch;
-mod pipe;
+pub(crate) mod launch;
+pub(crate) mod pipe;
 pub(crate) mod rendezvous;
 mod requests;
 mod running;
-mod sys;
-mod who;
+pub(crate) mod sys;
+pub(crate) mod who;
 
 /// Where the broker's log lines go.
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;

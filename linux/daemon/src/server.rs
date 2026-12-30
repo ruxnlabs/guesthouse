@@ -7,6 +7,7 @@ use crate::card_wake::CardWake;
 use crate::control::{ControlPort, MOST_CLIENTS};
 use crate::display_note::{self, ScreenNote};
 use crate::gpu_note::write_note;
+use crate::lens_log::{DEFAULT_MAX_FILE_BYTES, LensLog};
 use crate::park::{self, Op, State};
 use crate::ports::{Connection, Connections, Port, readable, wait};
 use crate::router::{Channel, Router};
@@ -16,7 +17,7 @@ use guesthouse_backend::{Backend, GuestMemory};
 use guesthouse_core::{Session, Waiting};
 use guesthouse_frame_socket::MIRROR_SOCKET_NAME;
 use guesthouse_messages::indirect::Look;
-use guesthouse_transport::FrameStream;
+use guesthouse_transport::{FLAG_ANSWER_RESETS, FrameKind};
 use std::fs::{self, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -92,6 +93,8 @@ pub struct Server<B, M> {
     use_note: UseNote,
     /// Video memory currently moved off the card while paused, so changes tell the app.
     said_released: u64,
+    /// Optional off-by-default JSONL event writer for L0 Lens telemetry.
+    lens_log: Option<LensLog>,
 }
 
 impl<B: Backend, M: GuestMemory> Server<B, M> {
@@ -110,7 +113,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             }
             let listener = UnixListener::bind(&path)?;
             fs::set_permissions(&path, Permissions::from_mode(OWNER_ONLY))?;
-            ports.push(Port { channel, listener, connection: None, backlog: false });
+            ports.push(Port::new(channel, listener));
         }
         let viewers = ViewerPort::bind(run_folder, Role::Viewer)?;
         let control = ControlPort::bind(run_folder)?;
@@ -137,6 +140,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             said_screen: None,
             use_note,
             said_released: 0,
+            lens_log: None,
         })
     }
 
@@ -146,6 +150,15 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     pub fn serve_mirror(&mut self) -> io::Result<()> {
         self.mirror = Some(ViewerPort::bind(&self.run_folder, Role::Mirror)?);
         log::info!("serving a mirror on {}", self.run_folder.join(MIRROR_SOCKET_NAME).display());
+        Ok(())
+    }
+
+    /// Enables optional off-by-default JSONL event logging to `lens-events.jsonl` in the run
+    /// folder. Call before the seccomp jail locks down file opens.
+    pub fn enable_lens_log(&mut self, vm_name: &str) -> io::Result<()> {
+        self.lens_log = Some(LensLog::open(&self.run_folder, vm_name, DEFAULT_MAX_FILE_BYTES)?);
+        self.router.session_mut().set_lens_events_enabled(true);
+        log::info!("lens event log enabled for VM {vm_name}");
         Ok(())
     }
 
@@ -298,7 +311,14 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
                 let (stream, _) = self.ports[index].listener.accept()?;
                 log::info!("QEMU connected to {:?}", self.ports[index].channel);
                 self.qemu_seen = true;
-                self.ports[index].connection = Some(Connection { stream, frames: FrameStream::new() });
+                let mut connection = Connection::new(stream);
+                connection.never_waits = self
+                    .ports
+                    .iter()
+                    .filter_map(|port| port.connection.as_ref())
+                    .any(|other| other.never_waits);
+                self.ports[index].connection = Some(connection);
+                self.ports[index].said_closed = false;
             }
         }
         let partial = self
@@ -339,6 +359,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         while let Some(index) = self.ports.iter().position(|port| port.backlog) {
             self.handle_frames(index);
         }
+        while let Some(index) =
+            self.ports.iter().position(|port| port.connection.is_none() && !port.said_closed)
+        {
+            self.close(index);
+        }
         // Not urgent, but the machine waits for it with no guest running.
         if self.router.owes_answers() && !self.waiting.any() {
             self.waiting = Waiting::Background;
@@ -354,7 +379,16 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             self.said_released = released;
             self.use_note.guest_spoke();
         }
-        self.use_note.tell(Instant::now(), || session.video_use());
+        let published_video = self.use_note.tell(Instant::now(), || session.video_use());
+        if let Some(lens_log) = &mut self.lens_log {
+            let events = self.router.session_mut().drain_lens_events();
+            if !events.is_empty() {
+                lens_log.write_events(&events);
+            }
+            if let Some(video) = published_video {
+                lens_log.write_video_use(video);
+            }
+        }
         Ok(())
     }
 
@@ -401,19 +435,27 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         let channel = self.ports[index].channel;
         loop {
             self.ports[index].backlog = false;
-            let Some(connection) = &mut self.ports[index].connection else { return };
+            let Some(connection) = &mut self.ports[index].connection else { return self.close(index) };
             // Taken out for the loop, as replies need the ports while a frame borrows from this.
             let mut frames = std::mem::take(&mut connection.frames);
             while let Some(frame) = frames.next_frame() {
+                // Only Guesthouse's own VMM asks for this, and it never waits to write. The other
+                // channel is its as well, and may not get a turn before a send here waits.
+                if frame.header.kind == FrameKind::ChannelOpened
+                    && frame.header.flags.0 & FLAG_ANSWER_RESETS != 0
+                {
+                    for connection in self.ports.iter_mut().filter_map(|port| port.connection.as_mut()) {
+                        connection.never_waits = true;
+                    }
+                }
                 let mut sink = Connections { ports: &mut self.ports, scratch: &mut self.scratch };
                 if let Err(error) = self.router.handle_frame(channel, frame, &mut sink) {
                     log::warn!("{channel:?}: {error}");
                     return self.close(index);
                 }
             }
-            let Some(connection) = &mut self.ports[index].connection else {
-                return log::info!("{channel:?}: connection closed");
-            };
+            // A send can close it, and then the log is still to say how far things went.
+            let Some(connection) = &mut self.ports[index].connection else { return self.close(index) };
             // A reply that waited for room took in what QEMU sent meanwhile. It goes behind what
             // this loop had left, and its whole frames are handled now.
             let later = std::mem::replace(&mut connection.frames, frames);
@@ -426,7 +468,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
 
     fn close(&mut self, index: usize) {
         log::info!("{:?}: connection closed", self.ports[index].channel);
+        // Said here and not as the daemon ends, which may come by a signal.
+        self.ports[index].say_most_taken_in();
+        self.router.session_mut().say_most_held();
         self.ports[index].connection = None;
+        self.ports[index].said_closed = true;
         self.ports[index].backlog = false;
     }
 }

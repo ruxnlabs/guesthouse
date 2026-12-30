@@ -11,6 +11,12 @@ use crate::devices::vmbus::synic::new_eventfd;
 
 pub(crate) struct Wake(File);
 
+impl super::HelperNetCard {
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.shared.bridge.hold_guest(paused);
+    }
+}
+
 /// Has the helper forget the guest's connections.
 pub(crate) fn reset(bridge: &NetHelperFrameBridge, _wanted: impl Fn() -> bool) {
     bridge.reset();
@@ -19,6 +25,10 @@ pub(crate) fn reset(bridge: &NetHelperFrameBridge, _wanted: impl Fn() -> bool) {
 impl Wake {
     pub(crate) fn new(_bridge: &NetHelperFrameBridge) -> io::Result<Self> {
         new_eventfd().map(Self)
+    }
+
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
     }
 
     pub(crate) fn kick(&self) {

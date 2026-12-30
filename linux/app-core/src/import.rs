@@ -4,8 +4,9 @@
 //! - Each file's name must be a plain one inside the machine's folder, and each is made new, for this
 //!   user alone. A file that's damaged or cut short stops the import, and nothing is left of it.
 //! - The settings are read into a machine's own type, and only what isn't this PC's is taken from
-//!   them. Paths, the shared folder, host drives, port forwards, the bridge and the jail's setting
-//!   are this PC's, and come from here or not at all. The MAC and the card are chosen here.
+//!   them. Paths, the shared folder, host drives, PCI devices, port forwards, the bridge and the
+//!   jail's setting are this PC's, and come from here or not at all. The MAC and the card are chosen
+//!   here.
 //! - A machine from the native backend stays on it, with a raw disk, which names no file whatever is in
 //!   it: a raw disk is only ever read as one. Its packed parts are checked as they are written, as
 //!   [`crate::disk_image::packed`] says.
@@ -17,7 +18,7 @@
 
 use crate::carry::{Member, Reader};
 use crate::context::Context;
-use crate::disk_image::format::RAW_DISK_FILE;
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::header::{check_stands_alone, looks_like_qcow2};
 use crate::disk_image::limited_qemu_img;
 use crate::disk_image::packed::Unpacking;
@@ -30,12 +31,14 @@ use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE, new_id, unused_mac};
 use crate::log::write_log;
 use crate::machine::{Kind, MACHINE_FILE, Machine};
-use crate::native_limits::check_native;
+use crate::native_limits::{check_native, strip_qemu_hint};
 use crate::network::Mode;
+use crate::new_folder::with_a_free_name;
 use crate::render_cards::render_cards;
 use crate::settings::{max_vram_gib_for, write_json};
 use crate::token_change::plan_token_change_at;
 use crate::vmm_backend::VmmBackend;
+use crate::which_machine::{FolderId, ReadFrom};
 use guesthouse_snapshot_core::linux_host::is_snapshot_tag;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -85,18 +88,14 @@ fn machine_from(
     if host_specific.iter().any(|value| names_its_pc(value))
         || !carried.drives.is_empty()
         || carried.starts_from_drive()
+        || !carried.pci_devices.is_empty()
         || !carried.forwards.is_empty()
     {
         notes.push(
-            "The shared folder, host drives and port forwards are the other PC's, so they were left out."
+            "The shared folder, host drives, PCI devices and port forwards are the other PC's, so they were left out."
                 .to_owned(),
         );
     }
-    let vars = if carried.vars.is_empty() || carried.kind == Kind::Linux {
-        String::new()
-    } else {
-        in_folder(FIRMWARE_FILE)
-    };
     if carried.clipboard || carried.linux_gpu {
         notes.push(
             "The shared clipboard and the Linux GPU preview are off until you turn them on here.".to_owned(),
@@ -121,7 +120,13 @@ fn machine_from(
         )?,
     };
     // One whose settings said native, and whose disk was still a qcow2, is a machine for QEMU.
-    let native = accepted::is_native(carried);
+    let raw = accepted::is_raw(carried);
+    if carried.disk_format == Some(DiskFormat::Raw) && !raw {
+        return Err(Failure::new("The export does not name a raw disk this machine can use."));
+    }
+    let native = raw && carried.vmm_backend == VmmBackend::Native;
+    let has_vars = if carried.kind == Kind::Linux { native } else { !carried.vars.is_empty() };
+    let vars = if has_vars { in_folder(FIRMWARE_FILE) } else { String::new() };
     // Only what is the guest's own or a choice about how it shows is taken, field by field, so a
     // setting added later is this PC's until it's added here.
     let mut machine = Machine {
@@ -143,7 +148,7 @@ fn machine_from(
         passt: carried.passt,
         mac: unused_mac(context),
         gpu_preview: carried.gpu_preview,
-        sound: carried.sound,
+        sound: carried.sound && !(native && carried.kind == Kind::Linux),
         user: carried.user.clone(),
         window_speed_off: carried.window_speed_off,
         file_drop_off: carried.file_drop_off,
@@ -153,36 +158,116 @@ fn machine_from(
         // Where a start moved a Windows machine's disk and card: its Windows boots from there.
         virtio_disk: carried.kind == Kind::Windows && carried.virtio_disk,
         virtio_net: carried.kind == Kind::Windows && carried.virtio_net,
+        // Keep an explicit Hyper-V card choice for guest kinds that can use it on the native
+        // backend, whichever backend the machine runs on now. Legacy exports without `netvsp`
+        // still default native Windows without NetKVM to NetVSP on x86-64 so it can start.
+        netvsp: {
+            let explicit = carried.netvsp
+                && (carried.kind == Kind::Windows
+                    || (carried.kind == Kind::Plain
+                        && opencore.is_empty()
+                        && android_data.is_empty()
+                        && !carried.own_linux_gpu()));
+            let legacy_native_windows = native
+                && carried.kind == Kind::Windows
+                && cfg!(target_arch = "x86_64")
+                && !carried.virtio_net;
+            explicit || legacy_native_windows
+        },
         opencore,
         android_data,
         android_play: carried.android_play,
         throwaway: carried.throwaway,
         vmm_backend: if native { VmmBackend::Native } else { VmmBackend::Qemu },
-        ..Machine::new(&id, name.trim(), &in_folder(if native { RAW_DISK_FILE } else { DISK_FILE }), &vars)
+        disk_format: carried.disk_format,
+        ..Machine::new(&id, name.trim(), &in_folder(if raw { RAW_DISK_FILE } else { DISK_FILE }), &vars)
     };
     if carried.network_mode == Mode::Bridged {
         notes.push("It was on a bridge there, and is on NAT here. Its network settings can put it on a bridge of this PC's.".to_owned());
     }
-    if native {
-        notes.push(match check_native(context, &machine) {
-            Ok(()) => "It runs on the native backend, as it did there.".to_owned(),
-            Err(why) => format!(
-                "It is for the native backend, as it was there, and can't start on it here. {why} guesthouse-vm \
-                 set {} backend qemu moves it to QEMU.",
-                machine.id
-            ),
-        });
-    } else if carried.vmm_backend == VmmBackend::Native {
-        notes.push("It ran on the native backend there, and runs on QEMU here.".to_owned());
-    }
     choose_card(context, &mut machine, carried, notes)?;
     fit_to_this_pc(context, &mut machine, notes);
+    if native {
+        notes.push(native_note(context, &machine, false));
+    } else {
+        if carried.vmm_backend == VmmBackend::Native {
+            notes.push("It ran on the native backend there, and runs on QEMU here.".to_owned());
+        }
+        if machine.netvsp && !(machine.kind == Kind::Windows && machine.virtio_net) {
+            if !cfg!(target_arch = "x86_64") {
+                notes.push(
+                    "It keeps the Hyper-V network card saved for the native backend, which is only \
+                     available on x86-64 hosts. On QEMU that setting is unused."
+                        .to_owned(),
+                );
+            } else if let Some(why) = crate::native_vmm::net::netvsp_helper_problem(context) {
+                notes.push(format!(
+                    "It keeps the Hyper-V network card saved for the native backend, which can't be \
+                     used here: {why} On QEMU that setting is unused."
+                ));
+            }
+        }
+    }
     let cap = max_vram_gib_for(context, &machine);
     if machine.vram_gib > cap {
         machine.vram_gib = 0;
         notes.push("Its video memory cap was more than this PC's card has, so it has none.".to_owned());
     }
     Ok(machine)
+}
+
+/// Tells the user whether an imported native machine can start here, and gives a working way out if it
+/// cannot. A Windows machine booting from the native virtio disk or carrying an unfinished controller
+/// trial cannot switch directly to QEMU without first starting on the native backend.
+fn native_note(context: &Context, machine: &Machine, pending_trial: bool) -> String {
+    let missing_vmm = crate::vmm_backend::find_native_vmm_binaries(&context.paths).is_none();
+    match check_native(context, machine) {
+        Ok(()) => "It runs on the native backend, as it did there.".to_owned(),
+        Err(why) if machine.kind == Kind::Linux => format!(
+            "This Ubuntu machine needs the native backend it was installed on. {}",
+            strip_qemu_hint(&why.0)
+        ),
+        Err(why) if machine.kind == Kind::Windows && machine.virtio_disk => {
+            let why = strip_qemu_hint(&why.0);
+            if missing_vmm {
+                format!(
+                    "It is for the native backend, as it was there, and can't start on it here. {why} \
+                     Windows boots from the native virtio disk, so it can't switch to QEMU here until it \
+                     moves back to NVMe: provide the native backend here to move it, or on the source PC \
+                     run guesthouse-vm set NAME virtio-disk off, start and shut it down once, and export \
+                     it again."
+                )
+            } else {
+                format!(
+                    "It is for the native backend, as it was there, and can't start on it here. {why} \
+                     Windows boots from the native virtio disk, so it can't switch to QEMU before moving \
+                     back to NVMe."
+                )
+            }
+        }
+        Err(why) if machine.kind == Kind::Windows && pending_trial => {
+            let why = strip_qemu_hint(&why.0);
+            if missing_vmm {
+                format!(
+                    "It is for the native backend, as it was there, and can't start on it here. {why} \
+                     Windows has an unfinished disk controller move, so it can't switch to QEMU here \
+                     until it starts once on the native backend: provide the native backend here, or \
+                     start and shut it down once on the source PC and export it again."
+                )
+            } else {
+                format!(
+                    "It is for the native backend, as it was there, and can't start on it here. {why} \
+                     Windows has an unfinished disk controller move, so it can't switch to QEMU before \
+                     finishing it on the native backend."
+                )
+            }
+        }
+        Err(why) => format!(
+            "It is for the native backend, as it was there, and can't start on it here. {why} \
+             guesthouse-vm set {} backend qemu moves it to QEMU.",
+            machine.id
+        ),
+    }
 }
 
 /// Cores and RAM no more than this PC has, as the settings would take any number.
@@ -332,8 +417,6 @@ pub fn import(
     if name.trim().is_empty() {
         return Err(Failure::new("The machine needs a name."));
     }
-    let mut notes = Vec::new();
-    let machine = machine_from(context, &carried, &name, &mut notes)?;
     fs::create_dir_all(&context.paths.machines)?;
     let (gib, free) = (size as f64 / GIB as f64, free_gib(&context.paths.machines)?);
     if free < gib + SPARE_GIB {
@@ -344,16 +427,17 @@ pub fn import(
         )));
     }
     sweep_abandoned(context);
-    let staging = Staging::new(context, &machine)?;
+    let plan = || {
+        let mut notes = Vec::new();
+        machine_from(context, &carried, &name, &mut notes).map(|machine| (machine, notes))
+    };
+    let ((mut machine, mut notes), staging) =
+        with_a_free_name(plan, |(machine, _)| Staging::new(context, machine))?;
     step(&format!("Reading {gib:.1} GiB"));
     let made = make(context, &mut reader, &carried, &machine, &staging, &mut notes, step);
-    if made.is_err() {
-        let _ = fs::remove_dir_all(&staging.root);
-        let _ = fs::remove_dir(crate::duplicate::staging_root(context));
-        made?;
-    }
-    let _ = fs::remove_dir_all(&staging.root);
-    let _ = fs::remove_dir(crate::duplicate::staging_root(context));
+    staging.take_away(context);
+    made?;
+    machine.read_from = ReadFrom(FolderId::of(&machine.folder(context)));
     let _ = write_log(context, &format!("{} was imported from {}", machine.id, file.display()));
     Ok(Imported { machine, notes })
 }
@@ -416,11 +500,24 @@ fn make(
     if let Some(missing) = wanted.iter().find(|path| !folder.join(path).is_file()) {
         return Err(Failure(format!("The export has no {}, which the machine needs.", missing.display())));
     }
-    if machine.vmm_backend != VmmBackend::Native {
+    if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
         step("Checking the disk");
         check_disk(&folder.join(DISK_FILE))?;
     }
     accepted::finish(&folder, !machine.vars.is_empty(), notes)?;
+    if machine.vmm_backend == VmmBackend::Native
+        && machine.kind == Kind::Windows
+        && !machine.virtio_disk
+        && (folder.join("nvme-trial").exists() || folder.join("virtio-disk-trial").exists())
+    {
+        let before = native_note(context, machine, false);
+        let updated = native_note(context, machine, true);
+        if before != updated
+            && let Some(entry) = notes.iter_mut().find(|note| **note == before)
+        {
+            *entry = updated;
+        }
+    }
     if left_out > 0 {
         notes.push(left_out_note(left_out));
     }
@@ -435,8 +532,7 @@ fn make(
         return Err(Failure(problem));
     }
     write_json(&folder.join(MACHINE_FILE), machine)?;
-    fs::rename(&folder, machine.folder(context))?;
-    Ok(())
+    staging.put_in_place(context, machine)
 }
 
 fn left_out_note(count: usize) -> String {

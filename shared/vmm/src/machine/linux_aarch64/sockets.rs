@@ -29,19 +29,6 @@ impl MmioDevice for InteractiveUart {
     }
 }
 
-pub(super) struct RuntimePath {
-    pub(super) path: PathBuf,
-    pub(super) inode: u64,
-}
-
-impl Drop for RuntimePath {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.ino() == self.inode) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 pub(super) enum StreamDevice {
     Serial(Arc<Pl011>, Arc<SerialTx>),
     Camera(Arc<XhciPci>),
@@ -78,7 +65,7 @@ impl BoundArmSocket {
         }
         let (listener, inode) =
             crate::arch::x86_64::serial::bind_socket_0600(path, true, |stage| UnixListener::bind(stage))?;
-        let guard = RuntimePath { path: path.to_owned(), inode };
+        let guard = RuntimePath::socket(path, inode);
         listener.set_nonblocking(true)?;
         Ok(Self { listener, device, _path: guard })
     }
@@ -121,9 +108,15 @@ impl BoundArmSocket {
                             Err(e)
                                 if matches!(
                                     e.kind(),
-                                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                                    io::ErrorKind::Interrupted
+                                        | io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::ConnectionAborted
                                 ) =>
                             {
+                                continue;
+                            }
+                            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
                                 continue;
                             }
                             Err(e) => return Err(e),

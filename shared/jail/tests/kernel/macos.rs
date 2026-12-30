@@ -24,6 +24,8 @@ const CASE_VARIABLE: &str = "JAIL_TEST_CASE";
 const FOLDER_VARIABLE: &str = "JAIL_TEST_FOLDER";
 /// Makes the program the keeper's visitor, which connects to the socket it names.
 const VISITOR_VARIABLE: &str = "JAIL_TEST_VISITOR";
+/// Helper child stage for `agent_broker_boundaries` (`"hold"` or a client socket path to ping).
+const AGENT_BROKER_CHILD_VAR: &str = "JAIL_TEST_AGENT_BROKER_CHILD";
 /// Runs the case for Apple's named profiles too, which ends its child and leaves a crash report.
 const NAMED_VARIABLE: &str = "JAIL_TEST_NAMED";
 /// Services one of which is there in any session of a user, the window server's first.
@@ -602,7 +604,273 @@ fn vmm_strict_boundaries() {
     fs::remove_file(&own_file).unwrap();
 }
 
-const CASES: [(&str, fn()); 17] = [
+fn run_agent_broker_child(arg: &str) {
+    let mut go = [0u8; 1];
+    if arg == "hold" {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        return;
+    }
+    std::io::stdin().read_exact(&mut go).unwrap();
+    let mut stream = UnixStream::connect(arg).expect("visitor connect to client_socket");
+    stream.write_all(b"ping").unwrap();
+    let mut pong = [0u8; 4];
+    stream.read_exact(&mut pong).unwrap();
+    assert_eq!(&pong, b"pong");
+}
+
+/// Real macOS kernel Seatbelt verification of `plans::agent_broker`:
+/// - Positive: connect to `guest_socket`, `setsockopt(SO_NOSIGPIPE)`, stat both distinct
+///   `guest_socket.parent()` and `client_socket.parent()`, bind, `chmod(0o600)`, stat, accept,
+///   and `getpeereid` on `client_socket`, `thread::spawn`, unlink + re-bind `client_socket`, read
+///   `vmm_pid_file`, and watch a live child PID via `EVFILT_PROC` `NOTE_EXIT`.
+/// - Negative: writing file data (`file-write-data`) at `client_socket`, `/etc/passwd`, `$HOME`,
+///   directory listings, sibling file read/write/unlink, writing `vmm_pid_file`, connecting to
+///   another Unix or TCP/UDP socket, binding another Unix/TCP/UDP socket, `fork`, `posix_spawn`,
+///   and foreign Mach services (`com.apple.FSEvents`, `com.apple.WindowServer`).
+fn agent_broker_boundaries() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::time::Duration;
+
+    struct ChildGuard {
+        stdin: Option<process::ChildStdin>,
+        child: Option<process::Child>,
+    }
+
+    impl ChildGuard {
+        fn new(mut child: process::Child) -> Self {
+            let stdin = child.stdin.take();
+            Self { stdin, child: Some(child) }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.as_ref().expect("child still owned").id()
+        }
+
+        fn wait_within(&mut self, timeout: Duration) -> process::ExitStatus {
+            let child = self.child.as_mut().expect("child still owned");
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait().expect("try_wait helper child") {
+                    self.child = None;
+                    return status;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(self.stdin.take());
+            let _ = child.kill();
+            let status = child.try_wait().ok().flatten();
+            self.child = None;
+            panic!("helper child timed out after {timeout:?} (status: {status:?})");
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            if let Some(mut child) = self.child.take() {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = child.kill();
+                let _ = child.try_wait();
+            }
+        }
+    }
+
+    fn accept_within(listener: &UnixListener, timeout: Duration) -> UnixStream {
+        listener.set_nonblocking(true).expect("set_nonblocking on listener");
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("set blocking on accepted stream");
+                    stream.set_read_timeout(Some(timeout)).expect("set read timeout");
+                    stream.set_write_timeout(Some(timeout)).expect("set write timeout");
+                    return stream;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+        panic!("timed out accepting Unix connection after {timeout:?}");
+    }
+
+    let folder = folder();
+    let guest_dir = folder.join("g");
+    let client_dir = folder.join("c");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::create_dir_all(&client_dir).unwrap();
+
+    let guest_sock = guest_dir.join("agent-v2g.sock");
+    let client_sock = client_dir.join("agent-v2.sock");
+    let pid_file = folder.join("vmm.pid");
+    let sibling = client_dir.join("sibling.txt");
+    fs::write(&sibling, "keep").unwrap();
+    // Pre-create a regular file at `client_sock` before entering Seatbelt to verify
+    // `file-write-data` and `file-read-data` are refused on an existing path there before unlinking.
+    fs::write(&client_sock, "stale").unwrap();
+
+    let guest_listener = UnixListener::bind(&guest_sock).unwrap();
+    let outside = Outside::make(&folder);
+    let exe = env::current_exe().unwrap();
+
+    let mut fake_vmm = ChildGuard::new(
+        Command::new(&exe)
+            .env(AGENT_BROKER_CHILD_VAR, "hold")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn fake vmm holder"),
+    );
+    fs::write(&pid_file, format!("{}\n", fake_vmm.id())).unwrap();
+
+    let mut visitor = ChildGuard::new(
+        Command::new(&exe)
+            .env(AGENT_BROKER_CHILD_VAR, &client_sock)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn client_socket visitor"),
+    );
+
+    let plan = plans::agent_broker(&guest_sock, &client_sock, Some(&pid_file)).unwrap();
+    let applied = macos::apply(&plan).unwrap();
+    assert_eq!(applied.otherwise, Otherwise::Refused);
+    assert!(!applied.network && !applied.programs && applied.services == 0);
+
+    // Positive 1: stat both guest_socket.parent() and client_socket.parent() (distinct folders).
+    assert!(guest_dir.exists(), "stat guest_socket.parent() must succeed");
+    assert!(client_dir.exists(), "stat client_socket.parent() must succeed");
+
+    // Positive 2: connect to guest_socket + SO_NOSIGPIPE + round-trip.
+    let mut guest_conn = UnixStream::connect(&guest_sock).expect("connect to permitted guest_socket");
+    let on: libc::c_int = 1;
+    // SAFETY: `guest_conn` is a live Unix socket fd and `on` is a valid `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            guest_conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const on).cast(),
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "setsockopt(SO_NOSIGPIPE) failed: {}", std::io::Error::last_os_error());
+    let mut guest_peer = accept_within(&guest_listener, Duration::from_secs(5));
+    guest_conn.write_all(b"hi").unwrap();
+    let mut hi = [0u8; 2];
+    guest_peer.read_exact(&mut hi).unwrap();
+    assert_eq!(&hi, b"hi");
+
+    // Negative check on pre-existing path at client_socket: `file-write-data` and `file-read-data`
+    // are NOT granted (only `file-write-create`, `file-write-mode`, `file-write-unlink`, `stat`).
+    assert!(
+        refused(fs::OpenOptions::new().write(true).open(&client_sock)),
+        "file-write-data on existing client_socket path must be refused"
+    );
+    assert!(refused(fs::read(&client_sock)), "file-read-data on client_socket path must be refused");
+    fs::remove_file(&client_sock).expect("unlink stale path at client_socket");
+
+    // Positive 3: bind + chmod(0o600) + symlink_metadata + accept + getpeereid on client_socket.
+    let client_listener = UnixListener::bind(&client_sock).expect("bind permitted client_socket");
+    fs::set_permissions(&client_sock, fs::Permissions::from_mode(0o600)).expect("chmod client_socket 0600");
+    let meta = fs::symlink_metadata(&client_sock).expect("stat client_socket");
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+
+    // Negative check while client_socket exists: broker itself must not connect to client_socket.
+    assert!(refused(UnixStream::connect(&client_sock)), "connecting to client_socket must be refused");
+
+    visitor.stdin.as_mut().unwrap().write_all(b"g").unwrap();
+    drop(visitor.stdin.take());
+    let mut accepted = accept_within(&client_listener, Duration::from_secs(5));
+    let mut peer_uid: libc::uid_t = 0;
+    let mut peer_gid: libc::gid_t = 0;
+    // SAFETY: `accepted` is a live Unix stream and both outputs are valid stack locals.
+    let peereid_rc = unsafe { libc::getpeereid(accepted.as_raw_fd(), &raw mut peer_uid, &raw mut peer_gid) };
+    assert_eq!(peereid_rc, 0, "getpeereid failed: {}", std::io::Error::last_os_error());
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    assert_eq!(peer_uid, unsafe { libc::geteuid() });
+
+    // Positive 4: thread::spawn + client I/O inside Seatbelt.
+    let io_thread = std::thread::spawn(move || {
+        let mut ping = [0u8; 4];
+        accepted.read_exact(&mut ping).unwrap();
+        assert_eq!(&ping, b"ping");
+        accepted.write_all(b"pong").unwrap();
+    });
+    io_thread.join().unwrap();
+    assert!(visitor.wait_within(Duration::from_secs(5)).success(), "visitor round-trip must succeed");
+
+    // Positive 5: unlink client_socket and re-bind (matches guest reconnect lifecycle).
+    drop(client_listener);
+    fs::remove_file(&client_sock).expect("unlink permitted client_socket");
+    let client_listener2 = UnixListener::bind(&client_sock).expect("re-bind permitted client_socket");
+    fs::set_permissions(&client_sock, fs::Permissions::from_mode(0o600)).expect("re-chmod 0600");
+    drop(client_listener2);
+    fs::remove_file(&client_sock).expect("unlink re-bound client_socket");
+
+    // Positive 6: read vmm_pid_file, probe live PID, and watch its exit via EVFILT_PROC.
+    let read_pid: libc::pid_t =
+        fs::read_to_string(&pid_file).expect("read permitted vmm_pid_file").trim().parse().unwrap();
+    assert_eq!(read_pid, fake_vmm.id() as libc::pid_t);
+    // SAFETY: `kill(pid, 0)` only checks existence without sending a signal.
+    let probe_rc = unsafe { libc::kill(read_pid, 0) };
+    assert!(
+        probe_rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
+        "live PID kill(pid, 0) must return 0 or EPERM inside Seatbelt"
+    );
+    // SAFETY: valid kqueue creation, EVFILT_PROC registration, and bounded wait for NOTE_EXIT.
+    unsafe {
+        let kq_raw = libc::kqueue();
+        assert!(kq_raw >= 0);
+        let kq = OwnedFd::from_raw_fd(kq_raw);
+        let kev = libc::kevent {
+            ident: read_pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let reg_ts = libc::timespec { tv_sec: 5, tv_nsec: 0 };
+        assert_eq!(libc::kevent(kq.as_raw_fd(), &kev, 1, std::ptr::null_mut(), 0, &raw const reg_ts), 0);
+        drop(fake_vmm.stdin.take());
+        let mut out: libc::kevent = mem::zeroed();
+        let wait_ts = libc::timespec { tv_sec: 5, tv_nsec: 0 };
+        assert_eq!(libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &raw mut out, 1, &raw const wait_ts), 1);
+        assert_ne!(out.fflags & libc::NOTE_EXIT, 0);
+    }
+    assert!(fake_vmm.wait_within(Duration::from_secs(5)).success());
+    // SAFETY: `read_pid` has been reaped; `kill(pid, 0)` must report ESRCH (not EPERM).
+    assert_eq!(unsafe { libc::kill(read_pid, 0) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+    // Negative probes: /etc/passwd, $HOME, directory listing, sibling access, writing vmm.pid,
+    // binding/connecting other sockets, fork/posix_spawn, and foreign Mach services.
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    if let Some(home) = env::var_os("HOME") {
+        assert!(refused(fs::read_dir(PathBuf::from(home))), "listing $HOME");
+    }
+    assert!(refused(fs::read_dir(&guest_dir)), "listing guest_socket parent");
+    assert!(refused(fs::read_dir(&client_dir)), "listing client_socket parent");
+    assert!(refused(fs::read(&sibling)), "reading sibling file");
+    assert!(refused(fs::write(&sibling, "x")), "writing sibling file");
+    assert!(refused(fs::remove_file(&sibling)), "unlinking sibling file");
+    assert!(refused(fs::write(client_dir.join("new.txt"), "x")), "creating sibling file");
+    assert!(refused(fs::write(&pid_file, "999\n")), "writing vmm_pid_file");
+    assert!(refused(UnixListener::bind(client_dir.join("other2.sock"))), "binding another Unix socket");
+    assert!(refused(TcpListener::bind(("127.0.0.1", 0))), "binding TCP socket");
+    outside.refused();
+    assert_eq!(look_up_status("com.apple.FSEvents"), BOOTSTRAP_NOT_PRIVILEGED);
+    assert_eq!(look_up_status("com.apple.WindowServer"), BOOTSTRAP_NOT_PRIVILEGED);
+}
+
+const CASES: [(&str, fn()); 18] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -613,6 +881,7 @@ const CASES: [(&str, fn()); 17] = [
     ("errors_leave_it_as_it_was", errors_leave_it_as_it_was),
     ("pvg_host_boundaries", pvg_host_boundaries),
     ("vmm_strict_boundaries", vmm_strict_boundaries),
+    ("agent_broker_boundaries", agent_broker_boundaries),
     ("net_helper_boundaries", helpers::net_helper_boundaries),
     ("net_helper_loopback_dns_boundaries", helpers::net_helper_loopback_dns_boundaries),
     ("net_helper_bridged_boundaries", helpers::net_helper_bridged_boundaries),
@@ -657,6 +926,10 @@ pub fn main() {
     }
     if let Some(socket) = env::var_os(VISITOR_VARIABLE) {
         visit(Path::new(&socket));
+        return;
+    }
+    if let Ok(arg) = env::var(AGENT_BROKER_CHILD_VAR) {
+        run_agent_broker_child(&arg);
         return;
     }
     if let Ok(case) = env::var(CASE_VARIABLE) {

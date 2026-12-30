@@ -1,0 +1,61 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 6bb26fa..cc3ae67 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1306,6 +1306,11 @@ public:
+         auto src_planar_count = src_format.PlanarCount;
+
++        // Metal has no copy between a depth format and a colour one. A typeless
++        // resource is either, by its flags: ask the texture, not the resource.
++        const bool dst_depth = DepthStencilPlanarFlags(dst->pixelFormat());
++        const bool src_depth = DepthStencilPlanarFlags(src->pixelFormat());
++
+         // copy between depth-stencil texture is tricky
+-        if (dst_planar_count > 1 || src_planar_count > 1) {
++        if (dst_planar_count > 1 || src_planar_count > 1 || dst_depth != src_depth) {
+           // in this path, one/both of dst/src would be depth-stencil texture
+
+@@ -1315,5 +1320,12 @@ public:
+           }
+
+-          auto texel_size = (dst_planar == 1 || src_planar == 1) ? 1 : 4;
++          const bool depth16 = dst->pixelFormat() == WMTPixelFormatDepth16Unorm ||
++                               src->pixelFormat() == WMTPixelFormatDepth16Unorm;
++          const uint32_t texel_size = (dst_planar == 1 || src_planar == 1) ? 1 : depth16 ? 2 : 4;
++          if (dst->sampleCount() > 1 || src->sampleCount() > 1 ||
++              (dst_depth != src_depth && (dst_depth ? src_format : dst_format).BytesPerTexel != texel_size)) {
++            WARN("CopyTextureRegion: no copy from format ", src_desc.Format, " to ", dst_desc.Format);
++            return;
++          }
+           auto width = src_box.right - src_box.left;
+           auto height = src_box.bottom - src_box.top;
+@@ -1443,7 +1455,27 @@ public:
+     }
+
+-    // TODO: handle reinterpret copy
++    // Two formats of one typeless family. The parts are copied one by one.
+     if (pDst->texture->pixelFormat() != pSrc->texture->pixelFormat()) {
+-      WARN("CopyResource: TODO: reinterpret copy");
++      MTL_DXGI_FORMAT_DESC DstFormat, SrcFormat;
++      if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), DstDesc.Format, DstFormat)) ||
++          FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), SrcDesc.Format, SrcFormat)) ||
++          DstFormat.BytesPerTexel != SrcFormat.BytesPerTexel || DstFormat.PlanarCount != SrcFormat.PlanarCount ||
++          (DstFormat.Flag ^ SrcFormat.Flag) & MTL_DXGI_FORMAT_BC || DstDesc.Width != SrcDesc.Width ||
++          DstDesc.Height != SrcDesc.Height || DstDesc.DepthOrArraySize != SrcDesc.DepthOrArraySize ||
++          DstDesc.MipLevels != SrcDesc.MipLevels || pDst->texture->sampleCount() > 1 ||
++          pSrc->texture->sampleCount() > 1) {
++        WARN("CopyResource: no copy from format ", SrcDesc.Format, " to ", DstDesc.Format);
++        return;
++      }
++      const UINT Layers = SrcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : SrcDesc.DepthOrArraySize;
++      const UINT Parts = DecomposeSubresource(SrcDesc, 0) * Layers * SrcFormat.PlanarCount;
++      for (UINT i = 0; i < Parts; i++) {
++        D3D12_TEXTURE_COPY_LOCATION Dst{}, Src{};
++        Dst.pResource = pDstResource;
++        Src.pResource = pSrcResource;
++        Dst.Type = Src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        Dst.SubresourceIndex = Src.SubresourceIndex = i;
++        CopyTextureRegion(&Dst, 0, 0, 0, &Src, nullptr);
++      }
+       return;
+     }

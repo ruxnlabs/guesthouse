@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::{KvmPauseState, KvmVmCoordinator, STOP_REKICK_INTERVAL};
+use super::{Control, KvmPauseState, KvmVmCoordinator, STOP_REKICK_INTERVAL};
 use crate::error::VmmError;
 use crate::hypervisor::kvm::reset::ResetCause;
 
@@ -14,10 +14,33 @@ impl KvmVmCoordinator {
     /// [`Self::wait_for_reset`] carries it out, so an exit handler may call this for its own
     /// vCPU. Requests arriving before that reset has finished join it.
     pub fn request_reset(&self, cause: ResetCause) {
+        let _ = self.try_request_reset(cause);
+    }
+
+    /// The control socket acknowledges a reset only once it has been latched. The disk
+    /// can run out of space between accepting the request and taking the pause lock.
+    pub(crate) fn try_request_reset(&self, cause: ResetCause) -> Result<(), &'static str> {
         {
             let mut st = self.pause.lock().unwrap();
-            if st.reset.is_some() || self.is_shutting_down() {
-                return;
+            if self.is_shutting_down() {
+                return Err("the VM is shutting down");
+            }
+            if st.reset.is_some() {
+                if cause == ResetCause::Host
+                    && let Some(space) = &st.reset_waiting_for
+                {
+                    return Err(space.flush_warning().unwrap_or(crate::storage::write_errors::FULL));
+                }
+                return Ok(());
+            }
+            if let Some(space) = self.last_saves.get().and_then(|saves| saves.space.get())
+                && !space.reset(true)
+            {
+                if cause == ResetCause::Host {
+                    return Err(space.flush_warning().unwrap_or(crate::storage::write_errors::FULL));
+                }
+                // A vCPU cannot tell the guest to ask again, nor wait here for its own park.
+                st.reset_waiting_for = Some(space.clone());
             }
             st.reset = Some(cause);
             self.pause_requested.store(true, Ordering::Release);
@@ -25,6 +48,7 @@ impl KvmVmCoordinator {
             self.resume_cvar.notify_all(); // Userspace HLT waiters must reach the barrier.
         }
         self.kick_all_vcpus();
+        Ok(())
     }
 
     /// Block until a reset is requested. `None` means the VM is ending instead.
@@ -33,6 +57,15 @@ impl KvmVmCoordinator {
         loop {
             if self.is_shutting_down() || st.exited.iter().all(|&exited| exited) {
                 return None;
+            }
+            if let Some(space) = st.reset_waiting_for.clone() {
+                drop(st);
+                if !space.wait_to_reset() {
+                    return None;
+                }
+                st = self.pause.lock().unwrap_or_else(|e| e.into_inner());
+                st.reset_waiting_for = None;
+                continue;
             }
             if let Some(cause) = &st.reset {
                 return Some(cause.clone());
@@ -52,6 +85,14 @@ impl KvmVmCoordinator {
         timeout: Duration,
         reset_platform: impl FnOnce() -> Result<(), VmmError>,
     ) -> Result<(), VmmError> {
+        // A reset requested during a pause or resume waits here, never on a vCPU.
+        // The reset latch keeps new host operations out until the handover below.
+        let st = self.pause.lock().unwrap();
+        drop(
+            self.parked_cvar
+                .wait_while(st, |st| st.control == Control::Active && !self.is_shutting_down())
+                .unwrap(),
+        );
         self.reset_phase(timeout, "park", |st, i| st.parked[i])?;
         reset_platform()?;
         {
@@ -68,6 +109,18 @@ impl KvmVmCoordinator {
         let mut st = self.pause.lock().unwrap();
         if let Some(err) = st.reload_error.take() {
             return Err(err);
+        }
+        if self.is_shutting_down() {
+            return Err(VmmError::Busy);
+        }
+        if let Control::AfterReset { stop } = st.control {
+            // Transfer the barrier without letting the guest request another reset in between.
+            st.paused |= stop;
+            st.control = Control::Active;
+            self.parked_cvar.notify_all();
+        }
+        if let Some(space) = self.last_saves.get().and_then(|saves| saves.space.get()) {
+            space.reset(false);
         }
         st.reset = None;
         self.pause_requested.store(st.any_barrier(), Ordering::Release);
@@ -216,6 +269,14 @@ mod tests {
             self.reloads.iter().map(|n| n.load(Ordering::SeqCst)).collect()
         }
 
+        fn wait_for_control(&self) {
+            let end = Instant::now() + WAIT;
+            while !matches!(self.coord.pause.lock().unwrap().control, Control::AfterReset { .. }) {
+                assert!(Instant::now() < end, "the host did not wait for the reset");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn finish(self, reason: ExitReason) {
             self.coord.request_shutdown(reason.clone());
             assert_eq!(self.coord.join_handles(self.threads), reason);
@@ -302,13 +363,10 @@ mod tests {
         guest.coord.request_reset(ResetCause::Host);
         guest.coord.request_reset(ResetCause::GuestPort); // Joins the pending one.
         assert_eq!(guest.coord.wait_for_reset(), Some(ResetCause::Host));
-        // stop() and cont() during the reset must neither block nor release a vCPU early.
         let coord = Arc::clone(&guest.coord);
         coord
             .perform_reset(WAIT, || {
-                coord.cont()?;
                 assert!(coord.is_paused());
-                coord.stop()?;
                 assert_eq!(guest.running.load(Ordering::SeqCst), 0);
                 Ok(())
             })
@@ -320,6 +378,195 @@ mod tests {
         guest.coord.cont().unwrap();
         assert!(!guest.coord.is_paused());
         assert_eq!(guest.clock.pauses.load(Ordering::Relaxed), guest.clock.resumes.load(Ordering::Relaxed));
+        guest.finish(ExitReason::Quit);
+    }
+
+    #[test]
+    fn a_guest_reset_before_the_disk_parks_survives_continue_and_a_failed_park() {
+        use crate::storage::last_saves::LastSaves;
+        use crate::storage::write_errors::{
+            FULL,
+            space_tests::{FullDisk, write},
+        };
+        use std::sync::mpsc;
+        enum Next {
+            Continue,
+            ParkFails,
+            Quit,
+        }
+
+        for next in [Next::Continue, Next::ParkFails, Next::Quit] {
+            let park = !matches!(next, Next::ParkFails);
+            let guest = Guest::start(2, |_, _, _| spin());
+            let full = FullDisk::new();
+            let saves = LastSaves::within(vec![], WAIT, WAIT);
+            assert!(saves.space.set(full.space.clone()).is_ok());
+            guest.coord.limit_the_end(saves);
+            let coord = guest.coord.clone();
+            let (start, go) = mpsc::channel();
+            let (asked, ready) = mpsc::channel();
+            let _watch = full
+                .space
+                .watch(move || {
+                    coord.request_reset(ResetCause::GuestPort);
+                    asked.send(()).unwrap();
+                    go.recv_timeout(WAIT).unwrap();
+                    park && coord.stop_for_devices().is_ok()
+                })
+                .unwrap();
+            let disk = full.disk.clone();
+            let writing = thread::spawn(move || write(disk.as_ref(), 9));
+            ready.recv_timeout(WAIT).unwrap();
+            assert_eq!(guest.coord.try_request_reset(ResetCause::Host), Err(FULL));
+            let coord = guest.coord.clone();
+            let (reset, cause) = mpsc::channel();
+            let waiter = thread::spawn(move || {
+                let cause = coord.wait_for_reset();
+                reset.send(cause.clone()).unwrap();
+                if cause.is_some() {
+                    coord.perform_reset(WAIT, || Ok(())).unwrap();
+                }
+            });
+            assert!(guest.coord.is_paused(), "guest could execute past its reset");
+            assert!(matches!(
+                cause.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            start.send(()).unwrap();
+            if matches!(next, Next::Quit) {
+                full.wait();
+                guest.coord.request_shutdown(ExitReason::Quit);
+                assert_eq!(cause.recv_timeout(WAIT).unwrap(), None);
+                waiter.join().unwrap();
+                assert!(writing.join().unwrap().is_err());
+                assert_eq!(guest.reloads(), [0, 0]);
+                guest.finish(ExitReason::Quit);
+                continue;
+            }
+            if park {
+                full.still_full();
+                full.inner.make_room();
+                full.space
+                    .continue_with(
+                        false,
+                        || {
+                            writing.join().unwrap().unwrap();
+                            assert!(guest.coord.is_paused());
+                            Ok(())
+                        },
+                        || guest.coord.cont(),
+                    )
+                    .unwrap()
+                    .unwrap();
+            } else {
+                assert_eq!(writing.join().unwrap().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+            }
+            assert_eq!(cause.recv_timeout(WAIT).unwrap(), Some(ResetCause::GuestPort));
+            waiter.join().unwrap();
+            assert_eq!(guest.reloads(), [1, 1]);
+            assert!(!guest.coord.is_paused());
+            guest.finish(ExitReason::Quit);
+        }
+    }
+
+    #[test]
+    fn a_reset_waits_for_the_devices_to_finish_pausing_or_resuming() {
+        let guest = Guest::start(1, |_, _, _| spin());
+        let coord = &guest.coord;
+        for pausing in [true, false] {
+            let turn =
+                if pausing { coord.stop_for_devices().unwrap() } else { coord.cont_for_devices().unwrap().0 };
+            coord.request_reset(ResetCause::GuestPort);
+            thread::scope(|scope| {
+                let (started, waiting) = std::sync::mpsc::channel();
+                let reset = scope.spawn(move || {
+                    coord.perform_reset(WAIT, || {
+                        started.send(()).unwrap();
+                        Ok(())
+                    })
+                });
+                let early = waiting.recv_timeout(Duration::from_millis(20));
+                drop(turn);
+                reset.join().unwrap().unwrap();
+                assert!(early.is_err());
+                waiting.recv_timeout(WAIT).unwrap();
+            });
+            assert_eq!(coord.status().paused, pausing);
+        }
+        guest.finish(ExitReason::Quit);
+    }
+
+    #[test]
+    fn a_stop_already_waiting_for_a_reset_goes_before_the_next_guest_reset() {
+        let guest = Guest::start(1, |coord, _, _| {
+            coord.request_reset(ResetCause::GuestPort);
+            VcpuStep::Handled
+        });
+        let coord = &guest.coord;
+        for boot in 1..=8 {
+            assert_eq!(coord.wait_for_reset(), Some(ResetCause::GuestPort));
+            thread::scope(|scope| {
+                coord
+                    .perform_reset(WAIT, || {
+                        scope.spawn(|| coord.stop_with_timeout(WAIT).unwrap());
+                        guest.wait_for_control();
+                        assert_eq!(guest.clock.pauses.load(Ordering::Relaxed), boot - 1);
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            assert!(coord.status().paused);
+            assert_eq!(guest.reloads(), [boot]);
+            assert_eq!(guest.clock.pauses.load(Ordering::Relaxed), boot);
+            coord.cont().unwrap();
+        }
+        guest.finish(ExitReason::Quit);
+    }
+
+    #[test]
+    fn a_stop_that_times_out_waiting_for_a_reset_leaves_no_pause_behind() {
+        let guest = Guest::start(1, |_, _, _| spin());
+        guest.coord.request_reset(ResetCause::Host);
+        let wait = Duration::from_millis(25);
+        let start = Instant::now();
+        assert_eq!(guest.coord.stop_with_timeout(wait), Err(VmmError::Busy));
+        assert!(start.elapsed() >= wait);
+        guest.reset().unwrap();
+        assert!(guest.coord.status().running);
+        assert_eq!(guest.clock.pauses.load(Ordering::Relaxed), 0);
+        guest.finish(ExitReason::Quit);
+    }
+
+    #[test]
+    fn a_guest_reset_can_be_requested_while_the_host_is_parking_the_vcpus() {
+        let guest = Guest::start(1, |_, _, _| spin());
+        let coord = &guest.coord;
+        coord.stop_with_kick(WAIT, || coord.request_reset(ResetCause::GuestPort)).unwrap();
+        assert_eq!(coord.wait_for_reset(), Some(ResetCause::GuestPort));
+        thread::scope(|scope| {
+            scope.spawn(|| coord.cont().unwrap());
+            guest.wait_for_control();
+            assert!(coord.status().paused);
+            guest.reset().unwrap();
+        });
+        assert!(coord.status().running);
+        assert_eq!(guest.clock.pauses.load(Ordering::Relaxed), 1);
+        assert_eq!(guest.clock.resumes.load(Ordering::Relaxed), 1);
+        guest.finish(ExitReason::Quit);
+    }
+
+    #[test]
+    fn shutdown_wakes_a_stop_waiting_for_a_reset() {
+        let guest = Guest::start(1, |_, _, _| spin());
+        guest.coord.request_reset(ResetCause::Host);
+        thread::scope(|scope| {
+            let (done, waiting) = std::sync::mpsc::channel();
+            let coord = &guest.coord;
+            scope.spawn(move || done.send(coord.stop_for_devices().map(drop)).unwrap());
+            guest.wait_for_control();
+            coord.request_shutdown(ExitReason::Quit);
+            assert_eq!(waiting.recv_timeout(Duration::from_secs(1)).unwrap(), Err(VmmError::Busy));
+        });
         guest.finish(ExitReason::Quit);
     }
 

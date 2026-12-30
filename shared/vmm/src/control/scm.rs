@@ -142,7 +142,7 @@ fn extract_scm_rights(header: &libc::msghdr) -> Vec<OwnedFd> {
 
 /// Test helper sending `payload` alongside `fds` via `sendmsg` + `SCM_RIGHTS`.
 #[cfg(test)]
-pub(super) fn send_with_fds(fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+pub(crate) fn send_with_fds(fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
     // SAFETY: zeroed `msghdr` populated below.
     let mut header: libc::msghdr = unsafe { mem::zeroed() };

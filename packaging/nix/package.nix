@@ -170,10 +170,12 @@ stdenvNoCC.mkDerivation {
     runHook postInstall
   '';
 
-  # Only what runs on this machine. The guest's files (guest/, linux/, display-driver/) are copied into
-  # a machine, and QEMU's firmware for other architectures isn't run at all, so none of those are touched.
+  # Only what runs on this machine. The guest's files (guest/, linux/, display-driver/) and
+  # guesthouse-exec-agent (which the host uploads into a Linux guest) are copied into a machine, and
+  # QEMU's firmware for other architectures isn't run at all, so none of those are touched.
   postFixup = ''
-    host_files=$(find ${home} -maxdepth 1 -type f -perm -u+x \( -name 'guesthouse*' -o -name intel-probe \))
+    host_files=$(find ${home} -maxdepth 1 -type f -perm -u+x \
+      \( -name 'guesthouse*' -o -name intel-probe \) ! -name guesthouse-exec-agent)
     qemu=${home}/qemu/build
     macos=${home}/macos
 

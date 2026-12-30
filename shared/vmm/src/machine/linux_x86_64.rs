@@ -16,7 +16,7 @@ use crate::control::qmp_input::BoundInputSocket;
 use crate::devices::gpupv::{
     GPUPV_VGPU_INSTANCE_GUID, GpupvChannelConfig, GpupvChannelDevice, GpupvIomemWindow,
 };
-use crate::devices::ramfb::{FrameSocketRamFbSink, RamFbFrameSink};
+use crate::devices::ramfb::RamFbFrameSink;
 use crate::devices::vmbus::{
     HvTimeSync, NoopSynicBackend, SynicBackend, VmbusBridge, VmbusDevice, VmbusExitHandler, VmbusGuid,
 };
@@ -26,13 +26,17 @@ use crate::hypervisor::kvm::{
     CpuAffinity, KvmSynicBackend, KvmVcpuConfig, KvmVcpuInit, KvmVcpuManager, KvmVm, KvmVmConfig,
     KvmVmCoordinator,
 };
+use crate::machine::camera_sock::BoundCameraSocket;
 use crate::machine::input::MachineInputRouter;
 use crate::machine::linux_control_target::{LinuxControlTarget, LinuxSignalWatcher, last_saves};
 use crate::machine::q35::boot::{DirectLinuxBoot, X86Boot};
 use crate::machine::q35::reset::log_exit;
 use crate::machine::q35::{Q35Board, Q35Builder, Q35Host, Q35Plan, build_x86_acpi_config, ovmf_gpa_limit};
-use crate::machine::{MachineConfig, net_cards, resolve_smm_enabled, validate_or_create_run_dir};
-use crate::mem::GuestMemory;
+use crate::machine::run_dir::RuntimePath;
+use crate::machine::{
+    MachineConfig, NetCard, hvsock, net_cards, resolve_smm_enabled, validate_or_create_run_dir,
+};
+use crate::mem::{Gatherer, GuestMemory, Prepared};
 use crate::pci::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
@@ -56,11 +60,10 @@ use guesthouse_bus_proto::{
     GH_STREAM_WAKE_FILE,
 };
 use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::fs::{self, DirBuilder};
 use std::ops::Deref;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -140,12 +143,15 @@ pub(crate) struct AssembledQ35Platform {
     pub(crate) sound: Option<Arc<HdaPci>>,
     pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) net_cards: Vec<Arc<HelperNetCard>>,
+    pub(crate) netvsp: Vec<net_cards::netvsp::Card>,
+    pub(crate) hvsock: Option<Arc<hvsock::Hub>>,
     pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) vmbus: Option<Arc<VmbusBridge>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
     pub(crate) gpupv_window: Option<Arc<GpupvIomemWindow>>,
     pub(crate) gpupv_global: Option<Arc<GpupvChannelDevice>>,
     pub(crate) gpupv_vgpu: Option<Arc<GpupvChannelDevice>>,
+    pub(crate) gpupv_error: Arc<OnceLock<String>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gpupv_render: Option<Arc<GpupvRenderPci>>,
     pub(crate) nvfwd: Option<Arc<NvfwdProxyPci>>,
@@ -169,6 +175,12 @@ impl AssembledQ35Platform {
     pub(crate) fn start_hyperv_workers(&self) -> Result<(), String> {
         if let Some(ref vmbus) = self.vmbus {
             vmbus.start_workers().map_err(|e| format!("start VMBus workers: {e}"))?;
+        }
+        if let Some(hub) = &self.hvsock {
+            hub.start().map_err(|e| format!("start hvsock worker: {e}"))?;
+        }
+        for card in &self.netvsp {
+            card.start().map_err(|e| format!("start netvsp worker: {e}"))?;
         }
         if let Some(ref ts) = self.timesync {
             ts.start_worker().map_err(|e| format!("start HvTimeSync worker: {e}"))?;
@@ -217,6 +229,9 @@ impl AssembledQ35Platform {
         let has_gpupv = self.gpupv_global.is_some() || self.gpupv_vgpu.is_some();
         if let Some(ref vmbus) = self.vmbus {
             vmbus.shutdown();
+        }
+        if let Some(hub) = &self.hvsock {
+            hub.shutdown();
         }
         if let Some(ref ts) = self.timesync {
             ts.shutdown();
@@ -283,23 +298,6 @@ fn adopt_kvm_fd(raw_fd: i32) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-fn write_pid_file(path: &Path) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("open --pid-file {}: {e}", path.display()))?;
-    let metadata = file.metadata().map_err(|e| format!("stat --pid-file {}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("--pid-file {} must be a regular file", path.display()));
-    }
-    file.set_len(0).map_err(|e| format!("truncate --pid-file {}: {e}", path.display()))?;
-    writeln!(file, "{}", std::process::id()).map_err(|e| format!("write --pid-file {}: {e}", path.display()))
-}
-
 fn namespaces_disabled_reason(
     cfg: &MachineConfig,
     helpers: HelperIsolation,
@@ -337,7 +335,10 @@ impl Machine {
     /// Run until shutdown. Preserve `Fatal` through teardown so the CLI can
     /// report the failing vCPU and return a nonzero exit status.
     pub fn run(mut cfg: MachineConfig) -> Result<ExitReason, String> {
+        // Declared first so even implicit device drops share the shutdown time limit.
+        let _teardown;
         cfg.validate()?;
+        let settings_missing = super::linux_checks::check(&cfg)?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
             has_audio_helper: cfg.audio_helper_sock.is_some(),
@@ -362,6 +363,7 @@ impl Machine {
             cfg.serial_sock = Some(canonicalize_parent_for_unlink(sock));
         }
         cfg.input_sock = cfg.input_sock.take().map(canonicalize_parent_for_unlink);
+        cfg.camera_sock = cfg.camera_sock.take().map(canonicalize_parent_for_unlink);
         if let Some(sock) = cfg.frame_sock.take() {
             cfg.frame_sock = Some(canonicalize_parent_for_unlink(sock));
         }
@@ -406,7 +408,12 @@ impl Machine {
         let hyperv_enabled = cfg.hyperv_enabled();
         let hv_caps = KvmSynicBackend::probe_caps(vm.kvm());
         let hyperv_cfg = if hyperv_enabled {
-            HypervConfig::windows_default(cfg.tpm_enabled() || smm_enabled)
+            // Linux prefers the secondary KVM signature to Hyper-V and then
+            // never probes the VMBus hosting its network card.
+            HypervConfig {
+                expose_kvm: !(cfg.net_card == NetCard::HyperV && cfg.guest == super::GuestOs::Linux),
+                ..HypervConfig::windows_default(cfg.tpm_enabled() || smm_enabled)
+            }
         } else {
             HypervConfig::disabled()
         };
@@ -422,8 +429,9 @@ impl Machine {
             query_reset_msrs(vm.kvm(), hyperv_enabled).map_err(|e| format!("KVM_GET_MSR_INDEX_LIST: {e}"))?;
         let chips = KvmChipState::capture(vm.vm_fd()).map_err(|e| format!("read KVM irqchip state: {e}"))?;
 
-        // 2. Adopt pre-opened sealed RAM memfd (`--ram-fd`) or allocate split x86_64 guest RAM
-        //    (2-MiB aligned sealed memfd + MADV_HUGEPAGE) and map into KVM memory slots.
+        // 2. Adopt pre-opened sealed RAM memfd (`--ram-fd`) or allocate split x86_64 guest RAM, on a
+        //    2-MiB boundary, as a sealed memfd only for a machine that shares it, and map into KVM
+        //    memory slots.
         let ram_size = usize::try_from(cfg.memory_mb * 1024 * 1024)
             .map_err(|_| "RAM size overflows usize".to_string())?;
         let mem = Arc::new(match adopted_ram_fd {
@@ -435,14 +443,16 @@ impl Machine {
                 owned_ram_fd,
             )
             .map_err(|e| format!("GuestMemory::from_sealed_memfd_split ({} MiB): {e}", cfg.memory_mb))?,
-            None => GuestMemory::new_split(
-                X86_LOW_RAM_BASE,
-                X86_LOW_RAM_MAX as usize,
-                X86_HIGH_RAM_BASE,
-                ram_size,
-            )
+            None => {
+                let shared = cfg.shares_guest_ram() || !cfg.huge_pages;
+                let new = if shared { GuestMemory::new_split } else { GuestMemory::new_split_own };
+                new(X86_LOW_RAM_BASE, X86_LOW_RAM_MAX as usize, X86_HIGH_RAM_BASE, ram_size)
+            }
             .map_err(|e| format!("GuestMemory::new_split ({} MiB): {e}", cfg.memory_mb))?,
         });
+        // RAM that was handed over is filled already, with huge pages where there were any.
+        let gathers = cfg.huge_pages && cfg.ram_fd.is_none();
+        let gatherer = gathers.then(|| Gatherer::prepare(&mem)).flatten();
         let stage2 = Arc::new(vm.stage2_mapper());
         let irq_chip: Arc<dyn IrqChip> = Arc::new(vm.irq_chip());
         let ioevent: Arc<dyn IoeventRegistry> = Arc::new(vm.ioevent_registry());
@@ -499,6 +509,7 @@ impl Machine {
         });
 
         // 4. Bind optional `ramfb` frame socket BEFORE entering jail (0 threads spawned).
+        let _frame_path;
         let ramfb_sink: Option<Arc<dyn RamFbFrameSink>> = match cfg.frame_sock.as_deref() {
             Some(path) => {
                 if let Some(parent) = path.parent()
@@ -510,8 +521,9 @@ impl Machine {
                         .create(parent)
                         .map_err(|e| format!("mkdir --frame-sock parent: {e}"))?;
                 }
-                let sink = FrameSocketRamFbSink::bind(path)
+                let (sink, guard) = RuntimePath::bind_frames(path)
                     .map_err(|e| format!("bind --frame-sock {}: {e}", path.display()))?;
+                _frame_path = guard;
                 Some(Arc::new(sink))
             }
             None => None,
@@ -622,9 +634,17 @@ impl Machine {
             ),
             None => None,
         };
+        let bound_camera = match (platform.xhci.as_ref(), cfg.camera_sock.as_deref()) {
+            (Some(xhci), Some(path)) => Some(
+                BoundCameraSocket::bind(path, Arc::clone(xhci))
+                    .map_err(|e| format!("bind --camera-sock {}: {e}", path.display()))?,
+            ),
+            _ => None,
+        };
 
         // 7. Write PID file before entering strict jail.
         let pid_file = cfg.resolved_pid_file().map(canonicalize_parent_for_unlink);
+        let _pid_guard;
         if let Some(ref pf) = pid_file {
             if let Some(parent) = pf.parent()
                 && !parent.as_os_str().is_empty()
@@ -635,7 +655,7 @@ impl Machine {
                     .create(parent)
                     .map_err(|e| format!("mkdir pid_file parent: {e}"))?;
             }
-            write_pid_file(pf)?;
+            _pid_guard = RuntimePath::write_pid_file(pf)?;
         }
 
         // 8. Enter optional unprivileged Linux namespaces and strict Landlock + `vmm_strict`
@@ -658,15 +678,7 @@ impl Machine {
             collect_strict_unlink_paths(&cfg, bus_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
         let sandbox_status =
-            match crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs) {
-                Ok(status) => status,
-                Err(err) => {
-                    if let Some(ref pf) = pid_file {
-                        let _ = fs::remove_file(pf);
-                    }
-                    return Err(err);
-                }
-            };
+            crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs)?;
         let report = SandboxReport::from_status(&sandbox_status);
         let unlink_rules = match sandbox_status {
             SandboxStatus::Applied { unlink_rules } => Some(unlink_rules),
@@ -725,6 +737,10 @@ impl Machine {
             }
         };
         let _ = coord_slot.set(Arc::downgrade(vcpus.coordinator()));
+        _teardown = last_saves.through_teardown();
+        if let Some(space) = &platform.disk_errors.space {
+            let _ = last_saves.space.set(space.clone());
+        }
         vcpus.coordinator().limit_the_end(Arc::clone(&last_saves));
 
         // 10. Activate KVM SynIC GSI routing and resample irqfds strictly AFTER every vCPU has
@@ -777,7 +793,36 @@ impl Machine {
             },
             None => None,
         };
-        let mut ramfb_publisher = platform.ramfb.as_ref().map(|fb| fb.start_publisher(RAMFB_REFRESH_HZ));
+        let camera_sock_guard = match bound_camera {
+            Some(bound) => match bound.start() {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    drop(start_guard);
+                    let _ = vcpus.wait();
+                    drop(serial_sock_guard);
+                    platform.shutdown_gpu_devices();
+                    platform.shutdown_hyperv_devices();
+                    return Err(format!("start camera socket thread: {e}"));
+                }
+            },
+            None => None,
+        };
+        let mut ramfb_publisher =
+            match platform.ramfb.as_ref().map(|fb| fb.try_start_publisher(RAMFB_REFRESH_HZ)).transpose() {
+                Ok(publisher) => publisher,
+                Err(e) => {
+                    drop(start_guard);
+                    let _ = vcpus.wait();
+                    drop(camera_sock_guard);
+                    drop(serial_sock_guard);
+                    platform.shutdown_gpu_devices();
+                    platform.shutdown_hyperv_devices();
+                    return Err(format!("start ramfb publisher: {e}"));
+                }
+            };
+
+        let huge_pages = gatherer.and_then(Prepared::start);
+        let parking = huge_pages.as_ref().map(Gatherer::parking);
 
         let control_target: Arc<dyn VmControlTarget> = Arc::new(LinuxControlTarget {
             coord: Arc::clone(vcpus.coordinator()),
@@ -785,6 +830,7 @@ impl Machine {
             ich9_pm: Arc::clone(&platform.ich9_pm),
             pflash1: pflash1_handle.clone(),
             primary_disk: cfg.disks.first().map(|disk| disk.effective_controller(cfg.disk_controller)),
+            disk_errors: platform.disk_errors.clone(),
             nvme_primary: platform.nvme_primary.clone(),
             nvme_extras: platform.nvme_extras.clone(),
             blk_devices: platform.blk_devices.clone(),
@@ -795,6 +841,9 @@ impl Machine {
             usb_helper: usb_helper.clone(),
             guesthouse_bus: platform.guesthouse_bus.clone(),
             timesync: platform.timesync.clone(),
+            netvsp: platform.netvsp.iter().map(|card| card.control()).collect(),
+            net_cards: platform.net_cards.clone(),
+            hvsock: platform.hvsock.clone(),
             link_bus: platform.link_bus.clone(),
             ramfb: platform.ramfb.clone(),
             input: MachineInputRouter::with_com1(
@@ -804,10 +853,14 @@ impl Machine {
             ),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             sandbox_report,
+            gpupv_error: Arc::clone(&platform.gpupv_error),
+            huge_pages: parking.clone(),
         });
         let mut input_socket = None;
         let started = bound_control
-            .map(|bound| bound.start(Arc::clone(&control_target)))
+            .map(|bound| {
+                bound.with_disk_errors(platform.disk_errors.clone()).start(Arc::clone(&control_target))
+            })
             .transpose()
             .map_err(|e| format!("start ControlServer: {e}"))
             .and_then(|control| {
@@ -828,7 +881,8 @@ impl Machine {
                 return Err(e);
             }
         };
-        let sig_guard = LinuxSignalWatcher::install(Arc::clone(vcpus.coordinator()))
+        // Kept to the end, as a second SIGTERM would end the process with a flush or a device under way.
+        let _sig_guard = LinuxSignalWatcher::install(Arc::clone(vcpus.coordinator()))
             .inspect_err(|err| {
                 eprintln!("guesthouse-vmm: a SIGTERM will end the VM without its last saves: {err}");
             })
@@ -837,12 +891,14 @@ impl Machine {
         // 12. Release vCPUs (with routing, resamplers, and workers live) and block until exit,
         //     carrying out resets on this thread in between.
         start_guard.release();
-        let exit_reason = WarmReset { platform: &platform, chips: &chips, vm: &vm, boot: &boot, mem: &mem }
-            .run_until_exit(&vcpus, || {
-                if let Some(input) = &input_socket {
-                    input.guest_reset();
-                }
-            });
+        let huge_pages = parking.as_ref();
+        let reset =
+            WarmReset { platform: &platform, chips: &chips, vm: &vm, boot: &boot, mem: &mem, huge_pages };
+        let exit_reason = reset.run_until_exit(&vcpus, || {
+            if let Some(input) = &input_socket {
+                input.guest_reset();
+            }
+        });
         log_exit(&exit_reason);
 
         // 13. Deterministic teardown order. Nothing here may wait for a disk that `last_saves` still waits for.
@@ -856,10 +912,9 @@ impl Machine {
             pub_handle.stop();
         }
         drop(ramfb_publisher);
+        drop(camera_sock_guard);
         drop(serial_sock_guard);
         last_saves.wait();
-        // Not before, as a second SIGTERM would end the process with a flush under way.
-        drop(sig_guard);
 
         platform.pci_bus.reset_all();
         platform.shutdown_gpu_devices();
@@ -880,14 +935,7 @@ impl Machine {
             eprintln!("guesthouse-vmm: unmap guest memory: {err}");
         }
 
-        if let Some(ref pf) = pid_file {
-            let _ = fs::remove_file(pf);
-        }
-        if let Some(ref fsock) = cfg.frame_sock {
-            let _ = fs::remove_file(fsock);
-        }
-
-        Ok(exit_reason)
+        Ok(super::linux_checks::explained(exit_reason, settings_missing))
     }
 }
 
@@ -923,8 +971,11 @@ fn collect_strict_unlink_paths(
     if let Some(ref p) = cfg.serial_sock {
         paths.push(p.clone());
     }
-    paths.extend(cfg.input_sock.iter().chain(&cfg.frame_sock).cloned());
+    paths.extend(cfg.input_sock.iter().chain(&cfg.frame_sock).chain(&cfg.camera_sock).cloned());
     paths.extend(cfg.virtio_serial.socket_paths().map(Path::to_path_buf));
+    if cfg.hvsock {
+        paths.extend(hvsock::paths(&cfg.run_dir));
+    }
     if !cfg.run_dir.as_os_str().is_empty() {
         if (bus_svc_mask & GH_BUS_HOST_SVC_INPUT) != 0 {
             paths.push(cfg.run_dir.join(GH_INPUT_SHM_FILE));

@@ -55,6 +55,10 @@ guesthouse-update-check.workspace = true
 guesthouse-catalog-core.workspace = true
 # Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.
 guesthouse-mcp-core.workspace = true
+# Guest command execution and single-file copy wire protocol v2.
+guesthouse-guest-exec.workspace = true
+# POSIX signal watcher shared across hosts.
+guesthouse-relay.workspace = true
 # What a host asks of a running VM, whatever runs it.
 guesthouse-vm-control-core.workspace = true
 

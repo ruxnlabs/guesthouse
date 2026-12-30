@@ -100,6 +100,18 @@ struct GsiRouterState {
     msi_routes: BTreeMap<u32, MsiMessage>,
 }
 
+#[cfg(target_arch = "x86_64")]
+impl GsiRouterState {
+    /// Allocate dynamic MSI/MSI-X GSIs from the top down so they stay clear of Hyper-V SynIC
+    /// SINT routes (`FIRST_SINT_GSI + vp * 16 + sint`) installed later.
+    fn allocate_gsi(&self) -> Option<u32> {
+        (FIRST_SINT_GSI..KVM_MAX_IRQ_ROUTES as u32).rev().find(|&candidate| {
+            !self.msi_routes.contains_key(&candidate)
+                && !self.sint_routes.iter().any(|&(sint_gsi, _, _)| sint_gsi == candidate)
+        })
+    }
+}
+
 /// Shared x86_64 KVM GSI routing table coordinator merging legacy PIC/IOAPIC pins,
 /// Hyper-V SynIC SINT routes, and dynamic VFIO MSI/MSI-X routes under one lock.
 #[cfg(target_arch = "x86_64")]
@@ -139,12 +151,7 @@ impl KvmGsiRouter {
     /// Allocate a free dynamic GSI, install an MSI route for `msg`, and commit to KVM.
     pub fn allocate_msi_gsi(&self, msg: MsiMessage) -> Result<u32, VmmError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let gsi = (FIRST_SINT_GSI..KVM_MAX_IRQ_ROUTES as u32)
-            .find(|&candidate| {
-                !state.msi_routes.contains_key(&candidate)
-                    && !state.sint_routes.iter().any(|&(sint_gsi, _, _)| sint_gsi == candidate)
-            })
-            .ok_or(VmmError::NoResources)?;
+        let gsi = state.allocate_gsi().ok_or(VmmError::NoResources)?;
         state.msi_routes.insert(gsi, msg);
         if let Err(err) = self.commit(&state) {
             state.msi_routes.remove(&gsi);
@@ -297,5 +304,34 @@ impl IrqChip for KvmIrqChip {
     fn unregister_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), VmmError> {
         let req = build_kvm_irqfd(fd, gsi, true, None)?;
         self.ioctl_irqfd(&req)
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_gsi_allocates_top_down_and_avoids_sint_routes() {
+        let mut state = GsiRouterState::default();
+        let top = KVM_MAX_IRQ_ROUTES as u32 - 1;
+        let msg = MsiMessage::new(0, 0xfee0_0000, 0x40);
+
+        // First allocation starts at top, leaving FIRST_SINT_GSI.. free for SynIC SINTs.
+        let gsi1 = state.allocate_gsi().unwrap();
+        assert_eq!(gsi1, top);
+        state.msi_routes.insert(gsi1, msg);
+
+        // Existing SINT route at top - 1 is skipped.
+        state.sint_routes.push((top - 1, 0, 2));
+        let gsi2 = state.allocate_gsi().unwrap();
+        assert_eq!(gsi2, top - 2);
+        state.msi_routes.insert(gsi2, msg);
+
+        // Filling the entire dynamic range returns None.
+        for gsi in FIRST_SINT_GSI..KVM_MAX_IRQ_ROUTES as u32 {
+            state.msi_routes.entry(gsi).or_insert(msg);
+        }
+        assert_eq!(state.allocate_gsi(), None);
     }
 }

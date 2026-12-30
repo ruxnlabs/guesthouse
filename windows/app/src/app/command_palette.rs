@@ -14,6 +14,7 @@ impl Main {
             || self.bridge_ask
             || self.install_ask
             || self.feature_ask.is_some()
+            || self.vmm_move_ask.is_some()
             || self.restart_ask
             || self.viewing.as_ref().is_some_and(|viewing| viewing.removing.is_some())
     }

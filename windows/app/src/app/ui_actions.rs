@@ -152,6 +152,21 @@ impl Main {
             }
             UiAction::HardwareToggleCamera => self.edit(|d| d.camera = !d.camera),
             UiAction::HardwareToggleNative => self.edit(Draft::change_vmm),
+            UiAction::MoveToNative => {
+                if let Some(name) = self.machine().map(|m| m.name.clone()) {
+                    self.vmm_move_ask = Some(VmmMoveAsk::ToNative(name));
+                }
+            }
+            UiAction::MoveBackToHyperV => {
+                if let Some(name) = self.machine().map(|m| m.name.clone()) {
+                    self.vmm_move_ask = Some(VmmMoveAsk::BackToHyperV(name));
+                }
+            }
+            UiAction::KeepOnNative => {
+                if let Some(name) = self.machine().map(|m| m.name.clone()) {
+                    self.vmm_move_ask = Some(VmmMoveAsk::KeepNative(name));
+                }
+            }
             UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
@@ -336,6 +351,8 @@ impl Main {
             self.update(Message::SnapshotAnswered(confirmed));
         } else if self.bridge_ask {
             self.update(Message::BridgeAnswered(confirmed));
+        } else if self.vmm_move_ask.is_some() {
+            self.update(Message::VmmMoveAnswered(confirmed));
         } else if self.feature_ask.is_some() {
             self.update(Message::FeatureAnswered(confirmed));
         } else if self.restart_ask {

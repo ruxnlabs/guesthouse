@@ -2,8 +2,12 @@
 //! until it is asked for, and being cut short anywhere leaves a machine that starts.
 
 use super::*;
+
+#[path = "backend_switch/direct_tests.rs"]
+mod direct_tests;
 use crate::actions::run_task;
 use crate::cut::run_cut_at;
+use crate::disk_image::convert::convert;
 use crate::disk_image::hold::tests::RawDiskUser;
 use crate::disk_image::qemu_img;
 use crate::disk_image::whole::taken_bytes;
@@ -56,14 +60,14 @@ fn guest_sees(byte: u8) -> Vec<u8> {
 }
 
 /// Raw firmware settings, which begin as a firmware volume does.
-fn settings() -> Vec<u8> {
+pub(super) fn settings() -> Vec<u8> {
     let mut all = vec![9; 1 << 16];
     all[40..44].copy_from_slice(b"_FVH");
     all
 }
 
 /// A Windows machine on QEMU with firmware settings that are a qcow2, as Fedora's are.
-fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
+pub(super) fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
     with_native_backend(scratch, context);
     let folder = context.paths.machines.join("win");
     fs::create_dir_all(folder.join("tpm")).unwrap();
@@ -80,16 +84,16 @@ fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
         ..Machine::new("win", "Win", &name("disk.qcow2"), &name("vars.fd"))
     };
     machine.save(context).unwrap();
-    machine
+    machine.with_its_folder(context)
 }
 
-fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
+pub(super) fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
     Task::new(context, &*HOST, action, load(context, "win").unwrap())
 }
 
 fn switched(context: &Context, to: VmmBackend) -> Result<Machine> {
     let mut task = task(context, SWITCH_TASK);
-    switch(&mut task, to).map(|()| task.machine)
+    switch_keeping(&mut task, to).map(|()| task.machine)
 }
 
 /// Whether the machine's settings name disks its backend takes, which are all there and hold `byte`.
@@ -186,6 +190,8 @@ fn a_switch_cut_short_anywhere_leaves_a_machine_that_starts_and_can_be_switched(
             let from = load(&context, "win").unwrap();
             let done = run_cut_at(points, || switched(&context, to));
             whole = done.is_some();
+            // The cut may be just after the settings rename, before its temporary note is removed.
+            own_files::remove_unfinished(&context, &load(&context, "win").unwrap()).unwrap();
             let now = starts_with(&context, 1);
             assert!(Path::new(&from.disk).exists(), "cut at {points}");
             if now.vmm_backend == to {
@@ -195,7 +201,7 @@ fn a_switch_cut_short_anywhere_leaves_a_machine_that_starts_and_can_be_switched(
                 assert_eq!(now.disk, from.disk, "cut at {points}");
                 assert_eq!(old_disk(&context, &now), None);
                 let mut again = task(&context, SWITCH_TASK);
-                switch(&mut again, to).unwrap();
+                switch_keeping(&mut again, to).unwrap();
                 let made = starts_with(&context, 1);
                 // One that had its name already is told, as nobody can say whose it is by now.
                 let other = if to == VmmBackend::Native { "disk.raw" } else { "disk.qcow2" };
@@ -207,7 +213,7 @@ fn a_switch_cut_short_anywhere_leaves_a_machine_that_starts_and_can_be_switched(
                 break;
             }
         }
-        assert!(whole && switched_when_cut == 0, "the settings are the last step");
+        assert!(whole && switched_when_cut == 2, "rename and the controller cleanup are past the commit");
     }
 }
 
@@ -224,6 +230,12 @@ fn every_disk_a_switch_cut_short_had_written_is_named() {
         machine.save(&context).unwrap();
         if run_cut_at(points, || switched(&context, VmmBackend::Native)).is_some() {
             break;
+        }
+        let saved = load(&context, "win").unwrap();
+        if saved.vmm_backend == VmmBackend::Native {
+            assert_eq!(old_disk(&context, &saved).unwrap().kept.disk, machine.disk);
+            assert!(Setup::of(&saved).disks().all(|disk| Path::new(disk).is_file()));
+            continue;
         }
         let left: Vec<PathBuf> = ["disk.raw", "disk-2.raw"]
             .map(|name| folder.join(name))
@@ -255,7 +267,7 @@ fn going_back_to_the_old_disk_is_at_once_and_keeps_the_new_one() {
     fs::write(native.folder(&context).join("nvme-refused"), "why").unwrap();
     let mut moved = native.clone();
     (moved.nvme, moved.virtio_disk) = (false, true);
-    moved.save_disk_place(&context).unwrap();
+    moved.save_whole(&context).unwrap();
     let vm = RawDiskUser::of(Path::new(&native.disk));
     assert!(gone_back(&context).unwrap_err().0.contains("in use"));
     drop(vm);
@@ -332,7 +344,7 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
         qemu_img(&["snapshot", word, "by-hand"], &[machine.disk.as_ref()]).unwrap();
     };
     snapshot("-c");
-    refused("has 1 snapshot, which would be lost. Delete it first");
+    refused("1 internal qcow2 snapshot (1 not listed by Guesthouse)");
     snapshot("-d");
     for due in ["nvme-trial", "virtio-disk-trial", "virtio-scratch.img"] {
         fs::write(folder.join(due), "").unwrap();
@@ -341,12 +353,17 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
     }
     // A guest that starts only with its folder, where the backend has no helper to bring it there.
     let share = scratch.path("shared").display().to_string();
-    Machine { kind: Kind::Plain, share: share.clone(), ..machine.clone() }.save(&context).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    refused("only if Start without a jail is on");
+    let unjailed = Machine { start_without_jail: true, ..machine.clone() };
+    Machine { kind: Kind::Plain, share, ..unjailed }.save(&context).unwrap();
     refused("can't give this guest its shared folder");
+    with_native_backend(&scratch, &context);
     // Its first start on QEMU moves its card, and the native backend has none it knows before.
-    Machine { virtio_net: false, ..machine.clone() }.save_disk_place(&context).unwrap();
+    crate::actions::install_test_virtio_net_driver(&context);
+    Machine { virtio_net: false, ..machine.clone() }.save_whole(&context).unwrap();
     refused("which moves it to the virtio network card");
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     let vm = RawDiskUser::of_qcow2(Path::new(&machine.disk));
     refused("in use");
     drop(vm);
@@ -385,7 +402,9 @@ fn a_raw_disk_with_snapshots_stays_where_it_is() {
 fn a_snapshot_goes_along_with_the_disk_that_is_kept_and_stays_with_it() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    on_qemu(&scratch, &context);
+    // A previous direct switch left the format explicit. It must not hide old raw snapshots.
+    let before = Machine { disk_format: Some(DiskFormat::Qcow2), ..on_qemu(&scratch, &context) };
+    before.save(&context).unwrap();
     let native = switched(&context, VmmBackend::Native).unwrap();
     take_snapshot(&mut task(&context, "take_snapshot"), "There").unwrap();
     gone_back(&context).unwrap();
@@ -423,14 +442,14 @@ fn a_windows_on_virtio_is_told_to_leave_it_first_and_switched_once_it_has_starte
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = Machine { virtio_disk: true, ..on_qemu(&scratch, &context) };
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     let refused = switched(&context, VmmBackend::Native).unwrap_err().0;
     assert!(refused.contains("guesthouse-vm set win virtio-disk off, then start"), "{refused}");
     assert_eq!(load(&context, "win").unwrap(), machine);
     // As its next start leaves it, and then as that start is over.
     crate::actions::leave_virtio(&context, &machine).unwrap();
     let on_nvme = Machine { virtio_disk: false, ..machine };
-    on_nvme.save_disk_place(&context).unwrap();
+    on_nvme.save_whole(&context).unwrap();
     crate::actions::leave_virtio(&context, &on_nvme).unwrap();
     let [trial, _] = nvme_state_files(&context, &on_nvme);
     fs::write(&trial, "").unwrap();
@@ -443,7 +462,7 @@ fn a_windows_on_virtio_is_told_to_leave_it_first_and_switched_once_it_has_starte
     assert!(off_virtio.exists());
     forget_and_delete(&context, &native);
     switched(&context, VmmBackend::Qemu).unwrap();
-    assert!(!off_virtio.exists());
+    assert!(off_virtio.exists(), "the known backend stays until Windows starts");
 }
 
 /// The disk is outside the folder behind a link, there are extra disks, and one belongs to another machine
@@ -464,7 +483,13 @@ fn disks_elsewhere_are_written_beside_what_they_are_and_all_stay() {
     let extra_disks = vec![ExtraDisk::attached(name(&shared))];
     let machine = Machine { disk: name(&link), extra_disks: extra_disks.clone(), ..machine };
     machine.save(&context).unwrap();
-    let other = Machine { id: "other".into(), name: "Other".into(), disk: name(&shared), ..machine.clone() };
+    let other = Machine {
+        id: "other".into(),
+        name: "Other".into(),
+        disk: name(&shared),
+        read_from: crate::which_machine::ReadFrom::default(),
+        ..machine.clone()
+    };
     Machine { extra_disks: Vec::new(), ..other }.save(&context).unwrap();
     // Somebody's file has the name the new disk would get.
     let theirs = scratch.write("big drive/system.raw", "somebody's");
@@ -493,14 +518,15 @@ fn a_copy_and_an_export_leave_the_old_disk_out_and_a_machine_is_not_deleted_with
     let file = scratch.path("out.guesthouse");
     exported(&context, &native, &file).unwrap();
     assert!(fs::metadata(&file).unwrap().len() < 2 * MIB, "neither the old disk nor any hole");
-    let refused = library::delete(&context, &native).unwrap_err().0;
-    assert!(refused.contains(&before.disk) && !refused.contains("disk.raw"), "{refused}");
+    let refused = library::delete(&context, &crate::library::Removal::of(&context, &native)).unwrap_err().0;
+    assert!(refused.contains(&before.disk) && refused.contains("old-disk"), "{refused}");
     // As long as it is there, whether the machine knows it or not. A real one is large.
     fs::File::options().write(true).open(&before.disk).unwrap().set_len(2 * MIB).unwrap();
     forgotten(&mut task(&context, FORGET_TASK)).unwrap();
-    assert_eq!(library::delete(&context, &native).unwrap_err().0, refused);
+    let refused = library::delete(&context, &crate::library::Removal::of(&context, &native)).unwrap_err().0;
+    assert!(refused.contains(&before.disk) && !refused.contains("disk.raw"), "{refused}");
     fs::rename(&before.disk, scratch.path("mine.qcow2")).unwrap();
-    library::delete(&context, &native).unwrap();
+    library::delete(&context, &crate::library::Removal::of(&context, &native)).unwrap();
     assert!(!native.folder(&context).exists());
 }
 
@@ -529,11 +555,24 @@ fn a_setting_changed_while_the_disks_are_written_stays_and_another_disk_stops_th
     let machine = on_qemu(&scratch, &context);
     let setup = Setup { backend: VmmBackend::Native, disk: "/new.raw".into(), ..Setup::of(&machine) };
     Machine { start_snapshots: 1, ..machine.clone() }.save(&context).unwrap();
-    let next = as_saved(&context, &machine, &setup).unwrap();
+    let switch = || put_on(&context, &machine, &setup);
+    let next = switch().unwrap();
     assert_eq!((next.start_snapshots, Setup::of(&next)), (1, setup.clone()));
-    let other = Machine { extra_disks: vec![ExtraDisk::attached("/x.qcow2".into())], ..machine.clone() };
-    other.save(&context).unwrap();
-    assert!(as_saved(&context, &machine, &setup).unwrap_err().0.contains("not switched"));
+    for other in [
+        Machine { extra_disks: vec![ExtraDisk::attached("/x.qcow2".into())], ..machine.clone() },
+        Machine { vars: "/other.fd".into(), ..machine.clone() },
+        Machine { virtio_disk: true, ..machine.clone() },
+        Machine { nvme: false, ..machine.clone() },
+        Machine { virtio_net: false, ..machine.clone() },
+        Machine { tpm: false, ..machine.clone() },
+        Machine { installing: true, ..machine.clone() },
+        Machine { kind: Kind::Plain, ..machine.clone() },
+    ] {
+        other.save_whole(&context).unwrap();
+        let why = switch().unwrap_err();
+        assert!(why.0.contains("changed during the switch"), "{why}");
+        assert_eq!(load(&context, "win").unwrap(), other);
+    }
 }
 
 /// Its settings were changed by hand, as they had to be before there was a switch.
@@ -549,10 +588,17 @@ fn a_machine_moved_by_hand_gets_the_disk_its_backend_takes() {
     assert_eq!(starts_with(&context, 1), native);
     // A raw disk that was only named: nothing is written again, and nothing is kept.
     fs::remove_dir_all(native.folder(&context).join("old-disk")).unwrap();
-    Machine { vmm_backend: VmmBackend::Auto, disk: machine.disk.clone(), ..native.clone() }
-        .save(&context)
-        .unwrap();
-    let on_qemu = switched(&context, VmmBackend::Qemu).unwrap();
+    Machine {
+        vmm_backend: VmmBackend::Auto,
+        disk_format: None,
+        disk: machine.disk.clone(),
+        ..native.clone()
+    }
+    .save(&context)
+    .unwrap();
+    let mut returning = task(&context, SWITCH_TASK);
+    switch(&mut returning, VmmBackend::Qemu).unwrap();
+    let on_qemu = returning.machine;
     assert_eq!((on_qemu.vmm_backend, on_qemu.disk), (VmmBackend::Qemu, machine.disk));
     assert_eq!(old_disk(&context, &load(&context, "win").unwrap()), None);
 }
@@ -569,7 +615,7 @@ fn a_machine_with_disks_of_both_formats_is_not_switched_until_the_odd_ones_are_d
     disk(&odd, DiskFormat::Qcow2, 5);
     fs::remove_dir_all(native.folder(&context).join("old-disk")).unwrap();
     let extra_disks = vec![ExtraDisk::attached(odd.display().to_string())];
-    Machine { extra_disks, ..native.clone() }.save(&context).unwrap();
+    Machine { extra_disks, disk_format: None, ..native.clone() }.save(&context).unwrap();
     take_snapshot(&mut task(&context, "take_snapshot"), "Mine").unwrap();
     let snapshots = sorted_names(&snapshots_folder(&context, &machine));
     let refused = switched(&context, VmmBackend::Native).unwrap_err().0;
@@ -588,9 +634,12 @@ fn a_windows_that_goes_without_its_shared_folder_is_told_so_at_the_switch() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = on_qemu(&scratch, &context);
-    Machine { share: scratch.path("shared").display().to_string(), ..machine }.save(&context).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    let share = scratch.path("shared").display().to_string();
+    // Only an unjailed one starts without the helper at all.
+    Machine { share, start_without_jail: true, ..machine }.save(&context).unwrap();
     let mut task = task(&context, SWITCH_TASK);
-    switch(&mut task, VmmBackend::Native).unwrap();
+    switch_keeping(&mut task, VmmBackend::Native).unwrap();
     assert!(task.error.contains("can't give this guest its shared folder"), "{}", task.error);
     starts_with(&context, 1);
 }
@@ -634,6 +683,22 @@ fn a_file_of_somebodys_in_the_folders_of_a_switch_stays_and_holds_no_start_up() 
     let said = old_disk::undo_cut_short(&context, &load(&context, "win").unwrap()).unwrap().unwrap();
     assert!(said.contains("old-disk.new is not all Guesthouse's") && !new.join("vars.fd").exists(), "{said}");
     assert_eq!(fs::read_to_string(new.join("mine.raw")).unwrap(), "mine");
+}
+
+/// The power went while the record of what is kept was written.
+#[test]
+fn a_switch_cut_short_at_its_record_can_be_made_again() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = on_qemu(&scratch, &context);
+    let new = machine.folder(&context).join("old-disk.new");
+    fs::create_dir(&new).unwrap();
+    for left in ["record.json.123-0.new", "record.json.new"] {
+        fs::write(new.join(left), "{\"ke").unwrap();
+    }
+    assert_eq!(old_disk::undo_cut_short(&context, &machine).unwrap(), None);
+    assert!(!new.exists());
+    switched(&context, VmmBackend::Native).unwrap();
 }
 
 /// A link in one of those folders leads to what somebody else has.
@@ -754,4 +819,88 @@ fn going_back_without_all_that_goes_with_the_disk_is_refused_before_anything_cha
         fs::File::options().write(true).open(&native.disk).unwrap().set_len(64 * MIB).unwrap();
     }
     gone_back(&context).unwrap();
+}
+
+/// The machine moved on to another token on the disk it was switched to, and goes there and back.
+#[test]
+fn each_disk_of_a_switch_keeps_the_token_its_windows_has() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let folder = on_qemu(&scratch, &context).folder(&context);
+    let [token, next] = ["guest.token", "guest.token.next"].map(|name| folder.join(name));
+    let [first, moved] = ["1", "2"].map(|digit| digit.repeat(32));
+    fs::write(&token, &first).unwrap();
+    fs::write(&next, &moved).unwrap();
+    let read = |file: &Path| fs::read_to_string(file).unwrap().trim().to_owned();
+    let private = |file: &Path| fs::metadata(file).unwrap().mode() & 0o777 == 0o600;
+    switched(&context, VmmBackend::Native).unwrap();
+    for name in ["guest.token", "guest.token.next"] {
+        assert!(private(&folder.join("old-disk/state").join(name)));
+    }
+    fs::rename(&next, &token).unwrap();
+    gone_back(&context).unwrap();
+    assert_eq!((read(&token), read(&next)), (first, moved.clone()));
+    assert!(folder.join("guest.token.next.again").is_file());
+    gone_back(&context).unwrap();
+    assert!(read(&token) == moved && private(&token));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn going_back_to_a_kept_native_disk_checks_the_target_card_before_changing_anything() {
+    use crate::network_settings::network_start_problems;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let base = on_qemu(&scratch, &context);
+
+    // Start from a native raw Windows machine with NetVSP and no NetKVM driver.
+    let raw_disk = base.folder(&context).join(RAW_DISK_FILE);
+    disk(&raw_disk, DiskFormat::Raw, 1);
+    let _ = fs::remove_file(&base.disk);
+    let native = Machine {
+        vmm_backend: VmmBackend::Native,
+        disk: raw_disk.display().to_string(),
+        disk_format: Some(DiskFormat::Raw),
+        nvme: true,
+        virtio_net: false,
+        netvsp: true,
+        ..base
+    };
+    native.save_whole(&context).unwrap();
+
+    // Switch to QEMU keeping the native disk, then turn netvsp off on QEMU (even if QEMU's copy
+    // later moves to virtio_net=true, the kept native disk still has virtio_net=false in place.json).
+    switch_keeping(&mut task(&context, COPY_TASK), VmmBackend::Qemu).unwrap();
+    let mut on_qemu_now = load(&context, "win").unwrap();
+    assert_eq!(on_qemu_now.vmm_backend, VmmBackend::Qemu);
+    on_qemu_now.netvsp = false;
+    on_qemu_now.virtio_net = true;
+    on_qemu_now.save_whole(&context).unwrap();
+
+    // Going back is refused before touching disks, and suggests enabling netvsp when helper exists.
+    let refused = gone_back(&context).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vm set win netvsp on"), "{refused}");
+    assert_eq!(load(&context, "win").unwrap(), on_qemu_now);
+    assert_eq!(old_disk(&context, &on_qemu_now).unwrap().kept.disk, native.disk);
+
+    // Without guesthouse-bus-helper, going back neither suggests netvsp on nor succeeds with it on.
+    crate::testing::without_bus_helper(&scratch);
+    let refused_no_helper = gone_back(&context).unwrap_err().0;
+    assert!(!refused_no_helper.contains("netvsp on"), "{refused_no_helper}");
+    on_qemu_now.netvsp = true;
+    on_qemu_now.save_whole(&context).unwrap();
+    let refused_helper_missing = gone_back(&context).unwrap_err().0;
+    assert!(refused_helper_missing.contains("guesthouse-bus-helper"), "{refused_helper_missing}");
+    assert_eq!(load(&context, "win").unwrap(), on_qemu_now);
+
+    // With both netvsp=true and guesthouse-bus-helper present, going back succeeds and can start.
+    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+    gone_back(&context).unwrap();
+    let restored = load(&context, "win").unwrap();
+    assert_eq!(restored.vmm_backend, VmmBackend::Native);
+    assert_eq!(restored.disk, native.disk);
+    assert!(restored.netvsp && !restored.virtio_net);
+    assert!(network_start_problems(&context, &restored, &[]).is_empty());
 }

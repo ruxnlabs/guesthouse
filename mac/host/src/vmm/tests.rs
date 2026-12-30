@@ -234,6 +234,28 @@ fn find_native_vmm_binary_prefers_env_then_sibling_hint_then_bundle() {
     make_exec(&sym_hint);
     assert_eq!(find_native_vmm_binary_in(None, Some(&sym_hint), None, false), None);
     assert_eq!(find_fsd_binary(&sym_hint, None), None);
+
+    // All three bundle entrypoints (Guesthouse, guesthouse-agent, guesthouse-vm) and a symlinked
+    // guesthouse-vm resolve guesthouse-vmm and guesthouse-fsd, including missing-sibling fallback.
+    let app_exe = bundle_macos.join("Guesthouse");
+    let vm_cli = bundle_helpers.join("guesthouse-vm");
+    let bundled_fsd = bundle_helpers.join("guesthouse-fsd");
+    make_exec(&app_exe);
+    make_exec(&vm_cli);
+    make_exec(&bundled_fsd);
+    let cli_link = dir.path().join("guesthouse-vm-link");
+    std::os::unix::fs::symlink(&vm_cli, &cli_link).unwrap();
+    let missing_hint = dir.path().join("absent/guesthouse-pvg-host");
+    let real_bundled_vmm = bundled_vmm.canonicalize().unwrap();
+    let real_bundled_fsd = bundled_fsd.canonicalize().unwrap();
+
+    for exe in [&app_exe, &agent_exe, &vm_cli, &cli_link] {
+        let got_vmm =
+            find_native_vmm_binary_in(None, Some(&missing_hint), Some(exe), false).expect("bundled vmm");
+        assert_eq!(got_vmm.canonicalize().unwrap(), real_bundled_vmm);
+        let got_fsd = find_fsd_binary(exe, None).expect("bundled fsd");
+        assert_eq!(got_fsd.canonicalize().unwrap(), real_bundled_fsd);
+    }
 }
 
 #[test]

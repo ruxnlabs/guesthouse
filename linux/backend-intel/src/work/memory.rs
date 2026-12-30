@@ -4,7 +4,7 @@
 use super::CardWork;
 use crate::xe::device::CpuMap;
 use crate::xe::plan::{Backing, BufferUse};
-use guesthouse_backend::{BackendError, MemoryId};
+use guesthouse_backend::{BackendError, MemoryId, SpaceId};
 
 /// A block of memory the core holds a name for.
 #[derive(Debug)]
@@ -12,10 +12,16 @@ pub(super) struct Block {
     pub backing: Backing,
     /// The CPU's view of a buffer, made the first time something reads or writes it.
     pub map: Option<CpuMap>,
+    /// The space that exclusively owns this buffer (`vm_id = space.vm`), or `None` if shared.
+    pub owner: Option<SpaceId>,
+    /// Whether a CPU view has ever been opened for this block (so it may hold non-zero bytes).
+    pub touched_by_cpu: bool,
+    /// `Space::runs_sent` when this VM-private block was first mapped into its owning space.
+    pub mapped_since_run: Option<u64>,
 }
 
 impl CardWork {
-    /// Makes video memory: a buffer on the card.
+    /// Makes video memory: a shared buffer on the card (`vm_id = 0`).
     pub fn allocate(&mut self, size: u64, usage: BufferUse) -> Result<(MemoryId, u64), BackendError> {
         let request = self.placements.buffer(size, usage);
         let handle = self.xe.create_buffer(&request).map_err(|error| {
@@ -30,7 +36,63 @@ impl CardWork {
             usage,
             cpu_caching: request.cpu_caching,
         };
-        self.blocks.insert(memory, Block { backing, map: None });
+        self.blocks.insert(
+            memory,
+            Block { backing, map: None, owner: None, touched_by_cpu: false, mapped_since_run: None },
+        );
+        Ok((memory, request.size))
+    }
+
+    /// Makes video memory expected to be used only by `space`. When eligible, creates a VM-private
+    /// buffer (`vm_id = space.vm`) so `DRM_IOCTL_XE_EXEC` skips per-BO external locking.
+    pub fn allocate_in(
+        &mut self,
+        size: u64,
+        usage: BufferUse,
+        space: SpaceId,
+    ) -> Result<(MemoryId, u64), BackendError> {
+        let eligible_usage = matches!(usage, BufferUse::Card)
+            || (usage == BufferUse::CompressedCard && self.can_copy_in_space());
+        let vm_id = if eligible_usage {
+            self.spaces
+                .get(&space)
+                .filter(|held| !held.gone && !held.failed && held.ring.is_none())
+                .map(|held| held.vm)
+        } else {
+            None
+        };
+        let Some(vm_id) = vm_id else {
+            return self.allocate(size, usage);
+        };
+        let request = self.placements.buffer_in(size, usage, vm_id);
+        let handle = match self.xe.create_buffer(&request) {
+            Ok(handle) => handle,
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                log::debug!(
+                    "intel work: xe refused a VM-private buffer in space {space:?} ({error}), making a shared one"
+                );
+                return self.allocate(size, usage);
+            }
+            Err(error) => {
+                return Err(BackendError::new(format!(
+                    "xe made no buffer of {:#x} bytes: {error}",
+                    request.size
+                )));
+            }
+        };
+        self.held += request.size;
+        let memory = MemoryId(self.new_id());
+        let backing = Backing::Buffer {
+            handle,
+            size: request.size,
+            page: self.placements.page(usage),
+            usage,
+            cpu_caching: request.cpu_caching,
+        };
+        self.blocks.insert(
+            memory,
+            Block { backing, map: None, owner: Some(space), touched_by_cpu: false, mapped_since_run: None },
+        );
         Ok((memory, request.size))
     }
 
@@ -41,8 +103,16 @@ impl CardWork {
             return Err(BackendError::new("no host pages to adopt"));
         }
         let memory = MemoryId(self.new_id());
-        self.blocks
-            .insert(memory, Block { backing: Backing::HostPages { address: host_address, size }, map: None });
+        self.blocks.insert(
+            memory,
+            Block {
+                backing: Backing::HostPages { address: host_address, size },
+                map: None,
+                owner: None,
+                touched_by_cpu: false,
+                mapped_since_run: None,
+            },
+        );
         Ok(memory)
     }
 
@@ -74,6 +144,7 @@ impl CardWork {
     /// where they already are.
     pub(super) fn cpu_view(&mut self, memory: MemoryId) -> Result<&mut CpuMap, BackendError> {
         let block = self.blocks.get_mut(&memory).ok_or(BackendError::new("this memory is gone"))?;
+        block.touched_by_cpu = true;
         if block.map.is_none() {
             block.map = Some(match block.backing {
                 Backing::Buffer { handle, size, .. } => {

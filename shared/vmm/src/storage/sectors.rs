@@ -6,6 +6,7 @@
 //! sector meanwhile would be undone by it. So every write says which sectors it touches ([`SectorLocks`])
 //! and one that has to read first has them alone.
 
+use crate::mem::{volatile_copy_from_guest, volatile_copy_to_guest};
 use std::io;
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -21,6 +22,7 @@ pub(super) trait SectorIo {
 }
 
 /// Zeroed bytes that start on a page.
+#[derive(Default)]
 pub(super) struct Bounce {
     storage: Vec<u8>,
     start: usize,
@@ -87,8 +89,9 @@ pub(super) unsafe fn read_bounced(
         let part = bounce.first((total - done).min(BOUNCE_BYTES as u64) as usize);
         io.read_sectors(offset + done, part)?;
         place.advance(spans, part.len(), |span, within, at, len| {
-            // SAFETY: the caller's span is writable, `advance` keeps inside both, and the buffer is ours.
-            unsafe { std::ptr::copy_nonoverlapping(part[at..at + len].as_ptr(), span.add(within), len) };
+            // SAFETY: the caller's span is writable guest RAM, `advance` keeps inside both,
+            // and relaxed atomic stores avoid data-race UB with a running guest.
+            unsafe { volatile_copy_to_guest(&part[at..at + len], span.add(within)) };
         });
         done += part.len() as u64;
     }
@@ -103,14 +106,31 @@ pub(super) unsafe fn write_bounced(
     spans: &[(*const u8, usize)],
     total: u64,
 ) -> io::Result<()> {
-    let mut bounce = Bounce::new(total.min(BOUNCE_BYTES as u64) as usize);
+    // SAFETY: the same spans and length are passed through.
+    unsafe { write_bounced_in(io, offset, spans, total, &mut Bounce::default()) }
+}
+
+/// # Safety
+/// Each span must be readable for its length.
+pub(super) unsafe fn write_bounced_in(
+    io: &impl SectorIo,
+    offset: u64,
+    spans: &[(*const u8, usize)],
+    total: u64,
+    bounce: &mut Bounce,
+) -> io::Result<()> {
+    let needed = total.min(BOUNCE_BYTES as u64) as usize;
+    if bounce.len < needed {
+        *bounce = Bounce::new(needed);
+    }
     let mut place = Place::default();
     let mut done = 0;
     while done < total {
         let part = bounce.first((total - done).min(BOUNCE_BYTES as u64) as usize);
         place.advance(spans, part.len(), |span, within, at, len| {
-            // SAFETY: the caller's span is readable, `advance` keeps inside both, and the buffer is ours.
-            unsafe { std::ptr::copy_nonoverlapping(span.add(within), part[at..at + len].as_mut_ptr(), len) };
+            // SAFETY: the caller's span is readable guest RAM, `advance` keeps inside both,
+            // and relaxed atomic loads avoid data-race UB with a running guest.
+            unsafe { volatile_copy_from_guest(span.add(within), &mut part[at..at + len]) };
         });
         io.write_sectors(offset + done, part)?;
         done += part.len() as u64;
@@ -174,6 +194,21 @@ pub(super) struct SectorsHeld<'a> {
 }
 
 impl SectorLocks {
+    /// A queue worker must finish its current writes before it can wait for
+    /// another range, even if the overlap is with a different queue.
+    #[cfg(target_os = "linux")]
+    pub(super) fn try_hold(&self, start: u64, end: u64) -> Option<SectorsHeld<'_>> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let ticket = held.next;
+        let this = Write { ticket, start, end, alone: true };
+        if held.writes.iter().any(|other| other.keeps_out(&this)) {
+            return None;
+        }
+        held.next += 1;
+        held.writes.push(this);
+        Some(SectorsHeld { locks: self, ticket })
+    }
+
     /// Waits for the writes before this one that must not overlap it.
     pub(super) fn hold(&self, start: u64, end: u64, alone: bool) -> SectorsHeld<'_> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -224,8 +259,9 @@ pub(super) unsafe fn read_in_parts(
         let to = (offset + total - at).min(part.len() as u64) as usize;
         let wanted = &part[from..to];
         place.advance(spans, wanted.len(), |span, within, at, len| {
-            // SAFETY: the caller's span is writable, `advance` keeps inside both, and the buffer is ours.
-            unsafe { std::ptr::copy_nonoverlapping(wanted[at..at + len].as_ptr(), span.add(within), len) };
+            // SAFETY: the caller's span is writable guest RAM, `advance` keeps inside both,
+            // and relaxed atomic stores avoid data-race UB with a running guest.
+            unsafe { volatile_copy_to_guest(&wanted[at..at + len], span.add(within)) };
         });
         at += part.len() as u64;
     }
@@ -272,8 +308,9 @@ pub(super) unsafe fn write_in_parts(
         part[to..].copy_from_slice(&second[size - rest..]);
         let given = &mut part[from..to];
         place.advance(spans, given.len(), |span, within, at, len| {
-            // SAFETY: the caller's span is readable, `advance` keeps inside both, and the buffer is ours.
-            unsafe { std::ptr::copy_nonoverlapping(span.add(within), given[at..at + len].as_mut_ptr(), len) };
+            // SAFETY: the caller's span is readable guest RAM, `advance` keeps inside both,
+            // and relaxed atomic loads avoid data-race UB with a running guest.
+            unsafe { volatile_copy_from_guest(span.add(within), &mut given[at..at + len]) };
         });
         io.write_sectors(at, part)?;
         at += part.len() as u64;
@@ -489,5 +526,48 @@ mod tests {
         });
         assert!(ended.join().is_err());
         drop(locks.hold(0, 4096, true));
+    }
+
+    #[test]
+    fn smaller_writes_reuse_the_same_bounded_copy_without_old_bytes() {
+        let drive = Slow::new(Duration::ZERO);
+        let mut copy = Bounce::default();
+        let mut write = |len, byte| {
+            let bytes = vec![byte; len];
+            let spans = [(bytes.as_ptr(), len)];
+            // SAFETY: the source stays readable throughout the call.
+            unsafe { write_bounced_in(&drive, 0, &spans, len as u64, &mut copy) }.unwrap();
+            assert!((len.min(BOUNCE_BYTES)..=BOUNCE_BYTES).contains(&copy.len));
+            assert_eq!(&drive.bytes.lock().unwrap()[..len], bytes);
+            copy.storage.as_ptr()
+        };
+        write(4096, 1);
+        let large = write(BOUNCE_BYTES + 4096, 2);
+        assert_eq!(write(4096, 3), large);
+        assert_eq!(write(8192, 4), large);
+        let data = drive.bytes.lock().unwrap();
+        assert_eq!(&data[8192..12288], &[2; 4096]);
+    }
+
+    #[test]
+    fn bounced_and_partial_transfers_handle_unaligned_spans() {
+        let drive = Slow::new(Duration::ZERO);
+        for align in 0..8usize {
+            let mut src = vec![0u8; 8192 + align];
+            for (i, b) in src[align..].iter_mut().enumerate() {
+                *b = ((i * 19 + align) & 0xff) as u8;
+            }
+            let (a, b) = src[align..align + 8192].split_at(37);
+            let w_spans = [(a.as_ptr(), a.len()), (b.as_ptr(), b.len())];
+            // SAFETY: spans cover `src[align..align + 8192]`.
+            unsafe { write_bounced(&drive, 4096, &w_spans, 8192) }.unwrap();
+
+            let mut dst = vec![0u8; 8192 + align];
+            let (c, d) = dst[align..align + 8192].split_at_mut(4129);
+            let r_spans = [(c.as_mut_ptr(), c.len()), (d.as_mut_ptr(), d.len())];
+            // SAFETY: spans cover `dst[align..align + 8192]`.
+            unsafe { read_bounced(&drive, 4096, &r_spans, 8192) }.unwrap();
+            assert_eq!(&dst[align..align + 8192], &src[align..align + 8192], "align={align}");
+        }
     }
 }

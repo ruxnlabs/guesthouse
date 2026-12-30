@@ -11,12 +11,38 @@ use crate::net::dhcp_dns::{
     build_ipv4_icmp_frame, build_ipv6_icmp_frame, check_dgram_pmtud, handle_arp, handle_dhcpv4,
     handle_ipv6_ndisc,
 };
-use crate::net::ring::{MAX_BATCH_SEGMENTS, TxDrainAction, segment_gso_frame, validate_gso_segment_count};
+use crate::net::ring::{
+    MAX_BATCH_SEGMENTS, TxDrainAction, segment_gso_frame_owned, validate_gso_segment_count,
+};
+use guesthouse_bus_proto::{GH_NET_DESC_F_GSO_TCPV4, GH_NET_DESC_F_GSO_TCPV6};
 use smoltcp::wire::EthernetAddress;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::Ordering;
 
 const NEIGHBOR_ADVERTISEMENT: u8 = 136;
+
+enum FrameBuf<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>, usize),
+}
+
+impl FrameBuf<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(buf, len) => &buf[..*len],
+        }
+    }
+
+    #[inline]
+    fn into_unused(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned(buf, _) => Some(buf),
+        }
+    }
+}
 
 impl NetEngine {
     fn guest_forward(&self, ip: Ipv4Addr, port: u16) -> Option<TcpTarget> {
@@ -34,14 +60,32 @@ impl NetEngine {
     }
 
     pub(crate) fn drain_guest_tx_batch(&mut self) -> usize {
-        // Move independent TX rings & reusable scratch buffers onto stack for zero-copy
-        // direct dispatch into `self.process_guest_frame()` (eliminates intermediate `Vec<Vec<u8>>`).
+        // Snapshot each frame into a host-private buffer before inspection, then move steady-state
+        // TCP buffers straight into `dev.ingress` without a second copy or pool-size churn.
         let mut tx_rings = self.tx_rings.take().expect("tx_rings present");
         let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
-        let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
+        let pool_buf_len = self.dev.pool_buf_len();
         let mut batch_segments = 0usize;
 
-        let (drained, hit_stop) = tx_rings.drain_tx(&mut tx_scratch, |frame, meta| {
+        let (drained, hit_stop) = tx_rings.drain_tx_into(|meta, len, read_into| {
+            let is_gso = (meta.flags & (GH_NET_DESC_F_GSO_TCPV4 | GH_NET_DESC_F_GSO_TCPV6)) != 0;
+            if !is_gso && len <= pool_buf_len {
+                if batch_segments >= MAX_BATCH_SEGMENTS {
+                    return TxDrainAction::StopBatch;
+                }
+                let mut buf = self.dev.take_pool_buf();
+                read_into(&mut buf[..len]);
+                batch_segments += 1;
+                if let Some(unused) = self.dispatch_frame(FrameBuf::Owned(buf, len)) {
+                    self.dev.put_pool_buf(unused);
+                }
+                return TxDrainAction::Consumed;
+            }
+            if tx_scratch.len() < len {
+                tx_scratch.resize(len, 0);
+            }
+            let frame = &mut tx_scratch[..len];
+            read_into(frame);
             let needed = match validate_gso_segment_count(frame, meta) {
                 Ok(n) => n,
                 Err(_) => {
@@ -52,10 +96,18 @@ impl NetEngine {
             if batch_segments > 0 && batch_segments.saturating_add(needed) > MAX_BATCH_SEGMENTS {
                 return TxDrainAction::StopBatch;
             }
-            if segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
-                batch_segments += 1;
-                self.process_guest_frame(seg);
-            })
+            if segment_gso_frame_owned(
+                frame,
+                meta,
+                self,
+                |engine, seg_len| engine.dev.take_pool_buf_for(seg_len),
+                |engine, seg_buf, seg_len| {
+                    batch_segments += 1;
+                    if let Some(unused) = engine.dispatch_frame(FrameBuf::Owned(seg_buf, seg_len)) {
+                        engine.dev.put_pool_buf(unused);
+                    }
+                },
+            )
             .is_err()
             {
                 self.stats.gso_drops.fetch_add(1, Ordering::Relaxed);
@@ -66,14 +118,19 @@ impl NetEngine {
 
         self.tx_rings = Some(tx_rings);
         self.tx_scratch = tx_scratch;
-        self.seg_scratch = seg_scratch;
         self.tx_batch_truncated = hit_stop;
         drained
     }
 
+    #[cfg(test)]
     pub(super) fn process_guest_frame(&mut self, frame: &[u8]) {
+        let _ = self.dispatch_frame(FrameBuf::Borrowed(frame));
+    }
+
+    fn dispatch_frame(&mut self, packet: FrameBuf<'_>) -> Option<Vec<u8>> {
+        let frame = packet.as_slice();
         if frame.len() < ETH_HLEN {
-            return;
+            return packet.into_unused();
         }
         let src_mac = EthernetAddress([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
         if src_mac.is_unicast() && src_mac != self.guest_mac {
@@ -92,24 +149,26 @@ impl NetEngine {
                     self.dev.tx_sink.send_frame(&reply);
                 }
                 self.refresh_guest_neighbor(self.guest_mac != old_mac);
+                packet.into_unused()
             }
-            ETH_P_IP => self.process_guest_ipv4(frame, false),
-            ETH_P_IPV6 => self.process_guest_ipv6(frame, false),
-            _ => {}
+            ETH_P_IP => self.process_guest_ipv4(packet, false),
+            ETH_P_IPV6 => self.process_guest_ipv6(packet, false),
+            _ => packet.into_unused(),
         }
     }
 
     /// `was_in_pieces`: the guest has cut it for the way already, and a word about its length would come again for
     /// each time it sends it.
-    fn process_guest_ipv4(&mut self, frame: &[u8], was_in_pieces: bool) {
+    fn process_guest_ipv4(&mut self, packet: FrameBuf<'_>, was_in_pieces: bool) -> Option<Vec<u8>> {
+        let frame = packet.as_slice();
         let ip = &frame[ETH_HLEN..];
         if ip.len() < 20 || (ip[0] >> 4) != 4 {
-            return;
+            return packet.into_unused();
         }
         let ihl = usize::from(ip[0] & 0x0f) * 4;
         let ip_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
         if ihl < 20 || ip_len < ihl || ip_len > ip.len() {
-            return;
+            return packet.into_unused();
         }
         let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
         // Only the first piece of a packet has the ports, so it goes on once it is whole.
@@ -117,9 +176,9 @@ impl NetEngine {
             if src_ip == GUEST_IPV4
                 && let Some(whole) = self.fragments.take(frame)
             {
-                self.process_guest_ipv4(&whole, true);
+                let _ = self.process_guest_ipv4(FrameBuf::Borrowed(&whole), true);
             }
-            return;
+            return packet.into_unused();
         }
         let ip_proto = ip[9];
         let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
@@ -146,13 +205,13 @@ impl NetEngine {
                         self.refresh_guest_neighbor(true);
                     }
                 }
-                return;
+                return packet.into_unused();
             }
         }
 
         // Reject spoofed guest source IPv4 addresses on all non-DHCP traffic.
         if src_ip != GUEST_IPV4 {
-            return;
+            return packet.into_unused();
         }
 
         // 2. Built-in DNS UDP proxy (10.0.2.3:53): strictly wire-validated before forwarding.
@@ -164,7 +223,7 @@ impl NetEngine {
                 if udp_len > 8 {
                     self.handle_dns_udp_query(IpAddr::V4(src_ip), src_port, &l4[8..udp_len]);
                 }
-                return;
+                return packet.into_unused();
             }
         }
 
@@ -180,7 +239,7 @@ impl NetEngine {
                     remote_port: dst_port,
                 };
                 self.handle_guest_tcp_frame(frame, l4, tuple, target);
-                return;
+                return packet.into_unused();
             }
         }
 
@@ -201,19 +260,30 @@ impl NetEngine {
                 if let Some(&id) = self.tcp_tuples.get(&tuple)
                     && self.tcp_conns.get(&id).is_some_and(|c| c.pending_syn.is_none())
                 {
-                    self.pass_on_segment(id, frame, l4);
-                    return;
+                    if self.needs_original(id, frame, l4) {
+                        match packet {
+                            FrameBuf::Owned(buf, len) => {
+                                self.dev.push_ingress_owned(buf, len);
+                                return None;
+                            }
+                            FrameBuf::Borrowed(bytes) => {
+                                self.enqueue_tcp_ingress(bytes);
+                                return None;
+                            }
+                        }
+                    }
+                    return packet.into_unused();
                 }
 
                 // Wire-validated TCP DNS proxy on 10.0.2.3:53.
                 if dst_ip == DNS_IPV4 && dst_port == DNS_PORT {
                     self.handle_guest_dns_tcp_frame(frame, l4, tuple);
-                    return;
+                    return packet.into_unused();
                 }
 
                 if self.egress.is_blocked_v4(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return packet.into_unused();
                 }
 
                 let target_ip = if dst_ip == GW_IPV4 { Ipv4Addr::LOCALHOST } else { dst_ip };
@@ -224,22 +294,22 @@ impl NetEngine {
                 let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
                 let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
                 if udp_len < 8 {
-                    return;
+                    return packet.into_unused();
                 }
                 let payload = &l4[8..udp_len];
 
                 #[cfg(windows)]
                 if dst_ip == GW_IPV4 && self.is_carried_answer(src_port, dst_port, payload) {
-                    return;
+                    return packet.into_unused();
                 }
                 // Check hostfwd UDP reply (guest:guest_port -> 10.0.2.2:ephemeral_port).
                 if dst_ip == GW_IPV4 && self.try_send_hostfwd_udp_reply(src_port, dst_port, payload) {
-                    return;
+                    return packet.into_unused();
                 }
 
                 if self.egress.is_blocked_v4(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return packet.into_unused();
                 }
 
                 // Datagram PMTUD enforcement when link MTU > 1500.
@@ -249,7 +319,7 @@ impl NetEngine {
                     if let Some(icmp_frame) = reply {
                         self.dev.tx_sink.send_frame(&icmp_frame);
                     }
-                    return;
+                    return packet.into_unused();
                 }
 
                 let target_ip = if dst_ip == GW_IPV4 { Ipv4Addr::LOCALHOST } else { dst_ip };
@@ -264,7 +334,7 @@ impl NetEngine {
             IPPROTO_ICMP if l4.len() >= 8 => {
                 // ICMPv4 Echo Request (type 8, code 0).
                 if l4[0] != 8 || l4[1] != 0 {
-                    return;
+                    return packet.into_unused();
                 }
                 if dst_ip == GW_IPV4 || dst_ip == DNS_IPV4 {
                     let mut reply_icmp = l4.to_vec();
@@ -281,37 +351,39 @@ impl NetEngine {
                     ) {
                         self.dev.tx_sink.send_frame(&pkt);
                     }
-                    return;
+                    return packet.into_unused();
                 }
                 if self.egress.is_blocked_v4(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return packet.into_unused();
                 }
                 if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
                     if let Some(icmp_frame) = reply {
                         self.dev.tx_sink.send_frame(&icmp_frame);
                     }
-                    return;
+                    return packet.into_unused();
                 }
                 self.forward_guest_icmp_v4(src_ip, dst_ip, l4);
             }
             _ => {}
         }
+        packet.into_unused()
     }
 
     /// `was_in_pieces`: as for IPv4.
-    fn process_guest_ipv6(&mut self, frame: &[u8], was_in_pieces: bool) {
+    fn process_guest_ipv6(&mut self, packet: FrameBuf<'_>, was_in_pieces: bool) -> Option<Vec<u8>> {
         // Without a router's or a neighbour's answer the guest never gets an address to send from.
         if !self.reach.has_ipv6() {
-            return;
+            return packet.into_unused();
         }
+        let frame = packet.as_slice();
         let ip6 = &frame[ETH_HLEN..];
         if ip6.len() < 40 || (ip6[0] >> 4) != 6 {
-            return;
+            return packet.into_unused();
         }
         let payload_len = usize::from(u16::from_be_bytes([ip6[4], ip6[5]]));
         if 40 + payload_len > ip6.len() {
-            return;
+            return packet.into_unused();
         }
         let next_hdr = ip6[6];
         let mut src_oct = [0u8; 16];
@@ -327,7 +399,7 @@ impl NetEngine {
             && let Some(reply) = handle_ipv6_ndisc(frame, self.mtu, &mut self.guest_mac)
         {
             self.dev.tx_sink.send_frame(&reply);
-            return;
+            return packet.into_unused();
         }
 
         // Reject spoofed/invalid IPv6 source addresses on non-NDISC traffic.
@@ -338,14 +410,14 @@ impl NetEngine {
             || src_ip == GW_IPV6_ULA
             || src_ip == DNS_IPV6_ULA
         {
-            return;
+            return packet.into_unused();
         }
 
         if next_hdr == IPPROTO_FRAGMENT {
             if let Some(whole) = self.fragments.take(frame) {
-                self.process_guest_ipv6(&whole, true);
+                let _ = self.process_guest_ipv6(FrameBuf::Borrowed(&whole), true);
             }
-            return;
+            return packet.into_unused();
         }
 
         // smoltcp forgets a guest that has sent nothing for a minute, and asks for it before it sends
@@ -355,7 +427,7 @@ impl NetEngine {
             let mut target = [0u8; 16];
             target.copy_from_slice(&l4[8..24]);
             self.seed_ipv6_neighbor(Ipv6Addr::from(target));
-            return;
+            return packet.into_unused();
         }
 
         if self.guest_ipv6 != Some(src_ip) {
@@ -372,7 +444,7 @@ impl NetEngine {
                 if udp_len > 8 {
                     self.handle_dns_udp_query(IpAddr::V6(src_ip), src_port, &l4[8..udp_len]);
                 }
-                return;
+                return packet.into_unused();
             }
         }
 
@@ -389,16 +461,27 @@ impl NetEngine {
                 if let Some(&id) = self.tcp_tuples.get(&tuple)
                     && self.tcp_conns.get(&id).is_some_and(|c| c.pending_syn.is_none())
                 {
-                    self.pass_on_segment(id, frame, l4);
-                    return;
+                    if self.needs_original(id, frame, l4) {
+                        match packet {
+                            FrameBuf::Owned(buf, len) => {
+                                self.dev.push_ingress_owned(buf, len);
+                                return None;
+                            }
+                            FrameBuf::Borrowed(bytes) => {
+                                self.enqueue_tcp_ingress(bytes);
+                                return None;
+                            }
+                        }
+                    }
+                    return packet.into_unused();
                 }
                 if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {
                     self.handle_guest_dns_tcp_frame(frame, l4, tuple);
-                    return;
+                    return packet.into_unused();
                 }
                 if self.egress.is_blocked_v6(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return packet.into_unused();
                 }
                 let target_ip =
                     if dst_ip == GW_IPV6_ULA || dst_ip == GW_IPV6_LL { Ipv6Addr::LOCALHOST } else { dst_ip };
@@ -414,11 +497,11 @@ impl NetEngine {
                 let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
                 let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
                 if udp_len < 8 {
-                    return;
+                    return packet.into_unused();
                 }
                 if self.egress.is_blocked_v6(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return packet.into_unused();
                 }
                 if !was_in_pieces
                     && let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id)
@@ -426,7 +509,7 @@ impl NetEngine {
                     if let Some(icmp6_frame) = reply {
                         self.dev.tx_sink.send_frame(&icmp6_frame);
                     }
-                    return;
+                    return packet.into_unused();
                 }
                 let target_ip =
                     if dst_ip == GW_IPV6_ULA || dst_ip == GW_IPV6_LL { Ipv6Addr::LOCALHOST } else { dst_ip };
@@ -452,5 +535,6 @@ impl NetEngine {
             }
             _ => {}
         }
+        packet.into_unused()
     }
 }

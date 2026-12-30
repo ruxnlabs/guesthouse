@@ -88,13 +88,36 @@ impl NativeControl {
     }
 
     /// Single-shot stop without follow-up `status` query, used on tight power-management budgets.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stop_once(&self) -> io::Result<Stop> {
+        self.stop_once_with_pause_state().map(|(stop, _)| stop)
+    }
+
+    /// Single-shot stop that also reports whether the VMM confirmed the guest is paused.
+    pub(crate) fn stop_once_with_pause_state(&self) -> io::Result<(Stop, bool)> {
         let mut stream = self.connect(HANDSHAKE_TIMEOUT)?;
         let request = json!({"op": "stop"});
         stream.write_all(format!("{request}\n").as_bytes())?;
         match read_reply(&stream) {
-            Ok(reply) => parse_stop_reply(reply),
-            Err(error) => Ok(Stop::Unconfirmed(error)),
+            Ok(reply) => parse_stop_reply_with_pause_state(reply),
+            Err(error) => Ok((Stop::Unconfirmed(error), false)),
+        }
+    }
+
+    /// Stops the VMM (checking `status` once if the reply is lost) and reports whether the VMM
+    /// confirmed the guest is paused.
+    pub(crate) fn stop_with_pause_state(&self) -> io::Result<(Stop, bool)> {
+        let mut stream = self.connect(STOP_TIMEOUT)?;
+        let request = json!({"op": "stop"});
+        stream.write_all(format!("{request}\n").as_bytes())?;
+        match read_reply(&stream) {
+            Ok(reply) => parse_stop_reply_with_pause_state(reply),
+            Err(error) => match self.is_running().ok().flatten() {
+                Some(true) => Err(error),
+                // A failed disk or NVRAM flush also leaves the machine paused.
+                Some(false) => Ok((Stop::Unconfirmed(error), true)),
+                None => Ok((Stop::Unconfirmed(error), false)),
+            },
         }
     }
 
@@ -203,12 +226,12 @@ fn parse_ok(reply: Value) -> io::Result<Value> {
     Err(io::Error::other(reason))
 }
 
-fn parse_stop_reply(reply: Value) -> io::Result<Stop> {
+fn parse_stop_reply_with_pause_state(reply: Value) -> io::Result<(Stop, bool)> {
     let held = reply["paused"].as_bool() == Some(true);
     match parse_ok(reply) {
-        Ok(_) => Ok(Stop::Held),
+        Ok(_) => Ok((Stop::Held, true)),
         // Disk/NVRAM flush failure returns ok:false while leaving the guest paused.
-        Err(error) if held => Ok(Stop::Unconfirmed(error)),
+        Err(error) if held => Ok((Stop::Unconfirmed(error), true)),
         Err(error) => Err(error),
     }
 }
@@ -242,17 +265,7 @@ impl VmmControl for NativeControl {
     }
 
     fn stop(&self) -> io::Result<Stop> {
-        let mut stream = self.connect(STOP_TIMEOUT)?;
-        let request = json!({"op": "stop"});
-        stream.write_all(format!("{request}\n").as_bytes())?;
-        match read_reply(&stream) {
-            Ok(reply) => parse_stop_reply(reply),
-            Err(error) => match self.is_running().ok().flatten() {
-                Some(true) => Err(error),
-                // A failed disk or NVRAM flush also leaves the machine paused.
-                Some(false) | None => Ok(Stop::Unconfirmed(error)),
-            },
-        }
+        self.stop_with_pause_state().map(|(stop, _)| stop)
     }
 
     fn cont(&self) -> io::Result<()> {

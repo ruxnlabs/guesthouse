@@ -242,6 +242,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     let (daemon_pid, _) = pretend_programs(&scratch, &mut context);
+    let daemon_env = daemon_that_shows_its_environment(&scratch, &daemon_pid);
     context.agent = Arc::new(ScriptedAgent::answering(&["up"]));
     context.make_run_folder(None).unwrap();
 
@@ -320,6 +321,9 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
         0o600
     );
     assert_eq!(fs::symlink_metadata(notes.join(VMM_NOTE_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let daemon_env_text = fs::read_to_string(&daemon_env).unwrap();
+    assert!(daemon_env_text.lines().any(|line| line == "GUESTHOUSE_VM_NAME=Win Env"), "{daemon_env_text}");
 
     // Cleared environments: no ambient HOME or GUESTHOUSE_JAIL leak when `require_sandbox == true`.
     let vmm_env_text = fs::read_to_string(&vmm_env).unwrap();
@@ -546,7 +550,7 @@ fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_earl
     let helper_bin = scratch.program("bin/guesthouse-bus-helper", &helper_script);
 
     let nvfwd_script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'nvfwd-started'\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'nvfwd-started'\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         nvfwd_args.display(),
         nvfwd_env.display(),
         nvfwd_pid.display()
@@ -667,7 +671,7 @@ fn native_virgl_worker_creates_private_cache_sets_vendor_env_and_stops_cleanly()
     let ready_flag = scratch.path("virgl-vmm-ready");
 
     let virgl_script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         virgl_args.display(),
         virgl_env.display(),
         virgl_pid.display()

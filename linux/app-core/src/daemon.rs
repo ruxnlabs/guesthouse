@@ -7,7 +7,7 @@ use crate::gpu_identity::PciIdentity;
 use crate::gpu_maker::GpuMaker;
 use crate::guest_memory::GuestMemory;
 use guesthouse_backend_intel::stage::{DESKTOP_VARIABLE, Desktop};
-use guesthouse_daemon::environment::MIRROR_VARIABLE;
+use guesthouse_daemon::environment::{LENS_VM_NAME_VARIABLE, MIRROR_VARIABLE};
 use guesthouse_daemon::memory_files::{MemoryFiles, RAM_VARIABLE, WINDOW_VARIABLE};
 use guesthouse_daemon::slot::Slot;
 use guesthouse_daemon::{card_choice, jail};
@@ -112,6 +112,16 @@ impl DaemonStart {
     /// still turns it on for every machine the app starts.
     pub fn with_mirror(mut self) -> Self {
         self.environment.insert(MIRROR_VARIABLE.to_owned(), "1".to_owned());
+        self
+    }
+
+    /// The machine's name, for the daemon's event log. Without it the log has the run folder's, which the next
+    /// machine in the slot has too. No variable can hold a zero byte, and a name with one is no reason not to
+    /// start.
+    pub fn with_vm_name(mut self, name: &str) -> Self {
+        if !name.contains('\0') {
+            self.environment.insert(LENS_VM_NAME_VARIABLE.to_owned(), name.to_owned());
+        }
         self
     }
 
@@ -319,6 +329,24 @@ mod tests {
         let mut named = on_second.environment.clone();
         named.remove("GUESTHOUSE_NVIDIA_CARD");
         assert_eq!(named, start.environment, "no other maker's card and no timings");
+    }
+
+    #[test]
+    fn the_machines_name_reaches_the_daemon_as_it_is_and_goes_before_one_of_the_shells() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let start = DaemonStart::new(&context, slots::number(5), "16G", None);
+        let name = "Büro \"PC\" 1 \\ $HOME";
+        let named = start.clone().with_vm_name(name);
+        assert_eq!(named.environment[LENS_VM_NAME_VARIABLE], name);
+        let given: Vec<_> = named
+            .command()
+            .get_envs()
+            .filter(|(variable, _)| *variable == LENS_VM_NAME_VARIABLE)
+            .map(|(_, value)| value.map(OsStr::to_owned))
+            .collect();
+        assert_eq!(given, [Some(name.into())]);
+        assert_eq!(start.clone().with_vm_name("a\0b"), start, "it can't be given, and the start goes on");
     }
 
     #[test]

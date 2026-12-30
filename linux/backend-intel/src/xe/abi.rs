@@ -185,14 +185,17 @@ pub const WAIT_FOR_SUBMIT: u32 = 1 << 1;
 /// `DRM_CLOEXEC` and `DRM_RDWR`, for an exported buffer's file.
 pub const EXPORT_FLAGS: u32 = libc::O_CLOEXEC as u32 | libc::O_RDWR as u32;
 
-/// A buffer to make, `struct drm_xe_gem_create`. It belongs to no VM, so it can be bound in
-/// several and exported.
+/// A buffer to make, `struct drm_xe_gem_create`. With `vm_id == 0` it belongs to no VM, so it can
+/// be bound in several and exported; with a non-zero `vm_id` it belongs to that VM alone and
+/// cannot be bound in any other VM or exported as a PRIME fd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewBuffer {
     pub size: u64,
     /// One bit per memory region instance it may live in.
     pub placement: u32,
     pub flags: u32,
+    /// Owning VM id, or `0` for a shared/exportable buffer.
+    pub vm_id: u32,
     pub cpu_caching: u16,
 }
 
@@ -200,6 +203,7 @@ impl NewBuffer {
     const SIZE: usize = 8;
     const PLACEMENT: usize = 16;
     const FLAGS: usize = 20;
+    const VM_ID: usize = 24;
     pub const HANDLE: usize = 28;
     const CPU_CACHING: usize = 32;
 
@@ -208,6 +212,7 @@ impl NewBuffer {
         put_qword(&mut request, Self::SIZE, self.size);
         put_dword(&mut request, Self::PLACEMENT, self.placement);
         put_dword(&mut request, Self::FLAGS, self.flags);
+        put_dword(&mut request, Self::VM_ID, self.vm_id);
         put_word(&mut request, Self::CPU_CACHING, self.cpu_caching);
         request
     }
@@ -733,6 +738,7 @@ mod tests {
             size: 0x1_0000,
             placement: 0b11,
             flags: BUFFER_SCANOUT,
+            vm_id: 0,
             cpu_caching: CPU_CACHING_WRITE_COMBINED,
         };
         let request = buffer.request();
@@ -740,6 +746,19 @@ mod tests {
         assert_eq!((dword(&request, 16), dword(&request, 20)), (Some(0b11), Some(2)));
         assert_eq!(dword(&request, 24), Some(0), "vm_id: bound in any VM, and exportable");
         assert_eq!(word(&request, 32), Some(2));
+    }
+
+    #[test]
+    fn a_buffer_request_places_a_private_vm_id_at_offset_24() {
+        let buffer = NewBuffer {
+            size: 0x2_0000,
+            placement: 0b11,
+            flags: 0,
+            vm_id: 42,
+            cpu_caching: CPU_CACHING_WRITE_COMBINED,
+        };
+        let request = buffer.request();
+        assert_eq!(dword(&request, 24), Some(42));
     }
 
     #[test]

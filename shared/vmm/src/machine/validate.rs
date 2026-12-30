@@ -81,6 +81,17 @@ impl MachineConfig {
         }
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         {
+            #[cfg(target_os = "linux")]
+            if let Some(kernel) = &self.uefi_kernel {
+                if self.kernel.is_some() {
+                    return Err("choose either --kernel or --uefi-kernel".to_string());
+                }
+                if kernel.as_os_str().is_empty() || self.code_path.as_os_str().is_empty() {
+                    return Err(
+                        "--uefi-kernel <path> requires both a kernel and --code <OVMF_CODE.fd>".to_string()
+                    );
+                }
+            }
             if self.kernel.is_none() && self.code_path.as_os_str().is_empty() {
                 return Err("either --kernel <bzImage> or --code <OVMF_CODE.fd> is required".to_string());
             }
@@ -156,6 +167,8 @@ impl MachineConfig {
                 inherited_fds.push(("--disk-spec requests_fd", Some(requests)));
             }
         }
+        let nbd_images = self.disks.iter().filter_map(|disk| disk.nbd_image_fd);
+        inherited_fds.extend(nbd_images.map(|fd| ("--disk-spec fd", Some(fd))));
         let scratch_files = self.disks.iter().filter_map(|disk| disk.scratch_fd);
         inherited_fds.extend(scratch_files.map(|fd| ("--disk-spec scratch_fd", Some(fd))));
         for &(flag, fd_opt) in &inherited_fds {
@@ -347,6 +360,34 @@ impl MachineConfig {
         if self.tpm_socket.is_some() && self.tpm_builtin {
             return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
         }
+        if self.hvsock {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || self.guest != GuestOs::Windows {
+                return Err("--hvsock 1 needs a Windows guest on an x86_64 Linux host".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--hvsock 1 conflicts with --hyperv off".to_string());
+            }
+            if self.run_dir.as_os_str().is_empty() {
+                return Err("--hvsock 1 requires --run-dir".to_string());
+            }
+        }
+        if self.net_card == NetCard::HyperV && cfg!(target_os = "linux") {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("--net-card netvsp needs an x86_64 Linux host".to_string());
+            }
+            if self.no_net || self.bus_net_active() {
+                return Err("--net-card netvsp conflicts with --no-net 1 or Guesthouse-Net".to_string());
+            }
+            if self.net_helper_sock.is_none() {
+                return Err("--net-card netvsp requires --net-helper-sock".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--net-card netvsp conflicts with --hyperv off".to_string());
+            }
+            if self.mtu > 1500 {
+                return Err("--net-card netvsp requires --mtu at most 1500".to_string());
+            }
+        }
         if self.net_restrict && !cfg!(windows) {
             return Err(
                 "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
@@ -426,7 +467,7 @@ impl MachineConfig {
                 return Err(format!("--{what}-port is on Hyper-V's VMBus, and needs --hyperv on"));
             }
         }
-        if self.net_card == NetCard::HyperV {
+        if self.net_card == NetCard::HyperV && !cfg!(target_os = "linux") {
             if !cfg!(windows) {
                 return Err("--net-card hyperv is only there on Windows yet".to_string());
             }
@@ -449,6 +490,9 @@ impl MachineConfig {
             return Err("--no-net 1 conflicts with --guesthouse-bus containing 'net'".to_string());
         }
         for (idx, disk) in self.disks.iter().enumerate() {
+            if disk.handed.is_some() && disk.nbd_image_fd.is_some() {
+                return Err(format!("disk[{idx}] has both a host drive and an NBD image fd"));
+            }
             if let Some(handed) = disk.handed {
                 let over_pipes = matches!(handed.kind, HandedDriveKind::NbdPipes { .. });
                 if over_pipes && !cfg!(windows) {
@@ -468,6 +512,14 @@ impl MachineConfig {
                 if disk.serial.is_none() {
                     return Err(format!("disk[{idx}] is a handed drive and needs a serial"));
                 }
+            } else if disk.nbd_image_fd.is_some() {
+                if !cfg!(target_os = "linux") {
+                    return Err(format!("disk[{idx}] fd is only taken on Linux"));
+                }
+                if !disk.path.as_os_str().is_empty() {
+                    return Err(format!("disk[{idx}] has both a path and an fd"));
+                }
+                disk.nbd_scratch(self.disk_cow).map_err(|why| format!("disk[{idx}] {why}"))?;
             } else if disk.path.as_os_str().is_empty() {
                 return Err(format!("disk[{idx}] path must not be empty"));
             }
@@ -500,16 +552,24 @@ impl MachineConfig {
         {
             return Err("--kernel path must not be empty".to_string());
         }
+        let has_kernel = self.kernel.is_some();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let has_kernel = has_kernel || self.uefi_kernel.is_some();
+        let kernel_options = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "--kernel <path> or --uefi-kernel <path>"
+        } else {
+            "--kernel <path>"
+        };
         if let Some(ref p) = self.initrd {
             if p.as_os_str().is_empty() {
                 return Err("--initrd path must not be empty".to_string());
             }
-            if self.kernel.is_none() {
-                return Err("--initrd requires --kernel <path>".to_string());
+            if !has_kernel {
+                return Err(format!("--initrd requires {kernel_options}"));
             }
         }
-        if self.append.is_some() && self.kernel.is_none() {
-            return Err("--append requires --kernel <path>".to_string());
+        if self.append.is_some() && !has_kernel {
+            return Err(format!("--append requires {kernel_options}"));
         }
         for (flag, path) in [
             ("--serial-sock", &self.serial_sock),
@@ -577,6 +637,10 @@ impl MachineConfig {
             }
         }
         let _ = PciSlotPlan::from_config(self)?;
+        #[cfg(target_os = "linux")]
+        if self.pause_on_disk_full && self.resolved_vmm_sock().is_none() {
+            return Err("--on-disk-full pause needs --vmm-sock or --run-dir for continue".into());
+        }
         if self.disk_queues == 0 || self.disk_queues > 8 {
             return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
         }

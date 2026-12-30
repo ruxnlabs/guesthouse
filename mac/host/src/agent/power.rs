@@ -429,21 +429,27 @@ impl Agent {
         if native.is_running().ok().flatten() != Some(true) {
             return;
         }
-        let ticket = {
+        let (ticket, run) = {
             let mut sleep = lock(&self.shared.sleep);
             let Some(sleep) = sleep.as_mut().filter(|s| s.deadline == deadline && Instant::now() < deadline)
             else {
                 return;
             };
             let Ok(Some(ticket)) = self.change(id, Event::Pause, Some(ticket)) else { return };
+            let Some(run) = lock(&self.shared.slots).get(id).map(|slot| slot.run) else { return };
             sleep.held.push((id.to_owned(), ticket));
-            ticket
+            (ticket, run)
         };
         // A lost answer may mean stop took effect. Keep the ticket for a compensating
         // cont on wake. Only a definite refusal rolls the pause back.
-        match native.stop_once() {
-            Ok(Stop::Held) => {}
-            Ok(Stop::Unconfirmed(error)) => {
+        match native.stop_once_with_pause_state() {
+            Ok((Stop::Held, _)) => {
+                self.lens_note_paused(id, run);
+            }
+            Ok((Stop::Unconfirmed(error), paused_confirmed)) => {
+                if paused_confirmed {
+                    self.lens_note_paused(id, run);
+                }
                 eprintln!("guesthouse-agent: {id}: no answer to stop before sleep: {error}");
             }
             Err(error) => self.finish_change(id, ticket, "stop", Err(error)),

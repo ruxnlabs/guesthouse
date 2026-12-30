@@ -9,6 +9,7 @@ use guesthouse_gpupv::{Place, Vendor, Which};
 use super::MachineConfig;
 use super::vmbus::Vmbus;
 use crate::devices::gpupv_windows::{GpuCard, Setup};
+use crate::devices::ramfb::GpuScreen;
 use crate::hypervisor::whp::{WhpForeignMemory, WhpPartition};
 use crate::machine::GpuCardChoice;
 use crate::machine::q35::Q35Builder;
@@ -24,10 +25,11 @@ pub(super) fn add(
     vmbus: Option<&Vmbus>,
     partition: &Arc<WhpPartition>,
     mem: &Arc<GuestMemory>,
+    gpu_screen: Option<Arc<GpuScreen>>,
 ) -> Result<Option<GpuCard>, String> {
     let Some(choice) = cfg.gpu_card else { return Ok(None) };
     // Whoever starts the VMM knows this line by its beginning, and may start the machine again without the card.
-    let card = add_this(choice, cfg, board, vmbus, partition, mem);
+    let card = add_this(choice, cfg, board, vmbus, partition, mem, gpu_screen);
     card.map(Some).map_err(|why| format!("the guest can't have the graphics card: {why}"))
 }
 
@@ -38,6 +40,7 @@ fn add_this(
     vmbus: Option<&Vmbus>,
     partition: &Arc<WhpPartition>,
     mem: &Arc<GuestMemory>,
+    gpu_screen: Option<Arc<GpuScreen>>,
 ) -> Result<GpuCard, String> {
     let (Some(bdf), Some(vmbus), Some(bus)) =
         (board.plan.slots.gpupv_render_bdf, vmbus, &board.plan.acpi.vmbus)
@@ -47,6 +50,7 @@ fn add_this(
     let (kernel, vendor) = match choice {
         GpuCardChoice::Amd => (Kernel::Windows, Vendor::Amd),
         GpuCardChoice::Nvidia => (Kernel::Windows, Vendor::Nvidia),
+        GpuCardChoice::Intel => (Kernel::Windows, Vendor::Intel),
         GpuCardChoice::StandIn => (Kernel::StandIn, Vendor::Amd),
     };
     let place = |at: PciBdf| Place { bus: at.bus.into(), device: at.dev.into(), function: at.func.into() };
@@ -62,6 +66,7 @@ fn add_this(
         hold_in: cfg.gpu_hold_submissions.as_deref(),
         most_memory: cfg.gpu_memory_mb.map(|mb| mb << 20),
         bdf,
+        gpu_screen,
     })?;
     partition.set_lost_memory(card.lost_memory());
     card.try_card()?;

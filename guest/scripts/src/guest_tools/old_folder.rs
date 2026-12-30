@@ -39,7 +39,9 @@ fn the_old_folder_moves_and_goes_after_the_hand_over() {
     let tools = Tools::new();
     let guest = guest_in_old_folder(&tools);
     let broken = with_program("broken program");
-    let said = tools.story(&guest, &[Start(&broken), HandOver, Start(&FIRST), HandOver, Start(&FIRST)]);
+    // Each hand-over waits for the start of Windows after it, as nobody can tell what this agent has to do.
+    let steps = [Start(&broken), HandOver, Restart, Start(&FIRST), HandOver, Restart, Start(&FIRST)];
+    let said = tools.story(&guest, &steps);
     let old = tools.old().display().to_string();
     assert!(answer(&said).starts_with(&format!("handing over; moved 6 from {old}; ")), "{said}");
     for name in ["bare", "quoted", "command"] {
@@ -82,13 +84,13 @@ fn the_old_folder_moves_and_goes_after_the_hand_over() {
     // The older agent still runs from its folder until a program works.
     let in_old =
         |number| facts(&said, number, "file").iter().filter(|file| file.contains("/agent.ps1")).count();
-    assert!(answer_of(&said, 1).ends_with("; the task runs the agent"), "{said}");
-    assert_eq!(in_old(1), 2, "{said}");
-    assert!(facts(&said, 1, "agent")[0].starts_with("of gpupv-agent"), "{said}");
-    assert!(answer_of(&said, 3).ends_with(" handed over"), "{said}");
+    assert!(answer_of(&said, 2).ends_with("; the task runs the agent"), "{said}");
+    assert_eq!(in_old(2), 2, "{said}");
+    assert!(facts(&said, 2, "agent")[0].starts_with("of gpupv-agent"), "{said}");
+    assert!(answer_of(&said, 5).ends_with(" handed over"), "{said}");
     assert!(!tools.old().exists(), "{said}");
-    assert!(facts(&said, 3, "agent")[0].starts_with("of GuesthouseAgent"), "{said}");
-    assert!(answer_of(&said, 4).starts_with("tools current; took away agent.ps1; "), "{said}");
+    assert!(facts(&said, 5, "agent")[0].starts_with("of GuesthouseAgent"), "{said}");
+    assert!(answer_of(&said, 6).starts_with("tools current; took away agent.ps1; "), "{said}");
 }
 
 /// Anyone may make a folder at the top of the drive. In a guest that has its token elsewhere nothing in
@@ -161,8 +163,8 @@ fn a_link_in_the_old_folder_leads_nowhere() {
     std::os::unix::fs::symlink(tools.scratch.path("elsewhere"), tools.old().join("linked")).unwrap();
     std::os::unix::fs::symlink(tools.scratch.path("elsewhere/secret.txt"), tools.old().join("secret.txt"))
         .unwrap();
-    let said = tools.story(&guest, &[Start(&FIRST), HandOver]);
-    assert!(answer_of(&said, 1).ends_with(" handed over"), "{said}");
+    let said = tools.story(&guest, &[Start(&FIRST), HandOver, Restart]);
+    assert!(answer_of(&said, 2).ends_with(" handed over"), "{said}");
     assert!(!tools.old().exists(), "{said}");
     assert!(!crate::names(&tools.data()).iter().any(|name| name.contains("secret")), "{said}");
     assert_eq!(fs::read_to_string(tools.scratch.path("elsewhere/secret.txt")).unwrap(), "secret");

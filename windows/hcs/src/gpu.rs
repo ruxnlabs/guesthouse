@@ -10,10 +10,10 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_IDW, CM_Get_Device_Interface_List_SizeW,
     CM_Get_Device_Interface_ListW, CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
     DIREG_DRV, GUID_DEVCLASS_DISPLAY, HDEVINFO, MAX_DEVICE_ID_LEN, SETUP_DI_REGISTRY_PROPERTY,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_DEVICEDESC,
-    SPDRP_FRIENDLYNAME, SPDRP_SERVICE, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
-    SetupDiOpenDevRegKey, SetupGetInfDriverStoreLocationW,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_ADDRESS,
+    SPDRP_BUSNUMBER, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_SERVICE, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey, SetupGetInfDriverStoreLocationW,
 };
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::System::Registry::{KEY_READ, RegCloseKey, RegQueryValueExW};
@@ -39,6 +39,29 @@ pub struct Card {
     pub driver_folder: Option<PathBuf>,
     /// The memory it has of its own, in bytes, if its driver says.
     pub memory: Option<u64>,
+    /// The card's PCI `(bus, device, function)`, if Windows reports it.
+    pub pci_bdf: Option<(u8, u8, u8)>,
+}
+
+impl Card {
+    /// The PCI vendor ID from `instance_id` (for example `0x10DE` from `PCI\VEN_10DE&DEV_...`).
+    pub fn vendor_id(&self) -> Option<u16> {
+        parse_pci_vendor_id(&self.instance_id)
+    }
+
+    /// Formats [`Self::pci_bdf`] as `bb:dd.f` in lowercase hex, matching `guesthouse-vmm --gpu-card-at`.
+    pub fn pci_bdf_text(&self) -> Option<String> {
+        let (bus, dev, func) = self.pci_bdf?;
+        Some(format!("{bus:02x}:{dev:02x}.{func:x}"))
+    }
+}
+
+/// Parses `VEN_XXXX` from a PCI instance ID.
+pub fn parse_pci_vendor_id(instance_id: &str) -> Option<u16> {
+    let rest = instance_id
+        .split(['\\', '&'])
+        .find(|part| part.len() >= 8 && part[..4].eq_ignore_ascii_case("VEN_"))?;
+    u16::from_str_radix(&rest[4..8], 16).ok()
 }
 
 /// The card a guest gets when none is named: the one with the most memory of its own, which is
@@ -130,6 +153,7 @@ impl DeviceSet {
             service: self.property(&device, SPDRP_SERVICE).unwrap_or_default(),
             driver_folder: self.driver_folder(&device),
             memory: self.memory(&device),
+            pci_bdf: self.pci_bdf(&device),
         })
     }
 
@@ -183,6 +207,31 @@ impl DeviceSet {
         };
         let text = from_wide(&buffer);
         (asked != 0 && !text.is_empty()).then_some(text)
+    }
+
+    fn dword_property(&self, device: &SP_DEVINFO_DATA, property: SETUP_DI_REGISTRY_PROPERTY) -> Option<u32> {
+        let mut value = [0u8; 4];
+        let mut needed = 0u32;
+        // SAFETY: the buffer is 4 bytes long, matching the size given.
+        let asked = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                self.0,
+                device,
+                property,
+                null_mut(),
+                value.as_mut_ptr(),
+                size_of_val(&value) as u32,
+                &mut needed,
+            )
+        };
+        (asked != 0 && needed == 4).then(|| u32::from_le_bytes(value))
+    }
+
+    fn pci_bdf(&self, device: &SP_DEVINFO_DATA) -> Option<(u8, u8, u8)> {
+        let bus = self.dword_property(device, SPDRP_BUSNUMBER)?;
+        let addr = self.dword_property(device, SPDRP_ADDRESS)?;
+        let (dev, func) = (addr >> 16, addr & 0xFFFF);
+        (bus <= u32::from(u8::MAX) && dev < 32 && func < 8).then_some((bus as u8, dev as u8, func as u8))
     }
 
     /// How much memory the card has of its own, as its driver tells Windows. A discrete card has
@@ -309,7 +358,27 @@ mod tests {
             service: String::new(),
             driver_folder: None,
             memory,
+            pci_bdf: None,
         }
+    }
+
+    #[test]
+    fn vendor_id_and_bdf_text_are_parsed_and_formatted() {
+        let mut c = card("RTX 5090", Some(24 << 30));
+        c.instance_id = r"PCI\VEN_10DE&DEV_2C18&SUBSYS_14FB1462&REV_A1\03CE".into();
+        c.pci_bdf = Some((0x01, 0x00, 0x0));
+        assert_eq!(c.vendor_id(), Some(0x10DE));
+        assert_eq!(c.pci_bdf_text().as_deref(), Some("01:00.0"));
+
+        c.instance_id = r"pci\ven_8086&dev_7d67\3&11583659&1&10".into();
+        c.pci_bdf = Some((0x0b, 0x10, 0x3));
+        assert_eq!(c.vendor_id(), Some(0x8086));
+        assert_eq!(c.pci_bdf_text().as_deref(), Some("0b:10.3"));
+
+        c.instance_id = r"ROOT\BASICDISPLAY".into();
+        c.pci_bdf = None;
+        assert_eq!(c.vendor_id(), None);
+        assert_eq!(c.pci_bdf_text(), None);
     }
 
     #[test]

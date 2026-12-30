@@ -53,6 +53,24 @@ static const unsigned char tri_vert_metallib[1], tri_frag_metallib[1];
 
 #define SHADER_API __declspec(dllexport)
 
+// The D3D12 DDI may provide a DXIL program without the RDAT names table.
+extern bool pvg_dxr_library_exports(const void *, uint32_t, void *, bool (*)(void *, const char *));
+
+SHADER_API bool RuxnDXRLibraryExports(const void *blob, uint32_t size, void *context,
+				      bool (*visit)(void *, const char *))
+{
+	return pvg_dxr_library_exports(blob, size, context, visit);
+}
+
+struct pvg_dxr_facts;
+extern bool pvg_dxr_library_facts(const void *, uint32_t, void *, bool (*)(void *, const struct pvg_dxr_facts *));
+
+SHADER_API bool RuxnDXRLibraryFacts(const void *blob, uint32_t size, void *context,
+				    bool (*visit)(void *, const struct pvg_dxr_facts *))
+{
+	return pvg_dxr_library_facts(blob, size, context, visit);
+}
+
 #ifdef _WIN64
 static inline sm50_ptr64_t to_sm50_ptr64(const void *p)
 {

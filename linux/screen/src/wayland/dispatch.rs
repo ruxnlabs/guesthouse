@@ -2,7 +2,7 @@
 //! Kept separate from `mod.rs` so both files stay compact and easy to navigate.
 
 use super::{WaylandScreen, resize_edge_at};
-use crate::session::evdev_button_name;
+use crate::session::{WindowTask, evdev_button_name};
 use crate::wayland::clipboard::DataSourceKind;
 use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
 use crate::wayland::own_surface::{BufferParamTag, PictureTag, PresentTag};
@@ -576,7 +576,7 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                         {
                             state.session.bar.confirm_force_off = false;
                             if confirmed {
-                                state.session.launch_task("force-off");
+                                state.session.launch_task(WindowTask::ForceOff);
                             }
                             state.overlay_dirty = true;
                         }

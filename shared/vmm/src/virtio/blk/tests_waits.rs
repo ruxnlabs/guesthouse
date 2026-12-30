@@ -84,3 +84,98 @@ fn a_pause_does_not_wait_for_a_ring_with_an_entry_that_cannot_be_read() {
     h.kick();
     h.wait_used_delta(1);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_keeps_the_virtio_request_out_of_the_used_ring_until_continue() {
+    use super::tests_perf::Q0_USED;
+    use crate::virtio::queue::read_u16_le;
+    let full = crate::storage::write_errors::space_tests::FullDisk::new();
+    let mut h = BlkTestHarness::new(full.disk.clone());
+    let _hold = full.hold();
+    h.mem.write_bytes(DATA_BASE, &[0x33; 4096]).unwrap();
+    h.queue_req(VIRTIO_BLK_T_OUT, 0, A_WRITE);
+    h.kick();
+    full.still_full();
+    assert_eq!(read_u16_le(&h.mem, Q0_USED + 2).unwrap(), 0);
+    assert!(h.blk.flush_sync(Duration::ZERO).is_err());
+    h.mem.write_bytes(DATA_BASE, &[0xcc; 4096]).unwrap();
+    full.resume(|| h.blk.flush_sync(SOON).map_err(|e| e.to_string()));
+    assert_eq!(h.wait_used_delta(1), [0]);
+    full.inner.check(4096, 0x33);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_reset_and_a_dma_exclusion_wait_for_every_write_in_a_ring_batch() {
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
+    let mut h = BlkTestHarness::new(disk.clone());
+    let hold = disk.batches.hold();
+    for i in 0..8 {
+        h.queue_req(VIRTIO_BLK_T_OUT, i * 8, A_WRITE);
+    }
+    h.kick();
+    disk.batches.wait_asked(1);
+    assert_eq!(h.blk.active_pool_threads(), 0);
+    assert!(h.blk.flush_sync(Duration::ZERO).is_err());
+    let mem = h.mem.clone();
+    thread::scope(|s| {
+        let reset = s.spawn(|| h.reset());
+        let exclude = s.spawn(|| mem.drain_inflight_dma());
+        crate::storage::held_disk::until("SMRAM exclusion did not start", || mem.dma_drain_pending());
+        assert!(!reset.is_finished());
+        assert!(!exclude.is_finished());
+        drop(hold);
+    });
+    assert_eq!(h.blk.wr_bytes(), 8 * 4096);
+    h.blk.flush_sync(SOON).unwrap();
+    assert_eq!(disk.sync_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_virtio_flush_between_batches_cannot_pass_the_first_write() {
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
+    let mut h = BlkTestHarness::new(disk.clone());
+    let hold = disk.batches.hold();
+    h.queue_req(VIRTIO_BLK_T_OUT, 0, A_WRITE);
+    h.queue_req(VIRTIO_BLK_T_FLUSH, 0, None);
+    h.queue_req(VIRTIO_BLK_T_OUT, 8, A_WRITE);
+    h.kick();
+    disk.batches.wait_asked(1);
+    // A flush on another queue uses the controller's barrier even while
+    // this queue has not yet been able to dispatch its own flush.
+    assert!(!h.blk.workers.lock().unwrap().as_ref().unwrap().pool.has_written());
+    assert_eq!(disk.sync_calls.load(Ordering::Acquire), 0);
+    drop(hold);
+    h.wait_used_delta(3);
+    assert_eq!(h.blk.wr_bytes(), 8192);
+    assert_eq!(disk.sync_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_virtio_reads_interrupt_while_a_pool_read_is_still_pending() {
+    let Some(disk) = HeldDisk::with_ring() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
+    let mut h = BlkTestHarness::new(disk.clone());
+    let hold = disk.hold();
+    let _ = h.irq.take_events();
+    h.queue_req(VIRTIO_BLK_T_IN, 0, Some((DATA_BASE, 65536, true)));
+    for i in 0..16 {
+        h.queue_req(VIRTIO_BLK_T_IN, i * 8, Some((DATA_BASE + 65536 + 4096 * i, 4096, true)));
+    }
+    h.kick();
+    disk.wait_asked(1);
+    h.wait_used_delta(16);
+    crate::storage::held_disk::until("no interrupt before the large read", || {
+        h.irq.take_events().iter().any(|e| matches!(e, crate::gic::IrqEvent::Spi { level: true, .. }))
+    });
+    drop(hold);
+    h.wait_used_delta(1);
+}

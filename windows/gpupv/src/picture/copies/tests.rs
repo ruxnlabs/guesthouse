@@ -113,6 +113,8 @@ fn the_screen_is_copied_for_a_program_and_shown_too() {
 #[test]
 fn with_no_way_to_copy_the_guest_hears_so_and_the_log_says_why() {
     let mut guest = guest();
+    // Mark the target as a primary so it exercises the non-staging refusal path.
+    guest.device.put(FOR_WINDOW, Surface { primary: true, ..kernels(FOR_WINDOW, SIZE) });
     guest.device.reach(u64::MAX);
     for ask in [of_window(), of_window(), duplicate()] {
         let answer = guest.send(ask);
@@ -181,8 +183,9 @@ fn the_guests_own_pages_are_out_of_the_cards_reach() {
     let mut guest = guest_with_copies();
     guest.device.put(20, staging(Vendor::Amd, SIZE));
     guest.device.put(21, Surface { primary: true, ..staging(Vendor::Amd, SCREEN) });
+    guest.device.put(22, Surface { runtime_data: [1; 8].into(), ..staging(Vendor::Amd, SIZE) });
     let not_supported = Status::NOT_SUPPORTED;
-    assert_eq!(refused(&guest.send(CopyToStaging { target: 20, ..of_window() })), not_supported);
+    assert_eq!(refused(&guest.send(CopyToStaging { target: 22, ..of_window() })), not_supported);
     assert_eq!(refused(&guest.send(CopyToStaging { source: 20, ..of_window() })), not_supported);
     // A screen's, but an app's present, or already there.
     assert_eq!(refused(&guest.send(CopyToStaging { private_size: 8, ..copy_of(1, SCREEN) })), not_supported);
@@ -351,6 +354,31 @@ fn it_is_the_same_with_the_other_vendors_data() {
     guest.device.put(WINDOW, surface);
     guest.device.put(FOR_WINDOW, Surface { backing, ..staging(Vendor::Nvidia, SIZE) });
     guest.device.end_copies(u64::MAX);
+    guest.device.reach(u64::MAX);
+    done(&guest.send(of_window()));
+}
+
+#[test]
+fn a_blt_window_to_a_host_staging_surface_is_copied_by_the_copier() {
+    let mut guest = Guest::with(Vendor::Nvidia);
+    let surface = Surface { primary: false, ..primary(Vendor::Nvidia, WINDOW, SIZE) };
+    let backing = Backing::Host { resource: 0x1000 + FOR_WINDOW, allocation: 0x2000 + FOR_WINDOW };
+    guest.device.put(WINDOW, surface);
+    guest.device.put(FOR_WINDOW, Surface { backing, ..staging(Vendor::Nvidia, SIZE) });
+    guest.device.reach(u64::MAX);
+    done(&guest.send(of_window()));
+    assert!(guest.device.has_note("the copier copies it"));
+}
+
+#[test]
+fn a_blt_window_to_a_plain_staging_surface_is_copied_by_the_copier() {
+    let mut guest = Guest::with(Vendor::Nvidia);
+    let surface = Surface { primary: false, ..primary(Vendor::Nvidia, WINDOW, SIZE) };
+    guest.device.put(WINDOW, surface);
+    guest.device.put(
+        FOR_WINDOW,
+        Surface { backing: Backing::Plain { allocation: 7 }, ..staging(Vendor::Nvidia, SIZE) },
+    );
     guest.device.reach(u64::MAX);
     done(&guest.send(of_window()));
 }

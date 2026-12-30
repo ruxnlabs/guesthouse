@@ -1,0 +1,2 @@
+# Starts the agent once the port is there that the host gives this guest for it. Without the port, nothing does.
+SUBSYSTEM=="virtio-ports", ATTR{name}=="com.ruxn.guesthouse.agent.v2", TAG+="systemd", ENV{SYSTEMD_WANTS}+="guesthouse-exec-agent.service"

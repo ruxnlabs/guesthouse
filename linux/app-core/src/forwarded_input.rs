@@ -39,12 +39,18 @@ pub enum ClipboardAnswer {
 pub struct ForwardedInput {
     stream: UnixStream,
     alive: bool,
+    listener: u32,
 }
 
 impl ForwardedInput {
     pub fn connect(path: &Path) -> io::Result<Self> {
-        let (stream, _) = own_socket::connect(path, Full::Wait)?;
-        Ok(Self { stream, alive: true })
+        let (stream, listener) = own_socket::connect(path, Full::Wait)?;
+        Ok(Self { stream, alive: true, listener })
+    }
+
+    /// The process at the other end, which is the VM's own.
+    pub fn listener(&self) -> u32 {
+        self.listener
     }
 
     pub fn alive(&self) -> bool {

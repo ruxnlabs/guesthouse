@@ -186,34 +186,40 @@ pub(super) fn build_nvfwd_worker(
 /// The folder of the virglrenderer that came with the app: beside the worker, or where the release
 /// keeps QEMU's libraries. QEMU finds it there through its rpath, and the worker has none. A PC may well
 /// have no virglrenderer of its own. `None` leaves the worker to the system's.
-fn bundled_virglrenderer(plan: &VmPlan, worker_bin: &Path) -> Option<PathBuf> {
-    [worker_bin, &plan.qemu]
+fn bundled_virglrenderer(qemu: &Path, worker_bin: &Path) -> Option<PathBuf> {
+    [worker_bin, qemu]
         .map(|program| program.with_file_name(PROGRAM_LIBRARIES))
         .into_iter()
         .find(|folder| folder.is_absolute() && folder.join(VIRGLRENDERER).is_file())
 }
 
-/// Builds the strictly allow-listed environment for `guesthouse-virgl-worker`, reusing
-/// `vm_args/amd.rs`'s vendor-isolated ICD/EGL/cache logic via `plan.qemu_environment()`.
-fn build_virgl_worker_env(plan: &VmPlan, amd: &AmdBoot, worker_bin: &Path) -> Vec<(String, String)> {
-    let qemu_env = plan.qemu_environment();
+/// Builds the strictly allow-listed environment for `guesthouse-virgl-worker`, shared between
+/// startup capability probes (`cache_dir == None`) and live worker launches.
+pub(crate) fn virgl_worker_env(
+    qemu: &Path,
+    worker_bin: &Path,
+    maker: GpuMaker,
+    mode: AmdMode,
+    cache_dir: Option<&Path>,
+) -> Vec<(String, String)> {
     let mut env = Vec::with_capacity(5);
-    if let Some(folder) = bundled_virglrenderer(plan, worker_bin) {
+    if let Some(folder) = bundled_virglrenderer(qemu, worker_bin) {
         env.push(("LD_LIBRARY_PATH".to_owned(), folder.display().to_string()));
     }
-    for key in ["VK_DRIVER_FILES", "__EGL_VENDOR_LIBRARY_FILENAMES", "XDG_CACHE_HOME"] {
-        if let Some((_, value)) = qemu_env.iter().find(|(k, _)| k == key) {
-            env.push((key.to_owned(), value.clone()));
-        }
+    env.push((
+        "VK_DRIVER_FILES".to_owned(),
+        crate::vm_args::vulkan_manifest_for(maker).display().to_string(),
+    ));
+    env.push(("__EGL_VENDOR_LIBRARY_FILENAMES".to_owned(), crate::vm_args::mesa_egl().to_owned()));
+    if let Some(cache) = cache_dir {
+        env.push(("XDG_CACHE_HOME".to_owned(), cache.display().to_string()));
     }
-    if amd.mode == AmdMode::Venus {
+    if mode == AmdMode::Venus {
         let beside_worker = worker_bin.with_file_name(RENDER_SERVER);
         let render_server = if is_executable_file(&beside_worker) {
             beside_worker.display().to_string()
-        } else if let Some((_, value)) = qemu_env.iter().find(|(k, _)| k == "RENDER_SERVER_EXEC_PATH") {
-            value.clone()
         } else {
-            plan.qemu.with_file_name(RENDER_SERVER).display().to_string()
+            qemu.with_file_name(RENDER_SERVER).display().to_string()
         };
         env.push(("RENDER_SERVER_EXEC_PATH".to_owned(), render_server));
     }
@@ -239,6 +245,8 @@ pub(super) fn build_virgl_worker(
         amd.mode.word().to_owned(),
         "--frame-sock".to_owned(),
         frame_sock.display().to_string(),
+        "--stats-sock".to_owned(),
+        run_dir.join(VIRGL_STATS_SOCKET).display().to_string(),
         "--cache-dir".to_owned(),
         cache_dir.display().to_string(),
         "--hostmem-mb".to_owned(),
@@ -247,7 +255,7 @@ pub(super) fn build_virgl_worker(
         "--require-sandbox".to_owned(),
         bool01(require_sandbox),
     ];
-    let env = build_virgl_worker_env(plan, amd, worker_bin);
+    let env = virgl_worker_env(&plan.qemu, worker_bin, amd.maker, amd.mode, Some(&cache_dir));
     NativeHelperSpec {
         kind: NativeHelperKind::Virgl,
         program: worker_bin.to_path_buf(),

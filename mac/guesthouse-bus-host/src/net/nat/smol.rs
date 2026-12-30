@@ -2,7 +2,8 @@
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
 use super::fragments::send_in_pieces;
-use super::thrown::Repeats;
+use super::tcp::TcpFourTuple;
+use super::thrown::{Repeats, outgoing_tcp_end};
 use super::window::keep_a_step_back;
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};
 use crate::net::ring::NetRxRings;
@@ -11,16 +12,18 @@ use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, M
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
 /// Maximum pooled reusable ingress buffers (matches `MAX_BATCH_SEGMENTS` for zero allocs).
 pub(super) const BUF_POOL_CAP: usize = 256;
 
 /// Maximum deferred egress frames when guest RX ring is temporarily full.
-const DEFERRED_EGRESS_CAP: usize = 64;
-/// Leave half the queue for answers to frames the guest sends us.
-const DEFERRED_BATCH: usize = DEFERRED_EGRESS_CAP / 2;
+/// Sized to hold `DEFERRED_BATCH` egress frames plus replies to a full `TX_BATCH_LIMIT` (64)
+/// guest TX burst without dropping ACKs or retransmits.
+const DEFERRED_EGRESS_CAP: usize = 128;
+/// Leave headroom for answers to a full guest TX batch (`TX_BATCH_LIMIT`).
+const DEFERRED_BATCH: usize = 32;
 /// Going through that queue costs a copy. Send eight batches straight to the ring between two of them.
 const DIRECT_FRAMES: usize = 8 * DEFERRED_BATCH;
 
@@ -40,6 +43,9 @@ pub(super) struct EgressSink {
     /// Whether smoltcp had more to send in its last turn than the guest has room for.
     pub(super) kept_back: bool,
     pub(super) repeats: Repeats,
+    /// Highest host->guest TCP sequence end emitted per active 4-tuple, used to bound stale-ACK
+    /// clamping on concurrent multi-vCPU guest TX data segments.
+    pub(super) sent_end: HashMap<TcpFourTuple, u32>,
 }
 
 impl EgressSink {
@@ -54,11 +60,14 @@ impl EgressSink {
             direct_left: 0,
             kept_back: false,
             repeats: Repeats::default(),
+            sent_end: HashMap::new(),
         }
     }
 
+    /// Keeps a datagram for later. Of these there may be more than the guest ever takes, so they don't get the room
+    /// that is for replies to the guest: without it, nothing more is taken of what the guest itself sends.
     fn push_deferred(&mut self, frame: &[u8]) {
-        if self.deferred.len() >= DEFERRED_EGRESS_CAP {
+        if self.deferred.len() >= DEFERRED_EGRESS_CAP - crate::net::ring::TX_BATCH_LIMIT {
             return;
         }
         let mut buf = self.deferred_pool.pop().unwrap_or_else(|| Vec::with_capacity(frame.len()));
@@ -69,6 +78,7 @@ impl EgressSink {
 
     pub(super) fn clear_deferred(&mut self) {
         self.direct_left = 0;
+        self.sent_end.clear();
         while let Some(buf) = self.deferred.pop_front() {
             if self.deferred_pool.len() < DEFERRED_EGRESS_CAP {
                 self.deferred_pool.push(buf);
@@ -89,6 +99,25 @@ impl EgressSink {
                 break;
             }
         }
+    }
+
+    #[inline]
+    fn has_reply_headroom(&self) -> bool {
+        self.deferred.len() + crate::net::ring::TX_BATCH_LIMIT <= DEFERRED_EGRESS_CAP
+    }
+
+    #[inline]
+    pub(super) fn can_accept_rx_reply(&self) -> bool {
+        self.deferred.len() + 2 <= DEFERRED_EGRESS_CAP
+    }
+
+    /// Whether `deferred.front()` can now enter its RX queue; if not, arms its RX replenish wake.
+    pub(super) fn can_drain_deferred_or_asks(&self) -> bool {
+        let Some(front) = self.deferred.front() else {
+            return true;
+        };
+        let q = self.rings.select_rx_queue(front);
+        self.rings.can_push_rx_queue_or_asks(q, front.len())
     }
 
     pub(super) fn has_space_for(&self, frame_len: usize) -> bool {
@@ -136,9 +165,10 @@ impl EgressSink {
 
 pub(super) struct SmolShmDevice {
     mtu: usize,
+    pool_buf_len: usize,
     tcp_tx_csum: bool,
-    current_rx: Vec<u8>,
-    pub(super) ingress: VecDeque<Vec<u8>>,
+    current_rx: (Vec<u8>, usize),
+    pub(super) ingress: VecDeque<(Vec<u8>, usize)>,
     pub(super) buf_pool: Vec<Vec<u8>>,
     pub(super) tx_sink: EgressSink,
 }
@@ -147,26 +177,65 @@ impl SmolShmDevice {
     pub(super) fn new(mtu: usize, rx_rings: NetRxRings, tcp_tx_csum: bool) -> Self {
         Self {
             mtu,
+            pool_buf_len: (mtu + 22).max(2048),
             tcp_tx_csum,
-            current_rx: Vec::new(),
+            current_rx: (Vec::new(), 0),
             ingress: VecDeque::with_capacity(BUF_POOL_CAP),
             buf_pool: Vec::with_capacity(BUF_POOL_CAP),
             tx_sink: EgressSink::new(mtu, rx_rings),
         }
     }
 
+    /// Whether to take another batch of frames from the guest. One batch can be cut into more segments than there
+    /// is room for replies, and those that are left wait in `ingress`. A guest that takes no replies must not have
+    /// us keep more and more of them.
+    #[inline]
+    pub(super) fn takes_more_of_guest(&self) -> bool {
+        self.tx_sink.has_reply_headroom() && self.ingress.len() < BUF_POOL_CAP
+    }
+
+    #[inline]
+    pub(super) fn pool_buf_len(&self) -> usize {
+        self.pool_buf_len
+    }
+
+    /// Returns a pre-initialized standard-sized buffer (`len == pool_buf_len`), avoiding any
+    /// per-frame zero-fill on reuse.
+    #[inline]
+    pub(super) fn take_pool_buf(&mut self) -> Vec<u8> {
+        self.buf_pool.pop().unwrap_or_else(|| vec![0u8; self.pool_buf_len])
+    }
+
+    #[inline]
+    pub(super) fn take_pool_buf_for(&mut self, len: usize) -> Vec<u8> {
+        if len <= self.pool_buf_len { self.take_pool_buf() } else { vec![0u8; len] }
+    }
+
+    #[inline]
+    pub(super) fn put_pool_buf(&mut self, buf: Vec<u8>) {
+        // Keep only homogeneous pre-initialized buffers in the pool so small frames never shrink
+        // storage and oversized frames never bloat the pool (filling them with zeros costs more than the copy they save).
+        if self.buf_pool.len() < BUF_POOL_CAP && buf.len() == self.pool_buf_len {
+            self.buf_pool.push(buf);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_ingress_owned(&mut self, buf: Vec<u8>, len: usize) {
+        debug_assert!(len <= buf.len());
+        self.ingress.push_back((buf, len));
+    }
+
     pub(super) fn push_ingress(&mut self, frame: &[u8]) {
-        let mut buf = self.buf_pool.pop().unwrap_or_else(|| Vec::with_capacity(frame.len()));
-        buf.clear();
-        buf.extend_from_slice(frame);
-        self.ingress.push_back(buf);
+        let len = frame.len();
+        let mut buf = self.take_pool_buf_for(len);
+        buf[..len].copy_from_slice(frame);
+        self.ingress.push_back((buf, len));
     }
 
     pub(super) fn clear_ingress(&mut self) {
-        while let Some(buf) = self.ingress.pop_front() {
-            if self.buf_pool.len() < BUF_POOL_CAP {
-                self.buf_pool.push(buf);
-            }
+        while let Some((buf, _)) = self.ingress.pop_front() {
+            self.put_pool_buf(buf);
         }
     }
 }
@@ -198,6 +267,17 @@ impl TxToken for SmolTxToken<'_> {
         }
         let res = f(&mut self.sink.scratch[..len]);
         keep_a_step_back(&mut self.sink.scratch[..len]);
+        if let Some((tuple, end, is_syn)) = outgoing_tcp_end(&self.sink.scratch[..len]) {
+            if is_syn {
+                self.sink.sent_end.insert(tuple, end);
+            } else {
+                self.sink.sent_end.entry(tuple).and_modify(|cur| {
+                    if end.wrapping_sub(*cur) as i32 > 0 {
+                        *cur = end;
+                    }
+                });
+            }
+        }
         let goes_twice = self.sink.repeats.goes_out(&self.sink.scratch[..len]);
         let q = self.sink.rings.select_rx_queue(&self.sink.scratch[..len]);
         if !self.sink.deferred.is_empty() {
@@ -234,12 +314,14 @@ impl Device for SmolShmDevice {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.ingress.pop_front()?;
-        let old = std::mem::replace(&mut self.current_rx, pkt);
-        if self.buf_pool.len() < BUF_POOL_CAP && old.capacity() > 0 {
-            self.buf_pool.push(old);
+        if !self.tx_sink.can_accept_rx_reply() {
+            return None;
         }
-        Some((SmolRxToken { buf: &self.current_rx }, SmolTxToken { sink: &mut self.tx_sink }))
+        let pkt = self.ingress.pop_front()?;
+        let (old, _) = std::mem::replace(&mut self.current_rx, pkt);
+        self.put_pool_buf(old);
+        let (ref buf, len) = self.current_rx;
+        Some((SmolRxToken { buf: &buf[..len] }, SmolTxToken { sink: &mut self.tx_sink }))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
@@ -317,8 +399,14 @@ pub(super) fn new_smoltcp_tcp_socket(buf_size: usize) -> tcp::Socket<'static> {
     let mut sock = tcp::Socket::new(rx, tx);
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
-    sock.set_timeout(Some(SmolDuration::from_secs(120)));
-    sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
+    // Keep RFC 5382's two hours and four minutes on Unix. Older VMMs never tell the NAT
+    // the guest is paused, so they still need the longer timeout.
+    #[cfg(windows)]
+    let (timeout, keep_alive) = (120, 30);
+    #[cfg(unix)]
+    let (timeout, keep_alive) = (124 * 60, 120);
+    sock.set_timeout(Some(SmolDuration::from_secs(timeout)));
+    sock.set_keep_alive(Some(SmolDuration::from_secs(keep_alive)));
     sock
 }
 

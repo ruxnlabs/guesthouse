@@ -509,6 +509,18 @@ impl Main {
                     false,
                 );
             }
+            (Job::MoveToNative(name), Ok(Answer::Ok)) => {
+                self.tell(format!("Moving {name} to Guesthouse's own VMM. Its log says how it goes."), false);
+            }
+            (Job::MoveBackToHyperV(name), Ok(Answer::Ok)) => {
+                self.tell(format!("Moving {name} back to Hyper-V. Its log says how it goes."), false);
+            }
+            (Job::KeepOnNative(name), Ok(Answer::Ok)) => {
+                self.tell(
+                    format!("Removing Hyper-V rollback files for {name}. Its log says how it goes."),
+                    false,
+                );
+            }
             (Job::Grow(name, size_gb), Ok(Answer::Ok)) => {
                 if let Ok(status) = &mut self.seen
                     && let Some(machine) = status.machines.iter_mut().find(|machine| machine.name == name)

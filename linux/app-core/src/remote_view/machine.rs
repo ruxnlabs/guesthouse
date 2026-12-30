@@ -537,6 +537,10 @@ pub fn share(
 ) -> Result<ShareInfo> {
     let seconds = pairing_seconds(seconds).map_err(Failure)?;
     let was = allowed(context, machine);
+    if !pairing {
+        // Pairing can be for the program that has made the copy, and its own way in.
+        crate::lease::end_for_choice(context, machine)?;
+    }
     set_allowed(context, machine, on)?;
     let Some(slot) = running_slot(context, machine) else { return Ok(info(context, machine)) };
     if !on {

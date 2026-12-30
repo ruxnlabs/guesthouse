@@ -1,8 +1,10 @@
 use super::super::tests::{machine, plain_task_context, with_vm_running};
 use super::windows::{Progress, STATUS_ASK, STOP_ASK, read_progress};
 use super::*;
+use crate::agent::GuestAgent;
 use crate::agent::stand_in::ScriptedAgent;
 use crate::context::Context;
+use crate::guest_end::GuestEnd;
 use crate::guest_shell::ShellAnswer;
 use crate::guest_shell::stand_in::ScriptedShell;
 use crate::machine::{Kind, Machine};
@@ -11,8 +13,9 @@ use crate::tasks::read_task;
 use crate::testing::Scratch;
 use crate::text::base64_decode;
 use crate::vm_host::stand_in::RecordingHost;
+use std::collections::VecDeque;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const HOSTILE_SCRIPT: &str = "'; Remove-Item C:\\ -Recurse -Force #\n$(x) `y` \"z\"\nstep 1 apt evil\n";
 
@@ -26,6 +29,13 @@ fn chosen(guest: &str, packages: &[&str], script: Option<&str>) -> Chosen {
         text.push_str(&format!("script = {script:?}\n"));
     }
     Chosen { source: Source::Yours, file: "/x.toml".into(), recipe: Recipe::parse(&text).unwrap() }
+}
+
+/// The same recipe with a limit of its own.
+fn chosen_with_limit(guest: &str, package: &str, minutes: u32) -> Chosen {
+    let mut chosen = chosen(guest, &[package], None);
+    chosen.recipe.steps.step_minutes = Some(minutes);
+    chosen
 }
 
 fn windows_context(scratch: &Scratch) -> Context {
@@ -64,10 +74,16 @@ fn the_start_the_runner_and_the_host_name_the_same_task_and_files() {
     let run = guest_script("recipe-run.ps1");
     let wrote = run.find("Set-Content -LiteralPath (Join-Path $folder 'run.pid') -Value $PID").unwrap();
     assert!(wrote < run.find("Say 'begin'").unwrap(), "written before any step starts");
+    assert!(run.contains("$job.heartbeat_seconds"), "the host says how often it says it is alive");
     let start = guest_script("recipe-start.ps1");
     for name in ["gpupv-recipe", r"'C:\Program Files\Guesthouse\recipe-run.ps1'", "'run.pid'"] {
         assert!(start.contains(name) && STOP_ASK.contains(name), "{name}");
     }
+    assert!(
+        start.contains(r#"'" -Work "' + $work + '"'"#),
+        "the words the host's script knows the runner by"
+    );
+    assert!(run.contains("'processes.txt'") && STOP_ASK.contains("'processes.txt'"));
     assert!(start.contains(r"C:\ProgramData\Guesthouse\recipe'") && start.contains("'work.txt'"));
     assert!(STATUS_ASK.contains(r"C:\ProgramData\Guesthouse\recipe\work.txt"));
     assert!(STATUS_ASK.contains("'status.txt'"));
@@ -181,21 +197,98 @@ fn a_step_that_fails_stops_the_rest_and_says_which_and_why() {
     assert_eq!(kept, Outcome::Failed { step: stopped.step, why: stopped.why });
 }
 
-#[test]
-fn steps_that_say_nothing_for_an_hour_are_stuck_and_stopped() {
+/// An agent whose guest always has the same status, and answers each try to stop it with the next answer.
+struct StuckAgent {
+    status: &'static str,
+    stops: Mutex<VecDeque<&'static str>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl GuestAgent for StuckAgent {
+    fn ask(&self, _: &GuestEnd, _: &str, script: &str, _: u64) -> String {
+        self.asked.lock().unwrap().push(script.to_owned());
+        match script {
+            "'up'" => "up".to_owned(),
+            STATUS_ASK => self.status.to_owned(),
+            STOP_ASK => self.stops.lock().unwrap().pop_front().unwrap_or_default().to_owned(),
+            _ => "started".to_owned(),
+        }
+    }
+}
+
+/// How a run of one package ended whose guest then does nothing, and what the guest was asked.
+fn stuck_windows(
+    status: &'static str,
+    minutes: Option<u32>,
+    stops: &[&'static str],
+) -> (Stopped, Vec<String>) {
     let scratch = Scratch::new();
     let mut context = windows_context(&scratch);
-    let agent = Arc::new(ScriptedAgent::answering(&["up", "started"]));
+    let agent = Arc::new(StuckAgent {
+        status,
+        stops: Mutex::new(stops.iter().copied().collect()),
+        asked: Mutex::default(),
+    });
     context.agent = agent.clone();
-    let recipe = chosen("windows", &["Git.Git"], None);
+    let mut recipe = chosen("windows", &["Git.Git"], None);
+    recipe.recipe.steps.step_minutes = minutes;
     let vm = windows_machine(&context, &recipe);
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "install", vm);
     let stopped = stage(&mut task, &recipe).unwrap_err();
+    let asked = agent.asked.lock().unwrap().clone();
+    (stopped, asked)
+}
+
+fn stops_asked(asked: &[String]) -> usize {
+    asked.iter().filter(|script| *script == STOP_ASK).count()
+}
+
+#[test]
+fn steps_that_say_nothing_for_an_hour_are_stuck_and_stopped() {
+    let (stopped, asked) = stuck_windows("", None, &["STOPPED\r\n"]);
     assert_eq!(stopped.step, "Starting the steps");
-    assert!(stopped.why.contains("no progress for 60 minutes and was stopped"), "{}", stopped.why);
-    let requests = agent.requests.lock().unwrap();
-    assert_eq!(requests.last().unwrap().2, STOP_ASK, "timeout stops the runner in the guest");
+    assert_eq!(stopped.why, "It made no progress for 60 minutes and was stopped.");
+    assert_eq!(asked.last().unwrap(), STOP_ASK, "timeout stops the runner in the guest");
+    assert_eq!(stops_asked(&asked), 1);
+}
+
+#[test]
+fn a_windows_step_is_only_said_to_be_stopped_when_the_guest_says_so() {
+    let status = "begin\nstart 1\n";
+    let (stopped, asked) = stuck_windows(status, Some(5), &["STILL_RUNNING 4711 4712\r\n", "STOPPED\r\n"]);
+    assert_eq!(stopped.why, "It made no progress for 5 minutes and was stopped.");
+    assert_eq!(stops_asked(&asked), 2, "a second try");
+    for answers in [
+        ["STILL_RUNNING 4711\r\n", "STILL_RUNNING 4711\r\n"],
+        ["STOP_FAILED Access denied\r\n", "STOP_FAILED It is not STOPPED\r\n"],
+        ["", ""],
+    ] {
+        let (stopped, asked) = stuck_windows(status, Some(5), &answers);
+        assert_eq!(stops_asked(&asked), 2, "and no third: {answers:?}");
+        assert_eq!(stopped.step, "Installing Git.Git");
+        assert!(stopped.why.contains("did not confirm that it was stopped"), "{}", stopped.why);
+        assert!(stopped.why.starts_with("It made no progress for 5 minutes, and"), "{}", stopped.why);
+        assert!(!stopped.why.contains("and was stopped"), "{}", stopped.why);
+    }
+}
+
+/// A short limit needs signs of life well inside it, and a long one no more than one a minute.
+#[test]
+fn the_guest_is_told_how_often_to_say_that_a_step_is_alive() {
+    assert_eq!([1, 2, 3, 4, 60, 1440].map(heartbeat_seconds), [15, 30, 45, 60, 60, 60]);
+    for (minutes, wanted) in [(Some(1), 15), (None, 60)] {
+        let scratch = Scratch::new();
+        let mut context = windows_context(&scratch);
+        let agent = Arc::new(ScriptedAgent::answering(&["up", "started", "begin\nstart 1\nok 1\nend\n"]));
+        context.agent = agent.clone();
+        let mut recipe = chosen("windows", &["Git.Git"], None);
+        recipe.recipe.steps.step_minutes = minutes;
+        let vm = windows_machine(&context, &recipe);
+        let host = RecordingHost::default();
+        stage(&mut Task::new(&context, &host, "install", vm), &recipe).unwrap();
+        assert_eq!(data_sent(&agent)["heartbeat_seconds"], wanted);
+    }
 }
 
 #[test]
@@ -230,28 +323,14 @@ fn a_long_windows_step_that_reports_activity_runs_past_an_hour() {
 
 #[test]
 fn step_minutes_overrides_the_silence_limit_and_stop_only_kills_the_runner() {
-    assert!(STOP_ASK.contains("run.pid"));
-    assert!(STOP_ASK.contains("CommandLine -like \"*-File `\"$runnerFile`\"*\""));
-    assert!(STOP_ASK.contains("taskkill.exe /PID $earlier /T /F"));
-    assert!(!STOP_ASK.contains("Stop-Process -Name") && !STOP_ASK.contains("/IM "));
+    assert!(STOP_ASK.contains("\"-File `\"$runnerFile`\" -Work `\"$work`\"\""), "this run's own words");
+    assert!(!STOP_ASK.contains("Stop-Process") && !STOP_ASK.contains("taskkill"), "never a whole tree");
 
-    let scratch = Scratch::new();
-    let mut context = windows_context(&scratch);
-    let agent = Arc::new(ScriptedAgent::answering(&["up", "started", "begin\nstart 1\n"]));
-    context.agent = agent.clone();
-    let text = "name = \"Box\"\ndescription = \"A box.\"\nguest = \"windows\"\n                [steps]\npackages = [\"Git.Git\"]\nstep_minutes = 5\n";
-    let recipe =
-        Chosen { source: Source::Yours, file: "/x.toml".into(), recipe: Recipe::parse(text).unwrap() };
-    let vm = windows_machine(&context, &recipe);
-    let host = RecordingHost::default();
-    let mut task = Task::new(&context, &host, "install", vm);
-    let stopped = stage(&mut task, &recipe).unwrap_err();
+    let (stopped, asked) = stuck_windows("begin\nstart 1\n", Some(5), &["STOPPED"]);
     assert_eq!(stopped.step, "Installing Git.Git");
-    assert!(stopped.why.contains("no progress for 5 minutes and was stopped"), "{}", stopped.why);
-    let requests = agent.requests.lock().unwrap();
-    assert_eq!(requests.last().unwrap().2, STOP_ASK);
+    assert_eq!(stopped.why, "It made no progress for 5 minutes and was stopped.");
     // 5 minutes at 5s poll is ~61 polls (well under 60 minutes = 721 polls).
-    assert!(requests.len() < 100, "stopped after 5 minutes, got {} requests", requests.len());
+    assert!(asked.len() < 100, "stopped after 5 minutes, got {} requests", asked.len());
 }
 
 #[test]
@@ -512,12 +591,15 @@ fn ubuntu_steps_wait_for_the_first_boot_and_then_run_one_command_each_with_the_d
         commands[4..],
         [
             ubuntu::PUT_JOB,
-            ubuntu::PREPARE,
-            &format!("sh {folder}/run.sh run 1"),
-            &format!("sh {folder}/run.sh run 2"),
-            &format!("sh {folder}/run.sh run 3"),
+            &format!("sh {folder}/run.sh prepare 60"),
+            &format!("sh {folder}/run.sh run 1 60"),
+            &format!("sh {folder}/run.sh run 2 60"),
+            &format!("sh {folder}/run.sh run 3 60"),
         ]
     );
+    let silences: Vec<_> = asked.iter().map(|asked| asked.silence).collect();
+    assert_eq!(silences[..5], [None; 5], "a quick ask has the clock");
+    assert_eq!(silences[5..], [Some(3600); 4], "a step has until it falls silent");
     assert_eq!(asked[0].input, b"RUNNER\n");
     let job = String::from_utf8(asked[4].input.clone()).unwrap();
     let lines: Vec<&str> = job.lines().collect();
@@ -552,6 +634,89 @@ fn an_ubuntu_step_that_fails_says_which_and_what_apt_said() {
     assert_eq!(stopped.step, "Installing nope");
     assert!(stopped.why.ends_with("E: Unable to locate package nope"), "{}", stopped.why);
     assert!(matches!(crate::recipe::read_outcome(&context, &vm), Outcome::Failed { .. }));
+}
+
+/// How a run of one package with a limit of a minute ended, whose step fell silent, and what was asked.
+fn stuck_ubuntu(stops: Vec<ShellAnswer>) -> (Stopped, Vec<crate::guest_shell::stand_in::Asked>) {
+    let scratch = Scratch::new();
+    let mut context = ubuntu_context(&scratch);
+    let mut answers = vec![ran(""), ran(""), ran(""), ran(""), ShellAnswer::TimedOut];
+    answers.extend(stops);
+    let shell = Arc::new(ScriptedShell::answering(answers));
+    context.shell = shell.clone();
+    let recipe = chosen_with_limit("ubuntu", "git", 1);
+    let vm = ubuntu_machine(&context, &recipe);
+    let host = RecordingHost::default();
+    let stopped = stage(&mut Task::new(&context, &host, "install", vm), &recipe).unwrap_err();
+    (stopped, shell.asked())
+}
+
+#[test]
+fn an_ubuntu_step_that_falls_silent_is_stopped_in_the_guest() {
+    let (stopped, asked) = stuck_ubuntu(vec![ran("STOPPED\n")]);
+    assert_eq!(stopped.step, "Installing git");
+    assert_eq!(stopped.why, "It made no progress for 1 minute and was stopped.");
+    assert_eq!(asked[4].command, "sh /var/lib/guesthouse-recipe/run.sh run 1 15");
+    assert_eq!(asked[4].silence, Some(60));
+    let stops: Vec<_> = asked[5..].iter().map(|asked| asked.command.as_str()).collect();
+    assert_eq!(stops, ["sh /var/lib/guesthouse-recipe/run.sh stop /var/lib/guesthouse-recipe"]);
+}
+
+#[test]
+fn an_ubuntu_step_is_only_said_to_be_stopped_when_the_guest_says_so() {
+    let still = || ShellAnswer::Ran { status: 1, output: "STILL_RUNNING 4711 4712\n".into() };
+    let (stopped, asked) = stuck_ubuntu(vec![still(), ran("STOPPED\n")]);
+    assert_eq!(stopped.why, "It made no progress for 1 minute and was stopped.");
+    assert_eq!(asked.len(), 7, "a second try");
+    for answers in [vec![still(), still()], vec![gone(), gone()], vec![ShellAnswer::TimedOut, ran("")]] {
+        let (stopped, asked) = stuck_ubuntu(answers);
+        assert_eq!(asked.len(), 7, "and no third");
+        assert!(stopped.why.contains("did not confirm that it was stopped"), "{}", stopped.why);
+        assert!(
+            !stopped.why.contains("and was stopped") && !stopped.why.starts_with("..."),
+            "{}",
+            stopped.why
+        );
+    }
+}
+
+#[test]
+fn the_signs_of_life_are_not_in_what_a_failed_step_said() {
+    let scratch = Scratch::new();
+    let mut context = ubuntu_context(&scratch);
+    let beats = format!("{0} 1\n{0} 2\n", ubuntu::ALIVE);
+    let recipe = chosen("ubuntu", &["git"], None);
+    let names_it = format!("E: {} 3 is not a package.\n", ubuntu::ALIVE);
+    for (said, wanted) in
+        [("E: No.\n", "E: No."), ("", "It stopped with status 100."), (&names_it, names_it.trim())]
+    {
+        let failed = ShellAnswer::Ran { status: 100, output: format!("{beats}{said}") };
+        context.shell = Arc::new(ScriptedShell::answering(vec![ran(""), ran(""), ran(""), ran(""), failed]));
+        let vm = ubuntu_machine(&context, &recipe);
+        let host = RecordingHost::default();
+        let stopped = stage(&mut Task::new(&context, &host, "install", vm), &recipe).unwrap_err();
+        assert_eq!(stopped.why, wanted);
+    }
+}
+
+#[test]
+fn only_a_whole_line_that_is_a_sign_of_life_is_left_out() {
+    let alive = ubuntu::ALIVE;
+    for (output, wanted) in [
+        (format!("{alive} 1\n{alive} 12\nE: No.\nmore\n"), "E: No.\nmore".to_owned()),
+        (format!("{alive} 1"), String::new()),
+        (format!("E: {alive} 1\nE: No.\n"), format!("E: {alive} 1\nE: No.")),
+        (
+            format!("{alive} 1\n{alive} is not set\n{alive}\n{alive} 2x\n"),
+            format!("{alive} is not set\n{alive}\n{alive} 2x"),
+        ),
+        // Cut where the answer's last 8 KiB begin.
+        (format!("{} 7\n{alive} 8\nE: No.\n", &alive[9..]), "E: No.".to_owned()),
+        (format!("7\n{alive} 8\nE: No.\n"), "E: No.".to_owned()),
+        (format!("why\n{alive} 8\nE: No.\n"), "why\nE: No.".to_owned()),
+    ] {
+        assert_eq!(ubuntu::spoken(&output), wanted, "{output}");
+    }
 }
 
 #[test]

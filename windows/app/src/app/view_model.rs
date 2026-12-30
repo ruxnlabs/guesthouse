@@ -6,8 +6,8 @@ use guesthouse_control::{
 };
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
-    NetworkDraftVm, OverviewBannerVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm,
-    SnapshotVm, StorageVm, ToastVm,
+    NativeMoveVm, NetworkDraftVm, OverviewBannerVm, PortForwardVm, RemoteDeviceVm, ServiceView,
+    SharedFolderVm, SharingVm, SnapshotVm, StorageVm, ToastVm,
 };
 
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
@@ -373,10 +373,6 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
     }
 }
 
-/// Beside the cards of a machine that Native Backend was just turned on for, if its card went to None by itself.
-const NO_CARD_YET: &str = "Changed to None, as Guesthouse's own VMM can't give a machine a card yet. If you turn \
-                           Native Backend off again later, choose Auto here too.";
-
 fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
     let draft = main.draft.as_ref().filter(|d| d.machine == m.name);
     let can_edit = m.state == State::Off && !m.needs_owner;
@@ -411,9 +407,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         cpus_max: 32,
         gpu_mode,
         gpu_modes,
-        card_note: draft
-            .is_some_and(|d| d.card_goes_with_vmm && d.card != m.chosen_card)
-            .then(|| NO_CARD_YET.to_owned()),
+        card_note: None,
         gpu_name: m.card.clone().unwrap_or_else(|| "Automatic host GPU".into()),
         show_dlss: super::offers_dlss(m.system, card, main.cards()),
         dlss: draft.map_or(m.nvapi_wrapper, |d| d.nvapi_wrapper),
@@ -427,6 +421,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         // One whose switch was only just turned off is on it until that's saved, so it can be turned on again.
         can_change_native: can_edit && (native || is_on_it || native_refused.is_none()),
         native_refused,
+        native_move: native_move_vm(m, can_edit),
         on_own_partitions: m.drive.is_some(),
         platform: crate::hyper_v::platform_shown(&main.platform(), main.turning_on()),
         dirty: draft.is_some_and(|d| d.changed(m)),
@@ -435,6 +430,43 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         apply_hint: draft
             .and_then(|d| d.refused.clone())
             .or_else(|| (!can_edit).then(|| "Turn off the machine to edit hardware.".into())),
+    }
+}
+
+fn native_move_vm(m: &Machine, can_edit: bool) -> Option<NativeMoveVm> {
+    let can_press = can_edit && m.working.is_none();
+    if m.can_move_to_native {
+        let about = match m.system {
+            System::Windows => {
+                "Hyper-V has run this machine. Moving keeps a rollback snapshot, enables stornvme offline, \
+                 and starts with a new empty TPM. Turn BitLocker off first."
+            }
+            System::Linux => {
+                "Hyper-V has run this machine. Moving keeps a rollback snapshot. Ensure virtio_pci and \
+                 virtio_blk are in the initramfs and \\EFI\\BOOT\\BOOTX64.EFI exists."
+            }
+        };
+        Some(NativeMoveVm {
+            title: "Move to Native Backend".into(),
+            about: about.into(),
+            primary_label: "Move to Native…".into(),
+            primary_action: guesthouse_ui::UiAction::MoveToNative,
+            secondary_label: None,
+            secondary_action: None,
+            can_press,
+        })
+    } else if m.can_move_back_to_hyper_v {
+        Some(NativeMoveVm {
+            title: "Moved from Hyper-V".into(),
+            about: "A rollback snapshot is kept so you can go back to Hyper-V. Keeping deletes it.".into(),
+            primary_label: "Keep on Native…".into(),
+            primary_action: guesthouse_ui::UiAction::KeepOnNative,
+            secondary_label: Some("Move Back to Hyper-V…".into()),
+            secondary_action: Some(guesthouse_ui::UiAction::MoveBackToHyperV),
+            can_press,
+        })
+    } else {
+        None
     }
 }
 

@@ -11,7 +11,9 @@ use super::qemu_img;
 use crate::cut;
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, free_gib};
-use rustix::fs::{RenameFlags, SeekFrom, ioctl_ficlone, renameat_with, seek};
+use rustix::fs::{
+    IFlags, RenameFlags, SeekFrom, ioctl_ficlone, ioctl_getflags, ioctl_setflags, renameat_with, seek,
+};
 use rustix::io::Errno;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -26,12 +28,26 @@ const BLOCK_BYTES: u64 = 512;
 /// A disk made here is this user's alone.
 const PRIVATE: u32 = 0o600;
 
+/// Best-effort copy of the source file's `FS_NOCOW_FL` (`+C`) flag onto `dst` so btrfs `FICLONE`
+/// succeeds when the source is NOCOW and the destination directory is COW (or vice versa).
+/// Must be called on `dst` while it is empty; ignores unsupported filesystems (`ENOTTY`/`EOPNOTSUPP`).
+pub(crate) fn match_nocow_flag(dst: &File, src: &File) {
+    let (Ok(src_flags), Ok(dst_flags)) = (ioctl_getflags(src), ioctl_getflags(dst)) else { return };
+    let wanted = src_flags & IFlags::NOCOW;
+    if (dst_flags & IFlags::NOCOW) != wanted {
+        let mut next = dst_flags;
+        next.set(IFlags::NOCOW, !wanted.is_empty());
+        let _ = ioctl_setflags(dst, next);
+    }
+}
+
 /// Gives `new` the blocks of `from`, if the drive can share them.
 fn share_blocks(new: &File, from: &File) -> bool {
     #[cfg(test)]
     if tests::pretend_drive().is_some() {
         return false;
     }
+    match_nocow_flag(new, from);
     ioctl_ficlone(new, from).is_ok()
 }
 
@@ -139,11 +155,18 @@ pub(crate) fn is_plain_file(path: &Path) -> bool {
 /// Gives a finished file its name in one step, in place of any file that has it.
 pub(crate) fn put_in_place(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)?;
+    cut::io()?;
     sync_folder(folder_of(to))
 }
 
 /// The same for a name nothing may have yet.
 pub(crate) fn put_in_new_place(from: &Path, to: &Path) -> io::Result<()> {
+    rename_to_new(from, to)?;
+    sync_folder(folder_of(to))
+}
+
+/// Gives a file or a folder a name that nothing has, and fails if anything does.
+pub(crate) fn rename_to_new(from: &Path, to: &Path) -> io::Result<()> {
     let cwd = rustix::fs::CWD;
     match renameat_with(cwd, from, cwd, to, RenameFlags::NOREPLACE) {
         // A drive that can't be told so. Nobody else makes files of this name here.
@@ -152,10 +175,9 @@ pub(crate) fn put_in_new_place(from: &Path, to: &Path) -> io::Result<()> {
         }
         renamed => renamed?,
     }
-    sync_folder(folder_of(to))
+    Ok(())
 }
 
-#[cfg(test)]
 /// What a file takes on its drive, which for a raw disk is far less than its length.
 pub(crate) fn taken_bytes(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.blocks() * BLOCK_BYTES)
@@ -436,5 +458,15 @@ pub(crate) mod tests {
             room.take(20 * MIB).unwrap_err();
             room.take(5 * MIB).unwrap();
         });
+    }
+
+    #[test]
+    fn match_nocow_flag_is_safe_across_filesystems() {
+        for (scratch, _) in both_kinds_of_drive() {
+            let src = File::open(scratch.write("src", vec![0u8; 4096])).unwrap();
+            let dst = File::create(scratch.path("dst")).unwrap();
+            match_nocow_flag(&dst, &src);
+            let _ = share_blocks(&dst, &src);
+        }
     }
 }

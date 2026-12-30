@@ -79,7 +79,9 @@ An AMD card, built in or not, can give a Linux guest its 3D too, through virtio-
 
 ### Huge pages for the guest's RAM
 
-On a Linux host the guest's RAM is a shared memory file, which QEMU maps on a 2 MiB boundary. When the host gives shared memory transparent huge pages, KVM maps the guest's RAM with 2 MiB pages, not 4 KiB ones, and the guest's CPU spends less time walking page tables. In a CPU-bound scene of a Direct3D 11 game on an RX 7800 XT, that took 84 fps to 100. Most distributions leave it off (`advise`), and then nothing changes.
+On a Linux host the guest's RAM is a shared memory file, which QEMU maps on a 2 MiB boundary. When that memory is in transparent huge pages, KVM maps the guest's RAM with 2 MiB pages, not 4 KiB ones, and the guest's CPU spends less time walking page tables. In a CPU-bound scene of a Direct3D 11 game on an RX 7800 XT, that took 84 fps to 100.
+
+On Linux 6.1 and later there is nothing to set up for a Windows machine with the GPU: Guesthouse takes all of its RAM before the start, and has the kernel make huge pages of it. The host's own setting for shared memory, which most distributions leave off, matters only on an older kernel, and for a Linux guest with the GPU, whose memory QEMU makes itself.
 
 To turn it on at every boot on a host with systemd:
 

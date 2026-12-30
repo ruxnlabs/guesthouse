@@ -236,9 +236,21 @@ fn vmbus_device(bus: &X86VmbusAcpiConfig) -> Vec<u8> {
     )
 }
 
-fn dsdt(cfg: &X86AcpiConfig) -> Vec<u8> {
+fn dsdt(cfg: &X86AcpiConfig, guest_fw_cfg: bool) -> Vec<u8> {
     let mut devices =
         vec![pci_root(cfg), aml_device("PWRB", &[aml_name_decl("_HID", &aml_eisaid("PNP0C0C"))]), ged()];
+    if guest_fw_cfg {
+        // OVMF knows these ports. Linux's qemu_fw_cfg driver needs an ACPI device to find them.
+        let [lo, hi] = PORT_FW_CFG_BASE.to_le_bytes();
+        let ports = vec![0x47, 1, lo, hi, lo, hi, 1, 12]; // IO (Decode16), selector through DMA
+        devices.push(aml_device(
+            "FWCF",
+            &[
+                aml_name_decl("_HID", &aml_string("QEMU0002")),
+                aml_name_decl("_CRS", &aml_resource_template(&[ports])),
+            ],
+        ));
+    }
     for cpu in 0..cfg.num_cpus {
         devices.push(aml_device(
             &format!("C{cpu:03X}"),
@@ -433,11 +445,15 @@ impl Tables {
 
 /// Generate the three OVMF files for [crate::acpi::install_fw_cfg].
 pub fn build_acpi_tables(cfg: &X86AcpiConfig) -> AcpiBlobs {
+    build_ovmf_tables(cfg, false)
+}
+
+pub(crate) fn build_ovmf_tables(cfg: &X86AcpiConfig, guest_fw_cfg: bool) -> AcpiBlobs {
     cfg.validate().expect("invalid x86 ACPI configuration");
 
     let mut tables = Tables::default();
     tables.linker.allocate(ACPI_TABLES_FILE, 64, ZONE_HIGH);
-    let dsdt = tables.append(dsdt(cfg), &[]);
+    let dsdt = tables.append(dsdt(cfg, guest_fw_cfg), &[]);
     let facs = tables.append_facs();
     // Use the extended fields so the entire blob can be allocated above 4 GiB.
     let mut roots = vec![

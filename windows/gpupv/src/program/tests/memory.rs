@@ -396,6 +396,19 @@ fn addresses_are_set_aside_mapped_and_given_back_at_the_end() {
 }
 
 #[test]
+fn reserving_zero_backed_addresses_uses_the_paging_queue_and_returns_its_fence() {
+    let mut guest = Guest::new(Vendor::Amd);
+    let device = guest.device();
+    let (queue, ..) = paging_queue(&mut guest, device);
+    let reserve_zero = |handle| reserve(0, 0x2_0000).u32(0, handle).u64(40, 1);
+    assert_eq!(u64_at(&guest.ask(&reserve_zero(0)), 0), Ok(0));
+    let answer = guest.ask(&reserve_zero(queue));
+    assert_ne!(u64_at(&answer, 0), Ok(0));
+    assert_eq!(u64_at(&answer, 8), Ok(1));
+    guest.finish();
+}
+
+#[test]
 fn the_log_has_the_first_reservations_with_an_nvidia_card() {
     for (vendor, first, most) in [(Vendor::Nvidia, 2, 8), (Vendor::Amd, 0, 0)] {
         let mut guest = Guest::new(vendor);

@@ -6,6 +6,7 @@ use super::driver_files;
 use super::driver_versions::{
     DriverHost, branch_refusal, installed_versions, refusal, tested, untested_warning,
 };
+use super::exec_agent;
 use super::gpu_off::{
     GUEST_DRIVER_FILES, GUEST_NO_SOURCE, GUEST_TABLES_DIFFER, GUEST_UNKNOWN_DRIVER, GpuOff,
 };
@@ -86,8 +87,16 @@ pub(super) fn setup_files(sources: &Path) -> Vec<String> {
     found
 }
 
-/// A copy keeps each file's mode, and the image keeps whether a file runs.
-pub(super) fn copy_setup(sources: &Path, to: &Path) -> Result<()> {
+/// Changes with any of what [`copy_setup`] puts on an image, so a guest hears of a new agent too.
+pub(super) fn setup_id(sources: &Path, agent: Option<&Path>) -> Result<String> {
+    let names = setup_files(sources);
+    let scripts = names.iter().map(|name| (name.as_str(), sources.join(name)));
+    files_id(scripts.chain(agent.map(|program| (exec_agent::PROGRAM, program.to_owned()))))
+}
+
+/// The scripts, and the agent among them if there is one. A copy keeps each file's mode, and the image
+/// keeps whether a file runs.
+pub(super) fn copy_setup(sources: &Path, agent: Option<&Path>, to: &Path) -> Result<()> {
     for name in setup_files(sources) {
         let target = to.join(&name[GUEST_SETUP.len() + 1..]);
         if let Some(folder) = target.parent() {
@@ -95,16 +104,21 @@ pub(super) fn copy_setup(sources: &Path, to: &Path) -> Result<()> {
         }
         fs::copy(sources.join(&name), target)?;
     }
-    Ok(())
+    exec_agent::copy_to(to, agent)
 }
 
 /// Changes when the guest's sources do, so a guest rebuilds when they move on.
-pub(super) fn sources_id(sources: &Path, names: &[String]) -> Result<String> {
+fn sources_id(sources: &Path, names: &[String]) -> Result<String> {
+    files_id(names.iter().map(|name| (name.as_str(), sources.join(name))))
+}
+
+/// A short id of files, each by the name it goes by and where it is.
+fn files_id<'a>(files: impl Iterator<Item = (&'a str, PathBuf)>) -> Result<String> {
     let mut child = Command::new("sha256sum").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdin.take().ok_or_else(|| crate::Failure::new("sha256sum took no input."))?;
-    for name in names {
+    for (name, file) in files {
         input.write_all(name.as_bytes())?;
-        input.write_all(&fs::read(sources.join(name))?)?;
+        input.write_all(&fs::read(file)?)?;
     }
     drop(input);
     let said = child.wait_with_output()?;
@@ -203,7 +217,7 @@ fn still_matches(host: &dyn DriverHost, loaded: &str) -> bool {
 
 fn build(
     host: &dyn DriverHost,
-    sources: &Path,
+    (sources, agent): (&Path, Option<&Path>),
     tree: &Path,
     pairs: &[(String, String)],
     names: &[String],
@@ -226,7 +240,7 @@ fn build(
         copy_file(Path::new(source), &content.join(place), place)?;
     }
     write_sources(&content.join("sources.tar"), sources, tree, names, &tables)?;
-    copy_setup(sources, &content.join(SETUP_ON_IMAGE))?;
+    copy_setup(sources, agent, &content.join(SETUP_ON_IMAGE))?;
     let tested = if tested(loaded) { "yes" } else { "no" };
     fs::write(content.join("manifest"), format!("version={loaded}\nid={id}\ntested={tested}\n"))?;
     let partial = staging.join("image.iso");
@@ -245,15 +259,22 @@ fn build(
 }
 
 /// The image for the loaded driver, made if it has to be. `sources` is what ships with the app, `tree`
-/// NVIDIA's open source at the loaded version, and `folder` where images are kept.
-pub fn prepare(host: &dyn DriverHost, sources: &Path, tree: &Path, folder: &Path) -> Result<Outcome> {
+/// NVIDIA's open source at the loaded version, `folder` where images are kept, and `agent` the
+/// [`exec_agent`]'s program if there is one.
+pub fn prepare(
+    host: &dyn DriverHost,
+    sources: &Path,
+    tree: &Path,
+    folder: &Path,
+    agent: Option<&Path>,
+) -> Result<Outcome> {
     let loaded = match check_before_building(host, tree) {
         Ok(loaded) => loaded,
         Err(reason) => return Ok(Outcome::Refused(reason)),
     };
     let names = our_files(sources);
     let id = format!("{loaded}-{}", sources_id(sources, &names)?);
-    let setup_id = sources_id(sources, &setup_files(sources))?;
+    let setup_id = setup_id(sources, agent)?;
     let image = folder.join(format!("driver-{id}-{setup_id}.iso"));
     let warning = untested_warning(&loaded);
     if image.exists() {
@@ -271,7 +292,7 @@ pub fn prepare(host: &dyn DriverHost, sources: &Path, tree: &Path, folder: &Path
     }
     let staging = folder.join(format!("staging-{}", std::process::id()));
     fs::create_dir_all(&staging)?;
-    let built = build(host, sources, tree, &pairs, &names, (&loaded, &id), (&staging, &image));
+    let built = build(host, (sources, agent), tree, &pairs, &names, (&loaded, &id), (&staging, &image));
     let _ = fs::remove_dir_all(&staging);
     Ok(match built? {
         Some(reason) => Outcome::Refused(reason),
@@ -320,7 +341,7 @@ mod tests {
 
     fn image_name(sources: &Path, version: &str) -> String {
         let id = sources_id(sources, &our_files(sources)).unwrap();
-        format!("driver-{version}-{id}-{}.iso", sources_id(sources, &setup_files(sources)).unwrap())
+        format!("driver-{version}-{id}-{}.iso", setup_id(sources, None).unwrap())
     }
 
     fn reason(outcome: Outcome) -> String {
@@ -334,8 +355,9 @@ mod tests {
     fn an_unknown_branch_turns_the_gpu_off_even_with_an_image() {
         let scratch = Scratch::new();
         let tree = tree(&scratch, "625.11");
-        let said =
-            reason(prepare(&host("625.11"), &sources(&scratch), &tree, &scratch.path("images")).unwrap());
+        let said = reason(
+            prepare(&host("625.11"), &sources(&scratch), &tree, &scratch.path("images"), None).unwrap(),
+        );
         assert!(said.contains("branch 625"));
     }
 
@@ -344,7 +366,7 @@ mod tests {
         let scratch = Scratch::new();
         let tree = tree(&scratch, "615.78.08");
         let none = FakeHost { loaded: None, installed: None, files: Vec::new() };
-        let said = reason(prepare(&none, &sources(&scratch), &tree, &scratch.path("images")).unwrap());
+        let said = reason(prepare(&none, &sources(&scratch), &tree, &scratch.path("images"), None).unwrap());
         assert!(said.contains("no NVIDIA kernel module"));
     }
 
@@ -352,8 +374,9 @@ mod tests {
     fn the_wrong_source_tree_says_how_to_get_the_right_one() {
         let scratch = Scratch::new();
         let tree = tree(&scratch, "600.1");
-        let said =
-            reason(prepare(&host("615.78.08"), &sources(&scratch), &tree, &scratch.path("images")).unwrap());
+        let said = reason(
+            prepare(&host("615.78.08"), &sources(&scratch), &tree, &scratch.path("images"), None).unwrap(),
+        );
         assert!(said.contains("git clone") && said.contains("615.78.08"));
     }
 
@@ -362,7 +385,8 @@ mod tests {
         let scratch = Scratch::new();
         let tree = tree(&scratch, "615.78.08");
         let waiting = FakeHost { installed: Some("615.90.01".into()), ..host("615.78.08") };
-        let said = reason(prepare(&waiting, &sources(&scratch), &tree, &scratch.path("images")).unwrap());
+        let said =
+            reason(prepare(&waiting, &sources(&scratch), &tree, &scratch.path("images"), None).unwrap());
         assert!(said.contains("Reboot"));
     }
 
@@ -373,7 +397,7 @@ mod tests {
         let sources = sources(&scratch);
         let image = scratch.write(&format!("images/{}", image_name(&sources, "615.78.08")), "made earlier");
         let moved_on = FakeHost { installed: Some("615.90.01".into()), ..host("615.78.08") };
-        let found = prepare(&moved_on, &sources, &tree, &scratch.path("images")).unwrap();
+        let found = prepare(&moved_on, &sources, &tree, &scratch.path("images"), None).unwrap();
         assert_eq!(found, Outcome::Ready { image, warning: None });
     }
 
@@ -383,7 +407,7 @@ mod tests {
         let tree = tree(&scratch, "615.71.10");
         let sources = sources(&scratch);
         scratch.write(&format!("images/{}", image_name(&sources, "615.71.10")), "made earlier");
-        let found = prepare(&host("615.71.10"), &sources, &tree, &scratch.path("images")).unwrap();
+        let found = prepare(&host("615.71.10"), &sources, &tree, &scratch.path("images"), None).unwrap();
         assert!(matches!(found, Outcome::Ready { warning: Some(_), .. }));
     }
 
@@ -417,10 +441,26 @@ mod tests {
         let script = scratch.write("sources/setup/guest/setup-own.sh", "#!/bin/bash\n");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         scratch.write("sources/setup/guest/files/hooks/90-nvfwd.hook", "[Trigger]\n");
-        copy_setup(&sources, &scratch.path("image/setup")).unwrap();
+        let agent = scratch.write("bin/guesthouse-exec-agent", "the agent");
+        copy_setup(&sources, Some(&agent), &scratch.path("image/setup")).unwrap();
         let copied = scratch.path("image/setup/setup-own.sh");
         assert_eq!(fs::metadata(copied).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(scratch.path("image/setup/files/hooks/90-nvfwd.hook").is_file());
+        assert_eq!(fs::read(scratch.path("image/setup/guesthouse-exec-agent")).unwrap(), b"the agent");
+    }
+
+    #[test]
+    fn a_new_agent_names_a_new_image_and_none_leaves_the_name_as_it_was() {
+        let scratch = Scratch::new();
+        let sources = sources(&scratch);
+        scratch.write("sources/setup/guest/gpu-up.sh", "one");
+        let without = setup_id(&sources, None).unwrap();
+        assert_eq!(without, sources_id(&sources, &setup_files(&sources)).unwrap());
+        let agent = scratch.write("bin/guesthouse-exec-agent", "the agent");
+        let with = setup_id(&sources, Some(&agent)).unwrap();
+        scratch.write("bin/guesthouse-exec-agent", "a newer agent");
+        let with_newer = setup_id(&sources, Some(&agent)).unwrap();
+        assert!(without != with && with != with_newer && with_newer != without);
     }
 
     #[test]
@@ -440,8 +480,9 @@ mod tests {
     fn missing_files_are_named() {
         let scratch = Scratch::new();
         let tree = tree(&scratch, "615.78.08");
-        let said =
-            reason(prepare(&host("615.78.08"), &sources(&scratch), &tree, &scratch.path("images")).unwrap());
+        let said = reason(
+            prepare(&host("615.78.08"), &sources(&scratch), &tree, &scratch.path("images"), None).unwrap(),
+        );
         assert!(said.contains("libcuda.so.615.78.08, from NVIDIA's driver"));
     }
 }

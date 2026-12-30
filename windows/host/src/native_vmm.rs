@@ -225,6 +225,41 @@ impl Pipes {
     }
 }
 
+/// The vendor of a host GPU passed to `guesthouse-vmm --gpu-card`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+}
+
+impl GpuVendor {
+    pub fn from_pci_vendor(id: u16) -> Option<Self> {
+        match id {
+            0x1002 => Some(Self::Amd),
+            0x10DE => Some(Self::Nvidia),
+            0x8086 => Some(Self::Intel),
+            _ => None,
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Amd => "amd",
+            Self::Nvidia => "nvidia",
+            Self::Intel => "intel",
+        }
+    }
+}
+
+/// A resolved host GPU for `guesthouse-vmm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuCard {
+    pub vendor: GpuVendor,
+    /// PCI `(bus, device, function)`, passed as `--gpu-card-at` when known.
+    pub at: Option<(u8, u8, u8)>,
+}
+
 /// What the VMM is told beside a machine's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -239,6 +274,10 @@ pub struct Launch {
     pub can_bridge: bool,
     /// What this PC's Windows answers instead, if a guest on it can't run virtual machines of its own.
     pub no_nesting: Option<String>,
+    /// The resolved host GPU to pass through when `settings.gpu != GpuChoice::None`.
+    pub gpu_card: Option<GpuCard>,
+    /// Why the chosen GPU cannot be used on Guesthouse's own VMM, if it cannot.
+    pub no_gpu_card: Option<String>,
     /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
     pub has_few_rights: bool,
     /// Where the VMM keeps what the guest writes on its serial port.
@@ -273,6 +312,8 @@ pub struct Needs {
     /// The state of the full TPM, which is another program beside the VMM. It's for that one alone, and so isn't
     /// among the files.
     pub tpm: Option<PathBuf>,
+    /// The host GPU attached for this boot, if any. A Windows guest's first setup boot omits it.
+    pub gpu_card: Option<GpuCard>,
 }
 
 /// The guest's network, which another program beside the VMM is.
@@ -328,7 +369,11 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         push("--nested", "1".into());
     }
     // Without it nothing sets the guest's clock after the PC slept, or after a pause.
-    push("--hyperv", if launch.gives_hyper_vs_devices(settings) { "on" } else { "off" }.into());
+    let hyperv = launch.gives_hyper_vs_devices(settings);
+    push("--hyperv", if hyperv { "on" } else { "off" }.into());
+    if hyperv && record.guest == Guest::Windows {
+        push("--video", "hyperv".into());
+    }
     // It runs no guest if it finds that anything of its jail is missing.
     push("--require-sandbox", "1".into());
     match start {
@@ -399,6 +444,16 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     };
     // With a keyboard and a tablet on USB, which the viewer's go to.
     push("--xhci", "1".into());
+    // A Windows guest's first setup boot runs without a card, matching Hyper-V.
+    let gpu_card = launch.gpu_card.filter(|_| {
+        settings.gpu != GpuChoice::None && !(record.guest == Guest::Windows && !record.installed)
+    });
+    if let Some(card) = gpu_card {
+        push("--gpu-card", card.vendor.cli_name().into());
+        if let Some((bus, dev, func)) = card.at {
+            push("--gpu-card-at", format!("{bus:02x}:{dev:02x}.{func:x}").into());
+        }
+    }
     push("--console-log", (&launch.console_log).into());
     // What remoteman answers is for whoever asked, on the serial port, and isn't kept.
     push("--console-log-leave-out", CHANNEL.into());
@@ -406,7 +461,7 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
     if let Some((file, _)) = files.iter().find(|(file, _)| !is_beside(file, &settings.disk)) {
         return Err(format!("{} isn't in the machine's folder, so the VMM isn't let at it.", file.display()));
     }
-    Ok(Needs { line, files, network, tpm })
+    Ok(Needs { line, files, network, tpm, gpu_card })
 }
 
 /// A Linux guest has none on Hyper-V either, whatever its settings say.
@@ -435,6 +490,7 @@ pub(crate) fn missing(settings: &BootSettings, record: &Record, launch: &Launch)
         "it may run virtual machines of its own, which Windows Hypervisor Platform doesn't offer on this PC: {}",
         launch.no_nesting.as_deref().unwrap_or_default()
     );
+    let no_gpu_card = launch.no_gpu_card.as_deref().unwrap_or("its graphics card isn't supported yet");
     [
         (
             settings.drive.is_some() && is_there(&setup_disk(&settings.disk)),
@@ -458,7 +514,23 @@ pub(crate) fn missing(settings: &BootSettings, record: &Record, launch: &Launch)
             is_setting_up(record) && (record.installer.is_none() || !has_files_disk(settings)),
             "it isn't set up yet, and its installer isn't there",
         ),
-        (settings.gpu != GpuChoice::None, "it has a graphics card"),
+        (
+            settings.gpu != GpuChoice::None && launch.no_gpu_card.is_some(),
+            no_gpu_card,
+        ),
+        (
+            settings.gpu != GpuChoice::None && !launch.can_have_hyper_vs_devices,
+            "this version of Windows is too old to give it Hyper-V's bus, which its graphics card needs",
+        ),
+        (
+            settings.gpu != GpuChoice::None
+                && nested
+                && launch.no_nesting.is_none()
+                && launch.can_have_hyper_vs_devices
+                && !needs_hyper_vs_devices(record.guest),
+            "it may run virtual machines of its own, and then it has no Hyper-V bus, which its graphics card \
+             needs",
+        ),
         (settings.bridge.is_some() && !launch.can_bridge, "it's bridged onto a network of this PC's"),
         // No new one takes the place of the one with Windows' keys. That of Hyper-V is named above.
         (
@@ -523,6 +595,8 @@ pub fn lacks_for(
         can_have_hyper_vs_devices,
         can_bridge,
         no_nesting,
+        gpu_card: None,
+        no_gpu_card: None,
         has_few_rights: true,
         console_log: nowhere(),
     };

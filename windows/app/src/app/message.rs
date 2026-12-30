@@ -147,6 +147,7 @@ pub enum Message {
     FeatureAnswered(bool),
     FeatureNote,
     FeatureDone(Feature, Option<String>),
+    VmmMoveAnswered(bool),
     MakeMine,
     MadeMine(String, Result<(), String>),
     RestartWindows,

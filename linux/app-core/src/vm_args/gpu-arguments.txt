@@ -92,3 +92,7 @@ gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,version=43
 usb-mouse,bus=xhci.0
 -device
 virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d
+-chardev
+socket,id=agent-v2,path=/x/run/agent-guest.sock,server=on,wait=off
+-device
+virtserialport,bus=agent-serial.0,chardev=agent-v2,name=com.ruxn.guesthouse.agent.v2

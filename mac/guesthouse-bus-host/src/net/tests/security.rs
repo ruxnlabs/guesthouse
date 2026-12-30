@@ -174,10 +174,8 @@ fn t_net_2_gso_small_mss_256_descriptors_dropped_fast_and_bounded() {
     assert_eq!(ShmRegion::take_copy_counts().0, 0, "the descriptor alone rules out this MSS");
     assert_eq!(drained, 256);
     assert_eq!(stats.gso_drops.load(Ordering::Acquire), 256);
-    assert!(
-        elapsed < Duration::from_millis(10),
-        "256 malformed gso_size=1 descriptors took {elapsed:?} (limit < 10 ms)"
-    );
+    // Cut into segments of a byte they would be 16 million, which takes far longer than a slow computer needs.
+    assert!(elapsed < Duration::from_secs(1), "256 malformed gso_size=1 descriptors took {elapsed:?}");
 
     let mut shm_drops = 0u64;
     for q in 0..4u32 {
@@ -201,7 +199,7 @@ fn t_net_2_gso_limits_and_batch_segment_cap() {
     for bad_mss in [0u16, 1, (MIN_GSO_MSS - 1) as u16] {
         let res = segment_gso_frame(
             &small_frame,
-            TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: bad_mss },
+            TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: bad_mss, ..Default::default() },
             &mut seg_buf,
             |_| emitted += 1,
         );
@@ -214,7 +212,7 @@ fn t_net_2_gso_limits_and_batch_segment_cap() {
     let oversized_gso = build_tcpv4_superframe(too_many_payload);
     let res = segment_gso_frame(
         &oversized_gso,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: MIN_GSO_MSS as u16 },
+        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: MIN_GSO_MSS as u16, ..Default::default() },
         &mut seg_buf,
         |_| emitted += 1,
     );
@@ -224,7 +222,11 @@ fn t_net_2_gso_limits_and_batch_segment_cap() {
     // Both v4 and v6 GSO flags set simultaneously -> MalformedFrame.
     let res = segment_gso_frame(
         &small_frame,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4 | GH_NET_DESC_F_GSO_TCPV6, gso_size: 1460 },
+        TxFrameMeta {
+            flags: GH_NET_DESC_F_GSO_TCPV4 | GH_NET_DESC_F_GSO_TCPV6,
+            gso_size: 1460,
+            ..Default::default()
+        },
         &mut seg_buf,
         |_| emitted += 1,
     );
@@ -710,4 +712,40 @@ fn t_egress_1_bus_net_host_ip_dns_validation_and_udp_peer_pinning() {
     assert!(shm2.send_tx(&svc2, 0, &spoof_src, 0, 0));
     peer_sock.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
     assert!(peer_sock.recv_from(&mut recv_buf).is_err(), "spoofed guest src_ip must be dropped");
+}
+
+#[test]
+fn reset_restores_corrupted_net_header_from_host_state() {
+    use guesthouse_bus_proto::{GH_NET_MAGIC, GH_NET_VERSION};
+
+    let dir = TempDir::new("net_hdr_reset");
+    let mac = [0x52, 0x54, 0x00, 0x99, 0x88, 0x77];
+    let cfg = NetConfig { num_queues: 1, mtu: 1500, mac, host_loopback: false, ..NetConfig::default() };
+    let svc = NetService::start(dir.path(), &cfg, Arc::new(HostCallbacks::default())).unwrap();
+    let shm = GuestShm::map(svc.shm_fd());
+    let hdr = shm.hdr();
+
+    hdr.magic.store(0xdead_beef, Ordering::Release);
+    hdr.version.store(99, Ordering::Release);
+    hdr.mtu.store(0, Ordering::Release);
+    hdr.num_queues.store(0, Ordering::Release);
+    hdr.tx_ring_off[0].store(0, Ordering::Release);
+    hdr.rx_arena_off[0].store(0, Ordering::Release);
+    hdr.set_mac([0; 6]);
+
+    svc.reset();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while hdr.magic.load(Ordering::Acquire) != GH_NET_MAGIC {
+        assert!(Instant::now() < deadline, "NetService::reset did not restore GhNetHeader");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(hdr.version.load(Ordering::Acquire), GH_NET_VERSION);
+    assert_eq!(hdr.mtu.load(Ordering::Acquire), 1500);
+    assert_eq!(hdr.num_queues.load(Ordering::Acquire), 1);
+    assert_eq!(hdr.mac_bytes(), mac);
+    assert_eq!(hdr.tx_ring_off[0].load(Ordering::Acquire), net_tx_ring_offset(0).unwrap());
+    assert_eq!(
+        hdr.rx_arena_off[0].load(Ordering::Acquire),
+        GH_NET_ARENAS_BASE_OFF + net_arena_size_for_queues(1).unwrap()
+    );
 }

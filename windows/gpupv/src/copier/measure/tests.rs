@@ -9,7 +9,7 @@ use guesthouse_surface_data_core::amd::allocation::Surface;
 use guesthouse_surface_data_core::amd::allocation::sample::{Builder, surface};
 
 use super::*;
-use crate::copier::wire::{Model, NotMade, Order};
+use crate::copier::wire::{Model, NotMade, Order, Word};
 use crate::copier::{Copier, Surface as Given};
 use crate::driver::{NewAllocation, NewAllocations};
 use crate::kernel::{Call, Graphics, Windows};
@@ -169,7 +169,15 @@ fn copier_with(mut measure: Measure, surfaces: Vec<OwnedHandle>) -> Copier {
     let direct3d = Direct3D::on(warp().unwrap()).unwrap();
     let surfaces = (0..).zip(surfaces.into_iter().map(Given::new)).collect();
     let buffer = View::of(section(0x1000).unwrap().as_handle()).unwrap();
-    Copier { direct3d, measure, told: 0, surfaces, buffer: Some(buffer) }
+    Copier {
+        direct3d,
+        measure,
+        told: 0,
+        surfaces,
+        buffer: Some(buffer),
+        present_ring: None,
+        present_generations: 0,
+    }
 }
 
 fn order(surface: u64, size: Size) -> Order {
@@ -588,4 +596,120 @@ fn a_copy_that_would_come_too_late_isnt_begun() {
     }
     // The last of these had the time to measure it, or this one does.
     copier.copy(&Order { within: 1900, ..order }, |_| {}).unwrap();
+}
+
+#[test]
+fn present_copy_on_warp_reads_back_exact_pixels() {
+    let size = (64u32, 32u32);
+    let pixels = crate::picture::alone::picture(size, 7);
+    let mut drawing = Drawing::on(warp().unwrap(), size).unwrap();
+    drawing.draw(&pixels).unwrap();
+    let surface = drawing.handle.try_clone().unwrap();
+    let mut copier = copier_with(Measure::of_warp(warp().unwrap()).unwrap(), vec![surface]);
+
+    let mut pipe = Vec::new();
+    let word = copier.present_copy(42, 0, size, None, 1, 2000, |_| {}, &mut pipe).unwrap();
+    let mut reader = &pipe[..];
+    let Some(Word::PresentRing { generation, width, height, format, handles }) =
+        Word::read(&mut reader).unwrap()
+    else {
+        panic!("expected PresentRing");
+    };
+    assert_eq!((width, height, format), (size.0, size.1, 87));
+    assert_eq!(
+        word,
+        Word::Presented {
+            number: 42,
+            generation,
+            slot: 1,
+            width: size.0,
+            height: size.1,
+            format: 87,
+            by_card: match word {
+                Word::Presented { by_card, .. } => by_card,
+                _ => unreachable!(),
+            },
+        }
+    );
+    // Open the ring slot created by `present_copy` and verify every single pixel matches.
+    let mut d3d = Direct3D::on(warp().unwrap()).unwrap();
+    // SAFETY: handle belongs to `copier.present_ring`, which lives until the end of this test.
+    let target =
+        unsafe { BorrowedHandle::borrow_raw(std::ptr::with_exposed_provenance_mut(handles[1] as usize)) };
+    let opened = d3d.open_handle(target).unwrap();
+    let end = crate::picture::events::Event::new().unwrap();
+    let part = Rectangle { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+    d3d.start_read(&opened, (size, &part), &end, |_| true).unwrap();
+    crate::picture::events::wait_for_any(
+        [&end].into_iter(),
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+    )
+    .unwrap();
+    let row = size.0 as usize * 4;
+    let got = d3d
+        .read(|rows| {
+            let mut out = Vec::with_capacity(row * size.1 as usize);
+            for y in 0..size.1 as usize {
+                // SAFETY: `read` guarantees valid mapped rows of at least `row` bytes.
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(rows.first.add(y * rows.pitch), row)
+                });
+            }
+            out
+        })
+        .unwrap();
+    assert_eq!(got, pixels);
+}
+
+#[test]
+fn intel_tiling_geometry_and_smaller_tiling_are_checked() {
+    use intel::allocation::{OBJECT_SIZE, OBJECT_SIZE_COMPACT, RESOURCE_2D, at, info_flag, tile_mode};
+    use intel::bytes::{put_dword, put_qword};
+
+    let make = |len: usize, pitch: u64, bytes: u64, info_flags: u64, mode: u32| {
+        let mut data = vec![0u8; len];
+        put_dword(&mut data, at::SURFACE, RESOURCE_2D);
+        put_dword(&mut data, at::FORMAT, 0x17);
+        put_dword(&mut data, at::BITS_PER_PIXEL, 32);
+        put_qword(&mut data, at::INFO_FLAGS, info_flags);
+        put_qword(&mut data, at::BASE_WIDTH, 1920);
+        put_dword(&mut data, at::BASE_HEIGHT, 1080);
+        put_qword(&mut data, at::PITCH, pitch);
+        put_qword(&mut data, at::SIZE, bytes);
+        put_dword(&mut data, at::TILE_MODE, mode);
+        data
+    };
+
+    let tile4 = make(OBJECT_SIZE, 7680, 0x7f_8000, info_flag::TILE_4, tile_mode::TILE4);
+    assert_eq!(needed(Some(Vendor::Intel), &tile4, (1920, 1080)), Ok(0x7f_8000));
+    assert!(intel_smaller_tiling(&tile4));
+
+    let tile64 = make(OBJECT_SIZE, 7680, 0x87_0000, info_flag::TILE_64, tile_mode::TILE_64_2D_32BPE);
+    assert_eq!(needed(Some(Vendor::Intel), &tile64, (1920, 1080)), Ok(0x87_0000));
+    assert!(!intel_smaller_tiling(&tile64));
+
+    let tilex = make(OBJECT_SIZE, 7680, 7680 * 1080, 0, tile_mode::LEGACY_TILE_X);
+    assert_eq!(needed(Some(Vendor::Intel), &tilex, (1920, 1080)), Ok(7680 * 1080));
+    assert!(intel_smaller_tiling(&tilex));
+
+    let linear = make(OBJECT_SIZE, 7680, 7680 * 1080, info_flag::LINEAR, 0);
+    assert_eq!(needed(Some(Vendor::Intel), &linear, (1920, 1080)), Ok(7680 * 1080));
+    assert!(intel_smaller_tiling(&linear));
+
+    let compact = make(OBJECT_SIZE_COMPACT, 7680, 0x7f_8000, info_flag::TILE_4, tile_mode::TILE4);
+    assert_eq!(needed(Some(Vendor::Intel), &compact, (1920, 1080)), Ok(0x7f_8000));
+    assert!(intel_smaller_tiling(&compact));
+
+    let unknown = make(OBJECT_SIZE, 7680, 0x87_0000, 0, 99);
+    assert_eq!(needed(Some(Vendor::Intel), &unknown, (1920, 1080)), Ok(0x87_0000));
+    assert!(!intel_smaller_tiling(&unknown));
+
+    let small_bytes = make(OBJECT_SIZE, 7680, 0x7f_0000, info_flag::TILE_4, tile_mode::TILE4);
+    assert!(needed(Some(Vendor::Intel), &small_bytes, (1920, 1080)).unwrap_err().contains("0x7f8000"));
+
+    let small_pitch = make(OBJECT_SIZE, 7000, 0x87_0000, info_flag::TILE_4, tile_mode::TILE4);
+    assert!(needed(Some(Vendor::Intel), &small_pitch, (1920, 1080)).unwrap_err().contains("for a row of"));
+
+    let small_unknown = make(OBJECT_SIZE, 7680, 0x7e_8000, 0, 99);
+    assert!(needed(Some(Vendor::Intel), &small_unknown, (1920, 1080)).unwrap_err().contains("0x7e9000"));
 }

@@ -35,7 +35,9 @@ pub use file::{
 pub use pages::PrivatePages;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::next_data_range;
+pub(crate) use linux::{
+    FreeMemory, Gathered, can_gather_huge_pages, gather_huge_page, huge_pages_fit, next_data_range,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::clone_unlinked;
 #[cfg(unix)]

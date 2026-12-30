@@ -73,7 +73,7 @@ fn rig(looked: &'static str, staged: &'static str, readied: &'static str) -> Rig
 impl Rig {
     fn task(&self) -> Task<'_> {
         let vm = Machine { nvme: true, ..machine(&self.context) };
-        vm.save_disk_place(&self.context).unwrap();
+        vm.save_whole(&self.context).unwrap();
         crate::agent::make_token(&self.context, &vm).unwrap();
         Task::new(&self.context, &self.host, "start", vm)
     }
@@ -199,7 +199,7 @@ fn an_unsure_trial_that_fails_goes_back_to_nvme_and_moves_again() {
         Some(Failure::new("The VM did not start: the agent never answered."));
     let mut task = rig.task();
     task.machine.virtio_disk = true;
-    task.machine.save_disk_place(&rig.context).unwrap();
+    task.machine.save_whole(&rig.context).unwrap();
     try_after_going_back(&rig.context, &task.machine).unwrap();
     boot(&mut task).unwrap();
     assert_eq!(
@@ -210,4 +210,38 @@ fn an_unsure_trial_that_fails_goes_back_to_nvme_and_moves_again() {
     let saved = rig.saved(&task);
     assert!(!saved.virtio_disk && !on_trial(&rig.context, &saved));
     assert!(!refused_file(&rig.context, &saved).exists(), "the next start moves it again");
+}
+
+#[test]
+fn switching_repeatedly_before_a_start_keeps_the_virtio_device_windows_knows() {
+    let rig = rig(READY_NOW, STAGED_NOW, READY_NOW);
+    let mut task = rig.task();
+    let context = &rig.context;
+    task.machine.vmm_backend = VmmBackend::Qemu;
+    leave_virtio(context, &task.machine).unwrap();
+    let note = refused_file(context, &task.machine);
+    assert!(!due(context, &task.machine));
+    for backend in [VmmBackend::Native, VmmBackend::Qemu, VmmBackend::Native, VmmBackend::Qemu] {
+        task.machine.vmm_backend = backend;
+        backend_changes(context, &task.machine, backend).unwrap();
+        assert_eq!(due(context, &task.machine), backend == VmmBackend::Qemu);
+        assert!(note.exists());
+    }
+    leave_virtio(context, &task.machine).unwrap();
+    assert!(!due(context, &task.machine), "the user can still keep it on NVMe");
+    backend_changes(context, &task.machine, VmmBackend::Qemu).unwrap();
+    task.machine.save(context).unwrap();
+    boot(&mut task).unwrap();
+    assert_eq!(rig.disks_started(), [(false, false), (true, false)]);
+    assert!(!note.exists(), "Windows started from its known virtio device");
+}
+
+#[test]
+fn windows_on_a_native_qcow2_stays_on_nvme_for_its_return_to_qemu() {
+    let rig = rig("", "", "");
+    let mut vm = rig.task().machine;
+    vm.vmm_backend = VmmBackend::Native;
+    assert!(due(&rig.context, &vm));
+    vm.disk_format = Some(crate::disk_image::format::DiskFormat::Qcow2);
+    assert!(!due(&rig.context, &vm));
 }

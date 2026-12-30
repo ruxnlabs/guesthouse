@@ -1,17 +1,18 @@
 //! Handlers for allocations and resources.
 
+use super::first_lock::FirstLock;
 use super::{Handled, Session, answer_status};
 use crate::deferred::{DeferredAction, FreedAllocation};
 use crate::gpu_addresses::ADDRESSES_END;
 use crate::tables::Allocation;
 use guesthouse_backend::{
-    AllocationShape, Backend, BackendError, GuestMemory, MapRequest, MemoryId, MemoryKind, SurfaceShape,
-    UnmapRequest,
+    AllocationShape, Backend, BackendError, GuestMemory, MapRequest, MemoryId, MemoryKind, SpaceId,
+    SurfaceShape, UnmapRequest,
 };
 use guesthouse_messages::address::PAGE_SIZE;
 use guesthouse_messages::allocation::{
     CACHED_FOR_CPU, CreateAllocation, CreateAllocationAnswer, DestroyAllocation, OpenResource, PRIMARY,
-    SetGuestPages, lock_answer, locked_allocation,
+    SetGuestPages, kernel_make_resident, lock_answer, locked_allocation,
 };
 use guesthouse_messages::allocation::{OfferAllocations, ReclaimAllocations, UpdateAllocationProperty};
 use guesthouse_messages::priority::{self, NORMAL_PRIORITY, PriorityRequest};
@@ -130,22 +131,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Video memory for an allocation, or, when the card refuses, system memory the card reaches,
-    /// up to a share of the guest's RAM as Windows shares system memory with a card. Says which.
-    pub(super) fn card_or_spill_memory(
-        &mut self,
-        size: u64,
-        kind: MemoryKind,
-    ) -> Result<(MemoryId, u64, bool), BackendError> {
-        self.card_or_spill_memory_in(size, kind, None)
-    }
-
-    /// As [`Self::card_or_spill_memory`], telling the backend which space alone is
-    /// expected to use the memory, when one is.
+    /// up to a share of the guest's RAM as Windows shares system memory with a card. Tells the
+    /// backend which space alone is expected to use the memory, when one is. Says which.
     pub(super) fn card_or_spill_memory_in(
         &mut self,
         size: u64,
         kind: MemoryKind,
-        space: Option<guesthouse_backend::SpaceId>,
+        space: Option<SpaceId>,
     ) -> Result<(MemoryId, u64, bool), BackendError> {
         if self.eats_card_reserve(size)
             && let Some(spilled) = self.spill_memory(size, kind, &"it is down to what is kept free", false)
@@ -221,18 +213,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// number takes room here, so the list can't be left to grow with what a message says.
     fn over_guest_memory(&self, wanted: u64) -> bool {
         let waiting = self.allocations.values().filter(|allocation| allocation.pending_pages.is_some());
-        let waiting = waiting.map(|allocation| allocation.size);
+        let waiting = waiting.map(|allocation| whole_pages(allocation.size));
         waiting.fold(wanted, u64::saturating_add) > self.config.limits.system_budget
     }
 
     /// What stops these allocations being made, if anything does. The guest's own pages are at least
     /// one, as a size made up here would be pages that the guest doesn't know of.
-    fn refusal(&self, guest_backed: bool, shapes: &[AllocationShape]) -> Option<Status> {
+    fn refusal(&mut self, guest_backed: bool, shapes: &[AllocationShape]) -> Option<Status> {
         if guest_backed {
             if shapes.iter().any(|shape| shape.exact_size == 0) {
                 return Some(Status::INVALID_PARAMETER);
             }
-            let wanted = shapes.iter().map(|shape| shape.exact_size).fold(0, u64::saturating_add);
+            let wanted = shapes.iter().map(|shape| whole_pages(shape.exact_size));
+            let wanted = wanted.fold(0, u64::saturating_add);
             return self.over_guest_memory(wanted).then_some(Status::NO_MEMORY);
         }
         let wanted = shapes.iter().map(|shape| shape.size).fold(0, u64::saturating_add);
@@ -248,8 +241,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Warn only when refusing a guest request. Optional moves can stay in system memory.
-    pub(super) fn refuse_over_video_cap(&self, wanted: u64) -> bool {
+    pub(super) fn refuse_over_video_cap(&mut self, wanted: u64) -> bool {
         let Some((cap, used)) = self.exceeded_video_cap(wanted) else { return false };
+        self.lens_events.record(|| crate::SessionEvent::VramCapExceeded {
+            wanted_bytes: wanted,
+            on_card_bytes: used,
+            cap_bytes: cap,
+        });
         log::warn!("{}", cap_warning(cap, used, wanted));
         true
     }
@@ -258,6 +256,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let request = CreateAllocation::parse(message)?;
         let guest_backed = request.guest_backed();
         CreateAllocationAnswer::begin(request.count, out);
+        if !self.resource_allowed(request.count) {
+            CreateAllocationAnswer::fail(Status::NO_MEMORY, out);
+            return Ok(());
+        }
         let shapes: Vec<AllocationShape> =
             request.entries().map(|entry| self.shape_of(entry.private)).collect();
         // All of it or none, as nothing has been made yet that would need taking back.
@@ -290,7 +292,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.global_shares.insert(resource);
         }
         for (index, (entry, shape)) in request.entries().zip(shapes).enumerate() {
-            let handle = self.take_handle()?;
+            let handle = self.take_handle().inspect_err(|_| self.take_back_resource(resource, owner))?;
             let mut allocation = Allocation {
                 owner,
                 resource,
@@ -312,7 +314,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 // Only a space the process already has: making one here would change what a new
                 // process's first allocation does.
                 let space = if alone { self.spaces.get(&owner).copied() } else { None };
-                let (memory, size, spilled) = self.card_or_spill_memory_in(shape.size, shape.kind, space)?;
+                let (memory, size, spilled) = self
+                    .card_or_spill_memory_in(shape.size, shape.kind, space)
+                    .inspect_err(|_| self.take_back_resource(resource, owner))?;
                 allocation.memory = Some(memory);
                 allocation.size = size;
                 allocation.spilled = spilled;
@@ -365,8 +369,23 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 }
             }
         }
+        self.note_held();
         CreateAllocationAnswer::finish(out);
         Ok(())
+    }
+
+    /// Takes back a resource that couldn't be made whole. The guest hears of none of it, so it would
+    /// never destroy what was made of it.
+    fn take_back_resource(&mut self, resource: u32, owner: u32) {
+        let made = self.resources.remove(&resource).unwrap_or_default();
+        self.global_shares.remove(&resource);
+        if self.described_surfaces.get(&owner).is_some_and(|(handle, _)| made.contains(handle)) {
+            self.described_surfaces.remove(&owner);
+        }
+        if self.newest_description.is_some_and(|(_, handle, _)| made.contains(&handle)) {
+            self.newest_description = None;
+        }
+        self.free_allocations(made);
     }
 
     pub(super) fn destroy_allocation(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
@@ -411,6 +430,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn free_allocations(&mut self, handles: Vec<u32>) {
         for handle in handles {
             self.allocation_going(handle);
+            self.forget_opened_allocation(handle);
             if self.newest_description.is_some_and(|(_, described, _)| described == handle) {
                 // Its kind stays for the ranges asked for next, which the description was made for.
                 log::debug!("the description {handle:#x} is destroyed before the next allocation");
@@ -509,19 +529,61 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
     }
 
+    fn forget_opened_allocation(&mut self, handle: u32) {
+        if !self.opened_surfaces.is_empty() {
+            self.opened_surfaces.retain(|_, entry| {
+                entry.forget(handle);
+                !entry.is_empty()
+            });
+        }
+    }
+
+    /// Remembers a kernel-internal single-allocation `MakeResident` for a recently opened surface
+    /// on the same `(process, device)` so the following kernel `MapGpuAddresses` can find it.
+    pub(super) fn make_resident(&mut self, message: &[u8], out: &mut Vec<u8>) {
+        if let (Ok(process), Some((device, handle))) =
+            (MessageHeader::process_of(message), kernel_make_resident(message))
+            && self.allocations.contains_key(&handle)
+            && let Some(entry) = self.opened_surfaces.get_mut(&(process, device))
+        {
+            entry.note_resident(handle);
+        }
+        guesthouse_messages::address::two_values_and_status(0, 0, Status::SUCCESS, out);
+    }
+
     /// Handles mean the same to every process here, so opening returns the existing ones and the
     /// resource counts its users.
     pub(super) fn open_resource(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = OpenResource::parse(message)?;
+        let process = MessageHeader::process_of(message)?;
+        let key = (process, request.device);
         let global = Some(request.shared).filter(|shared| self.global_shares.contains(shared));
         let resource = self.shared_objects.get(&request.shared).copied().or(global);
         let found = resource.and_then(|resource| Some((resource, self.resources.get(&resource)?)));
         match found.filter(|(_, handles)| handles.len() >= request.count) {
             Some((resource, handles)) => {
-                request.answer(resource, &handles[..request.count], out);
+                let opened = &handles[..request.count];
+                request.answer(resource, opened, out);
+                if request.device != 0
+                    && !opened.is_empty()
+                    && (self.opened_surfaces.contains_key(&key)
+                        || self.opened_surfaces.len() < super::limits::MOST_KEYED)
+                {
+                    self.opened_surfaces.entry(key).or_default().note_opened(opened);
+                }
                 *self.resource_users.entry(resource).or_insert(1) += 1;
             }
-            None => request.refuse(out),
+            None => {
+                if request.device != 0
+                    && let Some(entry) = self.opened_surfaces.get_mut(&key)
+                {
+                    entry.clear_single_opened();
+                    if entry.is_empty() {
+                        self.opened_surfaces.remove(&key);
+                    }
+                }
+                request.refuse(out);
+            }
         }
         Ok(())
     }
@@ -551,8 +613,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return self.lock_in_vram(handle, memory, size, out);
         }
         let preserve = self.work_started > 0 && !allocation.mappings.is_empty();
-        if preserve && !self.first_locks_waited.remove(&handle) && self.wait_for_first_lock(handle, message) {
-            return Ok(());
+        if preserve && !self.first_locks_waited.remove(&handle) {
+            match self.wait_for_first_lock(handle, message) {
+                FirstLock::Ready => {}
+                FirstLock::Held => return Ok(()),
+                FirstLock::NoRoom => {
+                    lock_answer(Status::NO_MEMORY, 0, out);
+                    return Ok(());
+                }
+            }
         }
         if preserve && !self.copies.is_empty() {
             // The vendor's copies run in order, and this one needs them finished.
@@ -567,15 +636,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         // Video memory nothing has written holds zeroes, and so do zeroed pages, without the copy.
         let untouched = preserve && self.backend.new_video_memory_is_zero() && self.never_written(handle);
         let started = Instant::now();
-        if used_before || untouched {
-            // Another allocation's data must not reach this one.
-            self.memory.zero(address, size)?;
-        }
-        let pages_size = align_up(size, PAGE_SIZE);
-        let host_address = self.memory.host_address(address, pages_size)?;
-        let shared = self.adopt_guest_pages(host_address, pages_size)?;
         let has_mappings = !self.allocations[&handle].mappings.is_empty();
-        let own = if has_mappings { Some(self.own_space()?) } else { None };
+        let (shared, own) = self
+            .shared_pages(address, size, used_before || untouched, has_mappings)
+            .inspect_err(|_| self.guest_ranges.release(address, size))?;
         if let (true, false, Some(own)) = (preserve, untouched, own) {
             let host = &mut super::services!(self);
             if let Err(error) = self.backend.preserve_contents(host, own, memory, shared, size) {
@@ -632,6 +696,25 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
+    /// The pages of a range of the window as memory the card reaches, for a first lock, and the
+    /// daemon's own space if the allocation is mapped. The range stays the caller's if this fails.
+    fn shared_pages(
+        &mut self,
+        address: u64,
+        size: u64,
+        zeroed: bool,
+        mapped: bool,
+    ) -> Result<(MemoryId, Option<SpaceId>), BackendError> {
+        if zeroed {
+            // Another allocation's data must not reach this one.
+            self.memory.zero(address, size)?;
+        }
+        let own = if mapped { Some(self.own_space()?) } else { None };
+        let pages_size = align_up(size, PAGE_SIZE);
+        let host_address = self.memory.host_address(address, pages_size)?;
+        Ok((self.adopt_guest_pages(host_address, pages_size)?, own))
+    }
+
     /// Long lists come in several messages, and the allocation is ready after the last.
     pub(super) fn set_guest_pages(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = SetGuestPages::parse(message)?;
@@ -676,6 +759,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
 /// Windows lets a card use up to half the system's memory.
 const SPILL_SHARE: u64 = 2;
+
+/// The bytes of the guest's pages behind this many, which it gives whole.
+fn whole_pages(size: u64) -> u64 {
+    checked_align_up(size, PAGE_SIZE).unwrap_or(u64::MAX)
+}
 
 /// Whether an allocation holds memory of its own, rather than the guest's pages or a lock's.
 fn holds_memory(allocation: &Allocation) -> bool {

@@ -4,7 +4,10 @@
 //! errors, so a script can't ask for something Windows wouldn't understand and pass.
 //!
 //! What a program does goes by its content: one with `broken` in it runs and never listens, any other
-//! works. A file that starts with `signed` is signed.
+//! works. A file that starts with `signed` is signed. `program 0` is one from before the agent's files, by which
+//! an agent and a hand-over tell each other whose turn it is.
+//!
+//! An agent does something by itself only while a script sleeps, and nothing for the host unless a test says so.
 //!
 //! Every change of Windows goes through `Change`, which writes it down. A test can have the power cut
 //! right before any of them, and is then told what the next start of Windows would find.
@@ -42,7 +45,7 @@ function Change([string]$What) {
 function New-Process([string]$Path, [string]$CommandLine, [int]$Parent) {
     $process = [pscustomobject]@{
         ProcessId = $global:nextProcess++; ParentProcessId = $Parent; Name = (Leaf $Path)
-        ExecutablePath = $Path; CommandLine = $CommandLine; Listens = $false
+        ExecutablePath = $Path; CommandLine = $CommandLine; Listens = $false; Content = $null; Files = @{}
     }
     [void]$global:processes.Add($process)
     $process
@@ -50,6 +53,7 @@ function New-Process([string]$Path, [string]$CommandLine, [int]$Parent) {
 function End-Process([int]$Id) {
     foreach ($process in @($global:processes | Where-Object { $_.ProcessId -eq $Id })) {
         $global:processes.Remove($process)
+        foreach ($file in @($process.Files.Values)) { $file.Dispose() }
         foreach ($service in @($global:services.Values | Where-Object { $_.ProcessId -eq $Id })) {
             $service.Status = 'Stopped'
             $service.ProcessId = 0
@@ -60,8 +64,50 @@ function End-Process([int]$Id) {
     foreach ($task in @($global:tasks.Values | Where-Object { $_.ProcessId -eq $Id })) { $task.ProcessId = 0; $task.State = 'Ready' }
 }
 function Listen($Process, [string]$Program) {
-    if ([IO.File]::ReadAllText($Program) -match 'broken') { return }
-    if (-not ($global:processes | Where-Object { $_.Listens })) { $Process.Listens = $true }
+    $Process.Content = [IO.File]::ReadAllText($Program)
+    if ($Process.Content -match 'broken') { return }
+    if ($global:processes | Where-Object { $_.Listens }) { return }
+    $Process.Listens = $true
+    Step-Agent $Process
+}
+
+# ---- The files that say whose turn it is ----
+function Take-File([string]$Name) {
+    $how = [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose
+    try { New-Object IO.FileStream (@(Join-Path $programs $Name) + $how) } catch { $null }
+}
+function Test-Shut([string]$Name) {
+    if (-not [IO.File]::Exists((Join-Path $programs $Name))) { return $false }
+    try {
+        (New-Object IO.FileStream((Join-Path $programs $Name), 'Open', 'Read', 'None')).Dispose()
+        $false
+    } catch { $true }
+}
+# What an agent does within a second. A test has `isBusy` true while something of the host's runs.
+$global:isBusy = { $false }
+function Step-Agent($Process) {
+    if (-not $Process.Listens) { return }
+    $knowsFiles = $Process.Content -match 'program' -and $Process.Content -notmatch 'program 0'
+    $isAsked = $knowsFiles -and (Test-Shut 'handover.lock')
+    if ($knowsFiles -and -not $Process.Files['agent.lock']) {
+        if ($isAsked) {
+            if (-not $Process.Files['waiting.lock']) { $Process.Files['waiting.lock'] = Take-File 'waiting.lock' }
+            return
+        }
+        if ($Process.Files['waiting.lock']) { $Process.Files['waiting.lock'].Dispose(); $Process.Files.Remove('waiting.lock') }
+        $Process.Files['agent.lock'] = Take-File 'agent.lock'
+    }
+    $service = $global:services.Values | Where-Object { $_.ProcessId -eq $Process.ParentProcessId }
+    $hasChanged = $service -and [IO.File]::ReadAllText($Process.ExecutablePath) -ne $Process.Content
+    if (-not ($isAsked -or $hasChanged) -or (& $global:isBusy)) { return }
+    End-Process $Process.ProcessId
+    if ($service) { Run-ServiceAgent $service }
+}
+function Step-Agents { foreach ($process in @($global:processes | Where-Object { $_.Listens })) { Step-Agent $process } }
+function Start-Sleep {
+    [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds)
+    Step-Agents
+    Microsoft.PowerShell.Utility\Start-Sleep @PSBoundParameters
 }
 function Get-Process {
     [CmdletBinding()] param([string[]]$Name, [int[]]$Id)
@@ -104,8 +150,14 @@ function Run-Service($Service) {
     $Service.Status = 'Running'
     $Service.ProcessId = $process.ProcessId
     if ([IO.File]::ReadAllText($program) -match 'broken') { return }
-    $agent = Join-Path (Split-Path -Parent $program) 'guesthouse-guest.exe'
-    Listen (New-Process $agent "`"$agent`" agent --restart-on-change" $process.ProcessId) $program
+    Run-ServiceAgent $Service
+}
+# The program in the service's folder, and its own copy of it where that isn't there or doesn't work.
+function Run-ServiceAgent($Service) {
+    $copy = Get-ProgramOf $Service
+    $agent = Join-Path (Split-Path -Parent $copy) 'guesthouse-guest.exe'
+    if (-not [IO.File]::Exists($agent) -or [IO.File]::ReadAllText($agent) -match 'broken') { $agent = $copy }
+    Listen (New-Process $agent "`"$agent`" agent --restart-on-change" $Service.ProcessId) $agent
 }
 function Get-Service {
     [CmdletBinding()] param([string]$Name)
@@ -204,7 +256,7 @@ function Get-TaskAgentToRun($Task, $Services) {
     $action = $Task.Actions[0]
     if ((Leaf $action.Execute) -eq 'guesthouse-guest.exe') { return $action.Execute }
     if ($action.Execute -ne 'powershell.exe') { throw "the task runs $($action.Execute)" }
-    $guard = [regex]::Match($action.Arguments, "^-NoProfile -ExecutionPolicy Bypass -Command `"if \((?<check>.+?)\) \{ exit \}; & '(?<agent>[^']+)'(?<more> agent \| Out-Null)?`"$")
+    $guard = [regex]::Match($action.Arguments, "^-NoProfile -ExecutionPolicy Bypass -Command `"(?<first>& '[^']+handover\.ps1' .+? -BeforeAgent; )?if \((?<check>.+?)\) \{ exit \}; & '(?<agent>[^']+)'(?<more> agent \| Out-Null)?`"$")
     if ($guard.Success) {
         if (((Leaf $guard.Groups['agent'].Value) -eq 'guesthouse-guest.exe') -ne $guard.Groups['more'].Success) { throw "the guard runs it wrong: $($action.Arguments)" }
         # The test itself runs, over these services.
@@ -218,6 +270,12 @@ function Get-TaskAgentToRun($Task, $Services) {
     $script.Groups[1].Value + $script.Groups[2].Value
 }
 function Run-AgentTask($Task) {
+    $first = [regex]::Match($Task.Actions[0].Arguments, "-Command `"& '(?<file>[^']+)'(?: -(?<name>\w+) '(?<value>[^']*)')+ -BeforeAgent; ")
+    if ($first.Success) {
+        $Task.State = 'Running'
+        Invoke-HandoverScript $first @{ BeforeAgent = $true }
+        $Task.State = 'Ready'
+    }
     $agent = Get-TaskAgentToRun $Task $global:services
     if (-not $agent) { return }
     if (-not [IO.File]::Exists($agent)) { throw "the task's agent is gone: $agent" }
@@ -399,6 +457,7 @@ function Show-NextStart([string]$How, $Services) {
 }
 
 function Show-Guest {
+    Step-Agents
     foreach ($line in $global:did) { Say "did $line" }
     foreach ($folder in $programs, $data, $old) {
         if (-not [IO.Directory]::Exists($folder)) { continue }
@@ -474,18 +533,21 @@ function Invoke-Handover {
     $action = (Find-Task 'guesthouse-handover').Actions[0]
     $words = [regex]::Match($action.Arguments, '^-NoProfile -ExecutionPolicy Bypass -File "(?<file>[^"]+)"(?: -(?<name>\w+) "(?<value>[^"]*)")+$')
     if ($action.Execute -ne 'powershell.exe' -or -not $words.Success) { throw "the task runs $($action.Execute) $($action.Arguments)" }
-    $parameters = @{ AnswerSeconds = 0; UpSeconds = 1 }
-    for ($at = 0; $at -lt $words.Groups['name'].Captures.Count; $at++) {
-        $parameters[$words.Groups['name'].Captures[$at].Value] = $words.Groups['value'].Captures[$at].Value
+    Invoke-HandoverScript $words @{ AnswerSeconds = 0 }
+    Show-Guest
+}
+function Invoke-HandoverScript($Words, [hashtable]$More) {
+    $parameters = @{ BusySeconds = 1; UpSeconds = 1 } + $More
+    for ($at = 0; $at -lt $Words.Groups['name'].Captures.Count; $at++) {
+        $parameters[$Words.Groups['name'].Captures[$at].Value] = $Words.Groups['value'].Captures[$at].Value
     }
-    $text = [IO.File]::ReadAllText($words.Groups['file'].Value)
+    $text = [IO.File]::ReadAllText($Words.Groups['file'].Value)
     $inPlace = $text.Replace('[Microsoft.Win32.Registry]::LocalMachine', '$global:localMachine')
     if ($inPlace -eq $text) { throw 'the hand-over opens the registry some other way now' }
     $wrote = @(& ([scriptblock]::Create($inPlace)) @parameters 2>&1)
     if ($wrote.Count -gt 0) { throw "the hand-over wrote $wrote" }
     $log = Join-Path $data 'handover.log'
     Say "said $(@([IO.File]::ReadAllLines($log))[-1])"
-    Show-Guest
 }
 
 # As Settings > Apps runs the one in the folder, with places of the test's own for what isn't in the
@@ -499,7 +561,7 @@ function Invoke-Uninstall([hashtable]$More) {
 
 function Invoke-Restart {
     Start-Step 'restart'
-    $global:processes.Clear()
+    foreach ($process in @($global:processes)) { End-Process $process.ProcessId }
     foreach ($task in $global:tasks.Values) { $task.State = 'Ready'; $task.ProcessId = 0 }
     foreach ($service in $global:services.Values) { $service.Status = 'Stopped'; $service.ProcessId = 0 }
     foreach ($service in @($global:services.Values | Where-Object { $_.StartType -eq 'Automatic' })) { Run-Service $service }

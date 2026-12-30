@@ -46,7 +46,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     };
     let boot = Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r/reason".into() });
     let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
-    let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+    let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, 6).unwrap();
     let run = &plan.run_folder;
 
     assert_eq!(native.program, bins.vmm);
@@ -62,7 +62,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.args, "--vars"), Some("/vm/OVMF_VARS.fd"));
     assert_eq!(flag_value(&native.args, "--disk"), Some("/vm/ubuntu.raw"));
     assert_eq!(flag_value(&native.args, "--disk-controller"), Some("virtio"));
-    assert_eq!(flag_value(&native.args, "--smm"), Some("auto"));
+    assert_eq!(flag_value(&native.args, "--smm"), Some("on"));
     assert_eq!(flag_value(&native.args, "--vmm-sock"), Some(run.join(VMM_CONTROL_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--frame-sock"), Some(run.join(FRAME_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--serial-sock"), Some(run.join(SERIAL_SOCKET).to_str().unwrap()));
@@ -80,7 +80,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
         Some(run.join(FS_HELPER_SOCKET).to_str().unwrap())
     );
     assert_eq!(flag_value(&native.args, "--fs-writable"), Some("0"));
-    assert_eq!(flag_value(&native.args, "--hostfwd"), Some("tcp:2222:22"));
+    assert_eq!(flag_value(&native.args, "--hostfwd"), None);
     assert_eq!(flag_value(&native.args, "--require-sandbox"), Some("1"));
     assert_eq!(flag_value(&native.args, "--hyperv"), None);
 
@@ -118,7 +118,8 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.helpers[2].args, "--share-path"), Some("/home/user/shared"));
     assert_eq!(flag_value(&native.helpers[2].args, "--writable"), Some("0"));
 
-    // Direct Linux kernel install boot uses `--kernel`/`--initrd`/`--append` and `--smm off`.
+    // The live system needs more RAM than this guest, and the same firmware as its disk.
+    let machine = Machine { ram_gib: 2, forwards: vec![], ..machine };
     let install = Boot::UbuntuInstall(UbuntuInstall {
         iso: "/iso/ubuntu.iso".into(),
         seed: PathBuf::from("/vm/seed.iso"),
@@ -127,11 +128,18 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     });
     let install_plan = VmPlan::new(&context, &machine, install, slots::first(), 0);
     let install_native = NativeVmmLaunchPlan::build(&install_plan, &machine, &bins).unwrap();
-    assert_eq!(flag_value(&install_native.args, "--kernel"), Some("/vm/vmlinuz"));
+    assert_eq!(flag_value(&install_native.args, "--memory-mb"), Some("8192"));
+    assert_eq!(flag_value(&install_native.args, "--kernel"), None);
+    assert_eq!(flag_value(&install_native.args, "--uefi-kernel"), Some("/vm/vmlinuz"));
     assert_eq!(flag_value(&install_native.args, "--initrd"), Some("/vm/initrd"));
-    assert!(flag_value(&install_native.args, "--append").unwrap().contains("autoinstall"));
-    assert_eq!(flag_value(&install_native.args, "--code"), None);
-    assert_eq!(flag_value(&install_native.args, "--smm"), Some("off"));
+    assert_eq!(flag_value(&install_native.args, "--append"), Some(UbuntuInstall::COMMAND_LINE));
+    for flag in ["--code", "--vars", "--smm", "--disk", "--disk-controller"] {
+        assert_eq!(flag_value(&install_native.args, flag), flag_value(&native.args, flag), "{flag}");
+    }
+    assert!(install_native.forwards.is_empty());
+    let missing = NativeVmmBinaries { bus_helper: None, ..bins };
+    let refused = NativeVmmLaunchPlan::build(&install_plan, &machine, &missing).unwrap_err();
+    assert_eq!(refused.0, crate::native_limits::UBUNTU_NETWORK);
     assert_eq!(flag_value(&install_native.args, "--cdrom"), Some("/iso/ubuntu.iso"));
     assert_eq!(flag_value(&install_native.args, "--answer-disc"), Some("/vm/seed.iso"));
 }
@@ -166,7 +174,7 @@ fn windows_11_gpupv_launch_plan_wires_tpm_smm_fds_identity_and_all_helpers() {
     .unwrap();
 
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::number(1), 8);
-    let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+    let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, 6).unwrap();
     let run = &plan.run_folder;
 
     // Guest, firmware, TPM, and SMM.
@@ -290,10 +298,14 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
     );
     assert!(native.require_sandbox);
     let kinds: Vec<NativeHelperKind> = native.helpers.iter().map(|h| h.kind).collect();
-    assert_eq!(kinds, [NativeHelperKind::Bridge, NativeHelperKind::Net]);
+    assert_eq!(kinds, [NativeHelperKind::Bridge, NativeHelperKind::Net, NativeHelperKind::Usb]);
     assert!(native.helpers[0].args.contains(&"--detached".to_owned()));
     assert_eq!(flag_value(&native.helpers[0].args, "--bridge"), Some("br0"));
     assert!(flag_value(&native.helpers[0].args, "--bridge-helper").is_some());
+    assert_eq!(
+        flag_value(&native.args, "--usb-helper-sock"),
+        Some(run.join(USB_HELPER_SOCKET).to_str().unwrap())
+    );
 
     // Bridged mode without helper fails closed even without a jail, as the VMM's own NAT would
     // take the bridge's place.
@@ -322,8 +334,13 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
     assert!(!offline_native.helpers.is_empty());
     assert_eq!(flag_value(&offline_native.args, "--no-net"), None);
     assert_eq!(flag_value(&offline_native.args, "--guesthouse-bus"), Some("input+stream"));
-    assert_eq!(offline_native.helpers.len(), 1);
+    let offline_kinds: Vec<NativeHelperKind> = offline_native.helpers.iter().map(|h| h.kind).collect();
+    assert_eq!(offline_kinds, [NativeHelperKind::Net, NativeHelperKind::Usb]);
     assert_eq!(flag_value(&offline_native.helpers[0].args, "--restrict"), Some("1"));
+    assert_eq!(
+        flag_value(&offline_native.args, "--usb-helper-sock"),
+        Some(offline_plan.run_folder.join(USB_HELPER_SOCKET).to_str().unwrap())
+    );
 
     // Without a helper it has no card at all, unless a forward has to arrive by one.
     let cardless = NativeVmmLaunchPlan::build(&offline_plan, &offline, &no_helper).unwrap();
@@ -355,6 +372,45 @@ fn missing_bus_helper_fails_closed_unless_start_without_jail_is_set() {
     assert!(!native.require_sandbox);
     assert_eq!(flag_value(&native.args, "--require-sandbox"), Some("0"));
     assert!(native.helpers.is_empty());
+}
+
+/// What is asked before a machine is made or switched must say no to the same ones the start does.
+#[test]
+fn without_the_bus_helper_the_settings_and_the_start_agree() {
+    let count = |has_plugin: bool| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let bins = NativeVmmBinaries { bus_helper: None, ..fake_binaries(&scratch) };
+        let vm = Machine { kind: Kind::Plain, ..Machine::new("vm", "VM", "/vm/d.raw", "/vm/v.fd") };
+        if has_plugin {
+            crate::testing::with_guest_port_plugin(&scratch, &context, &vm);
+        }
+        let mut starts = 0;
+        for (network_mode, bits) in
+            Mode::ALL.into_iter().flat_map(|mode| (0..8).map(move |bits| (mode, bits)))
+        {
+            let forwards = if bits & 1 == 0 { vec![] } else { vec![Forward::new(Protocol::Tcp, 2222, 22)] };
+            let machine = Machine {
+                network_mode,
+                forwards,
+                sound: bits & 2 != 0,
+                start_without_jail: bits & 4 != 0,
+                bridge: "br0".into(),
+                ..vm.clone()
+            };
+            let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+            let started = NativeVmmLaunchPlan::build(&plan, &machine, &bins);
+            assert_eq!(
+                started.as_ref().err(),
+                without_helper(&context, &machine).as_ref().err(),
+                "{network_mode:?} {bits:03b} {has_plugin}"
+            );
+            starts += usize::from(started.is_ok());
+        }
+        starts
+    };
+    assert_eq!(count(false), 7, "unjailed NAT, and no internet with nothing for the helper to do");
+    assert_eq!(count(true), 4, "only unjailed NAT, as the plugin's port is one of the host's");
 }
 
 #[test]
@@ -788,4 +844,55 @@ fn bwrap_wrapper_isolates_namespaces_binds_paths_and_sets_no_namespaces_for_inne
     assert_eq!(after[0], bins.vmm.display().to_string());
     assert_eq!(flag_value(after, "--no-namespaces"), Some("1"));
     assert_eq!(flag_value(after, "--require-sandbox"), Some("1"));
+}
+
+#[test]
+fn native_launch_plan_refuses_more_than_64_vcpus_clearly() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let bins = fake_binaries(&scratch);
+    let machine =
+        Machine { kind: Kind::Plain, cores: 80, ..Machine::new("big", "Big", "/vm/big.raw", "/vm/vars.fd") };
+    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+    let err = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap_err();
+    assert!(err.0.contains("at most 64 vCPUs") && err.0.contains("80"), "{}", err.0);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn hvsock_is_a_windows_only_opt_in_that_leaves_the_existing_transports_in_place() {
+    const FLAG: &str = "GUESTHOUSE_VMM_HVSOCK";
+    const CHILD: &str = "GUESTHOUSE_TEST_HVSOCK";
+    if std::env::var_os(CHILD).is_none() {
+        for value in [None, Some("0"), Some("1")] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env_remove(FLAG);
+            if let Some(value) = value {
+                command.env(FLAG, value);
+            }
+            let run = command.output().unwrap();
+            let output = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && output.contains("1 passed"), "{output}");
+        }
+        return;
+    }
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let bins = fake_binaries(&scratch);
+    for (kind, boot) in [(Kind::Windows, Boot::Gpu), (Kind::Plain, Boot::Plain { iso: String::new() })] {
+        let machine = Machine { kind, sound: false, ..Machine::new("m", "M", "/vm/disk.raw", "/vm/vars.fd") };
+        let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
+        let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+        let windows = kind == Kind::Windows;
+        let enabled = windows && std::env::var(FLAG).as_deref() == Ok("1");
+        assert_eq!(flag_value(&native.args, "--hvsock"), enabled.then_some("1"));
+        assert_eq!(flag_value(&native.args, "--run-dir"), plan.run_folder.to_str());
+        if windows {
+            assert_eq!(flag_value(&native.args, "--virtio-serial"), Some("1"));
+            assert!(native.forwards.iter().any(|f| f.guest_port == GUEST_AGENT_PORT));
+        }
+    }
 }

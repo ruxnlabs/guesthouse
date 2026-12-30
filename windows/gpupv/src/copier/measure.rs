@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use guesthouse_messages::Status;
 use guesthouse_messages::standard::StandardRecord;
-use guesthouse_surface_data_core::{amd, nvidia};
+use guesthouse_surface_data_core::{amd, intel, nvidia};
 use windows_sys::Wdk::Graphics::Direct3D::{
     D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
 };
@@ -37,6 +37,13 @@ const TRIES: u32 = 40;
 const ENOUGH: u32 = 5;
 const BETWEEN: Duration = Duration::from_millis(5);
 
+/// Host driver and Direct3D descriptions for a newly created shared 2D surface.
+pub struct PrimaryDescription {
+    pub allocation: Vec<u8>,
+    pub resource: Vec<u8>,
+    pub runtime: Vec<u8>,
+}
+
 /// A device of Windows' graphics kernel, which nothing is ever drawn with.
 pub struct Measure {
     driver: Driver,
@@ -45,6 +52,8 @@ pub struct Measure {
     paging: PagingQueue,
     /// Whose data the surfaces have. `None` for those of Windows' own renderer in a test.
     vendor: Option<Vendor>,
+    /// True when the last checked Intel surface uses a tiling smaller than Direct3D's default texture.
+    smaller_tiling: bool,
     /// Nothing else in this process makes or drops anything on the card meanwhile. The unit tests share theirs, so
     /// only the one that is about this counts there.
     is_alone: bool,
@@ -89,6 +98,7 @@ impl Measure {
             device,
             paging,
             vendor,
+            smaller_tiling: false,
             is_alone: !cfg!(test),
             tries: Vec::new(),
             said: String::new(),
@@ -104,6 +114,11 @@ impl Measure {
     /// And not of Windows' renderer.
     pub fn is_of_a_card(&self) -> bool {
         self.vendor.is_some()
+    }
+
+    /// Whether Direct3D's reference allocation size must fit within the measured memory.
+    pub fn needs_direct3d_room(&self) -> bool {
+        self.is_of_a_card() && !self.smaller_tiling
     }
 
     /// What it saw at the last surface.
@@ -143,6 +158,14 @@ impl Measure {
         Ok(opened.runtime_data)
     }
 
+    /// Host allocation, resource, and Direct3D runtime descriptions for a surface of our own.
+    pub fn primary_data(&self, surface: BorrowedHandle<'_>) -> Result<PrimaryDescription, Not> {
+        let opened = self.open(surface)?;
+        self.close(&opened)?;
+        let allocation = opened.each.into_iter().next().map(|(_, data)| data).unwrap_or_default();
+        Ok(PrimaryDescription { allocation, resource: opened.resource_data, runtime: opened.runtime_data })
+    }
+
     /// An error says why Direct3D had better not get it. Otherwise it's told how much memory there is. That goes for
     /// this size only, and for rows that are so far apart, if it's to have its rows in order. It's over by `until`, and
     /// sooner if that is far off.
@@ -156,9 +179,13 @@ impl Measure {
         let until = until.min(Instant::now() + PATIENCE);
         self.tries.clear();
         self.said.clear();
+        self.smaller_tiling = false;
         let opened = self.open(surface)?;
         let (allocation, data) = &opened.each[0];
         self.said = said(self.vendor, data);
+        if self.vendor == Some(Vendor::Intel) && pitch.is_none() && intel_smaller_tiling(data) {
+            self.smaller_tiling = true;
+        }
         let wrong = |why| Not::Ever(format!("the surface isn't what it's said to be: {why}"));
         // The guest's kernel can have a screen's surface that no Direct3D made. That isn't for Direct3D to open.
         let is_known = if opened.runtime_data.is_empty() {
@@ -289,6 +316,10 @@ fn said(vendor: Option<Vendor>, data: &[u8]) -> String {
             let layout = layout_in_words(Vendor::Nvidia, data);
             return layout.unwrap_or_else(|| "nothing that can be read".into());
         }
+        Some(Vendor::Intel) => {
+            let layout = layout_in_words(Vendor::Intel, data);
+            return layout.unwrap_or_else(|| "nothing that can be read".into());
+        }
         Some(Vendor::Amd) => {}
     }
     match amd::allocation::parse(data) {
@@ -320,6 +351,27 @@ fn rows_of_a_tile(tiling: u32) -> Option<u64> {
     })
 }
 
+/// Number of rows per tile for known Intel surface layouts.
+fn intel_tile_rows(res: &intel::allocation::Resource) -> Option<u64> {
+    use intel::allocation::tile_mode;
+    if res.linear() {
+        return Some(1);
+    }
+    match res.tile_mode {
+        tile_mode::LEGACY_TILE_X => Some(8),
+        tile_mode::TILE4 => Some(32),
+        tile_mode::TILE_64_2D_32BPE => Some(128),
+        _ => None,
+    }
+}
+
+/// True when an Intel surface uses a layout that can take less memory than a standalone Direct3D texture.
+fn intel_smaller_tiling(data: &[u8]) -> bool {
+    use intel::allocation::tile_mode;
+    intel::allocation::Resource::parse(data)
+        .is_ok_and(|res| res.linear() || matches!(res.tile_mode, tile_mode::LEGACY_TILE_X | tile_mode::TILE4))
+}
+
 /// How long the memory has to be for a picture of that size, by the driver's data, which has to say the same size.
 fn needed(vendor: Option<Vendor>, data: &[u8], size: Size) -> Result<u64, String> {
     let (width, height) = size;
@@ -336,6 +388,30 @@ fn needed(vendor: Option<Vendor>, data: &[u8], size: Size) -> Result<u64, String
     if vendor == Vendor::Nvidia {
         let rows = nvidia::allocation::rows(data).ok_or("the driver's data has a form that isn't known")?;
         return Ok(rows.bytes(u64::from(width) * PIXEL as u64)?.max(of_pixels));
+    }
+    if vendor == Vendor::Intel {
+        let res = intel::allocation::Resource::parse(data).map_err(|refused| refused.0.to_owned())?;
+        let least_row = u64::from(width) * PIXEL as u64;
+        if res.pitch < least_row {
+            return Err(format!("the driver's data says {:#x} bytes for a row of {least_row:#x}", res.pitch));
+        }
+        if let Some(tile) = intel_tile_rows(&res) {
+            let laid_out = res
+                .pitch
+                .checked_mul(u64::from(height).next_multiple_of(tile))
+                .ok_or("the driver's data has a size that overflows")?;
+            if res.bytes() < laid_out {
+                return Err(format!(
+                    "the driver's data says {:#x} bytes for one of {laid_out:#x}",
+                    res.bytes()
+                ));
+            }
+            return Ok(res.bytes().max(laid_out).max(of_pixels));
+        }
+        if res.bytes() < of_pixels {
+            return Err(format!("the driver's data says {:#x} bytes for one of {of_pixels:#x}", res.bytes()));
+        }
+        return Ok(res.bytes().max(of_pixels));
     }
     let read = amd::allocation::parse(data).map_err(|refused| refused.0.to_owned())?;
     let surface = read.surfaces.first().ok_or("the driver's data has no surface")?;

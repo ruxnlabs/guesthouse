@@ -13,6 +13,7 @@ pub struct Arm64LinuxControlTarget {
     pub(super) mixer: Mutex<(u8, bool)>,
     pub(super) usb_helper: Option<Arc<UsbHelperClient>>,
     pub(super) sandbox_report: SandboxReport,
+    pub(super) huge_pages: Option<crate::mem::Parking>,
 }
 
 impl Arm64LinuxControlTarget {
@@ -32,15 +33,23 @@ impl Arm64LinuxControlTarget {
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             usb_helper,
             sandbox_report,
+            huge_pages: None,
         }
     }
 
     fn notify_devices(&self, running: bool) {
+        for card in &self.platform.net_cards {
+            card.set_paused(!running);
+        }
         for kb in self.platform.guesthouse_bus.iter().chain(&self.platform.link_bus) {
+            kb.host().set_network_paused(!running);
             kb.vm_state_change(running);
         }
         if let Some(fb) = &self.platform.ramfb {
             fb.set_paused(!running);
+        }
+        if let Some(huge_pages) = &self.huge_pages {
+            huge_pages.set_paused(!running);
         }
     }
 }
@@ -156,11 +165,17 @@ impl VmControlTarget for Arm64LinuxControlTarget {
         self.platform.xhci.as_ref().map(|x| x.usb_list()).unwrap_or_default()
     }
 
-    fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: OwnedFd,
+    ) -> Result<(), String> {
         let (Some(xhci), Some(client)) = (self.platform.xhci.as_ref(), self.usb_helper.as_ref()) else {
             return Err("USB passthrough is not enabled on this machine.".to_string());
         };
-        xhci.attach_passthrough(client, device_id, vendor_id, product_id).map(|_| ())
+        xhci.attach_passthrough_with_fd(client, device_id, vendor_id, product_id, Some(device)).map(|_| ())
     }
 
     fn usb_detach(&self, device_id: &str) -> Result<(), String> {

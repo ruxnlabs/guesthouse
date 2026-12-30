@@ -25,9 +25,9 @@ impl Machine {
         self.has_gpu()
     }
 
-    /// Only a preview task can change a Windows guest's memory while it runs.
+    /// Only a preview task on QEMU can change a Windows guest's memory while it runs.
     pub fn offers_live_ram(&self) -> bool {
-        cfg!(feature = "live-ram-preview") && self.has_gpu()
+        cfg!(feature = "live-ram-preview") && self.has_gpu() && !crate::vmm_backend::runs_native(self)
     }
 
     pub fn uses_startup_ram(&self) -> bool {
@@ -480,6 +480,19 @@ mod tests {
     }
 
     #[test]
+    fn a_native_vms_full_swap_disk_leaves_no_more_room_for_a_second_vm() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let run = context.paths.run_folder(slots::number(1)).display().to_string();
+        let words = ["/opt/guesthouse-vmm", "--run-dir", &run, "--memory-mb", "6144"];
+        let options = ["--huge-pages", "off", "--ram-swap-mb", "4096"];
+        fake_process(&context, 40, &[&words[..], &options].concat(), &[], "");
+        scratch.write("proc/40/status", format!("RssAnon:\t{} kB\nRssShmem:\t{} kB\n", 4 << 20, 2 << 20));
+        let others = other_slots(&context, &windows()).unwrap();
+        assert_eq!((others.committed, others.pending), (6 * GIB, 4 * GIB));
+    }
+
+    #[test]
     fn a_peer_in_slot_zero_can_grow_beyond_its_boot_amount() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -527,5 +540,18 @@ mod tests {
             });
             assert!(check_launch(&context, &vm).unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn native_windows_does_not_offer_live_ram_or_reserve_a_balloon_ceiling() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        pc(&context, 64, 60);
+        let qemu_vm = windows();
+        let native_vm = Machine { vmm_backend: crate::vmm_backend::VmmBackend::Native, ..windows() };
+        assert_eq!(qemu_vm.offers_live_ram(), cfg!(feature = "live-ram-preview"));
+        assert!(!native_vm.offers_live_ram());
+        let native_budget = budget(&context, &native_vm).unwrap();
+        assert_eq!(native_budget.ceiling_gib, native_budget.capacity_gib);
     }
 }

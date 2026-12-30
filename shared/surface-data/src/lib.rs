@@ -8,6 +8,7 @@
 //! Each vendor has a module of its own.
 
 pub mod amd;
+pub mod intel;
 pub mod nvidia;
 
 /// The WDK's D3DKMDT_FREQUENCY_NOTSPECIFIED. The guest's kernel compares a primary's rate with the display

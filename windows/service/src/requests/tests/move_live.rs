@@ -107,7 +107,8 @@ impl Moved {
 
     fn move_over(&self) {
         let variables = fs::read(self.firmware.join("OVMF_VARS.fd")).unwrap();
-        let new = New { variables, make_tpm: &|_: &Path| unreachable!("Linux has no TPM") };
+        let new =
+            New { variables, make_tpm: &|_: &Path| unreachable!("Linux has no TPM"), prepare_disk: None };
         moving_over::move_over(&self.disk, false, true, new, 1, &RealDisks).unwrap();
     }
 

@@ -11,6 +11,7 @@
 use crate::daemon;
 use crate::disk_image::header::looks_like_qcow2;
 use crate::failure::{Failure, Result};
+use crate::firmware::raw_code::MadeCode;
 use crate::gpu_identity::PciIdentity;
 use crate::gpu_maker::GpuMaker;
 use crate::input::INPUT_SOCKET;
@@ -35,28 +36,36 @@ use std::fs;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod bwrap;
 mod disks;
-mod firmware;
-mod net;
+pub(crate) mod firmware;
+pub(crate) mod net;
 mod ports;
 mod reach;
 mod serial;
 pub(crate) mod serial_ports;
 pub(crate) mod share;
+mod without_helper;
 mod workers;
 
 pub(crate) use bwrap::NamespaceHost;
 pub(crate) use disks::has_host_drive;
 use disks::{disk_arguments, is_qcow2_extension, resolve_raw_extra_disk, validate_raw_disks};
-use firmware::{build_native_tpm, resolve_fw_cfg_file};
-pub(crate) use firmware::{resolve_native_firmware_path, validate_and_resolve_firmware};
+use firmware::{NativeFirmware, build_native_tpm, resolve_fw_cfg_file};
+pub(crate) use firmware::{
+    firmware_there, native_code, no_own_keys, resolve_native_firmware_path, validate_and_resolve_firmware,
+};
 use net::Card;
 pub(crate) use net::card_problem;
+pub use net::saved_card;
 use ports::allocate_native_forwards;
 use reach::{GuestReach, build_bridge_helper, build_net_helper};
 use serial::serial_log;
+use without_helper::Wants;
+pub(crate) use without_helper::{WithoutHelper, without_helper};
+pub(crate) use workers::virgl_worker_env;
 use workers::{
     build_audio_helper, build_fs_helper, build_nvfwd_worker, build_usb_helper, build_virgl_worker,
 };
@@ -124,11 +133,15 @@ pub const BRIDGE_HELPER_SOCKET: &str = "bus-bridge.sock";
 /// Capped stdout/stderr log for a bridge's net helper inside `<run>`.
 pub const BUS_BRIDGE_LOG: &str = "bus-bridge.log";
 
+/// Inherited descriptor number handed to `net-helper --only-through` for writing `<notes>/network-cut`.
+pub(crate) const NET_CUT_FD: RawFd = 14;
+
 pub const AUDIO_HELPER_SOCKET: &str = "bus-audio.sock";
 pub const FS_HELPER_SOCKET: &str = "bus-fs.sock";
 pub const USB_HELPER_SOCKET: &str = "bus-usb.sock";
 pub const NVFWD_WORKER_SOCKET: &str = "nvfwd.sock";
 pub const VIRGL_WORKER_SOCKET: &str = "virgl.sock";
+pub const VIRGL_STATS_SOCKET: &str = "virgl-stats.sock";
 
 /// Capped stdout/stderr logs for companion Linux GPU workers inside `<run>`.
 pub const NVFWD_WORKER_LOG: &str = "nvfwd-worker.log";
@@ -170,7 +183,6 @@ pub const VMBUS_MMIO_BASE: u64 = WINDOW_BASE;
 /// VMBus 64 GiB GPU-PV MMIO aperture size (64 GiB, matches `guesthouse-daemon`).
 pub const VMBUS_MMIO_SIZE: u64 = WINDOW_SIZE;
 
-const UBUNTU_INSTALL_CMDLINE: &str = "autoinstall ds=nocloud console=tty0 console=ttyS0,115200";
 const BUS_FS_TAG: &str = "guesthouse-fs";
 const BUS_FS_CACHE_MS: u32 = 5000;
 const GUEST_SSH_PORT: u16 = 22;
@@ -357,7 +369,8 @@ pub struct GpupvLaunchConfig {
     pub vmbus_mmio_size: u64,
 }
 
-/// Complete, pure launch plan for starting a native `guesthouse-vmm` VM and its companion helpers.
+/// Complete launch plan for starting a native `guesthouse-vmm` VM and its companion helpers. Making it starts
+/// nothing, and writes at most the firmware code that a distribution has only as a qcow2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeVmmLaunchPlan {
     pub program: PathBuf,
@@ -377,6 +390,8 @@ pub struct NativeVmmLaunchPlan {
     /// Nothing of the machine is jailed, as its settings allow that and this kernel can't jail it.
     pub jail_off: bool,
     pub jail_note: String,
+    /// The firmware code that was made for this start. It goes with the last copy of the plan.
+    pub(crate) made_code: Option<Arc<MadeCode>>,
 }
 
 /// The first Landlock that keeps a process's signals among its own.
@@ -435,11 +450,29 @@ impl NativeVmmLaunchPlan {
                 "Native guesthouse-vmm does not support Android guests; use the QEMU backend.",
             ));
         }
+        crate::native_limits::check_vcpus(plan.cores)?;
         let guest_reach = GuestReach::of(plan)?;
 
-        // Fail closed on any `.qcow2` disk or firmware image before allocating ports or planning helpers.
-        validate_raw_disks(plan)?;
-        let resolved_firmware = validate_and_resolve_firmware(plan)?;
+        let nbd = crate::qcow2::uses_helper(machine);
+        if nbd {
+            if let Some(why) = crate::qcow2::problem(machine) {
+                return Err(Failure(why));
+            }
+            // A QEMU overlay is never a native scratch file.
+            if plan.throwaway.is_some()
+                || plan.disk != machine.disk
+                || plan.extra_disks != machine.extra_disks
+                || plan.backing_files != machine.backing_files
+                || plan.disk_format != crate::disk_image::format::DiskFormat::Qcow2
+            {
+                return Err(Failure::new("The disks changed while the machine was starting."));
+            }
+        }
+        validate_raw_disks(plan, nbd)?;
+        let NativeFirmware { code, vars, smm, made: made_code } = validate_and_resolve_firmware(plan)?;
+        if matches!(plan.boot, Boot::UbuntuInstall(_) | Boot::Ubuntu(_)) && binaries.bus_helper.is_none() {
+            return Err(Failure::new(crate::native_limits::UBUNTU_NETWORK));
+        }
 
         let run_dir = &plan.run_folder;
         let is_windows = machine.kind == Kind::Windows;
@@ -464,34 +497,28 @@ impl NativeVmmLaunchPlan {
         };
 
         let is_bridged = guest_reach == GuestReach::Bridge;
-        let card = Card::of(machine, binaries.bus_helper.is_some());
+        let card = Card::of(machine, binaries.bus_helper.is_some())?;
         let forwards = allocate_native_forwards(plan, is_windows)?;
-        // The VMM's own NAT lets a guest go anywhere, so without the helper it would break the
-        // machine's network settings and not only its isolation. A guest that's to reach nothing
-        // and isn't reached either can do without a card.
-        let net_enabled = binaries.bus_helper.is_some() || guest_reach == GuestReach::Anywhere;
-        if !net_enabled && !(guest_reach == GuestReach::HostOnly && forwards.is_empty()) {
-            return Err(Failure(format!(
-                "guesthouse-bus-helper was not found beside guesthouse-vmm; {} can't be kept without it.",
-                guest_reach.setting()
-            )));
-        }
         let audio_enabled = machine.sound;
         // The folder is served over WebDAV. Guesthouse-FS is an extra, whose supervisor needs
         // Landlock signal scoping for the processes it starts. Never move it into the VMM.
         let fs_share = plan.share.as_deref().filter(|_| host.landlock_abi >= SIGNAL_SCOPE_ABI);
         let fs_enabled = fs_share.is_some();
-        // Windows enables xHCI + USB passthrough by default; Linux/Plain can opt in when helper exists.
-        let usb_enabled = is_windows && binaries.bus_helper.is_some();
+        // Enable xHCI USB passthrough for Windows, Plain, and OwnLinux guests whenever the helper exists.
+        let usb_enabled = binaries.bus_helper.is_some()
+            && (is_windows || matches!(plan.boot, Boot::Plain { .. } | Boot::OwnLinux { .. }));
 
-        let needs_mandatory_helper = net_enabled || audio_enabled || fs_enabled;
-        if needs_mandatory_helper && binaries.bus_helper.is_none() && !machine.start_without_jail {
-            return Err(Failure::new(
-                "guesthouse-bus-helper was not found beside guesthouse-vmm; refusing to start without helper isolation unless Start without a jail is enabled.",
-            ));
-        }
+        let through = plan.network.only_through.as_ref();
+        let wants = Wants {
+            mode: plan.network.mode,
+            only_through: through.map_or("", |through| through.interface.as_str()),
+            is_reached: !forwards.is_empty(),
+            more: audio_enabled || fs_enabled,
+            unjailed: machine.start_without_jail,
+        };
+        let net_enabled = binaries.bus_helper.is_some() || wants.without_helper()? == WithoutHelper::OwnNat;
 
-        let share_problem = share::problem(plan, &guest_reach, binaries.bus_helper.is_some());
+        let share_problem = share::problem(plan, binaries.bus_helper.is_some());
         // Windows' agent says itself that the folder didn't come, and an install needs none.
         if let Some(problem) = share_problem.as_ref().filter(|_| !is_windows && !machine.installing) {
             return Err(Failure::new(problem));
@@ -611,42 +638,28 @@ impl NativeVmmLaunchPlan {
         push("--acpi", bool01(is_windows));
         push("--smbios", "1".to_owned());
         push("--run-dir", run_dir.display().to_string());
+        if cfg!(target_arch = "x86_64")
+            && is_windows
+            && std::env::var("GUESTHOUSE_VMM_HVSOCK").as_deref() == Ok("1")
+        {
+            push("--hvsock", "1".to_owned());
+        }
         push("--cpus", plan.cores.to_string());
         push("--memory-mb", memory_mb(plan, machine).to_string());
 
-        // Firmware or direct Linux kernel boot + SMM policy.
-        match &plan.boot {
-            Boot::UbuntuInstall(install) => {
-                push("--kernel", install.kernel.display().to_string());
-                push("--initrd", install.initrd.display().to_string());
-                push("--append", UBUNTU_INSTALL_CMDLINE.to_owned());
-                push("--smm", "off".to_owned());
-            }
-            _ => {
-                if let Some((code, vars)) = resolved_firmware {
-                    push("--code", code.display().to_string());
-                    if let Some(vars_path) = vars {
-                        push("--vars", vars_path.display().to_string());
-                    }
-                }
-                // Out-of-process Linux GPU workers (`nvfwd-worker` / `virgl-worker`) map the
-                // shared guest RAM `memfd` directly for zero-copy DMA and do not execute inside
-                // the VMM's dynamic SMRAM exclusion barrier, so force `--smm off`. Windows + TPM
-                // (including GPU-PV, where VMBus reads guest RAM in-process through
-                // `GuestMemory::checked_offset` + `begin_dma()`) stays strictly `--smm on`.
-                let has_linux_gpu_worker = nvfwd_sock.is_some() || virgl_sock.is_some();
-                let smm = if is_windows && plan.tpm.is_some() {
-                    "on"
-                } else if has_linux_gpu_worker {
-                    "off"
-                } else {
-                    "auto"
-                };
-                push("--smm", smm.to_owned());
-            }
+        push("--code", code.display().to_string());
+        if let Some(vars_path) = vars {
+            push("--vars", vars_path.display().to_string());
+        }
+        push("--smm", smm.to_owned());
+        // Starting the kernel without OVMF would have Ubuntu install a BIOS bootloader.
+        if let Boot::UbuntuInstall(install) = &plan.boot {
+            push("--uefi-kernel", install.kernel.display().to_string());
+            push("--initrd", install.initrd.display().to_string());
+            push("--append", crate::vm_args::UbuntuInstall::COMMAND_LINE.to_owned());
         }
 
-        let disks = disk_arguments(plan, is_throwaway, &extra_disk_specs);
+        let disks = disk_arguments(plan, is_throwaway, nbd, &extra_disk_specs);
         for (flag, value) in disks.into_iter().chain(serial_ports::arguments(plan)) {
             push(flag, value);
         }
@@ -660,7 +673,9 @@ impl NativeVmmLaunchPlan {
             Boot::Install { iso, answer } => {
                 if !iso.is_empty() {
                     push("--cdrom", iso.clone());
-                    push("--boot-order", "cd,hd".to_owned());
+                    // The disk starts empty, so firmware falls through to the CD once. Setup
+                    // reboots in the same VMM, with the same boot order and a bootable disk.
+                    push("--boot-order", "hd,cd".to_owned());
                 }
                 push("--answer-disc", answer.display().to_string());
             }
@@ -842,6 +857,7 @@ impl NativeVmmLaunchPlan {
             require_sandbox,
             jail_off,
             jail_note,
+            made_code,
         };
         if jailed {
             if host.direct_namespaces {

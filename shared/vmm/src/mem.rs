@@ -27,9 +27,15 @@ mod access;
 mod give_back;
 
 pub(crate) use access::{volatile_copy_from_guest, volatile_copy_to_guest, volatile_zero_guest};
+#[cfg(target_os = "linux")]
+pub(crate) use gather::{Gatherer, Parking, Prepared};
 #[cfg(windows)]
 pub(crate) use give_back::{GuestSide, Kept};
 
+#[cfg(target_os = "linux")]
+mod gather;
+#[cfg(target_os = "linux")]
+mod own;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod resident;
 
@@ -77,7 +83,8 @@ pub struct GuestRamSpan {
 /// The backing [`OwnedObject`] is retained for sharing with peer host processes (such as `pvg-host` or
 /// `guesthouse-daemon`), which is done with `SCM_RIGHTS` on Unix.
 pub struct GuestMemory {
-    backing: OwnedObject,
+    /// `None` for RAM that is this process's own, see `own`.
+    backing: Option<OwnedObject>,
     ptr: NonNull<u8>,
     size: usize,
     base_ipa: u64,
@@ -107,6 +114,10 @@ pub struct GuestMemory {
     pub(crate) looks: Looks,
     #[cfg(windows)]
     give_back: give_back::GiveBack,
+    #[cfg(target_os = "linux")]
+    gathered: gather::Ranges,
+    #[cfg(target_os = "linux")]
+    broken: own::Broken,
 }
 
 // SAFETY: `GuestMemory` owns a valid `mmap(MAP_SHARED)` host mapping. Concurrent guest/host
@@ -291,6 +302,18 @@ impl GuestMemory {
     ) -> io::Result<Self> {
         // SAFETY: `backing` has at least `size` bytes, and `size` is a number of whole pages.
         let ptr = unsafe { crate::os::map_guest_ram(backing.as_raw_object(), size) }?;
+        Self::from_mapping(Some(backing), ptr, base_ipa, size, low_size, high_base)
+    }
+
+    /// `ptr` must be a new mapping of `size` bytes, which this takes over.
+    fn from_mapping(
+        backing: Option<OwnedObject>,
+        ptr: NonNull<u8>,
+        base_ipa: u64,
+        size: usize,
+        low_size: usize,
+        high_base: u64,
+    ) -> io::Result<Self> {
         if !(ptr.as_ptr() as usize).is_multiple_of(host_page_size()) {
             // SAFETY: the mapping made above, which nothing uses yet.
             unsafe { crate::os::unmap_guest_ram(ptr, size) };
@@ -322,6 +345,10 @@ impl GuestMemory {
             looks: Looks::default(),
             #[cfg(windows)]
             give_back: give_back::GiveBack::default(),
+            #[cfg(target_os = "linux")]
+            gathered: gather::Ranges::default(),
+            #[cfg(target_os = "linux")]
+            broken: own::Broken::default(),
         })
     }
 
@@ -387,21 +414,25 @@ impl GuestMemory {
         self.ptr.as_ptr()
     }
 
+    fn shared_object(&self) -> &OwnedObject {
+        self.backing.as_ref().expect("only RAM in a shared memory object is handed to anybody")
+    }
+
     /// Borrowed backing SHM file descriptor for `SCM_RIGHTS` sharing.
     #[cfg(unix)]
     pub fn fd(&self) -> BorrowedFd<'_> {
-        std::os::fd::AsFd::as_fd(&self.backing)
+        std::os::fd::AsFd::as_fd(self.shared_object())
     }
 
     /// Raw backing SHM file descriptor for `SCM_RIGHTS` sharing.
     #[cfg(unix)]
     pub fn as_raw_fd(&self) -> RawFd {
-        std::os::fd::AsRawFd::as_raw_fd(&self.backing)
+        std::os::fd::AsRawFd::as_raw_fd(self.shared_object())
     }
 
     /// The shared memory object behind guest RAM.
     pub fn as_raw_object(&self) -> RawObject {
-        self.backing.as_raw_object()
+        self.shared_object().as_raw_object()
     }
 
     /// Map this RAM region into the active Hypervisor.framework VM at [`Self::base_ipa`].
@@ -498,6 +529,9 @@ impl GuestMemory {
     /// Fails closed if any SMRAM DMA exclusions are already active, preventing workers from
     /// mapping guest memory that contains closed ASEG/TSEG regions.
     pub fn mark_shared_with_external_worker(&self) -> Result<(), VmmError> {
+        if self.backing.is_none() {
+            return Err(VmmError::unsupported("this guest RAM was made for no other process to have"));
+        }
         let _gate = self.smm_worker_gate.lock().unwrap();
         if self.has_smm_dma_exclusions() {
             return Err(VmmError::unsupported(

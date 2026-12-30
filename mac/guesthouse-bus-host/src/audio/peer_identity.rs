@@ -485,7 +485,9 @@ mod tests {
         let mic_sock = dir.join("mic.sock");
 
         // Bind mic.sock BEFORE entering plans::audio_helper Seatbelt (matching bus_helper).
+        let poller = crate::os_poll::Poller::new().expect("create poller");
         let mut mic = MicIngest::bind(mic_sock.clone()).expect("bind mic.sock");
+        mic.register(&poller).expect("register mic listener");
         let real_mic = std::fs::canonicalize(&dir).expect("canon dir").join("mic.sock");
 
         let plan = guesthouse_jail::macos::plans::audio_helper(&[real_mic.as_path()])
@@ -513,7 +515,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let accepted = loop {
-            if let Some(fd) = mic.on_listener_readable() {
+            if let Some(fd) = mic.on_listener_readable(&poller) {
                 break fd;
             }
             assert!(std::time::Instant::now() < deadline, "timed out waiting for parent mic.sock peer");

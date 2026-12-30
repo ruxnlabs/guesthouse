@@ -3,7 +3,9 @@
 //! messages, page lists and packet descriptors independently of the bridge.
 
 mod connection;
+mod dynamic_offers;
 mod guest_buffers;
+mod netvsp;
 mod sockets;
 
 use super::proto::{le16, le32, le64};

@@ -21,7 +21,7 @@ pub fn session_now() -> u32 {
 }
 
 /// Takes its time, as on a slow guest.
-pub fn start(_session: u32) -> Result<(HANDLE, File), String> {
+pub fn start(_session: u32) -> Result<(HANDLE, File, Option<File>), String> {
     std::thread::sleep(Duration::from_millis(200));
     let mut fails = FAILS.lock().unwrap();
     if *fails > 0 {
@@ -41,7 +41,7 @@ pub fn start(_session: u32) -> Result<(HANDLE, File), String> {
     });
     let process = std::os::windows::io::AsHandle::as_handle(&child).try_clone_to_owned().unwrap();
     STARTED.lock().unwrap().push((given, child));
-    Ok((process.into_raw_handle().cast(), File::from(OwnedHandle::from(writes))))
+    Ok((process.into_raw_handle().cast(), File::from(OwnedHandle::from(writes)), None))
 }
 
 /// A viewer that has sent it all before anybody reads.
@@ -71,7 +71,7 @@ fn relayed(packets: &[Packet], fails: u32, stays: bool) -> (Early, Vec<Vec<u8>>,
     let sent: Vec<u8> = packets.iter().flat_map(Packet::encode).collect();
     let said = Mutex::new(Vec::new());
     let mut viewer = Early { sent: std::io::Cursor::new(sent), stays, found: None };
-    relay(&mut viewer, &|line| said.lock().unwrap().push(line.to_owned()));
+    relay(&mut viewer, std::io::sink(), &|line| said.lock().unwrap().push(line.to_owned()));
     let started = std::mem::take(&mut *STARTED.lock().unwrap());
     let given = started.into_iter().map(|(given, mut child)| {
         child.wait().unwrap();

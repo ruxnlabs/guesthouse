@@ -5,6 +5,7 @@
 use super::X11Screen;
 use super::clipboard::X11Atoms;
 use crate::bar_state::MenuAction;
+use crate::session::WindowTask;
 use crate::session::capture_state::Step;
 use crate::wayland::input::HostShortcut;
 use guesthouse_app_core::screen::app_request::AppRequest;
@@ -194,7 +195,7 @@ impl X11Screen {
             {
                 self.session.bar.confirm_force_off = false;
                 if confirmed {
-                    self.session.launch_task("force-off");
+                    self.session.launch_task(WindowTask::ForceOff);
                 }
                 self.overlay_dirty = true;
             }
@@ -273,7 +274,7 @@ impl X11Screen {
                 self.session.ask_app(&AppRequest::Settings(self.session.machine.id.clone()), None)
             }
             MenuAction::Report => self.session.ask_app(&AppRequest::Report, None),
-            MenuAction::ShutDown => self.session.launch_task("stop"),
+            MenuAction::ShutDown => self.session.launch_task(WindowTask::ShutDown),
             MenuAction::ForceOff => self.session.bar.confirm_force_off = true,
         }
         self.overlay_dirty = true;

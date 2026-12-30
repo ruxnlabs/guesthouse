@@ -303,13 +303,6 @@ function Get-ServiceProgram($Service) {
     ''
 }
 
-function Remove-Trial {
-    if (-not (Get-ServiceFacts $trialName)) { return }
-    Stop-Service -Name $trialName -Force -NoWait -ErrorAction SilentlyContinue
-    [void](Wait-Until 10 { (Get-ServiceFacts $trialName).State -ne 'Stop Pending' })
-    [void](Invoke-Native 'sc.exe' @('delete', $trialName))
-}
-
 # Makes the agent's service. With the older task there it starts only by hand until the hand-over: a
 # start of Windows in between must not bring two agents.
 function New-AgentService([string]$Program, [bool]$ByHand) {
@@ -624,7 +617,6 @@ function Update-Guest {
     $running = Get-Task $handoverTask
     if ($running | Where-Object { 'Running', 'Queued' -contains "$($_.State)" }) { return 'handover running' }
     foreach ($task in $running) { Unregister-ScheduledTask -InputObject $task -Confirm:$false }
-    Remove-Trial
 
     # Both copies before anything else changes, so that one that can't be written leaves all as it was.
     if (-not $files -or -not $files.ContainsKey($mainProgram)) { throw "no $mainProgram to run the service with" }
@@ -634,8 +626,10 @@ function Update-Guest {
     $sessionCopy = Install-Copy 'session' $bytes
 
     $service = Get-ServiceFacts $serviceName
+    # A leftover trial service may still serve the host, so only handover.ps1 takes it away, under the lock.
+    $trial = Get-ServiceFacts $trialName
     if (-not $service) { New-AgentService $agentCopy ([bool]$older) }
-    $settled = -not $older -and (-not $service -or (Get-ServiceProgram $service) -eq $agentCopy)
+    $settled = -not $older -and -not $trial -and (-not $service -or (Get-ServiceProgram $service) -eq $agentCopy)
 
     if ($settled) {
         # The setup run by hand may find one that was left to start by hand, or not at all.

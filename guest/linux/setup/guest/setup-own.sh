@@ -74,9 +74,12 @@ copy_scripts() {
     local desktop
     desktop=
     [ ! -e "$own_install" ] || desktop=$(value_of "$own_install" desktop)
+    rm -rf "$installed.new"
+    mkdir -p "$installed.new" "$(dirname "$own_install")" "$log_folder" "$(dirname "$own_done_marker")"
+    cp -R "$here/." "$installed.new/"
+    sync -f "$installed.new" # or a power cut soon after leaves only empty scripts, and none to put that right
     rm -rf "$installed"
-    mkdir -p "$installed" "$(dirname "$own_install")" "$log_folder" "$(dirname "$own_done_marker")"
-    cp -R "$here/." "$installed/"
+    mv "$installed.new" "$installed"
     printf 'family=%s\nlibraries=%s\n' "$family" "$(libraries_folder "$family")" > "$own_install"
     # Someone who put their desktop back on the plain screen keeps it there.
     [ -z "$desktop" ] || echo "desktop=$desktop" >> "$own_install"
@@ -124,7 +127,8 @@ install_settings() {
     install -D -m 644 "$here/files/70-nvfwd-own.rules" "$root/etc/udev/rules.d/70-nvfwd.rules"
     install_power_button
     install_clipboard
-    install -D -m 644 "$here/units/nvfwd-gpu.service" "$units/nvfwd-gpu.service"
+    # Left alone if it's the same: it starts the refresh that puts everything else right after a power cut.
+    install -C -D -m 644 "$here/units/nvfwd-gpu.service" "$units/nvfwd-gpu.service"
     install -D -m 644 "$here/units/nvfwd-desktop-watch.service" "$units/nvfwd-desktop-watch.service"
     mkdir -p "$root/usr/local/sbin"
     ln -sf /usr/lib/nvfwd/check.sh "$root/usr/local/sbin/nvfwd-check"
@@ -188,6 +192,11 @@ build_now() {
     echo "$image_id $kernel" > "$target/built-for"
 }
 
+# For guesthouse-vm exec and cp on the host. The GPU has no use for it, so it's no reason to stop.
+install_exec_agent() {
+    "$installed/exec-agent.sh" || echo "guesthouse-vm exec and cp won't reach this guest: their service couldn't be set up."
+}
+
 # A later driver image's scripts and settings, in a guest that's set up already: refresh.sh runs this at
 # boot. The packages and the build stay as they are; the boot builds for the new image anyway.
 if [ "${1:-}" = --refresh ]; then
@@ -195,6 +204,7 @@ if [ "${1:-}" = --refresh ]; then
     family=$own_family
     kernel=$(uname -r)
     copy_scripts
+    echo unfinished > "$guest_files_marker" # refresh.sh writes the id, once everything is on the disk
     # An AMD guest has no NVIDIA driver and keeps its own units, so it takes this image's AMD scripts,
     # units and Mesa hook and the power button's settings, not the forwarded GPU's, and needs no driver
     # image to do it.
@@ -210,6 +220,7 @@ if [ "${1:-}" = --refresh ]; then
         systemctl daemon-reload
         systemctl enable nvfwd-gpu.service nvfwd-desktop-watch.service
     fi
+    install_exec_agent
     exit 0
 fi
 
@@ -230,6 +241,7 @@ build_now
 label_for_selinux
 systemctl daemon-reload
 systemctl enable nvfwd-gpu.service nvfwd-desktop-watch.service
+install_exec_agent
 touch "$own_done_marker"
 echo
 echo "Done. Reboot, and the GPU comes up during the boot. Then, as root, nvfwd-check says what works."

@@ -144,6 +144,8 @@ fn where_the_guest_stands_is_said_in_qemus_words_whatever_runs_it() {
     assert_eq!(state(1).as_deref(), Some("running"));
     slots.vm(1).stop().unwrap();
     assert!(is_paused(&state(1).unwrap()));
+    let in_folder = |slot| run_state_in(&slots.context.run_folder(Some(slots::number(slot))));
+    assert_eq!(in_folder(1), state(1));
     slots.vm(1).cont().unwrap();
     native.ending.store(true, Ordering::SeqCst);
     // A guest that has shut down was not left paused, and nothing resumes it.

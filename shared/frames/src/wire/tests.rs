@@ -8,6 +8,7 @@ fn every_kind() -> Vec<Packet> {
     vec![
         Packet::Message(Message::Ring(Ring { generation: 3, slots: 2, size: 8_294_400 })),
         Packet::Handles(Handles { generation: 3, handles: vec![0x5f8, 0x604] }),
+        Packet::GpuHandles(Handles { generation: 4, handles: vec![0x710, 0x714, 0x718] }),
         Packet::Message(Message::Frame(Frame { generation: 3, slot: 1, sequence: 42, descriptor })),
         Packet::Message(Message::Release(Release { generation: 3, slot: 0 })),
         Packet::NoPicture,

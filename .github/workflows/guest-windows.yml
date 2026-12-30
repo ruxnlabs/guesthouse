@@ -16,6 +16,8 @@ on:
       - "windows/app/**"
       - "windows/host/**"
       - "shared/remote-view/**"
+      # What the host and the guest say to each other to run a command.
+      - "shared/guest-exec/**"
   push:
     branches: [main]
 

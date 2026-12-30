@@ -6,7 +6,8 @@
 use crate::context::Context;
 use crate::report::trim::trim;
 use crate::run_files::{
-    GUEST_LOGCAT, GUEST_SERIAL, HOST_LOGS, INSTALL_SERIAL, files_since, local_time, noted_run, open_run_file,
+    GUEST_LOGCAT, GUEST_SERIAL, HOST_LOGS, INSTALL_SERIAL, files_since, local_time, noted_run,
+    open_run_file_in,
 };
 use crate::vm_host::MACHINE_NOTE;
 use std::fs;
@@ -50,10 +51,14 @@ pub fn keep_run(context: &Context, run_folder: &Path) -> io::Result<()> {
     let new = PathBuf::from(new);
     let _ = fs::remove_dir_all(&new);
     fs::create_dir_all(&new)?;
-    for (name, path) in files {
-        let bytes = read_ends(open_run_file(&path)?, MOST_READ_BYTES)?;
+    for (name, _path) in files {
+        let bytes = read_ends(open_run_file_in(run_folder, &name)?, MOST_READ_BYTES)?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        fs::write(new.join(name), trim(&text, MOST_KEPT_BYTES))?;
+        let dst = new.join(&name);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dst, trim(&text, MOST_KEPT_BYTES))?;
     }
     fs::write(new.join(STARTED_FILE), local_time(since))?;
     let _ = fs::remove_dir_all(&folder);

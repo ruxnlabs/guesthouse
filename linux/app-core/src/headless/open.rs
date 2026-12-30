@@ -16,6 +16,7 @@
 //! opening has come, and when it stops it says why in a way that a button can be chosen by.
 
 use super::app::{launch_of, start_in};
+use super::json_out::Output;
 use super::pick::find;
 use super::windows::running_slot;
 use crate::app_windows::modes::{screen_open, screen_open_text};
@@ -165,7 +166,7 @@ pub fn turn_on(context: &Context, machine: &str, out: &mut dyn Write) -> Result<
     let machine = find(context, machine)?;
     set_on(context, &machine, true)?;
     if status(context, &machine).state == State::Running {
-        super::stop(context, &machine, "stop", out)?;
+        super::stop(context, &machine, "stop", &mut Output::text(out))?;
     }
     Ok(())
 }
@@ -198,13 +199,13 @@ fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result
         match status(context, machine).state {
             State::Running => return Ok(brought_up),
             State::Paused => {
-                super::pause::go_on(context, machine, out)?;
+                super::pause::go_on(context, machine, &mut Output::text(out), true)?;
                 brought_up = true;
             }
             State::Off => {
                 // A start that fails because another one is under way is not a failure: that other
                 // one is waited for. Anything else is.
-                if let Err(failure) = super::start(context, machine, true, out) {
+                if let Err(failure) = super::start(context, machine, true, &mut Output::text(out)) {
                     if status(context, machine).state == State::Off {
                         return Err(failure);
                     }

@@ -25,14 +25,19 @@ pub fn start_helper(session: u32, folder: &Path) -> std::result::Result<u32, Str
 }
 
 /// A user's own variables. Without them the helper would have SYSTEM's.
-struct Environment(*mut std::ffi::c_void);
+pub struct Environment(*mut std::ffi::c_void);
 
 impl Environment {
-    fn of(user: &Token) -> Result<Self> {
+    pub fn of(user: &Token) -> Result<Self> {
         let mut block = std::ptr::null_mut();
         // SAFETY: the token is open, and the block is written by the call and freed on drop.
         let made = unsafe { CreateEnvironmentBlock(&mut block, user.raw(), 0) };
         if made == 0 { Err(Error::last_os_error()) } else { Ok(Self(block)) }
+    }
+
+    /// As a new process takes it, good as long as `self`.
+    pub fn raw(&self) -> *const std::ffi::c_void {
+        self.0
     }
 }
 
@@ -62,7 +67,7 @@ fn start_as(user: &Token, command: &HelperCommand, folder: &str) -> Result<u32> 
             std::ptr::null(),
             0,
             CREATE_UNICODE_ENVIRONMENT,
-            environment.0,
+            environment.raw(),
             folder.as_ptr(),
             &startup,
             &mut made,

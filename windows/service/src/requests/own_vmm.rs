@@ -10,7 +10,7 @@ pub(super) fn not_ready(native: NativeVmm) -> String {
 }
 
 /// What a start would give the machine on `disk` of what the VMM may have nothing for. A new one has no disk yet.
-fn as_started(settings: &Settings, disk: PathBuf) -> BootSettings {
+pub(super) fn as_started(settings: &Settings, disk: PathBuf) -> BootSettings {
     let shares = settings.shares.iter().enumerate().map(|(slot, share)| host_settings::Share {
         folder: share.folder.clone(),
         read_only: share.read_only,

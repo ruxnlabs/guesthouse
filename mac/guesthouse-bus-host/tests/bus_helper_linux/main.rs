@@ -9,6 +9,9 @@
 
 mod files;
 mod net;
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+#[cfg(target_arch = "x86_64")]
 mod swtpm;
 
 use guesthouse_bus_host::audio::AudioService;
@@ -26,7 +29,9 @@ use guesthouse_bus_proto::{
     GhFsRepDesc, GhFsReqDesc, GhNetDesc, GhNetHeader, GhNetRingCtrl, GhRingHdr, fs_slot_offset,
 };
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
+#[cfg(target_arch = "x86_64")]
+use std::io::Write as _;
+use std::io::{ErrorKind, Read as _};
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, RawFd};
@@ -41,22 +46,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Linux `fchmodat2` (same number on every architecture; `libc` lacks it on some targets).
+#[cfg(target_arch = "x86_64")]
 const SYS_FCHMODAT2: libc::c_long = 452;
 
 /// `chmod`, or `fchmodat` where the kernel has no `chmod` (`aarch64`).
 ///
 /// # Safety
 /// Every path must be a valid NUL-terminated string.
+#[cfg(target_arch = "x86_64")]
 unsafe fn sys_chmod(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_long {
     // SAFETY: the caller passes valid NUL-terminated paths.
-    #[cfg(target_arch = "x86_64")]
-    return unsafe { libc::syscall(libc::SYS_chmod, path, mode) };
-    // SAFETY: the caller passes valid NUL-terminated paths.
-    #[cfg(not(target_arch = "x86_64"))]
-    return unsafe { libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, path, mode) };
+    unsafe { libc::syscall(libc::SYS_chmod, path, mode) }
 }
 
 const HELPER_BIN: &str = env!("CARGO_BIN_EXE_guesthouse-bus-helper");
+#[cfg(target_arch = "x86_64")]
 const SWTPM_PROBE_ENV: &str = "GH_LINUX_SWTPM_JAIL_PROBE";
 
 struct TempDir(PathBuf);
@@ -180,7 +184,7 @@ fn proc_status_field(pid: libc::pid_t, key: &str) -> Option<String> {
 }
 
 fn wait_for_jail_status(child: &mut ChildGuard, expect_seccomp: bool, timeout: Duration) {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return;
     }
     let pid = child.pid();
@@ -206,13 +210,22 @@ fn wait_for_jail_status(child: &mut ChildGuard, expect_seccomp: bool, timeout: D
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+fn require_strict_jail() -> bool {
+    if kernel_supports_strict_jail() {
+        true
+    } else {
+        skipped::skipped("kernel lacks Landlock ABI >= 4 or seccomp");
+        false
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn kernel_supports_strict_jail() -> bool {
     let support = guesthouse_jail::Support::probe();
     support.landlock_abi >= 4 && support.seccomp
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn kernel_supports_strict_jail() -> bool {
     false
 }
@@ -285,7 +298,7 @@ fn version_help_and_usb_helper_cli() {
 
 #[test]
 fn usb_helper_enters_jail_handles_client_protocol_and_sigterm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("usb_jail");
@@ -306,10 +319,11 @@ fn usb_helper_enters_jail_handles_client_protocol_and_sigterm() {
     wait_for_jail_status(&mut helper, true, Duration::from_secs(2));
 
     let client = UsbHelperClient::connect(&sock).expect("connect UsbHelperClient to jailed usb-helper");
-    let open_err = client
-        .open("/dev/bus/usb/001/001", 0xffff, 0xffff)
-        .expect_err("open on unavailable/non-matching USB device must return a protocol Err");
-    assert!(!open_err.is_empty(), "expected non-empty protocol error message");
+    let open_err = client.open("1:4", 0xffff, 0xffff).expect_err("the address alone must not open a device");
+    assert!(open_err.contains("hand over"), "{open_err}");
+    let other = fs::File::open("/dev/null").unwrap();
+    let open_err = client.open_fd("1:4", 1, 2, other.into()).unwrap_err();
+    assert!(open_err.contains("not the selected USB device"), "{open_err}");
     assert!(
         !open_err.contains("usb-helper write failed")
             && !open_err.contains("usb-helper read failed")
@@ -337,7 +351,7 @@ fn usb_helper_enters_jail_handles_client_protocol_and_sigterm() {
 /// Started detached, it has no parent to take it down, so it ends when its VMM leaves.
 #[test]
 fn usb_helper_ends_with_its_vmm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("usb_end");
@@ -361,7 +375,7 @@ fn usb_helper_ends_with_its_vmm() {
 
 #[test]
 fn audio_helper_enters_jail_handles_handshake_mixer_and_sigterm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("audio_jail");
@@ -421,7 +435,7 @@ fn audio_helper_enters_jail_handles_handshake_mixer_and_sigterm() {
 
 #[test]
 fn release_builds_ignore_guesthouse_jail_off_env() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("audio_env_off");
@@ -449,12 +463,12 @@ fn release_builds_ignore_guesthouse_jail_off_env() {
     assert!(status.success(), "audio-helper did not exit cleanly on SIGTERM: {status}");
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
 
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("sound");
@@ -467,32 +481,15 @@ fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
             .arg(&path)
             .env_clear()
             .env("GUESTHOUSE_READY_ON_STDIN", "1")
-            .stdin(Stdio::from(OwnedFd::from(notify)))
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(notify)))
             .spawn()
             .unwrap(),
     );
     ready.read_exact(&mut [0]).unwrap();
     assert_eq!(proc_status_field(helper.pid(), "Seccomp:").as_deref(), Some("2"));
     assert_eq!(proc_status_field(helper.pid(), "NoNewPrivs:").as_deref(), Some("1"));
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: creates a local SEQPACKET socket and connects to the test's own socket path.
-    let vmm = unsafe {
-        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
-        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
-        let owned = OwnedFd::from_raw_fd(fd);
-        let mut addr: libc::sockaddr_un = std::mem::zeroed();
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        assert!(bytes.len() < addr.sun_path.len());
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast(), bytes.len());
-        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-        assert_eq!(
-            libc::connect(owned.as_raw_fd(), (&raw const addr).cast(), len),
-            0,
-            "connect: {}",
-            std::io::Error::last_os_error()
-        );
-        owned
-    };
+    let vmm = socket(AddressFamily::UNIX, SocketType::SEQPACKET, None).unwrap();
+    connect(&vmm, &SocketAddrUnix::new(&path).unwrap()).unwrap();
     drop(vmm);
     assert!(helper.wait_exit(Duration::from_secs(3)).success());
 }
@@ -501,11 +498,16 @@ fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
 fn require_sandbox_zero_without_jail_off_keeps_helpers_jailed() {
     use std::os::fd::OwnedFd;
 
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("keep-jailed");
-    for (subcommand, sock_name) in [("sound-helper", "sound.sock"), ("usb-helper", "usb.sock")] {
+    let helpers: &[(&str, &str)] = if cfg!(target_arch = "x86_64") {
+        &[("sound-helper", "sound.sock"), ("usb-helper", "usb.sock")]
+    } else {
+        &[("audio-helper", "audio.sock"), ("usb-helper", "usb.sock")]
+    };
+    for &(subcommand, sock_name) in helpers {
         let sock = dir.path().join(sock_name);
         let (mut ready, notify) = UnixStream::pair().unwrap();
         ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

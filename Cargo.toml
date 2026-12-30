@@ -21,6 +21,7 @@ members = [
     "mac/pvg-host",
     "mac/screen",
     "mac/vdec",
+    "guest/linux/exec-agent",
     "guest/linux/kosm-panel",
     "guest/linux/presenter",
     "guest/nvapi-shim",
@@ -38,6 +39,9 @@ members = [
 # `-p guesthouse-kosm-panel`.
 default-members = [
     "shared/account",
+    "shared/agent-broker",
+    "shared/agent-link",
+    "shared/agent-proto",
     "shared/answers",
     "linux/app-core",
     "linux/backend",
@@ -58,6 +62,7 @@ default-members = [
     "linux/frame-socket",
     "shared/frames",
     "shared/gpu-worker-proto",
+    "shared/guest-exec",
     "shared/guest-names",
     "guest/scripts",
     "windows/firmware",
@@ -74,7 +79,9 @@ default-members = [
     "shared/mcp",
     "shared/nbd-server",
     "linux/messages",
+    "linux/nvfwd-worker",
     "shared/plugins",
+    "guest/linux/exec-agent",
     "guest/linux/presenter",
     "guest/p9",
     "shared/recipes",
@@ -147,7 +154,10 @@ guesthouse-host-windows = { path = "windows/host" }
 guesthouse-remote-view-core = { path = "shared/remote-view" }
 guesthouse-report-core = { path = "shared/report" }
 guesthouse-basics = { path = "shared/basics" }
+guesthouse-agent-link-core = { path = "shared/agent-link" }
 guesthouse-account-core = { path = "shared/account" }
+guesthouse-agent-broker = { path = "shared/agent-broker" }
+guesthouse-agent-proto = { path = "shared/agent-proto" }
 guesthouse-clipboard-core = { path = "shared/clipboard" }
 guesthouse-answers-core = { path = "shared/answers" }
 guesthouse-carry-core = { path = "shared/carry" }
@@ -157,6 +167,8 @@ guesthouse-install-steps-core = { path = "shared/install-steps" }
 guesthouse-serial-words-core = { path = "shared/serial-words" }
 guesthouse-share-core = { path = "shared/share" }
 guesthouse-idle-core = { path = "shared/idle" }
+# Running a command in a guest and copying a file, as the host, the broker and the guest agree on it.
+guesthouse-guest-exec = { path = "shared/guest-exec" }
 guesthouse-guest-names-core = { path = "shared/guest-names" }
 guesthouse-recipes-core = { path = "shared/recipes" }
 guesthouse-plugins-core = { path = "shared/plugins" }

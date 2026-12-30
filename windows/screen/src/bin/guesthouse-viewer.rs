@@ -97,12 +97,13 @@ fn main() -> std::process::ExitCode {
             None
         }
     };
-    let connection = viewer::Connection { screen, helper, later, card };
+    let connection = viewer::Connection { screen, helper, to_helper: None, later, card };
     let ran = if let Some(pipe) = mcp_pipe {
         mcp_pipe::run(handoff.vm, connection, to_helper, &pipe, linux, &mut report)
     } else if snapshot_only {
         mcp_pipe::snapshot_once(handoff.vm, connection, &handoff.name, &folder, &mut report)
     } else {
+        let connection = viewer::Connection { to_helper, ..connection };
         viewer::run(handoff.vm, connection, &handoff.name, 0, 0, false, &mut report)
     };
     match ran {

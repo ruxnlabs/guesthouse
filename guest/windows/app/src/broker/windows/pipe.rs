@@ -17,8 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeClientSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 
@@ -46,6 +47,15 @@ pub struct Pipe {
 impl Pipe {
     /// Makes an instance of the pipe. The first is made only if nobody has the name.
     pub fn create(name: &str, rules: &str, is_first: bool) -> Result<Self> {
+        Self::create_of(name, rules, is_first, PIPE_UNLIMITED_INSTANCES)
+    }
+
+    /// Makes a pipe with this one instance, for one client, and only if nobody has the name.
+    pub fn create_only(name: &str, rules: &str) -> Result<Self> {
+        Self::create_of(name, rules, true, 1)
+    }
+
+    fn create_of(name: &str, rules: &str, is_first: bool, most: u32) -> Result<Self> {
         let path = wide(&format!(r"\\.\pipe\{name}"));
         let rules = Rules::new(rules)?;
         let attributes = rules.attributes();
@@ -56,7 +66,7 @@ impl Pipe {
                 path.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
+                most,
                 BUFFER_BYTES,
                 BUFFER_BYTES,
                 0,
@@ -102,6 +112,14 @@ impl Pipe {
         if known == 0 { Err(Error::last_os_error()) } else { Ok(session) }
     }
 
+    /// The process Windows has as the client.
+    pub fn client_process(&self) -> Result<u32> {
+        let mut process = 0;
+        // SAFETY: as in `client_session`.
+        let known = unsafe { GetNamedPipeClientProcessId(self.raw(), &mut process) };
+        if known == 0 { Err(Error::last_os_error()) } else { Ok(process) }
+    }
+
     /// Lets the client read all there is, for so long at most. A pipe that closes sooner throws away
     /// what wasn't read. Windows' own wait for this has no deadline, so it has a thread of its own,
     /// and a client that doesn't read is cut off, which ends that wait.
@@ -123,7 +141,8 @@ impl Pipe {
         });
     }
 
-    fn write(&self, piece: &[u8], until: Instant) -> Result<usize> {
+    /// Writes some of the piece, and says how much.
+    pub fn write(&self, piece: &[u8], until: Instant) -> Result<usize> {
         self.call(&self.writing, &self.closed, Some(until), |overlapped| {
             // SAFETY: the piece and the OVERLAPPED are good until `call` has seen this end.
             unsafe {

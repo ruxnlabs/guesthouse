@@ -16,7 +16,7 @@ use guesthouse_app_core::iso::Iso;
 use guesthouse_app_core::library::{MIN_PLAIN_DISK_GIB, MIN_WINDOWS_DISK_GIB};
 use guesthouse_app_core::machine::{Kind, MIN_CORES, MIN_RAM_GIB, Machine};
 use guesthouse_app_core::macos_setup::{MACOS_SIZES, MACOS_TITLE, MIN_MACOS_DISK_GIB, how_it_installs};
-use guesthouse_app_core::native_limits::new_ubuntu_problem;
+use guesthouse_app_core::native_limits::{new_machine_problem, new_ubuntu_problem};
 use guesthouse_app_core::recipe::{Entry, Fitted, Usual, fit, list_for, origin_text};
 use guesthouse_app_core::remote_access::ssh_problem;
 use guesthouse_app_core::settings::max_vram_gib_for;
@@ -49,8 +49,9 @@ pub struct Facts {
     pub default_card: usize,
     /// Whether this build has the native backend.
     pub native: bool,
-    /// Why Ubuntu can't be made for it here, if it can't.
+    /// Why Ubuntu can't be made for it here, if it can't, and why nothing else can.
     pub no_native_ubuntu: Option<String>,
+    pub no_native: Option<String>,
     pub ssh_problem: Option<&'static str>,
     pub no_slot: String,
     pub place: String,
@@ -66,6 +67,7 @@ pub fn facts(context: &Context) -> Facts {
         cards,
         native: find_native_vmm_binaries(&context.paths).is_some(),
         no_native_ubuntu: new_ubuntu_problem(context),
+        no_native: new_machine_problem(context),
         ssh_problem: ssh_problem(context),
         no_slot: no_slot_text(context),
         place: place_text(&context.paths.machines, false),

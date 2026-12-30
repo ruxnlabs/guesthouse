@@ -2,37 +2,63 @@
 //
 // Included by wm_kosm.c for guest slab allocation and GPU retirement.
 
+// Never waits: nothing retires while the Mac builds a pipeline for the first
+// commit in flight, and programs free much while they load.
 static void queue_retire(const struct retire_item *it)
 {
-	if (retire_count == MOST_RETIRE) {
-		if (next_commit_no)
-			wm_kosm_wait_queue(next_commit_no, 10000000000ULL);
-		wm_kosm_reap();
+	if (it->kind == RETIRE_ID && it->after_commit > ids_after)
+		ids_after = it->after_commit;
+	if (retire_count == retire_cap) {
+		unsigned cap = retire_cap ? 2 * retire_cap : 4096;
+		struct retire_item *more = realloc(retires, cap * sizeof(*more));
+
+		if (!more) {
+			pvg_log("FAILED: no memory to free later what the GPU still uses; it stays");
+			if (it->kind == RETIRE_ID)
+				ids_after = UINT64_MAX;	// and so does what it lies on
+			return;
+		}
+		retires = more;
+		retire_cap = cap;
 	}
-	if (retire_count < MOST_RETIRE) {
-		if (it->after_commit < retire_earliest)
-			retire_earliest = it->after_commit;
-		retires[retire_count++] = *it;
-	}
+	if (it->after_commit < retire_earliest)
+		retire_earliest = it->after_commit;
+	retires[retire_count++] = *it;
+}
+
+// What goes while commands are recorded waits for the next commit. When those
+// were thrown away, nobody uses it: it need not wait for a commit that may not
+// come for long.
+static uint64_t still_after(uint64_t after)
+{
+	return after == next_commit_no + 1 && !wm_kosm_has_uncommitted_work() ? next_commit_no : after;
+}
+
+static bool region_free_now(uint32_t region, uint32_t serial)
+{
+	struct ruxnwddm_escape_kosm_region_free rf;
+
+	memset(&rf, 0, sizeof(rf));
+	rf.region = region;
+	rf.serial = serial;
+	return pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
 }
 
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit)
 {
+	// An object over it may still be among what goes later. That one can wait
+	// for a later commit, if commands recorded meanwhile were thrown away.
+	if (after_commit < ids_after)
+		after_commit = ids_after;
 	struct retire_item it = { .kind = RETIRE_REGION, .after_commit = after_commit,
-				  .id = region, .serial = serial };
+				  .id = region, .serial = serial, .told = NOT_TOLD };
 
 	if (!region)
 		return;
-	if (wm_kosm_completed() >= after_commit) {
-		struct ruxnwddm_escape_kosm_region_free rf;
-
-		memset(&rf, 0, sizeof(rf));
-		rf.region = region;
-		rf.serial = serial;
-		pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
-		return;
-	}
-	queue_retire(&it);
+	if (wm_kosm_completed() >= after_commit && !retire_count && destroys_read(&it.told))
+		region_free_now(region, serial);
+	else
+		queue_retire(&it);
 }
 
 void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit)
@@ -41,11 +67,8 @@ void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit)
 
 	if (!id)
 		return;
-	if (wm_kosm_completed() >= after_commit && !uncommitted_work_cbs) {
-		uint32_t rec[2] = { KOSM_HDR(KOSM_OP_DESTROY, 2, 1), id };
-
-		wm_kosm_ring_write(rec, sizeof(rec));
-		wm_kosm_free_id(id);
+	if (wm_kosm_completed() >= after_commit && !wm_kosm_has_uncommitted_work() && wm_kosm_ring_spare()) {
+		wm_kosm_destroy_id_now(id);
 		return;
 	}
 	queue_retire(&it);
@@ -94,30 +117,15 @@ static unsigned count_slabs_kind(bool streams)
 	return n;
 }
 
-static void maybe_free_empty_slab(struct wm_kosm_slab *s, bool trim)
+// Whether nothing of the slab is in use. Its region goes in trim_slabs.
+static void note_empty_slab(struct wm_kosm_slab *s)
 {
-	struct ruxnwddm_escape_kosm_region_free rf;
-
-	if (!s || !s->used || s->free_count != 1 || s->free[0].offset != 0 ||
-	    s->free[0].length != s->size)
-		return;
-	if (s->size == HEAP_SLAB_BYTES) {
-		if (!trim) {
-			s->empty_since = GetTickCount64() + 1; // Zero means in use.
-			return;
-		}
-	} else if (count_slabs_kind(s->streams) <= 1) {
-		return;
+	if (s->used && s->free_count == 1 && !s->free[0].offset && s->free[0].length == s->size) {
+		s->empty_since = GetTickCount64() + 1; // Zero means in use.
+		s->empty_after = ids_after;
+		s->empty_told = NOT_TOLD;
+		slabs_empty = true;
 	}
-	memset(&rf, 0, sizeof(rf));
-	rf.region = s->region_id;
-	rf.serial = s->region_serial;
-	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL) &&
-	    s->size == HEAP_SLAB_BYTES)
-		return;
-	if (s->size == HEAP_SLAB_BYTES)
-		heap_slabs--;
-	memset(s, 0, sizeof(*s));
 }
 
 static bool heap_memory_low(void)
@@ -127,91 +135,115 @@ static bool heap_memory_low(void)
 	return !GlobalMemoryStatusEx(&mem) || mem.ullAvailPhys < (256ull << 20);
 }
 
-// Called under the object lock. Only fully retired heaps are eligible.
+// Called under the object lock. Only fully retired slabs are eligible, and
+// one of each ordinary kind stays. Heaps wait a while for the next ones.
 // Check pressure infrequently, even when no new allocations arrive.
-static void trim_heap_slabs(void)
+static void trim_slabs(uint64_t done)
 {
 	uint64_t now = GetTickCount64();
 
-	if (now < next_heap_check)
+	if (now < next_slab_check)
 		return;
-	next_heap_check = now + 250;
-	bool pressure = heap_memory_low();
+	next_slab_check = now + 250;
+	bool pressure = heap_slabs && heap_memory_low();
 
+	slabs_empty = false;
 	for (unsigned i = 0; i < MOST_SLABS; i++) {
 		struct wm_kosm_slab *s = &slabs[i];
+		bool heap = s->size == HEAP_SLAB_BYTES;
 
-		if (s->used && s->size == HEAP_SLAB_BYTES && s->empty_since &&
-		    (pressure || now + 1 - s->empty_since >= HEAP_IDLE_MS))
-			maybe_free_empty_slab(s, true);
+		if (!s->used || !s->empty_since)
+			continue;
+		if (done < still_after(s->empty_after) || !destroys_read(&s->empty_told) ||
+		    (heap ? !pressure && now + 1 - s->empty_since < HEAP_IDLE_MS : count_slabs_kind(s->streams) <= 1) ||
+		    !region_free_now(s->region_id, s->region_serial)) {
+			slabs_empty = true;
+			continue;
+		}
+		if (heap)
+			heap_slabs--;
+		memset(s, 0, sizeof(*s));
 	}
+}
+
+// Retirements need not arrive in commit order. False: with little room in the
+// ring some objects could not be told to go. Regions then wait for them.
+static bool reap_retires(uint64_t done)
+{
+	bool all_told = true;
+	unsigned keep = 0;
+
+	retire_earliest = UINT64_MAX;
+	for (unsigned i = 0; i < retire_count; i++) {
+		struct retire_item it = retires[i];
+
+		// A later command buffer may still reference the heap when the
+		// first submission completes. Wait for all open work, then pin
+		// the retirement to the last submission seen at that point.
+		if (it.pending_heap) {
+			it.after_commit = wm_kosm_destroy_commit_no();
+			it.pending_heap = wm_kosm_has_uncommitted_work();
+		}
+		it.after_commit = still_after(it.after_commit);
+		bool now = it.after_commit <= done;
+
+		if (now && it.kind == RETIRE_ID)
+			now = all_told = all_told && wm_kosm_ring_spare();
+		else if (now && it.kind == RETIRE_REGION)
+			now = all_told && destroys_read(&it.told);
+		if (!now) {
+			if (it.after_commit < retire_earliest)
+				retire_earliest = it.after_commit;
+			retires[keep++] = it;
+		} else if (it.kind == RETIRE_ID) {
+			wm_kosm_destroy_id_now(it.id);
+		} else if (it.kind == RETIRE_SLAB_BLOCK) {
+			slab_return_block(it.slab, it.offset, it.length);
+			note_empty_slab(it.slab);
+		} else {
+			region_free_now(it.id, it.serial);
+		}
+	}
+	retire_count = keep;
+	return all_told;
 }
 
 void wm_kosm_reap(void)
 {
 	uint64_t done = wm_kosm_completed();
-	unsigned keep = 0;
 
-	if (heap_slabs)
-		trim_heap_slabs();
-	// Retirements need not arrive in commit order. Until the earliest
-	// one completes, every entry would simply be copied back in place.
-	if (done < retire_earliest)
-		return;
-	retire_earliest = UINT64_MAX;
-	for (unsigned i = 0; i < retire_count; i++) {
-		uint64_t after = retires[i].after_commit;
-
-		// A later command buffer may still reference the heap when the
-		// first submission completes. Wait for all open work, then pin
-		// the retirement to the last submission seen at that point.
-		if (retires[i].pending_heap) {
-			after = retires[i].after_commit = wm_kosm_destroy_commit_no();
-			retires[i].pending_heap = uncommitted_work_cbs != 0;
-		}
-		if (after > done) {
-			if (after < retire_earliest)
-				retire_earliest = after;
-			if (keep != i)
-				retires[keep] = retires[i];
-			keep++;
-			continue;
-		}
-		struct retire_item it = retires[i];
-		if (it.kind == RETIRE_ID) {
-			uint32_t rec[2] = { KOSM_HDR(KOSM_OP_DESTROY, 2, 1), it.id };
-
-			wm_kosm_ring_write(rec, sizeof(rec));
-			wm_kosm_free_id(it.id);
-		} else if (it.kind == RETIRE_SLAB_BLOCK) {
-			slab_return_block(it.slab, it.offset, it.length);
-			maybe_free_empty_slab(it.slab, false);
-		} else if (it.kind == RETIRE_REGION) {
-			struct ruxnwddm_escape_kosm_region_free rf;
-
-			memset(&rf, 0, sizeof(rf));
-			rf.region = it.id;
-			rf.serial = it.serial;
-			pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
-		}
-	}
-	retire_count = keep;
+	wm_kosm_lent_reap();
+	// Until the earliest one completes, every entry would simply stay.
+	if ((done < still_after(retire_earliest) || reap_retires(done)) && slabs_empty)
+		trim_slabs(done);
 }
 
 static struct wm_kosm_slab *new_slab(uint32_t bytes, bool streams)
 {
 	unsigned idx;
+	uint32_t region = 0, serial = 0;
+	uint64_t gpu = 0;
+	void *va = NULL;
 	struct wm_kosm_slab *s;
 
 	for (idx = 0; idx < MOST_SLABS && slabs[idx].used; idx++)
 		;
-	if (idx == MOST_SLABS)
+	if (idx == MOST_SLABS ||
+	    !wm_kosm_region_alloc_guest(bytes, false, streams, &region, &serial, &gpu, &va))
 		return NULL;
+	// The lock was let go: the place may be taken by now.
+	for (idx = 0; idx < MOST_SLABS && slabs[idx].used; idx++)
+		;
+	if (idx == MOST_SLABS) {
+		wm_kosm_region_free_deferred(region, serial, 0);
+		return NULL;
+	}
 	s = &slabs[idx];
 	memset(s, 0, sizeof(*s));
-	if (!wm_kosm_region_alloc_guest(bytes, false, streams, &s->region_id, &s->region_serial,
-					&s->gpu_base, (void **)&s->va))
-		return NULL;
+	s->region_id = region;
+	s->region_serial = serial;
+	s->gpu_base = gpu;
+	s->va = va;
 	s->used = true;
 	s->streams = streams;
 	s->size = bytes;
@@ -223,18 +255,9 @@ static struct wm_kosm_slab *new_slab(uint32_t bytes, bool streams)
 	return s;
 }
 
-static bool alloc_from_slab(bool streams, uint64_t size, uint64_t align, bool gpu64k,
-			    struct wm_kosm_slab **slab_out, uint32_t *offset_out,
-			    uint32_t *alloc_len_out)
+static bool find_in_slabs(uint32_t bytes, bool streams, uint64_t need, uint64_t eff_align, bool gpu64k,
+			  struct wm_kosm_slab **slab_out, uint32_t *offset_out, uint32_t *alloc_len_out)
 {
-	uint64_t need = align_up_u64(size ? size : 16, 16);
-	uint64_t eff_align = gpu64k ? (align > 65536u ? align : 65536u) : (align ? align : 256u);
-
-	bool heap = !streams && gpu64k && align == (4u << 20);
-	uint32_t bytes = heap ? HEAP_SLAB_BYTES : (streams ? STREAM_SLAB_BYTES : SLAB_BYTES);
-
-	if (heap && need > bytes - eff_align + 1)
-		return false;
 	for (int pass = 0; pass < 2; pass++) {
 		for (unsigned si = 0; si < MOST_SLABS; si++) {
 			struct wm_kosm_slab *s = &slabs[si];
@@ -288,13 +311,32 @@ static bool alloc_from_slab(bool streams, uint64_t size, uint64_t align, bool gp
 		if (pass == 0)
 			wm_kosm_reap();
 	}
-	if (heap && (heap_slabs >= MOST_HEAP_SLABS || heap_memory_low()))
-		return false;
-	struct wm_kosm_slab *ns = new_slab(bytes, streams);
+	return false;
+}
 
-	if (!ns)
+static bool alloc_from_slab(bool streams, uint64_t size, uint64_t align, bool gpu64k,
+			    struct wm_kosm_slab **slab_out, uint32_t *offset_out,
+			    uint32_t *alloc_len_out)
+{
+	uint64_t need = align_up_u64(size ? size : 16, 16);
+	uint64_t eff_align = gpu64k ? (align > 65536u ? align : 65536u) : (align ? align : 256u);
+
+	bool heap = !streams && gpu64k && align == (4u << 20);
+	uint32_t bytes = heap ? HEAP_SLAB_BYTES : (streams ? STREAM_SLAB_BYTES : SLAB_BYTES);
+	enum wm_kosm_shared kind = heap ? MAKE_HEAP_SLAB : streams ? MAKE_STREAM_SLAB : MAKE_SLAB;
+
+	// The memory's own address is a multiple of a page only.
+	if (need > bytes || (gpu64k && need > bytes - eff_align + 1))
 		return false;
-	return alloc_from_slab(streams, size, align, gpu64k, slab_out, offset_out, alloc_len_out);
+	if (find_in_slabs(bytes, streams, need, eff_align, gpu64k, slab_out, offset_out, alloc_len_out))
+		return true;
+	bool mine = wm_kosm_make_begin(kind);
+	bool ok = find_in_slabs(bytes, streams, need, eff_align, gpu64k, slab_out, offset_out, alloc_len_out);
+
+	if (!ok && mine && !(heap && (heap_slabs >= MOST_HEAP_SLABS || heap_memory_low())) && new_slab(bytes, streams))
+		ok = find_in_slabs(bytes, streams, need, eff_align, gpu64k, slab_out, offset_out, alloc_len_out);
+	wm_kosm_make_end(kind, ok || !mine);
+	return ok;
 }
 
 bool wm_kosm_shared_alloc(uint64_t size, uint64_t align, bool gpu64k,
@@ -326,11 +368,10 @@ void wm_kosm_shared_free_deferred(struct wm_kosm_slab *slab, uint32_t offset, ui
 		return;
 	if (wm_kosm_completed() >= after_commit) {
 		slab_return_block(slab, offset, alloc_size);
-		if (slab->size == HEAP_SLAB_BYTES)
-			maybe_free_empty_slab(slab, false);
+		note_empty_slab(slab);
 		return;
 	}
-	it.pending_heap = slab->size == HEAP_SLAB_BYTES && uncommitted_work_cbs != 0;
+	it.pending_heap = slab->size == HEAP_SLAB_BYTES && wm_kosm_has_uncommitted_work();
 	queue_retire(&it);
 }
 

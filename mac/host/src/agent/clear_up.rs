@@ -100,6 +100,8 @@ impl Agent {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
+            bus_helpers::AGENT_GUEST_SOCK,
+            bus_helpers::AGENT_V2_SOCKET_NAME,
             // The next run begins with its own size.
             crate::screen_size::LEFT_FILE,
         ] {
@@ -107,6 +109,7 @@ impl Agent {
         }
         self.share_stop(id);
         let _ = fs::remove_file(run_dir.join(super::share::RMHOST_LOCK_FILE));
+        super::lens::remove_pause_stamp(run_dir);
         self.stop_vdec(id, run_dir);
         bus_helpers::stop_leftovers(run_dir);
         webdav::stop_leftover(run_dir);
@@ -114,6 +117,7 @@ impl Agent {
         self.stop_tpm(run_dir);
         if !goes_on {
             crate::rest::remove_note(run_dir);
+            crate::usb::kept::clear(run_dir);
             let goes = !self.never_up(id, run) || self.may_go_unstarted(id);
             throwaway::cleanup_after_stop(machines, id, run_dir, goes);
         }
@@ -152,6 +156,8 @@ mod tests {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
+            "agent-v2g.sock",
+            "agent-v2.sock",
             "guesthouse-input.shm",
             "guesthouse-input.wake",
             "guesthouse-stream.shm",
@@ -178,12 +184,18 @@ mod tests {
         }
         let log = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
         fs::write(&log, b"guesthouse-vmm: exited\n").unwrap();
+        let pause_stamp = run_dir.join(super::super::lens::LENS_PAUSE_STAMP_FILE);
+        fs::write(&pause_stamp, b"12345\n").unwrap();
+        let lens_log = run_dir.join(guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE);
+        fs::write(&lens_log, b"{\"kind\":\"vm.pause\"}\n").unwrap();
 
         agent.clear_up("m", 1, &run_dir, false, || {});
 
         for name in removed {
             assert!(!run_dir.join(name).exists(), "{name} should be removed by clear_up");
         }
+        assert!(!pause_stamp.exists(), "lens-pause.ts should be removed by clear_up");
         assert_eq!(fs::read(&log).unwrap(), b"guesthouse-vmm: exited\n");
+        assert_eq!(fs::read(&lens_log).unwrap(), b"{\"kind\":\"vm.pause\"}\n");
     }
 }

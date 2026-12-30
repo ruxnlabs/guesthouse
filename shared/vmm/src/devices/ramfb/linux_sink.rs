@@ -4,6 +4,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use guesthouse_frame_socket::{
     Colour, Descriptor, Format, Frame, FrameListener, FrameSocket, Message, Packet, Ring, SOCKET_NAME,
@@ -16,6 +17,7 @@ use super::{
 };
 
 use crate::arch::x86_64::serial::bind_socket_0600;
+use crate::devices::accept_backoff::{ACCEPT_BACKOFF, is_accept_retryable_now};
 
 const RING_SLOTS: usize = 3;
 const MAX_MESSAGES_PER_POLL: usize = 64;
@@ -222,6 +224,7 @@ struct CachedFrame {
 
 struct SinkInner {
     listener: FrameListener,
+    accept_retry_at: Option<Instant>,
     viewer: Option<ViewerConn>,
     next_generation: u32,
     sequence: u64,
@@ -231,6 +234,10 @@ struct SinkInner {
 
 impl SinkInner {
     fn accept_pending(&mut self) {
+        if self.accept_retry_at.is_some_and(|deadline| Instant::now() < deadline) {
+            return;
+        }
+        self.accept_retry_at = None;
         loop {
             match self.listener.accept() {
                 Ok(socket) => {
@@ -251,7 +258,11 @@ impl SinkInner {
                     });
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(err) if is_accept_retryable_now(&err) => continue,
+                Err(_) => {
+                    self.accept_retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                    break;
+                }
             }
         }
     }
@@ -422,6 +433,7 @@ impl FrameSocketRamFbSink {
             socket_path: path.to_path_buf(),
             inner: Mutex::new(SinkInner {
                 listener,
+                accept_retry_at: None,
                 viewer: None,
                 next_generation: 1,
                 sequence: 0,
@@ -477,7 +489,9 @@ impl RamFbFrameSink for FrameSocketRamFbSink {
     fn poll_interests(&self) -> Vec<(RawFd, bool)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut fds = Vec::with_capacity(2);
-        fds.push((inner.listener.as_fd().as_raw_fd(), false));
+        if inner.accept_retry_at.is_none_or(|deadline| Instant::now() >= deadline) {
+            fds.push((inner.listener.as_fd().as_raw_fd(), false));
+        }
         if let Some(ref viewer) = inner.viewer {
             // A full ring needs a Release. Watching a writable socket
             // in that state would spin indefinitely.
@@ -486,6 +500,13 @@ impl RamFbFrameSink for FrameSocketRamFbSink {
             fds.push((viewer.socket.as_fd().as_raw_fd(), writable));
         }
         fds
+    }
+
+    fn next_service_timeout(&self) -> Option<Duration> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .accept_retry_at
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
     }
 
     fn has_viewers(&self) -> bool {

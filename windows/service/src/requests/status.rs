@@ -4,8 +4,9 @@
 use super::{Asker, Connection, REPORT_TAIL, Service, Work, no_machine, send_text, words};
 use crate::report_parts::tail_file;
 use crate::store::Store;
-use guesthouse_control::{Answer, Card, Machine, NetworkMode, SnapshotInfo, System};
+use guesthouse_control::{Answer, Card, Machine, NetworkMode, SnapshotInfo, System, VmmBackend};
 use guesthouse_host_windows::machine::Guest;
+use guesthouse_host_windows::moving_over;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::snapshots;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ impl<W: Work> Service<W> {
         }
         let cards = self.cards();
         let bridging = self.bridging();
+        let native_available = self.native_vmm().available;
         let default_card = cards.iter().find(|card| card.default).map(|card| card.name.clone());
         let machines = self
             .machines
@@ -27,7 +29,16 @@ impl<W: Work> Service<W> {
             .iter()
             .filter(|(_, entry)| asker.may_see(entry))
             .map(|(name, entry)| {
-                let record = Record::load(&self.machines.store.disk(name)).unwrap_or_default();
+                let disk = self.machines.store.disk(name);
+                let record = Record::load(&disk).unwrap_or_default();
+                let has_disk = entry.settings.drive.is_none();
+                let can_move_to_native = has_disk
+                    && entry.settings.vmm_backend == VmmBackend::HyperV
+                    && native_available
+                    && moving_over::may_move(&disk).is_ok();
+                let can_move_back_to_hyper_v = has_disk
+                    && entry.settings.vmm_backend == VmmBackend::Native
+                    && moving_over::way_back(&disk).ok().flatten().is_some();
                 let machine = Machine {
                     name: name.clone(),
                     system: match record.guest {
@@ -88,6 +99,8 @@ impl<W: Work> Service<W> {
                     console_pipe: entry.console_pipe.clone(),
                     needs_owner: entry.settings.owner.is_none(),
                     allow_mcp: entry.allow_mcp,
+                    can_move_to_native,
+                    can_move_back_to_hyper_v,
                 };
                 if asker.may_use(entry) { machine } else { only_what_it_is(machine) }
             })
@@ -173,6 +186,8 @@ fn only_what_it_is(machine: Machine) -> Machine {
         remote_port: None,
         console_pipe: None,
         allow_mcp: false,
+        can_move_to_native: false,
+        can_move_back_to_hyper_v: false,
         ..machine
     }
 }

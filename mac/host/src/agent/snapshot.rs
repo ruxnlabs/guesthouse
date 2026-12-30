@@ -151,10 +151,17 @@ impl Hold for AgentHold<'_> {
             })?
             .ok_or_else(|| format!("{vmm_name} did not report whether the machine runs"))?;
         // An earlier pause may have stopped the CPUs but failed to flush storage.
-        match self.agent.stop_guest(self.id) {
-            Ok(control::Stop::Held) => {}
-            Ok(control::Stop::Unconfirmed(error)) => {
+        match self.agent.stop_guest_with_pause_state(self.id) {
+            Ok((control::Stop::Held, _)) => {
                 if runs {
+                    self.agent.lens_note_paused(self.id, self.run);
+                }
+            }
+            Ok((control::Stop::Unconfirmed(error), paused_confirmed)) => {
+                if runs {
+                    if paused_confirmed {
+                        self.agent.lens_note_paused(self.id, self.run);
+                    }
                     self.cont();
                 }
                 return Err(format!("{vmm_name} did not confirm the snapshot hold: {error}"));
@@ -167,7 +174,14 @@ impl Hold for AgentHold<'_> {
 
     fn cont(&mut self) {
         match self.agent.continue_guest(self.id) {
-            Ok(()) => self.continued = true,
+            Ok(()) => {
+                self.continued = true;
+                super::lens::remove_pause_stamp(&crate::store::run_folder(
+                    &self.agent.shared.config.machines,
+                    self.id,
+                ));
+                self.agent.lens_note_resumed(self.id, self.run);
+            }
             Err(error) => {
                 eprintln!("guesthouse-agent: {}: cont after the snapshot: {error}; it stays paused", self.id);
                 self.agent.apply(self.id, Some(self.run), Event::Pause);

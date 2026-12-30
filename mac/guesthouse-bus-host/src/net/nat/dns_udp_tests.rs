@@ -284,3 +284,26 @@ fn servers_that_windows_names_right_after_the_first_ones_are_taken() {
     let first = vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()];
     assert_eq!(dns_in_file(&first), first);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_reset_guest_still_gets_the_hosts_new_servers() {
+    use crate::net::dns_watch::{DnsWatchReceiver, encode_snapshot_frame};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let (mut host, watched) = UnixStream::pair().unwrap();
+    let mut nat = Nat::new(false);
+    nat.engine.last_dns_refresh = Some(Instant::now());
+    nat.engine.dns_watch = Some(DnsWatchReceiver::from_pipe_fd(watched.into()).unwrap());
+    let mut change_to = |nat: &mut Nat, server: &str| {
+        let server: SocketAddr = server.parse().unwrap();
+        let news = DnsSnapshot { global: vec![server], split: Vec::new() };
+        host.write_all(&encode_snapshot_frame(&news).unwrap()).unwrap();
+        nat.engine.poll_dns_watch();
+        assert_eq!(nat.engine.upstream_dns, [server]);
+    };
+    change_to(&mut nat, "192.0.2.1:53");
+    nat.engine.perform_reset();
+    change_to(&mut nat, "192.0.2.2:53");
+}

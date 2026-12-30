@@ -122,8 +122,13 @@ fn give_a_loop_device(jailed: Jailed) {
     let vars = scratch.path("vars.fd");
     fs::copy(Path::new(OVMF_FOLDER).join("OVMF_VARS_4M.fd"), &vars).unwrap();
     let code = PathBuf::from(OVMF_FOLDER).join("OVMF_CODE_4M.fd");
-    context.paths.firmware =
-        Firmware { code: code.clone(), vars: vars.clone(), code_secure: code, vars_secure: vars.clone() };
+    context.paths.firmware = Firmware {
+        code: code.clone(),
+        vars: vars.clone(),
+        code_without_smm: None,
+        code_secure: code,
+        vars_secure: vars.clone(),
+    };
     context.paths.qemu = program_on_path(QEMU).expect("qemu-system-x86_64 must be installed");
 
     let machine = Machine {

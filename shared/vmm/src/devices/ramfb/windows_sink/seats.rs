@@ -6,7 +6,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use guesthouse_frames_core::memory::VIEWERS;
 
@@ -16,10 +16,15 @@ use super::super::memory::{FrameMemory, Processor};
 use super::super::screen::Wishes;
 use super::super::{Pointer, RamFbConfig, RamFbFrameSink};
 use super::FramePipeRamFbSink;
+use super::gpu_screen::GpuScreen;
 use crate::mem::GuestMemory;
 use crate::os::{RawObject, serve_unbuffered_pipe};
 
-pub struct FramePipeSeats<C: Cards = Direct3D>(Vec<FramePipeRamFbSink<C>>, Mutex<Wishes>);
+pub struct FramePipeSeats<C: Cards = Direct3D>(
+    Vec<FramePipeRamFbSink<C>>,
+    Mutex<Wishes>,
+    Option<Arc<GpuScreen>>,
+);
 
 impl FramePipeSeats {
     /// Take `name`, the full name of a pipe, `\\.\pipe\...`.
@@ -36,15 +41,22 @@ impl FramePipeSeats<Processor> {
 }
 
 impl<C: Cards> FramePipeSeats<C> {
+    /// Shared GPU desktop ring for copy-free presentation from `gpu-copier`.
+    pub fn gpu_screen(&self) -> Option<Arc<GpuScreen>> {
+        self.2.clone()
+    }
+
     /// A seat for each of these.
     fn with_cards(name: &OsStr, cards: Vec<C>) -> io::Result<Self> {
         let ends = serve_unbuffered_pipe(name, cards.len())?;
+        let gpu_screen = GpuScreen::new().ok();
         Ok(Self(
             ends.into_iter()
                 .zip(cards)
-                .map(|(end, cards)| FramePipeRamFbSink::on(vec![end], cards))
+                .map(|(end, cards)| FramePipeRamFbSink::on_with_gpu(vec![end], cards, gpu_screen.clone()))
                 .collect(),
             Mutex::default(),
+            gpu_screen,
         ))
     }
 }
@@ -88,6 +100,12 @@ impl<C: Cards> RamFbFrameSink for FramePipeSeats<C> {
 
     fn close(&self) {
         self.0.iter().for_each(RamFbFrameSink::close);
+    }
+
+    fn reset_gpu(&self) {
+        if let Some(gs) = &self.2 {
+            gs.clear();
+        }
     }
 }
 

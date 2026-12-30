@@ -3,20 +3,22 @@
 use crate::account;
 use crate::context::Context;
 use crate::disk_image::backing::BackingFile;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::network::{self, Forward, Mode};
-use crate::own_files;
-use crate::settings::write_json;
+use crate::which_machine::{FolderId, ReadFrom, WhichMachine};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 mod drive;
+mod mcp;
 mod problems;
 mod system_drive;
 
 pub use drive::Drive;
+pub use mcp::{DEFAULT_MCP_CP_MAX_MIB, MAX_MCP_CP_MAX_MIB, McpFolder, McpFolderMode};
 pub use system_drive::{DRIVES_FOLDER, SystemDrive};
 
 /// The sizes offered, which the display driver has.
@@ -45,7 +47,7 @@ const NETWORK_BY_NAME_FILE: &str = "network-by-name";
 const OTHER_MAKER: &str =
     "Windows here was installed for the card it has now. For a card from another maker, make a new machine.";
 const THUMBNAIL_FILE: &str = "thumbnail.png";
-const TOKEN_FILE: &str = "guest.token";
+pub(crate) const TOKEN_FILE: &str = "guest.token";
 pub const SHARE_KEY_FILE: &str = "share.key";
 const PASSWORD_FILE: &str = "windows-password";
 const LINUX_PASSWORD_FILE: &str = "seed/desk-password";
@@ -120,7 +122,7 @@ fn default_bridge() -> String {
     network::DEFAULT_BRIDGE.to_owned()
 }
 
-/// One extra virtual disk (`qcow2`), attached beside the machine's main disk.
+/// One extra virtual disk, attached beside the machine's main disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtraDisk {
@@ -144,8 +146,13 @@ impl ExtraDisk {
 pub struct Machine {
     #[serde(skip)]
     pub id: String,
+    #[serde(skip)]
+    pub read_from: ReadFrom,
     pub name: String,
     pub disk: String,
+    /// The format of all virtual disks. Older readers reject this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_format: Option<DiskFormat>,
     pub vars: String,
     #[serde(default = "default_cores")]
     pub cores: u32,
@@ -236,6 +243,12 @@ pub struct Machine {
     /// it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub virtio_net: bool,
+    /// Use the native Hyper-V network card (and Hyper-V settings) on x86-64 instead of virtio,
+    /// kept across switches to QEMU. Enables networking for Windows without NetKVM and for plain
+    /// Windows VMs without GPU-PV. Older builds cannot read a machine with this setting, so only
+    /// write it when needed.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub netvsp: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.
     #[serde(default)]
     pub mac: String,
@@ -299,7 +312,7 @@ pub struct Machine {
     /// app from before this setting refuses a file with it, so it can't start the image by mistake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_drive: Option<SystemDrive>,
-    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
+    /// Extra virtual disks, sharing the controller's free ports with `drives`. Left out of
     /// the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_disks: Vec<ExtraDisk>,
@@ -378,6 +391,22 @@ pub struct Machine {
     /// of the file when off, so an older build can still read it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub allow_mcp: bool,
+    /// Allows `ruxn-mcp` to run commands in the guest too (`guesthouse-vm mcp-agent`). It counts only
+    /// with `allow_mcp`. Left out of the file when off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub allow_mcp_exec: bool,
+    /// Allows those commands to ask for administrator rights in the guest. It counts only with
+    /// `allow_mcp_exec`. Left out of the file when off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub allow_mcp_admin: bool,
+    /// The folders of this PC that `ruxn-mcp` may copy files from or to, each by a name of its own.
+    /// Left out of the file when there are none, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_folders: Vec<McpFolder>,
+    /// The largest file such a copy may move, in MiB. None is [`DEFAULT_MCP_CP_MAX_MIB`]. Left out of
+    /// the file when none, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_cp_max_mib: Option<u32>,
     /// The glyph and the colour of the machine's icon, by the words the app's `MachineGlyph` and
     /// `MachineTint` keep them by. None is the kind's own. Left out of the file when none, so an older
     /// build can still read it.
@@ -400,8 +429,10 @@ impl Machine {
     pub fn new(id: &str, name: &str, disk: &str, vars: &str) -> Self {
         Self {
             id: id.to_owned(),
+            read_from: ReadFrom::default(),
             name: name.to_owned(),
             disk: disk.to_owned(),
+            disk_format: None,
             vars: vars.to_owned(),
             cores: default_cores(),
             ram_gib: default_ram(),
@@ -432,6 +463,7 @@ impl Machine {
             network_mode: Mode::Nat,
             passt: false,
             virtio_net: false,
+            netvsp: false,
             mac: String::new(),
             bridge: default_bridge(),
             only_through: String::new(),
@@ -464,6 +496,10 @@ impl Machine {
             start_snapshots: 0,
             throwaway: false,
             allow_mcp: false,
+            allow_mcp_exec: false,
+            allow_mcp_admin: false,
+            mcp_folders: Vec::new(),
+            mcp_cp_max_mib: None,
             icon: None,
             icon_color: None,
             pci_devices: Vec::new(),
@@ -571,6 +607,20 @@ impl Machine {
         self.kind == Kind::Plain && self.linux_gpu
     }
 
+    /// The native backend has no Hyper-V network card for a guest with a Linux GPU, so it isn't turned on
+    /// beside one, as `netvsp` isn't beside it.
+    pub fn set_linux_gpu(&mut self, on: bool) -> Result<()> {
+        if on && self.netvsp {
+            return Err(Failure(format!(
+                "A Linux GPU can't be used together with the Hyper-V network card. Turn the card off first \
+                 with guesthouse-vm set {} netvsp off.",
+                self.id
+            )));
+        }
+        self.linux_gpu = on;
+        Ok(())
+    }
+
     /// Whether this plain machine holds Android.
     pub fn android(&self) -> bool {
         self.kind == Kind::Plain && !self.android_data.is_empty()
@@ -603,6 +653,12 @@ impl Machine {
     pub fn amd_card(&self) -> Option<&str> {
         let linux_gpu = self.wants_forwarded_gpu() || self.own_linux_gpu();
         Some(self.amd_gpu.as_str()).filter(|pci| linux_gpu && !pci.is_empty())
+    }
+
+    /// Whether this guest's desktop, once it is on the card, is shown as the forwarded card's frames. On
+    /// AMD's card it stays on QEMU's display, and so does one the guest itself keeps on the plain screen.
+    pub fn has_forwarded_frames(&self) -> bool {
+        self.amd_card().is_none() && (self.wants_forwarded_gpu() || self.own_linux_gpu())
     }
 
     /// The maker of the card a Windows guest's GPU-PV runs on. None for any other kind of machine.
@@ -690,60 +746,6 @@ impl Machine {
         };
         self.with_throwaway(summary)
     }
-
-    /// Replaces the file in one step, so a crash can't leave half of it. Which controller the disk is
-    /// on is kept as the file has it: only a start moves the disk, with [`Machine::save_disk_place`],
-    /// and the app holds its own copy of each machine from when it opened, which a setting changed
-    /// there saves.
-    pub fn save(&self, context: &Context) -> Result<()> {
-        let mut saving = self.clone();
-        if let Some(nvme) = self.saved_switch(context, "nvme") {
-            saving.nvme = nvme;
-        }
-        if let Some(virtio_disk) = self.saved_switch(context, "virtio_disk") {
-            saving.virtio_disk = virtio_disk;
-        }
-        // A Windows machine's network card is moved by a start too, as Windows has the driver.
-        if self.kind == Kind::Windows
-            && let Some(virtio_net) = self.saved_switch(context, "virtio_net")
-        {
-            saving.virtio_net = virtio_net;
-        }
-        saving.write(context)
-    }
-
-    /// Saves the machine with its disk on the controller this copy says, and a Windows machine's network
-    /// card as this copy has it.
-    pub fn save_disk_place(&self, context: &Context) -> Result<()> {
-        self.write(context)
-    }
-
-    /// The same, for a save that names other disks than before: once this returns, a power cut can't take
-    /// it back, and before that it leaves the settings that name the old ones.
-    pub(crate) fn save_disks(&self, context: &Context) -> Result<()> {
-        self.check_to_save(context)?;
-        let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
-        own_files::replace(context, self, &self.folder(context).join(MACHINE_FILE), |new| {
-            Ok(fs::write(new, text + "\n")?)
-        })
-    }
-
-    /// Whether the saved file has the switch `name` on, or nothing if there's no file to say.
-    fn saved_switch(&self, context: &Context, name: &str) -> Option<bool> {
-        let text = fs::read_to_string(self.folder(context).join(MACHINE_FILE)).ok()?;
-        let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
-        Some(saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false))
-    }
-
-    pub(crate) fn check_to_save(&self, context: &Context) -> Result<()> {
-        let found = self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next();
-        found.map_or(Ok(()), |problem| Err(Failure(problem)))
-    }
-
-    fn write(&self, context: &Context) -> Result<()> {
-        self.check_to_save(context)?;
-        write_json(&self.folder(context).join(MACHINE_FILE), self)
-    }
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -802,10 +804,26 @@ pub fn id_from_argument(context: &Context, given: &str) -> Result<String> {
 }
 
 pub fn load(context: &Context, id: &str) -> Result<Machine> {
+    let folder = context.paths.machines.join(id);
+    // Before the file, so that a machine that takes its place in between is not taken for this one.
+    let read_from = ReadFrom(FolderId::of(&folder));
+    let read = from_text(context, id, fs::read_to_string(folder.join(MACHINE_FILE)))?;
+    Ok(Machine { read_from, ..read })
+}
+
+/// The machine that `which` is of, for whoever was asked for that one and does it now.
+pub fn load_known(context: &Context, which: &WhichMachine) -> Result<Machine> {
+    let machine = load(context, &which.id)?;
+    which.check(context)?;
+    Ok(machine)
+}
+
+/// The machine `id` by what its file was read as.
+pub(crate) fn from_text(context: &Context, id: &str, text: std::io::Result<String>) -> Result<Machine> {
     let path = context.paths.machines.join(id).join(MACHINE_FILE);
     let could_not_read =
         |error: &dyn std::fmt::Display| Failure(format!("Could not read {}: {error}", path.display()));
-    let text = fs::read_to_string(&path).map_err(|error| could_not_read(&error))?;
+    let text = text.map_err(|error| could_not_read(&error))?;
     let mut machine: Machine = serde_json::from_str(&text).map_err(|error| could_not_read(&error))?;
     machine.id = id.to_owned();
     match machine.problems(crate::settings::max_vram_gib_for(context, &machine)).first() {
@@ -829,24 +847,34 @@ pub fn load_all(context: &Context) -> (Vec<Machine>, Vec<String>) {
     (machines, errors)
 }
 
-/// The names in a folder in order, which is none if there is no folder.
+/// The names in a folder in order, which is none if there is no folder. Nor if it can't be read: whoever
+/// deletes or writes something because a name is not there asks [`names_in`].
 pub fn sorted_names(folder: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(folder)
-        .map(|entries| {
-            entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
-        })
-        .unwrap_or_default();
+    names_in(folder).unwrap_or_default()
+}
+
+/// The same, and why a folder that is there could not be read.
+pub(crate) fn names_in(folder: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
     names.sort();
-    names
+    Ok(names)
 }
 
 /// Fields a machine has from how it's made, which settings chosen before it's made don't replace.
-const MADE_FIELDS: [&str; 11] = [
+const MADE_FIELDS: [&str; 13] = [
     "name",
     "disk",
+    "disk_format",
     "vars",
     "iso",
     "installing",
+    "netvsp",
     "windows_server",
     "kind",
     "opencore",
@@ -884,6 +912,7 @@ impl Machine {
         let mut changed: Machine = serde_json::from_value(serde_json::Value::Object(map))
             .map_err(|error| Failure(format!("The settings chosen could not be applied: {error}")))?;
         changed.id.clone_from(&self.id);
+        changed.read_from = self.read_from;
         Ok(changed)
     }
 }

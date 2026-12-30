@@ -14,6 +14,7 @@ use guesthouse_app_core::setup::amd_driver::AMD_RELEASE;
 use guesthouse_app_core::setup::checks::{Check, CheckState, gpu_verdict};
 use guesthouse_app_core::setup::driver::WINDOWS_DRIVER;
 use guesthouse_app_core::setup::intel_driver::INTEL_WINDOWS_DRIVER;
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::areas::new_machine::{
     AccessVm, AccountVm, CheckMark, CheckRowVm, DetailsVm, DriverRowVm, DriverStepVm, KindVm, NewBackendVm,
     NewMachineArea, NewMachineDialogVm, NumberVm, RecipeViewerVm, RecipesVm, Secret, SetupVm, SourceRowVm,
@@ -36,12 +37,11 @@ const RECIPE_NOTE: &str = "A recipe sets a few of the machine's settings and giv
 const NO_RECIPE: &str = "Nothing extra";
 const CARD_NOTE: &str = "Windows is installed for this card's maker. It can move to another card of the same maker \
                          later, but not to another maker's.";
-const QEMU_NOTE: &str = "QEMU has everything Guesthouse offers. The native backend is Guesthouse's own VMM, which is \
-                         new and has run on few PCs.";
+const QEMU_NOTE: &str = "QEMU is the usual choice. The native backend is Guesthouse's own VMM, which is new and has \
+                         run on few PCs.";
 const NATIVE_NOTE: &str = "Guesthouse's own VMM runs the machine. It is new and has run on few PCs.";
-const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and moves by itself at the end, which writes its disk \
-                                   again and takes a few minutes more. The disk from QEMU stays, so the machine can \
-                                   go back.";
+const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and then tries the native backend with the same \
+                                   raw disk. If that start fails, Guesthouse tries to go back to QEMU.";
 const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
@@ -55,10 +55,19 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     area.dialog = state.dialog.as_ref().map(|dialog| NewMachineDialogVm {
         kinds: dialog.pick.is_none().then(kinds),
         details: dialog.pick.map(|pick| details(dialog, pick)),
-        note: (app.vm_running && dialog.pick.is_some()).then(|| {
-            let no_slot = dialog.facts.as_ref().map_or("", |facts| facts.no_slot.as_str());
-            format!("{no_slot} Shut one down first.").trim().to_owned()
-        }),
+        note: if app.vm_running && dialog.pick.is_some() {
+            Some(match &app.no_slot {
+                Some(no_slot) if no_slot.has_running_vm => format!("{} Shut one down first.", no_slot.text),
+                Some(no_slot) => no_slot.text.clone(),
+                None => {
+                    let no_slot = dialog.facts.as_ref().map(|facts| facts.no_slot.as_str()).unwrap_or("");
+                    format!("{no_slot} Shut one down first.").trim().to_owned()
+                }
+            })
+        } else {
+            // The switch's own row says it where there is one.
+            dialog.backend_conflict().filter(|_| dialog.backend().is_none())
+        },
         can_create: ready(app, dialog),
         creating: dialog.creating,
     });
@@ -88,7 +97,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
     });
     let image = (pick == Pick::Android).then(|| SourceRowVm {
         subtitle: step.filter(|said| !said.is_empty()).unwrap_or_else(|| dialog.image_line.clone()),
-        can_download: true,
+        can_download: dialog.backend_conflict().is_none(),
         can_choose: !busy,
     });
     let cores_least = plan.map_or(1, |plan| plan.cores_least);
@@ -136,7 +145,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         show_all_settings: true,
         cards,
         driver: driver_row(dialog),
-        backend: dialog.has_backends().then(|| backend(dialog, windows)),
+        backend: dialog.backend().map(|choice| backend(dialog, windows, choice)),
         account: kind.filter(|kind| *kind != Kind::Plain).map(|kind| AccountVm {
             note: if kind == Kind::Windows { WINDOWS_ACCOUNT_NOTE } else { LINUX_ACCOUNT_NOTE }.to_owned(),
             user: dialog.user.clone(),
@@ -182,11 +191,25 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
 }
 
 /// What runs the machine, with what the native backend lacks, or why it can't run this one.
-fn backend(dialog: &Dialog, windows: bool) -> NewBackendVm {
+fn backend(dialog: &Dialog, windows: bool, choice: VmmBackend) -> NewBackendVm {
     let problem = dialog.native_problem();
-    let native = dialog.on_native();
+    let native = choice == VmmBackend::Native;
+    if let Some(conflict) = dialog.backend_conflict() {
+        let note = match problem {
+            Some(problem) => format!("{problem} {conflict}"),
+            None => conflict,
+        };
+        return NewBackendVm { native, can_choose: problem.is_none(), note };
+    }
     let note = match problem {
         Some(problem) => format!("{problem} This one runs on QEMU."),
+        None if dialog.kind() == Some(Kind::Linux) => {
+            let boot = if native { "the native backend with UEFI" } else { "QEMU with BIOS" };
+            format!("Ubuntu installs and starts on {boot}. To change backends, make a new Ubuntu machine.")
+        }
+        None if native && windows && guesthouse_app_core::native_limits::direct_windows_install() => {
+            format!("{NATIVE_NOTE} Windows installs directly on it with the Hyper-V network card.")
+        }
         None if native && windows => format!("{NATIVE_NOTE} {NATIVE_WINDOWS_NOTE}"),
         None => if native { NATIVE_NOTE } else { QEMU_NOTE }.to_owned(),
     };

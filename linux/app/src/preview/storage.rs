@@ -146,7 +146,7 @@ pub const STAGES: &[Stage] = &[
         let cost = "Its disk is written again for the other backend, which takes up to 41.3 GiB and can take \
                     some minutes. The one it has now stays, and the machine can go back to it. Windows sees a \
                     new network card there, so an address set by hand has to be set again.";
-        let question = StorageAsk::SwitchBackend { native: true, cost: Some(cost.into()) };
+        let question = StorageAsk::SwitchBackend { native: true, keep_old: true, cost: Some(cost.into()) };
         app.areas.storage.asking = Some(("w11".into(), question));
     }),
     ("backend-kept", |app| backend(app, SwitchStanding::Ready, true)),

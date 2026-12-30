@@ -48,6 +48,49 @@ fn by_descriptor(fd: &OwnedFd) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn native_qcow2_can_be_copied_or_switched_to_throwaway_and_only_the_run_gets_scratch() {
+    if !crate::qcow2::enabled() {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("GUESTHOUSE_VMM_QCOW2", "1")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = Machine {
+        disk_format: Some(DiskFormat::Qcow2),
+        vmm_backend: VmmBackend::Native,
+        ..plain(&scratch, &context)
+    };
+    machine.save_whole(&context).unwrap();
+    let copy = crate::duplicate::plan_duplicate(&context, &machine, "Copy", true).unwrap().copy;
+    assert!(copy.throwaway && crate::qcow2::uses_helper(&copy));
+    set_throwaway(&context, &mut machine, true).unwrap();
+    let mut kept = None;
+    let start = |kept: &mut Option<ThrowawayRun>, machine: &Machine| {
+        ThrowawayRun::kept_or_new(kept, &context, machine, VmmBackend::Native).unwrap().map(|run| {
+            let (file, number) = run.native_scratch().unwrap();
+            assert_eq!(number, THROWAWAY_FDS[0]);
+            let file = File::from(file.try_clone().unwrap());
+            assert_eq!(file.metadata().unwrap().nlink(), 0);
+            file
+        })
+    };
+    let install = Machine { installing: true, ..machine.clone() };
+    assert!(start(&mut kept, &install).is_none());
+    let file = start(&mut kept, &machine).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    file.set_len(512).unwrap();
+    assert_eq!(start(&mut kept, &machine).unwrap().metadata().unwrap().len(), 512);
+    drop(kept);
+    assert_eq!(start(&mut None, &machine).unwrap().metadata().unwrap().len(), 0);
+}
+
 #[test]
 fn the_setting_keeps_the_clean_state_and_an_older_app_cannot_read_it() {
     let scratch = Scratch::new();
@@ -79,6 +122,7 @@ fn a_running_or_installing_machine_keeps_its_setting() {
     assert_eq!(set_throwaway(&context, &mut machine, true).unwrap_err().0, SHUT_DOWN_FIRST);
     fs::remove_dir_all(context.processes.join("60")).unwrap();
     machine.installing = true;
+    machine.save(&context).unwrap();
     assert!(set_throwaway(&context, &mut machine, true).unwrap_err().0.contains("installing"));
     assert!(!machine.throwaway && !load(&context, &machine.id).unwrap().throwaway);
 }
@@ -161,6 +205,61 @@ fn a_snapshot_keeps_the_clean_notes_and_going_back_makes_its_notes_the_clean_one
     assert!(!clean.join("nvme-refused").exists());
     ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     assert_eq!(fs::read_to_string(folder.join("display.json")).unwrap(), "as installed");
+}
+
+#[test]
+fn the_sealed_agent_note_follows_a_throwaways_clean_state_and_snapshots() {
+    use crate::snapshots::{go_back, list_snapshots, snapshot_file, take_snapshot};
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = plain(&scratch, &context);
+    let folder = machine.folder(&context);
+    let mark = crate::agent_link::mark_file(&context, &machine);
+    crate::agent_link::write_mark(&context, &machine).unwrap();
+
+    // Turning throwaway on keeps `agent-v2` in `throwaway-clean`.
+    set_throwaway(&context, &mut machine, true).unwrap();
+    let clean = clean_folder(&context, &machine);
+    assert!(clean.join("agent-v2").is_file());
+
+    // Each run starts from the clean note, even if removed beside settings after a run.
+    fs::remove_file(&mark).unwrap();
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    assert!(mark.is_file());
+
+    // Snapshot with `agent-v2`, then without `agent-v2`, and going back updates `throwaway-clean`.
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let mut task = crate::actions::Task::new(&context, &host, "take_snapshot", machine.clone());
+    take_snapshot(&mut task, "With v2").unwrap();
+    let with_v2 = list_snapshots(&context, &machine)[0].tag.clone();
+
+    fs::remove_file(clean.join("agent-v2")).unwrap();
+    take_snapshot(&mut task, "Without v2").unwrap();
+    let without_v2 =
+        list_snapshots(&context, &machine).into_iter().find(|s| s.name == "Without v2").unwrap().tag;
+
+    go_back(&mut task, &with_v2).unwrap();
+    assert!(clean.join("agent-v2").is_file());
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    assert!(mark.is_file());
+
+    go_back(&mut task, &without_v2).unwrap();
+    assert!(!clean.join("agent-v2").exists());
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    assert!(!mark.exists());
+
+    // Snapshot without any `.state` folder clears `agent-v2` in `throwaway-clean` too.
+    go_back(&mut task, &with_v2).unwrap();
+    assert!(clean.join("agent-v2").is_file());
+    fs::remove_dir_all(snapshot_file(&context, &machine, &without_v2, ".state")).unwrap();
+    go_back(&mut task, &without_v2).unwrap();
+    assert!(!clean.join("agent-v2").exists() && !mark.exists());
+
+    // Turning throwaway off restores the clean state's note (absent here) and removes any stray mark.
+    fs::write(&mark, "").unwrap();
+    set_throwaway(&context, &mut machine, false).unwrap();
+    assert!(!mark.exists() && !folder.join("throwaway-clean").exists());
 }
 
 #[test]
@@ -364,6 +463,30 @@ fn a_macs_opencore_image_and_qemus_home_are_a_runs_own_copies() {
 }
 
 #[test]
+fn a_copy_made_one_to_keep_as_it_was_to_go_stays() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = throwaway(&scratch, &context);
+    let mark = || {
+        crate::lease::write(&machine.folder(&context), &machine.id, None, true).unwrap();
+        note_started(&context, &machine);
+    };
+    mark();
+    let mut now = crate::machine::load(&context, &machine.id).unwrap();
+    let which = now.which();
+    let delete_marked = || crate::lease::delete(&context, &which, Goes::HasRun);
+    set_throwaway(&context, &mut now, false).unwrap();
+    assert!(delete_marked().unwrap_err().0.contains("to keep"));
+    // On again, it is a throwaway nobody asked to have deleted.
+    set_throwaway(&context, &mut now, true).unwrap();
+    assert!(delete_marked().unwrap_err().0.contains("to keep"));
+    assert!(Path::new(&machine.disk).is_file());
+    mark();
+    delete_marked().unwrap();
+    assert!(!machine.folder(&context).exists());
+}
+
+#[test]
 fn an_overlay_is_this_users_alone_and_only_this_machines_leftovers_go() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -385,7 +508,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
     let machine = throwaway(&scratch, &context);
     let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     fs::write(run_token_file(&context, &machine), "the run's\n").unwrap();
-    assert!(delete_finished(&context).is_empty());
+    assert!(delete_finished(&context, true).deleted.is_empty());
     assert!(run_token_file(&context, &machine).exists(), "a run being made or started is kept");
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let words = run.applied_to(&plan).unwrap().qemu_arguments();
@@ -396,7 +519,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
     let mut running: Vec<&str> = vec![&qemu, "-qmp", &socket];
     running.extend(words.iter().map(String::as_str));
     fake_process(&context, 61, &running, &[], "");
-    delete_finished(&context);
+    delete_finished(&context, true);
     assert!(run_token_file(&context, &machine).exists(), "kept while its QEMU lives");
     fs::remove_dir_all(context.processes.join("61")).unwrap();
     // A task of the machine's at work, such as a start that has not made its run yet.
@@ -409,16 +532,17 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
         started: None,
         step: String::new(),
         error: String::new(),
+        ..Default::default()
     };
     crate::tasks::write_task(&context, Some(slots::first()), &record).unwrap();
-    delete_finished(&context);
+    delete_finished(&context, true);
     assert!(run_folder(&context, &machine).exists(), "kept while a task of the machine's is at work");
     fs::remove_dir_all(context.processes.join("62")).unwrap();
     // Another test's child, forked and not yet started, can hold a copy of the lock for a moment, and
     // then the look after takes the folder.
     let mut looks = 0;
     while run_folder(&context, &machine).exists() && looks < 500 {
-        assert!(delete_finished(&context).is_empty(), "the machine itself stays");
+        assert!(delete_finished(&context, true).deleted.is_empty(), "the machine itself stays");
         std::thread::sleep(std::time::Duration::from_millis(10));
         looks += 1;
     }
@@ -462,9 +586,78 @@ fn a_run_on_a_raw_disk_does_not_go_by_a_header_its_guest_forged() {
         .arg("1M")
         .status();
     assert!(made.unwrap().success());
+    fs::OpenOptions::new().write(true).open(&forged).unwrap().set_len(512 * 1024).unwrap();
     let machine =
         Machine { disk: forged.display().to_string(), vmm_backend: VmmBackend::Native, ..machine.clone() };
     ThrowawayRun::prepare(&context, &machine, VmmBackend::Native).unwrap();
-    let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..machine };
-    assert!(ThrowawayRun::prepare(&context, &on_qemu, VmmBackend::Qemu).is_err());
+    let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, disk_format: Some(DiskFormat::Raw), ..machine };
+    let run = ThrowawayRun::prepare(&context, &on_qemu, VmmBackend::Qemu).unwrap();
+    let overlay = by_descriptor(&run.files()[0]);
+    let info = crate::disk_image::disk_info(&overlay, DiskFormat::Qcow2).unwrap();
+    assert_eq!(info["backing-filename-format"], "raw");
+    assert_eq!(info["virtual-size"], fs::metadata(&on_qemu.disk).unwrap().len());
+}
+
+#[test]
+fn a_qemu_run_writes_only_the_overlay_above_its_read_only_raw_disk() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = Machine {
+        disk: scratch.write("base.raw", [17; 65536]).display().to_string(),
+        disk_format: Some(DiskFormat::Raw),
+        ..throwaway(&scratch, &context)
+    };
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    let overlay = by_descriptor(&run.files()[0]);
+    assert!(qemu_io(&overlay, "read -P 17 0 64k"));
+    assert!(qemu_io(&overlay, "write -P 34 0 64k"));
+    assert_eq!(fs::read(&machine.disk).unwrap(), vec![17; 65536]);
+    let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
+    let plan = run.applied_to(&plan).unwrap();
+    assert_eq!(plan.checked_backing_files().unwrap(), [PathBuf::from(&machine.disk)]);
+    assert_eq!(plan.disk_chain()[0].format, "raw");
+    let args = plan.qemu_arguments();
+    let image = args.windows(2).find(|words| words[0] == "-blockdev").unwrap();
+    let node: serde_json::Value = serde_json::from_str(&image[1]).unwrap();
+    assert_eq!(node["driver"], "qcow2");
+    assert_eq!(node["backing"]["driver"], "raw");
+    assert!(node["backing"].get("backing").is_none());
+}
+
+/// The app went in the middle of making a copy that was to go one to keep. Long after, it is a throwaway again.
+#[test]
+fn a_copy_that_is_to_be_kept_is_never_deleted_however_that_was_cut_short() {
+    for points in 0..5 {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = throwaway(&scratch, &context);
+        crate::lease::write(&machine.folder(&context), &machine.id, None, true).unwrap();
+        note_started(&context, &machine);
+        crate::cut::run_cut_at(points, || set_throwaway(&context, &mut machine.clone(), false).unwrap());
+        let mut now = crate::machine::load(&context, &machine.id).unwrap();
+        for on in [false, true] {
+            set_throwaway(&context, &mut now, on).unwrap();
+        }
+        assert!(delete_finished(&context, true).deleted.is_empty(), "cut at {points}");
+        assert!(Path::new(&machine.disk).is_file());
+    }
+}
+
+#[test]
+fn the_note_of_sealed_requests_is_written_through_no_link() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = throwaway(&scratch, &context);
+    let folder = machine.folder(&context);
+    crate::agent_link::write_mark(&context, &machine).unwrap();
+    keep_notes(&folder).unwrap();
+    let theirs = scratch.write("theirs", "somebody else's");
+    let mark = folder.join(crate::agent_link::MARK_FILE);
+    fs::remove_file(&mark).unwrap();
+    std::os::unix::fs::symlink(&theirs, &mark).unwrap();
+    restore_notes(&context, &machine).unwrap_err();
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "somebody else's");
+    fs::remove_file(&mark).unwrap();
+    restore_notes(&context, &machine).unwrap();
+    assert_eq!(fs::metadata(&mark).unwrap().mode() & 0o777, 0o600);
 }

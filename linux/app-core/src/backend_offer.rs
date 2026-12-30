@@ -4,13 +4,15 @@
 
 use crate::actions::{leave_virtio, virtio_disk_is_leaving};
 use crate::backend_switch::{
-    check_all_room, check_no_raw_snapshots, check_no_snapshots, check_off, check_to_native,
-    first_start_is_due, rewrites, wanted,
+    check_all_room, check_formats, check_no_raw_snapshots, check_no_snapshots, check_off, check_to_native,
+    direct, first_start_is_due, rewrites, wanted,
 };
 use crate::context::Context;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::host::GIB;
 use crate::machine::{Kind, Machine};
+use crate::native_limits::override_note;
 use crate::old_disk::{going_to, old_disk};
 use crate::vmm_backend::{VmmBackend, find_native_vmm_binaries};
 
@@ -19,6 +21,15 @@ const FIRST_START_DUE: &str = "Windows' disk was moved to another controller, an
 const THROWAWAY_ON_VIRTIO: &str = "Windows starts from a virtio disk here, which the other backend's is \
                                    another device to, and a throwaway's disk stays where it is. Turn Throwaway \
                                    off first.";
+
+/// The firmware's program is another one there, which a BitLocker bound to more than Secure Boot notices.
+pub const BITLOCKER: &str =
+    "If BitLocker is on in Windows, have its recovery key at hand, as the first start there may ask for it.";
+
+/// What to say of BitLocker before a switch, for a machine with the TPM it needs.
+pub fn bitlocker_note(machine: &Machine) -> Option<&'static str> {
+    machine.tpm.then_some(BITLOCKER)
+}
 
 /// How a machine that is off stands to a switch to the backend it isn't on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +80,14 @@ pub fn offer(context: &Context, machine: &Machine) -> Option<Offer> {
     Some(Offer { standing, kept: kept(context, machine) })
 }
 
+/// The page can offer a direct switch when the user opted in. Confirming it still checks the
+/// actual daemon, disk and jail. A machine can return to QEMU even without those tools.
+pub fn copy_only(machine: &Machine) -> bool {
+    DiskFormat::of_main(machine) == DiskFormat::Qcow2
+        && other(machine) == VmmBackend::Native
+        && !crate::qcow2::enabled()
+}
+
 /// Only what is looked at without a lock on a disk, as a start could find that one in its way.
 fn stands(context: &Context, machine: &Machine) -> Result<Standing> {
     check_off(context, machine)?;
@@ -86,8 +105,9 @@ fn stands(context: &Context, machine: &Machine) -> Result<Standing> {
             (false, false) => Ok(Standing::OnVirtio),
         };
     }
-    check_no_snapshots(context, machine)?;
-    if to == VmmBackend::Native {
+    check_formats(machine, to)?;
+    if copy_only(machine) {
+        check_no_snapshots(context, machine)?;
         check_no_raw_snapshots(context, machine)?;
     }
     Ok(Standing::Ready)
@@ -108,7 +128,7 @@ fn kept(context: &Context, machine: &Machine) -> Option<Kept> {
 
 /// What a switch to the backend the machine isn't on takes, for the question before it, or why there can't be
 /// one now. It reads through the disks, which holds them for that long.
-pub fn plan(context: &Context, machine: &Machine) -> Result<String> {
+pub fn plan(context: &Context, machine: &Machine, keep_old: bool) -> Result<String> {
     match stands(context, machine)? {
         Standing::Ready => {}
         Standing::Refused(why) => return Err(Failure(why)),
@@ -118,23 +138,45 @@ pub fn plan(context: &Context, machine: &Machine) -> Result<String> {
     }
     let to = other(machine);
     let without = if to == VmmBackend::Native { check_to_native(context, machine)? } else { None };
-    let bytes = check_all_room(&rewrites(machine, &wanted(machine, to)?)?)?;
-    let mut words = format!(
-        "Its disk is written again for the other backend, which takes up to {:.1} GiB and can take some \
-         minutes. The one it has now stays, and the machine can go back to it.",
-        bytes as f64 / GIB as f64
-    );
+    let mut words = if keep_old {
+        check_no_snapshots(context, machine)?;
+        if to == VmmBackend::Native {
+            check_no_raw_snapshots(context, machine)?;
+            if DiskFormat::of_main(machine) == DiskFormat::Raw {
+                direct::check_images(context, machine, to)?;
+            }
+        }
+        let copies = rewrites(machine, &wanted(machine, to)?)?;
+        if copies.is_empty() {
+            return Err(Failure::new("This switch can keep the same disks. Switch without --keep-old."));
+        }
+        let bytes = check_all_room(&copies)?;
+        format!(
+            "Its disk is written again for the other backend, which takes up to {:.1} GiB and can take some \
+             minutes. The original disks stay, and the machine can go back to them.",
+            bytes as f64 / GIB as f64
+        )
+    } else {
+        direct::check_images(context, machine, to)?;
+        "The same disks stay in use. Changes made on either backend stay when you switch back. \
+         No copy is made."
+            .to_owned()
+    };
     if machine.kind == Kind::Windows {
         words.push_str(
             " Windows sees a new network card there, so an address set by hand has to be set again.",
         );
     }
+    if let Some(note) = override_note(to) {
+        words = format!("{words} {note}");
+    }
+    if let Some(note) = bitlocker_note(machine) {
+        words = format!("{words} {note}");
+    }
     if let Some(without) = without {
         words = format!("{words} {without}");
     }
-    if to == VmmBackend::Native {
-        words.push_str(" While it is on the native backend, an older Guesthouse can't open this machine.");
-    }
+    words.push_str(" Older versions of Guesthouse cannot open the new settings, even after switching back.");
     Ok(words)
 }
 

@@ -47,8 +47,8 @@ const KIND: usize = 0x1E6;
 /// The guest's colour formats a primary can have, by the WDK's numbers, with the driver's own.
 pub(super) const COLOURS: [(u32, u8); 2] = [(21, 0x07), (22, 0x09)];
 const PIXEL_BYTES: u32 = 4;
-/// Rows of a tiled surface start on this many bytes.
-const PITCH_ALIGN: u32 = 128;
+/// Rows of a tiled surface start on a GOB boundary (64 bytes).
+const PITCH_ALIGN: u32 = GOB_WIDTH as u32;
 /// The highest block the guest's driver gives a screen: sixteen GOBs.
 const SCREEN_BLOCK: u32 = 4;
 
@@ -63,7 +63,8 @@ pub struct Blocks {
 fn blocks(surface: &StandardSurface) -> Option<Blocks> {
     let pitch = surface.width.checked_mul(PIXEL_BYTES)?.checked_next_multiple_of(PITCH_ALIGN)?;
     let gobs_high = u64::from(surface.height).div_ceil(GOB_HEIGHT);
-    let block = (0..SCREEN_BLOCK).find(|&block| 1 << block >= gobs_high).unwrap_or(SCREEN_BLOCK);
+    // Heights up to 512 rows (64 GOBs) use block 3; taller screens use block 4.
+    let block = if gobs_high <= 64 { 3 } else { SCREEN_BLOCK };
     let bytes = surface_bytes(pitch, surface.height, block)?;
     Some(Blocks { pitch, block, bytes })
 }
@@ -185,5 +186,44 @@ mod tests {
     fn the_guest_is_told_what_was_described() {
         let told = allocation::described(&data(LAYOUT, &surface(1, 21)).unwrap()).unwrap();
         assert_eq!((told.width, told.height, told.refresh), (1920, 1080, (0xFFFF_FFFE, 0xFFFF_FFFE)));
+    }
+
+    #[test]
+    fn a_short_screen_uses_block_three() {
+        let short = StandardSurface { height: 60, ..surface(1, 21) };
+        assert_eq!(blocks_of(&short).unwrap().block, 3);
+    }
+
+    #[test]
+    fn common_screen_sizes_match_driver_geometry() {
+        let cases: [(u32, u32, u32, u32, u32, u32, u64); 15] = [
+            (640, 480, 2560, 3, 40, 8, 0x140000),
+            (720, 400, 2880, 3, 45, 7, 0x13b000),
+            (720, 480, 2880, 3, 45, 8, 0x168000),
+            (720, 576, 2880, 4, 45, 5, 0x1c2000),
+            (800, 600, 3200, 4, 50, 5, 0x1f4000),
+            (1024, 768, 4096, 4, 64, 6, 0x300000),
+            (1280, 720, 5120, 4, 80, 6, 0x3c0000),
+            (1360, 768, 5440, 4, 85, 6, 0x3fc000),
+            (1366, 768, 5504, 4, 86, 6, 0x408000),
+            (1600, 900, 6400, 4, 100, 8, 0x640000),
+            (1680, 1050, 6720, 4, 105, 9, 0x762000),
+            (1920, 1080, 7680, 4, 120, 9, 0x870000),
+            (2560, 1440, 10240, 4, 160, 12, 0xf00000),
+            (3440, 1440, 13760, 4, 215, 12, 0x1428000),
+            (3840, 2160, 15360, 4, 240, 17, 0x1fe0000),
+        ];
+        for (width, height, pitch, block, cols, rows, bytes) in cases {
+            let s =
+                StandardSurface { kind: 1, width, height, format: 21, pitch: 0, refresh: (60, 1), source: 0 };
+            let got = blocks_of(&s).unwrap();
+            assert_eq!(got, Blocks { pitch, block, bytes }, "{width}x{height}");
+            let raw = data(LAYOUT, &s).unwrap();
+            assert_eq!(word(&raw, LAYOUT.pitch), pitch, "{width}x{height} pitch");
+            assert_eq!(word(&raw, LAYOUT.tiling), block, "{width}x{height} block");
+            assert_eq!(word(&raw, LAYOUT.columns), cols, "{width}x{height} cols");
+            assert_eq!(word(&raw, LAYOUT.rows), rows, "{width}x{height} rows");
+            assert_eq!(word(&raw, LAYOUT.total_size), bytes as u32, "{width}x{height} bytes");
+        }
     }
 }

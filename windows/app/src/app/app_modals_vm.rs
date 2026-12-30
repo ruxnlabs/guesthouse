@@ -1,9 +1,10 @@
 //! View-model builders for Command Palette, Settings, Problem Report, and Confirmation Dialogs.
 
+use guesthouse_control::System;
 use guesthouse_control::report::ProblemKind;
 use guesthouse_ui::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm};
 
-use super::{Main, Page, ReportStage};
+use super::{Main, Page, ReportStage, VmmMoveAsk};
 use crate::hyper_v::Feature;
 use crate::palette::shuts_down_from_inside;
 use crate::preferences::WhenOut;
@@ -222,6 +223,50 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             destructive: true,
             confirm_enabled: true,
             kind: DialogKind::RollbackSnapshot { machine: ask.machine.clone(), snapshot: ask.label.clone() },
+        });
+    }
+    if let Some(ask) = &main.vmm_move_ask {
+        let (title, body, confirm_label, destructive) = match ask {
+            VmmMoveAsk::ToNative(name) => {
+                let system =
+                    main.status().and_then(|s| s.machines.iter().find(|m| m.name == *name)).map(|m| m.system);
+                let note = match system {
+                    Some(System::Windows) => {
+                        "BitLocker must be turned off and fully decrypted first. The service turns on \
+                         stornvme offline, creates a new empty TPM, and keeps a snapshot so you can move \
+                         back to Hyper-V if needed."
+                    }
+                    _ => {
+                        "The guest needs virtio_pci and virtio_blk in its initramfs and a boot loader at \
+                         \\EFI\\BOOT\\BOOTX64.EFI. A snapshot is kept so you can move back to Hyper-V if \
+                         needed."
+                    }
+                };
+                (format!("Move {name} to Native Backend?"), note.into(), "Move to Native", false)
+            }
+            VmmMoveAsk::BackToHyperV(name) => (
+                format!("Move {name} back to Hyper-V?"),
+                "This reverts to the pre-move snapshot. Anything written since the move will be lost.".into(),
+                "Move Back",
+                true,
+            ),
+            VmmMoveAsk::KeepNative(name) => (
+                format!("Keep {name} on Native Backend?"),
+                "This permanently deletes the pre-move snapshot and Hyper-V state. You will not be able to \
+                 move this machine back to Hyper-V."
+                    .into(),
+                "Keep on Native",
+                true,
+            ),
+        };
+        return Some(DialogVm {
+            title,
+            body,
+            confirm_label: confirm_label.into(),
+            cancel_label: "Cancel".into(),
+            destructive,
+            confirm_enabled: true,
+            kind: DialogKind::RestartComputer,
         });
     }
     if let Some(feature) = main.feature_ask {

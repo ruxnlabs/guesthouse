@@ -260,7 +260,7 @@ fn what_runs_beside_it_is_said_last_in_this_order() {
             NO_VCACHE.to_owned(),
             "This machine is running.".to_owned(),
             "The drive ata-Gone_1 is missing. Plug it in again, or remove it in the settings.".to_owned(),
-            "All 4 slots are taken, 2 of them by another user or install on this PC.".to_owned(),
+            "Slot 0 already has a VM running.".to_owned(),
             VCACHE_TAKEN.to_owned(),
             format!("TCP port {port} on this PC is in use by another program."),
         ]

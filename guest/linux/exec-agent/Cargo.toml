@@ -1,0 +1,22 @@
+[package]
+name = "guesthouse-exec-agent"
+description = "Runs guest commands inside a Linux guest over the wire format v1 stream, with cgroup v2 process-tree containment and account switching."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+# Only meaningful on Linux guests; builds as a stub elsewhere so workspace checks work on every host.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Shared wire format v1 framing, session state, credit accounting, and result types.
+guesthouse-guest-exec.workspace = true
+# User lookup, credential switching (setgroups/setgid/setuid), non-blocking fd polling, and pre_exec cgroup placement.
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The host's end of the port, which the tests have an agent die under.
+guesthouse-agent-broker.workspace = true
+
+[lints]
+workspace = true

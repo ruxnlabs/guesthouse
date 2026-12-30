@@ -1,6 +1,7 @@
 //! Whose card it is, and all that differs by that.
 
 pub mod amd;
+pub mod intel;
 pub mod nvidia;
 
 use std::borrow::Cow;
@@ -11,18 +12,21 @@ pub enum Vendor {
     Amd,
     /// Only tried on one card so far.
     Nvidia,
+    /// Only tried on one card so far.
+    Intel,
 }
 
 impl Vendor {
     /// By the number the card has on the PCI bus.
     pub fn from_pci(vendor: u16) -> Option<Self> {
-        [Self::Amd, Self::Nvidia].into_iter().find(|one| one.pci() == vendor)
+        [Self::Amd, Self::Nvidia, Self::Intel].into_iter().find(|one| one.pci() == vendor)
     }
 
     pub fn pci(self) -> u16 {
         match self {
             Self::Amd => 0x1002,
             Self::Nvidia => 0x10DE,
+            Self::Intel => 0x8086,
         }
     }
 
@@ -30,6 +34,7 @@ impl Vendor {
         match self {
             Self::Amd => "AMD graphics",
             Self::Nvidia => "NVIDIA graphics",
+            Self::Intel => "Intel graphics",
         }
     }
 
@@ -37,7 +42,7 @@ impl Vendor {
     pub fn caution(self) -> &'static str {
         match self {
             Self::Amd => "",
-            Self::Nvidia => " (only tried on one card so far)",
+            Self::Nvidia | Self::Intel => " (only tried on one card so far)",
         }
     }
 
@@ -46,6 +51,7 @@ impl Vendor {
         match self {
             Self::Amd => Box::new(amd::Amd::new(family)),
             Self::Nvidia => Box::new(nvidia::Nvidia),
+            Self::Intel => Box::new(intel::Intel),
         }
     }
 }
@@ -64,6 +70,8 @@ pub enum Names {
     Program,
     /// An event, by its handle of 64 bits. Which of those that a context names.
     Event(usize),
+    /// A guest pointer or count that is zeroed for the host driver and restored on return.
+    Zero(usize),
 }
 
 /// Where it does that.
@@ -158,8 +166,9 @@ pub trait Rules: Send + Sync {
         Vec::new()
     }
 
-    /// Checks a new hardware queue's private data, and says where its ring is.
-    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Ring, Why>;
+    /// Checks a new hardware queue's private data, and says where its ring is, or `None` when the queue brings no ring
+    /// of its own.
+    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Option<Ring>, Why>;
 
     fn queue_submission(&self, private: &[u8], odd: Odd<'_>) -> Result<(), Why>;
 

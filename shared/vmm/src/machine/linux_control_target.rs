@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Linux `x86_64` [`VmControlTarget`] implementation and quiescent `EventPoller`-based
-//! `SIGTERM`/`SIGINT` signal watcher for `guesthouse-vmm`.
+//! termination signal watcher for `guesthouse-vmm`.
 
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -25,7 +25,6 @@ use crate::pci::{AhciPci, GuesthouseBusPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::last_saves::LastSaves;
-use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, DiscError, VmControlTarget, VmStatus, VmmInputEvent};
 use crate::virtio::VirtioBlkDevice;
 
@@ -50,6 +49,7 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) pflash1: Option<Arc<X86PFlash>>,
     /// The controller the machine's own disk is on. That disk is the first of its kind in the lists below.
     pub(crate) primary_disk: Option<DiskController>,
+    pub(crate) disk_errors: crate::storage::write_errors::DiskErrors,
     pub(crate) nvme_primary: Option<Arc<NvmePci>>,
     pub(crate) nvme_extras: Vec<Arc<NvmePci>>,
     pub(crate) blk_devices: Vec<Arc<VirtioBlkDevice>>,
@@ -60,11 +60,16 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) usb_helper: Option<Arc<guesthouse_bus_host::UsbHelperClient>>,
     pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
+    pub(crate) netvsp: Vec<super::net_cards::netvsp::Control>,
+    pub(crate) net_cards: Vec<Arc<crate::virtio::HelperNetCard>>,
+    pub(crate) hvsock: Option<Arc<super::hvsock::Hub>>,
     pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) ramfb: Option<Arc<RamFb>>,
     pub(crate) input: MachineInputRouter,
     pub(crate) mixer: Mutex<(u8, bool)>,
     pub(crate) sandbox_report: Arc<OnceLock<SandboxReport>>,
+    pub(crate) gpupv_error: Arc<OnceLock<String>>,
+    pub(crate) huge_pages: Option<crate::mem::Parking>,
 }
 
 pub(crate) fn last_saves(
@@ -82,6 +87,18 @@ pub(crate) fn last_saves(
 }
 
 impl LinuxControlTarget {
+    fn pause_network(&self, paused: bool) {
+        for card in &self.netvsp {
+            card.set_paused(paused);
+        }
+        for card in &self.net_cards {
+            card.set_paused(paused);
+        }
+        for hub in self.guesthouse_bus.iter().chain(&self.link_bus) {
+            hub.host().set_network_paused(paused);
+        }
+    }
+
     /// Returns `true` when `ramfb` is installed and has an active guest framebuffer configuration.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ramfb_active(&self) -> bool {
@@ -110,19 +127,28 @@ impl VmControlTarget for LinuxControlTarget {
 
     fn stop(&self) -> Result<(), String> {
         // 1. Synchronously pause all KVM vCPUs and freeze `KvmVmClock` (`KVM_GET_CLOCK`).
-        self.coord.stop().map_err(|e| e.to_string())?;
+        let _turn = self.coord.stop_for_devices().map_err(|e| e.to_string())?;
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
+        }
+        self.pause_network(true);
+        if let Some(hub) = &self.hvsock {
+            hub.set_paused(true);
+        }
+        if let Some(huge_pages) = &self.huge_pages {
+            huge_pages.set_paused(true);
         }
         // 2. Flush all block devices and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks, stick);
-        if let Some(nvram) = &self.pflash1
-            && let Err(err) = nvram.flush()
-        {
-            errors.push(format!("flush OVMF NVRAM failed: {err}"));
-        }
+        let nvram = self.pflash1.clone().map(|vars| Box::new(move || vars.flush()) as _);
+        let errors = match self.disk_errors.flush_time() {
+            Ok(time) => {
+                let held = || self.disk_errors.flush_time().err();
+                flush_disks(time, nvme, &self.blk_devices, &self.sata_disks, stick, nvram, &held)
+            }
+            Err(why) => vec![why],
+        };
         // 3. Notify Guesthouse-Bus and park the `ramfb` publisher (0 idle wakeups while paused).
         for kb in self.guesthouse_bus.iter().chain(&self.link_bus) {
             kb.vm_state_change(false);
@@ -137,9 +163,8 @@ impl VmControlTarget for LinuxControlTarget {
     }
 
     fn cont(&self) -> Result<(), String> {
-        let was_paused = self.coord.status().paused;
         // 1. Restore `KvmVmClock` (`KVM_SET_CLOCK`) and resume all KVM vCPUs.
-        self.coord.cont().map_err(|e| e.to_string())?;
+        let (_turn, was_paused) = self.coord.cont_for_devices().map_err(|e| e.to_string())?;
         // 2. Strictly AFTER `cont()` refreshes clock offset, notify Guesthouse-Bus and resume `ramfb`.
         for kb in self.guesthouse_bus.iter().chain(&self.link_bus) {
             kb.vm_state_change(true);
@@ -149,6 +174,13 @@ impl VmControlTarget for LinuxControlTarget {
         }
         if let Some(sound) = &self.sound {
             sound.set_paused(false);
+        }
+        self.pause_network(false);
+        if let Some(hub) = &self.hvsock {
+            hub.set_paused(false);
+        }
+        if let Some(huge_pages) = &self.huge_pages {
+            huge_pages.set_paused(false);
         }
         // 3. The guest's wall clock is behind now. A `cont` on a running VM must not touch it.
         if was_paused && let Some(ref timesync) = self.timesync {
@@ -168,11 +200,7 @@ impl VmControlTarget for LinuxControlTarget {
     fn reset(&self) -> Result<(), String> {
         // Like QEMU, acknowledge once the reset is latched: from here on no old guest code runs.
         // The machine thread carries it out, whether the VM is running or stopped.
-        if self.coord.is_shutting_down() {
-            return Err("the VM is shutting down".to_string());
-        }
-        self.coord.request_reset(ResetCause::Host);
-        Ok(())
+        self.coord.try_request_reset(ResetCause::Host).map_err(str::to_owned)
     }
 
     fn quit(&self) {
@@ -253,11 +281,17 @@ impl VmControlTarget for LinuxControlTarget {
         self.xhci.as_ref().map(|x| x.usb_list()).unwrap_or_default()
     }
 
-    fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: OwnedFd,
+    ) -> Result<(), String> {
         let (Some(xhci), Some(client)) = (self.xhci.as_ref(), self.usb_helper.as_ref()) else {
             return Err("USB passthrough is not enabled on this machine.".to_string());
         };
-        xhci.attach_passthrough(client, device_id, vendor_id, product_id).map(|_| ())
+        xhci.attach_passthrough_with_fd(client, device_id, vendor_id, product_id, Some(device)).map(|_| ())
     }
 
     fn usb_detach(&self, device_id: &str) -> Result<(), String> {
@@ -298,11 +332,19 @@ impl VmControlTarget for LinuxControlTarget {
             None => ("unknown", Vec::new()),
         }
     }
+
+    fn gpupv_error(&self) -> Option<String> {
+        self.gpupv_error.get().cloned()
+    }
 }
 
-/// Async-signal-safe `SIGTERM` / `SIGINT` watcher backed by a self-pipe and [`EventPoller`]
+/// Async-signal-safe termination watcher backed by a self-pipe and [`EventPoller`]
 /// (`timeout = None` -> 0 idle wakeups/s).
+///
+/// A session that ends sends SIGHUP right behind SIGTERM, so both ask for the same end. Kept until the
+/// devices are gone, as either can come again while they close. That has a time limit of its own.
 pub(crate) struct LinuxSignalWatcher {
+    signals: Vec<libc::c_int>,
     write_fd: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
@@ -353,6 +395,7 @@ impl LinuxSignalWatcher {
             }
         })?;
 
+        let signals = crate::os::ending_signals();
         // Publish pipe fd and install handlers strictly AFTER thread spawn succeeds.
         LINUX_SIGNAL_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
         // SAFETY: `handle_linux_termination_signal` only executes async-signal-safe `write(2)`.
@@ -361,25 +404,27 @@ impl LinuxSignalWatcher {
             sa.sa_sigaction = handle_linux_termination_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = 0;
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            for &signal in &signals {
+                libc::sigaction(signal, &sa, std::ptr::null_mut());
+            }
         }
 
-        Ok(Self { write_fd, thread: Some(thread) })
+        Ok(Self { signals, write_fd, thread: Some(thread) })
     }
 }
 
 impl Drop for LinuxSignalWatcher {
     fn drop(&mut self) {
         LINUX_SIGNAL_PIPE_WR.store(-1, Ordering::Release);
-        // SAFETY: restoring `SIG_DFL` for `SIGTERM` and `SIGINT`.
+        // SAFETY: restoring `SIG_DFL` for the signals installed above.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = 0;
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            for &signal in &self.signals {
+                libc::sigaction(signal, &sa, std::ptr::null_mut());
+            }
         }
         let sentinel = [2u8; 1];
         // SAFETY: non-blocking write of sentinel byte 2 to wake `EventPoller`.
@@ -471,6 +516,42 @@ mod tests {
         fn send_msi_message(&self, _msg: MsiMessage) -> Result<(), VmmError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_session_that_ends_asks_for_the_same_end_as_sigterm_unless_hangups_are_ignored() {
+        const CHILD: &str = "GH_TEST_HANGUP";
+        let name = "machine::linux_control_target::tests::a_session_that_ends_asks_for_the_same_end_as_sigterm_unless_hangups_are_ignored";
+        let Some(ignored) = std::env::var_os(CHILD) else {
+            for ignored in ["no", "yes"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(CHILD, ignored)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ignored: {ignored}, {status}");
+            }
+            return;
+        };
+        // SAFETY: this process runs only this test, with its own signal handlers.
+        let raise = |signal| assert_eq!(unsafe { libc::raise(signal) }, 0);
+        let ignored = ignored == "yes";
+        // As `nohup` leaves it, and otherwise not as whoever runs the tests has it.
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGHUP, if ignored { libc::SIG_IGN } else { libc::SIG_DFL }) };
+        let coord = Arc::new(KvmVmCoordinator::new(1, Arc::new(MockClock::new())));
+        let _watch = LinuxSignalWatcher::install(coord.clone()).unwrap();
+        raise(libc::SIGHUP);
+        if ignored {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!coord.is_shutting_down());
+            raise(libc::SIGTERM);
+        }
+        crate::storage::held_disk::until("shutdown", || coord.is_shutting_down());
+        assert!(matches!(coord.exit_reason(), Some(ExitReason::Quit)));
+        // Neither may end the process while the devices close.
+        raise(libc::SIGTERM);
+        raise(libc::SIGHUP);
     }
 
     struct MockClock {
@@ -602,11 +683,17 @@ mod tests {
             usb_helper: None,
             guesthouse_bus: None,
             timesync: None,
+            disk_errors: Default::default(),
+            netvsp: Vec::new(),
+            net_cards: Vec::new(),
+            hvsock: None,
             link_bus: None,
             ramfb: Some(Arc::clone(&ramfb)),
             input: MachineInputRouter::with_com1(None, None, Arc::clone(&com1)),
             mixer: Mutex::new((204, false)),
             sandbox_report,
+            gpupv_error: Arc::new(OnceLock::new()),
+            huge_pages: None,
         };
 
         // 1. Status & sandbox RPC check.
@@ -619,6 +706,11 @@ mod tests {
         assert_eq!(st_json["cpus"], 2);
         assert_eq!(st_json["tso"], true);
         assert_eq!(st_json["sandbox"], "applied");
+        assert!(st_json.get("gpupv_error").is_none());
+
+        let _ = target.gpupv_error.set("gpupv-vgpu relay stopped: broken pipe".to_string());
+        let (st_err, _) = dispatch_rpc(&json!({"op": "status"}), &target);
+        assert_eq!(st_err["gpupv_error"], "gpupv-vgpu relay stopped: broken pipe");
 
         // 2. Configure ramfb framebuffer -> becomes active and publishes initial frame.
         let fb_gpa = 0x1_0000u64;
@@ -725,7 +817,20 @@ mod tests {
         struct MockUsbBackend(Mutex<Vec<u32>>);
 
         impl UsbHostBackend for MockUsbBackend {
-            fn open(&self, _id: &str, vid: u16, pid: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+            fn open(&self, _: &str, _: u16, _: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+                Err("missing descriptor".into())
+            }
+
+            fn open_fd(
+                &self,
+                _id: &str,
+                vid: u16,
+                pid: u16,
+                fd: OwnedFd,
+            ) -> Result<(u32, UsbDeviceSpeed), String> {
+                use std::os::unix::fs::MetadataExt;
+                let handed = std::fs::File::from(fd).metadata().unwrap();
+                assert_eq!(handed.rdev(), std::fs::metadata("/dev/null").unwrap().rdev());
                 assert_eq!((vid, pid), (0x1050, 0x0407));
                 Ok((7, UsbDeviceSpeed::High))
             }
@@ -787,6 +892,7 @@ mod tests {
         );
         let nvram = Arc::new(X86PFlash::from_bytes_nvram(vec![0xffu8; 4096], true));
 
+        let parking = crate::mem::Parking::default();
         let target = LinuxControlTarget {
             coord,
             acpi_ged,
@@ -803,44 +909,73 @@ mod tests {
             usb_helper: Some(Arc::clone(&client)),
             guesthouse_bus: None,
             timesync: None,
+            disk_errors: Default::default(),
+            netvsp: Vec::new(),
+            net_cards: Vec::new(),
+            hvsock: None,
             link_bus: None,
             ramfb: None,
             input: MachineInputRouter::with_com1(None, Some(Arc::clone(&xhci)), com1),
             mixer: Mutex::new((204, false)),
             sandbox_report: Arc::new(OnceLock::new()),
+            gpupv_error: Arc::new(OnceLock::new()),
+            huge_pages: Some(parking.clone()),
         };
 
         // Initially empty.
         let (list0, _) = dispatch_rpc(&json!({"op": "usb_list"}), &target);
         assert_eq!(list0, json!({"ok": true, "devices": []}));
 
-        // Attach via JSON RPC.
-        let (attach_rep, _) = dispatch_rpc(
-            &json!({"op": "usb_attach", "device_id": "usb-1-2", "vendor_id": 0x1050, "product_id": 0x0407}),
-            &target,
-        );
-        assert_eq!(attach_rep["ok"], true);
+        let request = json!({
+            "op": "usb_attach", "device_id": "usb-1-2", "vendor_id": 0x1050, "product_id": 0x0407,
+            "use_fd": true
+        });
+        assert_eq!(dispatch_rpc(&request, &target).0["ok"], false, "an address is no device");
+        assert!(target.usb_list().is_empty());
+        // Include both socket hops and the worker queue between them.
+        let control = dir.path().join("vmm.sock");
+        let target = Arc::new(target);
+        let mut server = crate::control::ControlServer::start(control.clone(), target.clone()).unwrap();
+        let mut socket = std::os::unix::net::UnixStream::connect(&control).unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let chosen = std::fs::File::open("/dev/null").unwrap();
+        crate::control::send_with_fds(
+            socket.as_raw_fd(),
+            format!("{request}\n").as_bytes(),
+            &[chosen.as_raw_fd()],
+        )
+        .unwrap();
+        drop(chosen);
+        let mut reply = [0; 12];
+        std::io::Read::read_exact(&mut socket, &mut reply).unwrap();
+        assert_eq!(&reply, b"{\"ok\":true}\n");
+        server.shutdown();
         assert_eq!(target.usb_list(), vec!["usb-1-2"]);
 
-        let (list1, _) = dispatch_rpc(&json!({"op": "usb_list"}), &target);
+        let (list1, _) = dispatch_rpc(&json!({"op": "usb_list"}), target.as_ref());
         assert_eq!(list1, json!({"ok": true, "devices": ["usb-1-2"]}));
 
         // Duplicate attach fails cleanly.
-        assert!(target.usb_attach("usb-1-2", 0x1050, 0x0407).is_err());
+        let other = std::fs::File::open("/dev/null").unwrap();
+        assert!(target.usb_attach("usb-1-2", 0x1050, 0x0407, other.into()).is_err());
 
         // Detach via JSON RPC closes backend handle.
-        let (detach_rep, _) = dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-1-2"}), &target);
+        let (detach_rep, _) =
+            dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-1-2"}), target.as_ref());
         assert_eq!(detach_rep["ok"], true);
         assert!(target.usb_list().is_empty());
         assert_eq!(*backend.0.lock().unwrap(), vec![7]);
 
         // Detaching unknown device fails cleanly.
-        let (detach_err, _) = dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), &target);
+        let (detach_err, _) =
+            dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), target.as_ref());
         assert_eq!(detach_err["ok"], false);
 
-        // stop() flushes X86PFlash cleanly.
+        // stop() flushes X86PFlash cleanly, and no thread takes memory for the guest until cont().
         target.stop().unwrap();
+        assert!(parking.is_parked());
         target.cont().unwrap();
+        assert!(!parking.is_parked());
 
         drop(target);
         drop(client);

@@ -8,10 +8,10 @@ use guesthouse_hcs::whp;
 
 /// Whether a machine of the app's may start on Guesthouse's own VMM. **This is the one place that switches it on.**
 ///
-/// It's off until machines of the installed app have been seen on it from their making to their shutdown. The
-/// service's checks of a machine's disk, for which it was off before, are there. Until it's on, nothing of it shows
-/// in the app, and no machine starts.
-pub(super) const MAY_START: bool = false;
+/// The app shows the Native Backend switch when every part is installed and Windows Hypervisor Platform is on, and
+/// names anything that is missing otherwise.
+pub(super) const MAY_START: bool = true;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const NOT_YET: &str = "Guesthouse's own VMM isn't ready to run machines yet. Turn off Native \
                                   Backend on the machine's Hardware page, and Hyper-V runs it.";
 

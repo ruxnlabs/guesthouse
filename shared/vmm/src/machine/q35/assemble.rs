@@ -136,6 +136,8 @@ pub(crate) struct Q35Builder<'a> {
     nvme_extras: Vec<Arc<NvmePci>>,
     blk_devices: Vec<Arc<VirtioBlkDevice>>,
     sata_disks: Vec<Arc<AhciPci>>,
+    #[cfg(target_os = "linux")]
+    disk_errors: crate::storage::write_errors::DiskErrors,
     xhci: Option<Arc<XhciPci>>,
     ahci: Option<Arc<AhciPci>>,
     /// The firmware's variables, if this process keeps them.
@@ -179,6 +181,8 @@ pub(crate) struct Q35Board {
     pub(crate) blk_devices: Vec<Arc<VirtioBlkDevice>>,
     /// Each SATA disk's controller.
     pub(crate) sata_disks: Vec<Arc<AhciPci>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) disk_errors: crate::storage::write_errors::DiskErrors,
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) xhci: Option<Arc<XhciPci>>,
     #[cfg_attr(windows, allow(dead_code))]
@@ -280,6 +284,8 @@ impl<'a> Q35Builder<'a> {
         let mut nvme_extras: Vec<Arc<NvmePci>> = Vec::new();
         let mut blk_devices: Vec<Arc<VirtioBlkDevice>> = Vec::new();
         let mut sata_disks: Vec<Arc<AhciPci>> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let disk_errors = crate::storage::write_errors::DiskErrors::for_machine(cfg.pause_on_disk_full);
         for (idx, disk) in cfg.disks.iter().enumerate() {
             let controller = disk.effective_controller(cfg.disk_controller);
             let (bdf, serial) = if idx == 0 {
@@ -294,6 +300,8 @@ impl<'a> Q35Builder<'a> {
                 )
             };
             let backend = open_machine_disk(cfg, disk, serial.clone())?;
+            #[cfg(target_os = "linux")]
+            let backend = disk_errors.watch(idx, backend);
             match controller {
                 DiskController::Nvme => {
                     let intx_intid = GSI_PCIE_INTA + (u32::from(bdf.dev) % 4);
@@ -387,6 +395,8 @@ impl<'a> Q35Builder<'a> {
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
                         relative_mouse: true,
+                        // A kernel started directly has no firmware to spare the wait.
+                        pointers_wait_for_system: cfg!(target_os = "linux") && cfg.kernel.is_none(),
                         gamepad: false,
                     },
                     Arc::clone(&mem),
@@ -432,6 +442,8 @@ impl<'a> Q35Builder<'a> {
             nvme_extras,
             blk_devices,
             sata_disks,
+            #[cfg(target_os = "linux")]
+            disk_errors,
             xhci,
             ahci,
             #[cfg(windows)]
@@ -462,6 +474,12 @@ impl<'a> Q35Builder<'a> {
 
         // 7. Firmware configuration (`fw_cfg`), `etc/e820`, x86_64 ACPI, SMBIOS 3.0, `ramfb`, `bootorder`.
         let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, Arc::clone(&mem)));
+        #[cfg(target_os = "linux")]
+        if let Some(kernel) = &cfg.uefi_kernel {
+            fw_cfg
+                .set_direct_boot(kernel, cfg.initrd.as_deref(), cfg.append.as_deref())
+                .map_err(|why| format!("prepare --uefi-kernel {}: {why}", kernel.display()))?;
+        }
         let ramfb = ramfb_sink.map(|sink| RamFb::install(&fw_cfg, Arc::clone(&mem), sink));
         fw_cfg.add_file("etc/e820", build_fw_cfg_e820(low_ram, high_ram));
         if cfg.tpm_enabled() {
@@ -473,7 +491,10 @@ impl<'a> Q35Builder<'a> {
             fw_cfg.add_file(HARDWARE_INFO_FILE, hardware_info(X86_UEFI_VARS_BASE));
         }
 
-        let acpi_blobs = build_x86_acpi_tables(&acpi_cfg);
+        let guest_fw_cfg = cfg!(target_os = "linux")
+            && cfg.guest == crate::machine::GuestOs::Linux
+            && !(cfg.fw_cfg.is_empty() && cfg.fw_cfg_files.is_empty() && cfg.fw_cfg_strings.is_empty());
+        let acpi_blobs = crate::arch::x86_64::acpi::build_ovmf_tables(&acpi_cfg, guest_fw_cfg);
         acpi_fw::install_fw_cfg(&fw_cfg, &acpi_blobs);
         if let Some(ref smm) = smm {
             smm.install_fw_cfg(&fw_cfg);
@@ -650,6 +671,8 @@ impl<'a> Q35Builder<'a> {
             nvme_extras: self.nvme_extras,
             blk_devices: self.blk_devices,
             sata_disks: self.sata_disks,
+            #[cfg(target_os = "linux")]
+            disk_errors: self.disk_errors,
             xhci: self.xhci,
             ahci: self.ahci,
             acpi_cfg,

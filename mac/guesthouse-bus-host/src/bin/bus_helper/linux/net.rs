@@ -40,7 +40,23 @@ pub(super) fn parse_guestfwd(spec: &str) -> Result<NetGuestFwd, String> {
     Ok(NetGuestFwd { guest_ipv4: ip.to_bits(), guest_port: port, unix_path: PathBuf::from(path_s) })
 }
 
-pub(super) fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd) -> Result<OwnedFd, String> {
+pub(super) fn validate_and_adopt_tap_fd(raw_fd: RawFd) -> Result<OwnedFd, String> {
+    validate_and_adopt_fd("--tap-fd", raw_fd, false)
+}
+
+pub(super) fn validate_and_adopt_cut_fd(raw_fd: RawFd) -> Result<OwnedFd, String> {
+    let fd = validate_and_adopt_fd("--cut-fd", raw_fd, true)?;
+    // SAFETY: `fd` is an open descriptor owned by this helper.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "net-helper: set FD_CLOEXEC on --cut-fd {raw_fd}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(fd)
+}
+
+fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd, reject_dir: bool) -> Result<OwnedFd, String> {
     if raw_fd < 3 {
         return Err(format!("net-helper: {flag} {raw_fd} must be >= 3"));
     }
@@ -59,11 +75,14 @@ pub(super) fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd) -> Result<OwnedFd
             std::io::Error::last_os_error()
         ));
     }
+    if reject_dir && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        return Err(format!("net-helper: {flag} {raw_fd} must not be a directory"));
+    }
     // SAFETY: `raw_fd` was validated as an open inherited descriptor >= 3 owned by this helper.
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn obtain_tap_from_bridge_helper(helper: &Path, bridge: &str) -> Result<OwnedFd, String> {
     // Reserve an exclusive unused descriptor slot >= 3 so `guesthouse_jail::launch::open_tap`
     // (`dup2`) atomically replaces it without colliding with any live descriptor.
@@ -93,9 +112,9 @@ fn obtain_tap_from_bridge_helper(helper: &Path, bridge: &str) -> Result<OwnedFd,
     Ok(slot_fd)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn obtain_tap_from_bridge_helper(_helper: &Path, _bridge: &str) -> Result<OwnedFd, String> {
-    Err("net-helper: --bridge-helper requires x86_64 guesthouse-jail support".to_owned())
+    Err("net-helper: --bridge-helper requires x86_64 or aarch64 guesthouse-jail support".to_owned())
 }
 
 /// What the command line says of the guest's reach, before the host is asked for the interface.
@@ -125,6 +144,7 @@ pub(super) struct NetHelperArgs {
     pub(super) socket_path: PathBuf,
     pub(super) net: NetConfig,
     pub(super) reach: ReachArgs,
+    pub(super) cut_fd_num: Option<RawFd>,
     pub(super) bridge_interface: Option<String>,
     pub(super) tap_fd_num: Option<RawFd>,
     share: Option<(std::net::SocketAddrV4, RawFd)>,
@@ -139,6 +159,7 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
     let mut bridge_interface: Option<String> = None;
     let mut tap_fd_num: Option<RawFd> = None;
     let mut share = None;
+    let mut cut_fd_num: Option<RawFd> = None;
     let mut bridge_helper: Option<PathBuf> = None;
     let mut restrict = false;
     let mut only_through: Option<String> = None;
@@ -207,6 +228,11 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
                 dns = Some(v.parse().map_err(|_| format!("invalid --dns '{v}'"))?);
             }
             "--ipv6" => ipv6 = Some(parse_bool("--ipv6", next_val("--ipv6", &mut it)?)?),
+            "--cut-fd" => {
+                let v = next_val("--cut-fd", &mut it)?;
+                let fd: RawFd = v.parse().map_err(|_| format!("invalid --cut-fd '{v}'"))?;
+                cut_fd_num = Some(fd);
+            }
             "--require-sandbox" => {
                 require_sandbox = parse_bool("--require-sandbox", next_val("--require-sandbox", &mut it)?)?;
             }
@@ -230,10 +256,8 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
                 .to_owned(),
         );
     }
-    if share.is_some()
-        && (restrict || tap_fd_num.is_some() || bridge_interface.is_some() || !net.guest_fwds.is_empty())
-    {
-        return Err("net-helper: --share-channel requires NAT without other guest forwards".into());
+    if share.is_some() && (tap_fd_num.is_some() || bridge_interface.is_some() || !net.guest_fwds.is_empty()) {
+        return Err("net-helper: --share-channel does not go with a bridge or --guestfwd".into());
     }
     if restrict && !net.guest_fwds.is_empty() {
         // Its jail has no `connect`, which is what makes the promise hold.
@@ -255,10 +279,14 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
             ReachArgs::OnlyThrough { interface, ipv6: ipv6.unwrap_or(false), dns }
         }
     };
+    if cut_fd_num.is_some() && !matches!(reach, ReachArgs::OnlyThrough { .. }) {
+        return Err("net-helper: --cut-fd requires --only-through".to_owned());
+    }
     Ok(NetHelperArgs {
         socket_path,
         net,
         reach,
+        cut_fd_num,
         bridge_interface,
         tap_fd_num,
         share,
@@ -273,6 +301,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         mut socket_path,
         mut net,
         reach,
+        cut_fd_num,
         bridge_interface,
         tap_fd_num,
         share,
@@ -281,12 +310,13 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         detached,
     } = parse_net_helper_args(args)?;
 
-    // Validate and adopt caller-supplied `--tap-fd` BEFORE allocating any descriptors
-    // (including `ArmedSignalPipe::arm()`'s pipe FDs) so an uninherited `--tap-fd 3` or `4`
+    // Validate and adopt caller-supplied descriptors BEFORE allocating any descriptors
+    // (including `ArmedSignalPipe::arm()`'s pipe FDs) so an uninherited `--tap-fd`/`--cut-fd`
     // can never collide with or double-close internally opened descriptors.
-    let adopted_tap = tap_fd_num.map(|fd| validate_and_adopt_fd("--tap-fd", fd)).transpose()?;
+    let adopted_tap = tap_fd_num.map(validate_and_adopt_tap_fd).transpose()?;
+    let adopted_cut = cut_fd_num.map(validate_and_adopt_cut_fd).transpose()?;
     let share = share
-        .map(|(addr, fd)| validate_and_adopt_fd("--share-channel", fd).map(|fd| (addr, fd)))
+        .map(|(addr, fd)| validate_and_adopt_fd("--share-channel", fd, false).map(|fd| (addr, fd)))
         .transpose()?;
 
     socket_path = canonicalize_parent(socket_path);
@@ -302,7 +332,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         }
     }
     let apply_jail = should_jail("net-helper", require_sandbox, min_abi);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if apply_jail && is_nat_mode && !guestfwd_paths.is_empty() {
         // `Grant::Socket` (`RESOLVE_UNIX`) is silently skipped on Landlock ABI < 9, so fail closed
         // before binding `net-sup.sock` whenever `--guestfwd` targets are configured under jail.
@@ -329,9 +359,13 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         BoundNetHelper::bind_with_tap(cfg, owned_tap)
             .map_err(|e| format!("bind net-helper (--bridge-helper): {e}"))?
     } else {
-        BoundNetHelper::bind_with_reach(cfg, reach)
+        let mut nat = BoundNetHelper::bind_with_reach(cfg, reach)
             .and_then(BoundNetHelper::with_forwards_until_exit)
-            .map_err(|e| format!("bind net-helper: {e}"))?
+            .map_err(|e| format!("bind net-helper: {e}"))?;
+        if let Some(cut_fd) = adopted_cut {
+            nat = nat.with_cut_fd(cut_fd);
+        }
+        nat
     };
 
     let bound = match share {
@@ -342,7 +376,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
     };
 
     if apply_jail {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             use guesthouse_jail::{Grant, Network, Plan, Ports};
 
@@ -355,9 +389,10 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
                     guesthouse_jail::filters::bus_net_helper_bridged(),
                 )
             } else if jailed_reach == Reach::HostOnly {
-                // Every forward is accepted on a listener that's bound already, so this one can
-                // open and connect no socket at all, like a bridged one. Only an answer to a UDP
-                // forward names its address when it's sent.
+                // Every forward is accepted on a listener that's bound already, and `--share-channel`
+                // only receives pre-connected sockets over an inherited descriptor, so this helper
+                // can open and connect no socket at all, like a bridged one. Only an answer to a
+                // UDP forward names its address when it's sent.
                 let udp_send = if has_udp_hostfwd { Ports::Any } else { Ports::none() };
                 (
                     Plan { paths: Vec::new(), network: Network { udp_send, ..Network::none() } },
@@ -396,7 +431,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
             };
             apply_landlock_and_seccomp("net-helper", min_abi, &plan, &filter)?;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = (&guestfwd_paths, &jailed_reach, has_udp_hostfwd);
             fail_unsupported_arch("net-helper")?;

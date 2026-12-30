@@ -176,6 +176,12 @@ pub trait RamFbFrameSink: Send + Sync {
     /// cached frame to newly ready viewers).
     fn service(&self) {}
 
+    /// Optional deadline when the sink needs [`Self::service`] retried (for example after a
+    /// transient `EMFILE` accept backoff).
+    fn next_service_timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// The size that its viewer would like the guest's screen to have, if there is one that said so.
     fn wanted_size(&self) -> Option<(u32, u32)> {
         None
@@ -187,6 +193,9 @@ pub trait RamFbFrameSink: Send + Sync {
 
     /// The publisher ends. Called on its thread, for what must not hold up any other.
     fn close(&self) {}
+
+    /// Clears any copy-free GPU desktop ring (on guest reset or driver unload).
+    fn reset_gpu(&self) {}
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -323,6 +332,8 @@ impl RamFb {
         if let Some(ref wp) = st.wake_pipe {
             wp.wake();
         }
+        drop(st);
+        self.sink.reset_gpu();
     }
 
     /// Return the validated configuration of what is shown, or `None` when nothing is.
@@ -403,16 +414,49 @@ impl RamFb {
     /// Start a quiescent background publisher thread that blocks indefinitely (0 idle wakeups/s)
     /// whenever `ramfb` is unconfigured, paused, or has no active viewers, waking immediately on
     /// `etc/ramfb` DMA writes, pause/resume, viewer connect/handshake/disconnect, or drop.
+    ///
+    /// If OS descriptors or threads are exhausted, logs the error and returns an inactive handle
+    /// rather than panicking the VMM. Callers that want to propagate startup errors can use
+    /// [`Self::try_start_publisher`].
     pub fn start_publisher(self: &Arc<Self>, refresh_hz: u32) -> RamFbPublisher {
+        match self.try_start_publisher(refresh_hz) {
+            Ok(publisher) => publisher,
+            Err(err) => {
+                eprintln!("guesthouse-vmm: ramfb publisher disabled: {err}");
+                RamFbPublisher::inactive(self)
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::start_publisher`].
+    pub fn try_start_publisher(self: &Arc<Self>, refresh_hz: u32) -> io::Result<RamFbPublisher> {
+        let hz = refresh_hz.clamp(1, 240);
+        let period = Duration::from_nanos(1_000_000_000 / u64::from(hz));
+        self.try_start_publisher_with_period(period)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_publisher_with_period(self: &Arc<Self>, period: Duration) -> RamFbPublisher {
+        match self.try_start_publisher_with_period(period) {
+            Ok(publisher) => publisher,
+            Err(err) => {
+                eprintln!("guesthouse-vmm: ramfb publisher disabled: {err}");
+                RamFbPublisher::inactive(self)
+            }
+        }
+    }
+
+    pub(crate) fn try_start_publisher_with_period(
+        self: &Arc<Self>,
+        period: Duration,
+    ) -> io::Result<RamFbPublisher> {
         const WAKE_TOKEN: u64 = 1;
         const SINK_TOKEN: u64 = 2;
 
-        let hz = refresh_hz.clamp(1, 240);
-        let period = Duration::from_nanos(1_000_000_000 / u64::from(hz));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let wake_pipe = Arc::new(WakePipe::new().expect("create ramfb WakePipe"));
-        let poller = EventPoller::new().expect("create ramfb EventPoller");
-        poller.register(wake_pipe.read_raw(), WAKE_TOKEN, true, false).expect("register ramfb WakePipe");
+        let wake_pipe = Arc::new(WakePipe::new()?);
+        let poller = EventPoller::new()?;
+        poller.register(wake_pipe.read_raw(), WAKE_TOKEN, true, false)?;
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,85 +466,101 @@ impl RamFb {
         let ramfb = Arc::clone(self);
         let thread_stop = Arc::clone(&stop_flag);
         let thread_wake = Arc::clone(&wake_pipe);
-        let handle = thread::Builder::new()
-            .name("ramfb-publisher".into())
-            .spawn(move || {
-                let mut events = [PollEvent::default(); 8];
-                let mut registered_fds: Vec<RawObject> = Vec::new();
-                let mut last_seen_gen: Option<u64> = None;
-                let mut next_capture_at: Option<Instant> = None;
+        let handle = match thread::Builder::new().name("ramfb-publisher".into()).spawn(move || {
+            let mut events = [PollEvent::default(); 8];
+            let mut registered_fds: Vec<RawObject> = Vec::new();
+            let mut last_seen_gen: Option<u64> = None;
+            let mut next_capture_at: Option<Instant> = None;
 
-                loop {
-                    if thread_stop.load(Ordering::Acquire) {
-                        break;
-                    }
+            loop {
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
 
-                    // Service sink sockets first so pending viewers are accepted (with peer UID
-                    // verification), `Hello`/`Release`/disconnects are handled, and cached static
-                    // frames are pushed immediately to newly greeted viewers.
-                    ramfb.sink.service();
+                // Service sink sockets first so pending viewers are accepted (with peer UID
+                // verification), `Hello`/`Release`/disconnects are handled, and cached static
+                // frames are pushed immediately to newly greeted viewers.
+                ramfb.sink.service();
 
-                    // Drain wake pipe with SeqCst before inspecting state so any concurrent
-                    // reconfiguration, pause/resume, or stop writes a fresh wake byte.
-                    thread_wake.drain();
-                    if thread_stop.load(Ordering::Acquire) {
-                        break;
-                    }
+                // Drain wake pipe with SeqCst before inspecting state so any concurrent
+                // reconfiguration, pause/resume, or stop writes a fresh wake byte.
+                thread_wake.drain();
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
 
-                    ramfb.ask_for_size();
-                    if let Some(pointer) = ramfb.new_pointer() {
-                        ramfb.sink.pointer(pointer);
-                    }
-                    let (is_active, is_paused, cur_gen) = {
-                        let st = ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
-                        (st.is_active(), st.paused, st.generation)
-                    };
-                    let has_viewers = ramfb.sink.has_viewers();
+                ramfb.ask_for_size();
+                if let Some(pointer) = ramfb.new_pointer() {
+                    ramfb.sink.pointer(pointer);
+                }
+                let (is_active, is_paused, cur_gen) = {
+                    let st = ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (st.is_active(), st.paused, st.generation)
+                };
+                let has_viewers = ramfb.sink.has_viewers();
 
-                    let goes_on = !is_paused || ramfb.sink.lacks_a_picture();
-                    let timeout = if is_active && goes_on && has_viewers {
-                        let now = Instant::now();
-                        let due = last_seen_gen != Some(cur_gen)
-                            || next_capture_at.is_none_or(|deadline| now >= deadline);
-                        if due {
-                            last_seen_gen = Some(cur_gen);
-                            ramfb.capture_once();
-                            if !ramfb.sink.has_viewers() {
-                                next_capture_at = None;
-                                None
-                            } else {
-                                let wait = ramfb.next_look(period);
-                                next_capture_at = Some(Instant::now() + wait);
-                                Some(wait)
-                            }
+                let goes_on = !is_paused || ramfb.sink.lacks_a_picture();
+                let timeout = if is_active && goes_on && has_viewers {
+                    let now = Instant::now();
+                    let due = last_seen_gen != Some(cur_gen)
+                        || next_capture_at.is_none_or(|deadline| now >= deadline);
+                    if due {
+                        last_seen_gen = Some(cur_gen);
+                        ramfb.capture_once();
+                        if !ramfb.sink.has_viewers() {
+                            next_capture_at = None;
+                            None
                         } else {
-                            let deadline = next_capture_at.expect("deadline set when not due");
-                            Some(deadline.saturating_duration_since(now))
+                            let wait = ramfb.next_look(period);
+                            next_capture_at = Some(Instant::now() + wait);
+                            Some(wait)
                         }
                     } else {
-                        next_capture_at = None;
-                        None
-                    };
-
-                    if thread_stop.load(Ordering::Acquire) {
-                        break;
+                        let deadline = next_capture_at.expect("deadline set when not due");
+                        Some(deadline.saturating_duration_since(now))
                     }
+                } else {
+                    next_capture_at = None;
+                    None
+                };
 
-                    // Both servicing and capture can change write interest.
-                    // Keep Release notifications armed even when capture is parked.
-                    let desired = ramfb.sink.poll_interests();
-                    sync_poll_fds(&poller, &mut registered_fds, &desired, SINK_TOKEN);
-                    match poller.wait(&mut events, timeout) {
-                        Ok(_) => {}
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
                 }
-                ramfb.sink.close();
-            })
-            .expect("spawn ramfb-publisher thread");
 
-        RamFbPublisher { ramfb: Arc::clone(self), stop_flag, wake_pipe, thread: Some(handle) }
+                // Both servicing and capture can change write interest.
+                // Keep Release notifications armed even when capture is parked.
+                let desired = ramfb.sink.poll_interests();
+                sync_poll_fds(&poller, &mut registered_fds, &desired, SINK_TOKEN);
+                let timeout = match (timeout, ramfb.sink.next_service_timeout()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                match poller.wait(&mut events, timeout) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            ramfb.sink.close();
+        }) {
+            Ok(h) => h,
+            Err(err) => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.wake_pipe.as_ref().is_some_and(|wp| Arc::ptr_eq(wp, &wake_pipe)) {
+                    st.wake_pipe = None;
+                }
+                return Err(err);
+            }
+        };
+
+        Ok(RamFbPublisher {
+            ramfb: Arc::clone(self),
+            stop_flag,
+            wake_pipe: Some(wake_pipe),
+            thread: Some(handle),
+        })
     }
 }
 
@@ -533,11 +593,20 @@ fn sync_poll_fds(
 pub struct RamFbPublisher {
     ramfb: Arc<RamFb>,
     stop_flag: Arc<AtomicBool>,
-    wake_pipe: Arc<WakePipe>,
+    wake_pipe: Option<Arc<WakePipe>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl RamFbPublisher {
+    fn inactive(ramfb: &Arc<RamFb>) -> Self {
+        Self {
+            ramfb: Arc::clone(ramfb),
+            stop_flag: Arc::new(AtomicBool::new(true)),
+            wake_pipe: None,
+            thread: None,
+        }
+    }
+
     /// Pause or resume publishing. Parked threads incur zero idle wakeups.
     pub fn set_paused(&self, paused: bool) {
         self.ramfb.set_paused(paused);
@@ -552,10 +621,10 @@ impl RamFbPublisher {
     /// hasn't is left to itself.
     pub fn stop_within(&mut self, limit: Option<Duration>) -> bool {
         self.stop_flag.store(true, Ordering::Release);
-        {
+        if let Some(ref wake_pipe) = self.wake_pipe {
             // Serialize with the worker's wait-predicate check to prevent lost wakeups.
             let _guard = self.ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.wake_pipe.force_wake();
+            wake_pipe.force_wake();
         }
         let mut ended = true;
         if let Some(handle) = self.thread.take() {
@@ -568,9 +637,9 @@ impl RamFbPublisher {
                 let _ = handle.join();
             }
         }
-        {
+        if let Some(ref wake_pipe) = self.wake_pipe {
             let mut st = self.ramfb.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.wake_pipe.as_ref().is_some_and(|wp| Arc::ptr_eq(wp, &self.wake_pipe)) {
+            if st.wake_pipe.as_ref().is_some_and(|wp| Arc::ptr_eq(wp, wake_pipe)) {
                 st.wake_pipe = None;
             }
         }
@@ -611,7 +680,7 @@ pub(crate) mod windows_sink;
 #[cfg(windows)]
 pub use memory::FrameMemory;
 #[cfg(windows)]
-pub use windows_sink::FramePipeSeats;
+pub use windows_sink::{FramePipeSeats, GpuScreen};
 
 #[cfg(test)]
 mod tests;

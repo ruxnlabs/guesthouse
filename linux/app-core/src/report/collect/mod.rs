@@ -101,9 +101,9 @@ impl Collection {
         }
     }
 
-    /// A file of a run folder, if it's there: only a plain file, and no link is followed.
-    fn add_run_file(&mut self, name: &str, path: &Path) {
-        match crate::run_files::open_run_file(path).and_then(read_bounded_from) {
+    /// A file of a run folder, if it's there: only a plain file, and no link is followed at any component.
+    fn add_run_file_in(&mut self, name: &str, folder: &Path, rel: &str) {
+        match crate::run_files::open_run_file_in(folder, rel).and_then(read_bounded_from) {
             Ok(text) => self.add(name, text),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => self.miss(name, &format!("it could not be read: {error}"), None),

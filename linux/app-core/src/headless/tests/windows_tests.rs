@@ -253,7 +253,7 @@ fn the_words_after_windows_and_app_are_checked() {
     assert!(usage_of("app").contains("app needs a machine and a program."));
     assert!(usage_of("app a").contains("app needs a machine and a program."));
     assert!(usage_of("app a b c").contains("app takes only a machine and a program."));
-    assert!(usage_of("app a b --json").contains("app has no option --json."));
+    assert!(usage_of("app a b --yes").contains("app has no option --yes."));
     assert!(
         USAGE.contains("windows MACHINE [--json]") && USAGE.contains("app MACHINE PROGRAM [--start-menu]")
     );

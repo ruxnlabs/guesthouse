@@ -31,6 +31,7 @@ impl Deref for GuestU16<'_> {
 ///
 /// # Safety
 /// `src` must be valid for atomic access to `dst.len()` bytes and must not overlap `dst`.
+#[inline]
 pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]) {
     let mut dst_ptr = dst.as_mut_ptr();
     let mut rem = dst.len();
@@ -42,6 +43,26 @@ pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]
             dst_ptr = dst_ptr.add(1);
         }
         rem -= 1;
+    }
+    while rem >= 32 {
+        // SAFETY: `src` is 4-byte aligned and valid for 32 bytes; `dst_ptr` may be unaligned.
+        unsafe {
+            let a = src.cast_mut().cast::<u32>();
+            let words = [
+                AtomicU32::from_ptr(a).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(1)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(2)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(3)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(4)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(5)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(6)).load(Ordering::Relaxed),
+                AtomicU32::from_ptr(a.add(7)).load(Ordering::Relaxed),
+            ];
+            core::ptr::write_unaligned(dst_ptr.cast::<[u32; 8]>(), words);
+            src = src.add(32);
+            dst_ptr = dst_ptr.add(32);
+        }
+        rem -= 32;
     }
     while rem >= 4 {
         // SAFETY: `src` is 4-byte aligned and valid for 4 bytes; `dst_ptr` may be unaligned.
@@ -68,6 +89,7 @@ pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]
 ///
 /// # Safety
 /// `dst` must be valid for atomic access to `src.len()` bytes and must not overlap `src`.
+#[inline]
 pub(crate) unsafe fn volatile_copy_to_guest(src: &[u8], mut dst: *mut u8) {
     let mut src_ptr = src.as_ptr();
     let mut rem = src.len();
@@ -79,6 +101,24 @@ pub(crate) unsafe fn volatile_copy_to_guest(src: &[u8], mut dst: *mut u8) {
             dst = dst.add(1);
         }
         rem -= 1;
+    }
+    while rem >= 32 {
+        // SAFETY: `dst` is 4-byte aligned and valid for 32 bytes; `src_ptr` may be unaligned.
+        unsafe {
+            let words = core::ptr::read_unaligned(src_ptr.cast::<[u32; 8]>());
+            let a = dst.cast::<u32>();
+            AtomicU32::from_ptr(a).store(words[0], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(1)).store(words[1], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(2)).store(words[2], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(3)).store(words[3], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(4)).store(words[4], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(5)).store(words[5], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(6)).store(words[6], Ordering::Relaxed);
+            AtomicU32::from_ptr(a.add(7)).store(words[7], Ordering::Relaxed);
+            src_ptr = src_ptr.add(32);
+            dst = dst.add(32);
+        }
+        rem -= 32;
     }
     while rem >= 4 {
         // SAFETY: `dst` is 4-byte aligned and valid for 4 bytes; `src_ptr` may be unaligned.
@@ -289,14 +329,32 @@ impl GuestMemory {
             if self.checked_offset(gpa + (at - off) as u64, next - at) != Some(at) {
                 break;
             }
-            // SAFETY: `at < next <= self.size`, and these are whole pages of this shared mapping, at offset `at`.
-            unsafe {
-                let host = self.ptr.as_ptr().add(at);
-                crate::os::discard_guest_ram(host, next - at, self.as_raw_object(), at as u64);
-            }
+            self.discard_pages(at, next);
             at = next;
         }
         Some(at - start)
+    }
+
+    /// Whole pages of the mapping, `[start, end)` from its beginning.
+    #[cfg(unix)]
+    fn discard_pages(&self, start: usize, end: usize) {
+        assert!(start <= end && end <= self.size);
+        #[cfg(target_os = "linux")]
+        if self.backing.is_none() {
+            return self.let_go(start, end);
+        }
+        let shared = self.as_raw_object();
+        let punch = |from: usize, to: usize| {
+            // SAFETY: whole pages of this shared mapping, at offset `from`, as the ends were checked above.
+            unsafe {
+                let host = self.ptr.as_ptr().add(from);
+                crate::os::discard_guest_ram(host, to - from, shared, from as u64);
+            }
+        };
+        #[cfg(target_os = "linux")]
+        self.gathered.give_back(start, end, punch);
+        #[cfg(not(target_os = "linux"))]
+        punch(start, end);
     }
 
     /// Overwrite all guest RAM with zeros and return how many bytes that took. Waits for the
@@ -304,13 +362,17 @@ impl GuestMemory {
     ///
     /// Writes in place rather than punching a hole: a GPU may have pages of this memory pinned
     /// and would go on using the old ones. Pages that were never touched or that the balloon gave
-    /// back read as zero already and stay unallocated.
+    /// back read as zero already and stay unallocated. RAM that no other process has goes back to the
+    /// host instead.
     #[cfg(target_os = "linux")]
     pub fn zero_all(&self) -> usize {
         self.drain_inflight_dma();
+        if self.backing.is_none() && self.drop_all() {
+            return self.size;
+        }
         let mut zeroed = 0;
         let mut pos = 0;
-        while let Some((start, end)) = crate::os::next_data_range(self.as_raw_fd(), pos, self.size) {
+        while let Some((start, end)) = self.next_data_range(pos) {
             // SAFETY: `start <= end <= self.size` inside the mapping, which only raw pointers access.
             unsafe { self.ptr.as_ptr().add(start).write_bytes(0, end - start) };
             zeroed += end - start;

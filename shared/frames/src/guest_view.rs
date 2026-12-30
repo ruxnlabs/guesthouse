@@ -46,6 +46,12 @@ pub enum Change {
         generation: u32,
         handles: Vec<u64>,
     },
+    /// A new ring of GPU textures (`DxgkSharedResource` NT handles), even when the link also carries
+    /// shared frame memory for pre-GPU / fallback frames.
+    GpuBuffers {
+        generation: u32,
+        handles: Vec<u64>,
+    },
     /// There's a frame to show: ask [`GuestView::next_frame`].
     Frame,
     Cursor(CursorPicture),
@@ -96,7 +102,8 @@ impl GuestView {
                 }
                 Ok(Change::Nothing)
             }
-            Packet::Handles(handles) => self.handles(handles),
+            Packet::Handles(handles) => self.handles(handles, false),
+            Packet::GpuHandles(handles) => self.handles(handles, true),
             Packet::SlotsWanted(wanted) => {
                 if wanted.width == 0
                     || wanted.height == 0
@@ -138,11 +145,15 @@ impl GuestView {
         }
     }
 
-    fn handles(&mut self, handles: Handles) -> Result<Change, Refused> {
+    fn handles(&mut self, handles: Handles, gpu: bool) -> Result<Change, Refused> {
         let ring =
             self.ring.filter(|ring| !self.ready && ring.takes(&handles)).ok_or(Refused::StrayHandles)?;
         self.ready = true;
-        Ok(Change::Buffers { generation: ring.generation, handles: handles.handles })
+        if gpu {
+            Ok(Change::GpuBuffers { generation: ring.generation, handles: handles.handles })
+        } else {
+            Ok(Change::Buffers { generation: ring.generation, handles: handles.handles })
+        }
     }
 
     fn frame(&mut self, frame: Frame) -> Change {

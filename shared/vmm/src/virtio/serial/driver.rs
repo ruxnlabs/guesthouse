@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! A guest's driver of the device, as the tests have it: its rings in memory of theirs, and the doorbells.
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use tempfile::TempDir;
 
 use super::control::{DEVICE_READY, PORT_ADD, PORT_NAME, PORT_OPEN, PORT_READY};
@@ -38,7 +38,7 @@ pub(super) struct Driver {
     pub(super) rings: Vec<(u16, u16)>,
     /// The queue whose ring has its index at the end of memory, and its entries after that.
     pub(super) unreadable: Option<usize>,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     _folder: TempDir,
 }
 
@@ -56,15 +56,22 @@ pub(super) fn queues(id: usize) -> (usize, usize) {
 
 impl Driver {
     pub(super) fn new(names: &[&str]) -> Self {
-        #[cfg(target_os = "linux")]
+        Self::with_hangup(names, false)
+    }
+
+    pub(super) fn with_hangup(names: &[&str], hangup_on_close: bool) -> Self {
+        #[cfg(unix)]
         let folder = TempDir::new().unwrap();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let sockets: Vec<PathBuf> = names.iter().map(|name| folder.path().join(name)).collect();
         #[cfg(windows)]
         let sockets: Vec<PathBuf> = names.iter().map(|_| new_name().into()).collect();
         let ports = names.iter().zip(&sockets);
-        let ports =
-            ports.map(|(name, socket)| SerialPortSpec { name: (*name).into(), socket: socket.clone() });
+        let ports = ports.map(|(name, socket)| SerialPortSpec {
+            name: (*name).into(),
+            socket: socket.clone(),
+            hangup_on_close,
+        });
         let config = VirtioSerialConfig { controller: true, ports: ports.collect() };
         let device = Arc::new(VirtioSerialDevice::bind(&config).unwrap());
         device.start_worker().unwrap();
@@ -80,7 +87,7 @@ impl Driver {
             sockets,
             rings,
             unreadable: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             _folder: folder,
         }
     }
@@ -88,6 +95,14 @@ impl Driver {
     /// A driver that has every port set up.
     pub(super) fn started(names: &[&str]) -> Self {
         let mut driver = Self::new(names);
+        driver.start(VIRTIO_CONSOLE_F_MULTIPORT);
+        driver.set_up();
+        driver
+    }
+
+    /// A driver with every port configured to hang up its host client on guest close or reset.
+    pub(super) fn started_session(names: &[&str]) -> Self {
+        let mut driver = Self::with_hangup(names, true);
         driver.start(VIRTIO_CONSOLE_F_MULTIPORT);
         driver.set_up();
         driver
@@ -207,7 +222,7 @@ impl Driver {
         (u32::from(word(0)) | u32::from(word(2)) << 16, word(4), word(6), bytes[8..].to_vec())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn connect(&mut self, id: usize) -> UnixStream {
         let client = UnixStream::connect(&self.sockets[id - 1]).unwrap();
         client.set_read_timeout(Some(PATIENCE)).unwrap();

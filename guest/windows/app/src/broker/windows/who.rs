@@ -32,6 +32,11 @@ impl Token {
         Owned::new(token).map(Self)
     }
 
+    /// Takes over a token from elsewhere.
+    pub fn from_owned(token: Owned) -> Self {
+        Self(token)
+    }
+
     /// The token of the client of a pipe. Windows gives it only once something was read from the
     /// client.
     pub fn of_client(pipe: &Pipe) -> Result<Self> {
@@ -86,7 +91,7 @@ impl Token {
     }
 
     /// In u64s, for what Windows writes there to lie where it should.
-    fn about(&self, what: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
+    pub fn about(&self, what: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
         // More than either takes: the longest SID has 68 bytes.
         let mut about = vec![0u64; 64];
         let mut size = 0;

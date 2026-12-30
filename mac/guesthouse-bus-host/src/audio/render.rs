@@ -5,12 +5,13 @@ use super::mic::MicIngest;
 use crate::HostCallbacks;
 use crate::shm::{PipePair, ShmRegion, shm_read_bytes, shm_write_bytes, shm_zero_bytes};
 use guesthouse_bus_proto::{
+    GH_AUDIO_CAP_CAPTURE, GH_AUDIO_CAP_FMT_F32_LE, GH_AUDIO_CAP_FMT_S16_LE, GH_AUDIO_CAP_PLAYBACK,
     GH_AUDIO_CAPTURE_RING_CAP, GH_AUDIO_CAPTURE_RING_OFF, GH_AUDIO_DEFAULT_PERIOD_FRAMES,
-    GH_AUDIO_FMT_F32_LE, GH_AUDIO_HDR_OFF, GH_AUDIO_MAX_VOLUME, GH_AUDIO_PLAYBACK_RING_CAP,
-    GH_AUDIO_PLAYBACK_RING_OFF, GH_AUDIO_RING_DATA_OFF, GH_BUS_BAR4_AUDIO_SIZE, GH_BUS_MSIX_AUDIO_CAPTURE,
-    GH_BUS_MSIX_AUDIO_PLAYBACK, GH_BUS_PAGE_SIZE, GH_BUS_RING_F_IRQ_COALESCE, GH_BUS_RING_MAGIC,
-    GH_BUS_RING_VERSION, GH_BUS_SVC_AUDIO, GH_IRQ_ALWAYS, GH_STREAM_RING_ENTRY_SIZE, GhAudioHeader,
-    GhRingHdr, RingGeometry, doorbell_offset, irq_try_fire,
+    GH_AUDIO_FMT_F32_LE, GH_AUDIO_FMT_S16_LE, GH_AUDIO_HDR_OFF, GH_AUDIO_MAGIC, GH_AUDIO_MAX_VOLUME,
+    GH_AUDIO_PLAYBACK_RING_CAP, GH_AUDIO_PLAYBACK_RING_OFF, GH_AUDIO_RING_DATA_OFF, GH_AUDIO_VERSION,
+    GH_BUS_BAR4_AUDIO_SIZE, GH_BUS_MSIX_AUDIO_CAPTURE, GH_BUS_MSIX_AUDIO_PLAYBACK, GH_BUS_PAGE_SIZE,
+    GH_BUS_RING_F_IRQ_COALESCE, GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION, GH_BUS_SVC_AUDIO, GH_IRQ_ALWAYS,
+    GH_STREAM_RING_ENTRY_SIZE, GhAudioHeader, GhRingHdr, RingGeometry, doorbell_offset, irq_try_fire,
 };
 use std::io;
 use std::mem::{align_of, size_of};
@@ -736,4 +737,49 @@ pub(super) fn init_audio_ring(
     hdr.cons_batches.store(0, Ordering::Relaxed);
 
     hdr.publish_geometry(&geom);
+}
+
+/// Publishes all host-authoritative Page 0 `GhAudioHeader` fields from host-private state.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_audio_header(
+    hdr: &GhAudioHeader,
+    rate: u32,
+    channels: u16,
+    enable_capture: bool,
+    mixer_volume: u32,
+    mixer_muted: bool,
+    pb_frames_consumed: u64,
+    pb_underruns: u64,
+    cap_frames_produced: u64,
+    cap_overruns: u64,
+) {
+    let mut caps = GH_AUDIO_CAP_PLAYBACK | GH_AUDIO_CAP_FMT_S16_LE | GH_AUDIO_CAP_FMT_F32_LE;
+    if enable_capture {
+        caps |= GH_AUDIO_CAP_CAPTURE;
+    }
+    hdr.version.store(GH_AUDIO_VERSION, Ordering::Relaxed);
+    hdr.capabilities.store(caps, Ordering::Relaxed);
+    hdr.playback_rate.store(rate, Ordering::Relaxed);
+    hdr.playback_channels.store(channels, Ordering::Relaxed);
+    hdr.playback_format.store(GH_AUDIO_FMT_S16_LE, Ordering::Relaxed);
+    hdr.playback_period_frames.store(GH_AUDIO_DEFAULT_PERIOD_FRAMES, Ordering::Relaxed);
+    hdr.capture_rate.store(rate, Ordering::Relaxed);
+    hdr.capture_channels.store(channels, Ordering::Relaxed);
+    hdr.capture_format.store(GH_AUDIO_FMT_S16_LE, Ordering::Relaxed);
+    hdr.capture_period_frames.store(GH_AUDIO_DEFAULT_PERIOD_FRAMES, Ordering::Relaxed);
+    hdr.mixer_volume.store(mixer_volume, Ordering::Relaxed);
+    hdr.mixer_muted.store(u32::from(mixer_muted), Ordering::Relaxed);
+    hdr.playback_active.store(0, Ordering::Relaxed);
+    hdr.capture_active.store(0, Ordering::Relaxed);
+    hdr.host_playback_running.store(0, Ordering::Relaxed);
+    hdr.host_capture_running.store(0, Ordering::Relaxed);
+    hdr.playback_ring_off.store(GH_AUDIO_PLAYBACK_RING_OFF, Ordering::Relaxed);
+    hdr.playback_ring_cap.store(GH_AUDIO_PLAYBACK_RING_CAP, Ordering::Relaxed);
+    hdr.capture_ring_off.store(GH_AUDIO_CAPTURE_RING_OFF, Ordering::Relaxed);
+    hdr.capture_ring_cap.store(GH_AUDIO_CAPTURE_RING_CAP, Ordering::Relaxed);
+    hdr.playback_frames_consumed.store(pb_frames_consumed, Ordering::Relaxed);
+    hdr.playback_underruns.store(pb_underruns, Ordering::Relaxed);
+    hdr.capture_frames_produced.store(cap_frames_produced, Ordering::Relaxed);
+    hdr.capture_overruns.store(cap_overruns, Ordering::Relaxed);
+    hdr.magic.store(GH_AUDIO_MAGIC, Ordering::Release);
 }

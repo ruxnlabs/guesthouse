@@ -4,6 +4,7 @@
 //! waiting, and a condition is simply checked again.
 
 use crate::session::ReplyTicket;
+use crate::waiting_room::Place;
 use guesthouse_backend::SpaceId;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -23,8 +24,8 @@ pub const MOST_FAILED_QUEUES: u32 = 2;
 /// How many address updates and CPU waits may wait for their fences at once in a session. A guest
 /// keeps a few in flight per thread, so this is far past what one uses.
 pub const MOST_WAITING: usize = 4096;
-/// How many bytes of operations the waiting address updates may hold between them.
-pub const MOST_WAITING_UPDATE_BYTES: usize = 32 << 20;
+/// How many bytes of operations and fences those may hold between them.
+pub const MOST_WAITING_BYTES: usize = 32 << 20;
 /// How long an update or a CPU wait is looked at again at once. One that waits longer is waiting on
 /// work that takes time, and is looked at with the background's pace.
 pub const LONG_WAIT: Duration = Duration::from_secs(1);
@@ -51,6 +52,17 @@ pub enum QueueAction {
     },
 }
 
+impl QueueAction {
+    /// What it holds beside itself, in bytes.
+    pub(crate) fn held_bytes(&self) -> usize {
+        match self {
+            Self::WriteFences(signals) => size_of_val(&signals[..]),
+            Self::Retry { message, .. } => message.len(),
+            Self::WakeEvent { .. } | Self::PresentDone(_) => 0,
+        }
+    }
+}
+
 /// One thing that is waiting.
 #[derive(Debug)]
 pub enum Pending {
@@ -60,6 +72,8 @@ pub enum Pending {
         barrier: Option<u64>,
         deadline: Instant,
         action: QueueAction,
+        /// Its place among what waits. The same goes for each `place` below.
+        place: Place,
     },
     CpuWait {
         signals: Vec<Signal>,
@@ -91,6 +105,15 @@ pub enum Pending {
         message: Vec<u8>,
         ticket: Option<ReplyTicket>,
         started: Instant,
+        place: Place,
+    },
+    /// A queue's fence is to be raised to `value`, for work that won't run, once it has reached
+    /// `after`. That is what the queue still had before that work, and nothing changes it later.
+    StandIn {
+        queue: u32,
+        after: u64,
+        value: u64,
+        deadline: Instant,
     },
     /// Only here to notice a GPU that has stopped, so nobody is in a hurry for it.
     Watch {
@@ -102,11 +125,11 @@ pub enum Pending {
 }
 
 impl Pending {
-    /// Whether it is checked again at once. A watch isn't, nor a queue's gate that `resting` says
-    /// waits for a doorbell's time to come.
+    /// Whether it is checked again at once. A watch isn't, nor what waits for work that is watched, nor
+    /// a queue's gate that `resting` says waits for a doorbell's time to come.
     fn is_urgent(&self, resting: &impl Fn(u32) -> bool, now: Instant) -> bool {
         match self {
-            Self::Watch { .. } => false,
+            Self::Watch { .. } | Self::StandIn { .. } => false,
             Self::Gate { queue } => !resting(*queue),
             Self::CpuWait { since, .. } | Self::Update { since, .. } => {
                 now.saturating_duration_since(*since) < LONG_WAIT
@@ -123,7 +146,7 @@ impl Pending {
     /// Moves the time this counts from later by `by`, so a pause of the VM doesn't count toward it.
     pub(crate) fn shift(&mut self, by: Duration) {
         match self {
-            Self::AfterQueues { deadline, .. } => later(deadline, by),
+            Self::AfterQueues { deadline, .. } | Self::StandIn { deadline, .. } => later(deadline, by),
             Self::CpuWait { since, .. } | Self::Update { since, .. } => later(since, by),
             Self::RingRoom { started, .. } | Self::Retry { started, .. } => later(started, by),
             Self::Watch { rung, .. } => later(rung, by),
@@ -176,8 +199,9 @@ pub enum GateStep {
     Wait {
         signals: Vec<Signal>,
         deadline: Instant,
-        /// Its place in the line for objects that are held.
+        /// Its number in the line for objects that are held.
         id: u64,
+        place: Place,
     },
     Ring {
         doorbell: u64,

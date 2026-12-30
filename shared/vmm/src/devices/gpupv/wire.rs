@@ -9,9 +9,10 @@ use std::os::unix::net::UnixStream;
 
 use guesthouse_transport::{
     EVENT_ANSWERS_RESETS, EVENT_AT_REST, Frame, FrameFlags, FrameHeader, FrameKind, HEADER_SIZE,
-    MAX_OUTGOING_PAYLOAD,
+    MAX_OUTGOING_PAYLOAD, WINDOW_RANGE_GRAIN,
 };
 
+use super::GPUPV_VMBUS_WINDOW_SIZE;
 use crate::devices::vmbus::{GpaRange, VmbusPacket, VmbusPacketKind};
 
 pub(super) const NEED_COMP: u16 = 1;
@@ -27,6 +28,14 @@ pub(super) const MAX_FRAME: usize = MAX_OUTGOING_PAYLOAD;
 pub(super) const MAX_QUEUED: usize = 16 << 20;
 // Leave space for a close, reset and reopen even if the socket has stalled.
 const DATA_LIMIT: usize = MAX_QUEUED - 3 * HEADER_SIZE;
+const ACK_SIZE: usize = HEADER_SIZE + 8;
+/// The most window restores the daemon can be without an answer to, as it doesn't hand a range out
+/// again before that.
+pub(super) const MOST_RESTORES: usize = (GPUPV_VMBUS_WINDOW_SIZE / WINDOW_RANGE_GRAIN) as usize;
+/// Room for the answers to window restores, beside what the guest's packets take. The daemon reads
+/// nothing while it waits to send, so the relay has to go on reading whatever it sends, and has to
+/// have room for an answer before it reads. One more than there can be, as other frames follow.
+const ACK_ROOM: usize = (MOST_RESTORES + 1) * ACK_SIZE;
 
 pub(super) fn malformed(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
@@ -43,7 +52,7 @@ impl ToDaemon {
     }
 
     pub fn can_ack(&self) -> bool {
-        self.0.len() + HEADER_SIZE + 8 <= DATA_LIMIT
+        self.0.len() + ACK_SIZE <= DATA_LIMIT + ACK_ROOM
     }
 
     pub fn is_empty(&self) -> bool {
@@ -82,7 +91,7 @@ impl ToDaemon {
         if len > MAX_FRAME {
             return Err(malformed("GPU-PV packet exceeds 4 MiB"));
         }
-        if self.0.len() + HEADER_SIZE + len > MAX_QUEUED {
+        if self.0.len() + HEADER_SIZE + len > MAX_QUEUED + ACK_ROOM {
             return Err(io::Error::other("GPU-PV daemon queue full"));
         }
         let header = FrameHeader { payload_len: len as u32, kind, flags: FrameFlags(flags), transaction };
@@ -108,6 +117,10 @@ impl ToDaemon {
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
+        }
+        if self.0.is_empty() && self.0.capacity() > MAX_QUEUED {
+            // The room for answers was needed, which is rare, and is a lot to keep.
+            self.0 = VecDeque::new();
         }
         Ok(())
     }
@@ -222,4 +235,29 @@ fn receive(stream: &UnixStream, bytes: &mut [u8], file: &mut Option<OwnedFd>) ->
         return Err(ErrorKind::UnexpectedEof.into());
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn the_queue_keeps_its_usual_room_and_gives_more_than_that_back() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || daemon.read_to_end(&mut Vec::new()).unwrap());
+        let mut queue = ToDaemon::default();
+        let mut most = |bytes: usize| {
+            while queue.0.len() < bytes {
+                queue.event(FrameKind::Inband, 0, &[0; 1 << 20]).unwrap();
+            }
+            queue.flush(&stream).unwrap();
+            assert!(queue.is_empty());
+            queue.0.capacity()
+        };
+        assert!((1 << 20..=MAX_QUEUED).contains(&most(1 << 20)), "to be used again");
+        assert_eq!(most(MAX_QUEUED + (2 << 20)), 0);
+        drop(stream);
+        reader.join().unwrap();
+    }
 }

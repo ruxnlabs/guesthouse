@@ -66,6 +66,47 @@ impl Plan {
     }
 }
 
+/// Decides whether `GUESTHOUSE_KOSM_IDLE_EXPORT` enables unwatched export coalescing.
+/// `1` requires the frame sync broker to be disabled; `sync` enables it unconditionally.
+pub(super) fn idle_export_enabled(idle_var: Option<&str>, no_broker_var: Option<&str>) -> bool {
+    match idle_var {
+        Some("1") => no_broker_var == Some("1"),
+        Some("sync") => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReplyAction {
+    Refused,
+    HoldForSlot,
+    AnswerNow,
+}
+
+/// Decides how `try_now` answers `self.untold` for a given `hand_out()` outcome.
+/// A `NoSlot` on a wait-pipelined frame waits for a free slot so `told` stays ordered after GPU
+/// work, whereas `Deferred` (unwatched idle coalescing) answers immediately so guest flips never
+/// hang when no reader is attached.
+pub(super) fn reply_action(outcome: &Outcome, has_wait: bool) -> ReplyAction {
+    match outcome {
+        Outcome::Refused => ReplyAction::Refused,
+        Outcome::NoSlot if has_wait => ReplyAction::HoldForSlot,
+        Outcome::Published | Outcome::Deferred | Outcome::NoSlot | Outcome::NotDrawn => {
+            ReplyAction::AnswerNow
+        }
+    }
+}
+
+/// Returns whether slots need to be recreated for `(width, height, format)`.
+pub(super) fn needs_new_slots(
+    current: Option<(u32, u32, u32)>,
+    width: u32,
+    height: u32,
+    format: u32,
+) -> bool {
+    current != Some((width, height, format))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

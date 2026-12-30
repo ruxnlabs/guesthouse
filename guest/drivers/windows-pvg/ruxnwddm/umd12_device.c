@@ -60,7 +60,7 @@ void APIENTRY umd12_destroy_device(D3D12DDI_HDEVICE h)
 {
 	UMD12_DEVICE *dev = dev_of(h);
 
-	if (!dev)
+	if (!dev || umd_process_ending())
 		return;
 	umd_log("umd12 DestroyDevice", 0);
 	umd12_blt_trim(dev, NULL);
@@ -89,6 +89,12 @@ static void APIENTRY check_format_support12(D3D12DDI_HDEVICE h, DXGI_FORMAT form
 		c |= D3D12DDI_FORMAT_SUPPORT_DISPLAY;
 	}
 	switch (format) {
+	case DXGI_FORMAT_R32G32B32_UINT:
+	case DXGI_FORMAT_R32G32B32_SINT:
+		// D3D12 typed buffer views use three adjacent R32 texels.
+		// This adds no texture or typed UAV capability.
+		c |= D3D12DDI_FORMAT_SUPPORT_BUFFER;
+		break;
 	// Typed UAV loads: R32 always; the rest is the "additional formats"
 	// set that TypedUAVLoadAdditionalFormats promises, which is also what
 	// Metal's read-write texture tier 2 reads.
@@ -145,14 +151,25 @@ static void APIENTRY check_format_support12(D3D12DDI_HDEVICE h, DXGI_FORMAT form
 static void APIENTRY check_msaa12(D3D12DDI_HDEVICE h, DXGI_FORMAT format, UINT samples,
 				  D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAGS flags, UINT *levels)
 {
-	UNREFERENCED_PARAMETER(h);
+	UMD12_DEVICE *dev = dev_of(h);
+	// Metal reports sample counts per device. Use one renderable format
+	// to get that mask so a typeless parent and its views always agree.
+	D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = { DXGI_FORMAT_R8G8B8A8_UNORM, samples, 0, 0 };
+
 	if (!levels)
 		return;
-	if (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE) {
-		*levels = 0;
+	*levels = 0;
+	if (flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE)
+		return;
+	if (samples == 1) {
+		*levels = 1;
 		return;
 	}
-	*levels = (samples == 1 || umd_multisamples(format, samples)) ? 1 : 0;
+	if ((samples != 2 && samples != 4 && samples != 8) || !umd_multisample_format(format))
+		return;
+	if (dev && dev->inner && SUCCEEDED(ID3D12Device_CheckFeatureSupport(
+			dev->inner, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))))
+		*levels = q.NumQualityLevels;
 }
 
 static UINT APIENTRY get_implicit_phys_adapter_mask12(D3D12DDI_HDEVICE h)
@@ -290,9 +307,8 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 
 	if (!q)
 		return;
-	umd12_queue_drain(q);
-	umd12_q_write_release_all(q);
-	umd12_async_queue_stop(q);
+	if (!umd12_queue_end(q))
+		return;
 	umd_frame_cap_end(&q->frame_cap);
 	for (UINT i = 0; i < UMD12_OWN_SLOTS; i++)
 		if (q->overlay[i].upload)
@@ -487,6 +503,11 @@ static void APIENTRY create_srv12(D3D12DDI_HDEVICE h,
 	d.Format = args->Format;
 	d.Shader4ComponentMapping = args->Shader4ComponentMapping;
 	switch (args->ResourceDimension) {
+	case D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042:
+		d.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+		d.RaytracingAccelerationStructure.Location = args->RaytracingAccelerationStructure.Location;
+		r = NULL;
+		break;
 	case D3D12DDI_RD_BUFFER:
 		d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 		d.Buffer.FirstElement = args->Buffer.FirstElement;

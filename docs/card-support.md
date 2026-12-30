@@ -133,8 +133,8 @@ Reported working cards: Radeon AI PRO R9700 (RDNA4), RX 9070 XT (RDNA4), RX 7900
 
 ## Intel
 
-> [!CAUTION]
-> Intel support is highly experimental and may hang or reset the host GPU driver.
+> [!NOTE]
+> Intel support is experimental. So far it has been tested on an Arc B580; other supported generations are untested.
 
 Target Windows guest driver: `32.0.101.9175` (`gfx_win_101.9175.exe`). Lunar Lake and newer GPUs/iGPUs are in scope; Alchemist, Meteor Lake, and Arrow Lake on Linux require switching from `i915` to `xe`.
 
@@ -164,7 +164,7 @@ For extended debugging information and testing, see [Extended Intel Debugging](i
 
 | API / Feature | Status |
 |---|---|
-| Desktop | Experimental |
+| Desktop | Works |
 | HDR | Unknown |
 | Direct3D 11 | Works |
 | Direct3D 12 | Works |
@@ -173,7 +173,7 @@ For extended debugging information and testing, see [Extended Intel Debugging](i
 | OpenCL | Works |
 | Hardware Video Decode | Unknown |
 
-Reported testing: Arc B580 (unstable; intermittent host freezes).
+Reported working cards: Arc B580.
 
 ### Intel Environment Variables
 

@@ -8,6 +8,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -63,13 +66,24 @@ struct Networks {
 impl Networks {
     /// The two networks with a helper in them, or `None` where they can't be made.
     fn start(helper_args: &[&str]) -> Option<Self> {
+        Self::start_with_prefix(&[], helper_args)
+    }
+
+    /// Same as [`Self::start`], also passing a pre-connected `--share-channel <addr>:<fd>` to the helper.
+    fn start_with_share(share_addr: &str, helper_args: &[&str]) -> Option<Self> {
+        Self::start_with_prefix(&["--share-channel", share_addr], helper_args)
+    }
+
+    fn start_with_prefix(script_args: &[&str], helper_args: &[&str]) -> Option<Self> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let folder = PathBuf::from(format!("/tmp/knreach_{}_{number}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         let mut child = Command::new("unshare")
-            .args(["-Urn", "python3", SCRIPT, HELPER_BIN, "net-helper", "--socket"])
+            .args(["-Urn", "python3", SCRIPT])
+            .args(script_args)
+            .args([HELPER_BIN, "net-helper", "--socket"])
             .arg(folder.join("net.sock"))
             .args(["--queues", "1", "--mtu", "1500"])
             .args(helper_args)
@@ -108,7 +122,7 @@ impl Networks {
             // Told apart from a mistake in the script, which must not pass for a skipped test.
             if networks.said("unavailable") || networks.log().contains("unshare: ") {
                 let (said, log) = (networks.said.lock().unwrap().clone(), networks.log());
-                eprintln!("SKIPPED: this PC can't make the networks: {said:?} {log}");
+                skipped::skipped(&format!("this PC can't make the networks: {said:?} {log}"));
                 return None;
             }
             assert!(Instant::now() < end, "the helper did not start: {}", networks.log());
@@ -286,15 +300,52 @@ impl Guest {
         self.ask_udp(NAME_SERVER, 53, question, time)
     }
 
-    /// Connects and waits for the peer's greeting.
-    fn open_tcp(&mut self, to: impl Into<IpAddr>, time: Duration) -> (SocketHandle, Option<Vec<u8>>) {
+    /// Connects to `port` and waits for the peer's greeting.
+    fn open_tcp_port(
+        &mut self,
+        to: impl Into<IpAddr>,
+        port: u16,
+        time: Duration,
+    ) -> (SocketHandle, Option<Vec<u8>>) {
         let handle = self.tcp_socket();
         let own_port = self.port();
-        let remote = IpEndpoint::new(to.into().into(), 7777);
+        let remote = IpEndpoint::new(to.into().into(), port);
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
         socket.connect(self.iface.context(), remote, own_port).unwrap();
         let greeting = self.run(time, |sockets| read_tcp(sockets, handle));
         (handle, greeting)
+    }
+
+    /// Connects and waits for the peer's greeting.
+    fn open_tcp(&mut self, to: impl Into<IpAddr>, time: Duration) -> (SocketHandle, Option<Vec<u8>>) {
+        self.open_tcp_port(to, 7777, time)
+    }
+
+    /// Sends an ARP request for `target` and returns the replying sender MAC, if any arrives.
+    fn arp_reply(&mut self, target: Ipv4Addr, time: Duration) -> Option<[u8; 6]> {
+        let mut frame = vec![0xff; 6];
+        frame.extend(GUEST_MAC);
+        frame.extend([0x08, 0x06, 0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01]);
+        frame.extend(GUEST_MAC);
+        frame.extend([10, 0, 2, 15]);
+        frame.extend([0; 6]);
+        frame.extend(target.octets());
+        assert!(self.wire.0.send_frame(&frame));
+        let end = Instant::now() + time;
+        let mut answer = Vec::new();
+        while Instant::now() < end {
+            self.wire.0.arm_rx_irq();
+            if self.wire.0.recv_frame(&mut answer)
+                && answer.len() >= 42
+                && answer[12..14] == [0x08, 0x06]
+                && answer[20..22] == [0x00, 0x02]
+                && answer[28..32] == target.octets()
+            {
+                return Some(answer[22..28].try_into().unwrap());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        None
     }
 
     /// Tries every way out, and gives what came back from any.
@@ -524,6 +575,96 @@ fn a_restricted_guest_reaches_nothing_and_is_reached_by_the_forwards() {
     assert_eq!((networks.seen("vpn1"), networks.seen("wan1")), (0, 0));
 
     // The host's forwards arrive, and their answers go back.
+    let server = guest.tcp_socket();
+    guest.sockets.get_mut::<tcp::Socket>(server).listen(8765).unwrap();
+    networks.tell("tcp 18765");
+    let asked = guest.run(PATIENCE, |sockets| read_tcp(sockets, server)).expect("the forward arrives");
+    assert_eq!(asked, b"from the host");
+    guest.sockets.get_mut::<tcp::Socket>(server).send_slice(b"agent").unwrap();
+    assert_eq!(guest.run(PATIENCE, |_| networks.answer("tcp")).as_deref(), Some("agent"));
+
+    let server = guest.udp_socket(7791);
+    networks.tell("udp 17791");
+    let (asked, from) = guest
+        .run(PATIENCE, |sockets| {
+            let (data, from) = sockets.get_mut::<udp::Socket>(server).recv().ok()?;
+            Some((data.to_vec(), from.endpoint))
+        })
+        .expect("the UDP forward arrives");
+    assert_eq!(asked, b"from the host");
+    guest.sockets.get_mut::<udp::Socket>(server).send_slice(b"picture", from).unwrap();
+    assert_eq!(guest.run(PATIENCE, |_| networks.answer("udp")).as_deref(), Some("picture"));
+}
+
+/// On a bridge or with no internet, `--share-channel` exposes only the shared folder at 10.0.2.4:80
+/// and opens no route to any other port, host address, LAN peer, or the internet.
+#[test]
+fn a_restricted_guest_with_a_share_channel_reaches_only_the_folder_and_forwards() {
+    let words = ["--restrict", "1", "--hostfwd", "tcp:18765:8765", "--hostfwd", "udp:17791:7791"];
+    let Some(mut networks) = Networks::start_with_share("10.0.2.4:80", &words) else { return };
+    let mut guest = Guest::connect(&networks);
+    assert!(networks.log().is_empty(), "{}", networks.log());
+
+    // DHCP gives the 10.0.2.0/24 subnet (so 10.0.2.4 is on-link) without a router or DNS server.
+    let options = guest.dhcp_options();
+    assert!(!has(&options, ROUTER) && !has(&options, NAME_SERVERS), "{options:?}");
+    assert!(options.iter().any(|(code, val)| *code == 1 && val == &[255, 255, 255, 0]), "{options:?}");
+    assert!(!guest.has_ipv6_router());
+
+    // ARP resolves the shared folder address and refuses unrelated addresses.
+    assert_eq!(
+        guest.arp_reply(Ipv4Addr::new(10, 0, 2, 4), PATIENCE),
+        Some([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02])
+    );
+    for unreached in
+        [Ipv4Addr::new(10, 0, 2, 5), Ipv4Addr::new(10, 8, 0, 1), Ipv4Addr::new(10, 8, 0, 2), INTERNET]
+    {
+        assert_eq!(guest.arp_reply(unreached, QUIET), None, "ARP must ignore {unreached}");
+    }
+
+    // Two consecutive connections to 10.0.2.4:80 succeed through the jailed --restrict 1 helper.
+    for round in 0..2 {
+        let (handle, reply) = guest.open_tcp_port(Ipv4Addr::new(10, 0, 2, 4), 80, PATIENCE);
+        guest.sockets.remove(handle);
+        assert_eq!(reply.as_deref(), Some(&b"shared-folder-only"[..]), "round {round}: {}", networks.log());
+    }
+
+    // Other ports on 10.0.2.4, other subnet IPs, host loopback, host LAN/VPN IPs, LAN/VPN peers,
+    // and the internet are all blocked — even where real TCP listeners are accepting connections.
+    for (ip, port) in [
+        (Ipv4Addr::new(10, 0, 2, 4), 81),
+        (Ipv4Addr::new(10, 0, 2, 4), 7777),
+        (Ipv4Addr::new(10, 0, 2, 5), 80),
+        (Ipv4Addr::new(10, 0, 2, 2), 80),
+        (Ipv4Addr::new(10, 0, 2, 2), 7777),
+        (Ipv4Addr::new(10, 0, 2, 3), 80),
+        (Ipv4Addr::LOCALHOST, 80),
+        (Ipv4Addr::LOCALHOST, 7777),
+        (Ipv4Addr::new(10, 8, 0, 1), 80),
+        (Ipv4Addr::new(10, 8, 0, 1), 7777),
+        (Ipv4Addr::new(10, 8, 0, 2), 7777),
+        (Ipv4Addr::new(10, 9, 0, 1), 7777),
+        (VPN_PEER, 7777),
+        (INTERNET, 7777),
+    ] {
+        let (handle, reply) = guest.open_tcp_port(ip, port, QUIET);
+        guest.sockets.remove(handle);
+        assert_eq!(reply, None, "restricted guest with share must not reach TCP {ip}:{port}");
+    }
+    for (ip, port) in [
+        (Ipv4Addr::new(10, 0, 2, 4), 80),
+        (Ipv4Addr::new(10, 0, 2, 2), 7777),
+        (Ipv4Addr::new(10, 8, 0, 2), 7777),
+        (VPN_PEER, 7777),
+        (INTERNET, 7777),
+    ] {
+        assert_eq!(guest.ask_udp(ip, port, b"out", QUIET), None, "must not reach UDP {ip}:{port}");
+    }
+    let refusal = guest.ask_name(PATIENCE).expect("DNS refusal");
+    assert_eq!(refusal[2..4], NOBODY_TO_ASK);
+    assert_eq!((networks.seen("vpn1"), networks.seen("wan1")), (0, 0));
+
+    // Host forwards continue to work beside the share channel.
     let server = guest.tcp_socket();
     guest.sockets.get_mut::<tcp::Socket>(server).listen(8765).unwrap();
     networks.tell("tcp 18765");

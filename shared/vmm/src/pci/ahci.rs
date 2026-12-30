@@ -374,7 +374,7 @@ impl AhciPci {
         // A reset takes commands back without waiting for the one under way.
         self.wait_running(patience, || self.is_ending())
             .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
-        backend.flush()
+        backend.flush_for_host()
     }
 
     fn is_ending(&self) -> bool {

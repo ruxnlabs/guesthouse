@@ -119,8 +119,8 @@ fn source_row(
     choose: NewMachineAction,
     cx: &PageCx,
 ) -> Div {
-    let get = download
-        .map(|action| small(format!("{id}-download"), "Download", source.can_choose, act(action), cx));
+    let can_get = source.can_download && source.can_choose;
+    let get = download.map(|action| small(format!("{id}-download"), "Download", can_get, act(action), cx));
     let choose = small(format!("{id}-choose"), "Choose", source.can_choose, act(choose), cx);
     let end = side_by_side(get.into_iter().chain([choose]).map(IntoElement::into_any_element));
     setting_row(title, &source.subtitle, end, cx.p)

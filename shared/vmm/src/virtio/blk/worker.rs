@@ -19,6 +19,8 @@ use super::{
 };
 use crate::mem::{DmaGuard, GuestMemory};
 use crate::storage::look::Look;
+#[cfg(target_os = "linux")]
+use crate::storage::uring::{Batch, Done, Spans};
 use crate::virtio::pci::VirtioInterrupt;
 use crate::virtio::queue::{Descriptor, UsedRing, Virtqueue};
 
@@ -332,7 +334,26 @@ pub(super) fn blk_queue_worker(
     let batch_limit = queue.max_batch_size().min(BLK_MAX_DRAIN_BATCH);
     let mut look = Look::default();
 
-    while wake.wait_for_work(&queue, &mem, &mut look) {
+    #[cfg(target_os = "linux")]
+    let notify = || used_sink.flush_pending_irq(&mem);
+    #[cfg(target_os = "linux")]
+    let mut ring = Batch::new(backend.as_ref(), &wake.ring_kick, &notify);
+    #[cfg(target_os = "linux")]
+    let done = |c| complete_ring(c, &used_sink, &mem, &counters);
+
+    loop {
+        #[cfg(target_os = "linux")]
+        let pending = ring.as_mut().is_some_and(|r| {
+            if !r.idle() && !queue.has_avail(&mem) {
+                r.wait(&wake.ring_kick, || wake.arm_for_ring(&queue, &mem), &done);
+            }
+            !r.idle()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let pending = false;
+        if wake.is_stopped() || (!pending && !wake.wait_for_work(&queue, &mem, &mut look)) {
+            break;
+        }
         let avail = queue.avail_count(&mem);
         if avail == 0 {
             continue;
@@ -340,7 +361,7 @@ pub(super) fn blk_queue_worker(
 
         // Zero-hop synchronous fast path when QD=1 (in_flight == 0 && avail == 1): avoids thread
         // handoff on latency-sensitive reads/writes while offloading blocking FLUSH/DISCARD/ZEROES.
-        if avail == 1 && queue_inflight.is_empty() {
+        if avail == 1 && !pending && queue_inflight.is_empty() {
             let Some(head) = queue.pop_avail_into(&mem, &mut scratch.descs) else {
                 continue;
             };
@@ -352,6 +373,9 @@ pub(super) fn blk_queue_worker(
                 }
                 ParsedHeader::Valid(req) => match req.req_type {
                     VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_GET_ID => {
+                        #[cfg(target_os = "linux")]
+                        let _ticket =
+                            (req.req_type == VIRTIO_BLK_T_OUT).then(|| pool.barrier().begin_write());
                         let dma = mem.begin_dma();
                         let (status, written, rd_add, wr_add) = execute_sync_req(
                             &req,
@@ -363,6 +387,8 @@ pub(super) fn blk_queue_worker(
                             &mut scratch.wr_slices,
                         );
                         drop(dma);
+                        #[cfg(target_os = "linux")]
+                        drop(_ticket);
                         counters.add_rd(rd_add);
                         counters.add_wr(wr_add);
                         let _ = mem.write_bytes(req.status_gpa, &[status]);
@@ -372,7 +398,7 @@ pub(super) fn blk_queue_worker(
                         if req.req_type == VIRTIO_BLK_T_FLUSH {
                             used_sink.flush_pending_irq(&mem);
                         }
-                        let result = dispatch_parsed_to_pool(
+                        let result = dispatch_parsed(
                             head,
                             &req,
                             &scratch.descs,
@@ -386,6 +412,8 @@ pub(super) fn blk_queue_worker(
                             &pool,
                             &queue_inflight,
                             &wake,
+                            #[cfg(target_os = "linux")]
+                            None,
                         );
                         // A rejected request has no pool completion or batch end to deliver its IRQ.
                         if let DispatchResult::CompletedSync = result {
@@ -437,7 +465,7 @@ pub(super) fn blk_queue_worker(
                             used_sink.flush_pending_irq(&mem);
                             sync_completed = false;
                         }
-                        match dispatch_parsed_to_pool(
+                        match dispatch_parsed(
                             head,
                             &req,
                             &scratch.descs,
@@ -451,6 +479,8 @@ pub(super) fn blk_queue_worker(
                             &pool,
                             &queue_inflight,
                             &wake,
+                            #[cfg(target_os = "linux")]
+                            ring.as_mut(),
                         ) {
                             DispatchResult::Enqueued => {}
                             DispatchResult::CompletedSync => sync_completed = true,
@@ -465,15 +495,42 @@ pub(super) fn blk_queue_worker(
                 },
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(r) = &mut ring {
+            r.submit(&done);
+        }
         used_sink.end_fast_batch(&mem);
         if sync_completed {
             used_sink.flush_pending_irq(&mem);
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(r) = &mut ring {
+        r.drain(&done);
+    }
     // Drain every in-flight pool job for this virtqueue before returning from reset/drop.
     queue_inflight.wait_all_done();
     used_sink.flush_pending_irq(&mem);
+}
+
+#[cfg(target_os = "linux")]
+fn complete_ring(c: Done<(u16, u64)>, sink: &BlkUsedSink, mem: &GuestMemory, counters: &IoCounters) {
+    let (head, status) = c.tag;
+    let mut written = 1;
+    let code = if c.ok {
+        if c.write {
+            counters.add_wr(c.bytes as u64);
+        } else {
+            counters.add_rd(c.bytes as u64);
+            written += c.bytes as u32;
+        }
+        VIRTIO_BLK_S_OK
+    } else {
+        VIRTIO_BLK_S_IOERR
+    };
+    let _ = mem.write_bytes(status, &[code]);
+    sink.complete_sync(mem, head, written, false);
 }
 
 enum DispatchResult {
@@ -483,7 +540,7 @@ enum DispatchResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_parsed_to_pool(
+fn dispatch_parsed(
     head: u16,
     req: &ValidReqHeader,
     descs: &[Descriptor],
@@ -497,7 +554,10 @@ fn dispatch_parsed_to_pool(
     pool: &Arc<BoundedIoPool<BlkIoJob, ()>>,
     queue_inflight: &Arc<QueueInflight>,
     wake: &Arc<QueueWake>,
+    #[cfg(target_os = "linux")] mut ring: Option<&mut Batch<'_, (u16, u64)>>,
 ) -> DispatchResult {
+    #[cfg(target_os = "linux")]
+    let done = |c| complete_ring(c, used_sink, mem, counters);
     let data_descs = &descs[req.data_start_idx..descs.len() - 1];
     let (op, kind, is_fast) = match req.req_type {
         VIRTIO_BLK_T_IN => {
@@ -515,6 +575,14 @@ fn dispatch_parsed_to_pool(
                 used_sink.complete_sync(mem, head, 1, false);
                 return DispatchResult::CompletedSync;
             };
+            #[cfg(target_os = "linux")]
+            if let Some(r) = &mut ring
+                && r.accepts(total)
+            {
+                // SAFETY: the resolver checked this transfer under the guard passed to the ring.
+                unsafe { r.push((head, req.status_gpa), dma, offset, total, Spans::Read(rd_slices), &done) };
+                return DispatchResult::Enqueued;
+            }
             let slices = if rd_slices.len() <= INLINE_SLICE_CAP {
                 let mut send_buf = [(SendMutPtr(core::ptr::null_mut()), 0usize); INLINE_SLICE_CAP];
                 for (dst, &(p, l)) in send_buf.iter_mut().zip(rd_slices.iter()) {
@@ -541,6 +609,23 @@ fn dispatch_parsed_to_pool(
                 used_sink.complete_sync(mem, head, 1, false);
                 return DispatchResult::CompletedSync;
             };
+            #[cfg(target_os = "linux")]
+            if let Some(r) = &mut ring
+                && r.accepts(total)
+            {
+                // SAFETY: the resolver checked this transfer under the guard passed to the ring.
+                unsafe {
+                    r.push(
+                        (head, req.status_gpa),
+                        dma,
+                        offset,
+                        total,
+                        Spans::Write { src: wr_slices, ticket: pool.barrier().begin_write(), flush: false },
+                        &done,
+                    )
+                };
+                return DispatchResult::Enqueued;
+            }
             let slices = if wr_slices.len() <= INLINE_SLICE_CAP {
                 let mut send_buf = [(SendConstPtr(core::ptr::null()), 0usize); INLINE_SLICE_CAP];
                 for (dst, &(p, l)) in send_buf.iter_mut().zip(wr_slices.iter()) {
@@ -577,6 +662,12 @@ fn dispatch_parsed_to_pool(
         _ => unreachable!(),
     };
 
+    #[cfg(target_os = "linux")]
+    if let Some(r) = &mut ring
+        && !r.idle()
+    {
+        r.submit(&done);
+    }
     if is_fast {
         used_sink.begin_fast_op();
     }
@@ -590,7 +681,18 @@ fn dispatch_parsed_to_pool(
         mem: Arc::clone(mem),
         counters: Arc::clone(counters),
     };
-    match pool.submit(job, kind, Arc::clone(queue_inflight), &wake.stop) {
+    match pool.submit(
+        job,
+        kind,
+        Arc::clone(queue_inflight),
+        &wake.stop,
+        #[cfg(target_os = "linux")]
+        || {
+            if let Some(r) = ring {
+                r.drain(&done);
+            }
+        },
+    ) {
         SubmitOutcome::Accepted => DispatchResult::Enqueued,
         SubmitOutcome::Stopped(_job) => {
             if is_fast {

@@ -192,9 +192,14 @@ impl PciDevice for XhciPci {
                         v & (USBCMD_RS | USBCMD_INTE | USBCMD_HSEE | USBCMD_CSS | USBCMD_CRS | USBCMD_EWE);
                     if (st.usbcmd & USBCMD_RS) != 0 {
                         st.usbsts &= !USBSTS_HCH;
+                        let plugged = st.usbcmd & USBCMD_INTE != 0 && st.system_took_over();
                         if !was_running {
                             st.start_mfindex(Instant::now());
                             self.emit_initial_port_events(&mut st);
+                        } else if plugged {
+                            for port in st.pointer_ports() {
+                                self.core.port_changed(&mut st, port as u8);
+                            }
                         }
                     } else {
                         st.halt_controller(&self.core.mem);
@@ -367,6 +372,9 @@ impl PciDevice for XhciPci {
         self.core.msix.reset();
         st.pci_cfg = PciConfigRegs::default();
         st.intx_disabled = false;
+        if st.pointers == Pointers::SystemRuns {
+            st.unplug_pointers();
+        }
         st.hard_reset();
         self.core.set_irq(&mut st, false);
     }

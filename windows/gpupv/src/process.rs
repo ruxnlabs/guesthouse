@@ -127,8 +127,12 @@ impl ToCopier {
                 let buffer = asked.buffer.clone().ok_or_else(|| io::Error::other("a copy to nowhere"))?;
                 (number, Said::Copied(made, buffer))
             }
+            Word::Presented { number, .. } => (number, Said::Presented),
             Word::NotCopied { number, kind, why } => (number, Said::Not(kind, why)),
             Word::Modelled { number, data } => (number, Said::Model(data)),
+            Word::PrimaryData { number, allocation, resource, runtime } => {
+                (number, Said::Primary(crate::picture::PrimaryData { allocation, resource, runtime }))
+            }
             Word::Begun { number } => {
                 if let Some(say) = asked.waiting.get_mut(&number) {
                     say(Said::Begun);
@@ -166,9 +170,19 @@ impl Copier for ToCopier {
         self.send(Word::Copy(order));
     }
 
+    fn present_copy(&self, order: Order, say: CopierSays) {
+        lock(&self.asked).waiting.insert(order.number, say);
+        self.send(Word::ScreenCopy(order));
+    }
+
     fn model(&self, model: Model, say: CopierSays) {
         lock(&self.asked).waiting.insert(model.number, say);
         self.send(Word::Model(model));
+    }
+
+    fn primary(&self, number: u64, size: (u32, u32), say: CopierSays) {
+        lock(&self.asked).waiting.insert(number, say);
+        self.send(Word::Primary { number, size });
     }
 }
 
@@ -271,7 +285,7 @@ pub(crate) fn about(card: &Card) -> String {
     let family = match (vendor, card.family) {
         (Vendor::Amd, 0) => ", of a family that isn't known".into(),
         (Vendor::Amd, family) => format!(", family {family}"),
-        (Vendor::Nvidia, _) => String::new(),
+        (Vendor::Nvidia | Vendor::Intel, _) => String::new(),
     };
     let (name, engines, caution) = (vendor.name(), card.engines, vendor.caution());
     format!("{name} {:#06x}{place}{family}, {engines} engines{caution}", card.device)

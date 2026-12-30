@@ -83,7 +83,7 @@ struct object {
 		struct { char *text; } string;
 		struct { obj_handle_t first; uint64_t count; } array;
 		struct { obj_handle_t *held; unsigned count, room; obj_handle_t outer; } pool;
-		struct { const void *data; uint64_t length; } data;
+		struct { void *data; uint64_t length; } data;
 		char placeholder_name[48];
 		struct wm_kosm_obj kosm;
 		struct wm_kosm_cb *kosm_cb;
@@ -92,6 +92,7 @@ struct object {
 };
 
 extern CRITICAL_SECTION lock;
+bool wm_process_ending(void);	// winemetal_pvg.c
 extern SRWLOCK obj_lock;
 #ifdef WM_LOCK_TIMES
 // A diagnostic build: who held the lock for 2 ms or more (wm_gaps.c).

@@ -75,9 +75,14 @@ fn entry_vm(state: &NetworkState, machine: &Machine, field: NetworkField, saved:
 
 fn network_vm(state: &NetworkState, entry: &Entry, facts: Option<&facts::Facts>, off: bool) -> NetworkVm {
     let machine = &entry.machine;
+    let native = guesthouse_app_core::vmm_backend::runs_native(machine);
     // Until the host has said, passt is taken to be there, as it is wherever Guesthouse is set up.
     let installed = facts.is_none_or(|facts| facts.passt);
-    let long = network::describe(machine.network_mode, machine.passt, installed, &machine.only_through);
+    let long = if native {
+        network::describe_native(machine.network_mode, &machine.only_through)
+    } else {
+        network::describe(machine.network_mode, machine.passt, installed, &machine.only_through)
+    };
     let short =
         long.split_once(". ").map_or(long.as_str(), |(first, _)| first).trim_end_matches('.').to_owned();
     let note = (!off).then(|| {
@@ -238,9 +243,10 @@ fn advanced_vm(
     facts: Option<&facts::Facts>,
     off: bool,
 ) -> NetworkAdvancedVm {
+    let native = guesthouse_app_core::vmm_backend::runs_native(machine);
     let installed = facts.is_none_or(|facts| facts.passt);
     let held = !machine.only_through.is_empty();
-    let passt = (machine.network_mode == Mode::Nat).then(|| PasstVm {
+    let passt = (!native && machine.network_mode == Mode::Nat).then(|| PasstVm {
         on: machine.passt || held,
         // Held to an interface, a machine always has passt, which nothing else can bind to one.
         can_toggle: off && installed && !held,
@@ -259,5 +265,51 @@ fn advanced_vm(
         passt,
         mac: entry_vm(state, machine, NetworkField::Mac, saved),
         can_edit: off,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guesthouse_app_core::vmm_backend::VmmBackend;
+
+    fn entry_of(machine: Machine) -> Entry {
+        Entry::new(machine)
+    }
+
+    #[test]
+    fn native_nat_and_only_through_describe_the_native_helper_without_passt_warnings() {
+        let state = NetworkState::default();
+        let no_passt = facts::Facts { passt: false, ..Default::default() };
+
+        let mut nat = Machine::new("nat", "Native", "/d/nat.raw", "/d/v.fd");
+        nat.vmm_backend = VmmBackend::Native;
+        nat.network_mode = Mode::Nat;
+        let vm = network_vm(&state, &entry_of(nat.clone()), Some(&no_passt), true);
+        assert_eq!(vm.mode_short, "Uses the native network helper");
+        assert_eq!(vm.mode_long, "");
+        assert!(advanced_vm(&state, &nat, Some(&no_passt), true).passt.is_none());
+
+        let mut through = nat.clone();
+        through.only_through = "wg0".into();
+        let vm = network_vm(&state, &entry_of(through.clone()), Some(&no_passt), true);
+        assert_eq!(vm.mode_short, "Uses the native network helper, through wg0 and nothing else");
+        assert!(vm.dns.is_some());
+        assert!(advanced_vm(&state, &through, Some(&no_passt), true).passt.is_none());
+
+        let mut bridged = nat;
+        bridged.network_mode = Mode::Bridged;
+        let vm = network_vm(&state, &entry_of(bridged.clone()), Some(&no_passt), true);
+        assert!(vm.mode_short.contains("from its router"));
+        assert!(vm.mode_long.contains("second network adapter"));
+        assert!(advanced_vm(&state, &bridged, Some(&no_passt), true).passt.is_none());
+
+        // QEMU with only_through still reports missing passt honestly.
+        let mut qemu = Machine::new("q", "QEMU", "/d/q.qcow2", "/d/v.fd");
+        qemu.only_through = "wg0".into();
+        let vm = network_vm(&state, &entry_of(qemu.clone()), Some(&no_passt), true);
+        assert!(vm.mode_short.contains("needs passt"));
+        let adv = advanced_vm(&state, &qemu, Some(&no_passt), true);
+        assert!(adv.passt.is_some_and(|p| p.on && !p.can_toggle));
     }
 }

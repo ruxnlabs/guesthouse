@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn swtpm_jail_execv_handoff_enforces_landlock_and_tpm_seccomp() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("swtpm_jail");
@@ -152,9 +152,10 @@ int main(void) {
 fn swtpm_jail_serves_the_real_swtpm_on_a_private_socket() {
     let Some(swtpm) = ["/usr/bin/swtpm", "/usr/local/bin/swtpm"].into_iter().find(|p| Path::new(p).is_file())
     else {
+        skipped::skipped("swtpm is not installed");
         return;
     };
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("swtpm_real");

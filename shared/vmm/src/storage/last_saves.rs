@@ -27,6 +27,8 @@ pub const LIMIT: Duration = Duration::from_secs(15);
 const VCPUS: Duration = Duration::from_secs(3);
 /// The exit status of a machine that could not save everything: `EX_IOERR` of `sysexits.h`.
 pub const EXIT_NOT_SAVED: i32 = 74;
+/// The data is safe but a control worker or a device did not stop (EX_SOFTWARE).
+pub(crate) const EXIT_TEARDOWN: i32 = 70;
 
 /// What is saved, for the log, and how. It may wait for good, and says whether it is saved.
 pub(crate) type Save = (String, Box<dyn FnOnce() -> bool + Send>);
@@ -39,9 +41,12 @@ struct State {
     left: usize,
     asked: Option<Instant>,
     vcpus_ended: bool,
+    teardown: bool,
 }
 
 pub(crate) struct LastSaves {
+    #[cfg(target_os = "linux")]
+    pub(crate) space: std::sync::OnceLock<Arc<super::write_errors::Space>>,
     state: Mutex<State>,
     changed: Condvar,
     vcpus: Duration,
@@ -50,7 +55,25 @@ pub(crate) struct LastSaves {
     no_more_threads: AtomicBool,
 }
 
+/// Drop after the last device. The worker being joined can still access guest memory.
+#[cfg(target_os = "linux")]
+pub(crate) struct Teardown(Arc<LastSaves>);
+
+#[cfg(target_os = "linux")]
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        self.0.state().teardown = false;
+        self.0.changed.notify_all();
+    }
+}
+
 impl LastSaves {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn through_teardown(self: &Arc<Self>) -> Teardown {
+        self.state().teardown = true;
+        Teardown(self.clone())
+    }
+
     /// The thread that watches the clock is there from now on. When the end comes, the host may have none left.
     pub(crate) fn new(saves: Vec<Save>) -> io::Result<Arc<Self>> {
         let saves = Self::within(saves, VCPUS, LIMIT);
@@ -61,8 +84,17 @@ impl LastSaves {
     /// Without a clock, until [`Self::start_watch`].
     pub(crate) fn within(saves: Vec<Save>, vcpus: Duration, limit: Duration) -> Arc<Self> {
         let open = saves.iter().map(|(name, _)| name.clone()).collect();
-        let state = State { left: saves.len(), waiting: saves, open, asked: None, vcpus_ended: false };
+        let state = State {
+            left: saves.len(),
+            waiting: saves,
+            open,
+            asked: None,
+            vcpus_ended: false,
+            teardown: false,
+        };
         Arc::new(Self {
+            #[cfg(target_os = "linux")]
+            space: Default::default(),
             state: Mutex::new(state),
             changed: Condvar::new(),
             vcpus,
@@ -95,15 +127,41 @@ impl LastSaves {
         thread::Builder::new().name(name.into()).spawn(work).map(drop)
     }
 
-    fn start_watch(self: &Arc<Self>) -> io::Result<()> {
+    pub(crate) fn start_watch(self: &Arc<Self>) -> io::Result<()> {
         let saves = Arc::clone(self);
         self.spawn("last-saves", move || {
             let asked = saves.changed.wait_while(saves.state(), |st| st.asked.is_none());
             drop(asked.unwrap_or_else(|e| e.into_inner()));
-            if let Err(why) = saves.watch(Instant::now) {
-                give_up(&why);
+            if let Err((code, why)) = saves.watch(Instant::now) {
+                saves.give_up(code, &why);
             }
         })
+    }
+
+    fn give_up(&self, code: i32, why: &str) -> ! {
+        #[cfg(target_os = "linux")]
+        {
+            use io::Write as _;
+            // A stuck writer can hold stderr, and the log can be on the very disk that failed.
+            // If even the logging thread cannot start, the app still needs the warning.
+            let line = format!("guesthouse-vmm: {why}\n");
+            let message = line.clone();
+            let (done, wait) = std::sync::mpsc::channel();
+            let started = self.spawn("last-log", move || {
+                let _ = io::stderr().write_all(message.as_bytes());
+                let _ = done.send(());
+            });
+            if started.is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(1));
+            } else {
+                let _ = io::stderr().write_all(line.as_bytes());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        eprintln!("guesthouse-vmm: {why}");
+        #[cfg(windows)]
+        crate::os::end_if_thread_was_left_behind(code as u8);
+        std::process::exit(code)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -113,6 +171,11 @@ impl LastSaves {
     /// Whoever ends the machine calls this first. From then on the process ends within the limit.
     pub(crate) fn end_is_asked(&self) {
         self.state().asked.get_or_insert_with(Instant::now);
+        // A vCPU waiting for a controller reset can itself be behind a held write.
+        #[cfg(target_os = "linux")]
+        if let Some(space) = self.space.get() {
+            space.end();
+        }
         self.changed.notify_all();
     }
 
@@ -133,7 +196,7 @@ impl LastSaves {
             let st = self.changed.wait_while(self.state(), left).unwrap_or_else(|e| e.into_inner());
             if st.left == 0 {
                 return if !st.open.is_empty() {
-                    give_up(&st.gave_up_on(&st.open.join(", ")));
+                    self.give_up(EXIT_NOT_SAVED, &st.gave_up_on(&st.open.join(", ")));
                 };
             }
             drop(st);
@@ -185,19 +248,28 @@ impl LastSaves {
     }
 
     /// An error says what the machine must not wait for any longer.
-    fn watch(self: &Arc<Self>, clock: impl Fn() -> Instant) -> Result<(), String> {
+    fn watch(self: &Arc<Self>, clock: impl Fn() -> Instant) -> Result<(), (i32, String)> {
         let mut patience = Patience::by(&clock, self.vcpus);
         drop(patience.wait_on(&self.changed, self.state(), |st| !st.vcpus_ended));
         self.begin();
         let time = self.limit.saturating_sub(self.vcpus - patience.left());
-        let open = |st: &State| !st.vcpus_ended || st.left != 0;
+        let open = |st: &State| !st.vcpus_ended || st.left != 0 || st.teardown;
         let st = Patience::by(&clock, time).wait_on(&self.changed, self.state(), open);
         if st.vcpus_ended && st.left == 0 {
-            // Whoever ends the machine hears in `wait` what could not be saved.
-            return Ok(());
+            if !st.teardown {
+                // Whoever ends the machine hears in `wait` what could not be saved.
+                return Ok(());
+            }
+            if st.open.is_empty() {
+                return Err((
+                    EXIT_TEARDOWN,
+                    "timed out shutting down the VM after all data was saved".into(),
+                ));
+            }
         }
         let open = st.open.join(", ");
-        Err(st.gave_up_on(if open.is_empty() { "the guest's processors and devices" } else { &open }))
+        let what = if open.is_empty() { "the guest's processors and devices" } else { &open };
+        Err((EXIT_NOT_SAVED, st.gave_up_on(what)))
     }
 }
 
@@ -208,13 +280,6 @@ impl State {
             self.asked.map_or(0, |asked| asked.elapsed().as_secs())
         )
     }
-}
-
-fn give_up(why: &str) -> ! {
-    eprintln!("guesthouse-vmm: {why}");
-    #[cfg(windows)]
-    crate::os::end_if_thread_was_left_behind(EXIT_NOT_SAVED as u8);
-    std::process::exit(EXIT_NOT_SAVED)
 }
 
 #[cfg(test)]
@@ -236,7 +301,7 @@ pub(crate) mod tests {
         let saves = LastSaves::within(vec![("dead".into(), Box::new(save)), other], LONG, SOON);
         saves.state().vcpus_ended = true;
         let asked = Instant::now();
-        let why = saves.watch(Instant::now).unwrap_err();
+        let (_, why) = saves.watch(Instant::now).unwrap_err();
         // Answered before any check that may fail, or the test would wait for the disk for good.
         let took = asked.elapsed();
         answer();
@@ -280,7 +345,7 @@ pub(crate) mod tests {
         let saved = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&saved);
         let save: Save = ("disk".into(), Box::new(move || !done.swap(true, Ordering::SeqCst)));
-        let why = LastSaves::within(vec![save], Duration::ZERO, SOON).watch(Instant::now).unwrap_err();
+        let (_, why) = LastSaves::within(vec![save], Duration::ZERO, SOON).watch(Instant::now).unwrap_err();
         assert!(why.contains("processors"), "{why}");
         assert!(saved.load(Ordering::SeqCst));
     }

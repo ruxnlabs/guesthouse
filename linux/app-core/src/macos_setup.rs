@@ -9,7 +9,6 @@ use crate::host::plain_ram_limit;
 use crate::library::{MAX_DISK_GIB, new_id, unused_mac};
 use crate::machine::{Kind, Machine};
 use crate::macos_part;
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -78,6 +77,8 @@ fn planned(context: &Context, new: &NewMac) -> Machine {
 /// anything is downloaded.
 pub fn create_problems(context: &Context, new: &NewMac, machine: &Machine) -> Vec<String> {
     let mut found = machine.problems(crate::settings::max_vram_gib(context));
+    // Only QEMU runs it.
+    found.extend(crate::native_limits::check_new(Kind::Plain, false).err().map(|why| why.0));
     if new.name.trim().is_empty() {
         found.push("The machine needs a name.".to_owned());
     }
@@ -96,24 +97,24 @@ pub fn create_problems(context: &Context, new: &NewMac, machine: &Machine) -> Ve
 
 /// Makes a macOS machine's folder and disk. Its boot image and installer are its install's work.
 pub fn create_macos(context: &Context, new: &NewMac) -> Result<Machine> {
-    let machine = planned(context, new);
-    if let Some(problem) = create_problems(context, new, &machine).into_iter().next() {
-        return Err(Failure(problem));
-    }
-    fs::create_dir_all(&context.paths.machines)?;
-    machine.save(context)?;
-    let made = Command::new("qemu-img")
-        .args(["create", "-q", "-f", "qcow2", &machine.disk, &format!("{}G", new.disk_gib)])
-        .output();
-    let failure = match made {
-        Ok(result) if result.status.success() => return Ok(machine),
-        Ok(result) => {
-            format!("The disk could not be made: {}", String::from_utf8_lossy(&result.stderr).trim())
-        }
-        Err(error) => format!("The disk could not be made: {error}"),
+    let plan = || {
+        let machine = planned(context, new);
+        let problem = create_problems(context, new, &machine).into_iter().next();
+        problem.map_or(Ok(machine), |problem| Err(Failure(problem)))
     };
-    let _ = fs::remove_dir_all(machine.folder(context));
-    Err(Failure(failure))
+    crate::new_folder::make_new(context, plan, |_, machine| make_disk(machine, new.disk_gib))
+}
+
+fn make_disk(machine: &Machine, gib: u32) -> Result<()> {
+    let made = Command::new("qemu-img")
+        .args(["create", "-q", "-f", "qcow2", &machine.disk, &format!("{gib}G")])
+        .output()
+        .map_err(|error| Failure(format!("The disk could not be made: {error}")))?;
+    if !made.status.success() {
+        let said = String::from_utf8_lossy(&made.stderr);
+        return Err(Failure(format!("The disk could not be made: {}", said.trim())));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -147,5 +148,18 @@ mod tests {
         assert!(problems.iter().any(|problem| problem.starts_with("The disk must be between 64")));
         assert!(create_macos(&context, &new_mac()).is_err());
         assert!(!context.paths.machines.join("my-mac").exists(), "nothing is left of one that wasn't made");
+    }
+
+    #[test]
+    fn it_is_not_made_where_the_environment_has_its_start_refused() {
+        crate::testing::with_backend_overrides(|forced| {
+            let scratch = Scratch::new();
+            let context = scratch_context(&scratch);
+            let new = new_mac();
+            let is_said = |problem: &String| problem.contains("Unset GUESTHOUSE_VMM_BACKEND");
+            let problems = create_problems(&context, &new, &planned(&context, &new));
+            let native = forced == crate::vmm_backend::VmmBackend::Native;
+            assert_eq!(problems.iter().any(is_said), native, "{problems:?}");
+        });
     }
 }

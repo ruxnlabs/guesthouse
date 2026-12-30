@@ -16,6 +16,8 @@
 //! ([`memory::host_pointer`]) and one to raise vector 2. The dylib runs its own threads (one ring
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
+mod stats;
+
 use super::memory;
 use super::transport::Setup;
 use super::{Raise, Taken};
@@ -23,7 +25,11 @@ use crate::display::{Glyph, Mode, ShownSurface};
 use crate::export::{Show, ShowTold, Shown};
 use crate::guest_memory::GuestMemory;
 use crate::guest_ram::HostMem;
+use crate::lens::LensHandle;
 use crate::own;
+#[cfg(test)]
+use stats::Stats;
+use stats::{StatsFn, report};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -34,7 +40,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The environment variable that names the dylib.
 pub const ENV: &str = "GUESTHOUSE_KOSM_HOST";
@@ -124,31 +130,9 @@ struct Config {
     pub hostmem_bytes: u64,
 }
 
-/// `struct kosm_host_stats` of kosm_host.h.
-#[repr(C)]
-#[derive(Default, Debug, Clone, Copy)]
-pub struct Stats {
-    pub passes: u64,
-    pub sleeps: u64,
-    pub doorbells: u64,
-    pub records: u64,
-    pub kernel_records: u64,
-    pub stream_records: u64,
-    pub commits: u64,
-    pub completed: u64,
-    pub irqs: u64,
-    pub refused: u64,
-    pub refusals: u64,
-    pub contexts: u64,
-    pub ring_cpu_ns: u64,
-    pub encode_cpu_ns: u64,
-    pub threads_cpu_ns: u64,
-}
-
 type AbiFn = unsafe extern "C" fn() -> u32;
 type StartFn = unsafe extern "C" fn(*const Config) -> *mut c_void;
 type StopFn = unsafe extern "C" fn(*mut c_void);
-type StatsFn = unsafe extern "C" fn(*mut c_void, *mut Stats);
 type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
@@ -229,6 +213,7 @@ struct Shared {
     gate: Arc<Gate>,
     /// Whether the guest has made Kosmodrom all of its display (protocol 1.8).
     taken: Arc<Taken>,
+    lens: LensHandle,
 }
 
 /// The dylib running; dropping it stops the dylib's threads first.
@@ -252,55 +237,6 @@ pub struct Running {
 struct Handle(*mut c_void);
 // SAFETY: kosm_host_stats and kosm_host_shown may be called from any thread while the host runs.
 unsafe impl Send for Handle {}
-
-/// One line of the counters every `every` while they move, until `stop`.
-fn report(
-    host: Handle,
-    stats: StatsFn,
-    every: Duration,
-    stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        // SAFETY: sets QoS class of this debug telemetry thread only; no invariants affected.
-        unsafe {
-            let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-        }
-        let host = host;
-        let mut last = Stats::default();
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(every);
-            let mut now = Stats::default();
-            // SAFETY: `host` is live until the reporter is joined (Drop).
-            unsafe { stats(host.0, &mut now) };
-            if now.passes == last.passes && now.commits == last.commits {
-                continue;
-            }
-            eprintln!(
-                "pvg-host: kosm stats unix={:.3} passes {} sleeps {} doorbells {} records {} kernel {} stream {} \
-                 commits {} completed {} irqs {} refused {} refusals {} contexts {} ring_cpu_ns {} \
-                 encode_cpu_ns {} threads_cpu_ns {}",
-                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64()),
-                now.passes,
-                now.sleeps,
-                now.doorbells,
-                now.records,
-                now.kernel_records,
-                now.stream_records,
-                now.commits,
-                now.completed,
-                now.irqs,
-                now.refused,
-                now.refusals,
-                now.contexts,
-                now.ring_cpu_ns,
-                now.encode_cpu_ns,
-                now.threads_cpu_ns
-            );
-            last = now;
-        }
-    })
-}
 
 // SAFETY: the dylib's handle may be used from any thread (kosm_host.h); the rest is owned.
 unsafe impl Send for Running {}
@@ -347,6 +283,7 @@ impl Running {
             export: None,
             gate: Arc::clone(&gate),
             taken: Arc::new(Taken::new()),
+            lens: LensHandle::disabled(),
         });
         Self {
             host: ptr::dangling_mut(),
@@ -374,13 +311,15 @@ impl Drop for Running {
         // SAFETY: `host` came from kosm_host_start and is stopped once; after it returns the
         // dylib calls none of the callbacks, so `_shared` may go.
         unsafe { (self.stop)(self.host) }
+        self._shared.lens.poll_kosm_faults();
+        self._shared.lens.detach_kosm();
     }
 }
 
 unsafe extern "C" fn map(
     user: *mut c_void,
-    _ctx: u32,
-    _region: u32,
+    ctx: u32,
+    region: u32,
     kind: u32,
     at: u64,
     size: u64,
@@ -391,9 +330,18 @@ unsafe extern "C" fn map(
         return ptr::null_mut();
     }
     match kind {
-        REGION_GUEST => memory::host_pointer(&shared.memory, at, size)
-            .or_else(|| shared.hostmem.as_ref().and_then(|hm| hm.guest_pointer(at, size)))
-            .map_or(ptr::null_mut(), |place| place.cast()),
+        REGION_GUEST => {
+            let mapped = memory::host_pointer(&shared.memory, at, size)
+                .or_else(|| shared.hostmem.as_ref().and_then(|hm| hm.guest_pointer(at, size)));
+            if mapped.is_some()
+                && shared.lens.is_enabled()
+                && region == 0
+                && size >= crate::lens::KOSM_CTX_HEADER_SIZE as u64
+            {
+                shared.lens.observe_kosm_ctx_map(&shared.memory, ctx, at, size);
+            }
+            mapped.map_or(ptr::null_mut(), |place| place.cast())
+        }
         REGION_WINDOW => shared
             .hostmem
             .as_ref()
@@ -406,6 +354,7 @@ unsafe extern "C" fn map(
 unsafe extern "C" fn raise_irq(user: *mut c_void) {
     // SAFETY: as in `map`.
     let shared = unsafe { &*(user as *const Shared) };
+    shared.lens.poll_kosm_faults();
     (shared.raise)();
 }
 
@@ -569,10 +518,14 @@ unsafe extern "C" fn display(user: *mut c_void, event: *const DisplayEvent) {
     }
 }
 
-unsafe extern "C" fn log(_user: *mut c_void, level: c_int, line: *const c_char) {
-    // SAFETY: the dylib passes a NUL-terminated line that lives for the call.
-    let line = unsafe { CStr::from_ptr(line) };
-    eprintln!("pvg-host: kosm[{level}]: {}", line.to_string_lossy());
+unsafe extern "C" fn log(user: *mut c_void, level: c_int, line: *const c_char) {
+    // SAFETY: the dylib passes a NUL-terminated line and `user` is `Shared` while running.
+    let text = unsafe { CStr::from_ptr(line) }.to_string_lossy();
+    eprintln!("pvg-host: kosm[{level}]: {text}");
+    if !user.is_null() {
+        // SAFETY: as above.
+        unsafe { &*(user as *const Shared) }.lens.record_kosm_log(level, text.as_ref());
+    }
 }
 
 fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
@@ -874,6 +827,7 @@ pub fn start(
     export: Option<Sender<Shown>>,
     taken: Arc<Taken>,
     hdr_enabled: bool,
+    lens: LensHandle,
 ) -> Result<Running, String> {
     if setup.kernel_block_bytes < HOST_PAGE || setup.kernel_block_bytes > 1 << 20 {
         return Err(format!("a kernel block of {:#x} bytes", setup.kernel_block_bytes));
@@ -893,8 +847,11 @@ pub fn start(
     // thread can hear that the guest took it.
     let modes = modes.filter(|_| shows && taken.heard());
     let hostmem_bytes = hostmem.as_ref().map_or(0, HostMem::len);
-    let shared =
-        Box::new(Shared { memory: memory.clone(), hostmem, raise, export, gate: Arc::clone(&gate), taken });
+    if lens.is_enabled() {
+        lens.attach_kosm_kernel_block(memory, setup.kernel_block, setup.kernel_block_bytes);
+    }
+    let memory = memory.clone();
+    let shared = Box::new(Shared { memory, hostmem, raise, export, gate: Arc::clone(&gate), taken, lens });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
@@ -937,6 +894,7 @@ pub fn start(
     // by `shared.memory`, the doorbell by `Running`, until stop.
     let host = unsafe { start(&config) };
     if host.is_null() {
+        shared.lens.detach_kosm();
         return Err("kosm_host_start refused (its log says why)".into());
     }
     if let Some(shown) = shown.filter(|_| shows) {

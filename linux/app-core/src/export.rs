@@ -2,8 +2,8 @@
 //! another PC. The file holds the machine's settings, its disk with the snapshots inside it, or a raw
 //! disk and those of its snapshots without their holes, and the files of its folder the guest relies on:
 //! the firmware settings, the TPM, the snapshots' own files, the agent's token and the account's password.
-//! What belongs to this PC stays out of it: paths, the
-//! shared folder, host drives, the bridge and the port forwards. The card's address stays, as it's how
+//! What belongs to this PC stays out of it: paths, the shared folder, host drives, passed-through
+//! PCI devices, the bridge and the port forwards. The card's address stays, as it's how
 //! the import tells which maker's card Windows was installed for, and it chooses a card of its own.
 
 use crate::actions::Task;
@@ -101,6 +101,7 @@ fn refusal(context: &Context, machine: &Machine) -> Result<()> {
     if !Path::new(&machine.disk).is_file() {
         return Err(Failure(format!("Its disk, {}, is missing.", machine.disk)));
     }
+    crate::qcow2::close_leftovers(context, machine)?;
     if !disk_is_free(&machine.disk, DiskFormat::of_main(machine)) {
         return Err(Failure::new(DISK_IN_USE));
     }
@@ -175,11 +176,11 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     let mut skipped: Vec<&Path> =
         vec![Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
     skipped.extend(machine.extra_disks.iter().map(|disk| Path::new(&disk.path)));
-    let kept = no_part_of_it(context, machine);
+    let kept = no_part_of_it(context, machine)?;
     skipped.extend(kept.iter().map(PathBuf::as_path));
     // They go packed below.
     let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
-    let snapshots = snapshot_disks(context, machine);
+    let snapshots = snapshot_disks(context, machine)?;
     skipped.extend(snapshots.iter().map(Path::new));
     let mut found = Vec::new();
     if !machine.vars.is_empty() {
@@ -236,6 +237,7 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         share: String::new(),
         drives: Vec::new(),
         system_drive: None,
+        pci_devices: Vec::new(),
         extra_disks: Vec::new(),
         backing_files: Vec::new(),
         disk_folder: String::new(),
@@ -251,6 +253,13 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         android_data: android_data.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
         // The card is this PC's.
         android_gpu: String::new(),
+        // What a program may do with the machine is for its user on each PC to say, and the folders are
+        // this PC's.
+        allow_mcp: false,
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
+        mcp_cp_max_mib: None,
         ..machine.clone()
     }
 }

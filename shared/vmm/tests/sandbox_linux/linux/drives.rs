@@ -164,6 +164,9 @@ pub(super) fn run_handed_drives_and_moved_threads_child(namespaces: bool) {
     if namespaces {
         // A host that forbids these is one the app wraps the VMM in bubblewrap on.
         let made = try_unshare_vmm_namespaces().expect("namespaces");
+        if let NamespaceIsolation::Unavailable { ref reason } = made {
+            skipped::skipped(&format!("unprivileged namespaces unavailable: {reason}"));
+        }
         eprintln!("handed_drives_and_moved_threads: {made:?}");
     }
     let status = enter_strict_with_drives(&[], true).expect("enter_strict_with_drives");

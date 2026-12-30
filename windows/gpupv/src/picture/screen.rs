@@ -23,19 +23,23 @@
 //! Two other kinds of picture come by the message of step 4, a window's and the screen's for a program that
 //! duplicates it (`copies.rs`).
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use guesthouse_messages::queue::CopyToStaging;
 use guesthouse_messages::standard::StandardSurface;
 use guesthouse_messages::{Status, indirect};
+use guesthouse_surface_data_core::intel;
 
 use super::copies::{Copies, Work};
 use super::describe::{describe, row_length};
 use super::direct3d::keeper::Trouble;
 use super::log::Log;
 use super::request::{self, Request};
-use super::{Gpu, Picture, Reply};
+use super::{Gpu, Picture, Reply, Said, next_number};
 use crate::Vendor;
+use crate::copier::wire::NotMade;
 
 /// The picture's part in a program's process.
 pub struct Screen {
@@ -56,7 +60,7 @@ impl Screen {
     fn start_copy(&mut self, work: Work, reply: Reply<Status>) -> Result<(), (Status, Reply<Status>)> {
         let copies = match work {
             Work::Screen(_) => &mut self.screens,
-            Work::Card(_) => &mut self.others,
+            Work::Window(_) | Work::Card(_) => &mut self.others,
         };
         if copies.is_none() {
             match Copies::new(Arc::clone(&self.gpu), Arc::clone(&self.log), Arc::clone(&self.trouble)) {
@@ -71,10 +75,44 @@ impl Screen {
     }
 }
 
-/// While work is held back, NVIDIA's driver isn't given a shared primary, the one surface whose data we write in the
-/// driver's own form. Nothing is ever drawn on it then.
+/// While work is held back, NVIDIA's and Intel's drivers aren't given a shared primary.
 fn is_kept_back(vendor: Vendor, surface: &StandardSurface, may_work: bool) -> bool {
-    vendor == Vendor::Nvidia && surface.is_shared_primary() && !may_work
+    matches!(vendor, Vendor::Nvidia | Vendor::Intel) && surface.is_shared_primary() && !may_work
+}
+
+const PRIMARY_PATIENCE: Duration = Duration::from_secs(8);
+const PRIMARY_RETRY_AFTER: Duration = Duration::from_millis(50);
+
+fn intel_primary(copier: &dyn super::Copier, size: (u32, u32)) -> Result<Vec<u8>, String> {
+    let begun = Instant::now();
+    loop {
+        let (says, said) = mpsc::channel();
+        copier.primary(
+            next_number(),
+            size,
+            Box::new(move |how| {
+                let _ = says.send(how);
+            }),
+        );
+        let left = PRIMARY_PATIENCE.saturating_sub(begun.elapsed());
+        match said.recv_timeout(left) {
+            Ok(Said::Primary(primary)) => {
+                if intel::allocation::described(&primary.allocation).is_some() {
+                    return Ok(primary.allocation);
+                }
+                return Err(format!(
+                    "copier returned unreadable Intel primary data ({} bytes)",
+                    primary.allocation.len()
+                ));
+            }
+            Ok(Said::Not(NotMade::NotYet, _)) if begun.elapsed() + PRIMARY_RETRY_AFTER < PRIMARY_PATIENCE => {
+                thread::sleep(PRIMARY_RETRY_AFTER);
+            }
+            Ok(Said::Not(_, why)) => return Err(why),
+            Ok(_) => return Err("the copier says something else".into()),
+            Err(_) => return Err("it took too long".into()),
+        }
+    }
 }
 
 impl Picture for Screen {
@@ -87,7 +125,26 @@ impl Picture for Screen {
             copier.prepare();
         }
         let is_kept_back = is_kept_back(vendor, surface, self.gpu.may_work());
-        let data = if is_kept_back { None } else { describe(vendor, surface) };
+        let data = if is_kept_back {
+            None
+        } else if vendor == Vendor::Intel
+            && surface.is_shared_primary()
+            && [21, 22].contains(&surface.format)
+            && let Some(copier) = self.gpu.copier()
+        {
+            match intel_primary(&*copier, (surface.width, surface.height)) {
+                Ok(data) => Some(data),
+                Err(why) => {
+                    self.log.note(format!(
+                        "couldn't describe Intel shared primary {}x{}: {why}",
+                        surface.width, surface.height
+                    ));
+                    None
+                }
+            }
+        } else {
+            describe(vendor, surface)
+        };
         let StandardSurface { kind, width, height, format, .. } = surface;
         let answer = data.as_ref().map_or("refused".into(), |data| {
             let rows = row_length(vendor, data).unwrap_or(0);
@@ -103,6 +160,7 @@ impl Picture for Screen {
     fn finished(&mut self, copy: CopyToStaging, reply: Reply<Status>) {
         let begun = match request::read(&*self.gpu, &self.log, &copy) {
             Ok(Request::Screen(desktop)) => self.start_copy(Work::Screen(desktop), reply),
+            Ok(Request::Window(desktop)) => self.start_copy(Work::Window(desktop), reply),
             Ok(Request::Copy(copy)) => self.start_copy(Work::Card(copy), reply),
             Err(status) => Err((status, reply)),
         };

@@ -9,8 +9,11 @@
 //! in or turned away, the time ran out, it was told to close, or its input ended.
 //!
 //! It opens pairing only for a machine whose remote view a person has switched on, and lets no
-//! device in by itself: `accept` is for whoever runs this to send when a person has said so.
+//! device in by itself: `accept` is for whoever runs this to send when a person has said so. It is for the
+//! machine as it ran when pairing was opened, and ends with that run, or once MCP or the remote view is turned off.
 
+use super::mcp_run::HeldRun;
+use super::mcp_tries::NoMore;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
@@ -47,13 +50,23 @@ fn over(shown: &ShareInfo) -> bool {
     !shown.pairing && shown.pending.is_none()
 }
 
-pub(super) fn run(context: &Context, machine: &Machine, seconds: Option<u64>) -> Result<()> {
-    if !machine.allow_mcp {
-        return Err(Failure(format!(
-            "MCP control is off for '{}'. Enable \"Allow MCP control\" in Guesthouse.",
-            machine.name
-        )));
+/// Why the pairing can't go on, if it can't.
+pub(super) fn stopped(run: &HeldRun) -> Option<String> {
+    let machine = run.machine();
+    match run.look() {
+        Err(NoMore::Ended) => {
+            Some(format!("{} was turned off, and its pairing ended with it.", machine.name))
+        }
+        Err(NoMore::Refused(refusal)) => Some(refusal.message),
+        Ok(()) if !remote_view::allowed(run.context(), machine) => {
+            Some(format!("Remote view was turned off for '{}'.", machine.name))
+        }
+        Ok(()) => None,
     }
+}
+
+pub(super) fn run(context: &Context, machine: &Machine, seconds: Option<u64>) -> Result<()> {
+    let run = HeldRun::of(context, machine)?;
     if !remote_view::allowed(context, machine) {
         return Err(Failure(format!(
             "Remote view is off for '{}'. A person turns it on in the machine's settings.",
@@ -80,7 +93,14 @@ pub(super) fn run(context: &Context, machine: &Machine, seconds: Option<u64>) ->
     let mut shown = remote_view::share(context, machine, true, true, seconds)?;
     say(&shown)?;
     loop {
-        let now = match asks.recv_timeout(BETWEEN_LOOKS) {
+        let asked = asks.recv_timeout(BETWEEN_LOOKS);
+        if let Some(why) = stopped(&run) {
+            if run.goes_on() {
+                let _ = remote_view::pair_close(context, machine);
+            }
+            return Err(Failure(why));
+        }
+        let now = match asked {
             Ok(Asked::Accept) => remote_view::pair_accept(context, machine)?,
             Ok(Asked::Decline) => remote_view::pair_decline(context, machine)?,
             Ok(Asked::Close) | Err(RecvTimeoutError::Disconnected) => {

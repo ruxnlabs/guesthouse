@@ -31,6 +31,7 @@ use std::time::Duration;
 
 const TAG_STOP: usize = 1;
 const TAG_BACKEND: usize = 2;
+const TAG_BACKEND_WRITE: usize = 3;
 const TAG_DB_BASE: usize = 16; // 16..24 map to queue_id 0..8
 
 const ETH_P_8021Q: u16 = 0x8100;
@@ -48,6 +49,12 @@ const TX_WRITE_BATCH_LIMIT: usize = 64;
 /// Nonblocking layer-2 packet source and sink for a bridged network helper.
 pub trait BridgedBackend: Send + 'static {
     fn wake_fd(&self) -> RawFd;
+    /// Optional descriptor polled for write readiness (`EPOLLOUT`/`EVFILT_WRITE`) while TX frames
+    /// wait after `WouldBlock`. Backends that signal TX readiness on `wake_fd` or rely on a
+    /// bounded timer return `None`.
+    fn write_wake_fd(&self) -> Option<RawFd> {
+        None
+    }
     fn drain_wake(&self);
     fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
     fn write_packet(&mut self, frame: &[u8]) -> io::Result<()>;
@@ -148,6 +155,24 @@ impl TxBatchBuf {
         self.ranges.clear();
     }
 
+    fn discard_prefix(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if count >= self.ranges.len() {
+            self.clear();
+            return;
+        }
+        let shift = self.ranges[count].start;
+        self.data.copy_within(shift..self.used, 0);
+        self.used -= shift;
+        self.ranges.drain(..count);
+        for range in &mut self.ranges {
+            range.start -= shift;
+            range.end -= shift;
+        }
+    }
+
     #[inline]
     fn alloc_frame(&mut self, len: usize) -> &mut [u8] {
         let start = self.used;
@@ -167,11 +192,17 @@ impl TxBatchBuf {
         dst
     }
 
-    fn flush(&mut self, backend: &mut dyn BridgedBackend) {
+    /// Attempts to write all queued frames to `backend`. On Linux backends exposing a pollable
+    /// `write_wake_fd` (such as TAP), any unsent suffix after `WouldBlock` (or `Ok(0)`) is
+    /// preserved in order for the next write-readiness wakeup; returns `true` while unsent frames
+    /// remain buffered. On macOS and Windows (or backends without `write_wake_fd`), preserves the
+    /// prior clear-on-flush behavior without adding timer polling.
+    fn flush(&mut self, backend: &mut dyn BridgedBackend) -> bool {
         let count = self.ranges.len();
         if count == 0 {
-            return;
+            return false;
         }
+        let keep_unsent = cfg!(target_os = "linux") && backend.write_wake_fd().is_some();
         debug_assert!(count <= TX_WRITE_BATCH_LIMIT);
         let mut slices: [&[u8]; TX_WRITE_BATCH_LIMIT] = [&[]; TX_WRITE_BATCH_LIMIT];
         for (slot, range) in slices.iter_mut().zip(self.ranges.iter()) {
@@ -190,15 +221,15 @@ impl TxBatchBuf {
                     // `vmnet_write` uses all-or-nothing validation: a single bad frame anywhere
                     // in the batch rejects the whole batch with 0 sent. Isolate offending frames
                     // by sending this batch frame-by-frame so valid frames before and after it
-                    // are still delivered.
+                    // are still delivered, while preserving any remaining suffix on `WouldBlock`.
                     if batch.len() == 1 {
                         offset += 1;
                     } else {
-                        for frame in batch {
-                            match backend.write_packet(frame) {
-                                Ok(()) => {}
+                        while offset < count {
+                            match backend.write_packet(slices[offset]) {
+                                Ok(()) => offset += 1,
                                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => {}
+                                Err(_) => offset += 1,
                             }
                         }
                         break;
@@ -206,7 +237,13 @@ impl TxBatchBuf {
                 }
             }
         }
-        self.clear();
+        if keep_unsent {
+            self.discard_prefix(offset);
+            !self.is_empty()
+        } else {
+            self.clear();
+            false
+        }
     }
 }
 
@@ -222,10 +259,10 @@ fn tcp_v4_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp_pkt: &[u8]) -> u16 {
     checksum_finish(sum)
 }
 
-/// Complete a Linux CHECKSUM_PARTIAL packet. The checksum field already holds
-/// the folded pseudo-header sum, so include it in the checksum of the segment.
-#[cfg(target_os = "linux")]
-pub(super) fn complete_partial_checksum(frame: &mut [u8], start: u16, offset: u16) -> io::Result<()> {
+/// Complete a VirtIO/Linux `CHECKSUM_PARTIAL` packet at the exact `(start, offset)` requested
+/// by the guest. The checksum field already holds the folded pseudo-header sum, so include it
+/// in the checksum of the segment.
+pub fn complete_partial_checksum(frame: &mut [u8], start: u16, offset: u16) -> io::Result<()> {
     let offset = usize::from(offset);
     let Some(segment) = frame.get_mut(usize::from(start)..).filter(|s| offset + 2 <= s.len()) else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "TAP checksum outside frame"));
@@ -238,6 +275,130 @@ pub(super) fn complete_partial_checksum(frame: &mut [u8], start: u16, offset: u1
     }
     segment[offset..offset + 2].copy_from_slice(&checksum.to_be_bytes());
     Ok(())
+}
+
+/// Computes the checksum of the outer IPv4 header, behind up to two VLAN tags. One that was right stays the same.
+fn complete_ipv4_header_checksum(frame: &mut [u8]) {
+    let mut at = ETH_HLEN;
+    for _ in 0..2 {
+        match frame.get(at - 2..at).and_then(<[u8]>::first_chunk) {
+            Some(kind) if [ETH_P_8021Q, ETH_P_8021AD].contains(&u16::from_be_bytes(*kind)) => at += 4,
+            _ => break,
+        }
+    }
+    if frame.get(at - 2..at) != Some(&ETH_P_IP.to_be_bytes()) {
+        return;
+    }
+    let Some(first) = frame.get(at).copied().filter(|first| first >> 4 == 4) else { return };
+    let len = usize::from(first & 0x0f) * 4;
+    let Some(header) = frame.get_mut(at..at + len).filter(|_| len >= 20) else { return };
+    header[10..12].fill(0);
+    let checksum = internet_checksum(header);
+    header[10..12].copy_from_slice(&checksum.to_be_bytes());
+}
+
+/// Recomputes IPv4/IPv6 TCP checksum in place (without altering non-TCP frames), used as a
+/// fallback when a NAT helper omits software TCP TX checksums for a guest driver that did not
+/// negotiate checksum offload.
+pub fn complete_tcp_checksum(frame: &mut [u8]) {
+    if frame.len() < ETH_HLEN {
+        return;
+    }
+    let mut l3_off = ETH_HLEN;
+    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    for _ in 0..2 {
+        if ethertype != ETH_P_8021Q && ethertype != ETH_P_8021AD {
+            break;
+        }
+        if l3_off + 4 > frame.len() {
+            return;
+        }
+        ethertype = u16::from_be_bytes([frame[l3_off + 2], frame[l3_off + 3]]);
+        l3_off += 4;
+    }
+    match ethertype {
+        ETH_P_IP => {
+            let ip_off = l3_off;
+            if ip_off + 20 > frame.len() || (frame[ip_off] >> 4) != 4 {
+                return;
+            }
+            let ihl = usize::from(frame[ip_off] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([frame[ip_off + 2], frame[ip_off + 3]]));
+            if ihl < 20 || total_len < ihl || ip_off + total_len > frame.len() {
+                return;
+            }
+            let frag_field = u16::from_be_bytes([frame[ip_off + 6], frame[ip_off + 7]]);
+            if (frag_field & 0x3fff) != 0 || frame[ip_off + 9] != IPPROTO_TCP {
+                return;
+            }
+            let src =
+                Ipv4Addr::new(frame[ip_off + 12], frame[ip_off + 13], frame[ip_off + 14], frame[ip_off + 15]);
+            let dst =
+                Ipv4Addr::new(frame[ip_off + 16], frame[ip_off + 17], frame[ip_off + 18], frame[ip_off + 19]);
+            let l4 = &mut frame[ip_off + ihl..ip_off + total_len];
+            if l4.len() >= 20 {
+                l4[16] = 0;
+                l4[17] = 0;
+                let csum = tcp_v4_checksum(src, dst, l4);
+                l4[16..18].copy_from_slice(&csum.to_be_bytes());
+            }
+        }
+        ETH_P_IPV6 => {
+            let ip_off = l3_off;
+            if ip_off + 40 > frame.len() || (frame[ip_off] >> 4) != 6 {
+                return;
+            }
+            let plen = usize::from(u16::from_be_bytes([frame[ip_off + 4], frame[ip_off + 5]]));
+            let Some(payload_end) = (ip_off + 40).checked_add(plen) else {
+                return;
+            };
+            if payload_end > frame.len() {
+                return;
+            }
+            let src = Ipv6Addr::from(<[u8; 16]>::try_from(&frame[ip_off + 8..ip_off + 24]).unwrap());
+            let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&frame[ip_off + 24..ip_off + 40]).unwrap());
+            let mut next_hdr = frame[ip_off + 6];
+            let mut l4_off = ip_off + 40;
+            loop {
+                match next_hdr {
+                    IPV6_NEXT_HOP_BY_HOP | IPV6_NEXT_ROUTING | IPV6_NEXT_DEST_OPTS => {
+                        if l4_off + 8 > payload_end {
+                            return;
+                        }
+                        let ext_next = frame[l4_off];
+                        let ext_len = (usize::from(frame[l4_off + 1]) + 1) * 8;
+                        if l4_off + ext_len > payload_end {
+                            return;
+                        }
+                        next_hdr = ext_next;
+                        l4_off += ext_len;
+                    }
+                    IPV6_NEXT_FRAGMENT => {
+                        if l4_off + 8 > payload_end {
+                            return;
+                        }
+                        let frag_field = u16::from_be_bytes([frame[l4_off + 2], frame[l4_off + 3]]);
+                        if (frag_field & 0xfff9) != 0 {
+                            return;
+                        }
+                        next_hdr = frame[l4_off];
+                        l4_off += 8;
+                    }
+                    _ => break,
+                }
+            }
+            if next_hdr == IPPROTO_TCP {
+                let l4 = &mut frame[l4_off..payload_end];
+                if l4.len() >= 20 {
+                    l4[16] = 0;
+                    l4[17] = 0;
+                    let csum = ipv6_pseudo_checksum(src, dst, IPPROTO_TCP, l4);
+                    l4[16..18].copy_from_slice(&csum.to_be_bytes());
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Recomputes IPv4 header checksum and IPv4/IPv6 TCP/UDP/ICMPv6 checksums in place so
@@ -400,10 +561,14 @@ pub(crate) struct BridgedNetEngine {
     tx_rings: NetTxRings,
     rx_rings: NetRxRings,
     backend: Box<dyn BridgedBackend>,
+    mtu: u32,
+    guest_mac: [u8; 6],
+    host_loopback: bool,
     max_frame_len: usize,
     tx_scratch: Vec<u8>,
     seg_scratch: Vec<u8>,
     tx_batch: TxBatchBuf,
+    write_armed: bool,
     rx_slot_len: usize,
     rx_batch_buf: Vec<u8>,
     rx_batch_lens: [usize; RX_BATCH_LIMIT],
@@ -419,8 +584,9 @@ impl BridgedNetEngine {
         reset_flag: Arc<AtomicBool>,
         stats: Arc<NetStats>,
         backend: Box<dyn BridgedBackend>,
-        mtu: u32,
+        header: (u32, [u8; 6], bool),
     ) -> Result<Self, (Box<dyn BridgedBackend>, io::Error)> {
+        let (mtu, guest_mac, host_loopback) = header;
         let kq = match Poller::new() {
             Ok(k) => k,
             Err(e) => return Err((backend, e)),
@@ -455,10 +621,14 @@ impl BridgedNetEngine {
             tx_rings,
             rx_rings,
             backend,
+            mtu,
+            guest_mac,
+            host_loopback,
             max_frame_len,
             tx_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
             seg_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
             tx_batch: TxBatchBuf::with_capacity(MIN_RX_BUF_LEN),
+            write_armed: false,
             rx_slot_len,
             rx_batch_buf: vec![0u8; rx_slot_len.saturating_mul(RX_BATCH_LIMIT)],
             rx_batch_lens: [0usize; RX_BATCH_LIMIT],
@@ -470,6 +640,22 @@ impl BridgedNetEngine {
         self.backend
     }
 
+    fn sync_write_interest(&mut self) {
+        let want = !self.tx_batch.is_empty();
+        if want && !self.write_armed {
+            if let Some(fd) = self.backend.write_wake_fd()
+                && self.kq.add_write(fd, TAG_BACKEND_WRITE).is_ok()
+            {
+                self.write_armed = true;
+            }
+        } else if !want && self.write_armed {
+            if let Some(fd) = self.backend.write_wake_fd() {
+                self.kq.delete_write(fd);
+            }
+            self.write_armed = false;
+        }
+    }
+
     pub(crate) fn run(mut self) -> Box<dyn BridgedBackend> {
         let mut events = [crate::os_poll::Event::default(); 16];
 
@@ -478,6 +664,9 @@ impl BridgedNetEngine {
                 break;
             }
             if self.reset_flag.swap(false, Ordering::AcqRel) {
+                self.tx_batch.clear();
+                self.sync_write_interest();
+                self.tx_rings.restore_header(self.mtu, self.guest_mac, self.host_loopback);
                 self.tx_rings.reset_all();
                 self.rx_rings.reset_all();
             }
@@ -497,12 +686,21 @@ impl BridgedNetEngine {
                 break;
             }
 
-            // Always poll `TAG_STOP`, backend EOF, and doorbells between batches,
-            // even under sustained RX/TX saturation, using a zero timeout when more
-            // work is already pending.
-            let busy = tx_truncated || rx_truncated || self.reset_flag.load(Ordering::Acquire);
-            let timeout =
-                if busy || self.tx_rings.prepare_sleep_check_tx() { Some(Duration::ZERO) } else { None };
+            self.sync_write_interest();
+            let tx_blocked = self.write_armed && !self.tx_batch.is_empty();
+
+            // Always poll `TAG_STOP`, backend EOF, and doorbells between batches.
+            // On Linux, while `tx_batch` waits for `TAG_BACKEND_WRITE` (`EPOLLOUT`) after
+            // `WouldBlock`, avoid busy-spinning on further guest TX frames.
+            let timeout = if rx_truncated || self.reset_flag.load(Ordering::Acquire) {
+                Some(Duration::ZERO)
+            } else if tx_blocked {
+                None
+            } else if tx_truncated || self.tx_rings.prepare_sleep_check_tx() {
+                Some(Duration::ZERO)
+            } else {
+                None
+            };
 
             let Ok(n) = self.kq.wait(&mut events, timeout) else {
                 break;
@@ -523,6 +721,14 @@ impl BridgedNetEngine {
                             break;
                         }
                         self.backend.drain_wake();
+                    }
+                    TAG_BACKEND_WRITE =>
+                    {
+                        #[cfg(target_os = "linux")]
+                        if ev.eof {
+                            should_stop = true;
+                            break;
+                        }
                     }
                     t if (TAG_DB_BASE..TAG_DB_BASE + GH_NET_MAX_DOORBELL_QUEUES as usize).contains(&t) => {
                         let q = t - TAG_DB_BASE;
@@ -545,13 +751,19 @@ impl BridgedNetEngine {
     }
 
     fn drain_guest_tx_batch(&mut self) -> (usize, bool) {
-        let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
-        let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
         let mut tx_batch = std::mem::replace(
             &mut self.tx_batch,
             TxBatchBuf { data: Vec::new(), used: 0, ranges: Vec::new() },
         );
-        tx_batch.clear();
+        if !tx_batch.is_empty() && tx_batch.flush(self.backend.as_mut()) {
+            // Backend is still backpressured: keep the bounded remainder and leave further guest
+            // TX descriptors in SHM until write readiness returns.
+            self.tx_batch = tx_batch;
+            return (0, false);
+        }
+
+        let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
+        let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
         let stats = Arc::clone(&self.stats);
         let backend = self.backend.as_mut();
         let max_frame_len = self.max_frame_len;
@@ -565,18 +777,37 @@ impl BridgedNetEngine {
                 if len < GH_NET_MIN_FRAME_LEN as usize || len > max_frame_len {
                     return TxDrainAction::DropInvalid;
                 }
+                if needs_csum && meta.csum_start != 0 {
+                    let start = usize::from(meta.csum_start);
+                    let valid = start >= ETH_HLEN
+                        && start
+                            .checked_add(usize::from(meta.csum_offset))
+                            .and_then(|o| o.checked_add(2))
+                            .is_some_and(|end| end <= len);
+                    if !valid {
+                        return TxDrainAction::DropInvalid;
+                    }
+                }
                 if batch_segments > 0 && batch_segments.saturating_add(1) > MAX_BATCH_SEGMENTS {
                     return TxDrainAction::StopBatch;
                 }
-                if tx_batch.len() >= TX_WRITE_BATCH_LIMIT {
-                    tx_batch.flush(backend);
+                if tx_batch.len() >= TX_WRITE_BATCH_LIMIT && tx_batch.flush(backend) {
+                    return TxDrainAction::StopBatch;
                 }
-                // Snapshot directly from guest SHM into the TX batch slab and complete L3/L4
-                // checksums in place with zero extra frame copy.
+                // Snapshot directly from guest SHM into the TX batch slab and complete checksums
+                // in place with zero extra frame copy. When the guest provided explicit
+                // `csum_start`/`csum_offset`, honor those exact coordinates instead of guessing
+                // where TCP or UDP is. They say nothing about the outer IPv4 header, which the
+                // Windows driver leaves to the host with a checksum of 0.
                 let dst = tx_batch.alloc_frame(len);
                 read_into(dst);
                 if needs_csum {
-                    complete_l3_l4_checksums(dst);
+                    if meta.csum_start != 0 {
+                        let _ = complete_partial_checksum(dst, meta.csum_start, meta.csum_offset);
+                        complete_ipv4_header_checksum(dst);
+                    } else {
+                        complete_l3_l4_checksums(dst);
+                    }
                 }
                 batch_segments += 1;
                 return TxDrainAction::Consumed;
@@ -602,13 +833,17 @@ impl BridgedNetEngine {
             if batch_segments > 0 && batch_segments.saturating_add(needed) > MAX_BATCH_SEGMENTS {
                 return TxDrainAction::StopBatch;
             }
+            // Ensure all GSO segments fit within the fixed `TX_WRITE_BATCH_LIMIT` cap without
+            // splitting a super-frame across a `WouldBlock` stall.
+            if tx_batch.len().saturating_add(needed) > TX_WRITE_BATCH_LIMIT
+                && (tx_batch.flush(backend) || tx_batch.len().saturating_add(needed) > TX_WRITE_BATCH_LIMIT)
+            {
+                return TxDrainAction::StopBatch;
+            }
 
             let res = segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
                 if seg.len() < GH_NET_MIN_FRAME_LEN as usize || seg.len() > max_frame_len {
                     return;
-                }
-                if tx_batch.len() >= TX_WRITE_BATCH_LIMIT {
-                    tx_batch.flush(backend);
                 }
                 let dst = tx_batch.push_copy(seg);
                 complete_l3_l4_checksums(dst);
@@ -622,7 +857,7 @@ impl BridgedNetEngine {
         });
 
         if !tx_batch.is_empty() {
-            tx_batch.flush(backend);
+            let _ = tx_batch.flush(backend);
         }
 
         self.tx_scratch = tx_scratch;
@@ -667,3 +902,5 @@ impl BridgedNetEngine {
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, unix))]
+mod tests_checksum_reset;

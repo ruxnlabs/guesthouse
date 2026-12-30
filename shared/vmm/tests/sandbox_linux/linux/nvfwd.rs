@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) fn nvfwd_worker_confinement(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
-    if !support.seccomp {
+    if !require_jail_support(&support, false) {
         return;
     }
 
@@ -37,7 +37,7 @@ pub(super) fn nvfwd_worker_confinement(real_dir: &Path) {
     let (target_sa, target_len) = make_unix_sockaddr(&sock_path);
     let (bind_sa, bind_len) = make_unix_sockaddr(&real_dir.join("nvfwd-new-bind.sock"));
 
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         let mut plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
         plan.grant(guesthouse_jail::Grant::Read, &granted_file);
         guesthouse_jail::landlock::apply(&plan).expect("apply nvfwd_worker Landlock plan");
@@ -255,7 +255,7 @@ pub(super) fn nvfwd_worker_confinement(real_dir: &Path) {
     assert_eperm(&io::Error::last_os_error(), "nvfwd_worker rename");
 
     // 4. Ungranted paths (/etc/passwd, /dev/null, ungranted-kvm, and /dev/kvm) -> EACCES/EPERM.
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         for denied in [Path::new("/etc/passwd"), Path::new("/dev/null"), ungranted_kvm.as_path()] {
             let err = File::open(denied)
                 .expect_err(&format!("nvfwd_worker Landlock must deny open({})", denied.display()));
@@ -277,7 +277,7 @@ pub(super) fn nvfwd_sensord_confinement(real_dir: &Path) {
     use std::os::unix::process::CommandExt;
 
     let support = guesthouse_jail::Support::probe();
-    if !support.seccomp {
+    if !require_jail_support(&support, false) {
         return;
     }
 
@@ -296,7 +296,7 @@ pub(super) fn nvfwd_sensord_confinement(real_dir: &Path) {
                 exec_plan.grant(guesthouse_jail::Grant::Read, ro);
             }
         }
-        let prepared_ll = if support.landlock_abi >= 4 {
+        let prepared_ll = if require_landlock_v4(&support) {
             Some(guesthouse_jail::landlock::prepare(&exec_plan).expect("prepare sensord Landlock"))
         } else {
             None
@@ -347,7 +347,7 @@ pub(super) fn nvfwd_sensord_confinement(real_dir: &Path) {
     let (target_sa, target_len) = make_unix_sockaddr(&sock_path);
     let (bind_sa, bind_len) = make_unix_sockaddr(&real_dir.join("sensord-new.sock"));
 
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         let mut plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
         plan.grant(guesthouse_jail::Grant::Read, &granted_file);
         guesthouse_jail::landlock::apply(&plan).expect("apply nvfwd_sensord Landlock plan");
@@ -578,7 +578,7 @@ pub(super) fn nvfwd_sensord_confinement(real_dir: &Path) {
     assert_eq!(unsafe { libc::ftruncate(memfd.as_raw_fd(), 8192) }, -1);
     assert_eperm(&io::Error::last_os_error(), "nvfwd_sensord ftruncate");
 
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         for denied in [ungranted_file.as_path(), Path::new("/etc/passwd")] {
             let err = File::open(denied).expect_err("nvfwd_sensord Landlock must deny ungranted read");
             assert_denied(&err, &format!("nvfwd_sensord open({})", denied.display()));

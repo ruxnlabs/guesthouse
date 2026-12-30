@@ -43,6 +43,7 @@ use guesthouse_gpupv::starter::VmmsStarter;
 
 use super::gpupv_ids::GPUPV_VGPU_INSTANCE_GUID;
 use super::vmbus::VmbusDevice;
+use crate::devices::ramfb::GpuScreen;
 use crate::hypervisor::whp::LostMemory;
 use crate::mem::GuestMemory;
 use crate::pci::{GpupvRenderConfig, GpupvRenderPci, PciBdf};
@@ -88,6 +89,8 @@ pub struct Setup<'a> {
     /// on the card.
     pub most_memory: Option<u64>,
     pub bdf: PciBdf,
+    /// Optional shared GPU ring for zero-copy desktop presentation to `--frame-sock` viewers.
+    pub gpu_screen: Option<Arc<GpuScreen>>,
 }
 
 /// The card, as the guest's machine has it: two channels on its VMBus, and a PCI card that names one of them.
@@ -101,7 +104,7 @@ impl GpuCard {
     /// Has to come before the VMM confines itself, as it starts a process. Nothing asks the card anything before
     /// [`Self::try_card`].
     pub fn new(setup: Setup<'_>) -> Result<Self, String> {
-        let Setup { which, starter, mapper, memory, window, hold_in, most_memory, bdf } = setup;
+        let Setup { which, starter, mapper, memory, window, hold_in, most_memory, bdf, gpu_screen } = setup;
         let records = hold_in.map(Records::new).transpose();
         let records = records.map_err(|e| format!("--gpu-hold-submissions: {e}"))?;
         // The programs' processes and the card have it too, so what the guest frees isn't given back to the PC.
@@ -133,6 +136,7 @@ impl GpuCard {
             brake: Arc::new(Brake::default()),
             is_copier_over: AtomicBool::new(false),
             copier: Default::default(),
+            gpu_screen,
             notices: Arc::clone(&lines[0].1),
             asked: AtomicUsize::new(0),
             outside: Outside::new(program::patience(most_looks)),

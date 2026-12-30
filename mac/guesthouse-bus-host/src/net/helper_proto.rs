@@ -35,10 +35,23 @@ const CLIENT_CMSG_BUF_BYTES: usize = 1056;
 pub(crate) const NET_REQ_HELLO: u16 = 1;
 pub(crate) const NET_REQ_RESET: u16 = 2;
 pub(crate) const NET_REQ_PING: u16 = 3;
+/// One-way, only after the helper advertised it in the high bit of HELLO's queue count.
+/// Earlier helpers close the socket on an unknown request. Earlier clients ignore `aux`.
+pub(crate) const NET_REQ_CLOCK: u16 = 4;
+pub(crate) const NET_HELLO_CLOCK: u64 = 1 << 63;
+/// Set in `HELLO` reply `aux` when a NAT helper omitted software TCP TX checksums on
+/// host->guest frames. Never set by bridged helpers or when `NET_HELLO_F_TCP_TX_CSUM` was
+/// requested. Earlier clients ignore unknown high bits in `aux`.
+pub(crate) const NET_HELLO_NO_TCP_TX_CSUM: u64 = 1 << 62;
 
 /// `HELLO` flag requesting software TCP TX checksums on host->guest frames (for bridges such
 /// as `virtio-net-pci` that do not negotiate `VIRTIO_NET_F_GUEST_CSUM`).
 pub(crate) const NET_HELLO_F_TCP_TX_CSUM: u8 = 1 << 0;
+/// `HELLO` flag explicitly requesting omitted software TCP TX checksums on host->guest frames
+/// from a NAT helper that confirms via [`NET_HELLO_NO_TCP_TX_CSUM`]. Older helpers reject this
+/// bit with `EINVAL` before completing `HELLO`, letting the client fall back to
+/// [`NET_HELLO_F_TCP_TX_CSUM`].
+pub(crate) const NET_HELLO_F_OMIT_TCP_TX_CSUM: u8 = 1 << 1;
 
 // Reply statuses (NetHelper -> VMM)
 pub(crate) const NET_REP_OK: u16 = 1;

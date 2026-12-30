@@ -30,6 +30,22 @@ impl MapRequest {
     const PAGES: usize = 0x48;
     const PROTECTION: usize = 0x50;
     const DRIVER_PROTECTION: usize = 0x58;
+    const PAGING_QUEUE: usize = 0x18;
+    const DEVICE: usize = 0x80;
+
+    /// The device handle when the guest's kernel maps a whole allocation by itself without a
+    /// paging queue: zero paging queue, non-zero device at the end of the message, and zero
+    /// address, first page and page count. On Windows this path sends a guest-local allocation
+    /// number at `0x38` instead of the host's handle.
+    pub fn kernel_map_device(&self, message: &[u8]) -> Option<u32> {
+        if u32_at(message, Self::PAGING_QUEUE) == Ok(0)
+            && (self.address, self.first_page, self.pages) == (0, 0, 0)
+        {
+            u32_at(message, Self::DEVICE).ok().filter(|&device| device != 0)
+        } else {
+            None
+        }
+    }
 
     /// The protection the guest asked for and its driver's own word, in a message long enough to
     /// carry them. Nothing acts on these yet: they are read to be logged.
@@ -348,5 +364,37 @@ mod tests {
             ReservationRequest::parse(&bytes),
             Ok(ReservationRequest { group: 1, bytes: 0x4000_0000 })
         );
+    }
+
+    #[test]
+    fn kernel_map_device_matches_only_whole_no_queue_maps_with_device() {
+        use crate::wire::set_u32;
+
+        let mut bytes = [0; 0x88];
+        set_u32(&mut bytes, 0x38, 0x8000_0c40);
+        set_u32(&mut bytes, 0x80, 0x4000_4980);
+        let parsed = MapRequest::parse(&bytes).unwrap();
+        assert_eq!(parsed.kernel_map_device(&bytes), Some(0x4000_4980));
+
+        // Non-zero paging queue.
+        let mut with_queue = bytes;
+        set_u32(&mut with_queue, 0x18, 0x4000_1100);
+        assert_eq!(MapRequest::parse(&with_queue).unwrap().kernel_map_device(&with_queue), None);
+
+        // Zero device.
+        let mut no_device = bytes;
+        set_u32(&mut no_device, 0x80, 0);
+        assert_eq!(MapRequest::parse(&no_device).unwrap().kernel_map_device(&no_device), None);
+
+        // Non-zero address, first page, or pages.
+        for offset in [0x20, 0x40, 0x48] {
+            let mut ranged = bytes;
+            set_u64(&mut ranged, offset, 1);
+            assert_eq!(MapRequest::parse(&ranged).unwrap().kernel_map_device(&ranged), None);
+        }
+
+        // Short 0x50-byte message without a device field.
+        let short = &bytes[..0x50];
+        assert_eq!(MapRequest::parse(short).unwrap().kernel_map_device(short), None);
     }
 }

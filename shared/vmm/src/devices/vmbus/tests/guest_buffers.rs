@@ -286,3 +286,158 @@ fn gpa_direct_validates_every_page_in_a_multi_page_range() {
     );
     assert_eq!(received.payload, b"metadata");
 }
+
+const BUFFER: u32 = HANDLE + 1;
+
+fn register(g: &Guest) {
+    let mut list = header(&[30, 45], 2);
+    list[12..16].copy_from_slice(&BUFFER.to_le_bytes());
+    g.post(&list);
+    assert_eq!(g.reply(10), message(10, &[1, BUFFER, 0]));
+}
+
+fn transfer(buffer: &DataBuffer) -> Transfer<'_> {
+    Transfer { buffer, set: 0xcafe, offset: 4093, bytes: b"network", transaction_id: 77, payload: b"data" }
+}
+
+#[test]
+fn transfer_pages_wrap_and_only_publish_the_requested_bytes_when_there_is_room() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    register(&g);
+    let buffer = channel.data_buffer(BUFFER).unwrap();
+    assert_eq!(buffer.size(), 8192);
+    assert!(channel.data_buffer(HANDLE).is_err());
+    assert!(channel.data_buffer(BUFFER + 1).is_err());
+    let start = DATA_SIZE - 24;
+    g.mem.write_u32_le(RX, start as u32).unwrap();
+    assert!(!channel.send_transfer(transfer(&buffer)).unwrap());
+    assert_eq!(g.mem.read_u32_le(RX + 12), Some(48));
+    let mut bytes = [0; 9];
+    channel.read_buffer(&buffer, 4092, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 9]);
+    g.mem.write_u32_le(RX + 4, start as u32).unwrap();
+    assert!(channel.send_transfer(transfer(&buffer)).unwrap());
+    let extra: Vec<_> = [0xcafe_u32, 1, 7, 4093].into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut expected = packet(7, &extra, b"data", 77, start);
+    expected[6] = 1;
+    assert_eq!(g.rx(start, 48), expected);
+    assert_eq!(g.mem.read_u32_le(RX), Some(24));
+    assert_eq!(g.mem.read_u32_le(RX + 12), Some(0));
+    assert_eq!(g.mem.read_u32_le(45 * 4096), Some(u32::from_le_bytes(*b"work")));
+    channel.read_buffer(&buffer, 4092, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"\0network\0");
+    for offset in [8191, usize::MAX] {
+        assert!(channel.read_buffer(&buffer, offset, &mut bytes).is_err());
+        assert!(channel.send_transfer(Transfer { offset, ..transfer(&buffer) }).is_err());
+    }
+    assert_eq!(g.mem.read_u32_le(RX), Some(24));
+}
+
+#[test]
+fn a_buffer_belongs_to_one_channel_and_one_registration() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    register(&g);
+    let buffer = channel.data_buffer(BUFFER).unwrap();
+    let other = super::super::data::Buffers::new(g.bridge.bus.lock().unwrap().gpadls.ready(), 2, HANDLE);
+    assert!(other.lookup(BUFFER).is_err());
+    assert!(other.read(&buffer, 0, &mut [0]).is_err());
+    g.post(&message(11, &[1, BUFFER]));
+    g.reply(12);
+    assert!(channel.is_open());
+    assert!(channel.data_buffer(BUFFER).is_err());
+    assert!(channel.send_transfer(transfer(&buffer)).is_err());
+    register(&g);
+    assert!(channel.read_buffer(&buffer, 0, &mut [0]).is_err());
+    assert!(channel.send_transfer(transfer(&buffer)).is_err());
+    let fresh = channel.data_buffer(BUFFER).unwrap();
+    assert!(channel.send_transfer(transfer(&fresh)).unwrap());
+    g.post(&message(8, &[1, BUFFER + 1, 0x10010, 4, 17, 33, 0]));
+    assert_eq!(le32(&g.reply(10), 16), 0);
+    assert!(channel.data_buffer(BUFFER + 1).is_err());
+}
+
+#[test]
+fn disconnect_and_smram_block_both_data_paths_even_with_saved_handles() {
+    for reset in [false, true] {
+        let g = Guest::new();
+        let channel = g.opened(0x50003);
+        register(&g);
+        let buffer = channel.data_buffer(BUFFER).unwrap();
+        let ranges = [GpaRange { base: 30 * 4096 + 4093, len: 3 }, GpaRange { base: 45 * 4096, len: 4 }];
+        let mut dst = [0; 7];
+        assert!(channel.send_transfer(transfer(&buffer)).unwrap());
+        channel.read_direct(&ranges, &mut dst).unwrap();
+        assert_eq!(&dst, b"network");
+        assert!(channel.read_direct(&ranges, &mut dst[..6]).is_err());
+        g.mem.set_smm_dma_exclusions(true, Some((45 * 4096, 4096)));
+        assert!(channel.read_direct(&ranges, &mut dst).is_err());
+        assert!(channel.read_buffer(&buffer, 4096, &mut dst).is_err());
+        assert!(channel.send_transfer(transfer(&buffer)).is_err());
+        g.mem.set_smm_dma_exclusions(false, None);
+        if reset {
+            g.bridge.reset();
+        } else {
+            g.post(&message(16, &[]));
+            g.reply(17);
+        }
+        assert!(channel.read_buffer(&buffer, 0, &mut dst).is_err());
+        assert!(channel.read_direct(&ranges, &mut dst).is_err());
+        assert!(channel.send_transfer(transfer(&buffer)).is_err());
+        assert!(g.bridge.bus.lock().unwrap().gpadls.get(1, BUFFER).is_none());
+    }
+}
+
+#[test]
+fn short_transfers_keep_the_neighbouring_bytes_of_each_word() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    register(&g);
+    let buffer = channel.data_buffer(BUFFER).unwrap();
+    let mut expected = [0; 20];
+    for start in 0..4 {
+        for len in 1..=12 {
+            let bytes = vec![(start * 12 + len) as u8; len];
+            let t = Transfer { offset: start, bytes: &bytes, ..transfer(&buffer) };
+            assert!(channel.send_transfer(t).unwrap());
+            expected[start..start + len].copy_from_slice(&bytes);
+            let mut actual = [0; 20];
+            channel.read_buffer(&buffer, 0, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+            let mut partial = vec![0; len];
+            channel.read_buffer(&buffer, start, &mut partial).unwrap();
+            assert_eq!(partial, bytes);
+            let span = GpaRange { base: 30 * 4096 + start as u64, len: len as u64 };
+            partial.fill(0);
+            channel.read_direct(&[span], &mut partial).unwrap();
+            assert_eq!(partial, bytes);
+        }
+    }
+}
+
+/// Another channel's controls can be in the word a transfer begins in. Read byte by byte, it could be part
+/// of one value and part of the next.
+#[test]
+fn a_read_that_begins_inside_a_word_sees_one_value_of_it() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    let word = 30 * 4096;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                g.mem.write_u32_le(word, 0x5555_5555).unwrap();
+                g.mem.write_u32_le(word, 0xaaaa_aaaa).unwrap();
+            }
+        });
+        g.mem.write_u32_le(word, 0x5555_5555).unwrap();
+        let mut seen = [0; 3];
+        let torn = (0..200_000).any(|_| {
+            channel.read_direct(&[GpaRange { base: word + 1, len: 3 }], &mut seen).unwrap();
+            seen != [0x55; 3] && seen != [0xaa; 3]
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!torn, "{seen:x?}");
+    });
+}

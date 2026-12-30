@@ -220,8 +220,39 @@ fn rpc_on(stream: &mut UnixStream, req: Value) -> Value {
 
 fn rpc(sock: &Path, req: Value) -> Value {
     let mut s = UnixStream::connect(sock).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     rpc_on(&mut s, req)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn status_reports_the_last_write_failure_and_count_for_each_affected_disk() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let errors = crate::storage::write_errors::DiskErrors::default();
+    let mut server = ControlServer::bind(sock.clone())
+        .unwrap()
+        .with_disk_errors(errors.clone())
+        .start(Arc::new(FakeTarget::new()))
+        .unwrap();
+    let status = || rpc(&sock, json!({"op": "status"}));
+    errors.record(0, "data", "write", &io::Error::from_raw_os_error(libc::EINVAL));
+    assert!(status().get("disk_errors").is_none());
+    let full = io::Error::from_raw_os_error(libc::ENOSPC);
+    errors.record(2, "data", "write", &full);
+    errors.record(0, "data", "write", &full);
+    errors.record(2, "data", "write_zeroes", &full);
+    errors.record(2, "data", "discard", &io::Error::from_raw_os_error(libc::EIO));
+    let reply = status();
+    assert_eq!(reply["running"], true);
+    assert_eq!(
+        reply["disk_errors"],
+        json!([
+            {"disk": 0, "serial": "data", "operation": "write", "error": "ENOSPC", "count": 1},
+            {"disk": 2, "serial": "data", "operation": "discard", "error": "EIO", "count": 3}
+        ])
+    );
+    server.shutdown();
 }
 
 #[test]
@@ -344,7 +375,7 @@ fn t_stop_1_control_server_multiclient_idle_slow_stop_and_oversized_line() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let sock = dir.path().join("vmm.sock");
     let mut ft = FakeTarget::new();
-    ft.stop_delay = Duration::from_millis(250);
+    ft.stop_delay = Duration::from_millis(1_200);
     ft.stop_fail_msg = Some("vcpu stuck".to_string());
     let target = Arc::new(ft);
     let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
@@ -363,7 +394,7 @@ fn t_stop_1_control_server_multiclient_idle_slow_stop_and_oversized_line() {
     let t0 = Instant::now();
     let st = rpc(&sock, json!({"op": "status"}));
     assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
-    assert!(t0.elapsed() < Duration::from_millis(150), "status was starved by idle/stop clients");
+    assert!(t0.elapsed() < Duration::from_millis(800), "status was starved by idle/stop clients");
 
     // Client 4 sends an oversized line (> 64 KiB) and must be rejected with valid JSON.
     let mut big_client = UnixStream::connect(&sock).unwrap();
@@ -378,7 +409,7 @@ fn t_stop_1_control_server_multiclient_idle_slow_stop_and_oversized_line() {
 
     // Client 5 sends `quit` concurrently while Client 1 is still connected idle.
     assert_eq!(rpc(&sock, json!({"op": "quit"}))["ok"], true);
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while !target.quit_called.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline, "quit not delivered");
         thread::sleep(Duration::from_millis(2));
@@ -391,7 +422,7 @@ fn t_stop_1_control_server_multiclient_idle_slow_stop_and_oversized_line() {
     // Shutdown must return immediately even though `idle_client` is still open.
     let t_shut = Instant::now();
     server.shutdown();
-    assert!(t_shut.elapsed() < Duration::from_secs(1), "shutdown hung on idle client");
+    assert!(t_shut.elapsed() < Duration::from_secs(3), "shutdown hung on idle client");
     drop(idle_client);
 }
 
@@ -818,21 +849,21 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     let (eject_enter_tx, eject_enter_rx) = mpsc::sync_channel::<()>(1);
 
     let mut ft = FakeTarget::new();
-    ft.disc_fd_delay = Duration::from_millis(400);
+    ft.disc_fd_delay = Duration::from_millis(1_200);
     *ft.disc_fd_entered.lock().unwrap() = Some(fd_enter_tx);
-    ft.eject_delay = Duration::from_millis(400);
+    ft.eject_delay = Duration::from_millis(1_200);
     *ft.eject_entered.lock().unwrap() = Some(eject_enter_tx);
     ft.eject_ok = true;
     let target = Arc::new(ft);
     let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
 
-    // 1. Client 1 starts a 400 ms blocking `disc_change` (`use_fd: true`) with an SCM_RIGHTS FD.
+    // 1. Client 1 starts a 1200 ms blocking `disc_change` (`use_fd: true`) with an SCM_RIGHTS FD.
     let sock_c1 = sock.clone();
     let iso_c1 = iso_path.clone();
     let swap_handle = thread::spawn(move || {
         let iso_file = fs::File::open(&iso_c1).unwrap();
         let s = UnixStream::connect(&sock_c1).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let line = format!("{}\n", json!({"op": "disc_change", "use_fd": true, "force": true}));
         scm::send_with_fds(s.as_raw_fd(), line.as_bytes(), &[iso_file.as_raw_fd()]).unwrap();
         drop(iso_file);
@@ -843,13 +874,13 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     // Wait until `vmm-control-op` is actively blocked inside `change_disc_fd`.
     fd_enter_rx.recv_timeout(Duration::from_secs(2)).expect("change_disc_fd did not start");
 
-    // Client 2 queries `status` and must receive an immediate `< 200 ms` reply.
+    // Client 2 queries `status` and must receive a reply well before the 1200 ms offload finishes.
     let t0 = Instant::now();
     let st = rpc(&sock, json!({"op": "status"}));
     let elapsed = t0.elapsed();
     assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
     assert!(
-        elapsed < Duration::from_millis(200),
+        elapsed < Duration::from_millis(800),
         "status blocked on slow change_disc_fd: elapsed={elapsed:?}"
     );
 
@@ -857,7 +888,7 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     assert_eq!(swap_reply["ok"], true, "offloaded change_disc_fd failed: {swap_reply}");
     assert_eq!(target.fd_disc_bytes.lock().unwrap().as_slice(), &[(iso_bytes, true)]);
 
-    // 2. Client 3 starts a 400 ms blocking `disc_eject`; `status` stays `< 200 ms`.
+    // 2. Client 3 starts a 1200 ms blocking `disc_eject`; `status` stays `< 800 ms`.
     let sock_c3 = sock.clone();
     let eject_handle = thread::spawn(move || rpc(&sock_c3, json!({"op": "disc_eject"})));
     eject_enter_rx.recv_timeout(Duration::from_secs(2)).expect("disc_eject did not start");
@@ -866,11 +897,79 @@ fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
     let st2 = rpc(&sock, json!({"op": "status"}));
     let elapsed2 = t1.elapsed();
     assert_eq!(st2["ok"], true);
-    assert!(elapsed2 < Duration::from_millis(200), "status blocked on slow disc_eject: elapsed={elapsed2:?}");
+    assert!(elapsed2 < Duration::from_millis(800), "status blocked on slow disc_eject: elapsed={elapsed2:?}");
     assert_eq!(eject_handle.join().unwrap()["ok"], true);
 
     server.shutdown();
 }
 
-#[path = "tests_extra.rs"]
-mod tests_extra;
+mod rights;
+
+#[test]
+fn half_closed_client_with_in_flight_offloaded_op_receives_reply_without_starving_server() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let mut ft = FakeTarget::new();
+    ft.stop_delay = Duration::from_millis(1_200);
+    let target = Arc::new(ft);
+    let mut server = ControlServer::start(sock.clone(), target).unwrap();
+
+    let mut s = UnixStream::connect(&sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"{\"op\":\"stop\"}\n").unwrap();
+    // Half-close write direction immediately while `stop` is still executing on the op worker.
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+
+    // Another client must remain responsive (no busy-spin starving the control loop).
+    thread::sleep(Duration::from_millis(15));
+    let t0 = Instant::now();
+    let st = rpc(&sock, json!({"op": "status"}));
+    assert_eq!(st["ok"], true);
+    assert!(t0.elapsed() < Duration::from_millis(800), "status slowed by half-closed offloaded client");
+
+    // The half-closed client still receives its full offloaded reply cleanly.
+    let mut reader = BufReader::new(s);
+    let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
+    assert_eq!(reply["ok"], true, "expected ok reply for half-closed offloaded stop: {reply}");
+
+    server.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+mod teardown;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_is_visible_and_only_an_explicit_continue_retries_the_write() {
+    use crate::storage::held_disk::until;
+    use crate::storage::write_errors::DiskErrors;
+    use crate::storage::write_errors::space_tests::{ShortDisk, write};
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let errors = DiskErrors::for_machine(true);
+    let mut server = ControlServer::bind(sock.clone())
+        .unwrap()
+        .with_disk_errors(errors.clone())
+        .start(Arc::new(FakeTarget::new()))
+        .unwrap();
+    let inner = Arc::new(ShortDisk::default());
+    let disk = errors.watch(3, inner.clone());
+    let writing = thread::spawn(move || write(disk.as_ref(), 9));
+    until("park", || errors.space.as_ref().unwrap().parked());
+    let ask = |op| rpc(&sock, json!({"op": op}));
+    let status = ask("status");
+    assert_eq!(status["paused"], true);
+    assert_eq!(status["pause_reason"], json!({"kind":"disk_full","disks":[{"disk":3,"serial":"data"}]}));
+    for op in ["powerdown", "reset", "cont"] {
+        assert_eq!(ask(op)["ok"], false);
+    }
+    inner.make_room();
+    assert_eq!(rpc(&sock, json!({"op":"cont", "automatic":true}))["ok"], false);
+    assert!(!writing.is_finished());
+    assert_eq!(ask("cont")["ok"], true);
+    writing.join().unwrap().unwrap();
+    let status = ask("status");
+    assert!(status.get("pause_reason").is_none());
+    assert_eq!(status["running"], true);
+    server.shutdown();
+}

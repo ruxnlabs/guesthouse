@@ -45,6 +45,7 @@ pub fn set_on(context: &Context, machine: &Machine, on: bool) -> Result<()> {
         return Err(Failure(format!("{SETTING} is only for a Windows machine with GPU-PV.")));
     }
     needs_image(machine, "App windows can't be turned on or off")?;
+    crate::lease::end_for_choice(context, machine)?;
     if !on {
         return match fs::remove_file(switch_file(context, machine)) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),

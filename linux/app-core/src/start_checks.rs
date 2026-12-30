@@ -2,6 +2,7 @@
 //! can state any host it likes.
 
 use crate::context::Context;
+use crate::disk_users::is_same_file;
 use crate::failure::Result;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
@@ -18,7 +19,7 @@ use crate::setup::amd::amd_start_problems;
 use crate::setup::cards::{card_problem, nvidia_card_problem};
 use crate::setup::intel::intel_start_problems;
 use crate::setup::setup_done;
-use crate::tasks::no_slot_text;
+use crate::tasks::slot_taken_text;
 use guesthouse_start_checks_core::linux_host::{self, MachineFacts, StartFacts, judge};
 pub use guesthouse_start_checks_core::linux_host::{
     MEMORY_TAKEN, NO_SETUP, NO_TOKEN, SECOND_INSTANCE_REFUSAL, SHARE_REFUSAL, SharedFacts,
@@ -151,7 +152,9 @@ fn card_start_problems(context: &Context, machine: &Machine) -> Vec<String> {
     }
 }
 
-/// The images a machine's QEMU has open while it runs.
+/// The images a machine's QEMU has open while it runs. Two machines that are off may name the same one, and
+/// the one that starts second is refused: here, by which file it is whatever each calls it, and for two that
+/// start at the same moment by the locks that QEMU and `guesthouse-vmm` have on every image they open.
 fn disks_in_use(machine: &Machine) -> Vec<&str> {
     let image = (!machine.starts_from_drive()).then_some(&machine.disk);
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
@@ -163,7 +166,10 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let mut settings_problems = machine.problems(max_vram_gib_for(context, machine));
     settings_problems.extend(crate::cpu_placement::problem(context, machine));
     settings_problems.extend(crate::native_limits::disk_problem(machine));
+    settings_problems.extend(crate::native_limits::vcpu_problem(machine));
+    settings_problems.extend(crate::native_limits::ram_problem(machine));
     settings_problems.extend(system_drive_problems(context, machine));
+    settings_problems.extend(crate::plugins::serial_port_problem(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
     // A start from a drive opens neither the image nor its firmware settings.
@@ -198,12 +204,13 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let others = other_machines(context);
     settings_problems.extend(crate::pci::pci_start_problems(context, machine, &others));
     let own_disks = disks_in_use(machine);
-    let disk_in_use =
-        own_disks.iter().any(|disk| others.iter().any(|other| disks_in_use(other).contains(disk)))
-            || (!machine.starts_from_drive()
-                && crate::processes::another_has_its_disk(context, machine, Some(context.slot)));
+    let is_one = |disk: &str, other: &str| disk == other || is_same_file(disk.as_ref(), other.as_ref());
+    let has = |other: &Machine, disk: &str| disks_in_use(other).into_iter().any(|its| is_one(disk, its));
+    let disk_in_use = own_disks.iter().any(|disk| others.iter().any(|other| has(other, disk)))
+        || (!machine.starts_from_drive()
+            && crate::processes::another_has_its_disk(context, machine, Some(context.slot)));
     let drive_problems = drive_problems(context, machine, &OtherMachines::from_running(&others));
-    let slot_taken = qemu_pid(context, None).is_some().then(|| no_slot_text(context));
+    let slot_taken = qemu_pid(context, None).is_some().then(|| slot_taken_text(context, context.slot));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);
     let shared = SharedFacts::read(context, machine)?;
     let network_problems = network_start_problems(context, machine, &others);
@@ -512,6 +519,47 @@ mod tests {
     }
 
     #[test]
+    fn native_machines_over_64_vcpus_are_refused_before_launch() {
+        let scratch = Scratch::new();
+        let (mut context, machine) = startable(&scratch);
+        context.cpus = fake_cpus(&scratch, "many-cpus", &[32768; 192]);
+        let disk = scratch.write("disk.raw", vec![0; 512]).display().to_string();
+        let native =
+            Machine { disk, vmm_backend: crate::vmm_backend::VmmBackend::Native, cores: 96, ..machine };
+        let found = start_problems(&context, &native).unwrap();
+        assert!(says(&found, "at most 64 vCPUs"), "{found:?}");
+        assert_eq!(crate::limits::cores_range(&context, &Machine { cores: 8, ..native.clone() }).1, 64);
+    }
+
+    #[test]
+    fn native_machines_over_255_gib_ram_are_refused_before_launch_and_capped_in_limits() {
+        let scratch = Scratch::new();
+        let (mut context, machine) = startable(&scratch);
+        context.ram_limit = None;
+        context.meminfo =
+            scratch.write("meminfo-512g", "MemTotal:       536870912 kB\nMemAvailable:   500000000 kB\n");
+        let disk = scratch.write("disk.raw", vec![0; 512]).display().to_string();
+        let native = Machine {
+            disk,
+            vmm_backend: crate::vmm_backend::VmmBackend::Native,
+            ram_gib: 256,
+            ..machine.clone()
+        };
+        let found = start_problems(&context, &native).unwrap();
+        assert!(says(&found, "at most 255 GiB") && says(&found, "QEMU"), "{found:?}");
+        assert_eq!(native.ram_gib, 256, "saved setting must not be silently truncated");
+        let offered = crate::limits::ram_field(&context, &Machine { ram_gib: 16, ..native.clone() });
+        assert_eq!(offered.upper, 255);
+        assert!(offered.subtitle.contains("native backend runs at most 255 GiB"), "{}", offered.subtitle);
+        let at_limit = Machine { ram_gib: 255, ..native };
+        assert_eq!(start_problems(&context, &at_limit).unwrap(), Vec::<String>::new());
+        // QEMU on the same 512 GiB host is not held to the native 255 GiB cap.
+        let qemu_big = Machine { ram_gib: 256, ..machine };
+        assert_eq!(start_problems(&context, &qemu_big).unwrap(), Vec::<String>::new());
+        assert!(crate::limits::ram_field(&context, &qemu_big).upper > 255);
+    }
+
+    #[test]
     fn pinning_needs_vcache_cores() {
         let scratch = Scratch::new();
         let (mut context, machine) = startable(&scratch);
@@ -709,5 +757,62 @@ mod tests {
         let (_, machine) = startable(&scratch);
         let found = start_problems(&context, &with_drive(machine, "ata-Other_2")).unwrap();
         assert!(says(&found, "The drive ata-Other_2 is missing"), "{found:?}");
+    }
+
+    #[test]
+    fn too_many_plugin_serial_ports_are_reported_before_start_on_both_backends() {
+        use crate::vmm_backend::VmmBackend;
+        use guesthouse_plugins_core::{MachinePlugins, folder_sha256};
+
+        let scratch = Scratch::new();
+        let (context, base) = startable(&scratch);
+        let raw_disk = scratch.write("disk.raw", vec![0; 512]).display().to_string();
+        let machines = [
+            Machine { kind: Kind::Linux, vmm_backend: VmmBackend::Qemu, ..base.clone() },
+            Machine { kind: Kind::Linux, disk: raw_disk, vmm_backend: VmmBackend::Native, ..base },
+        ];
+        for (idx, machine) in machines.iter().enumerate() {
+            let machine = Machine { id: format!("vm-{idx}"), ..machine.clone() };
+            machine.save(&context).unwrap();
+            let mut record = MachinePlugins::read(&machine.folder(&context));
+            for group in 0..5 {
+                let id = format!("p{idx}-{group}");
+                let count = if group == 4 { 5 } else { 6 };
+                let ports: String = (0..count)
+                    .map(|port| format!("[[guest_port]]\nname = \"s{port}\"\nkind = \"serial\"\n"))
+                    .collect();
+                let manifest = format!(
+                    "api = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
+                     capabilities = [\"guest-port\"]\n{ports}"
+                );
+                let src = scratch.path(&format!("src-{id}"));
+                scratch.write(&format!("src-{id}/plugin.toml"), manifest);
+                let entry = crate::plugins::install(&context, &src).unwrap();
+                let hash = folder_sha256(&entry.folder).unwrap();
+                record.agree(&entry.manifest, &hash);
+            }
+            record.write(&machine.folder(&context)).unwrap();
+            assert_eq!(start_problems(&context, &machine).unwrap(), Vec::<String>::new(), "29 fits");
+
+            // Add one more serial-port plugin -> 30 serial ports exceeds the 29-port plugin limit.
+            let extra_id = format!("p{idx}-extra");
+            let extra_manifest = format!(
+                "api = 1\nid = \"{extra_id}\"\nname = \"{extra_id}\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
+                 capabilities = [\"guest-port\"]\n[[guest_port]]\nname = \"s0\"\nkind = \"serial\"\n"
+            );
+            let extra_src = scratch.path(&format!("src-{extra_id}"));
+            scratch.write(&format!("src-{extra_id}/plugin.toml"), extra_manifest);
+            let extra = crate::plugins::install(&context, &extra_src).unwrap();
+            let hash = folder_sha256(&extra.folder).unwrap();
+            record.agree(&extra.manifest, &hash);
+            record.write(&machine.folder(&context)).unwrap();
+
+            let found = start_problems(&context, &machine).unwrap();
+            assert!(
+                says(&found, "29") && says(&found, "serial ports"),
+                "expected pre-start serial port limit message on {:?}: {found:?}",
+                machine.vmm_backend
+            );
+        }
     }
 }

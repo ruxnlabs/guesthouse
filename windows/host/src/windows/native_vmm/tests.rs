@@ -62,6 +62,9 @@ impl Folder {
             network: None,
             switch: None,
             tpm: None,
+            card: None,
+            gpu_card: None,
+            restart_for_card: false,
             shares: None,
             partitions: None,
             line: vec!["/d".into(), "/c".into(), batch.into()],
@@ -97,7 +100,7 @@ struct Watched {
 impl Watched {
     fn run(&self, ready: &Ready) -> Result<(), String> {
         let sink: Arc<dyn Sink> = Arc::<Kept>::clone(&self.kept);
-        run(ready, &sink, &self.stop, &GuestCtl::new(), &self.running)
+        run(ready, &sink, &self.stop, &GuestCtl::new(), &self.running).map(drop)
     }
 
     /// A copy, as an assert that fails with the log's lock held would fail whoever tells the log more.

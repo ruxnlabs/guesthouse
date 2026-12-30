@@ -6,6 +6,7 @@ use crate::agent::GuestAgent;
 use crate::machine::load;
 use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
+use crate::vmm_backend::VmmBackend;
 use std::sync::{Arc, Mutex};
 
 const LOOK: &str = "the virtio card's script";
@@ -197,7 +198,7 @@ fn a_saved_setting_keeps_a_windows_machines_card_and_a_plain_machines_is_the_use
     let rig = rig(NEEDS, "staged\r\n", UP_THERE);
     let windows = machine(&rig.context);
     let moved = Machine { virtio_net: true, ..windows.clone() };
-    moved.save_disk_place(&rig.context).unwrap();
+    moved.save_whole(&rig.context).unwrap();
     Machine { cores: windows.cores + 1, ..windows.clone() }.save(&rig.context).unwrap();
     assert!(load(&rig.context, &windows.id).unwrap().virtio_net);
     let plain = Machine { kind: Kind::Plain, virtio_net: true, ..windows.clone() };
@@ -211,9 +212,38 @@ fn a_saved_setting_keeps_a_windows_machines_card_and_a_plain_machines_is_the_use
 fn going_back_to_a_snapshot_puts_the_card_back_with_the_disk() {
     let rig = rig(NEEDS, "staged\r\n", UP_THERE);
     let mut moved = Machine { virtio_net: true, ..machine(&rig.context) };
-    moved.save_disk_place(&rig.context).unwrap();
+    moved.save_whole(&rig.context).unwrap();
     let before = rig.context.paths.program.join("before.json");
     fs::write(&before, r#"{"name": "x", "nvme": false}"#).unwrap();
     crate::snapshot_state::restore_disk_place(&rig.context, &mut moved, before).unwrap();
     assert!(!moved.virtio_net && !load(&rig.context, &moved.id).unwrap().virtio_net);
+}
+
+#[test]
+fn refused_reason_sanitizes_and_bounds_guest_text_and_retry_allows_moving_again() {
+    let rig = rig(NEEDS, "staged\r\n", UP_THERE);
+    let vm = machine(&rig.context);
+    assert_eq!(refused_reason(&rig.context, &vm), None);
+    assert!(!retry(&rig.context, &vm).unwrap());
+
+    // Control characters, newlines, and overly long guest output are flattened and bounded.
+    let noisy = format!("line1\x1b[31m\n\t{}", "x".repeat(500));
+    fs::write(refused_file(&rig.context, &vm), noisy).unwrap();
+    let shown = refused_reason(&rig.context, &vm).unwrap();
+    assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    assert!(shown.ends_with("...") && shown.chars().count() <= MAX_REASON_CHARS + 3, "{shown}");
+
+    // Symlink in place of virtio-net-refused is never read, though refusal is still acknowledged.
+    fs::remove_file(refused_file(&rig.context, &vm)).unwrap();
+    let target = rig._scratch.write("secret.txt", "do not leak");
+    std::os::unix::fs::symlink(&target, refused_file(&rig.context, &vm)).unwrap();
+    assert_eq!(refused_reason(&rig.context, &vm), Some(String::new()));
+
+    // Clearing the refusal lets the next QEMU boot move Windows to virtio-net.
+    assert!(retry(&rig.context, &vm).unwrap());
+    assert_eq!(refused_reason(&rig.context, &vm), None);
+    let mut task = rig.task();
+    boot(&mut task).unwrap();
+    assert_eq!(rig.cards_started(), [false, true]);
+    assert!(rig.saved(&task).virtio_net);
 }

@@ -36,7 +36,7 @@ pub(crate) fn native(context: &Context) -> Machine {
     machine.save(context).unwrap();
     fs::create_dir_all(machine.tpm_folder(context)).unwrap();
     fs::write(machine.tpm_folder(context).join("state"), "tpm 1").unwrap();
-    machine
+    machine.with_its_folder(context)
 }
 
 /// Has the guest write `byte` to its disk, its firmware settings and its TPM.
@@ -188,7 +188,13 @@ fn a_snapshot_another_machine_has_as_a_disk_is_not_deleted() {
     let link = scratch.path("link.raw");
     std::os::unix::fs::symlink(&kept, &link).unwrap();
     let extra_disks = vec![ExtraDisk::attached(link.display().to_string())];
-    let other = Machine { id: "other".into(), name: "Other".into(), extra_disks, ..machine.clone() };
+    let other = Machine {
+        id: "other".into(),
+        name: "Other".into(),
+        extra_disks,
+        read_from: crate::which_machine::ReadFrom::default(),
+        ..machine.clone()
+    };
     other.save(&context).unwrap();
     let refused = delete_snapshot(&mut task, &tag).unwrap_err().0;
     assert!(refused.contains("Other needs "), "{refused}");
@@ -280,4 +286,152 @@ fn a_machine_with_no_firmware_file_has_snapshots_too() {
     crate::actions::run_task(&context, &host, "go_back", "raw", std::slice::from_ref(&tag)).unwrap();
     crate::actions::run_task(&context, &host, "delete_snapshot", "raw", &[tag]).unwrap();
     assert!(begins() == 1 && sorted_names(&snapshots_folder(&context, &raw)).is_empty());
+}
+
+#[test]
+fn windows_goes_back_to_a_virtio_snapshot_only_on_its_own_backend() {
+    for (backend, other, legacy) in [
+        (VmmBackend::Native, VmmBackend::Qemu, true),
+        (VmmBackend::Native, VmmBackend::Qemu, false),
+        (VmmBackend::Qemu, VmmBackend::Native, false),
+    ] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = Machine {
+            vmm_backend: backend,
+            disk_format: Some(crate::disk_image::format::DiskFormat::Raw),
+            nvme: true,
+            virtio_disk: true,
+            ..native(&context)
+        };
+        machine.save_whole(&context).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
+        let tag = make_snapshot(&mut task, "Before", false).unwrap();
+        if legacy {
+            let path = snapshot_file(&context, &machine, &tag, ".json");
+            let mut note: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            note.as_object_mut().unwrap().remove("backend");
+            fs::write(path, note.to_string()).unwrap();
+        }
+        live_on(&context, &machine, 2);
+        task.machine.virtio_disk = false;
+        task.machine.vmm_backend = other;
+        task.machine.save_whole(&context).unwrap();
+        let why = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(why.contains(&format!("Switch to {} first", backend.as_str())), "{why}");
+        assert_eq!(time_of(&context, &machine), (2, true));
+        assert_eq!(crate::machine::load(&context, "raw").unwrap(), task.machine);
+        task.machine.vmm_backend = backend;
+        task.machine.save_whole(&context).unwrap();
+        go_back(&mut task, &tag).unwrap();
+        assert_eq!(time_of(&context, &machine), (1, true));
+        assert!(task.machine.virtio_disk);
+    }
+}
+
+/// Its next start would be refused, as Windows had no driver then for a card the backend has.
+#[test]
+fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
+    crate::testing::whatever_the_backend_override(|_| goes_back_to_no_windows_without_a_card());
+}
+
+fn goes_back_to_no_windows_without_a_card() {
+    for old_note in [false, true] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let early = Machine { nvme: true, vmm_backend: VmmBackend::Qemu, ..native(&context) };
+        let raw = Some(crate::disk_image::format::DiskFormat::Raw);
+        let early = Machine { disk_format: raw, ..early };
+        early.save_whole(&context).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "take_snapshot", early.clone());
+        let tag = make_snapshot(&mut task, "Early", false).unwrap();
+        if old_note {
+            let path = snapshot_file(&context, &early, &tag, ".json");
+            let mut note: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            note.as_object_mut().unwrap().remove("virtio_net");
+            fs::write(path, note.to_string()).unwrap();
+        }
+        live_on(&context, &early, 2);
+        let now = Machine { virtio_net: true, vmm_backend: VmmBackend::Native, ..early };
+        now.save_whole(&context).unwrap();
+        task.machine = now.clone();
+        // Without guesthouse-vmm, netvsp on must not be suggested.
+        let refused_no_vmm = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(refused_no_vmm.contains("guesthouse-vm backend raw qemu"), "{refused_no_vmm}");
+        assert!(!refused_no_vmm.contains("netvsp on"), "{refused_no_vmm}");
+        assert_eq!(time_of(&context, &now), (2, true), "nothing has changed");
+
+        // With guesthouse-vmm but without guesthouse-bus-helper, netvsp on must not be suggested
+        // and restoring even with netvsp=true is refused because the restored snapshot would need
+        // NetVSP without a helper.
+        crate::testing::with_native_backend(&scratch, &context);
+        crate::testing::without_bus_helper(&scratch);
+        let refused_no_helper = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(!refused_no_helper.contains("netvsp on"), "{refused_no_helper}");
+        let with_netvsp = Machine { netvsp: true, ..now.clone() };
+        with_netvsp.save_whole(&context).unwrap();
+        task.machine = with_netvsp.clone();
+        let refused_netvsp_no_helper = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(
+            refused_netvsp_no_helper.contains(if cfg!(target_arch = "x86_64") {
+                "guesthouse-bus-helper"
+            } else {
+                "x86-64"
+            }),
+            "{refused_netvsp_no_helper}"
+        );
+        assert_eq!(time_of(&context, &now), (2, true), "nothing has changed");
+
+        // Once guesthouse-bus-helper is present, x86-64 suggests netvsp on and allows restoring
+        // with netvsp=true; switching to QEMU works on every architecture.
+        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        now.save_whole(&context).unwrap();
+        task.machine = now.clone();
+        let refused = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(refused.contains("guesthouse-vm backend raw qemu"), "{refused}");
+        assert_eq!(
+            refused.contains("guesthouse-vm set raw netvsp on"),
+            cfg!(target_arch = "x86_64"),
+            "{refused}"
+        );
+        assert_eq!(time_of(&context, &now), (2, true), "nothing has changed");
+
+        if cfg!(target_arch = "x86_64") {
+            live_on(&context, &now, 2);
+            with_netvsp.save_whole(&context).unwrap();
+            task.machine = with_netvsp;
+            go_back(&mut task, &tag).unwrap();
+            assert_eq!(time_of(&context, &now), (1, true));
+        }
+        live_on(&context, &now, 2);
+        let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..now.clone() };
+        on_qemu.save_whole(&context).unwrap();
+        task.machine = on_qemu;
+        go_back(&mut task, &tag).unwrap();
+        assert_eq!(time_of(&context, &now), (1, true));
+    }
+}
+
+#[test]
+fn a_snapshot_on_the_native_virtio_disk_is_no_reason_to_go_to_qemu() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    crate::testing::with_native_backend(&scratch, &context);
+    let early = Machine { virtio_disk: true, vmm_backend: VmmBackend::Native, ..native(&context) };
+    early.save_whole(&context).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "take_snapshot", early.clone());
+    let tag = make_snapshot(&mut task, "Early", false).unwrap();
+    live_on(&context, &early, 2);
+    // QEMU can't bring that one back, whichever controller Windows starts from today.
+    for virtio_disk in [false, true] {
+        let now = Machine { virtio_net: true, virtio_disk, ..early.clone() };
+        now.save_whole(&context).unwrap();
+        task.machine = now;
+        let refused = go_back(&mut task, &tag).unwrap_err().0;
+        assert!(refused.contains("no driver yet for a network card"), "{refused}");
+        assert!(!refused.contains("QEMU"), "{refused}");
+    }
 }

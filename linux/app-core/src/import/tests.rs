@@ -80,6 +80,21 @@ fn a_mac_keeps_its_display_mode_on_import() {
 }
 
 #[test]
+fn what_is_no_token_in_a_snapshot_is_left_out_and_said() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let files = [
+        ("disk.qcow2", qcow2(&scratch, "disk", &[])),
+        ("vars.fd", b"firmware".to_vec()),
+        ("snapshots/guesthouse-0a1b2c3d.state/guest.token", b"'; a word of my own".to_vec()),
+    ];
+    let made = imported(&context, &crafted(&scratch, &plain_settings(), &files), None).unwrap();
+    let state = made.machine.folder(&context).join("snapshots/guesthouse-0a1b2c3d.state");
+    assert!(!state.join("guest.token").exists());
+    assert!(made.notes.iter().any(|note| note.contains("snapshot's token")), "{:?}", made.notes);
+}
+
+#[test]
 fn a_native_machines_import_says_it_runs_on_qemu_here() {
     let scratch = Scratch::new();
     let context = roomy_pc(&scratch);
@@ -88,6 +103,28 @@ fn a_native_machines_import_says_it_runs_on_qemu_here() {
     let made = machine_from(&context, &carried, "Moved", &mut notes).unwrap();
     assert_eq!(made.vmm_backend, VmmBackend::Qemu);
     assert_eq!(notes, ["It ran on the native backend there, and runs on QEMU here."]);
+}
+
+#[test]
+fn an_imported_native_ubuntu_keeps_its_uefi_and_is_never_told_to_switch_to_bios() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let carried = Machine {
+        kind: Kind::Linux,
+        vmm_backend: VmmBackend::Native,
+        disk_format: Some(DiskFormat::Raw),
+        disk: RAW_DISK_FILE.into(),
+        vars: FIRMWARE_FILE.into(),
+        sound: true,
+        ..plain_settings()
+    };
+    let mut notes = Vec::new();
+    let made = machine_from(&context, &carried, "Moved", &mut notes).unwrap();
+    assert_eq!(made.vmm_backend, VmmBackend::Native);
+    assert!(!made.sound, "guided Ubuntu has no sound setting");
+    assert_eq!(Path::new(&made.vars), made.folder(&context).join(FIRMWARE_FILE));
+    assert!(notes.iter().any(|note| note.contains("needs the native backend")), "{notes:?}");
+    assert!(!notes.iter().any(|note| note.contains("QEMU")), "{notes:?}");
 }
 
 #[test]
@@ -100,6 +137,8 @@ fn a_machine_exported_on_one_pc_is_whole_on_another() {
     here.write(&format!("{}/guesthouse-0a1b2c3d.state/display.json", kept.display()), &display);
     here.write(&format!("{}/guesthouse-0a1b2c3d.state/nvme-trial", kept.display()), "");
     here.write(&format!("{}/guesthouse-0a1b2c3d.state/recipe-result.json", kept.display()), "{}");
+    let first = "0123456789abcdef0123456789abcdef";
+    here.write(&format!("{}/guesthouse-0a1b2c3d.state/guest.token", kept.display()), first);
     let before = r#"{"name": "Before", "auto": true, "nvme": true}"#;
     here.write(&format!("{}/guesthouse-0a1b2c3d.json", kept.display()), before);
     for stays in ["recipe.json", "recipe-result.json", "auto-snapshot.json"] {
@@ -132,6 +171,7 @@ fn a_machine_exported_on_one_pc_is_whole_on_another() {
     assert!(saved.contains(r#""nvme":true"#), "going back puts its disk where it boots: {saved}");
     let state = folder.join("snapshots/guesthouse-0a1b2c3d.state");
     assert!(state.join("display.json").is_file() && state.join("nvme-trial").is_file());
+    assert_eq!(fs::read_to_string(state.join("guest.token")).unwrap(), first, "that disk's Windows has it");
     for stays in ["recipe.json", "recipe-result.json", "auto-snapshot.json"] {
         assert!(!folder.join(stays).exists(), "{stays}");
     }
@@ -566,7 +606,7 @@ fn a_windows_machine_comes_across_with_its_disk_and_card_where_they_were() {
         ram_gib: 4,
         ..exportable(&here, &from)
     };
-    machine.save_disk_place(&from).unwrap();
+    machine.save_whole(&from).unwrap();
     let (folder, kept) = (machine.folder(&from), machine.folder(&from).join("snapshots"));
     let marks = ["virtio-disk-trial", "virtio-disk-refused", "virtio-net-trial", "virtio-net-refused"];
     for mark in marks {
@@ -625,5 +665,90 @@ fn firmware_settings_far_larger_than_any_are_refused_in_the_machine_and_in_its_s
         let refused = imported(&context, &crafted(&scratch, &plain_settings(), &files), None).unwrap_err().0;
         assert!(refused.contains("far larger") || refused.contains("far bigger"), "{refused}");
         nothing_left(&context);
+    }
+}
+
+#[test]
+fn nothing_an_export_allows_mcp_is_taken() {
+    use crate::machine::{McpFolder, McpFolderMode};
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let settings = Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![McpFolder {
+            name: "in".into(),
+            path: "/srv/in".into(),
+            mode: McpFolderMode::ReadWrite,
+            hidden: true,
+        }],
+        mcp_cp_max_mib: Some(128),
+        ..plain_settings()
+    };
+    let files = [("vars.fd", b"vars".to_vec()), (DISK_FILE, qcow2(&scratch, "d", &[]))];
+    let file = crafted(&scratch, &settings, &files);
+    let made = imported(&context, &file, None).unwrap().machine;
+    for machine in [&made, &load(&context, &made.id).unwrap()] {
+        assert!(!machine.allow_mcp && !machine.allow_mcp_exec && !machine.allow_mcp_admin);
+        assert!(machine.mcp_folders.is_empty() && machine.mcp_cp_max_mib.is_none());
+    }
+}
+
+#[test]
+fn an_import_never_takes_passed_through_pci_devices_and_says_so() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let settings = Machine { pci_devices: vec!["0000:31:00.3".into()], ..plain_settings() };
+    let file = crafted(
+        &scratch,
+        &settings,
+        &[("vars.fd", b"vars".to_vec()), (DISK_FILE, qcow2(&scratch, "d", &[]))],
+    );
+    let made = imported(&context, &file, None).unwrap();
+    assert!(made.machine.pci_devices.is_empty(), "{:?}", made.machine.pci_devices);
+    assert!(load(&context, &made.machine.id).unwrap().pci_devices.is_empty());
+    assert!(made.notes.iter().any(|note| note.contains("PCI devices")), "{:?}", made.notes);
+}
+
+#[test]
+fn the_sealed_agent_note_comes_across_an_export_and_import_remade_empty() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+    let machine = exportable(&here, &from);
+    crate::agent_link::write_mark(&from, &machine).unwrap();
+    let snap_state = machine.folder(&from).join("snapshots/guesthouse-0a1b2c3d.state");
+    fs::create_dir_all(&snap_state).unwrap();
+    crate::agent_link::write_mark_in(&snap_state).unwrap();
+    let file = here.path("sealed.guesthouse");
+    exported(&from, &machine, &file).unwrap();
+
+    let made = imported(&to, &file, None).unwrap();
+    assert!(made.notes.is_empty(), "{:?}", made.notes);
+    for path in [
+        crate::agent_link::mark_file(&to, &made.machine),
+        made.machine.folder(&to).join("snapshots/guesthouse-0a1b2c3d.state/agent-v2"),
+    ] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{}", path.display());
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", path.display());
+    }
+
+    // Crafted non-empty `agent-v2` files in an export are remade empty and private on import.
+    let files = [
+        ("vars.fd", b"v".to_vec()),
+        ("agent-v2", b"unexpected text".to_vec()),
+        ("snapshots/guesthouse-0a1b2c3d.state/agent-v2", b"more text".to_vec()),
+        (DISK_FILE, qcow2(&there, "d", &[])),
+    ];
+    let crafted_file = crafted(&there, &plain_settings(), &files);
+    let made = imported(&to, &crafted_file, Some("Crafted")).unwrap();
+    for path in [
+        crate::agent_link::mark_file(&to, &made.machine),
+        made.machine.folder(&to).join("snapshots/guesthouse-0a1b2c3d.state/agent-v2"),
+    ] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{}", path.display());
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", path.display());
     }
 }

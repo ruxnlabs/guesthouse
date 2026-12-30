@@ -244,8 +244,9 @@ fn what_is_saved_loads_the_same() {
     machine.vcache_pin = true;
     machine.forwards = vec![Forward::new(Protocol::Tcp, 2222, 22)];
     machine.save(&context).unwrap();
+    machine = machine.with_its_folder(&context);
     assert_eq!(load(&context, "sample").unwrap(), machine);
-    assert!(!machine.folder(&context).join("machine.json.new").exists());
+    assert_eq!(sorted_names(&machine.folder(&context)), ["machine.json"]);
 }
 
 #[test]
@@ -298,7 +299,7 @@ fn bad_settings_are_refused_and_change_nothing() {
         let error = bad.save(&context).unwrap_err();
         assert!(error.0.contains(text), "{error}");
     }
-    assert_eq!(load(&context, "sample").unwrap(), good);
+    assert_eq!(load(&context, "sample").unwrap(), good.with_its_folder(&context));
 }
 
 #[test]
@@ -331,7 +332,7 @@ fn a_broken_file_is_reported_and_not_fatal() {
         assert!(machines.is_empty() && errors.len() == 1);
     }
     fs::write(&path, text).unwrap();
-    assert_eq!(load_all(&context), (vec![good], vec![]));
+    assert_eq!(load_all(&context), (vec![good.with_its_folder(&context)], vec![]));
 }
 
 #[test]
@@ -661,4 +662,58 @@ fn vmm_backend_defaults_to_qemu_and_is_omitted_until_changed() {
     assert_eq!(intel.vmm_backend, VmmBackend::Qemu);
     let radeon = load_text(FROM_RELEASE_0_6_1, "radeon-vmm").unwrap();
     assert_eq!(radeon.vmm_backend, VmmBackend::Qemu);
+}
+
+/// A machine that lets `ruxn-mcp` do everything it can.
+fn open_to_mcp() -> Machine {
+    let folder = |name: &str, mode, hidden| McpFolder {
+        name: name.into(),
+        path: format!("/srv/{name}"),
+        mode,
+        hidden,
+    };
+    Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![
+            folder("in", McpFolderMode::Read, false),
+            folder("both", McpFolderMode::ReadWrite, false),
+        ],
+        mcp_cp_max_mib: Some(128),
+        ..sample()
+    }
+}
+
+#[test]
+fn what_mcp_may_do_is_off_and_stays_out_of_the_file_until_it_is_allowed() {
+    let text = serde_json::to_string(&sample()).unwrap();
+    assert!(!text.contains("mcp"), "an older build reads it as before: {text}");
+    let read: Machine = serde_json::from_str(&text).unwrap();
+    assert!(!read.allow_mcp && !read.allow_mcp_exec && !read.allow_mcp_admin);
+    assert!(read.mcp_folders.is_empty() && read.mcp_cp_max_mib.is_none());
+
+    let text = serde_json::to_string(&open_to_mcp()).unwrap();
+    assert!(text.contains(r#"{"name":"both","path":"/srv/both","mode":"read_write"}"#), "{text}");
+    let read: Machine = serde_json::from_str(&text).unwrap();
+    assert_eq!(Machine { id: "sample".into(), ..read }, open_to_mcp());
+
+    // Folders saved before `hidden` load with it off; when turned on it round-trips.
+    let mut with_hidden = open_to_mcp();
+    with_hidden.mcp_folders[1].hidden = true;
+    let text = serde_json::to_string(&with_hidden).unwrap();
+    assert!(
+        text.contains(r#"{"name":"both","path":"/srv/both","mode":"read_write","hidden":true}"#),
+        "{text}"
+    );
+    let read: Machine = serde_json::from_str(&text).unwrap();
+    assert_eq!((read.mcp_folders[0].hidden, read.mcp_folders[1].hidden), (false, true));
+}
+
+#[test]
+fn the_size_of_an_mcp_copy_has_a_default_and_never_leaves_its_range() {
+    let mib = |set| Machine { mcp_cp_max_mib: set, ..sample() }.effective_mcp_cp_max_bytes() / (1024 * 1024);
+    assert_eq!(mib(None), u64::from(DEFAULT_MCP_CP_MAX_MIB));
+    assert_eq!((mib(Some(0)), mib(Some(1)), mib(Some(200))), (1, 1, 200));
+    assert_eq!(mib(Some(u32::MAX)), u64::from(MAX_MCP_CP_MAX_MIB));
 }

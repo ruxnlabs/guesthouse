@@ -2,12 +2,12 @@
 //! vsock port makes, from the host's partition. The display driver listens the same way on its own
 //! port (`HvHostLink.cpp`).
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Networking::WinSock::{
     INVALID_SOCKET, SD_BOTH, SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR, WSADATA, WSAGetLastError,
-    WSAStartup, accept, bind, closesocket, listen, recv, shutdown, socket,
+    WSAStartup, accept, bind, closesocket, listen, recv, send, shutdown, socket,
 };
 use windows_sys::core::GUID;
 
@@ -104,9 +104,30 @@ impl Closer {
     }
 }
 
+/// Writing handle for a [`Stream`], valid while its owning [`Stream`] stays alive.
+#[derive(Clone, Copy)]
+pub struct Sender(SOCKET);
+
+impl Write for Sender {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let length = buffer.len().min(64 * 1024) as i32;
+        // SAFETY: `buffer` holds at least `length` bytes.
+        let sent = unsafe { send(self.0, buffer.as_ptr(), length, 0) };
+        if sent == SOCKET_ERROR { Err(last_error()) } else { Ok(sent as usize) }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Stream {
     pub fn closer(&self) -> Closer {
         Closer(self.0)
+    }
+
+    pub fn sender(&self) -> Sender {
+        Sender(self.0)
     }
 }
 

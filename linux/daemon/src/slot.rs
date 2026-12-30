@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// The environment variable that names the slot.
 pub const VARIABLE: &str = "GUESTHOUSE_SLOT";
 /// How many VMs one PC can run.
-pub const SLOTS: u8 = 4;
+pub const SLOTS: u8 = 16;
 
 /// The socket in the control folder the app parks and unparks the daemon through: see
 /// [`crate::park`].
@@ -137,10 +137,22 @@ mod tests {
     }
 
     #[test]
+    fn higher_slots_parse_and_offset_ports() {
+        let four = Slot::parse(Some("4")).unwrap();
+        assert_eq!(four.number(), 4);
+        assert_eq!(four.run_folder(Path::new("/project")), Path::new("/project/run-4"));
+        let last = Slot::parse(Some("15")).unwrap();
+        assert_eq!(last.number(), 15);
+        assert_eq!(last.run_folder(Path::new("/project")), Path::new("/project/run-15"));
+        assert_eq!(last.debug_port(), 1249);
+        assert_eq!(last.vnc_display(), 92);
+    }
+
+    #[test]
     fn anything_else_is_refused() {
-        for text in ["4", "-1", "+1", "x", "", "1 ", "256"] {
+        for text in ["16", "-1", "+1", "x", "", "1 ", "256"] {
             let error = Slot::parse(Some(text)).unwrap_err();
-            assert!(error.to_string().contains("below 4"), "{text}");
+            assert!(error.to_string().contains(&format!("below {SLOTS}")), "{text}");
         }
     }
 }

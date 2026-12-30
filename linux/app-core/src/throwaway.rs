@@ -7,8 +7,8 @@
 //! nothing of the app. The disk itself is only read. A task that starts the VM again, as a start does
 //! for a new GPU identity, keeps the overlay it made, so the guest's own setup isn't lost halfway.
 //!
-//! The native VMM reads the disk itself, so what it's handed is an empty file, which it shares the disk's
-//! blocks with or keeps the changes in. Whatever VMM the same task starts next goes on with that file.
+//! The native VMM reads raw images directly and qcow2 images through read-only NBD. It gets an empty file
+//! to share the disk's blocks with or keep the changes in. The next VMM of the same task goes on with it.
 //!
 //! The firmware settings and the TPM change while a guest runs too, so each run gets fresh copies of
 //! them, and the notes the app keeps about what's in the guest go back to what they were when the
@@ -18,7 +18,9 @@
 use crate::context::Context;
 use crate::disk_image::backing::checked_chain;
 use crate::disk_image::format::DiskFormat;
+use crate::disk_image::whole::is_plain_file;
 use crate::failure::{Failure, Result};
+use crate::lease::Goes;
 use crate::machine::Machine;
 use crate::random::random_hex;
 use crate::snapshots::copy_tree;
@@ -44,7 +46,7 @@ const RUN_FOLDER: &str = "throwaway";
 /// The notes about the guest as they were when it became a throwaway.
 const CLEAN_FOLDER: &str = "throwaway-clean";
 /// The notes the app keeps about what's in the guest, which a run can change.
-const GUEST_NOTES: [&str; 11] = [
+const GUEST_NOTES: [&str; 12] = [
     crate::guest_driver_store::RECORD_FILE,
     crate::recipe::OUTCOME_FILE,
     crate::lean::RESULT_FILE,
@@ -56,6 +58,7 @@ const GUEST_NOTES: [&str; 11] = [
     "intel-software-desktop",
     "intel-device-off",
     "amd-fallback",
+    crate::agent_link::MARK_FILE,
 ];
 const VARS_FILE: &str = "vars.fd";
 const TPM_FOLDER: &str = "tpm";
@@ -73,11 +76,12 @@ const MACOS_HOME: &str = "gpu-cache";
 const ANDROID_DATA_FILE: &str = "android-data.qcow2";
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 
-/// In a throwaway copy's folder that Duplicate was asked to delete once it has run: `waiting` until
-/// a start has its VM up, then `started`. Only Duplicate makes it, and nothing carries it on.
-pub const DELETE_MARK: &str = "delete-when-stopped";
-const WAITING: &str = "waiting";
-const STARTED: &str = "started";
+/// In a throwaway copy's folder that a Duplicate up to 0.26 was asked to delete once it has run: `waiting`
+/// until a start has its VM up, then `started`. It says nothing of what has become of the copy since, so here
+/// nothing is deleted by it: [`crate::lease`] has the note. The user is told once that such a copy stays, and
+/// with that it is taken away, as it is when they keep the copy: an earlier version still goes by it.
+pub(crate) const DELETE_MARK: &str = "delete-when-stopped";
+const OLD_WORDS: [&[u8]; 2] = [b"waiting", b"started"];
 
 pub fn run_folder(context: &Context, machine: &Machine) -> PathBuf {
     machine.folder(context).join(RUN_FOLDER)
@@ -134,100 +138,134 @@ fn wait_for_run_lock(context: &Context, machine: &Machine) -> Result<File> {
 /// Makes the machine a throwaway or an ordinary machine again. What's on its disk now is the
 /// clean state.
 pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Result<()> {
-    if machine.throwaway == on {
+    let mut held = crate::machine_save::Held::of(context, &machine.which())?;
+    let now = &held.machine;
+    if on {
+        crate::qcow2::check_throwaway(now)?;
+    }
+    if now.throwaway == on {
+        *machine = held.release();
         return Ok(());
     }
-    needs_image(machine, "Throwaway can't be changed")?;
-    let found = status(context, machine);
+    needs_image(now, "Throwaway can't be changed")?;
+    let found = status(context, now);
     if found.state != State::Off || found.busy {
         return Err(Failure::new(SHUT_DOWN_FIRST));
     }
-    if machine.installing {
+    if now.installing {
         return Err(Failure::new("It has not finished installing. Make it a throwaway once it has."));
     }
-    let clean = clean_folder(context, machine);
+    if let Some(problem) = crate::actions::clean_state::cut_short(context, now)? {
+        return Err(problem);
+    }
+    let clean = clean_folder(context, now);
     if on {
-        keep_notes(&machine.folder(context))?;
+        keep_notes(&now.folder(context))?;
     } else if clean.is_dir() {
         // The disk is the clean state, and the notes beside the settings are what the last run left.
-        restore_notes(context, machine)?;
+        restore_notes(context, now)?;
     }
-    machine.throwaway = on;
-    if let Err(failure) = machine.save(context) {
-        machine.throwaway = !on;
+    // Turned back into an ordinary machine, it's one to keep, and stays one if it is a throwaway again later:
+    // the save sees to that.
+    held.machine.throwaway = on;
+    if let Err(failure) = held.save() {
         if on {
             let _ = fs::remove_dir_all(&clean);
         }
         return Err(failure);
     }
+    let saved = held.release();
     if !on {
         let _ = fs::remove_dir_all(&clean);
-        let _ = fs::remove_dir_all(run_folder(context, machine));
-        // Turned back into an ordinary machine, it's one to keep.
-        let _ = fs::remove_file(machine.folder(context).join(DELETE_MARK));
+        let _ = fs::remove_dir_all(run_folder(context, &saved));
     }
+    *machine = saved;
     Ok(())
 }
 
-/// Marks a copy being made in `folder` to be deleted once it has run.
-pub fn mark_for_deletion(folder: &Path) -> Result<()> {
-    Ok(fs::write(folder.join(DELETE_MARK), WAITING)?)
+/// Whether it has the mark of an earlier version, and no file of somebody's by that name.
+pub(crate) fn has_old_mark(folder: &Path) -> io::Result<bool> {
+    let mark = folder.join(DELETE_MARK);
+    Ok(is_plain_file(&mark) && OLD_WORDS.contains(&fs::read(mark)?.trim_ascii()))
 }
 
-/// Notes that a copy marked to be deleted has had its VM up.
+/// Takes it away, as the machine is one to keep. For whoever holds its settings.
+pub(crate) fn remove_old_mark(folder: &Path) -> io::Result<()> {
+    if has_old_mark(folder)? { fs::remove_file(folder.join(DELETE_MARK)) } else { Ok(()) }
+}
+
+/// Notes that a copy that is to be deleted once it has run has had its VM up. If that fails, it stays.
 pub fn note_started(context: &Context, machine: &Machine) {
-    let mark = machine.folder(context).join(DELETE_MARK);
-    if machine.throwaway && mark.exists() {
-        let _ = fs::write(mark, STARTED);
+    if let Err(why) = crate::lease::note_started(context, machine) {
+        let line = format!("{}: that it has run could not be noted: {why}", machine.id);
+        let _ = crate::log::write_log(context, &line);
     }
 }
 
-/// A copy that [`delete_finished`] deleted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What [`delete_finished`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Finished {
-    pub id: String,
-    /// Which of its files are still there ([`crate::library::left_behind`]).
-    pub left: Option<String>,
+    /// The copies it deleted, by their ids.
+    pub deleted: Vec<String>,
+    /// What to tell the user of each that was to be deleted and stays. It is said once.
+    pub stay: Vec<String>,
 }
 
-/// Deletes each throwaway copy that was marked to go once it has run, has run, and is off with
+/// Deletes each throwaway copy that is to go once it has run ([`crate::lease`]), has run, and is off with
 /// nothing at work on it, and takes away the folder an ended run left, with that run's token. Whichever
 /// of the app, `guesthouse-vm` or a start task looks next does this, so nothing has to stay running
-/// for it.
-pub fn delete_finished(context: &Context) -> Vec<Finished> {
-    let mut deleted = Vec::new();
+/// for it. With `tells`, whoever looks shows its user what it says of those that stay.
+pub fn delete_finished(context: &Context, tells: bool) -> Finished {
+    let (mut deleted, mut stay) = (Vec::new(), Vec::new());
+    let log = |line: &str| _ = crate::log::write_log(context, line);
+    // Told by whoever takes the note or the mark away.
+    let mut tell = |machine: &Machine, said: String| match crate::lease::end(context, machine) {
+        Ok(true) => {
+            log(&said);
+            stay.push(said);
+        }
+        Ok(false) => {}
+        Err(why) => log(&format!("{} stays, and its user could not be told: {why}", machine.id)),
+    };
     for machine in crate::machine::load_all(context).0 {
-        let mark = machine.folder(context).join(DELETE_MARK);
-        let has_run = fs::read_to_string(&mark).is_ok_and(|said| said.trim() == STARTED);
-        // Looked at every second by the app, so only a marked one, or one with a run's folder, is
+        let folder = machine.folder(context);
+        // Looked at every second by the app, so only one that is to go, or one with a run's folder, is
         // looked at further.
-        if !(machine.throwaway && has_run) {
+        if !crate::lease::has_run_and_goes(context, &machine).unwrap_or(false) {
             clear_ended_run(context, &machine);
+            if tells && machine.throwaway && has_old_mark(&folder).unwrap_or(false) {
+                tell(&machine, old_mark_says_nothing(&machine));
+            }
             continue;
         }
         let found = status(context, &machine);
         if found.state != State::Off || found.busy {
             continue;
         }
-        let kept = crate::library::kept_elsewhere(context, &machine);
-        match crate::library::delete(context, &machine) {
+        // Where that can't be told, the deletion says why.
+        if let Ok(Some(path)) = crate::one_folder::elsewhere(context, &machine, &folder) {
+            if tells {
+                tell(&machine, crate::lease::stays(&machine, &path));
+            }
+            continue;
+        }
+        match crate::lease::delete(context, &machine.which(), Goes::HasRun) {
             Ok(()) => {
-                let _ = crate::log::write_log(
-                    context,
-                    &format!("{} had run and was deleted, as asked", machine.id),
-                );
-                let left = crate::library::left_behind(context, &machine, &kept);
-                deleted.push(Finished { id: machine.id, left });
+                log(&format!("{} had run and was deleted, as asked", machine.id));
+                deleted.push(machine.id);
             }
-            Err(failure) => {
-                let _ = crate::log::write_log(
-                    context,
-                    &format!("{} could not be deleted: {failure}", machine.id),
-                );
-            }
+            Err(why) => log(&format!("{} could not be deleted: {why}", machine.id)),
         }
     }
-    deleted
+    Finished { deleted, stay }
+}
+
+fn old_mark_says_nothing(machine: &Machine) -> String {
+    format!(
+        "{} stays. An earlier version of Guesthouse made it, to be deleted once it has run and stopped, and this \
+         one can't tell whether you have kept it since. Delete it yourself once you don't need it.",
+        machine.name
+    )
 }
 
 /// Takes away the run folder of a machine whose run has ended: its QEMU is gone and no task of it is
@@ -283,10 +321,15 @@ pub(crate) fn restore_notes(context: &Context, machine: &Machine) -> Result<()> 
     if !clean.is_dir() {
         return Err(Failure::new("Its clean state is missing. Turn Throwaway off and on again."));
     }
+    let folder = machine.folder(context);
     for name in GUEST_NOTES {
-        let (kept, note) = (clean.join(name), machine.folder(context).join(name));
+        let (kept, note) = (clean.join(name), folder.join(name));
         if kept.is_file() {
-            fs::copy(kept, note)?;
+            if name == crate::agent_link::MARK_FILE {
+                crate::agent_link::write_mark_in(&folder)?;
+            } else {
+                fs::copy(kept, note)?;
+            }
         } else if note.exists() {
             fs::remove_file(note)?;
         }
@@ -339,10 +382,15 @@ impl ThrowawayRun {
 
     /// Everything a run starts from, made fresh.
     pub fn prepare(context: &Context, machine: &Machine, backend: VmmBackend) -> Result<Self> {
+        if backend == VmmBackend::Native {
+            crate::qcow2::check_throwaway(machine)?;
+        }
         // qemu-img opens what the overlays made below are built on, before the start looks at any disk.
-        // All of a raw one is the guest's, so what it begins with says nothing.
+        // A raw one can never supply a backing name.
         if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
             checked_chain(Path::new(&machine.disk), &machine.backing_files)?;
+        } else if backend != VmmBackend::Native {
+            crate::native_limits::check_raw(Path::new(&machine.disk), &machine.backing_files)?;
         }
         checked_chain(Path::new(&machine.android_data), &[])?;
         let lock = wait_for_run_lock(context, machine)?;
@@ -393,7 +441,9 @@ impl ThrowawayRun {
         let disk = Path::new(&machine.disk);
         let writes = match backend {
             VmmBackend::Native => Writes::Native(open_scratch(&machine.id, disk)?),
-            VmmBackend::Qemu | VmmBackend::Auto => Writes::Overlay(open_overlay(&machine.id, disk)?),
+            VmmBackend::Qemu | VmmBackend::Auto => {
+                Writes::Overlay(open_overlay(&machine.id, disk, DiskFormat::of_main(machine))?)
+            }
         };
         Ok(Self { machine: machine.id.clone(), writes, vars, tpm, macos, android_data, _lock: lock })
     }
@@ -439,6 +489,14 @@ impl ThrowawayRun {
         leave_open_at(command, &placed);
     }
 
+    /// With a storage supervisor the file travels over the private start socket, clear of QSD.
+    pub(crate) fn native_scratch(&self) -> Option<(&OwnedFd, i32)> {
+        match &self.writes {
+            Writes::Native(file) => Some((file, THROWAWAY_FDS[0])),
+            Writes::Overlay(_) => None,
+        }
+    }
+
     fn files(&self) -> &[OwnedFd] {
         match &self.writes {
             Writes::Overlay(files) => files,
@@ -468,14 +526,14 @@ fn name_beside(
 }
 
 /// Makes the overlay beside the disk, opens it twice, and deletes it.
-fn open_overlay(id: &str, disk: &Path) -> Result<[OwnedFd; 2]> {
+fn open_overlay(id: &str, disk: &Path, format: DiskFormat) -> Result<[OwnedFd; 2]> {
     let disk = std::path::absolute(disk)?;
     let folder = disk.parent().ok_or_else(|| Failure::new("The disk has no folder."))?;
     let overlay = name_beside(folder, id, OVERLAY_SUFFIX, |_| true)?;
     // Made first for this user alone, so it never has a name anyone else can open.
     OpenOptions::new().write(true).create_new(true).mode(PRIVATE).open(&overlay)?;
     let made = Command::new("qemu-img")
-        .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .args(["create", "-q", "-f", "qcow2", "-F", format.word(), "-b"])
         .arg(&disk)
         .arg(&overlay)
         .output()?;

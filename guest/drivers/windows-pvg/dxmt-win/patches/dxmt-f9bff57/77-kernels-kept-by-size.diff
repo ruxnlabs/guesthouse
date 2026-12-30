@@ -1,0 +1,36 @@
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index e99c6cc..988f766 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -255,6 +255,7 @@ class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
+ public:
+   WMT::Reference<WMT::ComputePipelineState> pso;
+   WMTSize threadgroup_size;
++  size_t code_size = 0; // of the converted library
+   uint64_t shader_id = 0; // as the driver's log names it, 0 for rays
+ 
+   virtual void AddRefPrivate() = 0;
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index a9d8af0..95d8c43 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -79,6 +79,7 @@ public:
+     SM50_COMPILED_BITCODE cs_bitcode_compiled;
+ 
+     SM50GetCompiledBitcode(cs_bitcode, &cs_bitcode_compiled);
++    code_size = cs_bitcode_compiled.Size;
+ 
+     auto cs_data = WMT::MakeDispatchData(cs_bitcode_compiled.Data, cs_bitcode_compiled.Size);
+ 
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 95e40e2..c468ba9 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -687,6 +687,7 @@ BuildDXRKernel(MTLD3D12Device *device, DXRKernel<RayPipeline> &kernel) {
+     return false;
+   auto *state = static_cast<MTLD3D12ComputePipelineState *>(made.ptr());
+   kernel.pipeline = {state->pso, state->threadgroup_size};
++  kernel.size = state->code_size;
+   // Most are made with the state object, before a launch could tell.
+   char value[2];
+   if (GetEnvironmentVariableA("RUXN_RAY_STATS", value, sizeof(value)) == 1 && value[0] == '1')

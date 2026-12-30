@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 mod blobs;
+mod emfile;
 mod fences;
 mod renderer;
 
@@ -59,7 +60,7 @@ fn start(
     client.set_read_timeout(Some(WAIT)).unwrap();
     client.set_write_timeout(Some(WAIT)).unwrap();
     let cfg = Config { hostmem: hello().hostmem_size, ..config(&["--sock", "unused"]).unwrap() };
-    (client, thread::spawn(move || server::serve(worker, &cfg, backend, publisher)))
+    (client, thread::spawn(move || server::serve(worker, &cfg, backend, publisher, None)))
 }
 
 fn packet(client: &UnixStream, op: u16) -> Packet {
@@ -672,6 +673,8 @@ fn cli_defaults_modes_paths_and_limits() {
         "--detached",
         "--frame-sock",
         "frames",
+        "--stats-sock",
+        "stats",
         "--cache-dir",
         "cache",
         "--width",
@@ -687,10 +690,22 @@ fn cli_defaults_modes_paths_and_limits() {
     assert_eq!(cfg.mode, Mode::Venus);
     assert_eq!(cfg.node.as_deref(), Some(Path::new("/dev/dri/renderD129")));
     assert_eq!(cfg.frame_sock.as_deref(), Some(Path::new("frames")));
+    assert_eq!(cfg.stats_sock.as_deref(), Some(Path::new("stats")));
     assert_eq!(cfg.cache.as_deref(), Some(Path::new("cache")));
     assert!(cfg.detached && !cfg.require_sandbox);
     assert_eq!((cfg.width, cfg.height, cfg.hostmem), (Some(2560), Some(1440), 64 << 20));
     assert!(config(&["--sock", "vg", "--mode", "software", "--no-pdeathsig"]).unwrap().detached);
+    let probe = config(&["--probe", "--mode", "software"]).unwrap();
+    assert!(probe.probe && probe.sock.as_os_str().is_empty());
+    let native_probe =
+        config(&["--probe", "--mode", "native", "--render-node", "/dev/dri/renderD128"]).unwrap();
+    assert!(native_probe.probe && native_probe.mode == Mode::Native);
+    assert!(config(&["--probe", "--mode", "native"]).is_err());
+    assert!(config(&["--probe", "--sock", "vg"]).is_err());
+    assert!(config(&["--probe", "--frame-sock", "frames", "--mode", "software"]).is_err());
+    assert!(config(&["--probe", "--stats-sock", "stats", "--mode", "software"]).is_err());
+    assert!(config(&["--sock", "vg", "--stats-sock", "vg"]).is_err());
+    assert!(config(&["--sock", "vg", "--frame-sock", "s", "--stats-sock", "s"]).is_err());
     assert!(config(&[]).is_err());
     for (name, value) in [
         ("--mode", "native"),
@@ -749,8 +764,9 @@ fn handshake_uses_display_defaults_and_explicit_cli_overrides() {
         let cfg = Config { hostmem: hello().hostmem_size, ..config(&args).unwrap() };
         let (client, worker) = UnixStream::pair().unwrap();
         client.set_read_timeout(Some(WAIT)).unwrap();
-        let handle =
-            thread::spawn(move || server::serve(worker, &cfg, Box::<SoftwareVirglBackend>::default(), None));
+        let handle = thread::spawn(move || {
+            server::serve(worker, &cfg, Box::<SoftwareVirglBackend>::default(), None, None)
+        });
         let unspecified = VirglHello { width: 0, height: 0, ..hello() };
         send(&client, VIRGL_OP_HELLO, &unspecified.encode(), Some(ram().as_fd())).unwrap();
         let ready = VirglReady::decode(&packet(&client, VIRGL_OP_READY).data).unwrap();

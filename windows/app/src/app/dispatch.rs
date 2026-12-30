@@ -434,6 +434,16 @@ impl Main {
                     self.tell(words, false);
                 }
             }
+            Message::VmmMoveAnswered(confirmed) => {
+                if let Some(ask) = self.vmm_move_ask.take().filter(|_| confirmed) {
+                    let job = match ask {
+                        VmmMoveAsk::ToNative(name) => Job::MoveToNative(name),
+                        VmmMoveAsk::BackToHyperV(name) => Job::MoveBackToHyperV(name),
+                        VmmMoveAsk::KeepNative(name) => Job::KeepOnNative(name),
+                    };
+                    let _ = self.jobs.send(job);
+                }
+            }
             Message::MakeMine => self.make_mine(),
             Message::MadeMine(name, ended) => {
                 self.assigning = None;

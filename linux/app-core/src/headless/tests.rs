@@ -30,10 +30,34 @@ fn watching_real_tasks(context: &mut Context) {
     context.processes = "/proc".into();
 }
 
+/// Waits for a task that was started with `--no-wait`, as the next one is refused while it runs.
+fn wait_for_the_task(context: &Context) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::tasks::task_alive(context, &crate::tasks::read_task(context, None)) {
+        assert!(std::time::Instant::now() < end, "the task did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn said(context: &Context, command: &str) -> (String, std::result::Result<(), Problem>) {
     let mut out = Vec::new();
     let result = run(context, &words(command), &mut out);
     (String::from_utf8(out).unwrap(), result)
+}
+
+fn said_io(context: &Context, command: &str) -> (String, String, std::result::Result<(), Problem>) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run_io(context, &words(command), &mut out, &mut err).map(|code| assert_eq!(code, 0));
+    (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
+}
+
+fn said_args(context: &Context, arguments: &[&str]) -> (String, String, std::result::Result<(), Problem>) {
+    let args: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run_io(context, &args, &mut out, &mut err).map(|code| assert_eq!(code, 0));
+    (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
 }
 
 fn usage_of(command: &str) -> String {
@@ -59,10 +83,68 @@ fn the_words_typed_are_checked_before_anything_is_touched() {
 fn help_is_not_a_mistake() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
+    let expected = format!("{}\n", usage());
     for word in ["--help", "-h", "help"] {
         let (out, result) = said(&context, word);
-        assert_eq!((out, result), (format!("{USAGE}\n"), Ok(())));
+        assert_eq!((out, result), (expected.clone(), Ok(())));
     }
+}
+
+#[test]
+fn usage_lists_every_setting_supported_by_set_and_no_others() {
+    use std::collections::BTreeSet;
+    let marker = "set MACHINE SETTING VALUE  ";
+    let start = USAGE.find(marker).expect("set line in USAGE") + marker.len();
+    let mut keys = Vec::new();
+    for line in USAGE[start..].lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ram takes ") {
+            break;
+        }
+        for part in trimmed.split(',') {
+            let word = part.trim();
+            if !word.is_empty() {
+                keys.push(word);
+            }
+        }
+    }
+    let listed: BTreeSet<&str> = keys.iter().copied().collect();
+    assert_eq!(listed.len(), keys.len(), "duplicate key in USAGE: {keys:?}");
+    let supported: BTreeSet<&str> = change::SETTINGS.iter().copied().collect();
+    assert_eq!(listed, supported);
+}
+
+#[test]
+fn usage_explains_the_backend_choice_for_a_guided_ubuntu_install() {
+    assert!(USAGE.contains("Ubuntu Server installs and starts on the chosen backend"));
+    assert!(USAGE.contains("QEMU uses BIOS, native uses UEFI"));
+    let lower = USAGE.to_lowercase();
+    assert!(!lower.contains("desktop iso") && !lower.contains("as a plain vm"), "{USAGE}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn usage_reflects_qcow2_opt_in_for_help_empty_args_and_mistakes() {
+    const OPT_IN: &str = "Native qcow2 needs an isolated qemu-storage-daemon.";
+    const DEFAULT_LINE: &str = "Required for qcow2 to native.";
+    if std::env::var("GUESTHOUSE_VMM_QCOW2").as_deref() == Ok("1") {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let (help_out, help_res) = said(&context, "help");
+        assert_eq!(help_res, Ok(()));
+        for text in [help_out, usage_of(""), usage_of("frobnicate")] {
+            assert!(text.contains(OPT_IN) && !text.contains(DEFAULT_LINE), "{text}");
+        }
+        return;
+    }
+    assert!(USAGE.contains(DEFAULT_LINE) && !USAGE.contains(OPT_IN));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("GUESTHOUSE_VMM_QCOW2", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
 }
 
 #[test]
@@ -195,15 +277,73 @@ fn status_says_when_a_machine_held_to_an_interface_had_its_network_cut() {
 }
 
 #[test]
+fn status_shows_native_network_mode_and_only_through_cut() {
+    use crate::native_vmm::{BUS_NET_PID_FILE, NET_HELPER_SOCKET};
+    use crate::vmm_backend::VmmBackend;
+    use guesthouse_jail::launch::{CUT_FILE, start_time};
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = make(&context, "nat", "Native VM", Kind::Plain);
+    machine.vmm_backend = VmmBackend::Native;
+    machine.only_through = "wg0".into();
+    machine.save(&context).unwrap();
+
+    let run_folder = context.run_folder(None);
+    let notes = context.notes_folder(None);
+    std::fs::create_dir_all(&run_folder).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+
+    let vmm_sock = run_folder.join(crate::vmm_control::VMM_CONTROL_SOCKET).display().to_string();
+    let net_sock = run_folder.join(NET_HELPER_SOCKET).display().to_string();
+    fake_process(
+        &context,
+        50,
+        &[
+            "/bin/guesthouse-vmm",
+            "--vmm-sock",
+            &vmm_sock,
+            "--disk",
+            &machine.disk,
+            "--net-helper-sock",
+            &net_sock,
+        ],
+        &[],
+        "",
+    );
+    fake_process(
+        &context,
+        51,
+        &["/bin/guesthouse-bus-helper", "net-helper", "--socket", &net_sock, "--only-through", "wg0"],
+        &[],
+        "",
+    );
+    let stat = std::fs::read_to_string(context.processes.join("51/stat")).unwrap();
+    let started = start_time(&stat).unwrap();
+    std::fs::write(notes.join(BUS_NET_PID_FILE), format!("51 {started}\n")).unwrap();
+
+    // Empty pre-created network-cut file means the interface is still up -> shows native NAT.
+    std::fs::write(notes.join(CUT_FILE), "").unwrap();
+    let (out, _) = said(&context, "status nat");
+    assert!(out.contains("Running now with native NAT."), "{out}");
+    assert!(!out.contains("network is cut"), "{out}");
+
+    // Once net-helper writes a cut notice to its pre-opened descriptor, status reports Cut.
+    std::fs::write(notes.join(CUT_FILE), "wg0 went away\n").unwrap();
+    let (out, _) = said(&context, "status nat");
+    assert!(out.contains("Its network is cut"), "{out}");
+}
+
+#[test]
 fn every_step_is_said_even_one_that_comes_and_goes_between_two_looks() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    let machine = make(&context, "work", "Office PC", Kind::Plain);
+    make(&context, "work", "Office PC", Kind::Plain);
     write_log(&context, "start from an earlier task").unwrap();
     let mut steps = Steps::from_end(&context, "start");
     let mut looks = 0;
     let mut out = Vec::new();
-    follow(&context, &machine, &mut steps, &mut out, || {
+    follow(&context, &mut steps, &mut out, || {
         let lines: &[&str] = match looks {
             0 => &["start Checking the machine"],
             // Two steps and the end of a task, all in the time between two looks.
@@ -307,6 +447,99 @@ fn a_task_that_fails_ends_the_command_with_its_error() {
 }
 
 #[test]
+fn turning_a_machine_off_fails_if_its_gpu_daemon_stays_and_a_mere_note_is_no_failure() {
+    const STAYS: &str = "The daemon has not ended.";
+    for failed in [true, false] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = make(&context, "work", "Office PC", Kind::Windows);
+        context.make_run_folder(None).unwrap();
+        running(&context, &machine, 40);
+        let daemon = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+        let runtime = context.paths.runtime.display().to_string();
+        fake_process(&context, 50, &[&daemon, &runtime], &["GUESTHOUSE_SLOT=0"], "");
+        let record = TaskRecord {
+            action: "force".into(),
+            machine: "work".into(),
+            error: STAYS.into(),
+            failed,
+            ..Default::default()
+        };
+        let ended = scratch.write("record.json", serde_json::to_string(&record).unwrap());
+        let file = crate::tasks::task_path(&context, None);
+        let script = format!(
+            "#!/bin/sh\nrm -r '{}'\nflock '{}' cat '{}' > '{}.end' && mv '{}.end' '{}'\n",
+            context.processes.join("40").display(),
+            runtime,
+            ended.display(),
+            file.display(),
+            file.display(),
+            file.display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+        let refused = || Err(Problem::Failed(Failure::new(STAYS)));
+        if !failed {
+            let (out, result) = said(&context, "off work");
+            assert_eq!(
+                (out.as_str(), result),
+                ("Note: The daemon has not ended.\nOffice PC is off.\n", Ok(()))
+            );
+            // A guest that shut down by itself leaves its daemon too, until somebody looks.
+            assert_eq!(said(&context, "off work").1, Ok(()));
+            continue;
+        }
+        assert_eq!(said(&context, "off work").1, refused());
+        assert_eq!(said(&context, "off work").1, refused(), "it is still there");
+        fs::remove_dir_all(context.processes.join("50")).unwrap();
+        assert_eq!(said(&context, "off work"), ("Office PC is already off.\n".to_owned(), Ok(())));
+    }
+}
+
+/// An older task of the machine left its words in a lower slot, where all went well.
+#[test]
+fn how_a_task_ended_is_told_by_its_own_slot() {
+    const STAYS: &str = "The daemon has not ended.";
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = make(&context, "work", "Office PC", Kind::Windows);
+    let second = crate::slots::number(1);
+    context.make_run_folder(None).unwrap();
+    context.make_run_folder(Some(second)).unwrap();
+    let old = TaskRecord { action: "stop".into(), machine: "work".into(), ..Default::default() };
+    write_task(&context, None, &old).unwrap();
+    let qemu = context.paths.qemu.display().to_string();
+    let monitor = format!("unix:{}/qmp.sock,server=on", context.run_folder(Some(second)).display());
+    let disk = format!("file={},format=qcow2", machine.disk);
+    fake_process(&context, 40, &[&qemu, "-qmp", &monitor, &disk], &[], "");
+    let daemon = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+    let runtime = context.paths.runtime.display().to_string();
+    fake_process(&context, 50, &[&daemon, &runtime], &["GUESTHOUSE_SLOT=1"], "");
+    let record = TaskRecord { error: STAYS.into(), failed: true, ..old };
+    let ended = scratch.write("record.json", serde_json::to_string(&record).unwrap());
+    let file = crate::tasks::task_path(&context, Some(second));
+    let script = format!(
+        "#!/bin/sh\nrm -r '{}'\nflock '{}' cat '{}' > '{}.end' && mv '{}.end' '{}'\n",
+        context.processes.join("40").display(),
+        runtime,
+        ended.display(),
+        file.display(),
+        file.display(),
+        file.display()
+    );
+    scratch.program("program/guesthouse-task", &script);
+    let refused = || Err(Problem::Failed(Failure::new(STAYS)));
+    assert_eq!(said(&context, "off work").1, refused());
+    assert_eq!(said(&context, "off work").1, refused(), "it is still there");
+    // A task at work counts before any words left in a lower slot.
+    fs::remove_dir_all(context.processes.join("50")).unwrap();
+    fake_process(&context, 60, &["guesthouse-task"], &[], "");
+    let started = crate::tasks::start_of(&context, 60);
+    let at_work = TaskRecord { action: "start".into(), pid: 60, started, failed: false, ..record };
+    write_task(&context, Some(second), &at_work).unwrap();
+    assert!(crate::tasks::status(&context, &machine).busy);
+}
+
+#[test]
 fn no_wait_returns_once_the_task_is_launched() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
@@ -337,18 +570,34 @@ fn the_log_command_says_where_the_log_is_and_shows_its_end() {
 
 mod apps_page_tests;
 mod copies_tests;
+mod cp_tests;
+mod dead_socket_tests;
 mod drive_tests;
+mod exec_io_tests;
+mod exec_stdin_tests;
+mod exec_tests;
 mod host_ram_tests;
 mod idle_tests;
+mod json_tests;
 mod launcher_tests;
+mod lease_tests;
 mod making_tests;
+mod mcp_agent_copy_tests;
+mod mcp_agent_dir_copy_tests;
+mod mcp_agent_tests;
+mod mcp_screen_tests;
+mod mcp_settings_tests;
+mod mcp_tries_tests;
 mod modes_tests;
+mod native_settings_tests;
 mod open_tests;
 mod pause_tests;
 mod plugins_tests;
 mod recipes_tests;
+mod set_json_tests;
 mod settings_tests;
 mod share_tests;
 mod snapshots_tests;
 mod standalone_tests;
+mod wait_tests;
 mod windows_tests;

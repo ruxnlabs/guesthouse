@@ -15,8 +15,14 @@ path = "src/main.rs"
 [dependencies]
 # Base64 as the host writes it.
 guesthouse-basics.workspace = true
-# The viewer's helpers' proof: HMAC-SHA256 under their key, as the host's helper_key.rs makes it.
-sha2 = "0.11"
+# Sealed agent messages and shared HMAC-SHA256 proofs for the viewer's helpers.
+guesthouse-agent-link-core.workspace = true
+# Shared wire format v1 framing, session state, credit accounting, result types, and Windows command quoting.
+guesthouse-guest-exec.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# The host's end of the serial port, under which the tests have one agent give way to the next.
+guesthouse-agent-broker.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"

@@ -42,11 +42,10 @@ pub fn find_native_vmm_binary_in(
             }
         }
     }
-    if let Some(helpers) = current_exe.and_then(crate::tools::helpers_beside) {
-        let candidate = helpers.join(NATIVE_VMM_BINARY);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
+    if let Some(candidate) =
+        current_exe.and_then(|exe| crate::tools::bundle_helper_beside(exe, NATIVE_VMM_BINARY))
+    {
+        return Some(candidate);
     }
     if allow_app_bundle {
         let bundled = PathBuf::from(BUNDLED_NATIVE_VMM);
@@ -81,7 +80,8 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
 
-/// Finds a sibling executable `guesthouse-fsd` beside `vmm_bin`, or else beside `sibling_hint`.
+/// Finds a sibling executable `guesthouse-fsd` beside `vmm_bin`, beside `sibling_hint`,
+/// or in `Contents/Helpers` when either path belongs to a `Guesthouse.app` bundle.
 pub fn find_fsd_binary(vmm_bin: &Path, sibling_hint: Option<&Path>) -> Option<PathBuf> {
     for base in std::iter::once(vmm_bin).chain(sibling_hint) {
         let direct = base.with_file_name(FSD_BINARY);
@@ -93,6 +93,9 @@ pub fn find_fsd_binary(vmm_bin: &Path, sibling_hint: Option<&Path>) -> Option<Pa
             if is_executable_file(&sibling) {
                 return Some(sibling);
             }
+        }
+        if let Some(bundled) = crate::tools::bundle_helper_beside(base, FSD_BINARY) {
+            return Some(bundled);
         }
     }
     None

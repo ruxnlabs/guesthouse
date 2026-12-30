@@ -324,3 +324,19 @@ fn wall_clock_stops_while_paused_and_continues_without_jumping() {
     thread::sleep(Duration::from_millis(10));
     assert_ne!(guest.read(0x30, 4), resumed, "WALCLK must advance after unpause");
 }
+
+#[test]
+fn shortening_a_running_ring_wraps_without_ending_the_card() {
+    let guest = Guest::new(false);
+    guest.start();
+    guest.set_ring(FIRST_OUTPUT, 1);
+    guest.write(FIRST_OUTPUT, 1, 0x02);
+    guest.wait_for("position past one part", || guest.read(FIRST_OUTPUT + 4, 4) > PART);
+    guest.write(FIRST_OUTPUT + 8, 4, 128);
+    guest.wait_for("wrapped position", || guest.read(FIRST_OUTPUT + 4, 4) <= 128);
+    // The worker thread must still be alive to drive a stream and raise interrupts.
+    guest.write(FIRST_OUTPUT, 1, 0);
+    guest.set_ring(FIRST_OUTPUT, 1);
+    guest.write(FIRST_OUTPUT, 1, 0x06);
+    guest.wait_for("interrupt after shortened ring", || guest.read(0x24, 4) & GLOBAL_INTERRUPT != 0);
+}

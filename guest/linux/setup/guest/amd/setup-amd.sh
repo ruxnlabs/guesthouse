@@ -77,6 +77,7 @@ setup_amd() {
     install_mesa_hook
     install_power_button
     install_amd_units
+    install_exec_agent
     # logind takes the power button's setting now, as this guest isn't told to reboot.
     systemctl reload systemd-logind 2>/dev/null || true
     build_mesa_now

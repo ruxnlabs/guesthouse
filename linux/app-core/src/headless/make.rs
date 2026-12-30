@@ -4,8 +4,9 @@
 use super::args::NewOptions;
 use super::backend::say_kept;
 use super::change::on_or_off;
+use super::json_out::{Output, non_empty};
 use super::recipes;
-use super::{follow_up, run_task};
+use super::{follow_up, kind_word, run_task};
 use crate::android_setup::{ANDROID_SIZES, NewAndroid, create_android};
 use crate::card_choice::{choice_at, default_choice, windows_card_choices};
 use crate::context::Context;
@@ -15,13 +16,15 @@ use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{kind_offered, plain_reason, read_disc, ubuntu_note};
 use crate::host::{RamField, physical_cores};
 use crate::iso::{Iso, read_windows_server, server_index};
+use crate::lease::Goes;
 use crate::library::{
-    Extras, NewMachine, create_with, delete, folders_text, kept_elsewhere, left_behind,
+    Extras, NewMachine, Removal, create_with, delete, folders_text, kept_elsewhere, left_behind,
     refuse_before_its_driver, remove_entry, will_stay_text,
 };
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load};
 use crate::macos_setup::{MACOS_SIZES, MACOS_TITLE, NewMac, create_macos, how_it_installs};
 use crate::made_for_native::is_made_for_native;
+use crate::native_limits::check_new;
 use crate::remote_access::{Access, Service};
 use crate::render_cards::render_card;
 use crate::setup::amd_driver::{read_amd_installer, unpack_amd};
@@ -30,6 +33,7 @@ use crate::setup::driver::Extraction;
 use crate::setup::intel_driver::{read_intel_installer, unpack_intel};
 use crate::tasks::{State, status};
 use crate::vmm_backend::VmmBackend;
+use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 
@@ -78,7 +82,7 @@ fn disc_offered(context: &Context, path: &str, wanted: Option<&str>, out: &mut d
     let reason = plain_reason(context, found.kind);
     let verdict = match kind {
         Kind::Windows => format!("{}: {}.", found.title, kind_text(kind)),
-        Kind::Linux => format!("{}: {} {}", found.title, kind_text(kind), ubuntu_note(context)),
+        Kind::Linux => format!("{}. {}", found.title, ubuntu_note(context)),
         Kind::Plain => {
             format!("{}: {}. You install it by hand. {NO_GPU} {reason}", found.title, kind_text(kind))
         }
@@ -210,8 +214,45 @@ fn access_text(access: &Access) -> String {
     }
 }
 
+fn created_json(
+    context: &Context,
+    machine: &Machine,
+    access: Option<&Access>,
+    extras: Option<&Extras>,
+    notes: &[String],
+) -> Value {
+    let recipe = extras.and_then(|ex| ex.recipe.as_ref()).map(|chosen| {
+        json!({
+            "name": chosen.recipe.name,
+            "source": chosen.source,
+        })
+    });
+    let scan_exclusions: &[String] = extras.map_or(&[], |ex| ex.scan_exclusions.as_slice());
+    json!({
+        "id": machine.id,
+        "name": machine.name,
+        "kind": kind_word(machine.kind),
+        "macos": machine.macos(),
+        "android": machine.android(),
+        "folder": machine.folder(context).display().to_string(),
+        "disk": machine.disk,
+        "disk_folder": non_empty(&machine.disk_folder),
+        "cores": machine.cores,
+        "ram_gib": machine.ram_gib,
+        "backend": machine.vmm_backend.as_str(),
+        "made_for_native": is_made_for_native(context, machine),
+        "installing": machine.installing,
+        "remote_desktop": access.map(|acc| acc.is_on(Service::RemoteDesktop)),
+        "ssh": access.map(|acc| acc.is_on(Service::Ssh)),
+        "lean": extras.is_some_and(|ex| ex.lean),
+        "scan_exclusions": scan_exclusions,
+        "recipe": recipe,
+        "notes": notes,
+    })
+}
+
 /// A macOS machine has no disc: its installer comes from Apple at its install.
-fn new_mac(context: &Context, name: &str, options: &NewOptions, out: &mut dyn Write) -> Result<()> {
+fn new_mac(context: &Context, name: &str, options: &NewOptions, out: &mut Output<'_>) -> Result<()> {
     let others = [
         options.iso,
         options.play,
@@ -241,14 +282,18 @@ fn new_mac(context: &Context, name: &str, options: &NewOptions, out: &mut dyn Wr
         disk_gib: number("--disk", options.disk, MACOS_SIZES.disk)?,
     };
     let machine = create_macos(context, &new)?;
-    writeln!(out, "Made {} for {MACOS_TITLE} in {}.", machine.name, machine.folder(context).display())?;
-    writeln!(out, "{}", how_it_installs(context))?;
-    Ok(writeln!(out, "Run: guesthouse-vm install {}", machine.id)?)
+    if out.is_json() {
+        return out.write_json(&created_json(context, &machine, None, None, &[]));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "Made {} for {MACOS_TITLE} in {}.", machine.name, machine.folder(context).display())?;
+    writeln!(plain, "{}", how_it_installs(context))?;
+    Ok(writeln!(plain, "Run: guesthouse-vm install {}", machine.id)?)
 }
 
 /// An Android machine is made from an image of Android for VMs, given as --iso or else Guesthouse's own,
 /// downloaded, and starts set up.
-fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut dyn Write) -> Result<()> {
+fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut Output<'_>) -> Result<()> {
     let others = [
         options.user,
         options.amd_card,
@@ -266,6 +311,7 @@ fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut dy
             "An Android machine takes --iso, --play, --disk, --cores and --ram, and nothing else.",
         ));
     }
+    check_new(Kind::Plain, false)?;
     // With no image given, Guesthouse's own is downloaded, or the one downloaded before is used.
     let image = match options.iso {
         Some(image) => image.into(),
@@ -290,15 +336,19 @@ fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut dy
         image,
     };
     let machine = create_android(context, &new)?;
-    writeln!(out, "Made {} for Android in {}.", machine.name, machine.folder(context).display())?;
-    Ok(writeln!(out, "Run: guesthouse-vm start {}", machine.id)?)
+    if out.is_json() {
+        return out.write_json(&created_json(context, &machine, None, None, &[]));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "Made {} for Android in {}.", machine.name, machine.folder(context).display())?;
+    Ok(writeln!(plain, "Run: guesthouse-vm start {}", machine.id)?)
 }
 
 pub(super) fn new_machine(
     context: &Context,
     name: &str,
     options: &NewOptions,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     if options.windows_server_index.is_some()
         && options.kind.is_some_and(|kind| !kind.eq_ignore_ascii_case("windows"))
@@ -324,7 +374,7 @@ pub(super) fn new_machine(
         }
         let image = read_windows_server(iso, index)?;
         let title = format!("Windows Server 2025 Desktop Experience, {} (image {index})", image.edition);
-        writeln!(out, "{title}. Experimental GPU-PV. The driver and guest tools are unverified.")?;
+        writeln!(out.progress(), "{title}. Experimental GPU-PV. The driver and guest tools are unverified.")?;
         let disc = Iso {
             kind: Kind::Windows,
             title,
@@ -334,7 +384,7 @@ pub(super) fn new_machine(
         };
         (disc, Some(image))
     } else {
-        (disc_offered(context, iso, options.kind, out)?, None)
+        (disc_offered(context, iso, options.kind, &mut out.progress())?, None)
     };
     let kind = disc.kind;
     let windows = kind == Kind::Windows;
@@ -366,17 +416,18 @@ pub(super) fn new_machine(
     // What the recipe asks of the sizes where this PC allows it, then what was typed over that.
     let mut usual = recipes::usual_of(&sizes, physical_cores(&context.cpus), field.value as u32);
     let mut extras = Extras::default();
+    let mut notes = Vec::new();
     if let Some(wanted) = options.set_up_for {
         let chosen = recipes::pick(context, kind, wanted, options.yes, out)?;
-        (usual, extras) = recipes::sized(context, kind, &card, options, &chosen, usual, out)?;
+        (usual, extras, notes) = recipes::sized(context, kind, &card, options, &chosen, usual, out)?;
     } else if options.yes {
         return Err(Failure::new("--yes goes with --set-up-for."));
     }
-    extras.lean = lean_for(windows, options, &extras, out)?;
+    extras.lean = lean_for(windows, options, &extras, &mut out.progress())?;
     extras.windows_server = server;
     extras.backend = options.backend.map(|word| read_backend("--backend", word)).transpose()?;
     extras.check_backend(kind)?;
-    extras.scan_exclusions = skipped_folders(options, &extras, out)?;
+    extras.scan_exclusions = skipped_folders(options, &extras, &mut out.progress())?;
     let new = NewMachine {
         name: name.to_owned(),
         iso: iso.to_owned(),
@@ -405,47 +456,64 @@ pub(super) fn new_machine(
         && (options.amd_driver.is_some() || options.intel_driver.is_some())
     {
         // Whatever else stops the machine is said before the driver is unpacked, not after.
-        refuse_before_its_driver(context, &new)?;
+        refuse_before_its_driver(context, &new, &extras)?;
         if let Some(installer) = options.amd_driver {
-            unpack_amd_driver(context, pci, installer, out)?;
+            unpack_amd_driver(context, pci, installer, &mut out.progress())?;
         }
         if let Some(installer) = options.intel_driver {
-            unpack_intel_driver(context, pci, installer, out)?;
+            unpack_intel_driver(context, pci, installer, &mut out.progress())?;
         }
     }
     let machine = create_with(context, &new, &extras)?;
-    writeln!(out, "Made {} in {}.", machine.name, machine.folder(context).display())?;
+    if out.is_json() {
+        let access = windows.then_some(&new.access);
+        return out.write_json(&created_json(context, &machine, access, Some(&extras), &notes));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "Made {} in {}.", machine.name, machine.folder(context).display())?;
     if !machine.disk_folder.is_empty() {
-        writeln!(out, "Its disk is in {}.", machine.disk_folder)?;
+        writeln!(plain, "Its disk is in {}.", machine.disk_folder)?;
     }
     if machine.vmm_backend == VmmBackend::Native {
-        writeln!(out, "It runs on the native backend, with a raw disk.")?;
+        writeln!(plain, "It runs on the native backend, with a raw disk.")?;
+        if machine.kind == Kind::Linux {
+            writeln!(plain, "Ubuntu installs and starts with UEFI. To use QEMU, make a new Ubuntu machine.")?;
+        }
+        if machine.netvsp {
+            writeln!(
+                plain,
+                "Windows installs directly on the native backend with the Hyper-V network card."
+            )?;
+        }
     }
     if is_made_for_native(context, &machine) {
-        writeln!(out, "Windows installs on QEMU, and goes to the native backend at the end by itself.")?;
+        writeln!(
+            plain,
+            "Windows installs on QEMU and then tries the native backend with the same raw disk."
+        )?;
     }
     if windows {
-        writeln!(out, "{}", access_text(&new.access))?;
+        writeln!(plain, "{}", access_text(&new.access))?;
     }
     if extras.lean {
-        writeln!(out, "It is lean Windows.")?;
+        writeln!(plain, "It is lean Windows.")?;
     }
     if !extras.scan_exclusions.is_empty() {
-        writeln!(out, "Defender leaves out {}.", extras.scan_exclusions.join(", "))?;
+        writeln!(plain, "Defender leaves out {}.", extras.scan_exclusions.join(", "))?;
     }
     if let Some(chosen) = &extras.recipe {
-        writeln!(out, "Its steps run once it is installed and up: {}.", chosen.recipe.name)?;
+        writeln!(plain, "Its steps run once it is installed and up: {}.", chosen.recipe.name)?;
     }
     if machine.installing {
         let who = if windows { "Windows" } else { "Ubuntu" };
-        writeln!(out, "{who} installs by itself. Run: guesthouse-vm install {}", machine.id)?;
+        writeln!(plain, "{who} installs by itself. Run: guesthouse-vm install {}", machine.id)?;
     } else {
-        writeln!(out, "Start it with: guesthouse-vm start {}", machine.id)?;
+        writeln!(plain, "Start it with: guesthouse-vm start {}", machine.id)?;
     }
     Ok(())
 }
 
-pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>) -> Result<()> {
     crate::system_drive::needs_image(machine, "Windows can't be installed again")?;
     let name = &machine.name;
     if !machine.installing {
@@ -455,11 +523,25 @@ pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mu
     if before.state != State::Off {
         return Err(Failure(format!("{name} is {}.", before.state.name().to_lowercase())));
     }
-    if let Some(warning) = machine_gpu_warning(context, machine) {
-        writeln!(out, "Note: {warning}")?;
+    let warning = machine_gpu_warning(context, machine);
+    if let Some(warning) = &warning {
+        writeln!(out.progress(), "Note: {warning}")?;
     }
     let Some(found) = run_task(context, machine, "install", wait, out)? else {
-        return Ok(writeln!(out, "Installing {name}. status shows how far it is.")?);
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": name,
+                "state": State::Installing,
+                "installed": false,
+                "manual_completion_required": machine.macos(),
+                "waited": false,
+                "macos": machine.macos(),
+                "warning": warning,
+                "note": Value::Null,
+            }));
+        }
+        return Ok(writeln!(out.plain(), "Installing {name}. status shows how far it is.")?);
     };
     if load(context, &machine.id)?.installing {
         let log = context.paths.log_file();
@@ -469,18 +551,44 @@ pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mu
         ));
     }
     if !found.error.is_empty() {
-        writeln!(out, "Note: {}", found.error)?;
+        writeln!(out.progress(), "Note: {}", found.error)?;
+    }
+    let made = load(context, &machine.id)?;
+    let manual_completion_required = machine.macos();
+    if out.is_json() {
+        let old = crate::old_disk::old_disk(context, &made).map(|kept| kept.kept.disk);
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "installed": !manual_completion_required,
+            "manual_completion_required": manual_completion_required,
+            "waited": true,
+            "macos": machine.macos(),
+            "backend": made.vmm_backend.as_str(),
+            "old_disk": old,
+            "warning": warning,
+            "note": non_empty(&found.error),
+        }));
     }
     if machine.macos() {
-        return Ok(writeln!(out, "{name} has started Apple's installer. The rest is done in its window.")?);
+        return Ok(writeln!(
+            out.plain(),
+            "{name} has started Apple's installer. The rest is done in its window."
+        )?);
     }
-    writeln!(out, "{name} is installed.")?;
-    let made = load(context, &machine.id)?;
+    writeln!(out.plain(), "{name} is installed.")?;
     // One that didn't start on the native backend is back on the disk it had, and the note says so.
-    if made.vmm_backend == VmmBackend::Native { say_kept(&made, context, out) } else { Ok(()) }
+    if made.vmm_backend == VmmBackend::Native { say_kept(&made, context, &mut out.plain()) } else { Ok(()) }
 }
 
-pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn remove(
+    context: &Context,
+    machine: &Machine,
+    yes: bool,
+    lease: Option<&str>,
+    out: &mut Output<'_>,
+) -> Result<()> {
+    let agreed = Removal::of(context, machine);
     let owned = machine.owns_files(context);
     let what = if owned {
         let places = folders_text(context, machine);
@@ -497,10 +605,31 @@ pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut 
     if !yes {
         let stays = will_stay_text(context, machine, owned);
         let stays = if stays.is_empty() { stays } else { format!(" {stays}.") };
-        return Err(Failure(format!("{what}{stays} Run it again with --yes to go on.")));
+        let message = format!("{what}{stays} Run it again with --yes to go on.");
+        let mut fields = Map::new();
+        fields.insert("id".to_owned(), json!(machine.id));
+        fields.insert("name".to_owned(), json!(machine.name));
+        fields.insert("deletes_files".to_owned(), json!(owned));
+        fields.insert("disk".to_owned(), json!(machine.disk));
+        return out.confirm(fields, message);
     }
     let kept = kept_elsewhere(context, machine);
-    if owned { delete(context, machine) } else { remove_entry(context, machine) }?;
-    writeln!(out, "Removed {}.", machine.name)?;
-    Ok(left_behind(context, machine, &kept).map_or(Ok(()), |left| writeln!(out, "{left}"))?)
+    match lease {
+        Some(lease) => crate::lease::delete(context, &machine.which(), Goes::ByLease(lease)),
+        None if owned => delete(context, &agreed),
+        None => remove_entry(context, &agreed),
+    }?;
+    let left = left_behind(context, machine, &kept);
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "removed": true,
+            "deleted_files": owned,
+            "left_behind": left,
+        }));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "Removed {}.", machine.name)?;
+    Ok(left.map_or(Ok(()), |left| writeln!(plain, "{left}"))?)
 }

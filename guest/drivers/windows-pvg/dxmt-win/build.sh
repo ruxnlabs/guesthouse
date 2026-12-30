@@ -76,11 +76,20 @@ fi
 
 # The limits its 24-texture-limits.diff checks.
 cp "$src/pvg_texture_limits.hpp" "$out/src/src/d3d12/"
+# The part of a large buffer that 27-texel-buffer-window.diff makes a view of.
+cp "$src/pvg_texel_window.hpp" "$out/src/src/d3d12/"
 
 # Source overlays for the native Windows sharing path in the patched DXMT.
 cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
 # The index of buffers its 25-buffer-ranges.diff uses.
 cp "$src/pvg_buffer_ranges.hpp" "$out/src/src/d3d12/"
+# The sample positions its 32-sample-positions.diff hands over.
+cp "$src/pvg_sample_positions.h" "$out/src/src/d3d12/"
+# The indirect dispatch bounds its 43-dispatch-guard.diff checks.
+cp "$src/pvg_dispatch_guard.hpp" "$out/src/src/d3d12/"
+# The DXR acceleration-structure and state-object headers shared with winemetal and airconv.
+cp "$src/pvg_dxr.h" "$src/pvg_dxr_pipeline.h" "$src/pvg_dxr_rdat.h" "$src/pvg_dxr_kernels.hpp" \
+	"$src/pvg_ray_launch.hpp" "$out/src/src/d3d12/"
 
 # The stand-in's two libraries, from the triangle's shaders (standin/):
 # glslang and our airc, nothing of the host vendor's.
@@ -148,7 +157,7 @@ if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
 	for metal in "$src"/helpers/*.metal; do
 		air="$out/gen/$(basename "$metal" .metal).air"
 		xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 -c "$metal" -o "$air"
-		for name in $(grep -oE '^\[\[kernel\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
+		for name in $(grep -oE '^\[\[(kernel|vertex|fragment)\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
 				sed -E 's/.* ([a-z_0-9]+) *\($/\1/'); do
 			"$out/host/air2metallib" "$air" "$out/gen/$name.metallib" "$name"
 			helper_names="$helper_names $name"
@@ -194,7 +203,8 @@ wm_x86_objs=
 for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" \
 		"$src/wm_commands.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/pvg_kmt.c" "$src/wm_shader.c" \
 		"$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_trace.c" "$src/wm_kosm.c" "$src/wm_kosm_ids.c" "$src/wm_kosm_res.c" \
-		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$src/wm_kosm_as.c" "$src/wm_gaps.c" \
+		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$src/wm_kosm_as.c" \
+		"$src/wm_kosm_rt.c" "$src/wm_kosm_rt_encode.c" "$src/wm_gaps.c" \
 		"$out/gen/stubs.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
@@ -552,6 +562,8 @@ for arch in arm64 x64; do
 		-ldxgi -ld3d12 -ldxguid
 	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12logic.c" \
 		-o "$out/obj/d3d12logic$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
+	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12guard.c" \
+		-o "$out/obj/d3d12guard$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12conservative.c" \
 		-o "$out/obj/d3d12conservative$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	build_d3d12more "$arch_cc" "$suffix"
@@ -595,6 +607,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
 	"$out/obj/d3d12multi.exe" "$out/obj/d3d12multi-x64.exe" \
+	"$out/obj/d3d12guard.exe" "$out/obj/d3d12guard-x64.exe" \
 	"$out/obj/spin.exe" "$out/obj/bltwin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then

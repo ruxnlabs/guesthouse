@@ -5,6 +5,8 @@ mod native;
 use super::android_stop::long_power_press;
 use super::macos_stop::{KEYS_SHARE, shutdown_keys};
 use super::private_files::{ensure_private_dir, remove_stale_path, write_private_file};
+use super::process_stop::{end_child_group, stop_verified_processes};
+use super::run_files;
 use super::stale::{STALE_FILES, STALE_NATIVE_NOTES, TPM_SOCKET, remove_native_files};
 use super::{Stopped, VmHost};
 use crate::capped_log;
@@ -25,7 +27,10 @@ use crate::native_vmm::{
     NativeHelperSpec, NativeTpmSpec, NativeVmmLaunchPlan, TPM_SUBDIR, VMM_NOTE_FILE,
 };
 use crate::pci::OpenPciDevices;
-use crate::processes::{bus_helper_pids, memory_taken, passt_pid, qemu_pid};
+use crate::processes::{
+    SLOT_CLEAR_WAIT, any_vm_in_slot, bus_helper_processes, memory_taken, passt_seen, qemu_pid,
+    wait_slot_clear,
+};
 use crate::run_files::GUEST_SERIAL;
 use crate::setup::swtpm_profile::{self, missing_rules};
 use crate::start_checks::SECOND_INSTANCE_REFUSAL;
@@ -36,7 +41,7 @@ use crate::vmm_backend::{NativeVmmBinaries, VmmBackend, find_native_vmm_binaries
 use crate::vmm_control::VMM_CONTROL_SOCKET;
 use guesthouse_daemon::handover::leave_open_at;
 use guesthouse_jail::launch::start_time;
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process};
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -54,15 +59,28 @@ const NO_DBUS_DISPLAY_HELP: &str = "This QEMU can't show its screen in Guesthous
 const NO_QEMU_HELP: &str = "QEMU isn't installed. Install qemu-system-x86_64, and start the machine again.";
 const STOP_POLL: Duration = Duration::from_millis(500);
 const MONITOR_WAIT: Duration = Duration::from_secs(20);
+/// Native `guesthouse-vmm` waits up to 30 s on `swtpm` during startup (`shared/vmm/src/devices/tpm_crb/swtpm.rs`),
+/// so wait past that before giving up on a TPM start and let its `connect --tpm-socket` reason surface.
+const NATIVE_TPM_MONITOR_WAIT: Duration = Duration::from_secs(35);
 const POLL: Duration = Duration::from_millis(200);
 const AFTER_SIGTERM_SECONDS: u64 = 20;
 const AFTER_SIGKILL_SECONDS: u64 = 10;
+const VM_STILL_IN_SLOT: &str =
+    "A VM is still running or ending in this slot, so its helpers and GPU daemon were left alone.";
 const LEFT_OVER_STOP_SECONDS: u64 = 100;
 const AGENT_ATTEMPTS: u32 = 120;
 const AGENT_ANSWER_SECONDS: u64 = 4;
 const AGENT_RETRY: Duration = Duration::from_secs(3);
+/// A card that slept is woken first, which takes seconds, so this is only for a driver that hangs.
+const DAEMON_READY_SECONDS: u64 = 60;
 const DAEMON_STOP_ATTEMPTS: u32 = 100;
 const DAEMON_STOP_POLL: Duration = Duration::from_millis(100);
+/// The daemon catches no signal, so SIGTERM ends it. One that is still there is most likely inside a call to
+/// the card's driver, which SIGKILL doesn't end either: it goes once that returns. One somebody has stopped
+/// with SIGSTOP goes once it is let go on, and that is theirs to do.
+const DAEMON_STAYS: &str = "The VM is off, but the daemon that drives its GPU has not ended, so it still \
+                            holds the VM's memory. The card's driver may hang. If it doesn't end in a while, \
+                            restart this PC.";
 const TPM_READY_WAIT: Duration = Duration::from_secs(5);
 const SOUND_CHECK_SECONDS: &str = "3";
 
@@ -79,7 +97,7 @@ pub const MACHINE_NOTE: &str = "run-machine";
 /// The last run's logs are the only evidence of whatever made someone restart. The note goes along,
 /// so the kept logs still say whose they are. It is the app's own, in its notes folder, as the run
 /// folder is the jailed programs' to write in.
-const LOGS_TO_KEEP: [&str; 3] = [daemon::OUTPUT_FILE, "serial.log", "qemu.log"];
+const LOGS_TO_KEEP: [&str; 4] = [daemon::OUTPUT_FILE, OUTPUT_FILE, "serial.log", "qemu.log"];
 
 /// A new VM hasn't booted yet, whatever an earlier one noted.
 const BOOTS_FILE: &str = "guesthouse-boots";
@@ -180,6 +198,16 @@ impl LocalHost<'_> {
         self.wait_gone(DRIVE_STOP_SECONDS - alone)
     }
 
+    /// Ends any passt or native companion helpers left running in this process's slot, unless any
+    /// live VM process (of any install) still uses the slot.
+    pub(super) fn end_helpers(&self) {
+        if any_vm_in_slot(self.context, None) {
+            return;
+        }
+        self.end_passt();
+        self.end_bus_helpers();
+    }
+
     /// Presses the power button, and once more if the guest hasn't gone a moment later. That moment is part
     /// of the stop's `seconds`, and this says how long it was.
     fn press_power_button(&self, seconds: u64) -> u64 {
@@ -196,12 +224,16 @@ impl LocalHost<'_> {
     /// passt quits once QEMU has gone, as QEMU was its one client. This is for one that hasn't yet,
     /// or one an earlier run left.
     fn end_passt(&self) {
-        let Some(pid) = passt_pid(self.context, None) else { return };
-        terminate(Some(pid));
-        let clock = &self.context.clock;
-        let end = clock.now() + Duration::from_secs(AFTER_SIGKILL_SECONDS);
-        while passt_pid(self.context, None).is_some() && clock.now() < end {
-            clock.sleep(POLL);
+        let Some(seen) = passt_seen(self.context, None) else { return };
+        if stop_verified_processes(
+            self.context,
+            &[seen],
+            Duration::from_secs(AFTER_SIGKILL_SECONDS),
+            Duration::from_secs(AFTER_SIGKILL_SECONDS),
+            POLL,
+        ) && passt_seen(self.context, None).is_none()
+        {
+            let _ = fs::remove_file(self.context.notes_folder(None).join(PASST_PID_FILE));
         }
     }
 
@@ -291,9 +323,10 @@ impl LocalHost<'_> {
         // its passt, if one is somehow still there, goes before this one's is noted.
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
         plan.note_remote_view_forward()?;
-        self.end_passt();
-        self.end_bus_helpers();
+        self.end_helpers();
+        crate::agent_broker::stop(&self.context.run_folder(None));
         self.clear_native_notes();
+        run_files::clear_manifest(self.context);
         let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
         let _ = fs::remove_file(self.run_file(VMM_CONTROL_SOCKET));
         let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
@@ -305,16 +338,23 @@ impl LocalHost<'_> {
         if answered.is_err() {
             self.end_qemu(&mut qemu);
         } else {
+            if plan.has_agent_port() {
+                crate::agent_broker::spawn_if_present(self.context, &plan.run_folder);
+            }
             crate::vcpu_pin::pin(self.context, plan);
         }
         answered
     }
 
     fn wait_for_monitor(&self, qemu: &mut Child) -> Result<()> {
+        self.wait_for_monitor_within(qemu, MONITOR_WAIT, "QEMU")
+    }
+
+    fn wait_for_monitor_within(&self, vm: &mut Child, within: Duration, program: &str) -> Result<()> {
         let clock = &self.context.clock;
-        let end = clock.now() + MONITOR_WAIT;
+        let end = clock.now() + within;
         while clock.now() < end {
-            if qemu.try_wait()?.is_some() {
+            if vm.try_wait()?.is_some() {
                 return Err(Failure(start_failure(&self.last_words())));
             }
             if self.context.run_state(None).is_some() {
@@ -322,26 +362,19 @@ impl LocalHost<'_> {
             }
             clock.sleep(POLL);
         }
-        Err(Failure::new("QEMU started, but its monitor never answered."))
+        Err(Failure(format!("{program} started, but its monitor never answered.")))
     }
 
-    /// Ends a QEMU this task started and has given up on. It leads a process group of its own, so
-    /// whatever launched it goes too.
+    /// Ends a QEMU or helper this task started and has given up on. When it leads a process group
+    /// of its own, everything in that group goes too, even if the leader exits first.
     fn end_qemu(&self, qemu: &mut Child) {
-        let Some(group) = Pid::from_raw(qemu.id() as i32) else { return };
-        let clock = &self.context.clock;
-        for (signal, seconds) in
-            [(Signal::TERM, AFTER_SIGTERM_SECONDS), (Signal::KILL, AFTER_SIGKILL_SECONDS)]
-        {
-            if !matches!(qemu.try_wait(), Ok(None)) {
-                return;
-            }
-            let _ = kill_process_group(group, signal);
-            let end = clock.now() + Duration::from_secs(seconds);
-            while matches!(qemu.try_wait(), Ok(None)) && clock.now() < end {
-                clock.sleep(POLL);
-            }
-        }
+        end_child_group(
+            self.context,
+            qemu,
+            Duration::from_secs(AFTER_SIGTERM_SECONDS),
+            Duration::from_secs(AFTER_SIGKILL_SECONDS),
+            POLL,
+        );
     }
 
     /// The run that was in this slot, kept before its logs are rotated or written over, in case it
@@ -376,13 +409,24 @@ impl LocalHost<'_> {
         }
     }
 
+    /// Waits for the daemon this task started to serve. One that takes too long is ended, as it holds the
+    /// guest's memory.
     fn wait_for_daemon(&self, daemon: &mut Child) -> Result<()> {
         let ready = || daemon::SOCKETS.iter().all(|name| self.run_file(name).exists());
+        let clock = &self.context.clock;
+        let end = clock.now() + Duration::from_secs(DAEMON_READY_SECONDS);
         while !ready() {
             if daemon.try_wait()?.is_some() {
                 return Err(Failure(format!("The VM did not start: {}", self.daemons_last_words())));
             }
-            self.context.clock.sleep(POLL);
+            if clock.now() >= end {
+                self.end_qemu(daemon);
+                return Err(Failure(format!(
+                    "The VM did not start: the daemon that drives its GPU was not ready after \
+                     {DAEMON_READY_SECONDS} seconds. The card's driver may hang."
+                )));
+            }
+            clock.sleep(POLL);
         }
         Ok(())
     }
@@ -395,7 +439,12 @@ impl LocalHost<'_> {
 
     /// Asks the processes themselves, and not `/proc`. Just after a spawn returns, `/proc` can show a
     /// new QEMU with no words at all, and on a busy PC that lasts long enough to look like it's gone.
-    fn wait_for_agent(&self, machine: &Machine, qemu: &mut Child, daemon: &mut Child) -> Result<()> {
+    pub(super) fn wait_for_agent(
+        &self,
+        machine: &Machine,
+        qemu: &mut Child,
+        daemon: &mut Child,
+    ) -> Result<()> {
         for _ in 0..AGENT_ATTEMPTS {
             if self.context.ask_guest(machine, AGENT_UP_SCRIPT, AGENT_ANSWER_SECONDS, None).contains("up") {
                 return Ok(());
@@ -410,7 +459,7 @@ impl LocalHost<'_> {
             }
             self.context.clock.sleep(AGENT_RETRY);
         }
-        Err(Failure::new("The VM did not start: the agent never answered."))
+        Err(Failure(crate::agent_link::silent_agent_message(self.context, machine)))
     }
 
     fn daemons(&self) -> Vec<u32> {
@@ -437,6 +486,7 @@ impl LocalHost<'_> {
         }
         self.clear_run_folder(machine)?;
         self.clear_native_notes();
+        run_files::clear_manifest(self.context);
         let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
         self.remove_old_shared_files();
         // The app's own copies close when this returns, and the memory goes back once both have gone.
@@ -451,7 +501,8 @@ impl LocalHost<'_> {
         let memory = reserve()?;
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
         plan.note_remote_view_forward()?;
-        let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref());
+        let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref())
+            .with_vm_name(&machine.name);
         if !choice.daemon_jailed {
             start = start.without_jail();
         }
@@ -470,6 +521,9 @@ impl LocalHost<'_> {
         let mut daemon = start.spawn(&plan.run_folder, &memory)?;
         self.wait_for_daemon(&mut daemon)?;
         let mut qemu = self.spawn_qemu(&plan, Some(&memory), handed)?;
+        if matches!(plan.boot, crate::vm_args::Boot::Gpu) {
+            crate::agent_broker::spawn_if_present(self.context, &plan.run_folder);
+        }
         // Before Windows is up, so it boots where it will run. A monitor that doesn't answer is
         // the agent's wait to say.
         if !plan.vcpu_pins.is_empty() && self.wait_for_monitor(&mut qemu).is_ok() {
@@ -508,6 +562,12 @@ impl LocalHost<'_> {
         if *self.said_before.get_or_init(|| said) != said {
             crate::stopped::saved(self.context, machine)?;
         }
+        if let Some(selected) = env_override
+            && let Some(problem) =
+                crate::native_limits::disk_problem_on(machine, selected == VmmBackend::Native)
+        {
+            return Err(Failure(problem));
+        }
         let backend = VmmBackend::resolve(machine.vmm_backend, env_override, native_binaries.is_some())?;
         // QEMU opens whatever a disk's header names, jailed or not, and it may have written the header. All of a
         // raw disk is the guest's, and what it begins with is no header.
@@ -530,6 +590,8 @@ impl LocalHost<'_> {
             let _ram_guard = crate::startup_ram::check_launch(self.context, machine)?;
             let started = self.start_native(plan, machine, &binaries);
             if started.is_ok() {
+                // It has no port for the broker, and `guesthouse-vmm` may have made an `agent.sock` of its own.
+                crate::agent_broker::stop(&plan.run_folder);
                 crate::cpu_placement::start(self.context, machine);
                 if machine.throwaway && !machine.installing {
                     crate::throwaway::note_started(self.context, machine);
@@ -607,21 +669,45 @@ impl VmHost for LocalHost<'_> {
                 left -= self.press_power_button(seconds);
             }
             if !self.wait_gone(left) {
-                terminate(qemu_pid(self.context, None));
+                // The guest may have been about to go. It can again once there is room.
+                if let Some(why) = crate::vm_control::disk_full::before_off(self.context, machine) {
+                    return Err(why);
+                }
+                terminate(
+                    qemu_pid(self.context, None)
+                        .filter(|pid| !crate::processes::closing_images(self.context, *pid)),
+                );
                 if !self.wait_gone(AFTER_SIGTERM_SECONDS) {
-                    return Err(Failure::new(STOPPED_LATE));
+                    // The VMM can take 15 s to give up on a stalled disk. Its supervisor then
+                    // has its own bounded wait for QSD to close the images.
+                    let closing = qemu_pid(self.context, None)
+                        .is_some_and(|pid| crate::processes::closing_images(self.context, pid));
+                    if !closing || !self.wait_gone(AFTER_SIGKILL_SECONDS) {
+                        return Err(Failure::new(STOPPED_LATE));
+                    }
                 }
                 how = Ok(Stopped::TurnedOff);
             }
             how = crate::stopped::saved(self.context, machine).and(how);
         }
-        self.end_passt();
-        self.end_bus_helpers();
-        crate::remote_view::end(self.context, None);
-        crate::remote_view::sweep_clocks(self.context, machine);
-        crate::plugins::end(self.context, None);
-        if machine.has_gpu() {
-            self.release()?;
+        how = crate::stopped::with_cleanup(how, crate::qcow2::close_leftovers(self.context, machine));
+        if wait_slot_clear(self.context, None, SLOT_CLEAR_WAIT) {
+            crate::remote_view::sweep_clocks(self.context, machine);
+            if machine.has_gpu() {
+                crate::agent_broker::stop(&self.context.run_folder(None));
+                how = crate::stopped::with_cleanup(how, self.release());
+            } else {
+                self.end_passt();
+                self.end_bus_helpers();
+                crate::agent_broker::stop(&self.context.run_folder(None));
+                run_files::clean_recorded_files(self.context, None);
+                crate::remote_view::end(self.context, None);
+                crate::plugins::end(self.context, None);
+            }
+        } else if machine.has_gpu() {
+            how = crate::stopped::with_cleanup(how, self.release());
+        } else {
+            how = crate::stopped::with_cleanup(how, Err(Failure::new(VM_STILL_IN_SLOT)));
         }
         how
     }
@@ -630,12 +716,17 @@ impl VmHost for LocalHost<'_> {
         if self.context.second_instance() {
             return Err(Failure::new(SECOND_INSTANCE_REFUSAL));
         }
-        if qemu_pid(self.context, None).is_none() {
-            self.end_passt();
-            self.end_bus_helpers();
-            crate::remote_view::end(self.context, None);
-            crate::plugins::end(self.context, None);
+        // Never touch helpers, the GPU daemon, or shared memory while any VM (ours or another
+        // install's) still runs or is finishing exit in this slot.
+        if any_vm_in_slot(self.context, None) {
+            return Err(Failure::new(VM_STILL_IN_SLOT));
         }
+        self.end_passt();
+        self.end_bus_helpers();
+        crate::agent_broker::stop(&self.context.run_folder(None));
+        run_files::clean_recorded_files(self.context, None);
+        crate::remote_view::end(self.context, None);
+        crate::plugins::end(self.context, None);
         for pid in self.daemons() {
             terminate(Some(pid));
         }
@@ -648,19 +739,13 @@ impl VmHost for LocalHost<'_> {
         if !memory_taken(self.context, None) {
             self.remove_old_shared_files();
         }
-        Ok(())
+        if self.daemons().is_empty() { Ok(()) } else { Err(Failure::new(DAEMON_STAYS)) }
     }
 }
 
 fn terminate(pid: Option<u32>) {
     if let Some(pid) = pid.and_then(|pid| Pid::from_raw(pid as i32)) {
         let _ = kill_process(pid, Signal::TERM);
-    }
-}
-
-fn force_kill(pid: Option<u32>) {
-    if let Some(pid) = pid.and_then(|pid| Pid::from_raw(pid as i32)) {
-        let _ = kill_process(pid, Signal::KILL);
     }
 }
 

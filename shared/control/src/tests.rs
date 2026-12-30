@@ -172,7 +172,7 @@ fn a_card_that_is_left_out_is_the_vmms_default_and_one_that_is_said_stays() {
     let left_out = machine(json!({}));
     assert_eq!((left_out.card.clone(), left_out.given_card()), (None, Card::Default));
     assert_eq!(serde_json::to_value(&left_out).unwrap().get("card"), None);
-    assert_eq!(machine(json!({"vmm_backend": "native"})).given_card(), Card::None);
+    assert_eq!(machine(json!({"vmm_backend": "native"})).given_card(), Card::Default);
     let said = machine(json!({"vmm_backend": "native", "card": {"card": "default"}}));
     assert_eq!((said.card.clone(), said.given_card()), (Some(Card::Default), Card::Default));
 }
@@ -469,6 +469,32 @@ fn a_machine_that_needs_an_owner_is_listed_so_and_assigned_by_name_and_account()
         serde_json::to_value(&assign).unwrap(),
         json!({"ask": "assign", "name": "win", "owner": "S-1-5-21-1-2-3-1001"})
     );
+}
+
+#[test]
+fn vmm_move_requests_and_flags_round_trip_with_defaults() {
+    let older = json!({
+        "name": "win", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,
+        "processors": 4, "card": null, "address": null
+    });
+    let machine: Machine = serde_json::from_value(older).unwrap();
+    assert!(!machine.can_move_to_native);
+    assert!(!machine.can_move_back_to_hyper_v);
+    let flagged =
+        serde_json::to_value(Machine { can_move_to_native: true, can_move_back_to_hyper_v: true, ..machine })
+            .unwrap();
+    assert_eq!(flagged["can_move_to_native"], json!(true));
+    assert_eq!(flagged["can_move_back_to_hyper_v"], json!(true));
+
+    let to_native = Request::MoveToNative { name: "win".into(), ready: true };
+    assert_eq!(
+        serde_json::to_value(&to_native).unwrap(),
+        json!({"ask": "move_to_native", "name": "win", "ready": true})
+    );
+    let back = Request::MoveBackToHyperV { name: "win".into() };
+    assert_eq!(serde_json::to_value(&back).unwrap(), json!({"ask": "move_back_to_hyper_v", "name": "win"}));
+    let keep = Request::KeepOnNative { name: "win".into() };
+    assert_eq!(serde_json::to_value(&keep).unwrap(), json!({"ask": "keep_on_native", "name": "win"}));
 }
 
 #[test]

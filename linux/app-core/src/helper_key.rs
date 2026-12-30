@@ -7,12 +7,11 @@
 
 use crate::context::Context;
 use crate::random::random_hex;
+use guesthouse_agent_link_core::{hex, hmac_sha256, same};
 use guesthouse_daemon::slot::Slot;
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
-use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::hint::black_box;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -22,8 +21,6 @@ const HEX_DIGITS: usize = 32;
 const NONCE_BYTES: usize = 16;
 /// The longest line either end takes, as the guest's end has it.
 const MOST_LINE_BYTES: usize = 256;
-/// What SHA-256 works on at a time, which HMAC fits its key to.
-const HMAC_BLOCK: usize = 64;
 /// The first word of what each end signs, so one end's proof is never good as the other's.
 const APP_WORD: &str = "caller";
 const HELPER_WORD: &str = "helper";
@@ -130,7 +127,7 @@ pub fn prove(stream: &mut (impl Read + Write), key: &str, extra: Option<&str>) -
     line.push('\n');
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
-    if !same(&read_line(stream)?, &proof(key, HELPER_WORD, &ours, &theirs)) {
+    if !same(read_line(stream)?.as_bytes(), proof(key, HELPER_WORD, &ours, &theirs).as_bytes()) {
         return Err(refused("the helper did not show that it has the key"));
     }
     Ok(())
@@ -173,36 +170,7 @@ fn is_hex(text: &str) -> bool {
 
 /// The proof of the end `word` names. The nonce of the end it is for comes before its own.
 fn proof(key: &str, word: &str, reader_nonce: &str, own_nonce: &str) -> String {
-    let signed = hmac_sha256(key.as_bytes(), format!("{word} {reader_nonce} {own_nonce}").as_bytes());
-    signed.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// HMAC as RFC 2104 has it, with SHA-256.
-fn hmac_sha256(key: &[u8], text: &[u8]) -> [u8; 32] {
-    let mut inner = [0x36; HMAC_BLOCK];
-    let mut outer = [0x5c; HMAC_BLOCK];
-    let mut mix_in = |key: &[u8]| {
-        for (at, byte) in key.iter().enumerate() {
-            inner[at] ^= byte;
-            outer[at] ^= byte;
-        }
-    };
-    if key.len() > HMAC_BLOCK {
-        mix_in(&Sha256::digest(key))
-    } else {
-        mix_in(key)
-    }
-    let first = Sha256::new().chain_update(inner).chain_update(text).finalize();
-    Sha256::new().chain_update(outer).chain_update(first).finalize().into()
-}
-
-/// Whether the two are the same, in a time that doesn't tell how much of `given` was right.
-fn same(given: &str, wanted: &str) -> bool {
-    if given.len() != wanted.len() {
-        return false;
-    }
-    let differing = given.bytes().zip(wanted.bytes()).fold(0, |found, (a, b)| black_box(found | (a ^ b)));
-    differing == 0
+    hex(&hmac_sha256(key.as_bytes(), format!("{word} {reader_nonce} {own_nonce}").as_bytes()))
 }
 
 pub mod stand_in {
@@ -219,7 +187,7 @@ pub mod stand_in {
         let line = read_line(stream).ok()?;
         let mut words = line.split(' ');
         let (theirs, given) = (words.next()?, words.next()?);
-        if !same(given, &proof(key, APP_WORD, &ours, theirs)) {
+        if !same(given.as_bytes(), proof(key, APP_WORD, &ours, theirs).as_bytes()) {
             return None;
         }
         stream.write_all(format!("{}\n", proof(key, HELPER_WORD, theirs, &ours)).as_bytes()).ok()?;
@@ -242,10 +210,6 @@ mod tests {
     /// Long enough for a thread that is let go, and short enough to wait for one that isn't.
     const MOMENT: Duration = Duration::from_millis(200);
     const PATIENCE: Duration = Duration::from_secs(20);
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
 
     #[test]
     fn hmac_gives_the_answers_of_rfc_4231() {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! USB host device enumeration (`system_profiler`) and native `guesthouse-vmm` hot-plugging.
 
+pub(crate) mod kept;
+
 use crate::store;
 use serde::Serialize;
 use serde_json::Value;
@@ -178,7 +180,8 @@ pub fn valid_device_id(id: &str) -> bool {
     id.starts_with("usb-") && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Attaches a host USB device (by vendor/product ID) to running machine `id` over `vmm.sock`.
+/// Attaches a host USB device (by vendor/product ID) to running machine `id` over `vmm.sock`. The machine keeps it
+/// when its guest restarts.
 pub fn attach(
     machines: &Path,
     id: &str,
@@ -194,7 +197,12 @@ pub fn attach(
     let sock = run.join(crate::vmm::NATIVE_CONTROL_SOCKET);
     crate::vmm::native::NativeControl::new(sock)
         .usb_attach(device_id, vendor_id, product_id)
-        .map_err(|e| format!("Could not attach USB device: {e}"))
+        .map_err(|e| format!("Could not attach USB device: {e}"))?;
+    let device = kept::Kept { id: device_id.to_owned(), vendor_id, product_id };
+    if let Err(e) = kept::add(&run, device) {
+        eprintln!("guesthouse: USB device {device_id} won't come back when the guest restarts: {e}");
+    }
+    Ok(())
 }
 
 /// Detaches USB device `device_id` from running machine `id` over `vmm.sock`.
@@ -204,6 +212,8 @@ pub fn detach(machines: &Path, id: &str, device_id: &str) -> Result<(), String> 
         return Err("Invalid USB device identifier.".to_owned());
     }
     let run = store::run_folder(machines, id);
+    // First, so that a restart meanwhile doesn't bring it back.
+    kept::remove(&run, device_id).map_err(|e| format!("Could not detach USB device: {e}"))?;
     let sock = run.join(crate::vmm::NATIVE_CONTROL_SOCKET);
     crate::vmm::native::NativeControl::new(sock)
         .usb_detach(device_id)
@@ -329,9 +339,12 @@ mod tests {
         });
 
         attach(&machines, "native", 0x0781, 0x5581, "usb-0781-5581-0x1").unwrap();
+        let kept: Vec<String> = kept::read(&run).into_iter().map(|device| device.id).collect();
+        assert_eq!(kept, ["usb-0781-5581-0x1"]);
         let ids = crate::vmm::native::NativeControl::new(sock).usb_list().unwrap();
         assert_eq!(ids, vec!["usb-0781-5581-0x1"]);
         detach(&machines, "native", "usb-0781-5581-0x1").unwrap();
+        assert_eq!(kept::read(&run), []);
         server.join().unwrap();
     }
 }

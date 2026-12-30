@@ -98,6 +98,10 @@ pub struct InputService {
     /// Serializes intra-process threads sharing `shm.as_raw_fd()` (since BSD `flock(2)` locks
     /// per open file description) and owns the monotonic producer sequence counter.
     producer_lock: Mutex<u32>,
+    /// True when external host processes (macOS `guesthouse-screen` via `InputRingWriter`) may
+    /// append concurrently to `guesthouse-input.shm`. On Linux, all input arrives via `input.sock` /
+    /// `vmm.sock` inside `guesthouse-vmm`, so `producer_lock` already serializes every producer.
+    use_flock: bool,
     epoch: AtomicU32,
     reset_flock_warned: AtomicBool,
 }
@@ -106,6 +110,14 @@ impl InputService {
     #[cfg(test)]
     fn start(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
         let service = Self::prepare(run_dir, callbacks)?;
+        service.start_workers()?;
+        Ok(service)
+    }
+
+    #[cfg(test)]
+    fn start_with_flock(run_dir: &Path, callbacks: Arc<HostCallbacks>, use_flock: bool) -> io::Result<Self> {
+        let mut service = Self::prepare(run_dir, callbacks)?;
+        service.use_flock = use_flock;
         service.start_workers()?;
         Ok(service)
     }
@@ -120,7 +132,7 @@ impl InputService {
 
         // Zero header page (keeping descriptor pages sparse until touched).
         shm.zero_range(0, GH_INPUT_SLICE_DESC_OFFSET as usize);
-        init_input_ring(&shm);
+        init_input_ring(&shm, 1);
 
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
@@ -137,6 +149,7 @@ impl InputService {
             shm,
             callbacks,
             producer_lock: Mutex::new(1),
+            use_flock: !cfg!(target_os = "linux"),
             epoch: AtomicU32::new(1),
             reset_flock_warned: AtomicBool::new(false),
             worker,
@@ -189,7 +202,8 @@ impl InputService {
 
         let (to_write, should_raise) = {
             let mut seq = self.producer_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _flock = FlockGuard::lock_exclusive(self.shm.as_raw_fd())?;
+            let _flock =
+                if self.use_flock { Some(FlockGuard::lock_exclusive(self.shm.as_raw_fd())?) } else { None };
 
             let hdr = self.shm.ring_hdr_at(GH_INPUT_SLICE_HDR_OFFSET as usize);
             if hdr.magic.load(Ordering::Acquire) != GH_BUS_RING_MAGIC {
@@ -272,19 +286,21 @@ impl InputService {
 
     pub fn reset(&self) {
         let _seq = self.producer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _flock = match FlockGuard::lock_exclusive(self.shm.as_raw_fd()) {
-            Ok(guard) => Some(guard),
-            Err(err) => {
-                if !self.reset_flock_warned.swap(true, Ordering::Relaxed) {
-                    eprintln!("guesthouse-input: reset proceeding without advisory flock: {err}");
+        let _flock = if self.use_flock {
+            match FlockGuard::lock_exclusive(self.shm.as_raw_fd()) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    if !self.reset_flock_warned.swap(true, Ordering::Relaxed) {
+                        eprintln!("guesthouse-input: reset proceeding without advisory flock: {err}");
+                    }
+                    None
                 }
-                None
             }
+        } else {
+            None
         };
-        let hdr = self.shm.ring_hdr_at(GH_INPUT_SLICE_HDR_OFFSET as usize);
-        hdr.irq_state.store(GH_IRQ_ALWAYS, Ordering::Release);
         let next_epoch = bump_private_epoch(&self.epoch);
-        hdr.epoch.store(next_epoch, Ordering::Release);
+        init_input_ring(&self.shm, next_epoch);
     }
 }
 
@@ -351,7 +367,7 @@ impl Drop for InputService {
     }
 }
 
-fn init_input_ring(shm: &ShmRegion) {
+fn init_input_ring(shm: &ShmRegion, epoch: u32) {
     let hdr = shm.ring_hdr_at(GH_INPUT_SLICE_HDR_OFFSET as usize);
     let geom = RingGeometry {
         magic: GH_BUS_RING_MAGIC,
@@ -379,7 +395,7 @@ fn init_input_ring(shm: &ShmRegion) {
     hdr.tail.store(0, Ordering::Relaxed);
     hdr.cons_sleeping.store(1, Ordering::Relaxed);
     hdr.irq_state.store(GH_IRQ_ALWAYS, Ordering::Relaxed);
-    hdr.epoch.store(1, Ordering::Relaxed);
+    hdr.epoch.store(epoch, Ordering::Relaxed);
     hdr.cons_flags.store(0, Ordering::Relaxed);
     hdr.cons_irqs.store(0, Ordering::Relaxed);
     hdr.cons_batches.store(0, Ordering::Relaxed);
@@ -576,7 +592,7 @@ mod tests {
             ..HostCallbacks::default()
         });
 
-        let svc = Arc::new(InputService::start(&dir, callbacks).unwrap());
+        let svc = Arc::new(InputService::start_with_flock(&dir, callbacks, true).unwrap());
         let hdr = svc.shm.ring_hdr_at(GH_INPUT_SLICE_HDR_OFFSET as usize);
         hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Release);
 
@@ -753,7 +769,7 @@ mod tests {
     #[test]
     fn bounded_flock_returns_would_block_without_wedging_push_or_reset() {
         let dir = make_temp_dir("flock_nb");
-        let svc = InputService::start(&dir, Arc::new(HostCallbacks::default())).unwrap();
+        let svc = InputService::start_with_flock(&dir, Arc::new(HostCallbacks::default()), true).unwrap();
         let hdr = svc.shm.ring_hdr_at(GH_INPUT_SLICE_HDR_OFFSET as usize);
         hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Release);
 
@@ -799,6 +815,63 @@ mod tests {
         assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
         assert_eq!(hdr.head.load(Ordering::Acquire), 1);
 
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_restores_corrupted_input_ring_header_and_indices() {
+        let dir = make_temp_dir("reset_heal");
+        let svc = InputService::start(&dir, Arc::new(HostCallbacks::default())).unwrap();
+        let hdr = svc.shm.ring_hdr_at(GH_INPUT_SLICE_HDR_OFFSET as usize);
+        let ev = GhInputEvent { kind: 1, flags: 1, pad: 0, code: 30, value: 1, seq_or_ts: 7 };
+        assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
+
+        // Simulate a guest overwriting header fields in shared memory before rebooting.
+        hdr.magic.store(0xbad0_0bad, Ordering::Release);
+        hdr.head.store(0x1234, Ordering::Release);
+        hdr.tail.store(0x9999, Ordering::Release);
+        hdr.capacity.store(0, Ordering::Release);
+        hdr.svc_state_store_u32(GH_INPUT_SVC_STATE_ACTIVE_PTR_OFF, 1, Ordering::Release);
+        assert!(svc.push_batch(&[ev]).is_err());
+
+        svc.reset();
+        assert_eq!(hdr.magic.load(Ordering::Acquire), GH_BUS_RING_MAGIC);
+        assert_eq!(hdr.head.load(Ordering::Acquire), 0);
+        assert_eq!(hdr.tail.load(Ordering::Acquire), 0);
+        assert_eq!(hdr.capacity.load(Ordering::Acquire), GH_INPUT_SLICE_CAPACITY);
+        assert_eq!(svc.active_pointer(), 0);
+        assert!(!svc.guest_ready());
+
+        assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
+        assert_eq!(hdr.head.load(Ordering::Acquire), 1);
+        let got = read_slot(&svc.shm, 0);
+        assert_eq!((got.kind, got.code, got.value, got.seq_or_ts), (1, 30, 1, 7));
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_single_producer_omits_flock_syscalls() {
+        let dir = make_temp_dir("linux_no_flock");
+        let svc = InputService::start(&dir, Arc::new(HostCallbacks::default())).unwrap();
+        let shm_path = dir.join(GH_INPUT_SHM_FILE);
+        let cp = c_path(&shm_path).unwrap();
+        // SAFETY: valid NUL-terminated path to existing guesthouse-input.shm.
+        let raw_fd = unsafe { libc::open(cp.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        // SAFETY: `raw_fd` was returned by `open`.
+        let ext_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: holding an external LOCK_EX proves `push_batch` does not acquire flock on Linux.
+        assert_eq!(unsafe { libc::flock(ext_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let ev = GhInputEvent { kind: 1, flags: 1, pad: 0, code: 30, value: 1, seq_or_ts: 0 };
+        assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
+
+        // SAFETY: unlock before closing.
+        assert_eq!(unsafe { libc::flock(ext_fd.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(svc);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3,8 +3,45 @@ use super::super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const TEST_WAIT: Duration = Duration::from_secs(5);
+
+fn serve_with_deadline(
+    listener: UnixListener,
+    done: Arc<AtomicBool>,
+    mut handle: impl FnMut(UnixStream, usize) -> bool + Send + 'static,
+) -> thread::JoinHandle<usize> {
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        let deadline = Instant::now() + TEST_WAIT;
+        let mut count = 0usize;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(TEST_WAIT));
+                    let keep_going = handle(stream, count);
+                    count += 1;
+                    if !keep_going {
+                        return count;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if done.load(Ordering::Acquire) {
+                        return count;
+                    }
+                    assert!(Instant::now() < deadline, "test server timed out after {count} requests");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("test server accept failed: {err}"),
+            }
+        }
+    })
+}
 
 fn recv_line_and_fd(stream: &UnixStream) -> (String, Option<OwnedFd>) {
     let mut data = Vec::new();
@@ -67,71 +104,69 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
         Arc::new(Mutex::new(FakeVmmState { running: true, level: 80, muted: false, ..Default::default() }));
     let server_state = Arc::clone(&state);
 
-    let server = thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let (line, fd) = recv_line_and_fd(&stream);
-            if line.is_empty() {
-                continue;
-            }
-            let req: Value = serde_json::from_str(&line).unwrap();
-            let op = req["op"].as_str().unwrap_or_default().to_string();
-            let mut st = server_state.lock().unwrap();
-            st.ops.push(op.clone());
-            let reply = match op.as_str() {
-                "status" => json!({"ok": true, "running": st.running}),
-                "stop" => {
-                    st.running = false;
-                    json!({"ok": true})
-                }
-                "cont" => {
-                    st.running = true;
-                    json!({"ok": true})
-                }
-                "powerdown" | "reset" => json!({"ok": true}),
-                "send_key" => {
-                    assert_eq!(req["qcode"], "spc");
-                    json!({"ok": true})
-                }
-                "blockstats" => json!({"ok": true, "hd_wr_bytes": 123_456, "cd_rd_bytes": 789_012}),
-                "audio_mixer" => {
-                    if let Some(lvl) = req["level"].as_u64() {
-                        st.level = lvl as u8;
-                    }
-                    if let Some(m) = req["muted"].as_bool() {
-                        st.muted = m;
-                    }
-                    json!({"ok": true, "level": st.level, "muted": st.muted})
-                }
-                "disc_change" => {
-                    let force = req["force"].as_bool().unwrap_or(false);
-                    if st.locked && !force {
-                        json!({"ok": false, "locked": true, "error": "tray is locked"})
-                    } else if req["use_fd"].as_bool() == Some(true) {
-                        let mut text = String::new();
-                        File::from(fd.expect("SCM_RIGHTS fd")).read_to_string(&mut text).unwrap();
-                        st.disc = Some(text);
-                        json!({"ok": true})
-                    } else {
-                        st.disc = req["path"].as_str().map(str::to_owned);
-                        json!({"ok": true})
-                    }
-                }
-                "disc_eject" => {
-                    st.locked = false;
-                    st.disc = None;
-                    json!({"ok": true})
-                }
-                "quit" => {
-                    // Simulate a VMM exiting cleanly before flushing a reply.
-                    drop(st);
-                    return;
-                }
-                other => json!({"ok": false, "error": format!("unknown op: {other}")}),
-            };
-            drop(st);
-            let _ = writeln!(stream, "{reply}");
+    let done = Arc::new(AtomicBool::new(false));
+    let server = serve_with_deadline(listener, Arc::clone(&done), move |mut stream, _idx| {
+        let (line, fd) = recv_line_and_fd(&stream);
+        if line.is_empty() {
+            return true;
         }
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let op = req["op"].as_str().unwrap_or_default().to_string();
+        let mut st = server_state.lock().unwrap();
+        st.ops.push(op.clone());
+        let reply = match op.as_str() {
+            "status" => json!({"ok": true, "running": st.running}),
+            "stop" => {
+                st.running = false;
+                json!({"ok": true})
+            }
+            "cont" => {
+                st.running = true;
+                json!({"ok": true})
+            }
+            "powerdown" | "reset" => json!({"ok": true}),
+            "send_key" => {
+                assert_eq!(req["qcode"], "spc");
+                json!({"ok": true})
+            }
+            "blockstats" => json!({"ok": true, "hd_wr_bytes": 123_456, "cd_rd_bytes": 789_012}),
+            "audio_mixer" => {
+                if let Some(lvl) = req["level"].as_u64() {
+                    st.level = lvl as u8;
+                }
+                if let Some(m) = req["muted"].as_bool() {
+                    st.muted = m;
+                }
+                json!({"ok": true, "level": st.level, "muted": st.muted})
+            }
+            "disc_change" => {
+                let force = req["force"].as_bool().unwrap_or(false);
+                if st.locked && !force {
+                    json!({"ok": false, "locked": true, "error": "tray is locked"})
+                } else if req["use_fd"].as_bool() == Some(true) {
+                    let mut text = String::new();
+                    File::from(fd.expect("SCM_RIGHTS fd")).read_to_string(&mut text).unwrap();
+                    st.disc = Some(text);
+                    json!({"ok": true})
+                } else {
+                    st.disc = req["path"].as_str().map(str::to_owned);
+                    json!({"ok": true})
+                }
+            }
+            "disc_eject" => {
+                st.locked = false;
+                st.disc = None;
+                json!({"ok": true})
+            }
+            "quit" => {
+                // Simulate a VMM exiting cleanly before flushing a reply.
+                return false;
+            }
+            other => json!({"ok": false, "error": format!("unknown op: {other}")}),
+        };
+        drop(st);
+        let _ = writeln!(stream, "{reply}");
+        true
     });
 
     let ctrl = NativeControl::new(sock);
@@ -157,6 +192,7 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
     assert_eq!(state.lock().unwrap().disc, None);
 
     ctrl.quit().unwrap();
+    done.store(true, Ordering::Release);
     server.join().unwrap();
     let ops = &state.lock().unwrap().ops;
     for expected in [
@@ -182,18 +218,20 @@ fn native_control_propagates_explicit_error_responses() {
     let sock = dir.path().join("vmm.sock");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let server = serve_with_deadline(listener, Arc::clone(&done), |mut stream, _idx| {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         writeln!(stream, r#"{{"ok":false,"error":"backend busy"}}"#).unwrap();
+        false
     });
 
     let ctrl = NativeControl::new(sock);
     let err = ctrl.reset().unwrap_err();
     assert_eq!(err.to_string(), "backend busy");
-    server.join().unwrap();
+    done.store(true, Ordering::Release);
+    assert_eq!(server.join().unwrap(), 1);
 }
 
 #[test]
@@ -215,37 +253,43 @@ fn native_control_change_disc_passes_readonly_fd_via_scm_rights_and_rejects_syml
 
     let sock = dir.path().join("vmm.sock");
     let listener = UnixListener::bind(&sock).unwrap();
-    let server = thread::spawn(move || {
-        // 1. Insert with SCM_RIGHTS FD.
-        let (mut s1, _) = listener.accept().unwrap();
-        let (line1, fd1) = recv_line_and_fd(&s1);
-        let req1: Value = serde_json::from_str(&line1).unwrap();
-        assert_eq!(req1["op"], "disc_change");
-        assert_eq!(req1["use_fd"], true);
-        assert_eq!(req1["force"], false);
-        assert!(req1.get("path").is_none());
-        let fd = fd1.expect("insert must transmit an SCM_RIGHTS fd");
-        // SAFETY: `fcntl(F_GETFL)` on a valid received descriptor.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "received fd must be read-only");
-        let mut content = Vec::new();
-        File::from(fd).read_to_end(&mut content).unwrap();
-        assert_eq!(content, b"ISO9660-SCM-RIGHTS-TEST");
-        writeln!(s1, r#"{{"ok":true}}"#).unwrap();
-
-        // 2. Eject sends path:null with no FD.
-        let (mut s2, _) = listener.accept().unwrap();
-        let (line2, fd2) = recv_line_and_fd(&s2);
-        let req2: Value = serde_json::from_str(&line2).unwrap();
-        assert_eq!(req2, json!({"op": "disc_change", "path": null, "force": true}));
-        assert!(fd2.is_none());
-        writeln!(s2, r#"{{"ok":true}}"#).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let server = serve_with_deadline(listener, Arc::clone(&done), |mut stream, idx| match idx {
+        0 => {
+            // 1. Insert with SCM_RIGHTS FD.
+            let (line1, fd1) = recv_line_and_fd(&stream);
+            let req1: Value = serde_json::from_str(&line1).unwrap();
+            assert_eq!(req1["op"], "disc_change");
+            assert_eq!(req1["use_fd"], true);
+            assert_eq!(req1["force"], false);
+            assert!(req1.get("path").is_none());
+            let fd = fd1.expect("insert must transmit an SCM_RIGHTS fd");
+            // SAFETY: `fcntl(F_GETFL)` on a valid received descriptor.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "received fd must be read-only");
+            let mut content = Vec::new();
+            File::from(fd).read_to_end(&mut content).unwrap();
+            assert_eq!(content, b"ISO9660-SCM-RIGHTS-TEST");
+            writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+            true
+        }
+        1 => {
+            // 2. Eject sends path:null with no FD.
+            let (line2, fd2) = recv_line_and_fd(&stream);
+            let req2: Value = serde_json::from_str(&line2).unwrap();
+            assert_eq!(req2, json!({"op": "disc_change", "path": null, "force": true}));
+            assert!(fd2.is_none());
+            writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+            false
+        }
+        other => panic!("unexpected request index {other}"),
     });
 
     let ctrl = NativeControl::new(sock);
     ctrl.change_disc(Some(iso.to_str().unwrap()), false).unwrap();
     ctrl.change_disc(None, true).unwrap();
-    server.join().unwrap();
+    done.store(true, Ordering::Release);
+    assert_eq!(server.join().unwrap(), 2);
 }
 
 #[test]
@@ -254,26 +298,27 @@ fn native_control_paused_status_cannot_confirm_a_lost_stop_reply() {
     let sock = dir.path().join("vmm.sock");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    let server = thread::spawn(move || {
-        for idx in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            if idx == 0 {
-                assert_eq!(req["op"], "stop");
-                // Drop without replying to simulate lost stop response.
-            } else {
-                assert_eq!(req["op"], "status");
-                writeln!(stream, r#"{{"ok":true,"running":false}}"#).unwrap();
-            }
+    let done = Arc::new(AtomicBool::new(false));
+    let server = serve_with_deadline(listener, Arc::clone(&done), |mut stream, idx| {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        if idx == 0 {
+            assert_eq!(req["op"], "stop");
+            // Drop without replying to simulate lost stop response.
+            true
+        } else {
+            assert_eq!(req["op"], "status");
+            writeln!(stream, r#"{{"ok":true,"running":false}}"#).unwrap();
+            false
         }
     });
 
     let ctrl = NativeControl::new(sock);
     assert!(matches!(ctrl.stop().unwrap(), Stop::Unconfirmed(_)));
-    server.join().unwrap();
+    done.store(true, Ordering::Release);
+    assert_eq!(server.join().unwrap(), 2);
 }
 
 #[test]
@@ -291,16 +336,15 @@ fn native_control_stop_and_stop_once_map_paused_error_to_unconfirmed_and_unpause
         r#"{"ok":false,"error":"busy"}"#,
     ];
 
-    let server = thread::spawn(move || {
-        for reply in replies {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["op"], "stop");
-            writeln!(stream, "{reply}").unwrap();
-        }
+    let done = Arc::new(AtomicBool::new(false));
+    let server = serve_with_deadline(listener, Arc::clone(&done), move |mut stream, idx| {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["op"], "stop");
+        writeln!(stream, "{}", replies[idx]).unwrap();
+        idx + 1 < replies.len()
     });
 
     let ctrl = NativeControl::new(sock);
@@ -319,5 +363,68 @@ fn native_control_stop_and_stop_once_map_paused_error_to_unconfirmed_and_unpause
     assert_eq!(ctrl.stop().unwrap_err().to_string(), "busy");
     assert_eq!(ctrl.stop_once().unwrap_err().to_string(), "busy");
 
-    server.join().unwrap();
+    done.store(true, Ordering::Release);
+    assert_eq!(server.join().unwrap(), replies.len());
+}
+
+#[test]
+fn stop_with_pause_state_reports_exact_confirmation_flag() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let server = serve_with_deadline(listener, Arc::clone(&done), |mut stream, idx| {
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let op = req["op"].as_str().unwrap();
+        match idx + 1 {
+            1 => {
+                assert_eq!(op, "stop");
+                writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+            }
+            2 => {
+                assert_eq!(op, "stop");
+                writeln!(stream, r#"{{"ok":false,"paused":true,"error":"flush failed"}}"#).unwrap();
+            }
+            3 => {
+                assert_eq!(op, "stop");
+                // Drop without replying to simulate lost stop reply.
+            }
+            4 => {
+                assert_eq!(op, "status");
+                writeln!(stream, r#"{{"ok":true,"running":false}}"#).unwrap();
+            }
+            5 => {
+                assert_eq!(op, "stop");
+                // Drop without replying.
+            }
+            6 => {
+                assert_eq!(op, "status");
+                // Drop status too so pause state stays unknown.
+            }
+            7 => {
+                assert_eq!(op, "stop");
+                // Lost reply for stop_once.
+            }
+            8 => {
+                assert_eq!(op, "stop");
+                writeln!(stream, r#"{{"ok":false,"paused":true,"error":"flush failed"}}"#).unwrap();
+                return false;
+            }
+            step => panic!("unexpected request step {step}"),
+        }
+        true
+    });
+
+    let ctrl = NativeControl::new(sock);
+    assert!(matches!(ctrl.stop_with_pause_state().unwrap(), (Stop::Held, true)));
+    assert!(matches!(ctrl.stop_with_pause_state().unwrap(), (Stop::Unconfirmed(_), true)));
+    assert!(matches!(ctrl.stop_with_pause_state().unwrap(), (Stop::Unconfirmed(_), true)));
+    assert!(matches!(ctrl.stop_with_pause_state().unwrap(), (Stop::Unconfirmed(_), false)));
+    assert!(matches!(ctrl.stop_once_with_pause_state().unwrap(), (Stop::Unconfirmed(_), false)));
+    assert!(matches!(ctrl.stop_once_with_pause_state().unwrap(), (Stop::Unconfirmed(_), true)));
+    done.store(true, Ordering::Release);
+    assert_eq!(server.join().unwrap(), 8);
 }

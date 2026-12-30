@@ -270,6 +270,13 @@ if [ -n "$whole_run" ]; then
         grep FAILED "$TEST_ROOT/library-sources.txt"
         failed=$((failed + 1))
     fi
+    if sh "$HERE/stage-app.sh" >"$TEST_ROOT/stage-app.txt" 2>&1; then
+        passed=$((passed + 1))
+    else
+        printf '  FAILED: stage-app.sh\n'
+        grep FAILED "$TEST_ROOT/stage-app.txt"
+        failed=$((failed + 1))
+    fi
 fi
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

@@ -7,6 +7,8 @@ use crate::process::{self, Pid};
 use crate::snapshots::Denied;
 use crate::state::{Event, Status};
 use crate::store;
+use crate::usb::kept;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -213,6 +215,8 @@ impl Agent {
             &run_dir.join(bus_helpers::NET_CTL_SOCK),
             &run_dir.join(bus_helpers::USB_SUP_SOCK),
             &run_dir.join(bus_helpers::MIC_SOCK),
+            &run_dir.join(bus_helpers::AGENT_GUEST_SOCK),
+            &run_dir.join(bus_helpers::AGENT_V2_SOCKET_NAME),
         ] {
             let _ = fs::remove_file(stale);
         }
@@ -220,7 +224,9 @@ impl Agent {
             // A guest that restarts adds to what it said: an install and a driver update read there
             // what it said just before.
             let _ = fs::remove_file(run_dir.join("serial.log"));
+            self.prepare_fresh_lens_log(id, &run_dir, self.lens_enabled_for(id))?;
             crate::rest::sync_note(&run_dir, id, ask.for_apps);
+            kept::clear(&run_dir);
         }
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
@@ -380,7 +386,9 @@ impl Agent {
                 return;
             }
             if crate::vmm::control_for_socket(socket).ping().is_ok() {
-                self.apply(id, Some(run), Event::Ready);
+                if self.apply(id, Some(run), Event::Ready) == Status::Running {
+                    self.restore_usb(id, run, socket);
+                }
                 self.share_when_ready(id, run);
                 return;
             }
@@ -401,6 +409,34 @@ impl Agent {
                 process::terminate(&pid);
             }
         }
+    }
+
+    /// Restores USB devices kept across a guest restart and applies any saved USB auto-connect
+    /// rules on one worker thread so the two never race or attach the same device twice.
+    fn restore_usb(&self, id: &str, run: u64, socket: &Path) {
+        let Some(run_dir) = socket.parent().map(Path::to_path_buf) else { return };
+        let machines = self.shared.config.machines.clone();
+        let has_kept = !kept::read(&run_dir).is_empty();
+        let has_rules = crate::usb_rules::has_auto_connect_rules(&machines, id);
+        if !has_kept && !has_rules {
+            return;
+        }
+        let (agent, id) = (self.clone(), id.to_string());
+        let control = crate::vmm::NativeControl::new(socket.to_path_buf());
+        let _ = thread::Builder::new().name(format!("usb-restore-{id}")).spawn(move || {
+            let goes_on = || {
+                let slots = lock(&agent.shared.slots);
+                slots.get(&id).is_some_and(|slot| slot.run == run && slot.status().is_alive())
+            };
+            let handled = if has_kept {
+                kept::give_back(&control, &run_dir, kept::PATIENCE, goes_on)
+            } else {
+                HashSet::new()
+            };
+            if has_rules && goes_on() {
+                let _ = crate::usb_rules::apply_auto_connect_with(&machines, &id, &handled, goes_on);
+            }
+        });
     }
 
     fn is_starting(&self, id: &str, run: u64) -> bool {

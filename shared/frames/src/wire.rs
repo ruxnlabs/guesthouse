@@ -49,6 +49,7 @@ const CURSOR_IMAGE: u16 = 5;
 const INPUT: u16 = 6;
 const SLOTS_WANTED: u16 = 7;
 const CLIPBOARD: u16 = 8;
+const GPU_HANDLES: u16 = 9;
 const HEADER: usize = 8;
 
 /// The buffers of a ring's slots, in slot order, as handle values in the process that opens them, or as places in
@@ -102,6 +103,9 @@ pub enum Packet {
     Input(Input),
     SlotsWanted(SlotsWanted),
     Clipboard(String),
+    /// Right after a [`Ring`](crate::Ring), `DxgkSharedResource` NT handles for GPU textures even on
+    /// a connection that otherwise uses shared frame memory (`--frame-memory`).
+    GpuHandles(Handles),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,15 +141,8 @@ impl Packet {
     pub fn encode(&self) -> Vec<u8> {
         let (kind, body) = match self {
             Self::Message(message) => (MESSAGE, message.encode()),
-            Self::Handles(handles) => {
-                let mut body = Vec::with_capacity(8 + handles.handles.len() * 8);
-                body.extend(handles.generation.to_le_bytes());
-                body.extend((handles.handles.len() as u32).to_le_bytes());
-                for handle in &handles.handles {
-                    body.extend(handle.to_le_bytes());
-                }
-                (HANDLES, body)
-            }
+            Self::Handles(handles) => (HANDLES, encode_handles(handles)),
+            Self::GpuHandles(handles) => (GPU_HANDLES, encode_handles(handles)),
             Self::NoPicture => (NO_PICTURE, Vec::new()),
             Self::Mode(mode) => {
                 let mut body = Vec::with_capacity(12);
@@ -199,16 +196,8 @@ impl Packet {
         let body = &bytes[HEADER..];
         match kind {
             MESSAGE => Message::decode(body).map(Self::Message).map_err(WireError::Message),
-            HANDLES => {
-                let generation = u32_at(body, 0)?;
-                let count = u32_at(body, 4)?;
-                if count > MOST_SLOTS || body.len() != 8 + count as usize * 8 {
-                    return Err(WireError::Malformed);
-                }
-                let handles =
-                    body[8..].as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)).collect();
-                Ok(Self::Handles(Handles { generation, handles }))
-            }
+            HANDLES => decode_handles(body).map(Self::Handles),
+            GPU_HANDLES => decode_handles(body).map(Self::GpuHandles),
             NO_PICTURE if body.is_empty() => Ok(Self::NoPicture),
             MODE if body.len() == 12 => Ok(Self::Mode(Mode {
                 width: u32_at(body, 0)?,
@@ -244,6 +233,26 @@ impl Packet {
             other => Err(WireError::UnknownKind(other)),
         }
     }
+}
+
+fn encode_handles(handles: &Handles) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + handles.handles.len() * 8);
+    body.extend(handles.generation.to_le_bytes());
+    body.extend((handles.handles.len() as u32).to_le_bytes());
+    for handle in &handles.handles {
+        body.extend(handle.to_le_bytes());
+    }
+    body
+}
+
+fn decode_handles(body: &[u8]) -> Result<Handles, WireError> {
+    let generation = u32_at(body, 0)?;
+    let count = u32_at(body, 4)?;
+    if count > MOST_SLOTS || body.len() != 8 + count as usize * 8 {
+        return Err(WireError::Malformed);
+    }
+    let handles = body[8..].as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)).collect();
+    Ok(Handles { generation, handles })
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32, WireError> {

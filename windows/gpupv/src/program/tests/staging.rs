@@ -156,7 +156,7 @@ fn the_kernel_finds_the_screens_picture_there() {
     assert_eq!(desktop.copy(source, target), Status::INVALID_PARAMETER);
     let target = desktop.made(STAGING, 0);
 
-    // A window's would be the card's to copy, and it can't get there.
+    // A primary copy carrying driver private data is not treated as a plain screen or BLT window copy.
     let message = copy(desktop.device, desktop.context, source, target).u32(52, 8);
     assert_eq!(desktop.guest.status(&message), Status::NOT_SUPPORTED);
     desktop.finish();

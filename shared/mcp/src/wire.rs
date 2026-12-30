@@ -98,6 +98,17 @@ impl RpcError {
     pub fn transport(msg: impl Into<String>) -> Self {
         Self { code: "error", message: msg.into() }
     }
+
+    /// The machine's user doesn't allow it, or no longer does.
+    pub fn denied(msg: impl Into<String>) -> Self {
+        Self { code: "permission_denied", message: msg.into() }
+    }
+
+    /// The run of the machine that this helper was started for is over, and nothing was done. A new helper can do
+    /// it, if whoever asked still wants it of the machine as it is now.
+    pub fn ended(msg: impl Into<String>) -> Self {
+        Self { code: "vm_not_running", message: msg.into() }
+    }
 }
 
 /// Captured screenshot returned by a host local screen backend.

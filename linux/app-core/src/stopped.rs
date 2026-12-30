@@ -8,9 +8,18 @@ use crate::failure::{Failure, Result};
 use crate::log::write_log;
 use crate::machine::Machine;
 use crate::slots;
-use crate::tasks::{read_task, write_task};
+use crate::tasks::{TaskRecord, read_task, write_task};
 use crate::vm_args::OUTPUT_FILE;
 use std::fs;
+
+/// A disk failure must neither skip the remaining helpers nor hide an earlier shutdown error.
+pub(crate) fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (result, cleanup) {
+        (Err(first), Err(second)) => Err(Failure(format!("{first} {second}"))),
+        (result, Ok(())) => result,
+        (_, Err(why)) => Err(why),
+    }
+}
 
 /// What this app does to stop a VM on purpose.
 const STOPPING_ACTIONS: [&str; 3] = ["stop", "force", "install"];
@@ -34,6 +43,8 @@ pub(crate) const NOT_SAVED: &str = "The VM is off, but not everything could be s
      The log says what was not saved.";
 const RESTART_FAILED: &str = "The guest restarted, and the VM could not start it again, so it is off. \
      Start it yourself. The log says what went wrong.";
+pub(crate) const SETUP_STILL_RUNNING: &str = "Windows finished Setup but is still running. Its disk was \
+     kept. Let Windows finish shutting down before starting the machine again.";
 
 /// How a native VM ended, by its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +59,7 @@ enum NativeEnd {
 fn native_end(output: &str) -> Option<NativeEnd> {
     let [before, after] = NATIVE_GAVE_UP;
     let gave_up = |line: &str| line.starts_with(before) && line.trim_end().ends_with(after);
-    if output.lines().any(gave_up) {
+    if output.lines().any(|line| gave_up(line) || line.starts_with(crate::qcow2::LOST)) {
         return Some(NativeEnd::NotSaved);
     }
     output.lines().rev().find_map(|line| match line.trim_end() {
@@ -71,17 +82,64 @@ pub(crate) fn failed_end(output: &str) -> Option<&'static str> {
 /// Whether the last VM of this process's slot could not save everything. Then nothing starts by itself what
 /// comes after it, nor changes where its disks are: that is the user's to do, once they have looked.
 pub(crate) fn was_not_saved(context: &Context) -> bool {
-    native_end(&output(context, context.slot.number())) == Some(NativeEnd::NotSaved)
+    slot_end(context, context.slot.number(), None) == Some(NativeEnd::NotSaved)
+}
+
+/// Record the VMM's reason when handling the stop, never on a read-only status check.
+fn slot_end(context: &Context, slot: u8, log_for: Option<&Machine>) -> Option<NativeEnd> {
+    let output = output(context, slot);
+    let end = native_end(&output);
+    if end == Some(NativeEnd::NotSaved)
+        && let Some(machine) = log_for
+    {
+        let _ = write_log(context, &format!("{} was not saved whole: {}", machine.id, last_words(&output)));
+    }
+    end
 }
 
 /// Refuses if the VM of this process's slot, which has just ended, could not save everything.
 pub(crate) fn saved(context: &Context, machine: &Machine) -> Result<()> {
-    if !was_not_saved(context) {
-        return Ok(());
+    if slot_end(context, context.slot.number(), Some(machine)) == Some(NativeEnd::NotSaved) {
+        return Err(Failure::new(NOT_SAVED));
     }
-    let output = output(context, context.slot.number());
-    let _ = write_log(context, &format!("{} was not saved whole: {}", machine.id, last_words(&output)));
-    Err(Failure::new(NOT_SAVED))
+    Ok(())
+}
+
+/// The serial marker is written before the installer shuts down. A forced stop can still interrupt it.
+pub(crate) fn ubuntu_powered_off(context: &Context, machine: &Machine) -> Result<()> {
+    match slot_end(context, context.slot.number(), Some(machine)) {
+        Some(NativeEnd::PoweredOff) => Ok(()),
+        Some(NativeEnd::NotSaved) => Err(Failure::new(NOT_SAVED)),
+        _ => Err(Failure::new(
+            "Ubuntu's installer stopped without confirming shutdown. Check the install log.",
+        )),
+    }
+}
+
+/// Setup passed its checks. Only a confirmed shutdown allows an automatic first start.
+pub(crate) fn check_install_end(context: &Context, slot: u8, log_for: Option<&Machine>) -> Result<()> {
+    let why = match slot_end(context, slot, log_for) {
+        Some(NativeEnd::PoweredOff) => return Ok(()),
+        Some(NativeEnd::NotSaved) => NOT_SAVED,
+        Some(NativeEnd::RestartFailed) => RESTART_FAILED,
+        None => "The native VM stopped without confirming that Windows shut down.",
+    };
+    Err(Failure(format!(
+        "{why} The disk was kept. Windows may not start. If it doesn't, delete this machine \
+         and install Windows again."
+    )))
+}
+
+/// Windows Update can outlast the install task. Once the VM is off, even a first
+/// look after reopening the app can tell how it ended from that slot's log.
+pub(crate) fn late_install_end(
+    context: &Context,
+    slot: u8,
+    task: &TaskRecord,
+    log_for: Option<&Machine>,
+) -> Option<String> {
+    (task.action == "install" && task.error == SETUP_STILL_RUNNING)
+        .then(|| check_install_end(context, slot, log_for).err().map(|why| why.0).unwrap_or_default())
 }
 
 fn output(context: &Context, slot: u8) -> String {
@@ -103,6 +161,10 @@ pub fn note_if_stopped_by_itself(context: &Context, machine: &Machine, slot: u8)
     if task.machine == machine.id && STOPPING_ACTIONS.contains(&task.action.as_str()) {
         // Taken all the same, so it can't be read as the reason for a later VM in this slot.
         take_reason(context, slot);
+        if let Some(error) = late_install_end(context, slot, &task, Some(machine)) {
+            task.error = error;
+            let _ = write_task(context, number, &task);
+        }
         return;
     }
     let Some(error) = said_for_a_stop(context, machine, slot) else { return };
@@ -141,6 +203,23 @@ pub(crate) mod tests {
     pub(crate) const GAVE_UP: &str = "guesthouse-vmm: gave up on NVMe disk 0, OVMF NVRAM 15 s after the end was \
          asked for. What the guest wrote there last may be missing";
 
+    #[test]
+    fn only_a_power_off_with_all_last_saves_finishes_a_native_install() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        context.make_run_folder(None).unwrap();
+        let log = context.run_folder(None).join(OUTPUT_FILE);
+        let check = || check_install_end(&context, context.slot.number(), Some(&machine()));
+        assert!(check().is_err());
+        fs::write(&log, NATIVE_RESTART).unwrap();
+        assert!(check().unwrap_err().0.starts_with(RESTART_FAILED));
+        fs::write(&log, format!("{NATIVE_POWER_OFF}\n{GAVE_UP}\n")).unwrap();
+        assert!(check().unwrap_err().0.starts_with(NOT_SAVED));
+        assert!(crate::log::read_log(&context).contains(GAVE_UP));
+        fs::write(&log, NATIVE_POWER_OFF).unwrap();
+        assert_eq!(check(), Ok(()));
+    }
+
     /// The words are another program's, which this one is not built with.
     #[test]
     fn what_the_vmm_says_when_it_gives_up_is_what_is_looked_for() {
@@ -162,6 +241,34 @@ pub(crate) mod tests {
 
     fn machine() -> Machine {
         Machine::new("vm", "My VM", "/d", "/v")
+    }
+
+    #[test]
+    fn a_late_shutdown_after_setup_replaces_the_wait_message_with_the_vmm_result() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let slot = Some(slots::number(1));
+        let machine = Machine { installing: false, netvsp: true, ..machine() };
+        for (end, expected) in [(NATIVE_POWER_OFF, ""), (GAVE_UP, NOT_SAVED), ("", "without confirming")] {
+            after_action(&context, "install");
+            let mut task = read_task(&context, slot);
+            task.error = SETUP_STILL_RUNNING.into();
+            write_task(&context, slot, &task).unwrap();
+            fs::write(context.run_folder(slot).join(OUTPUT_FILE), end).unwrap();
+            let before = crate::log::read_log(&context);
+            let shown = crate::tasks::status_looking(&context, &machine, None, false).error;
+            assert_eq!(crate::log::read_log(&context), before);
+            assert_eq!(read_task(&context, slot), task);
+            if expected.is_empty() {
+                assert!(shown.is_empty(), "{shown}");
+            } else {
+                assert!(shown.contains(expected) && shown.contains("Windows may not start"), "{shown}");
+            }
+            note_if_stopped_by_itself(&context, &machine, 1);
+            assert_eq!(read_task(&context, slot).error, shown);
+            assert_eq!(crate::tasks::status(&context, &machine).error, shown);
+        }
+        assert_eq!(crate::log::read_log(&context).matches(GAVE_UP).count(), 1);
     }
 
     #[test]
@@ -247,7 +354,7 @@ pub(crate) mod tests {
     fn a_vm_the_app_stopped_says_nothing() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
-        for action in ["stop", "force"] {
+        for action in ["stop", "force", "install"] {
             after_action(&context, action);
             note_if_stopped_by_itself(&context, &machine(), 1);
             assert_eq!(read_task(&context, Some(slots::number(1))).error, "");

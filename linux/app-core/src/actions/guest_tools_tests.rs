@@ -201,8 +201,8 @@ fn a_hand_over_that_never_ends_is_given_up_after_the_limit() {
     let tried = answered(&answers);
     tried.is_behind();
     assert_eq!((tried.sends(), tried.took), (1, HANDOVER_LIMIT));
-    assert!(HANDOVER_LIMIT >= Duration::from_secs(243));
-    assert!(tried.says("the hand-over did not end within 243 s"), "{}", tried.log);
+    assert!(HANDOVER_LIMIT >= Duration::from_secs(303));
+    assert!(tried.says("the hand-over did not end within 303 s"), "{}", tried.log);
 }
 
 #[test]
@@ -310,4 +310,187 @@ fn the_note_on_later_tools_names_both_versions() {
     let note = newer_tools_note("9.9.9");
     assert!(note.contains("Guesthouse Tools 9.9.9") && note.contains(VERSION), "{note}");
     assert!(note.ends_with('.') && NOT_UPDATED.ends_with('.'));
+}
+
+const MARK_CASE_ENV: &str = "GUESTHOUSE_TEST_GUEST_TOOLS_MARK_CASE";
+
+#[test]
+fn keep_guest_tools_sets_the_sealed_note_only_when_settled_switched_on_and_v2_answers() {
+    use crate::agent::TcpAgent;
+    use crate::agent_link::{AgentMode, SWITCH_ENV, mark_file};
+    use crate::guest_end::GuestEnd;
+    use crate::network::GUEST_AGENT_PORT;
+    use crate::testing::act_as_qemu;
+    use crate::text::base64_decode;
+    use guesthouse_agent_link_core::{GuestSession, MAX_SCRIPT_BYTES, WORD_RUN, WORD_SAID};
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::thread;
+
+    if let Ok(case) = std::env::var(MARK_CASE_ENV) {
+        let scratch = Scratch::new();
+        if case != "nothing_to_send" {
+            put_tools(&scratch);
+        }
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(TcpAgent);
+        let mut vm = machine(&context);
+        if case == "throwaway" {
+            vm.throwaway = true;
+            vm.save(&context).unwrap();
+        }
+        let token = crate::agent::make_token(&context, &vm).unwrap();
+
+        // Each scripted step specifies whether the guest accepts v2 on that step and what it replies.
+        #[derive(Clone, Copy)]
+        enum Proto {
+            V2,
+            LegacyOnly,
+        }
+        let steps: Vec<(Proto, &'static str)> = match case.as_str() {
+            "current_v2" | "switch_unset" | "switch_zero" | "throwaway" => {
+                vec![(Proto::V2, "tools current (agent 7)\r\n"), (Proto::V2, "up\r\n")]
+            }
+            "newer_v2" => vec![(Proto::V2, "tools newer 9.9.9 (agent 7)\r\n"), (Proto::V2, "up\r\n")],
+            "v2_probe_fails" => {
+                vec![(Proto::LegacyOnly, "tools current (agent 7)\r\n"), (Proto::LegacyOnly, "up\r\n")]
+            }
+            "handover_fails_after_v2_trial" => vec![
+                // 1. Old agent begins handover on legacy.
+                (Proto::LegacyOnly, "handing over (agent 7)\r\n"),
+                // 2. Trial v2 agent answers once over v2 during handover!
+                (Proto::V2, "handover running\r\n"),
+                // 3. Handover rolls back to old agent and reports failure.
+                (Proto::LegacyOnly, "2026-05-01T10:00:09 FAILED: no agent; the task runs the agent\r\n"),
+            ],
+            "nothing_to_send" => vec![],
+            other => panic!("unexpected case {other}"),
+        };
+        let queue = Arc::new(Mutex::new(VecDeque::from(steps)));
+        let queue_c = Arc::clone(&queue);
+        let probe_wire = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let probe_wire_c = Arc::clone(&probe_wire);
+        let tok_c = token.clone();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut n = 0usize;
+            while let Ok((mut stream, _)) = listener.accept() {
+                n += 1;
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                while let Ok(1) = stream.read(&mut b) {
+                    line.push(b[0]);
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                }
+                probe_wire_c.lock().unwrap().push(line.clone());
+                let front = queue_c.lock().unwrap().front().copied();
+                let Some((proto, reply)) = front else { continue };
+                if line.starts_with(b"gh-agent-2 ") {
+                    if matches!(proto, Proto::LegacyOnly) {
+                        // Legacy agent closes silently without popping the step (host may retry legacy).
+                        continue;
+                    }
+                    let _ = queue_c.lock().unwrap().pop_front();
+                    let g = format!("{n:032x}");
+                    let (line2, session) = GuestSession::start(tok_c.as_bytes(), &line, &g).unwrap();
+                    let _ = stream.write_all(line2.as_bytes());
+                    let (opener, sealer) = session.into_parts();
+                    let Ok(_frame) = opener.open_from(&mut stream, &[WORD_RUN], MAX_SCRIPT_BYTES) else {
+                        continue;
+                    };
+                    let _ = sealer.seal_to(&mut stream, WORD_SAID, reply.as_bytes());
+                } else {
+                    let text = String::from_utf8_lossy(&line);
+                    if let Some((tok, b64)) = text.trim().split_once(' ')
+                        && tok == tok_c
+                        && base64_decode(b64).is_some()
+                    {
+                        let _ = queue_c.lock().unwrap().pop_front();
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                }
+            }
+        });
+        let _qemu = act_as_qemu(&context, &vm, None, &[(GUEST_AGENT_PORT, port)]);
+
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "start", vm.clone());
+        let current = keep_guest_tools(&mut task);
+        let mark = mark_file(&context, &vm);
+        let log = fs::read_to_string(context.paths.log_file()).unwrap_or_default();
+
+        match case.as_str() {
+            "current_v2" => {
+                assert!(current && !task.tools_behind && task.tools_newer.is_none());
+                let meta = fs::symlink_metadata(&mark).unwrap();
+                assert!(meta.is_file() && meta.len() == 0 && meta.permissions().mode() & 0o777 == 0o600);
+                assert_eq!(GuestEnd::agent(&context, &vm, None).agent_mode(), AgentMode::SealedOnly);
+            }
+            "newer_v2" => {
+                assert!(!current && !task.tools_behind && task.tools_newer.as_deref() == Some("9.9.9"));
+                let meta = fs::symlink_metadata(&mark).unwrap();
+                assert!(meta.is_file() && meta.len() == 0 && meta.permissions().mode() & 0o777 == 0o600);
+            }
+            "switch_unset" | "switch_zero" | "throwaway" => {
+                assert!(current);
+                assert!(!mark.exists(), "case {case} must not write agent-v2");
+            }
+            "v2_probe_fails" => {
+                assert!(current);
+                assert!(!mark.exists(), "failed v2 probe must not write agent-v2");
+                assert!(log.contains("did not answer a sealed request"), "{log}");
+                // The probe connection must be strictly sealed (no legacy retry with token).
+                let lines = probe_wire.lock().unwrap();
+                assert_eq!(lines.len(), 3, "tools v2+legacy fallback (2) + sealed-only probe (1)");
+                assert!(lines[2].starts_with(b"gh-agent-2 "));
+            }
+            "handover_fails_after_v2_trial" => {
+                assert!(!current && task.tools_behind);
+                assert!(!mark.exists(), "failed handover must never leave agent-v2 behind");
+            }
+            "nothing_to_send" => {
+                assert!(!current && !task.tools_behind);
+                assert!(!mark.exists(), "NothingToSend must not write agent-v2");
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+
+    let cases = [
+        ("current_v2", Some("1")),
+        ("newer_v2", Some("1")),
+        ("switch_unset", None),
+        ("switch_zero", Some("0")),
+        ("throwaway", Some("1")),
+        ("v2_probe_fails", Some("1")),
+        ("handover_fails_after_v2_trial", Some("1")),
+        ("nothing_to_send", Some("1")),
+    ];
+    for (name, val) in cases {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "actions::guest_tools::tests::keep_guest_tools_sets_the_sealed_note_only_when_settled_switched_on_and_v2_answers",
+        ]);
+        cmd.env(MARK_CASE_ENV, name);
+        match val {
+            Some(v) => cmd.env(SWITCH_ENV, v),
+            None => cmd.env_remove(SWITCH_ENV),
+        };
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "case {name} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

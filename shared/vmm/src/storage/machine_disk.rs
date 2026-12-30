@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use super::host_drive::{open_handed_drive, take_handed};
+#[cfg(target_os = "linux")]
+use super::nbd::NbdBackend;
 #[cfg(windows)]
 use super::nbd::open_handed_drive;
 #[cfg(target_os = "linux")]
@@ -25,6 +27,26 @@ pub fn open_machine_disk(
     disk: &DiskSpec,
     serial: String,
 ) -> Result<Arc<dyn BlockBackend>, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(raw_fd) = disk.nbd_image_fd {
+        let scratch = disk.nbd_scratch(cfg.disk_cow)?;
+        let fd =
+            take_handed(raw_fd).map_err(|e| format!("take the NBD image {serial} at fd {raw_fd}: {e}"))?;
+        let failed = |e| format!("open the NBD image {serial} at fd {raw_fd}: {e}");
+        let delta = scratch.map(take_scratch).transpose().map_err(failed)?;
+        let read_only = disk.read_only || delta.is_some();
+        let image =
+            Arc::new(NbdBackend::connect_image(fd.into(), serial.clone(), read_only).map_err(failed)?);
+        let Some(delta) = delta else { return Ok(image) };
+        // The size comes from a socket. Bound the cluster map to 64 MiB (the app's 16 TiB disk limit)
+        // before any allocation or rounding up to the end of the last cluster.
+        const MAX_OVERLAY_BYTES: u64 = 16 << 40;
+        if image.capacity_bytes() > MAX_OVERLAY_BYTES {
+            return Err(format!("The throwaway NBD image {serial} is larger than 16 TiB."));
+        }
+        let flush = disk.flush.unwrap_or(cfg.disk_flush);
+        return Ok(Arc::new(super::CowOverlayBackend::kept(image, delta, flush).map_err(failed)?));
+    }
     #[cfg(any(target_os = "linux", windows))]
     if let Some(handed) = disk.handed {
         return open_handed_drive(handed, serial.clone())
@@ -216,5 +238,13 @@ mod tests {
         let refused = open_machine_disk(&cfg, &spec(file.into_raw_fd()), "disk".into());
         assert!(refused.err().unwrap().contains("no name"));
         assert_eq!(fs::read(&named).unwrap(), b"words");
+    }
+
+    #[test]
+    fn an_nbd_image_rejects_local_cow_mode_before_taking_the_descriptor() {
+        let cfg = MachineConfig { disk_cow: DiskCowMode::Overlay, ..MachineConfig::default() };
+        let spec = DiskSpec { nbd_image_fd: Some(9999), ..DiskSpec::from_path(PathBuf::new()) };
+        let err = open_machine_disk(&cfg, &spec, "win0".into()).err().unwrap();
+        assert!(err.contains("--disk-cow"), "{err}");
     }
 }

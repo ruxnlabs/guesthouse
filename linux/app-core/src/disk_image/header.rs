@@ -23,6 +23,8 @@ const INCOMPATIBLE_FEATURES_AT: usize = 72;
 const VERSION_2: u32 = 2;
 const VERSION_3: u32 = 3;
 const HEADER_BYTES: usize = 104;
+/// A read-only open may succeed on a disk marked corrupt. A writable one will not.
+const CORRUPT: u64 = 1 << 1;
 /// The incompatible feature bit for data kept in a file of its own.
 const EXTERNAL_DATA_FILE: u64 = 1 << 2;
 const NOT_A_DISK: &str = "The disk in the export isn't a qcow2 disk this app can use.";
@@ -81,6 +83,35 @@ pub fn named(path: &Path) -> Result<Named> {
     let read = file.read(&mut name)?;
     name.truncate(read);
     Ok(Named { backing: Some(String::from_utf8_lossy(&name).into_owned()), data_file })
+}
+
+/// Check the pinned file itself. A read-only probe must catch reasons that would prevent
+/// a subsequent writable open, without repairing or otherwise modifying the image.
+pub(crate) fn check_for_storage(file: &File) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut header = [0; INCOMPATIBLE_FEATURES_AT + 8];
+    let read = file.read_at(&mut header, 0)?;
+    let version = u32_at(&header, VERSION_AT);
+    if read < INCOMPATIBLE_FEATURES_AT
+        || header[..QCOW2_MAGIC.len()] != QCOW2_MAGIC
+        || !matches!(version, VERSION_2 | VERSION_3)
+        || (version == VERSION_3 && read < header.len())
+    {
+        return Err(Failure::new("Invalid or unsupported qcow2 header."));
+    }
+    if u32_at(&header, CRYPT_METHOD_AT) != 0 {
+        return Err(Failure::new("The native backend cannot open an encrypted qcow2 disk."));
+    }
+    if version == VERSION_3 {
+        let flags = u64_at(&header, INCOMPATIBLE_FEATURES_AT);
+        if flags & CORRUPT != 0 {
+            return Err(Failure::new("The qcow2 disk is marked corrupt."));
+        }
+        if flags & EXTERNAL_DATA_FILE != 0 {
+            return Err(Failure::new("A qcow2 disk may not keep its data in another file."));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a qcow2 that names another file or is encrypted, from its header alone.

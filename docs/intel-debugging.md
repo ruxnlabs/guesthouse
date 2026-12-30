@@ -1,6 +1,6 @@
 # Windows on an Intel card
 
-Intel support is experimental. On an Arc B580, on Linux's `xe` driver, the card draws Windows' desktop, and programs reach it through Direct3D 11 and 12, Vulkan and OpenCL. One tester's card is all it has run on, and it has rough edges: frames reach the screen by a copy, video in a browser is new and untried, and work on the card can hang the card or make it reset. If your Linux desktop is on the same card, that can freeze or restart your Linux session, so save your work before you start a machine. The cards offered are the ones Intel's Windows driver 32.0.101.9175 covers and `xe` takes by default: Lunar Lake (Arc 130V and 140V), Battlemage (Arc B570, B580 and the Pro cards), and Panther Lake and Wildcat Lake. Only the Arc B580 has been read on a real PC so far; the others are set up from Intel's and the kernel's open tables and are untested. The daemon tells a card's generation from what the card says, so a card of these generations is offered whatever its PCI id.
+Intel support is experimental. On an Arc B580, on Linux's `xe` driver, the card draws Windows' desktop, and programs reach it through Direct3D 11 and 12, Vulkan and OpenCL. It has been tested on an Arc B580; other cards are untested and some paths still have rough edges (such as hardware video decode in a browser). The cards offered are the ones Intel's Windows driver 32.0.101.9175 covers and `xe` takes by default: Lunar Lake (Arc 130V and 140V), Battlemage (Arc B570, B580 and the Pro cards), and Panther Lake and Wildcat Lake. Only the Arc B580 has been tested on a real PC so far; the others are set up from Intel's and the kernel's open tables and are untested. The daemon tells a card's generation from what the card says, so a card of these generations is offered whatever its PCI id.
 
 Alchemist (the Arc A-series), Meteor Lake and Arrow Lake are known too, but `i915` drives them unless the kernel is told otherwise, and a card that `i915` drives is not offered: the daemon works through `xe`. The setup check says so and gives the kernel options that hand the card to `xe`. `xe` on those cards is newer than `i915` and less tried.
 
@@ -70,7 +70,7 @@ When the hardware desktop fails, the app keeps that start's daemon log as `intel
 
 ## Work on the card
 
-The daemon can run the guest's work on the card through `xe`: real buffers, an address space for each guest program, and a queue behind each of the guest's. It has only run against a stand-in for the driver, never on a real card, so expect it to fail in ways nobody has seen.
+The daemon can run the guest's work on the card through `xe`: real buffers, an address space for each guest program, and a queue behind each of the guest's. On an Arc B580 it runs Windows' desktop, Direct3D 11 and 12, Vulkan and OpenCL; other Intel cards have not been tested yet.
 
 At each start the daemon runs the short self-test `intel-probe --run` runs. If a step the guest's work needs fails (the address space, buffers, host pages, binds, the render, compute or copy engine), or the card can't be opened for work, the machine starts as before with nothing run on the card. A failed video engine step, copy instruction, clock reading or cleanup is a warning in `daemon.out`, and work runs all the same. A line in `daemon.out` starting with `intel stage=` says which it is and, if nothing runs, what refused.
 

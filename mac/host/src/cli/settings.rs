@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Settings, port forwarding, virtual disk, and machine creation handlers for `guesthouse-vm`.
+//! Settings, port forwarding, virtual disk, recipe, and machine creation handlers for `guesthouse-vm`.
 
 use crate::cli::Problem;
 use crate::cli::args::{DiskAction, ForwardAction, NewOptions};
+use crate::cli::json_out::{Output, non_empty};
+use crate::cli::mcp_folder;
 use crate::clipboard::{self, Switch, ToGuest};
 use crate::launch::DiskFlush;
 use crate::network::{self, NetworkMode, PortForward};
 use crate::snapshots::refuse_unless_stopped;
-use crate::store::{self, MACHINE_FILE, Machine};
+use crate::store::{self, MACHINE_FILE, MAX_MCP_CP_MAX_MIB, Machine};
 use crate::{auto_snapshot, create, extra_disks, guest_manage, security, sound, startup, throwaway};
+use serde_json::{Map, Value, json};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn fail(msg: impl Into<String>) -> Problem {
@@ -22,6 +24,19 @@ fn parse_bool(value: &str, key: &str) -> Result<bool, Problem> {
         "on" | "true" | "yes" | "1" => Ok(true),
         "off" | "false" | "no" | "0" => Ok(false),
         _ => Err(Problem::Usage(format!("Setting `{key}` expects on or off, got `{value}`."))),
+    }
+}
+
+fn parse_mcp_cp_max_mib(value: &str) -> Result<Option<u32>, Problem> {
+    if value.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    match value.parse::<u32>().ok().filter(|_| digits) {
+        Some(mib) if (1..=MAX_MCP_CP_MAX_MIB).contains(&mib) => Ok(Some(mib)),
+        _ => Err(Problem::Usage(format!(
+            "mcp-cp-max-mib expects default or a whole number of MiB from 1 to {MAX_MCP_CP_MAX_MIB}."
+        ))),
     }
 }
 
@@ -45,93 +60,169 @@ pub(crate) fn host_cpu_and_memory_mb() -> (u32, u64) {
     (cores, mem_mb)
 }
 
-/// Prints a machine's saved settings (`guesthouse-vm show MACHINE`).
-pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
-    writeln!(out, "Name:            {}", machine.name)?;
-    writeln!(out, "ID:              {}", machine.id)?;
-    writeln!(out, "Kind:            {}", machine.kind)?;
-    writeln!(out, "VMM:             {}", machine.vmm.name())?;
-    writeln!(out, "Cores:           {}", machine.cores)?;
-    writeln!(out, "RAM:             {} MiB", machine.memory_mb)?;
-    writeln!(out, "Disk flush:      {}", machine.disk_flush.name())?;
+pub(super) fn show(machine: &Machine, out: &mut Output<'_>) -> Result<(), Problem> {
+    let policy = clipboard::policy(&Path::new(&machine.folder).join(MACHINE_FILE));
+    let folder = Path::new(&machine.folder);
+    let recipe_summary = crate::recipes::read_chosen(folder).map(|chosen| {
+        let outcome = crate::recipes::read_outcome(folder);
+        crate::recipes::summary(&chosen, &outcome, machine.throwaway)
+    });
+    if out.is_json() {
+        let forwards: Vec<Value> = machine
+            .network
+            .forwards
+            .iter()
+            .map(|f| json!({ "protocol": f.protocol.name(), "host": f.host, "guest": f.guest }))
+            .collect();
+        let mcp_folders: Vec<Value> = machine
+            .mcp_folders
+            .iter()
+            .map(|f| json!({ "name": f.name, "mode": f.mode, "path": f.path, "hidden": f.hidden }))
+            .collect();
+        let mut body = Map::new();
+        body.insert("id".into(), json!(machine.id));
+        body.insert("name".into(), json!(machine.name));
+        body.insert("kind".into(), json!(machine.kind));
+        body.insert("folder".into(), json!(machine.folder));
+        body.insert("vmm".into(), json!(machine.vmm.name()));
+        body.insert("cores".into(), json!(machine.cores));
+        body.insert("ram_mib".into(), json!(machine.memory_mb));
+        body.insert("disk".into(), json!(machine.disk));
+        body.insert("disk_folder".into(), json!(machine.disk_folder));
+        body.insert("disk_flush".into(), json!(machine.disk_flush.name()));
+        body.insert("tso".into(), json!(machine.tso_choice));
+        body.insert("nested".into(), json!(machine.nested));
+        body.insert("system_disk_virtio".into(), json!(machine.system_disk_virtio));
+        body.insert("network".into(), json!(machine.network.mode.name()));
+        body.insert("local_dns".into(), json!(crate::local_dns::machine_hostname(&machine.name)));
+        body.insert("mac".into(), json!(machine.network.mac));
+        body.insert("bridge".into(), json!(machine.network.bridge_interface));
+        body.insert("only_through".into(), json!(machine.network.only_through));
+        body.insert("only_through_dns".into(), json!(machine.network.only_through_dns));
+        body.insert("only_through_ipv6".into(), json!(machine.network.only_through_ipv6));
+        body.insert("forwards".into(), json!(forwards));
+        body.insert("clipboard_to_guest".into(), json!(policy.clipboard_to_guest.name()));
+        body.insert("sound".into(), json!(machine.sound));
+        body.insert("start_with_pc".into(), json!(machine.start_with_pc));
+        body.insert("on_close".into(), json!(machine.on_close.name()));
+        body.insert("pause_on_sleep".into(), json!(machine.pause_on_sleep));
+        body.insert("idle_action".into(), json!(machine.idle_action.name()));
+        body.insert("idle_minutes".into(), json!(machine.idle_minutes));
+        body.insert("travel_mode".into(), json!(machine.travel_mode));
+        body.insert("travel_idle_minutes".into(), json!(machine.travel_idle_minutes));
+        body.insert("allow_mcp".into(), json!(machine.allow_mcp));
+        body.insert("allow_mcp_exec".into(), json!(machine.allow_mcp_exec));
+        body.insert("allow_mcp_admin".into(), json!(machine.allow_mcp_admin));
+        body.insert("mcp_cp_max_mib".into(), json!(machine.effective_mcp_cp_max_mib()));
+        body.insert("mcp_cp_max_mib_default".into(), json!(machine.mcp_cp_max_mib.is_none()));
+        body.insert("mcp_folders".into(), json!(mcp_folders));
+        body.insert("auto_snapshot".into(), json!(machine.auto_snapshot));
+        body.insert("throwaway".into(), json!(machine.throwaway));
+        body.insert("tpm".into(), json!(machine.tpm));
+        body.insert("secure_boot".into(), json!(machine.secure_boot));
+        body.insert("share".into(), json!(machine.shared_folder));
+        body.insert("share_read_only".into(), json!(machine.shared_folder_read_only));
+        body.insert("share_virtiofs".into(), json!(machine.shared_folder_virtiofs));
+        body.insert("share_project_files".into(), json!(machine.shared_folder_project_files));
+        body.insert("share_cache_ms".into(), json!(machine.shared_folder_virtiofs_cache_ms));
+        body.insert("remote_desktop".into(), json!(machine.remote_desktop));
+        body.insert("ssh".into(), json!(machine.ssh));
+        body.insert("recipe".into(), json!(recipe_summary));
+        body.insert("extra_disks".into(), json!(machine.extra_disks.len()));
+        return out.write_json(&Value::Object(body));
+    }
+    writeln!(out.stdout(), "Name:            {}", machine.name)?;
+    writeln!(out.stdout(), "ID:              {}", machine.id)?;
+    writeln!(out.stdout(), "Kind:            {}", machine.kind)?;
+    writeln!(out.stdout(), "VMM:             {}", machine.vmm.name())?;
+    writeln!(out.stdout(), "Cores:           {}", machine.cores)?;
+    writeln!(out.stdout(), "RAM:             {} MiB", machine.memory_mb)?;
+    writeln!(out.stdout(), "Disk flush:      {}", machine.disk_flush.name())?;
     if matches!(machine.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS) {
-        writeln!(out, "TSO:             {}", machine.tso_choice.map_or("auto (off)", on_off))?;
+        writeln!(out.stdout(), "TSO:             {}", machine.tso_choice.map_or("auto (off)", on_off))?;
     }
     if machine.kind == crate::launch::LINUX {
         if machine.nested {
-            writeln!(out, "Nested:          on")?;
+            writeln!(out.stdout(), "Nested:          on")?;
         }
         writeln!(
-            out,
+            out.stdout(),
             "System disk:     {}",
             if machine.system_disk_virtio { "virtio-blk-iothread" } else { "nvme" }
         )?;
     }
-    writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
-    writeln!(out, "Local DNS:       {}", crate::local_dns::machine_hostname(&machine.name))?;
+    writeln!(out.stdout(), "Network mode:    {}", machine.network.mode.name())?;
+    writeln!(out.stdout(), "Local DNS:       {}", crate::local_dns::machine_hostname(&machine.name))?;
     if let Some(mac) = &machine.network.mac {
-        writeln!(out, "MAC:             {mac}")?;
+        writeln!(out.stdout(), "MAC:             {mac}")?;
     }
     if let Some(iface) = &machine.network.bridge_interface {
-        writeln!(out, "Bridge iface:    {iface}")?;
+        writeln!(out.stdout(), "Bridge iface:    {iface}")?;
     }
     if let Some(iface) = &machine.network.only_through {
-        writeln!(out, "Only through:    {iface}")?;
+        writeln!(out.stdout(), "Only through:    {iface}")?;
     }
     if let Some(dns) = &machine.network.only_through_dns {
-        writeln!(out, "VPN DNS:         {dns}")?;
+        writeln!(out.stdout(), "VPN DNS:         {dns}")?;
     }
     if machine.network.only_through.is_some() {
-        writeln!(out, "VPN IPv6:        {}", on_off(machine.network.only_through_ipv6))?;
+        writeln!(out.stdout(), "VPN IPv6:        {}", on_off(machine.network.only_through_ipv6))?;
     }
     for fwd in &machine.network.forwards {
-        writeln!(out, "Forward:         {} 127.0.0.1:{} -> {}", fwd.protocol.name(), fwd.host, fwd.guest)?;
+        writeln!(
+            out.stdout(),
+            "Forward:         {} 127.0.0.1:{} -> {}",
+            fwd.protocol.name(),
+            fwd.host,
+            fwd.guest
+        )?;
     }
-    let policy = clipboard::policy(&Path::new(&machine.folder).join(MACHINE_FILE));
-    writeln!(out, "clipboard-to-guest: {}", policy.clipboard_to_guest.name())?;
+    writeln!(out.stdout(), "clipboard-to-guest: {}", policy.clipboard_to_guest.name())?;
     for switch in Switch::ALL {
-        writeln!(out, "{}: {}", switch.key().replace('_', "-"), on_off(switch.on(policy)))?;
+        writeln!(out.stdout(), "{}: {}", switch.key().replace('_', "-"), on_off(switch.on(policy)))?;
     }
-    writeln!(out, "Sound:           {}", on_off(machine.sound))?;
-    writeln!(out, "Start with Mac:  {}", on_off(machine.start_with_pc))?;
-    writeln!(out, "On close:        {}", machine.on_close.name())?;
-    writeln!(out, "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
-    writeln!(out, "Idle action:     {}", machine.idle_action.name())?;
-    writeln!(out, "Idle minutes:    {}", machine.idle_minutes)?;
-    writeln!(out, "Travel mode:     {}", on_off(machine.travel_mode))?;
+    writeln!(out.stdout(), "Sound:           {}", on_off(machine.sound))?;
+    writeln!(out.stdout(), "Start with Mac:  {}", on_off(machine.start_with_pc))?;
+    writeln!(out.stdout(), "On close:        {}", machine.on_close.name())?;
+    writeln!(out.stdout(), "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
+    writeln!(out.stdout(), "Idle action:     {}", machine.idle_action.name())?;
+    writeln!(out.stdout(), "Idle minutes:    {}", machine.idle_minutes)?;
+    writeln!(out.stdout(), "Travel mode:     {}", on_off(machine.travel_mode))?;
     if machine.travel_mode {
-        writeln!(out, "Travel idle min: {}", machine.travel_idle_minutes)?;
+        writeln!(out.stdout(), "Travel idle min: {}", machine.travel_idle_minutes)?;
     }
-    writeln!(out, "Allow MCP:       {}", on_off(machine.allow_mcp))?;
-    writeln!(out, "Allow MCP exec:  {}", on_off(machine.allow_mcp_exec))?;
-    writeln!(out, "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
-    writeln!(out, "Throwaway:       {}", on_off(machine.throwaway))?;
-    writeln!(out, "vTPM 2.0:        {}", on_off(machine.tpm))?;
-    writeln!(out, "Secure Boot:     {}", on_off(machine.secure_boot))?;
-    writeln!(out, "Shared folder:   {}", machine.shared_folder.as_deref().unwrap_or("none"))?;
-    writeln!(out, "Share read-only: {}", on_off(machine.shared_folder_read_only))?;
+    writeln!(out.stdout(), "Allow MCP:       {}", on_off(machine.allow_mcp))?;
+    writeln!(out.stdout(), "Allow MCP exec:  {}", on_off(machine.allow_mcp_exec))?;
+    writeln!(out.stdout(), "Allow MCP admin: {}", on_off(machine.allow_mcp_admin))?;
+    let default_note = if machine.mcp_cp_max_mib.is_none() { " (default)" } else { "" };
+    writeln!(out.stdout(), "MCP copy limit:  {} MiB{default_note}", machine.effective_mcp_cp_max_mib())?;
+    writeln!(out.stdout(), "MCP folders:     {}", mcp_folder::summary(machine))?;
+    writeln!(out.stdout(), "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
+    writeln!(out.stdout(), "Throwaway:       {}", on_off(machine.throwaway))?;
+    writeln!(out.stdout(), "vTPM 2.0:        {}", on_off(machine.tpm))?;
+    writeln!(out.stdout(), "Secure Boot:     {}", on_off(machine.secure_boot))?;
+    writeln!(out.stdout(), "Shared folder:   {}", machine.shared_folder.as_deref().unwrap_or("none"))?;
+    writeln!(out.stdout(), "Share read-only: {}", on_off(machine.shared_folder_read_only))?;
     if machine.kind == crate::launch::LINUX {
-        writeln!(out, "Share VirtIO-FS: {}", on_off(machine.shared_folder_virtiofs))?;
+        writeln!(out.stdout(), "Share VirtIO-FS: {}", on_off(machine.shared_folder_virtiofs))?;
         if machine.shared_folder_virtiofs {
-            writeln!(out, "Share project files: {}", on_off(machine.shared_folder_project_files))?;
-            writeln!(out, "Share cache lifetime: {} ms", machine.shared_folder_virtiofs_cache_ms)?;
+            writeln!(out.stdout(), "Share project files: {}", on_off(machine.shared_folder_project_files))?;
+            writeln!(out.stdout(), "Share cache lifetime: {} ms", machine.shared_folder_virtiofs_cache_ms)?;
         }
     }
     if let Some(rdp) = machine.remote_desktop {
-        writeln!(out, "Remote Desktop:  {}", on_off(rdp))?;
+        writeln!(out.stdout(), "Remote Desktop:  {}", on_off(rdp))?;
     }
     if let Some(ssh) = machine.ssh {
-        writeln!(out, "SSH:             {}", on_off(ssh))?;
+        writeln!(out.stdout(), "SSH:             {}", on_off(ssh))?;
     }
     if let Some(df) = &machine.disk_folder {
-        writeln!(out, "Disk folder:     {df}")?;
+        writeln!(out.stdout(), "Disk folder:     {df}")?;
     }
-    let folder = Path::new(&machine.folder);
-    if let Some(chosen) = crate::recipes::read_chosen(folder) {
-        let outcome = crate::recipes::read_outcome(folder);
-        writeln!(out, "Recipe:          {}", crate::recipes::summary(&chosen, &outcome, machine.throwaway))?;
+    if let Some(summary) = recipe_summary {
+        writeln!(out.stdout(), "Recipe:          {summary}")?;
     }
-    writeln!(out, "Extra disks:     {}", machine.extra_disks.len())?;
+    writeln!(out.stdout(), "Extra disks:     {}", machine.extra_disks.len())?;
     Ok(())
 }
 
@@ -139,16 +230,16 @@ fn on_off(v: bool) -> &'static str {
     if v { "on" } else { "off" }
 }
 
-/// Applies one setting change (`guesthouse-vm set MACHINE SETTING VALUE`).
-pub fn set(
+pub(super) fn set(
     machines: &Path,
     machine: &Machine,
     key: &str,
     value: &str,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<(), Problem> {
     let (host_cores, host_mem_mb) = host_cpu_and_memory_mb();
     let id = &machine.id;
+    let mut note: Option<String> = None;
     match key {
         "clipboard-to-guest" => {
             let mode = serde_json::from_value::<ToGuest>(value.into()).map_err(|_| {
@@ -173,7 +264,9 @@ pub fn set(
             })
             .map_err(fail)?;
             if mode == DiskFlush::None {
-                writeln!(out, "Warning: guest flushes are ignored. A crash can corrupt the disk.")?;
+                let warn = "Warning: guest flushes are ignored. A crash can corrupt the disk.";
+                note = Some(warn.to_owned());
+                writeln!(out.progress(), "{warn}")?;
             }
         }
         "cores" => {
@@ -195,9 +288,9 @@ pub fn set(
             let mut next = machine.network.clone();
             next.mode = match value {
                 "nat" => NetworkMode::Nat,
-                "none" => NetworkMode::None,
+                "none" | "off" => NetworkMode::None,
                 "bridged" => NetworkMode::Bridged,
-                _ => return Err(Problem::Usage("network expects nat, none, or bridged.".into())),
+                _ => return Err(Problem::Usage("network expects nat, none, off, or bridged.".into())),
             };
             network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
         }
@@ -272,6 +365,12 @@ pub fn set(
         }
         "allow-mcp" => store::set_allow_mcp(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "allow-mcp-exec" => store::set_allow_mcp_exec(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "allow-mcp-admin" => {
+            store::set_allow_mcp_admin(machines, id, parse_bool(value, key)?).map_err(fail)?
+        }
+        "mcp-cp-max-mib" => {
+            store::set_mcp_cp_max_mib(machines, id, parse_mcp_cp_max_mib(value)?).map_err(fail)?
+        }
         "auto-snapshot" => auto_snapshot::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "throwaway" => throwaway::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "share" => {
@@ -334,39 +433,80 @@ pub fn set(
         "remote-desktop" => {
             let msg = guest_manage::set_remote_access(machines, id, Some(parse_bool(value, key)?), None)
                 .map_err(fail)?;
-            writeln!(out, "{msg}")?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "setting": key,
+                    "value": value,
+                    "note": non_empty(&msg),
+                }));
+            }
+            writeln!(out.stdout(), "{msg}")?;
             return Ok(());
         }
         "ssh" => {
             let msg = guest_manage::set_remote_access(machines, id, None, Some(parse_bool(value, key)?))
                 .map_err(fail)?;
-            writeln!(out, "{msg}")?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "setting": key,
+                    "value": value,
+                    "note": non_empty(&msg),
+                }));
+            }
+            writeln!(out.stdout(), "{msg}")?;
             return Ok(());
         }
         other => return Err(Problem::Usage(format!("Unknown setting `{other}`."))),
     }
-    writeln!(out, "Updated `{key}` for {}.", machine.name)?;
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "setting": key,
+            "value": value,
+            "note": note,
+        }));
+    }
+    writeln!(out.stdout(), "Updated `{key}` for {}.", machine.name)?;
     Ok(())
 }
 
-/// Adds, removes, lists, or auto-syncs loopback port forward rules (live on running NAT VMs).
-pub fn forward(
+pub(super) fn forward(
     machines: &Path,
     machine: &Machine,
     action: &ForwardAction,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<(), Problem> {
     let host_name = crate::local_dns::machine_hostname(&machine.name);
     match action {
         ForwardAction::List => {
             let auto = network::list_auto_forwards(machines, &machine.id);
+            if out.is_json() {
+                let saved: Vec<Value> = machine
+                    .network
+                    .forwards
+                    .iter()
+                    .map(|f| json!({ "protocol": f.protocol.name(), "host": f.host, "guest": f.guest, "auto": false }))
+                    .collect();
+                let auto_items: Vec<Value> = auto
+                    .iter()
+                    .map(|f| json!({ "protocol": f.protocol.name(), "host": f.host, "guest": f.guest, "auto": true }))
+                    .collect();
+                let mut all = saved;
+                all.extend(auto_items);
+                return out.write_json(&json!({ "id": machine.id, "name": machine.name, "forwards": all }));
+            }
             if machine.network.forwards.is_empty() && auto.is_empty() {
-                writeln!(out, "No port forwards configured for {}.", machine.name)?;
+                writeln!(out.stdout(), "No port forwards configured for {}.", machine.name)?;
                 return Ok(());
             }
             for fwd in &machine.network.forwards {
                 writeln!(
-                    out,
+                    out.stdout(),
                     "{} 127.0.0.1:{} ({}:{}) -> {}",
                     fwd.protocol.name(),
                     fwd.host,
@@ -377,7 +517,7 @@ pub fn forward(
             }
             for fwd in &auto {
                 writeln!(
-                    out,
+                    out.stdout(),
                     "{} 127.0.0.1:{} ({}:{}) -> {} [auto]",
                     fwd.protocol.name(),
                     fwd.host,
@@ -389,12 +529,21 @@ pub fn forward(
         }
         ForwardAction::Auto => {
             let synced = network::sync_guest_auto_forwards(machines, &machine.id).map_err(fail)?;
+            if out.is_json() {
+                let items: Vec<Value> = synced
+                    .iter()
+                    .map(|f| json!({ "protocol": f.protocol.name(), "host": f.host, "guest": f.guest }))
+                    .collect();
+                return out.write_json(
+                    &json!({ "id": machine.id, "name": machine.name, "action": "auto", "forwards": items }),
+                );
+            }
             if synced.is_empty() {
-                writeln!(out, "No additional listening guest ports found for {}.", machine.name)?;
+                writeln!(out.stdout(), "No additional listening guest ports found for {}.", machine.name)?;
             } else {
                 for fwd in &synced {
                     writeln!(
-                        out,
+                        out.stdout(),
                         "Auto-forwarded {} 127.0.0.1:{} ({}:{}) -> {}",
                         fwd.protocol.name(),
                         fwd.host,
@@ -408,8 +557,18 @@ pub fn forward(
         ForwardAction::Add { protocol, host, guest } => {
             let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
             network::add_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "add",
+                    "protocol": protocol.name(),
+                    "host": host,
+                    "guest": guest,
+                }));
+            }
             writeln!(
-                out,
+                out.stdout(),
                 "Added {} port forward 127.0.0.1:{host} ({host_name}:{host}) -> {guest}.",
                 protocol.name()
             )?;
@@ -417,36 +576,87 @@ pub fn forward(
         ForwardAction::Remove { protocol, host, guest } => {
             let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
             network::remove_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
-            writeln!(out, "Removed {} port forward {host} -> {guest}.", protocol.name())?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "remove",
+                    "protocol": protocol.name(),
+                    "host": host,
+                    "guest": guest,
+                }));
+            }
+            writeln!(out.stdout(), "Removed {} port forward {host} -> {guest}.", protocol.name())?;
         }
     }
     Ok(())
 }
 
-/// Manages main disk growth and extra disks (`guesthouse-vm disk MACHINE ...`).
-pub fn disk(
+pub(super) fn disk(
     machines: &Path,
     machine: &Machine,
     action: &DiskAction,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<(), Problem> {
     let id = &machine.id;
     match action {
         DiskAction::List => {
-            writeln!(out, "Main disk: {}", machine.disk)?;
+            if out.is_json() {
+                let extras: Vec<Value> = machine
+                    .extra_disks
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, extra)| {
+                        json!({
+                            "index": idx + 1,
+                            "path": extra.path,
+                            "read_only": extra.read_only,
+                            "label": extra.label,
+                            "controller": extra.controller.name(),
+                        })
+                    })
+                    .collect();
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "main_disk": machine.disk,
+                    "disks": extras,
+                }));
+            }
+            writeln!(out.stdout(), "Main disk: {}", machine.disk)?;
             if machine.extra_disks.is_empty() {
-                writeln!(out, "No extra disks attached.")?;
+                writeln!(out.stdout(), "No extra disks attached.")?;
             } else {
                 for (idx, extra) in machine.extra_disks.iter().enumerate() {
                     let ro = if extra.read_only { " (read-only)" } else { "" };
                     let lbl = extra.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
-                    writeln!(out, "  {}. {}{ro}{lbl} ({})", idx + 1, extra.path, extra.controller.name())?;
+                    writeln!(
+                        out.stdout(),
+                        "  {}. {}{ro}{lbl} ({})",
+                        idx + 1,
+                        extra.path,
+                        extra.controller.name()
+                    )?;
                 }
             }
         }
         DiskAction::Controller { index, controller } => {
             extra_disks::set_controller(machines, machine, *index, *controller).map_err(fail)?;
-            writeln!(out, "Extra disk #{} will use {} on next start.", index + 1, controller.name())?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "controller",
+                    "index": index + 1,
+                    "controller": controller.name(),
+                }));
+            }
+            writeln!(
+                out.stdout(),
+                "Extra disk #{} will use {} on next start.",
+                index + 1,
+                controller.name()
+            )?;
         }
         DiskAction::Add { size_gb, folder, label } => {
             let created = extra_disks::create_disk(
@@ -457,35 +667,90 @@ pub fn disk(
                 label.as_deref(),
             )
             .map_err(fail)?;
-            writeln!(out, "Created and attached extra disk: {}", created.path)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "add",
+                    "path": created.path,
+                    "size_gib": size_gb,
+                }));
+            }
+            writeln!(out.stdout(), "Created and attached extra disk: {}", created.path)?;
         }
         DiskAction::Attach { path, read_only, label } => {
             let attached =
                 extra_disks::attach_disk(machines, id, Path::new(path), *read_only, label.as_deref())
                     .map_err(fail)?;
-            writeln!(out, "Attached extra disk: {}", attached.path)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "attach",
+                    "path": attached.path,
+                    "read_only": read_only,
+                }));
+            }
+            writeln!(out.stdout(), "Attached extra disk: {}", attached.path)?;
         }
         DiskAction::Grow { size_gb } => {
             let bytes = create::grow_disk(machines, id, *size_gb).map_err(fail)?;
-            writeln!(out, "Grew main disk to {} GiB ({bytes} bytes).", size_gb)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "grow",
+                    "path": machine.disk,
+                    "size_gib": size_gb,
+                    "bytes": bytes,
+                }));
+            }
+            writeln!(out.stdout(), "Grew main disk to {} GiB ({bytes} bytes).", size_gb)?;
         }
         DiskAction::Remove { index, delete_file } => {
             extra_disks::detach_disk(machines, id, *index, *delete_file).map_err(fail)?;
-            writeln!(out, "Removed extra disk #{}.", index + 1)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "remove",
+                    "index": index + 1,
+                    "deleted": delete_file,
+                }));
+            }
+            writeln!(out.stdout(), "Removed extra disk #{}.", index + 1)?;
         }
     }
     Ok(())
 }
 
-/// Lists all shipped and user recipes (`guesthouse-vm recipes`).
-pub fn list_recipes(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+pub(super) fn list_recipes(machines: &Path, out: &mut Output<'_>) -> Result<(), Problem> {
     let listing = crate::recipes::list_all(machines);
+    if out.is_json() {
+        let recipes: Vec<Value> = listing
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "key": entry.key,
+                    "name": entry.recipe.name,
+                    "description": entry.recipe.description,
+                    "guest": entry.recipe.guest.name().to_ascii_lowercase(),
+                    "source": format!("{:?}", entry.source).to_ascii_lowercase(),
+                    "file": entry.file.display().to_string(),
+                    "lean": entry.recipe.lean,
+                    "scan_exclusions": entry.recipe.scan_exclusions,
+                })
+            })
+            .collect();
+        return out.write_json(&json!({ "recipes": recipes, "problems": listing.problems }));
+    }
     if listing.entries.is_empty() {
-        writeln!(out, "No recipes found.")?;
+        writeln!(out.stdout(), "No recipes found.")?;
     } else {
         for entry in &listing.entries {
             writeln!(
-                out,
+                out.stdout(),
                 "{:<24} {:<10} {:<16} {}",
                 entry.key,
                 entry.recipe.guest.name(),
@@ -495,21 +760,36 @@ pub fn list_recipes(machines: &Path, out: &mut dyn Write) -> Result<(), Problem>
         }
     }
     for problem in &listing.problems {
-        writeln!(out, "Skipped {problem}")?;
+        writeln!(out.stdout(), "Skipped {problem}")?;
     }
     Ok(())
 }
 
-/// Runs a machine's chosen recipe on a running guest (`guesthouse-vm recipe MACHINE`).
-pub fn run_recipe(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+pub(super) fn run_recipe(machines: &Path, machine: &Machine, out: &mut Output<'_>) -> Result<(), Problem> {
     let outcome = crate::recipes::run_for_machine(machines, machine).map_err(fail)?;
     match outcome {
         crate::recipes::Outcome::Done => {
-            writeln!(out, "Recipe finished for {}.", machine.name)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "ran": true,
+                    "waited": true,
+                }));
+            }
+            writeln!(out.stdout(), "Recipe finished for {}.", machine.name)?;
             Ok(())
         }
         crate::recipes::Outcome::Pending => {
-            writeln!(out, "Recipe for {} is still pending.", machine.name)?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "ran": false,
+                    "waited": true,
+                }));
+            }
+            writeln!(out.stdout(), "Recipe for {} is still pending.", machine.name)?;
             Ok(())
         }
         crate::recipes::Outcome::Failed { step, why } => {
@@ -518,12 +798,11 @@ pub fn run_recipe(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Re
     }
 }
 
-/// Creates a machine from existing disk and UEFI firmware images (`guesthouse-vm new`).
-pub fn new_machine(
+pub(super) fn new_machine(
     machines: &Path,
     name: &str,
     opts: &NewOptions,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<(), Problem> {
     if opts.disk_path.is_none() && opts.iso.is_some() {
         return Err(fail(
@@ -555,7 +834,7 @@ pub fn new_machine(
             let entry = crate::recipes::find_for_guest(machines, guest, wanted).map_err(fail)?;
             if entry.source == crate::recipes::Source::Yours && !opts.yes {
                 writeln!(
-                    out,
+                    out.progress(),
                     "{}",
                     crate::recipes::what_it_will_run(
                         &entry.recipe,
@@ -563,15 +842,20 @@ pub fn new_machine(
                         &entry.file.display().to_string()
                     )
                 )?;
-                return Err(Problem::Usage(
-                    "Pass --yes to confirm creating a machine with your own recipe.".into(),
-                ));
+                let message = "Pass --yes to confirm creating a machine with your own recipe.";
+                if out.is_json() {
+                    let mut fields = Map::new();
+                    fields.insert("recipe".into(), json!(entry.key));
+                    return out.confirm(fields, message.into());
+                }
+                return Err(Problem::Usage(message.into()));
             }
             Some(entry)
         }
         None => None,
     };
 
+    let mut notes = Vec::new();
     let (default_cores, default_mem_mb) = if let Some(entry) = &recipe_entry {
         let is_win = kind == crate::launch::WINDOWS;
         let max_ram = ((host_memory_mb / 1024).saturating_sub(2) as u32).max(2);
@@ -593,17 +877,20 @@ pub fn new_machine(
             },
         );
         for note in &fitted.notes {
-            writeln!(out, "{note}")?;
+            notes.push(note.clone());
+            writeln!(out.progress(), "{note}")?;
         }
         (fitted.cores, u64::from(fitted.ram_gib) * 1024)
     } else {
         (host_cores.clamp(1, 4), 4096)
     };
 
+    let cores = opts.cores.unwrap_or(default_cores);
+    let memory_mb = opts.memory_mb.unwrap_or(default_mem_mb);
     let req = create::NewMachine {
         name: name.to_owned(),
-        cores: opts.cores.unwrap_or(default_cores),
-        memory_mb: opts.memory_mb.unwrap_or(default_mem_mb),
+        cores,
+        memory_mb,
         disk,
         firmware_code: code,
         firmware_vars: vars,
@@ -638,7 +925,23 @@ pub fn new_machine(
         }
     }
     let _ = fs::metadata(folder.join(MACHINE_FILE));
-    writeln!(out, "Created machine `{name}` (id: {id}).")?;
-    writeln!(out, "Start it with: guesthouse-vm start {name}")?;
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": id,
+            "name": name,
+            "kind": kind,
+            "folder": folder.display().to_string(),
+            "disk_folder": opts.disk_folder,
+            "cores": cores,
+            "ram_gib": memory_mb / 1024,
+            "remote_desktop": opts.remote_desktop,
+            "ssh": opts.ssh,
+            "lean": lean_on,
+            "recipe": recipe_entry.as_ref().map(|e| &e.key),
+            "notes": notes,
+        }));
+    }
+    writeln!(out.stdout(), "Created machine `{name}` (id: {id}).")?;
+    writeln!(out.stdout(), "Start it with: guesthouse-vm start {name}")?;
     Ok(())
 }

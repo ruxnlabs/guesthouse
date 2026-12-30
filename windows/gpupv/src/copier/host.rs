@@ -56,8 +56,44 @@ pub trait Process: Send + 'static {
     /// Puts a handle to the same surface in it, to own, and says its number there.
     fn give_surface(&self, surface: BorrowedHandle<'_>) -> io::Result<u64>;
 
+    /// Copies a shared surface handle out of the copier process, verifying it is a `DxgkSharedResource`.
+    fn copy_surface(&self, _handle: u64) -> io::Result<OwnedHandle> {
+        Err(io::Error::other("this copier cannot export shared surfaces"))
+    }
+
     /// The same with a section, to read and to write.
     fn give_buffer(&self, section: BorrowedHandle<'_>) -> io::Result<u64>;
+}
+
+/// Receives GPU-to-GPU copied desktop frames directly from the copier without any CPU readback.
+pub trait Presenter: Send + Sync + 'static {
+    /// True when at least one viewer is connected and able to receive GPU texture rings.
+    fn has_viewers(&self) -> bool;
+
+    /// Returns a free ring slot (`0..3`) for the next GPU-to-GPU copy, or `None` when all slots
+    /// are currently held by viewers.
+    fn free_slot(&self) -> Option<u32>;
+
+    /// Registers a new ring of 3 shared `DxgkSharedResource` textures created by the copier.
+    fn set_ring(&self, generation: u32, width: u32, height: u32, fourcc: u32, handles: [OwnedHandle; 3]);
+
+    /// Marks `slot` of `generation` ready to show to connected viewers.
+    fn publish_frame(&self, generation: u32, slot: u32, width: u32, height: u32, fourcc: u32);
+
+    /// Releases an in-flight slot reservation after a failed, refused, or timed-out present copy.
+    fn cancel_in_flight(&self) {}
+
+    /// Drops the active GPU ring so viewers return to `ramfb` or `hv-video` frames.
+    fn clear(&self);
+}
+
+fn fourcc_for_dxgi(format: i32) -> u32 {
+    // DXGI_FORMAT_R8G8B8A8_UNORM = 28; DXGI_FORMAT_B8G8R8A8_UNORM = 87.
+    if format == 28 { u32::from_le_bytes(*b"XB24") } else { u32::from_le_bytes(*b"XR24") }
+}
+
+fn is_presentable_2d_order(order: &Order) -> bool {
+    order.pitch.is_none()
 }
 
 /// Whom the copier belongs to.
@@ -132,19 +168,27 @@ enum Ask {
 #[derive(Clone, Copy)]
 enum Task {
     Copy(Order),
+    Present(Order),
     Model(Model),
+    Primary { number: u64, size: (u32, u32) },
 }
 
 impl Task {
     fn number(&self) -> u64 {
         match self {
-            Self::Copy(order) => order.number,
+            Self::Copy(order) | Self::Present(order) => order.number,
             Self::Model(model) => model.number,
+            Self::Primary { number, .. } => *number,
         }
     }
 
     fn is_like(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Copy(_), Self::Copy(_)) | (Self::Model(_), Self::Model(_)))
+        matches!(
+            (self, other),
+            (Self::Copy(_) | Self::Present(_), Self::Copy(_) | Self::Present(_))
+                | (Self::Model(_), Self::Model(_))
+                | (Self::Primary { .. }, Self::Primary { .. })
+        )
     }
 }
 
@@ -158,6 +202,16 @@ pub struct Host {
 impl Host {
     /// Nothing is started before the first word that needs it.
     pub fn new<P: Place>(place: P, screen: Screen, owner: impl Owner) -> io::Result<Self> {
+        Self::new_with_presenter(place, screen, owner, None)
+    }
+
+    /// Like [`Self::new`], with an optional [`Presenter`] for copy-free GPU desktop presentation.
+    pub fn new_with_presenter<P: Place>(
+        place: P,
+        screen: Screen,
+        owner: impl Owner,
+        presenter: Option<Arc<dyn Presenter>>,
+    ) -> io::Result<Self> {
         let (to, events) = mpsc::channel();
         let hears = to.clone();
         let work = move || {
@@ -165,6 +219,7 @@ impl Host {
                 place: Arc::new(place),
                 screen,
                 owner,
+                presenter,
                 hears,
                 askers: BTreeMap::new(),
                 numbers: 0,
@@ -234,8 +289,16 @@ impl Caller {
         self.tell(Ask::Task(Task::Copy(order)));
     }
 
+    pub fn present(&self, order: Order) {
+        self.tell(Ask::Task(Task::Present(order)));
+    }
+
     pub fn model(&self, model: Model) {
         self.tell(Ask::Task(Task::Model(model)));
+    }
+
+    pub fn primary(&self, number: u64, size: (u32, u32)) {
+        self.tell(Ask::Task(Task::Primary { number, size }));
     }
 
     fn tell(&self, ask: Ask) {
@@ -297,6 +360,7 @@ struct Work<P: Place, O> {
     place: Arc<P>,
     screen: Screen,
     owner: O,
+    presenter: Option<Arc<dyn Presenter>>,
     hears: Sender<Event>,
     askers: BTreeMap<u64, Known>,
     /// The last one that was given to a surface or a task. The copier knows them by these.
@@ -482,8 +546,11 @@ impl<P: Place, O: Owner> Work<P, O> {
         let mut of_jobs = self.line.iter().chain(self.under_way.iter().map(|(job, _)| job));
         let has_one = of_jobs.any(|other| other.asker == asker && other.task.is_like(&task));
         let is_right = match &task {
-            Task::Copy(order) => order.bytes().is_some() && self.surface(asker, order).is_some(),
+            Task::Copy(order) | Task::Present(order) => {
+                order.bytes().is_some() && self.surface(asker, order).is_some()
+            }
             Task::Model(model) => model.is_right(),
+            Task::Primary { size, .. } => (Model { number: 0, size: *size, pitch: None }).is_right(),
         };
         if has_one || !is_right || !has_a_place {
             return self.not_made(&job, NotMade::Refused, "the VMM doesn't pass such an order on");
@@ -514,23 +581,56 @@ impl<P: Place, O: Owner> Work<P, O> {
             && self.running.as_ref().is_some_and(|running| running.starts.is_none())
             && let Some(job) = self.line.pop_front()
         {
-            if let Task::Copy(order) = &job.task
+            if let Task::Copy(order) | Task::Present(order) = &job.task
                 && self.surface(job.asker, order).is_none()
             {
                 let why = "the surface went away before the process for it had started";
                 self.not_made(&job, NotMade::Refused, why);
                 continue;
             }
+            // Reserve a present slot once. When a viewer is attached and all ring slots are busy, drop this
+            // tick without stalling DWM or falling back to a CPU staging copy.
+            let present_slot = match (&job.task, &self.presenter) {
+                (Task::Present(order), Some(presenter))
+                    if presenter.has_viewers() && is_presentable_2d_order(order) =>
+                {
+                    match presenter.free_slot() {
+                        Some(slot) => Some(slot),
+                        None => {
+                            if let Some(known) = self.askers.get(&job.asker) {
+                                known.asker.answer(Word::Presented {
+                                    number: order.number,
+                                    generation: 0,
+                                    slot: 0,
+                                    width: order.size.0,
+                                    height: order.size.1,
+                                    format: 87,
+                                    by_card: 0,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
             self.numbers += 1;
             let number = self.numbers;
-            match self.give(&job, number) {
+            match self.give(&job, number, present_slot) {
                 Ok(()) => {
-                    if let (Task::Copy(order), Some(known)) = (&job.task, self.askers.get(&job.asker)) {
+                    if let (Task::Copy(order) | Task::Present(order), Some(known)) =
+                        (&job.task, self.askers.get(&job.asker))
+                    {
                         known.asker.answer(Word::Begun { number: order.number });
                     }
                     self.under_way = Some((Job { until: Instant::now() + LIMIT, ..job }, number));
                 }
                 Err(e) => {
+                    if present_slot.is_some()
+                        && let Some(presenter) = &self.presenter
+                    {
+                        presenter.cancel_in_flight();
+                    }
                     self.line.push_front(job);
                     self.give_up(&format!("it can't be given a picture: {e}"));
                 }
@@ -538,14 +638,32 @@ impl<P: Place, O: Owner> Work<P, O> {
         }
     }
 
-    fn give(&mut self, job: &Job, number: u64) -> io::Result<()> {
+    fn give(&mut self, job: &Job, number: u64, present_slot: Option<u32>) -> io::Result<()> {
         let gone = |what: &str| io::Error::other(format!("{what} is gone"));
         let running = self.running.as_ref().ok_or_else(|| gone("it"))?;
         let order = match job.task {
             Task::Model(model) => return running.tell(Word::Model(Model { number, ..model })),
-            Task::Copy(order) => order,
+            Task::Primary { size, .. } => return running.tell(Word::Primary { number, size }),
+            Task::Copy(order) | Task::Present(order) => order,
         };
         let known = self.askers.get_mut(&job.asker).ok_or_else(|| gone("who asked"))?;
+        if let Some(slot) = present_slot {
+            let surface = known.surfaces.get(&order.surface).copied().ok_or_else(|| gone("the surface"))?;
+            if !self.given.contains(&surface) {
+                let handle = self.surfaces.get(&surface).ok_or_else(|| gone("the surface"))?;
+                let handle = running.process.give_surface(handle.as_handle())?;
+                running.tell(Word::Open { surface, handle })?;
+                self.given.insert(surface);
+            }
+            return running.tell(Word::PresentCopy {
+                number,
+                surface,
+                size: order.size,
+                pitch: order.pitch,
+                slot,
+                within: order.within,
+            });
+        }
         let bytes = order.bytes().ok_or_else(|| io::Error::other("no such order"))?;
         if known.buffer.as_ref().is_none_or(|(_, there)| *there < bytes) {
             let new = section(bytes)?;
@@ -578,7 +696,35 @@ impl<P: Place, O: Owner> Work<P, O> {
                 return self.hand_over();
             }
             (Word::NoCard(why), _) if running.starts.is_some() => return self.give_up(&why),
-            (Word::Copied { number, made }, Some((ours, Task::Copy(order)))) if number == ours => {
+            (
+                Word::PresentRing { generation, width, height, format, handles },
+                Some((_, Task::Present(_))),
+            ) => {
+                let copied = [
+                    running.process.copy_surface(handles[0]),
+                    running.process.copy_surface(handles[1]),
+                    running.process.copy_surface(handles[2]),
+                ];
+                let [Ok(h0), Ok(h1), Ok(h2)] = copied else {
+                    return self.give_up("the copier's ring handles are invalid");
+                };
+                if let Some(presenter) = &self.presenter {
+                    presenter.set_ring(generation, width, height, fourcc_for_dxgi(format), [h0, h1, h2]);
+                }
+                return;
+            }
+            (
+                Word::Presented { number, generation, slot, width, height, format, by_card },
+                Some((ours, Task::Present(order))),
+            ) if number == ours => {
+                if let Some(presenter) = &self.presenter {
+                    presenter.publish_frame(generation, slot, width, height, fourcc_for_dxgi(format));
+                }
+                Word::Presented { number: order.number, generation, slot, width, height, format, by_card }
+            }
+            (Word::Copied { number, made }, Some((ours, Task::Copy(order) | Task::Present(order))))
+                if number == ours =>
+            {
                 Word::Copied { number: order.number, made }
             }
             (Word::Modelled { number, data }, Some((ours, Task::Model(model))))
@@ -586,8 +732,21 @@ impl<P: Place, O: Owner> Work<P, O> {
             {
                 Word::Modelled { number: model.number, data }
             }
+            (
+                Word::PrimaryData { number, allocation, resource, runtime },
+                Some((ours, Task::Primary { number: orig, .. })),
+            ) if number == ours && is_direct3ds(&runtime) => {
+                Word::PrimaryData { number: orig, allocation, resource, runtime }
+            }
             (Word::NotCopied { number, kind, why }, Some((ours, task))) if number == ours => match kind {
-                NotMade::Refused => Word::NotCopied { number: task.number(), kind, why },
+                NotMade::Refused => {
+                    if matches!(task, Task::Present(_))
+                        && let Some(presenter) = &self.presenter
+                    {
+                        presenter.cancel_in_flight();
+                    }
+                    Word::NotCopied { number: task.number(), kind, why }
+                }
                 NotMade::NotYet | NotMade::Failed => return self.give_up(&why),
             },
             _ => return self.give_up("it says what it wasn't asked"),
@@ -626,6 +785,9 @@ impl<P: Place, O: Owner> Work<P, O> {
         self.running = None;
         self.surfaces.clear();
         self.askers.values_mut().for_each(|known| known.surfaces.clear());
+        if let Some(presenter) = &self.presenter {
+            presenter.clear();
+        }
         self.owner.now(State::Ended { why: why.into(), at_work: under_way.is_some() });
         let line = std::mem::take(&mut self.line);
         under_way.iter().chain(&line).for_each(|job| self.not_made(job, NotMade::Failed, why));

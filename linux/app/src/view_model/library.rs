@@ -3,6 +3,7 @@
 
 use crate::app::{App, Entry};
 use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::snapshots::stays_in_going_back;
 use guesthouse_app_core::start_checks::SECOND_INSTANCE_REFUSAL;
 use guesthouse_app_core::tasks::{State, Status, no_slot_text};
 use guesthouse_ui::areas::dialogs::PowerAsk;
@@ -22,7 +23,14 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     let refusal = if second {
         Some(("Can't start here", SECOND_INSTANCE_REFUSAL.to_owned()))
     } else {
-        blocked.then(|| ("Can't start now", no_slot_text(&app.context)))
+        blocked.then(|| {
+            let reason = app
+                .no_slot
+                .as_ref()
+                .map(|no_slot| no_slot.text.clone())
+                .unwrap_or_else(|| no_slot_text(&app.context));
+            ("Can't start now", reason)
+        })
     };
     // A paused machine keeps its screen, which shows the picture it stopped at.
     let has_screen =
@@ -37,8 +45,9 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     } else {
         let entry = |label: &str, ask, enabled| PowerEntryVm { label: label.into(), ask, enabled };
         let mut menu = Vec::new();
-        if paused {
-            menu.push(entry("Continue", PowerAsk::Continue, !status.busy));
+        if paused || status.waits_under_a_task() {
+            // One that waits for room on the host's disk goes on under the task that has it.
+            menu.push(entry("Continue", PowerAsk::Continue, !status.busy || status.waits_under_a_task()));
         } else if status.state == State::Running {
             menu.push(entry("Pause", PowerAsk::Pause, running_idle));
         }
@@ -128,8 +137,9 @@ fn notices(machine: &Machine, status: &Status) -> Vec<(&'static str, String)> {
     notices
         .extend(notes.into_iter().filter(|(_, note)| !note.is_empty()).map(|(on, note)| (on, note.clone())));
     if let Some(point) = &status.restore_point {
-        let detail = format!("{}. Go back to it in Snapshots, on the Storage page.", point.name);
-        notices.push(("Snapshot from before the last start", detail));
+        let stays = stays_in_going_back(machine);
+        let detail = format!("{}. Go back to it in Snapshots, on the Storage page. {stays}", point.name);
+        notices.push(("Snapshot from before the last start", detail.trim_end().to_owned()));
     }
     notices
 }
@@ -256,7 +266,11 @@ fn network_detail(machine: &Machine) -> String {
         1 => parts.push("1 port forward".to_owned()),
         many => parts.push(format!("{many} port forwards")),
     }
-    if parts.is_empty() {
+    if guesthouse_app_core::vmm_backend::runs_native(machine) && machine.kind != Kind::Linux {
+        if parts.is_empty() {
+            parts.extend(guesthouse_app_core::native_vmm::saved_card(machine).map(str::to_owned));
+        }
+    } else if parts.is_empty() {
         let virtio = machine.virtio_net || machine.kind == Kind::Linux || machine.macos();
         parts.push(if virtio { "virtio network card" } else { "Intel network card" }.to_owned());
     }

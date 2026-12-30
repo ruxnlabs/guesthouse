@@ -54,6 +54,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         self.paused_at = Some(now);
         self.vram_hold = VramHold::Pending;
+        self.lens_events.record(|| crate::SessionEvent::VmPaused);
         log::info!("the VM is paused, so none of its deadlines run until it goes on");
     }
 
@@ -74,6 +75,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.shift_copy_deadlines(gap);
         self.frames.shift_deadlines(gap);
         self.faults.skip(from, now);
+        let paused_ms = u64::try_from(gap.as_millis()).unwrap_or(u64::MAX);
+        self.lens_events.record(|| crate::SessionEvent::VmResumed { paused_ms });
         log::info!("the VM goes on after {:.1} seconds paused", gap.as_secs_f64());
     }
 

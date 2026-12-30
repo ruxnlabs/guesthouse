@@ -282,7 +282,7 @@ fn a_client_that_leaves_while_it_is_written_to_is_let_go() {
 fn a_name_that_is_none_or_is_taken_is_refused() {
     let config = |socket: &OsStr| VirtioSerialConfig {
         controller: false,
-        ports: vec![SerialPortSpec { name: "a".into(), socket: socket.into() }],
+        ports: vec![SerialPortSpec { name: "a".into(), socket: socket.into(), hangup_on_close: false }],
     };
     assert!(VirtioSerialDevice::bind(&config("no-pipe".as_ref())).is_err());
     let name = new_name();

@@ -347,3 +347,22 @@ pvg_host_display_supports_hdr(void)
       return false;
    }
 }
+
+// Reads current allocated Metal memory and recommended max working set size for `opaque_device`
+// (or the system default Metal device when `opaque_device` is NULL).
+bool
+pvg_metal_memory_stats(void *opaque_device, uint64_t *current_allocated_out,
+                       uint64_t *recommended_max_out)
+{
+   @autoreleasepool {
+      id<MTLDevice> device =
+         opaque_device ? (__bridge id<MTLDevice>)opaque_device : MTLCreateSystemDefaultDevice();
+      if (!device)
+         return false;
+      if (current_allocated_out)
+         *current_allocated_out = (uint64_t)device.currentAllocatedSize;
+      if (recommended_max_out)
+         *recommended_max_out = (uint64_t)device.recommendedMaxWorkingSetSize;
+      return true;
+   }
+}

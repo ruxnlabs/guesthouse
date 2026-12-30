@@ -1,8 +1,8 @@
 //! How far a native machine's guest may go, and the net helpers that see to it.
 
 use super::{
-    BRIDGE_HELPER_SOCKET, Card, NET_HELPER_SOCKET, NativeForward, NativeHelperKind, NativeHelperSpec, bool01,
-    effective_mac,
+    BRIDGE_HELPER_SOCKET, Card, NET_CUT_FD, NET_HELPER_SOCKET, NativeForward, NativeHelperKind,
+    NativeHelperSpec, bool01, effective_mac,
 };
 use crate::failure::{Failure, Result};
 use crate::network::{self, CONTROL_MAC, DEFAULT_BRIDGE, Mode};
@@ -18,7 +18,7 @@ pub(super) enum GuestReach {
     Anywhere,
     /// The NAT through one interface, with the names asked of a server there.
     OnlyThrough { interface: String, ipv6: bool, dns: IpAddr },
-    /// No internet: the guest answers the host's forwards and that's all.
+    /// No internet: the guest answers the host's forwards and, if set, reaches its shared folder.
     HostOnly,
     /// The host's bridge, and beside it a private link that's as [`Self::HostOnly`].
     Bridge,
@@ -43,16 +43,6 @@ impl GuestReach {
             )));
         };
         Ok(Self::OnlyThrough { interface: through.interface.clone(), ipv6: through.ipv6, dns })
-    }
-
-    /// The setting, for a sentence that says it can't be kept.
-    pub(super) fn setting(&self) -> String {
-        match self {
-            Self::Anywhere => "NAT".to_owned(),
-            Self::OnlyThrough { interface, .. } => format!("{interface} as the only way out"),
-            Self::HostOnly => "no internet".to_owned(),
-            Self::Bridge => "the bridge".to_owned(),
-        }
     }
 }
 
@@ -106,9 +96,12 @@ pub(super) fn build_net_helper(
     match reach {
         GuestReach::Anywhere => {}
         GuestReach::OnlyThrough { interface, ipv6, dns } => {
-            for (flag, value) in
-                [("--only-through", interface.clone()), ("--dns", dns.to_string()), ("--ipv6", bool01(*ipv6))]
-            {
+            for (flag, value) in [
+                ("--only-through", interface.clone()),
+                ("--dns", dns.to_string()),
+                ("--ipv6", bool01(*ipv6)),
+                ("--cut-fd", NET_CUT_FD.to_string()),
+            ] {
                 more.extend([flag.to_owned(), value]);
             }
         }
@@ -247,6 +240,7 @@ mod tests {
             assert_eq!(flag_value(&net.args, "--only-through"), Some("wg0"));
             assert_eq!(flag_value(&net.args, "--dns"), Some("10.64.0.1"));
             assert_eq!(flag_value(&net.args, "--ipv6"), Some(if ipv6 { "1" } else { "0" }));
+            assert_eq!(flag_value(&net.args, "--cut-fd"), Some("14"));
             assert_eq!(flag_value(&net.args, "--host-loopback"), Some("0"));
             assert_eq!(flag_value(&net.args, "--restrict"), None);
             assert_eq!(helper_forwards(net), forward_words(&native));
@@ -258,7 +252,7 @@ mod tests {
         // A plain NAT is told of neither.
         plan.network.only_through = None;
         let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
-        for flag in ["--only-through", "--restrict", "--dns", "--ipv6"] {
+        for flag in ["--only-through", "--restrict", "--dns", "--ipv6", "--cut-fd"] {
             assert_eq!(flag_value(&native.helpers[0].args, flag), None, "{flag}");
         }
     }

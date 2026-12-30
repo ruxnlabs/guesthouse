@@ -8,13 +8,16 @@ use crate::failure::{Failure, Result};
 use crate::guest_shell::ShellAnswer;
 use crate::machine::Kind;
 use crate::pause;
+use crate::process_stat::Seen;
+use crate::processes::still_running;
+use crate::vm_control::disk_full::before_off;
 use crate::vm_control::{Stop, VmmControl, vm_in_slot};
 use guesthouse_daemon::park::Op;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NOT_RUNNING: &str = "The machine is not running.";
-const STOP_REFUSED: &str = "QEMU would not pause the machine, so it runs on.";
-const CONT_REFUSED: &str = "QEMU would not let the machine go on, so it is still paused.";
+const STOP_REFUSED: &str = "The VM would not pause, so the machine runs on.";
+const CONT_REFUSED: &str = "The VM would not go on, so the machine is still paused.";
 /// A guest held with its daemon's deadlines running would have its GPU work failed, so it goes on.
 pub(crate) const PARK_FAILED: &str =
     "The GPU daemon did not answer, so the machine was not paused and runs on.";
@@ -24,6 +27,11 @@ pub(crate) const OLDER_DAEMON: &str =
 /// The guest runs either way: a daemon left parked only holds its deadlines, and the app's look
 /// unparks it once it answers.
 pub(crate) const UNPARK_FAILED: &str = "The machine runs again, but the GPU daemon did not answer.";
+const STILL_HELD: &str = "The pause did not go through, but the VM would not go on either, so the machine is \
+                          paused. Continue it in a moment. The VM said:";
+/// Longer than a guest's restart takes the VMM.
+const LET_GO_WAIT: Duration = Duration::from_secs(20);
+const LET_GO_POLL: Duration = Duration::from_secs(1);
 const NOT_SHUT_DOWN: &str = "The machine is paused and would not continue, so it can't be asked to shut down. Force Off turns it off.";
 /// A guest whose clock wasn't set runs behind by the time it was held, until its own time service
 /// sets it.
@@ -39,6 +47,8 @@ const CLOCK_SLACK_MS: u64 = 2000;
 enum Step {
     /// The note that the machine is paused on purpose, so nothing resumes it.
     Note,
+    /// The same for the PC's sleep, whose wake may continue it.
+    SleepNote,
     /// The VM is held ([`VmmControl::stop`]).
     Hold,
     /// The daemon is parked, so none of the guest's deadlines runs out while it is held.
@@ -55,6 +65,8 @@ enum Step {
 
 const PAUSE: [Step; 2] = [Step::Note, Step::Hold];
 const PAUSE_PARKED: [Step; 3] = [Step::Note, Step::Hold, Step::Park];
+const SLEEP: [Step; 2] = [Step::SleepNote, Step::Hold];
+const SLEEP_PARKED: [Step; 3] = [Step::SleepNote, Step::Hold, Step::Park];
 const CONTINUE: [Step; 3] = [Step::Release, Step::Unnote, Step::Clock];
 const CONTINUE_PARKED: [Step; 4] = [Step::Unpark, Step::Release, Step::Unnote, Step::Clock];
 /// A guest that is about to shut down is let go so it hears the power button. Its clock can wait.
@@ -66,8 +78,21 @@ fn steps<'a>(task: &Task, plain: &'a [Step], parked: &'a [Step]) -> &'a [Step] {
     if pause::parks_daemon(&task.machine) { parked } else { plain }
 }
 
-/// Holds the running machine in this task's slot. A second pause changes nothing.
+/// Holds the running machine in this task's slot. A second pause changes nothing but that it is the user's
+/// from then on, if the first was the PC's sleep's.
 pub(super) fn pause(task: &mut Task) -> Result<()> {
+    if pause::for_sleep(task.context, &task.machine, None) && task.pid().is_some() {
+        return Ok(pause::write_note(task.context, &task.machine)?);
+    }
+    pause_with(task, &PAUSE, &PAUSE_PARKED)
+}
+
+/// The same as the PC goes to sleep.
+pub(super) fn pause_for_sleep(task: &mut Task) -> Result<()> {
+    pause_with(task, &SLEEP, &SLEEP_PARKED)
+}
+
+fn pause_with(task: &mut Task, plain: &[Step], parked: &[Step]) -> Result<()> {
     if let Some(why) = pause::refusal(task.context, &task.machine) {
         return Err(Failure(why));
     }
@@ -78,12 +103,26 @@ pub(super) fn pause(task: &mut Task) -> Result<()> {
         return Ok(());
     }
     task.step("Pausing the machine");
-    take(task, steps(task, &PAUSE, &PAUSE_PARKED))
+    take(task, steps(task, plain, parked), false)
+}
+
+/// Lets a machine go on that the PC's sleep paused. Asked here, where no other task of the machine runs, as
+/// the user can have continued it since the wake, and paused it again.
+pub(super) fn go_on_after_sleep(task: &mut Task) -> Result<()> {
+    if pause::for_sleep(task.context, &task.machine, None) { go_on_automatically(task) } else { Ok(()) }
 }
 
 /// Lets a machine paused on purpose go on, and sets its guest's clock. One that isn't paused is left
 /// as it is. This is never turned off, so a machine paused before still goes on.
 pub(super) fn go_on(task: &mut Task) -> Result<()> {
+    continue_vm(task, false)
+}
+
+pub(super) fn go_on_automatically(task: &mut Task) -> Result<()> {
+    continue_vm(task, true)
+}
+
+fn continue_vm(task: &mut Task, automatic: bool) -> Result<()> {
     if !pause::on_purpose(task.context, &task.machine, None) {
         return Ok(());
     }
@@ -93,24 +132,32 @@ pub(super) fn go_on(task: &mut Task) -> Result<()> {
         return Err(Failure::new(NOT_RUNNING));
     }
     task.step("Continuing the machine");
-    take(task, steps(task, &CONTINUE, &CONTINUE_PARKED))
+    take(task, steps(task, &CONTINUE, &CONTINUE_PARKED), automatic)
 }
 
 /// A machine paused on purpose goes on before it is asked to shut down, so its guest hears it.
 pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
-    if !pause::on_purpose(task.context, &task.machine, None) || task.pid().is_none() {
+    if let Some(why) = before_off(task.context, &task.machine) {
+        return Err(why);
+    }
+    if !pause::noted(task.context, &task.machine, None) || task.pid().is_none() {
         return Ok(());
     }
     task.step("Continuing the machine, so it can shut down");
-    take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED))
-        .map_err(|_| Failure::new(NOT_SHUT_DOWN))
+    take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED), true)
+        .map_err(|_| before_off(task.context, &task.machine).unwrap_or_else(|| Failure::new(NOT_SHUT_DOWN)))
 }
 
-fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
+fn take(task: &mut Task, steps: &[Step], automatic: bool) -> Result<()> {
+    let vm = task.pid().and_then(|pid| Seen::now(task.context, pid));
     for (at, step) in steps.iter().enumerate() {
-        if let Err(failure) = one(task, *step) {
+        if let Err(failure) = one(task, *step, automatic) {
             for done in steps[..at].iter().rev() {
-                undo(task, *done);
+                // A guest that stays held keeps its note, so that it counts as paused and can be continued.
+                if let Err(held) = undo(task, *done, vm) {
+                    log(task, &format!("the pause was not undone after: {failure}"));
+                    return Err(held);
+                }
             }
             return Err(failure);
         }
@@ -118,16 +165,17 @@ fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
     Ok(())
 }
 
-fn one(task: &mut Task, step: Step) -> Result<()> {
+fn one(task: &mut Task, step: Step, automatic: bool) -> Result<()> {
     match step {
         Step::Note => Ok(pause::write_note(task.context, &task.machine)?),
+        Step::SleepNote => Ok(pause::write_sleep_note(task.context, &task.machine)?),
         Step::Hold => hold(task),
         Step::Park => park(task),
         Step::Unpark => {
             unpark(task);
             Ok(())
         }
-        Step::Release => release(task),
+        Step::Release => release(task, automatic),
         Step::Unnote => Ok(pause::remove_note(task.context)?),
         Step::Clock => {
             set_clock(task);
@@ -137,15 +185,18 @@ fn one(task: &mut Task, step: Step) -> Result<()> {
 }
 
 /// What undoes a step a later one failed after. A guest let go is not held again: it runs, and
-/// its note is what is still to go. A guest that stays held has its daemon parked again.
-fn undo(task: &mut Task, step: Step) {
+/// its note is what is still to go. A guest that stays held has its daemon parked again. The only failure is
+/// that of a guest that was to go on and is still held. If `vm`, whose steps these were, has gone, there is
+/// nothing left to undo: another one in its slot is none of this task's.
+fn undo(task: &mut Task, step: Step, vm: Option<Seen>) -> Result<()> {
+    if !vm.is_some_and(|vm| still_running(task.context, vm)) {
+        return Ok(());
+    }
     match step {
-        Step::Note => {
+        Step::Note | Step::SleepNote => {
             let _ = pause::remove_note(task.context);
         }
-        Step::Hold => {
-            let _ = vm(task).cont();
-        }
+        Step::Hold => return let_go(task, vm),
         Step::Park => {
             let _ = task.context.ask_daemon(None, Op::Unpark);
         }
@@ -155,6 +206,28 @@ fn undo(task: &mut Task, step: Step) {
             }
         }
         Step::Release | Step::Unnote | Step::Clock => {}
+    }
+    Ok(())
+}
+
+/// Lets the guest go again after a pause that did not work out. A VMM refuses that for as long as the guest
+/// restarts, which can take some seconds, so it is asked for a while.
+fn let_go(task: &Task, held: Option<Seen>) -> Result<()> {
+    let end = task.now() + LET_GO_WAIT;
+    loop {
+        if !held.is_some_and(|vm| still_running(task.context, vm)) {
+            return Ok(());
+        }
+        let (vm, asked) = crate::vm_control::resume(task.context, true);
+        let Err(why) = asked else { return Ok(()) };
+        if matches!(vm.is_running(), Ok(Some(true))) {
+            return Ok(());
+        }
+        if task.now() >= end {
+            log(task, &format!("the VM did not go on after a pause that failed: {why}"));
+            return Err(Failure(format!("{STILL_HELD} {}.", vm_detail(&why))));
+        }
+        task.sleep(LET_GO_POLL);
     }
 }
 
@@ -175,8 +248,38 @@ fn hold(task: &mut Task) -> Result<()> {
             }
             Ok(())
         }
-        Err(_) => Err(Failure::new(STOP_REFUSED)),
+        Err(why) => {
+            log(task, &format!("the VM did not pause: {why}"));
+            let message = if why.kind() == std::io::ErrorKind::NotConnected {
+                format!(
+                    "The VM did not answer when asked to pause: {}. Check status to see whether it is \
+                     running or paused.",
+                    vm_detail(&why)
+                )
+            } else {
+                refused_with(STOP_REFUSED, &why)
+            };
+            Err(Failure(message))
+        }
     }
+}
+
+/// Trims internal control-socket prefixes so user-facing pause/continue errors do not repeat
+/// "did not answer" or expose the `guesthouse-vmm` binary name.
+fn vm_detail(error: &std::io::Error) -> String {
+    let detail = super::reason(error);
+    if let Some(rest) = detail.strip_prefix("guesthouse-vmm did not answer: ") {
+        rest.to_owned()
+    } else if detail == "guesthouse-vmm did not answer" {
+        "the control socket did not answer".to_owned()
+    } else {
+        detail
+    }
+}
+
+fn refused_with(base: &str, error: &std::io::Error) -> String {
+    let detail = vm_detail(error);
+    if detail.is_empty() { base.to_owned() } else { format!("{base} The VM said: {detail}.") }
 }
 
 fn held_warning(error: &std::io::Error) -> String {
@@ -223,15 +326,27 @@ fn vm<'a>(task: &Task<'a>) -> Box<dyn VmmControl + 'a> {
     vm_in_slot(task.context, None)
 }
 
-/// Lets the guest go, then asks QEMU where it stands. A busy monitor that answered the command is
+/// Lets the guest go, then asks the VM where it stands. A busy monitor that answered the command is
 /// taken at its word, as it is for a stop.
-fn release(task: &Task) -> Result<()> {
-    let vm = vm(task);
-    let answered = vm.cont();
+fn release(task: &Task, automatic: bool) -> Result<()> {
+    let (vm, answered) = crate::vm_control::resume(task.context, automatic);
     match vm.is_running() {
         Ok(Some(true)) => Ok(()),
         Ok(None) | Err(_) if answered.is_ok() => Ok(()),
-        _ => Err(Failure::new(CONT_REFUSED)),
+        status => {
+            let why = answered.as_ref().err().map(super::reason);
+            log(task, &format!("the VM did not go on: {}", why.as_deref().unwrap_or("it is still paused")));
+            let message = match (&answered, status) {
+                (Err(err), Ok(Some(false))) => refused_with(CONT_REFUSED, err),
+                (Err(err), _) => format!(
+                    "The VM would not go on, and its state could not be confirmed: {}. Check status to \
+                     see whether it is still paused.",
+                    vm_detail(err)
+                ),
+                (Ok(()), _) => CONT_REFUSED.to_owned(),
+            };
+            Err(Failure(message))
+        }
     }
 }
 

@@ -227,9 +227,9 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     vendor: Vendor,
     configure: impl FnOnce(&mut B),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use guesthouse_core::{MemoryLimits, Session};
+    use guesthouse_core::{MemoryLimits, Session, window_locks_within};
     use guesthouse_daemon::environment::{guest_ram, video_cap};
-    use guesthouse_daemon::guest_memory::SharedMemory;
+    use guesthouse_daemon::guest_memory::{SharedMemory, most_mappings};
     use guesthouse_daemon::jail::{lock_calls, lock_files};
     use guesthouse_daemon::router::Router;
     use guesthouse_daemon::startup::start_backend;
@@ -237,13 +237,17 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     let run_folder = slot.run_folder(&project);
     let (ram, cap) = (env::var("GUESTHOUSE_RAM").ok(), env::var("GUESTHOUSE_VRAM").ok());
     let memory = SharedMemory::from_environment(slot, guest_ram(ram.as_deref()))?;
+    // Before the jail, so as not to count on what that allows. It's the system's, so the VMM's too.
+    let most_mappings = most_mappings();
     needs.prepare()?;
     let locked = lock_files(&needs)?;
     let mut backend: B = start_backend(setup)?;
     configure(&mut backend);
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()))
         .within_the_card(backend.video_memory_cap());
-    let config = session_config(limits, vendor);
+    let mut config = session_config(limits, vendor);
+    config.window_locks = window_locks_within(most_mappings);
+    log::info!("at most {} CPU locks at once in video memory", config.window_locks);
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     let mut server = bind_server(&run_folder, Router::new(session))?;
@@ -364,10 +368,20 @@ fn bind_server<B: guesthouse_backend::Backend, M: guesthouse_backend::GuestMemor
     run_folder: &std::path::Path,
     router: guesthouse_daemon::router::Router<B, M>,
 ) -> std::io::Result<guesthouse_daemon::server::Server<B, M>> {
-    use guesthouse_daemon::environment::{MIRROR_VARIABLE, switch};
+    use guesthouse_daemon::environment::{
+        LENS_EVENTS_VARIABLE, LENS_VM_NAME_VARIABLE, MIRROR_VARIABLE, switch,
+    };
     let mut server = guesthouse_daemon::server::Server::bind(run_folder, router)?;
     if switch(env::var(MIRROR_VARIABLE).ok().as_deref(), false) {
         server.serve_mirror()?;
+    }
+    if switch(env::var(LENS_EVENTS_VARIABLE).ok().as_deref(), false) {
+        let vm_name = env::var(LENS_VM_NAME_VARIABLE)
+            .ok()
+            .filter(|name| !name.is_empty())
+            .or_else(|| run_folder.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .unwrap_or_else(|| "vm".to_owned());
+        server.enable_lens_log(&vm_name)?;
     }
     Ok(server)
 }

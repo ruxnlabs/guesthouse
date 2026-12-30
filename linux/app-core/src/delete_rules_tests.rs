@@ -2,7 +2,7 @@
 //! any machine still needs.
 
 use crate::actions::{Task, run_task};
-use crate::backend_switch::{SWITCH_TASK, forget_old, put_back, switch};
+use crate::backend_switch::{COPY_TASK, forget_old, put_back, switch_keeping};
 use crate::context::Context;
 use crate::disk_image::backing::BackingFile;
 use crate::disk_image::whole::tests::sparse;
@@ -59,8 +59,8 @@ fn a_disk_of_the_users_stays_whatever_it_is_called() {
     sparse(&qcow2, 1, 9);
     crate::snapshots::delete_snapshot(&mut task(&context, &machine), &tag).unwrap();
     let mut switching = task(&context, &machine);
-    switching.action = SWITCH_TASK.to_owned();
-    switch(&mut switching, VmmBackend::Qemu).unwrap();
+    switching.action = COPY_TASK.to_owned();
+    switch_keeping(&mut switching, VmmBackend::Qemu).unwrap();
     for disk in theirs.iter().chain([&qcow2]) {
         assert!(is_whole(disk), "{}", disk.display());
     }
@@ -80,8 +80,9 @@ fn with_theirs_kept(context: &Context, disk_folder: &Path, places: &[PathBuf]) -
     fs::rename(&machine.disk, &far).unwrap();
     machine.disk = far.display().to_string();
     machine.disk_folder = disk_folder.display().to_string();
-    machine.save(context).unwrap();
-    switch(&mut task(context, &machine), VmmBackend::Qemu).unwrap();
+    machine.virtio_net = true;
+    machine.save_whole(context).unwrap();
+    switch_keeping(&mut task(context, &machine), VmmBackend::Qemu).unwrap();
     gone_back(context, &machine);
     for place in places {
         attached(context, &machine, place);
@@ -106,6 +107,20 @@ fn what_a_machine_forgets_from_before_a_switch_all_stays() {
     assert_eq!(old_disk(&context, &machine), None);
 }
 
+#[test]
+fn a_delete_that_the_disk_of_a_switch_stops_says_how_to_let_go_of_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_native_backend(&scratch, &context);
+    let machine = native(&context);
+    switch_keeping(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
+    let machine = load(&context, &machine.id).unwrap();
+    let kept = old_disk(&context, &machine).unwrap().kept.disk;
+    let refused = library::delete(&context, &library::Removal::of(&context, &machine)).unwrap_err().0;
+    assert!(refused.contains(&kept) && refused.contains("old-disk raw forget"), "{refused}");
+    assert!(Path::new(&kept).exists() && Path::new(&machine.disk).exists());
+}
+
 /// One of them by a path that only begins in the machine's folder.
 #[test]
 fn a_deleted_machine_leaves_what_it_kept_elsewhere_and_says_so_before() {
@@ -118,7 +133,7 @@ fn a_deleted_machine_leaves_what_it_kept_elsewhere_and_says_so_before() {
     let kept = old_disk(&context, &machine).unwrap().kept.disk;
     let asked = library::will_stay_text(&context, &machine, true);
     let before = library::kept_elsewhere(&context, &machine);
-    library::delete(&context, &machine).unwrap();
+    library::delete(&context, &library::Removal::of(&context, &machine)).unwrap();
     let told = library::left_behind(&context, &machine, &before).unwrap();
     assert!([&kept, "photos.raw", "films.raw"].iter().all(|name| told.contains(name)), "{told}");
     assert!(!machine.folder(&context).exists() && !Path::new(&machine.disk).exists());
@@ -180,7 +195,8 @@ fn other(context: &Context, change: impl FnOnce(&mut Machine)) -> Machine {
 }
 
 fn deleted(context: &Context, machine: &Machine) -> String {
-    library::delete(context, machine).map_or_else(|refused| refused.0, |()| "deleted".to_owned())
+    library::delete(context, &library::Removal::of(context, machine))
+        .map_or_else(|refused| refused.0, |()| "deleted".to_owned())
 }
 
 #[test]
@@ -222,10 +238,13 @@ fn a_disk_something_is_left_to_need_is_not_deleted_as_an_extra_one() {
     let tag = make_snapshot(&mut task(&context, &machine), "One", false).unwrap();
     let snapshot = machine.folder(&context).join(format!("snapshots/{tag}.raw"));
     let as_extra = |id: &str| {
-        let mut with = load(&context, id).unwrap();
+        let without = load(&context, id).unwrap();
+        let mut with = without.clone();
         with.extra_disks = vec![ExtraDisk::attached(snapshot.display().to_string())];
+        with.save(&context).unwrap();
         let said = remove_virtual_disk(&context, &mut with, snapshot.to_str().unwrap(), true).unwrap_err().0;
         assert!(said.contains(&format!("{} needs ", machine.name)) && snapshot.exists(), "{said}");
+        without.save(&context).unwrap();
     };
     other(&context, |other| other.vmm_backend = VmmBackend::Native);
     as_extra("other");
@@ -306,7 +325,7 @@ fn an_entry_with_an_automatic_snapshot_of_a_raw_disk_can_go() {
     fs::remove_file(&machine.disk).unwrap();
     let machine = Machine { disk, disk_folder: gone.display().to_string(), ..machine };
     machine.save(&context).unwrap();
-    library::remove_entry(&context, &machine).unwrap();
+    library::remove_entry(&context, &library::Removal::of(&context, &machine)).unwrap();
     assert!(!machine.folder(&context).exists());
 }
 
@@ -319,7 +338,9 @@ fn a_copy_and_an_export_have_only_the_snapshots_of_the_disk_the_machine_has() {
     with_native_backend(&scratch, &context);
     let mut machine = native(&context);
     machine.vmm_backend = VmmBackend::Native;
-    switch(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
+    machine.virtio_net = true;
+    machine.save_whole(&context).unwrap();
+    switch_keeping(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
     let here = make_snapshot(&mut task(&context, &machine), "Here", false).unwrap();
     gone_back(&context, &machine);
     let there = make_snapshot(&mut task(&context, &machine), "There", false).unwrap();
@@ -335,7 +356,7 @@ fn a_copy_and_an_export_have_only_the_snapshots_of_the_disk_the_machine_has() {
             assert!(names.iter().any(|name| name.starts_with(own.as_str())), "{names:?}");
             assert!(!names.iter().any(|name| name.starts_with(kept.as_str())), "{names:?}");
         }
-        library::delete(&context, &made).unwrap();
+        library::delete(&context, &library::Removal::of(&context, &made)).unwrap();
         gone_back(&context, &machine);
     }
 }
@@ -387,12 +408,14 @@ fn a_machine_with_only_what_guesthouse_put_in_its_folder_can_be_deleted() {
     };
     assert!(mac.macos());
     assert_eq!(
-        crate::disk_users::others_in_folder(&context, &mac),
+        crate::disk_users::others_in_folder(&context, &mac).unwrap(),
         [left.file.path.clone(), folder.join(format!("snapshots/{tag}.raw"))]
     );
     let android = Machine { opencore: String::new(), android_data: file("opencore.qcow2"), ..mac.clone() };
     assert!(
-        !crate::disk_users::others_in_folder(&context, &android).contains(&folder.join("opencore.qcow2"))
+        !crate::disk_users::others_in_folder(&context, &android)
+            .unwrap()
+            .contains(&folder.join("opencore.qcow2"))
     );
     for name in ["opencore.qcow2", "installer.img"] {
         fs::remove_file(folder.join(name)).unwrap();

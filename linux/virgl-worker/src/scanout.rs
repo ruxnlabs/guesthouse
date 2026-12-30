@@ -4,15 +4,17 @@
 
 use crate::jail::verify_peer;
 use crate::proto::{Gpu, NO_MEMORY, Scanout, channels};
+use crate::stats::StatsListener;
 use guesthouse_frame_socket::{
     Colour, CursorMove, CursorShape, Descriptor, Format, Frame, FrameListener, FrameSocket, Message, Ring,
     sealed_bytes, sized_buffer,
 };
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
+use std::time::Instant;
 
 const SLOTS: usize = 3;
 const XR24: u32 = u32::from_le_bytes(*b"XR24");
@@ -36,6 +38,7 @@ struct Viewer {
 
 pub(crate) struct Publisher {
     listener: FrameListener,
+    retry_at: Option<Instant>,
     viewer: Option<Viewer>,
     generation: u32,
     sequence: u64,
@@ -65,6 +68,7 @@ impl Publisher {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            retry_at: None,
             viewer: None,
             generation: 0,
             sequence: 0,
@@ -95,40 +99,71 @@ impl Publisher {
         self.dirty = true;
     }
 
-    pub fn wait(&mut self, stream: &UnixStream) -> io::Result<bool> {
+    pub fn wait(&mut self, stream: &UnixStream, mut stats: Option<&mut StatsListener>) -> io::Result<bool> {
+        let now = Instant::now();
+        let (listener_fd, listener_retry) = match self.retry_at {
+            Some(deadline) if now < deadline => (-1, Some(deadline)),
+            _ => {
+                self.retry_at = None;
+                (self.listener.as_fd().as_raw_fd(), None)
+            }
+        };
+        let (stats_fd, stats_retry) = match stats.as_deref_mut() {
+            Some(stats) => stats.poll_fd(now),
+            None => (-1, None),
+        };
         let read = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let mut fds = [read(stream.as_raw_fd()), read(self.listener.as_fd().as_raw_fd()), read(-1)];
+        let mut fds = [read(stream.as_raw_fd()), read(listener_fd), read(-1), read(stats_fd)];
         if let Some(viewer) = &self.viewer {
             fds[2].fd = viewer.socket.as_fd().as_raw_fd();
             if viewer.blocked {
                 fds[2].events |= libc::POLLOUT;
             }
         }
+        let deadlines = [listener_retry, stats_retry];
         loop {
-            // SAFETY: all descriptors are borrowed through this call. No periodic timeout.
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } >= 0 {
+            let now = Instant::now();
+            if deadlines.iter().flatten().any(|&deadline| now >= deadline) {
+                break;
+            }
+            let timeout = crate::poll_timeout_ms(&deadlines, now);
+            // SAFETY: all descriptors are borrowed through this call. No periodic timeout unless
+            // a listener is temporarily backed off after descriptor exhaustion.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } >= 0 {
                 break;
             }
             let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
+            if err.kind() != ErrorKind::Interrupted {
                 return Err(err);
             }
         }
+        if fds[3].revents != 0
+            && let Some(stats) = stats
+        {
+            stats.serve_pending();
+        }
         if fds[1].revents != 0 {
-            match self.listener.accept() {
-                Ok(socket) => {
-                    if verify_peer(socket.as_fd()).is_ok() && socket.set_nonblocking(true).is_ok() {
-                        self.viewer = Some(Viewer {
-                            socket,
-                            format: None,
-                            ring: None,
-                            wants_cursor: false,
-                            blocked: false,
-                        });
+            for _ in 0..16 {
+                match self.listener.accept() {
+                    Ok(socket) => {
+                        if verify_peer(socket.as_fd()).is_ok() && socket.set_nonblocking(true).is_ok() {
+                            self.viewer = Some(Viewer {
+                                socket,
+                                format: None,
+                                ring: None,
+                                wants_cursor: false,
+                                blocked: false,
+                            });
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if crate::is_accept_retryable_now(&e) => continue,
+                    Err(_) => {
+                        self.retry_at = Some(Instant::now() + crate::ACCEPT_BACKOFF);
+                        break;
                     }
                 }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
-                Err(e) => return Err(e),
             }
         }
         if fds[1].revents != 0 || fds[2].revents != 0 {

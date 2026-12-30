@@ -1,10 +1,10 @@
 use super::super::desktop::DESKTOP_SCRIPT;
 use super::super::tests::{FakeClock, machine, plain_task_context, with_vm_running};
-use super::super::{Stopped, Task, VmHost, load};
+use super::super::{Stopped, Task, VmHost};
 use super::*;
 use crate::agent::stand_in::ScriptedAgent;
 use crate::gpu_identity::{IdentityState, Shown, maker_identity, read_state, write_state};
-use crate::machine::Kind;
+use crate::machine::{Kind, load};
 use crate::monitor::stand_in::RecordingMonitor;
 use crate::testing::{Scratch, scratch_context};
 use crate::vm_args::VmPlan;
@@ -31,6 +31,109 @@ fn install_steps_follow_the_serial_log() {
     }
 }
 
+#[test]
+fn native_setup_counts_disk_boots_even_before_the_boot_manager_has_a_name() {
+    let mut log = String::from("BdsDxe: starting Boot0001 USB CD\r\n");
+    for step in INSTALL_STEPS {
+        assert_eq!(setup_step(log.as_bytes(), true), step);
+        log.push_str("BdsDxe: loading Boot0002 NVMe\r\nBdsDxe: starting Boot0002 NVMe\r\n");
+    }
+    assert_eq!(setup_step(log.as_bytes(), true), INSTALL_STEPS[3]);
+    assert_eq!(setup_step(log.as_bytes(), false), INSTALL_STEPS[0]);
+}
+
+fn rewriting_one_sector(backend: VmmBackend, writes: u64, bytes: u64) -> (Duration, String) {
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct WritingGuest(fs::File, Mutex<u64>);
+    impl crate::agent::GuestAgent for WritingGuest {
+        fn ask(&self, _: &crate::guest_end::GuestEnd, _: &str, _: &str, _: u64) -> String {
+            let mut left = self.1.lock().unwrap();
+            if *left > 0 {
+                self.0.write_all_at(&[1; 512], 0).unwrap();
+                // The test clock advances faster than the filesystem clock.
+                self.0.set_modified(UNIX_EPOCH + Duration::from_secs(*left)).unwrap();
+                *left -= 1;
+            }
+            String::new()
+        }
+    }
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    with_finish_script(&scratch);
+    with_vm_running(&context);
+    let vm = Machine {
+        vmm_backend: backend,
+        disk: scratch.path("disk.raw").display().to_string(),
+        ..machine(&context)
+    };
+    crate::agent::make_token(&context, &vm).unwrap();
+    let disk = fs::File::create(&vm.disk).unwrap();
+    disk.set_len(bytes).unwrap();
+    disk.write_all_at(&[0; 512], 0).unwrap();
+    disk.sync_all().unwrap();
+    context.agent = Arc::new(WritingGuest(disk, Mutex::new(writes)));
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm);
+    let why = wait_for_setup(&mut task).unwrap_err();
+    (task.now(), why.0)
+}
+
+#[test]
+fn qemu_setup_needs_new_blocks_even_if_windows_keeps_writing_logs() {
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Qemu, 2000, 64 << 30);
+    assert_eq!(elapsed, Duration::from_secs(605));
+    assert_eq!(why, steps::stuck());
+}
+
+#[test]
+fn native_setup_can_rewrite_allocated_sectors_but_needs_new_blocks_within_half_an_hour() {
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 150, 64 << 30);
+    assert_eq!(elapsed, Duration::from_secs(150 * 5 + 605));
+    assert!(why.contains("10 minutes"), "{why}");
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 2000, 64 << 30);
+    assert_eq!(elapsed, Duration::from_secs(1805));
+    assert!(why.contains("30 minutes"), "{why}");
+}
+
+#[test]
+fn native_setup_on_a_fully_allocated_disk_keeps_the_idle_and_overall_limits() {
+    // All the space is used by the first write, as on a drive without sparse files.
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 400, 512);
+    assert_eq!(elapsed, Duration::from_secs(400 * 5 + 605));
+    assert!(why.contains("10 minutes"), "{why}");
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 2000, 512);
+    assert_eq!(elapsed, Duration::from_secs(7200));
+    assert!(why.contains("2 hours"), "{why}");
+}
+
+#[test]
+fn native_setup_counts_growth_after_trim_even_below_the_old_high_water_mark() {
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let vm = machine(&context);
+    let disk = fs::File::create(&vm.disk).unwrap();
+    disk.set_len(64 << 30).unwrap();
+    disk.write_all_at(&vec![1; 1 << 20], 0).unwrap();
+    disk.sync_all().unwrap();
+    let before = disk.metadata().unwrap().blocks();
+    let mut watch = native_setup::DiskWatch::new(Duration::ZERO);
+    assert!(watch.stuck(Duration::ZERO, &vm).is_none());
+    // Drop the allocated extent without needing a drive that supports hole punching.
+    disk.set_len(0).unwrap();
+    disk.set_len(64 << 30).unwrap();
+    assert!(watch.stuck(Duration::from_secs(500), &vm).is_none());
+    for step in 1..=4 {
+        disk.write_all_at(&[1; 4096], step << 20).unwrap();
+        disk.sync_all().unwrap();
+        assert!(disk.metadata().unwrap().blocks() < before);
+        assert!(watch.stuck(Duration::from_secs(500 * (step + 1)), &vm).is_none());
+    }
+}
+
 fn with_finish_script(scratch: &Scratch) {
     scratch.write("program/guest/finish.ps1", "is it finished");
 }
@@ -51,6 +154,31 @@ fn a_disk_that_stops_growing_ends_the_wait_and_keeps_the_screen() {
     let error = wait_for_setup(&mut task).unwrap_err();
     assert!(error.0.contains("Show Screen"), "{error}");
     assert_eq!(monitor.asked()[0].name, "screendump");
+}
+
+#[test]
+fn a_stalled_native_setup_names_only_the_picture_saved_this_time() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    with_finish_script(&scratch);
+    with_vm_running(&context);
+    let vm = Machine { vmm_backend: VmmBackend::Native, ..machine(&context) };
+    let host = RecordingHost::default();
+    let file = context.run_folder(None).join(STUCK_SCREEN);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "an older screen").unwrap();
+    for saved in [true, false] {
+        let reply = if saved { json!({"return": {}}) } else { json!({"error": {}}) };
+        let monitor = Arc::new(RecordingMonitor::answering(Some(reply)));
+        context.monitor = monitor.clone();
+        let mut task = Task::new(&context, &host, "install", vm.clone());
+        let why = wait_for_setup(&mut task).unwrap_err().0;
+        let asked = monitor.asked();
+        let screen = asked.iter().find(|ask| ask.name == "screendump").unwrap();
+        assert_eq!(screen.arguments["filename"], file.to_str().unwrap());
+        assert_eq!(why.contains(file.to_str().unwrap()), saved, "{why}");
+        assert!(!why.contains("Show Screen"));
+    }
 }
 
 /// Grows the disk a little each time it's asked, as a slow install does.
@@ -92,6 +220,20 @@ fn a_vm_that_goes_away_during_the_install_says_so() {
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "install", machine(&context));
     assert!(wait_for_setup(&mut task).unwrap_err().0.contains("stopped during the install"));
+}
+
+#[test]
+fn a_native_shutdown_during_setup_is_seen_even_while_the_process_is_saving() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    with_finish_script(&scratch);
+    with_vm_running(&context);
+    context.monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {"status": "shutdown"}}))));
+    let vm = Machine { vmm_backend: VmmBackend::Native, ..machine(&context) };
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm);
+    assert!(wait_for_setup(&mut task).unwrap_err().0.contains("stopped during the install"));
+    assert_eq!(task.now(), Duration::ZERO);
 }
 
 #[test]
@@ -259,6 +401,26 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
     let rights = on_disc(&path, "/guest-rights.ps1");
     assert!(rights == b"keep the folder", "with nothing filled in, as setup runs it for any account");
     assert!(!vm.folder(&context).join("answer-disc.new").exists(), "the files for the disc are gone");
+}
+
+#[test]
+fn the_answer_disc_has_the_serial_driver_when_the_program_folder_has_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_install_files(&scratch, &context);
+    let vm = machine(&context);
+    let made = || {
+        make_answer_disc(&context, &vm).unwrap();
+        answer_disc_path(&context, &vm)
+    };
+    let on_the_disc = |name: &str| on_disc(&made(), &format!("/windows-serial-driver/{name}"));
+    assert!(on_the_disc("vioser.inf").is_empty(), "a build from source may have none");
+    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
+        scratch.write(&format!("program/windows-virtio-drivers/{name}"), name);
+    }
+    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
+        assert_eq!(on_the_disc(name), name.as_bytes(), "{name}");
+    }
 }
 
 #[test]
@@ -454,7 +616,7 @@ impl crate::agent::GuestAgent for InstalledGuest {
     }
 }
 
-fn install_setup(scratch: &Scratch) -> (Context, Machine) {
+fn install_fixture(scratch: &Scratch) -> (Context, crate::library::NewMachine) {
     let mut context = plain_task_context(scratch);
     context.install_room = Some(0);
     context.agent = Arc::new(InstalledGuest);
@@ -478,6 +640,11 @@ fn install_setup(scratch: &Scratch) -> (Context, Machine) {
         gpu_maker: None,
         access: crate::remote_access::Access::NEW,
     };
+    (context, new)
+}
+
+fn install_setup(scratch: &Scratch) -> (Context, Machine) {
+    let (context, new) = install_fixture(scratch);
     let vm = crate::library::create(&context, &new).unwrap();
     (context, vm)
 }
@@ -589,6 +756,7 @@ fn an_install_forgets_what_the_old_windows_had_taken_in() {
     write_state(&context, &vm, &old).unwrap();
     let display = vm.folder(&context).join("display.json");
     fs::write(&display, r#"{"driver":"installed"}"#).unwrap();
+    crate::agent_link::write_mark(&context, &vm).unwrap();
     let failed_start = crate::auto_snapshot::record::Record {
         tag: "guesthouse-0a1b2c3d".into(),
         name: "Automatic: before the vendor ID".into(),
@@ -604,6 +772,10 @@ fn an_install_forgets_what_the_old_windows_had_taken_in() {
     assert_eq!(record, Default::default(), "no way back to a snapshot that went with the old disk");
     assert!(read_state(&context, &vm).restart_due, "the new Windows was given the package again");
     assert!(!display.exists(), "and its display driver is looked at afresh");
+    assert!(
+        !crate::agent_link::mark_file(&context, &vm).exists(),
+        "and the sealed agent note from the previous Windows is gone"
+    );
 }
 
 #[test]
@@ -723,3 +895,7 @@ fn a_recipes_steps_wait_when_the_machine_ends_off_and_say_so() {
 
 #[path = "install_pins.rs"]
 mod pins;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "native_setup_tests.rs"]
+mod native;

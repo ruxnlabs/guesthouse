@@ -4,8 +4,8 @@ use super::{Handled, Session, answer_status, services};
 use crate::deferred::{Deferred, DeferredAction, FreedAllocation};
 use crate::fault_rate::{FAULT_WINDOW, MOST_FAULTS};
 use crate::pending::{
-    GATE_TIMEOUT, GateStep, MOST_FAILED_QUEUES, MOST_WAITING, Pending, QUEUE_TIMEOUT, QueueAction,
-    RING_ROOM_TIMEOUT, SharedWait, Signal, Target, Waiting,
+    GATE_TIMEOUT, GateStep, MOST_FAILED_QUEUES, MOST_WAITING, MOST_WAITING_BYTES, Pending, QUEUE_TIMEOUT,
+    QueueAction, RING_ROOM_TIMEOUT, SharedWait, Signal, Target, Waiting,
 };
 use crate::session::{Answer, HeldReply, ReplyTicket};
 use crate::tables::{Queue, Rung};
@@ -13,10 +13,13 @@ use crate::timing::{HeldFor, Stage};
 use guesthouse_backend::{Backend, Doorbell, GuestMemory, SpaceId, UnmapRequest, WorkStart};
 use guesthouse_messages::Status;
 use guesthouse_messages::notice::Notice;
-use guesthouse_messages::queue::PresentToken;
-use guesthouse_messages::sync::{SignalSharedFence, SignalSyncObject, WaitOnCpu, WaitOnGpu};
+use guesthouse_messages::sync::{WaitOnCpu, WaitOnGpu};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+/// How many of a wait's objects the log names. A few say which wait it was, and a guest can give
+/// thousands.
+const SIGNALS_SAID: usize = 8;
 
 /// What became of a submission.
 pub(crate) enum GpuTook {
@@ -34,6 +37,7 @@ impl GpuTook {
     pub(crate) fn status(&self) -> Status {
         match self {
             Self::Dropped => Status::UNSUCCESSFUL,
+            Self::NoRoom => Status::NO_MEMORY,
             _ => Status::SUCCESS,
         }
     }
@@ -195,7 +199,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Non-failed queues behind these handles, in order with duplicates dropped.
-    fn queues_of(&self, handles: impl Iterator<Item = u32>) -> Vec<u32> {
+    pub(super) fn queues_of(&self, handles: impl Iterator<Item = u32>) -> Vec<u32> {
         let mut queues = Vec::new();
         for handle in handles {
             let one = [handle];
@@ -227,7 +231,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         })
     }
 
-    fn has_pending_after(&self, queues: &[u32]) -> bool {
+    pub(super) fn has_pending_after(&self, queues: &[u32]) -> bool {
         !queues.is_empty()
             && self.pending.iter().any(|item| match item {
                 Pending::AfterQueues { queues: pending, .. } => {
@@ -245,7 +249,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
     }
 
-    pub(crate) fn after_queues(&mut self, handles: impl Iterator<Item = u32> + Clone, action: QueueAction) {
+    /// Does something once the queues behind these handles have done what they have been given so far,
+    /// or now if they have. With too much waiting already the action comes back undone.
+    pub(crate) fn after_queues(
+        &mut self,
+        handles: impl Iterator<Item = u32> + Clone,
+        action: QueueAction,
+    ) -> Result<(), QueueAction> {
         let queues = self.queues_of(handles);
         let mut targets = Vec::new();
         let mut gated = Vec::new();
@@ -262,8 +272,16 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         if gated.is_empty() && self.targets_reached(&targets) && !self.has_pending_after(&queues) {
             self.run_queue_action(action);
-            return;
+            return Ok(());
         }
+        let bytes = size_of_val(&queues[..])
+            + size_of_val(&targets[..])
+            + gated.len() * size_of::<GateStep>()
+            + action.held_bytes();
+        if !self.waiting_room.has_room(1, bytes) {
+            return Err(action);
+        }
+        let place = self.waiting_room.take(bytes);
         let barrier = if gated.is_empty() {
             None
         } else {
@@ -276,26 +294,33 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(id)
         };
         let deadline = self.clock_now() + self.queue_timeout();
-        self.pending.push(Pending::AfterQueues { queues, targets, barrier, deadline, action });
+        self.pending.push(Pending::AfterQueues { queues, targets, barrier, deadline, action, place });
+        Ok(())
     }
 
-    /// Does something once these fences reach their values, or now if they have.
-    pub(crate) fn after_targets(&mut self, targets: Vec<Target>, action: QueueAction) {
+    /// Does something once these fences reach their values, or now if they have. With too much
+    /// waiting already the action comes back undone.
+    pub(crate) fn after_targets(
+        &mut self,
+        targets: Vec<Target>,
+        action: QueueAction,
+    ) -> Result<(), QueueAction> {
         if self.targets_reached(&targets) {
             self.run_queue_action(action);
-        } else {
-            let deadline = self.clock_now() + self.queue_timeout();
-            self.pending.push(Pending::AfterQueues {
-                queues: Vec::new(),
-                targets,
-                barrier: None,
-                deadline,
-                action,
-            });
+            return Ok(());
         }
+        let bytes = size_of_val(&targets[..]) + action.held_bytes();
+        if !self.waiting_room.has_room(1, bytes) {
+            return Err(action);
+        }
+        let place = self.waiting_room.take(bytes);
+        let deadline = self.clock_now() + self.queue_timeout();
+        let (queues, barrier) = (Vec::new(), None);
+        self.pending.push(Pending::AfterQueues { queues, targets, barrier, deadline, action, place });
+        Ok(())
     }
 
-    fn run_queue_action(&mut self, action: QueueAction) {
+    pub(super) fn run_queue_action(&mut self, action: QueueAction) {
         match action {
             QueueAction::WakeEvent { event, release } => {
                 self.notices.push(Notice::WakeEvent { event, release });
@@ -305,7 +330,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             }
             QueueAction::PresentDone(token) => self.notices.push(Notice::PresentDone { token }),
             QueueAction::Retry { message, ticket, started } => {
-                self.pending.push(Pending::Retry { message, ticket, started });
+                let place = self.waiting_room.take(message.len());
+                self.pending.push(Pending::Retry { message, ticket, started, place });
             }
         }
     }
@@ -320,66 +346,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         queues.iter().filter(live).copied().collect()
     }
 
-    pub(super) fn signal_sync_object(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
-        let request = SignalSyncObject::parse(message)?;
-        let contexts = request.contexts.iter();
-        if let Some(event) = request.cpu_event {
-            // The guest passes its reference to the host here, so the event must be released.
-            self.after_queues(contexts, QueueAction::WakeEvent { event, release: 1 });
-        } else if self.queues_idle(contexts.clone())
-            && !self.has_pending_after(&self.queues_of(contexts.clone()))
-        {
-            match request.values {
-                Some(values) => request
-                    .objects
-                    .iter()
-                    .zip(values.iter())
-                    .for_each(|(handle, value)| self.write_fence(handle, value)),
-                None => request.objects.iter().for_each(|handle| self.write_fence(handle, 0)),
-            }
-        } else {
-            let values = request.values.map(|values| values.iter().collect::<Vec<_>>());
-            let value_of = |index: usize| values.as_ref().map_or(0, |values| values[index]);
-            let signals = request.objects.iter().enumerate();
-            let signals = signals.map(|(index, handle)| (handle, value_of(index))).collect();
-            self.after_queues(contexts, QueueAction::WriteFences(signals));
-        }
-        answer_status(Status::SUCCESS, out);
-        Ok(())
-    }
-
-    pub(super) fn signal_shared_fence(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
-        let request = SignalSharedFence::parse(message)?;
-        log::debug!(
-            "signal shared fence {:#x} = {:#x} on context {:#x}",
-            request.handle,
-            request.value,
-            request.context
-        );
-        let action = QueueAction::WriteFences(vec![(request.handle, request.value)]);
-        self.after_queues(std::iter::once(request.context), action);
-        answer_status(Status::SUCCESS, out);
-        Ok(())
-    }
-
-    /// The guest's compositor learns of a new frame when the token comes back, so it must not come
-    /// back before the GPU gets here.
-    pub(super) fn present_token(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
-        let request = PresentToken::parse(message)?;
-        log::debug!("present token {:x?} on context {:#x}", request.token, request.context);
-        self.after_queues(std::iter::once(request.context), QueueAction::PresentDone(request.token));
-        answer_status(Status::SUCCESS, out);
-        Ok(())
-    }
-
-    /// How many address updates and CPU waits are waiting, and the bytes the updates hold.
+    /// How many address updates and CPU waits are waiting, and the bytes they hold.
     pub(super) fn fence_waits(&self) -> usize {
         self.pending.iter().filter(|item| item.is_fence_wait()).count()
     }
 
-    pub(super) fn waiting_update_bytes(&self) -> usize {
+    pub(super) fn fence_wait_bytes(&self) -> usize {
         let bytes = self.pending.iter().map(|item| match item {
             Pending::Update { operations, .. } => operations.len(),
+            Pending::CpuWait { signals, .. } => size_of_val(&signals[..]),
             _ => 0,
         });
         bytes.sum()
@@ -397,8 +372,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if self.signals_finished(&signals, request.wake_on_any) {
             self.take_tokens(&signals, request.wake_on_any);
             self.notices.push(Notice::WakeEvent { event: request.event, release });
-        } else if self.fence_waits() >= MOST_WAITING {
-            log::warn!("refused a CPU wait, as {MOST_WAITING} updates and waits are waiting already");
+        } else if self.fence_waits() >= MOST_WAITING
+            || self.fence_wait_bytes() + size_of_val(&signals[..]) > MOST_WAITING_BYTES
+        {
+            log::warn!("refused a CPU wait, as too many updates and waits are waiting already");
             if self.ticket.is_none() {
                 // QEMU has answered this wait with success already, so the guest's thread will sleep
                 // on the event. Nothing else can tell it, so it is woken now.
@@ -423,18 +400,34 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if self.context_nodes.contains_key(&handle) {
             self.queue_of_context(handle, message)?;
         }
-        let queues = self.context_queues.get(&handle).cloned().unwrap_or_else(|| vec![handle]);
+        let queues = match self.context_queues.get(&handle) {
+            Some(queues) => queues.clone(),
+            None if self.queues.contains_key(&handle) => vec![handle],
+            None => {
+                log::warn!("refused a wait on gpu for {handle:#x}, which is no queue or context here");
+                answer_status(Status::INVALID_PARAMETER, out);
+                return Ok(());
+            }
+        };
         log::debug!(
             "wait on gpu for {handle:#x}: {} queues {queues:x?}, gated now {:?}, signals {signals:x?}",
             queues.len(),
             queues.iter().map(|queue| self.gates.contains_key(queue)).collect::<Vec<_>>()
         );
-        for &(object, value) in &signals {
-            if !self.fence_known(object) {
-                log::warn!(
-                    "wait on gpu names {object:#x} for {value}, which is no sync object or queue here, so it counts as reached"
-                );
-            }
+        let mut unknown = signals.iter().filter(|&&(object, _)| !self.fence_known(object));
+        if let Some((object, value)) = unknown.next() {
+            log::warn!(
+                "wait on gpu names {object:#x} for {value} and {} more, which are no sync object or queue here, so they count as reached",
+                unknown.count()
+            );
+        }
+        // Each queue the wait holds keeps the whole of it.
+        let reached = self.signals_finished(&signals, false);
+        let holds = queues.iter().filter(|queue| !reached || self.gates.contains_key(queue)).count();
+        let bytes = size_of_val(&signals[..]);
+        if !self.waiting_room.has_room(holds, bytes.saturating_mul(holds)) {
+            answer_status(self.refuse_wait(std::iter::once(handle)), out);
+            return Ok(());
         }
         let deadline = self.clock_now() + GATE_TIMEOUT;
         let id = self.next_wait;
@@ -444,7 +437,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let mut went = false;
         let mut held = 0;
         for queue in queues {
-            if !self.gates.contains_key(&queue) && (went || self.signals_finished(&signals, false)) {
+            if !self.gates.contains_key(&queue) && reached {
                 if !went {
                     self.take_tokens(&signals, false);
                     went = true;
@@ -452,7 +445,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 continue;
             }
             held += 1;
-            let step = GateStep::Wait { signals: signals.clone(), deadline, id };
+            let place = self.waiting_room.take(bytes);
+            let step = GateStep::Wait { signals: signals.clone(), deadline, id, place };
             if let Some(gate) = self.gates.get_mut(&queue) {
                 gate.push_back(step);
             } else {
@@ -474,17 +468,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     fn run_gate(&mut self, queue: u32, now: Instant) -> bool {
         while let Some(step) = self.gates.get_mut(&queue).and_then(VecDeque::pop_front) {
             match step {
-                GateStep::Wait { signals, deadline, id } => {
+                GateStep::Wait { signals, deadline, id, place } => {
                     let went = self.shared_waits.get(&id).is_some_and(|shared| shared.went);
                     let can_go = went || self.wait_can_go(&signals, id);
                     if !can_go && (self.is_paused() || now < deadline) {
-                        let held = GateStep::Wait { signals, deadline, id };
+                        let held = GateStep::Wait { signals, deadline, id, place };
                         self.gates.get_mut(&queue).expect("just read").push_front(held);
                         return false;
                     }
                     if !can_go {
                         log::warn!(
-                            "a wait on queue {queue:#x} gave up at its deadline, and its work goes on: {signals:x?}"
+                            "a wait on queue {queue:#x} for {} objects gave up at its deadline, and its work goes on: {:x?}",
+                            signals.len(),
+                            &signals[..signals.len().min(SIGNALS_SAID)]
                         );
                     }
                     self.leave_wait(id, &signals, can_go);
@@ -600,9 +596,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     record.failed = true;
                 }
                 // Nothing will run, so stand in for the GPU where the guest would notice.
-                if let Err(error) = self.memory.write_u64(fence, value) {
-                    log::warn!("standing in for a failed doorbell: {error}");
-                }
+                self.stand_in(queue, value);
             }
         }
         true
@@ -619,13 +613,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// How long the GPU gets before the host stops waiting for a queue.
-    fn queue_timeout(&self) -> Duration {
+    pub(super) fn queue_timeout(&self) -> Duration {
         self.backend.work_patience().unwrap_or(QUEUE_TIMEOUT)
     }
 
     /// Gives up on a queue the GPU has stopped answering, and frees the guest to carry on.
     fn queue_timed_out(&mut self, handle: u32, fence: u64, value: u64, now: Instant) {
         log::error!("queue {handle:#x} did not reach fence value {value:#x} in time");
+        self.lens_events.record(|| crate::SessionEvent::QueueTimeout { queue: handle, fence_value: value });
         if let Some(queue) = self.queues.get_mut(&handle)
             && !queue.failed
         {
@@ -633,7 +628,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             let space = queue.space;
             self.count_failed_queue(space, now);
         }
-        self.store_fence(fence, value);
+        self.raise_fence(fence, value);
     }
 
     /// Counts what the host driver saw fault or hang. A fault of the daemon's own space is one of its
@@ -642,7 +637,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         while let Some(space) = self.backend.take_fault() {
             if Some(space) == self.own_space {
                 log::warn!("a copy for the guest faulted on the card");
-                self.note_fault(now);
+                self.note_fault(None, now);
             } else {
                 log::warn!("work of process {space:?} faulted on the card");
                 self.count_failed_queue(space, now);
@@ -651,8 +646,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Counts one fault toward the guest's limit.
-    fn note_fault(&mut self, now: Instant) {
-        if self.faults.note(now) {
+    fn note_fault(&mut self, space: Option<u64>, now: Instant) {
+        let just_stopped = self.faults.note(now);
+        let stopped = self.faults.stopped();
+        self.lens_events.record(|| crate::SessionEvent::GpuFault { space, stopped });
+        if just_stopped {
             log::error!(
                 "{MOST_FAULTS} processes faulted within {} seconds, so this guest's GPU work has stopped \
                  until it restarts, and what programs in it submit from now on will fail",
@@ -668,7 +666,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         *failed += 1;
         let failed = *failed;
         if failed == 1 {
-            self.note_fault(now);
+            self.note_fault(Some(space.0), now);
         }
         if failed >= MOST_FAILED_QUEUES {
             log::error!("{failed} queues of process {space:?} have failed, so it comes off the GPU");
@@ -807,17 +805,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Finishes an item if it can. Otherwise hands it back.
     fn try_finish(&mut self, item: Pending, now: Instant) -> Option<Pending> {
         match item {
-            Pending::AfterQueues { queues, targets, barrier, deadline, action } => {
+            Pending::AfterQueues { queues, targets, barrier, deadline, action, place } => {
                 let barrier_done = barrier.is_none_or(|id| !self.pending_barriers.contains_key(&id));
                 let late = !self.is_paused() && now > deadline;
                 if (barrier_done && self.targets_reached(&targets)) || late {
                     if let Some(id) = barrier {
                         self.pending_barriers.remove(&id);
                     }
+                    // What it does next may take a place of its own.
+                    drop(place);
                     self.run_queue_action(action);
                     None
                 } else {
-                    Some(Pending::AfterQueues { queues, targets, barrier, deadline, action })
+                    Some(Pending::AfterQueues { queues, targets, barrier, deadline, action, place })
                 }
             }
             Pending::CpuWait { signals, wake_on_any, event, release, since } => {
@@ -838,7 +838,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     Some(Pending::Update { fence, value, space, operations, since })
                 }
             }
-            Pending::Retry { message, ticket, started } => {
+            Pending::Retry { message, ticket, started, place } => {
+                // It may have to wait again, and then takes a place of its own.
+                drop(place);
                 let mut out = Vec::new();
                 let answer = self.handle_message(&message, ticket, &mut out);
                 if let (Answer::Now, Some(ticket)) = (answer, ticket) {
@@ -865,6 +867,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     Some(Pending::RingRoom { queue, fence, work, ticket, started })
                 }
             }
+            Pending::StandIn { queue, after, value, deadline } => {
+                let late = !self.is_paused() && now > deadline;
+                let done = self.finish_stand_in(queue, after, value, late);
+                (!done).then_some(Pending::StandIn { queue, after, value, deadline })
+            }
             Pending::Watch { queue, fence, value, rung } => {
                 // A queue that has gone may have passed its fence page on to someone else.
                 if !self.queues.contains_key(&queue) {
@@ -882,12 +889,23 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
     }
 
-    /// Sets a submission aside for another try, as the backend had no room for it.
-    pub(super) fn retry_later(&mut self, message: &[u8]) {
-        let ticket = self.ticket;
-        let started = self.clock_now();
-        self.pending.push(Pending::Retry { message: message.to_vec(), ticket, started });
+    /// Sets a submission aside for another try, as the backend had no room for it. False with too much
+    /// waiting already: the queue has lost its device then, as work of it is missing.
+    pub(super) fn retry_later(&mut self, queue: u32, message: &[u8]) -> bool {
+        if !self.waiting_room.has_room(1, message.len()) {
+            log::warn!(
+                "refused a submission to queue {queue:#x}, as too much is waiting for the gpu already"
+            );
+            if let Some(record) = self.queues.get_mut(&queue) {
+                record.failed = true;
+            }
+            return false;
+        }
+        let place = self.waiting_room.take(message.len());
+        let (ticket, started) = (self.ticket, self.clock_now());
+        self.pending.push(Pending::Retry { message: message.to_vec(), ticket, started, place });
         self.hold_reply();
+        true
     }
 
     /// Hands a submission to the backend.

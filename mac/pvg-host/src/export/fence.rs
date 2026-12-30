@@ -41,6 +41,13 @@ struct PendingFence {
     armed_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TimedOutFence {
+    pub(super) seq: u64,
+    pub(super) slot: Option<u32>,
+    pub(super) timeout_ms: u64,
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct PollOutcome {
     pub(super) answered_ok: u64,
@@ -120,7 +127,12 @@ impl DirectFenceQueue {
     }
 
     /// Releases every ready fence from the front in strict FIFO order.
-    pub(super) fn poll(&mut self, now: Instant, slot_in_use: impl Fn(u32, i32) -> bool) -> PollOutcome {
+    pub(super) fn poll(
+        &mut self,
+        now: Instant,
+        slot_in_use: impl Fn(u32, i32) -> bool,
+        mut on_timeout: impl FnMut(TimedOutFence),
+    ) -> PollOutcome {
         let mut out = PollOutcome::default();
         let _ = self.is_stalled(&slot_in_use);
 
@@ -142,6 +154,11 @@ impl DirectFenceQueue {
                 let fence = self.pending.pop_front().expect("checked front");
                 self.stalled = fence.guarded;
                 out.fence_timeouts += 1;
+                on_timeout(TimedOutFence {
+                    seq: fence.seq,
+                    slot: fence.guarded.and_then(|(_, s)| u32::try_from(s).ok()),
+                    timeout_ms: READER_FENCE_TIMEOUT.as_millis() as u64,
+                });
                 if fence.completed {
                     out.answered_ok += 1;
                 }
@@ -191,7 +208,7 @@ mod tests {
             true,
             t0,
         );
-        let r1 = q.poll(t0, |_, _| true);
+        let r1 = q.poll(t0, |_, _| true, |_| {});
         assert_eq!(r1.answered_ok, 1);
         assert_eq!(*log.lock().unwrap(), vec![(1, true)]);
 
@@ -203,14 +220,14 @@ mod tests {
             true,
             t1,
         );
-        let r2 = q.poll(t1, |g, s| (g, s) == (1, 0));
+        let r2 = q.poll(t1, |g, s| (g, s) == (1, 0), |_| {});
         assert_eq!(r2.answered_ok, 0);
         assert_eq!(r2.next_deadline, Some(t1 + READER_FENCE_TIMEOUT));
         assert_eq!(*log.lock().unwrap(), vec![(1, true)]);
 
         // Reader sends RELEASE for slot 0 -> flip 2 ack fires immediately!
         let t2 = t1 + Duration::from_millis(3);
-        let r3 = q.poll(t2, |_, _| false);
+        let r3 = q.poll(t2, |_, _| false, |_| {});
         assert_eq!(r3.answered_ok, 1);
         assert_eq!(r3.fence_timeouts, 0);
         assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true)]);
@@ -228,7 +245,7 @@ mod tests {
             true,
             t0,
         );
-        q.poll(t0, |_, _| false);
+        q.poll(t0, |_, _| false, |_| {});
 
         // Frame 2: GPU not done yet AND reader holds slot 0.
         q.on_committed(
@@ -241,12 +258,12 @@ mod tests {
         q.on_committed(None, Some((3, Arc::clone(&told))), true, t0);
 
         // Reader releases slot 0, but Frame 2 GPU still running -> neither fires yet.
-        assert_eq!(q.poll(t0, |_, _| false).answered_ok, 0);
+        assert_eq!(q.poll(t0, |_, _| false, |_| {}).answered_ok, 0);
         assert_eq!(*log.lock().unwrap(), vec![(1, true)]);
 
         // Frame 2 GPU completes -> both Frame 2 and Frame 3 drain in exact FIFO order.
         q.on_gpu_done(2, true);
-        let out = q.poll(t0, |_, _| false);
+        let out = q.poll(t0, |_, _| false, |_| {});
         assert_eq!(out.answered_ok, 2);
         assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true), (3, true)]);
     }
@@ -263,7 +280,7 @@ mod tests {
             true,
             t0,
         );
-        q.poll(t0, |_, _| false);
+        q.poll(t0, |_, _| false, |_| {});
 
         q.on_committed(
             Some(ActiveDirect { generation: 1, slot: 1, mapping: 2 }),
@@ -272,13 +289,27 @@ mod tests {
             t0,
         );
         // Still held before timeout: stays gated, not stalled.
-        assert_eq!(q.poll(t0 + Duration::from_millis(100), |g, s| (g, s) == (1, 0)).answered_ok, 0);
+        let mut timed_out = Vec::new();
+        assert_eq!(
+            q.poll(t0 + Duration::from_millis(100), |g, s| (g, s) == (1, 0), |f| timed_out.push(f))
+                .answered_ok,
+            0
+        );
+        assert!(timed_out.is_empty());
         assert!(!q.is_stalled(|g, s| (g, s) == (1, 0)));
 
         // At timeout: releases guest flip, counts timeout, engages backoff while slot 0 pinned.
-        let out = q.poll(t0 + READER_FENCE_TIMEOUT, |g, s| (g, s) == (1, 0));
+        let out = q.poll(t0 + READER_FENCE_TIMEOUT, |g, s| (g, s) == (1, 0), |f| timed_out.push(f));
         assert_eq!(out.answered_ok, 1);
         assert_eq!(out.fence_timeouts, 1);
+        assert_eq!(
+            timed_out,
+            vec![TimedOutFence {
+                seq: 2,
+                slot: Some(0),
+                timeout_ms: READER_FENCE_TIMEOUT.as_millis() as u64
+            }]
+        );
         assert!(q.is_stalled(|g, s| (g, s) == (1, 0)));
         assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true)]);
 

@@ -90,6 +90,210 @@ pub(crate) fn validate_gso_segment_count(frame: &[u8], meta: TxFrameMeta) -> Res
     Ok(segments)
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_v4_segment(
+    dst: &mut [u8],
+    frame: &[u8],
+    ihl: usize,
+    tcp_off: usize,
+    tcp_hdr_len: usize,
+    hdr_len: usize,
+    payload: &[u8],
+    offset: usize,
+    chunk: usize,
+    is_last: bool,
+    base_ip_id: u16,
+    base_seq: u32,
+    orig_flags: u8,
+    seg_idx: u16,
+) {
+    let ip_total = (ihl + tcp_hdr_len + chunk) as u16;
+    dst[..hdr_len].copy_from_slice(&frame[..hdr_len]);
+    dst[hdr_len..hdr_len + chunk].copy_from_slice(&payload[offset..offset + chunk]);
+    dst[16..18].copy_from_slice(&ip_total.to_be_bytes());
+    dst[18..20].copy_from_slice(&base_ip_id.wrapping_add(seg_idx).to_be_bytes());
+    let seq = base_seq.wrapping_add(offset as u32);
+    dst[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
+
+    let mut seg_flags = orig_flags;
+    if !is_last {
+        // Clear FIN (0x01) and PSH (0x08) on intermediate segments.
+        seg_flags &= !(0x01 | 0x08);
+    }
+    if seg_idx > 0 {
+        // Clear CWR (0x80) on subsequent segments.
+        seg_flags &= !0x80;
+    }
+    dst[tcp_off + 13] = seg_flags;
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_v6_segment(
+    dst: &mut [u8],
+    frame: &[u8],
+    tcp_off: usize,
+    tcp_hdr_len: usize,
+    hdr_len: usize,
+    payload: &[u8],
+    offset: usize,
+    chunk: usize,
+    is_last: bool,
+    base_seq: u32,
+    orig_flags: u8,
+    seg_idx: u16,
+) {
+    let ip6_plen = (tcp_hdr_len + chunk) as u16;
+    dst[..hdr_len].copy_from_slice(&frame[..hdr_len]);
+    dst[hdr_len..hdr_len + chunk].copy_from_slice(&payload[offset..offset + chunk]);
+    dst[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
+    let seq = base_seq.wrapping_add(offset as u32);
+    dst[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
+
+    let mut seg_flags = orig_flags;
+    if !is_last {
+        seg_flags &= !(0x01 | 0x08);
+    }
+    if seg_idx > 0 {
+        seg_flags &= !0x80;
+    }
+    dst[tcp_off + 13] = seg_flags;
+}
+
+/// Like [`segment_gso_frame`], but builds each segment directly into a caller-supplied owned
+/// buffer (`alloc(ctx, seg_len)`) and passes `(ctx, buf, seg_len)` to `emit` so NAT ingress
+/// avoids an extra per-segment copy.
+pub(crate) fn segment_gso_frame_owned<C, A, E>(
+    frame: &[u8],
+    meta: TxFrameMeta,
+    ctx: &mut C,
+    mut alloc: A,
+    mut emit: E,
+) -> Result<usize, GsoError>
+where
+    A: FnMut(&mut C, usize) -> Vec<u8>,
+    E: FnMut(&mut C, Vec<u8>, usize),
+{
+    let is_v4 = (meta.flags & GH_NET_DESC_F_GSO_TCPV4) != 0;
+    let is_v6 = (meta.flags & GH_NET_DESC_F_GSO_TCPV6) != 0;
+
+    if !is_v4 && !is_v6 {
+        let len = frame.len();
+        let mut buf = alloc(ctx, len);
+        buf[..len].copy_from_slice(frame);
+        emit(ctx, buf, len);
+        return Ok(1);
+    }
+
+    let expected_segments = validate_gso_segment_count(frame, meta)?;
+    let mss = usize::from(meta.gso_size);
+
+    if is_v4 {
+        let ihl = usize::from(frame[14] & 0x0f) * 4;
+        let tcp_off = 14 + ihl;
+        let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
+        let hdr_len = tcp_off + tcp_hdr_len;
+        let payload = &frame[hdr_len..];
+
+        if payload.len() <= mss {
+            let len = frame.len();
+            let mut buf = alloc(ctx, len);
+            buf[..len].copy_from_slice(frame);
+            if let Ok(ip_total) = u16::try_from(len - 14) {
+                buf[16..18].copy_from_slice(&ip_total.to_be_bytes());
+            }
+            emit(ctx, buf, len);
+            return Ok(1);
+        }
+
+        let base_ip_id = u16::from_be_bytes([frame[18], frame[19]]);
+        let base_seq = u32::from_be_bytes([
+            frame[tcp_off + 4],
+            frame[tcp_off + 5],
+            frame[tcp_off + 6],
+            frame[tcp_off + 7],
+        ]);
+        let orig_flags = frame[tcp_off + 13];
+
+        let mut offset = 0usize;
+        let mut seg_idx = 0u16;
+        while offset < payload.len() {
+            let chunk = (payload.len() - offset).min(mss);
+            let is_last = offset + chunk == payload.len();
+            let seg_len = hdr_len + chunk;
+            let mut buf = alloc(ctx, seg_len);
+            write_v4_segment(
+                &mut buf[..seg_len],
+                frame,
+                ihl,
+                tcp_off,
+                tcp_hdr_len,
+                hdr_len,
+                payload,
+                offset,
+                chunk,
+                is_last,
+                base_ip_id,
+                base_seq,
+                orig_flags,
+                seg_idx,
+            );
+            emit(ctx, buf, seg_len);
+            offset += chunk;
+            seg_idx = seg_idx.wrapping_add(1);
+        }
+        return Ok(expected_segments);
+    }
+
+    let tcp_off = 14 + 40;
+    let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
+    let hdr_len = tcp_off + tcp_hdr_len;
+    let payload = &frame[hdr_len..];
+
+    if payload.len() <= mss {
+        let len = frame.len();
+        let mut buf = alloc(ctx, len);
+        buf[..len].copy_from_slice(frame);
+        if let Ok(ip6_plen) = u16::try_from(len - 54) {
+            buf[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
+        }
+        emit(ctx, buf, len);
+        return Ok(1);
+    }
+
+    let base_seq =
+        u32::from_be_bytes([frame[tcp_off + 4], frame[tcp_off + 5], frame[tcp_off + 6], frame[tcp_off + 7]]);
+    let orig_flags = frame[tcp_off + 13];
+
+    let mut offset = 0usize;
+    let mut seg_idx = 0u16;
+    while offset < payload.len() {
+        let chunk = (payload.len() - offset).min(mss);
+        let is_last = offset + chunk == payload.len();
+        let seg_len = hdr_len + chunk;
+        let mut buf = alloc(ctx, seg_len);
+        write_v6_segment(
+            &mut buf[..seg_len],
+            frame,
+            tcp_off,
+            tcp_hdr_len,
+            hdr_len,
+            payload,
+            offset,
+            chunk,
+            is_last,
+            base_seq,
+            orig_flags,
+            seg_idx,
+        );
+        emit(ctx, buf, seg_len);
+        offset += chunk;
+        seg_idx = seg_idx.wrapping_add(1);
+    }
+    Ok(expected_segments)
+}
+
 /// Splits a Linux GSO/TSO TCPv4 or TCPv6 super-frame into MSS-sized Ethernet frames,
 /// invoking `emit(segment)` for each segment.
 ///
@@ -135,10 +339,13 @@ where
                     emit(frame);
                     return Ok(1);
                 }
-                seg_buf.clear();
-                seg_buf.extend_from_slice(frame);
-                seg_buf[16..18].copy_from_slice(&ip_total.to_be_bytes());
-                emit(seg_buf.as_slice());
+                if seg_buf.len() < frame.len() {
+                    seg_buf.resize(frame.len(), 0);
+                }
+                let out = &mut seg_buf[..frame.len()];
+                out.copy_from_slice(frame);
+                out[16..18].copy_from_slice(&ip_total.to_be_bytes());
+                emit(out);
             } else {
                 emit(frame);
             }
@@ -159,30 +366,27 @@ where
         while offset < payload.len() {
             let chunk = (payload.len() - offset).min(mss);
             let is_last = offset + chunk == payload.len();
-            let ip_total = (ihl + tcp_hdr_len + chunk) as u16;
-
-            seg_buf.clear();
-            seg_buf.reserve(hdr_len + chunk);
-            seg_buf.extend_from_slice(&frame[..hdr_len]);
-            seg_buf.extend_from_slice(&payload[offset..offset + chunk]);
-
-            seg_buf[16..18].copy_from_slice(&ip_total.to_be_bytes());
-            seg_buf[18..20].copy_from_slice(&base_ip_id.wrapping_add(seg_idx).to_be_bytes());
-            let seq = base_seq.wrapping_add(offset as u32);
-            seg_buf[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
-
-            let mut seg_flags = orig_flags;
-            if !is_last {
-                // Clear FIN (0x01) and PSH (0x08) on intermediate segments.
-                seg_flags &= !(0x01 | 0x08);
+            let seg_len = hdr_len + chunk;
+            if seg_buf.len() < seg_len {
+                seg_buf.resize(seg_len, 0);
             }
-            if seg_idx > 0 {
-                // Clear CWR (0x80) on subsequent segments.
-                seg_flags &= !0x80;
-            }
-            seg_buf[tcp_off + 13] = seg_flags;
-
-            emit(seg_buf.as_slice());
+            write_v4_segment(
+                &mut seg_buf[..seg_len],
+                frame,
+                ihl,
+                tcp_off,
+                tcp_hdr_len,
+                hdr_len,
+                payload,
+                offset,
+                chunk,
+                is_last,
+                base_ip_id,
+                base_seq,
+                orig_flags,
+                seg_idx,
+            );
+            emit(&seg_buf[..seg_len]);
             offset += chunk;
             seg_idx = seg_idx.wrapping_add(1);
         }
@@ -201,10 +405,13 @@ where
                 emit(frame);
                 return Ok(1);
             }
-            seg_buf.clear();
-            seg_buf.extend_from_slice(frame);
-            seg_buf[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
-            emit(seg_buf.as_slice());
+            if seg_buf.len() < frame.len() {
+                seg_buf.resize(frame.len(), 0);
+            }
+            let out = &mut seg_buf[..frame.len()];
+            out.copy_from_slice(frame);
+            out[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
+            emit(out);
         } else {
             emit(frame);
         }
@@ -220,27 +427,25 @@ where
     while offset < payload.len() {
         let chunk = (payload.len() - offset).min(mss);
         let is_last = offset + chunk == payload.len();
-        let ip6_plen = (tcp_hdr_len + chunk) as u16;
-
-        seg_buf.clear();
-        seg_buf.reserve(hdr_len + chunk);
-        seg_buf.extend_from_slice(&frame[..hdr_len]);
-        seg_buf.extend_from_slice(&payload[offset..offset + chunk]);
-
-        seg_buf[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
-        let seq = base_seq.wrapping_add(offset as u32);
-        seg_buf[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
-
-        let mut seg_flags = orig_flags;
-        if !is_last {
-            seg_flags &= !(0x01 | 0x08);
+        let seg_len = hdr_len + chunk;
+        if seg_buf.len() < seg_len {
+            seg_buf.resize(seg_len, 0);
         }
-        if seg_idx > 0 {
-            seg_flags &= !0x80;
-        }
-        seg_buf[tcp_off + 13] = seg_flags;
-
-        emit(seg_buf.as_slice());
+        write_v6_segment(
+            &mut seg_buf[..seg_len],
+            frame,
+            tcp_off,
+            tcp_hdr_len,
+            hdr_len,
+            payload,
+            offset,
+            chunk,
+            is_last,
+            base_seq,
+            orig_flags,
+            seg_idx,
+        );
+        emit(&seg_buf[..seg_len]);
         offset += chunk;
         seg_idx = seg_idx.wrapping_add(1);
     }

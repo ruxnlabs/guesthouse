@@ -17,6 +17,19 @@ const NVIDIA_RM_MAJOR: u32 = 195;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const GUARD_FLAGS: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
 
+/// A place for a window of many GiB. UVM's memory has to be at the address here that the guest's program has
+/// it at, and a program has that below its stack, where the kernel would put the window too: one in some
+/// hundred programs would find the window in its way. CUDA's own addresses start at 8 GiB, 64 for each of
+/// 16 programs. Between the two there is nothing of a guest's.
+fn out_of_the_guests_way() -> io::Result<usize> {
+    const FROM_GIB: usize = 16 << 10;
+    const GIBS: usize = 48 << 10;
+    let mut random = [0; 8];
+    crate::os::get_random_bytes(&mut random)?;
+    // Taken, or past the last address a program has on this PC, the kernel chooses.
+    Ok((FROM_GIB + usize::from_le_bytes(random) % GIBS) << 30)
+}
+
 fn try_reserve_guard(addr: *mut libc::c_void, size: usize) -> bool {
     // SAFETY: NOREPLACE claims only a vacant range, without overwriting any
     // mapping another thread acquired after a failed overlay.
@@ -157,10 +170,11 @@ impl Mapping {
         Arc::new(Self { ptr: ptr.cast(), size, unverified_ranges: Mutex::new(Vec::with_capacity(1)) })
     }
 
-    fn reserve(size: usize, prot: i32, flags: i32, raw: i32) -> io::Result<Arc<Self>> {
+    fn reserve(hint: usize, size: usize, prot: i32, flags: i32, raw: i32) -> io::Result<Arc<Self>> {
         // SAFETY: the sealed memfd covers size bytes or the mapping is anonymous.
         // Mapping owns the whole kernel-selected range, including later overlays.
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), size, prot, flags, raw, 0) };
+        // A hint is only taken where nothing is mapped.
+        let ptr = unsafe { libc::mmap(hint as *mut libc::c_void, size, prot, flags, raw, 0) };
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -260,7 +274,19 @@ impl HostmemBacking {
             Some(fd) => (RW, libc::MAP_SHARED | libc::MAP_NORESERVE, fd.as_raw_fd()),
             None => (libc::PROT_NONE, GUARD_FLAGS, -1),
         };
-        let mapping = Mapping::reserve(size, prot, flags, raw)?;
+        let reserve = || {
+            let place = if shared { 0 } else { out_of_the_guests_way()? };
+            Ok::<_, io::Error>((place, Mapping::reserve(place, size, prot, flags, raw)?))
+        };
+        let (mut place, mut mapping) = reserve()?;
+        for _ in 0..if shared { 0 } else { 7 } {
+            if mapping.ptr as usize == place {
+                break;
+            }
+            // Never two at once, which a limit on addresses may not allow.
+            drop(mapping);
+            (place, mapping) = reserve()?;
+        }
         Ok(Self {
             mapping,
             fd,
@@ -277,7 +303,7 @@ impl HostmemBacking {
     /// from any driver operation still running in a disconnected worker.
     pub(super) fn private_view(&self) -> io::Result<Arc<Mapping>> {
         let fd = self.fd().ok_or_else(invalid)?;
-        Mapping::reserve(self.size(), RW, libc::MAP_PRIVATE | libc::MAP_NORESERVE, fd.as_raw_fd())
+        Mapping::reserve(0, self.size(), RW, libc::MAP_PRIVATE | libc::MAP_NORESERVE, fd.as_raw_fd())
     }
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {

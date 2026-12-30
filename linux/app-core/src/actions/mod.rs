@@ -40,12 +40,15 @@ mod pause;
 mod plugin_firewall;
 mod recipe;
 mod remote_access;
+mod room;
 pub mod running_tools;
 mod scan_exclusions;
 mod sign_in;
+mod slot_cleanup;
 mod ubuntu;
 mod virtio_disk;
 mod virtio_net;
+mod virtio_serial;
 mod window_speed;
 
 use crate::auto_snapshot::{self, AutoStart};
@@ -56,12 +59,10 @@ use crate::disk_image::{NOT_LARGER, backing::check_before_use, disk_size_gib, le
 use crate::failure::{Failure, Result};
 use crate::gpu_identity::{PciIdentity, read_state};
 use crate::gpu_maker::GpuMaker;
-use crate::guest_memory::is_no_room;
-use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
-use crate::kept_logs;
+use crate::host::{GIB, cpu_list, fits_now, smaller_start};
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
-use crate::machine::{Kind, Machine, load};
+use crate::machine::{Kind, Machine};
 use crate::network_settings::other_machines;
 use crate::pin_cores::preferred_cpus;
 use crate::processes::qemu_pid;
@@ -69,6 +70,7 @@ use crate::screen_gpu::setup_card;
 use crate::settings::max_vram_gib_for;
 use crate::snapshots::{delete_snapshot, finish_cut_short, go_back, take_snapshot};
 use crate::start_checks::{card_mates, start_problems, video_cap};
+use crate::task_for::TaskFor;
 use crate::tasks::{TaskRecord, start_of, wait_for_launch, write_task};
 use crate::text::shell_quote;
 use crate::vm_args::{Boot, VmPlan};
@@ -93,6 +95,7 @@ use identity::set_up_identity;
 pub(crate) use identity::will_stage;
 use identity_restart::restart_after_switch;
 use identity_switch::{new_vm_needed, stop_for_new_identity};
+pub(crate) use install::clear_interrupted_setup;
 pub use install::{
     INSTALL_STEPS, answer_disc_path, answer_file, install, install_step, make_answer_disc, wait_for_setup,
 };
@@ -100,6 +103,8 @@ use intel_files::complete_intel_driver;
 pub(crate) use nvme_move::{pending as nvme_pending, state_files as nvme_state_files};
 use plugin_firewall::apply_plugin_firewall;
 use remote_access::apply_remote_access;
+pub use room::smaller_start_note;
+use room::{start_if_there_is_room, wait_for_memory};
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::fs::File;
@@ -111,10 +116,14 @@ pub(crate) use virtio_disk::{
     pending as virtio_disk_pending, scratch_disk as virtio_scratch_disk,
     state_files as virtio_disk_state_files, try_after_going_back as try_virtio_disk_after_going_back,
 };
-pub(crate) use virtio_net::state_files as virtio_net_state_files;
+#[cfg(test)]
+pub(crate) use virtio_net::install_test_driver_files as install_test_virtio_net_driver;
+pub(crate) use virtio_net::{
+    has_driver_files as has_virtio_net_driver, refused_reason as virtio_net_refused_reason,
+    retry as retry_virtio_net, state_files as virtio_net_state_files,
+};
 use window_speed::apply_window_speed;
 
-const MEMORY_WAIT: Duration = Duration::from_secs(20);
 const LOCK_FILE: &str = "guesthouse.lock";
 const STOP_WAIT_SECONDS: u64 = 100;
 
@@ -145,6 +154,10 @@ pub const CONTINUE_TASK: &str = "continue";
 /// whole: what the machine was started for stays noted (`app_windows::rest`).
 pub const KEEP_WORD: &str = "keep";
 
+/// Said with [`PAUSE_TASK`] as the PC goes to sleep, and with [`CONTINUE_TASK`] as it wakes, which then
+/// continues no machine the user paused.
+pub const SLEEP_WORD: &str = "sleep";
+
 /// What a task can still do to a machine paused on purpose: pause and continue it, and shut it down,
 /// which continues it first, restart it the same way, or cut its power.
 const WHILE_PAUSED: [&str; 6] = [PAUSE_TASK, CONTINUE_TASK, "stop", "restart", "force", "clean_up"];
@@ -162,6 +175,8 @@ pub struct Task<'a> {
     watch_after_start: bool,
     /// Windows is up with nobody signed in, so its desktop is set up once someone signs in.
     desktop_owed: bool,
+    /// What it was asked to do did not happen.
+    failed: bool,
     /// What a start's snapshot before it has to finish, and tell.
     pub(crate) auto: AutoStart,
     /// Set when guest tools could not be updated to match this host build.
@@ -184,6 +199,7 @@ impl<'a> Task<'a> {
             ram_this_run: None,
             watch_after_start: false,
             desktop_owed: false,
+            failed: false,
             auto: AutoStart::default(),
             tools_behind: false,
             tools_newer: None,
@@ -207,6 +223,7 @@ impl<'a> Task<'a> {
             started: start_of(self.context, pid),
             step: step.to_owned(),
             error: self.error.clone(),
+            failed: self.failed,
         }
     }
 
@@ -277,17 +294,15 @@ fn pin(context: &Context, machine: &Machine, plan: &mut VmPlan) {
     }
 }
 
-/// A VM's memory comes back a few seconds after it stops, once the daemon has really gone. If it's
-/// still short after that, the start says so.
-fn wait_for_memory(task: &Task) {
-    let end = task.now() + MEMORY_WAIT;
-    let ram = u64::from(task.machine_this_run().ram_gib) * GIB;
-    while fits_now(task.context, ram).is_some() && task.now() < end {
-        task.sleep(KEY_POLL);
-    }
+pub fn start(task: &mut Task) -> Result<()> {
+    slot_cleanup::prepare_start(task)?;
+    let tight = room::check_without_gpu(task)?;
+    start_checked(task)?;
+    task.error = [task.error.as_str(), &tight.unwrap_or_default()].join(" ").trim().to_owned();
+    Ok(())
 }
 
-pub fn start(task: &mut Task) -> Result<()> {
+fn start_checked(task: &mut Task) -> Result<()> {
     if task.machine.kind == Kind::Linux {
         return ubuntu::start(task);
     }
@@ -320,17 +335,11 @@ pub fn start(task: &mut Task) -> Result<()> {
         task.ram_this_run = Some(smaller_start(task.context, machine.ram_gib).ok_or(Failure(short))?);
     }
     if !machine.has_gpu() {
-        task.step("Starting the VM");
         let plan = plan_for(task.context, &machine, Boot::Plain { iso: machine.iso.clone() });
-        return task.host.start(&plan, &machine);
+        return start_plan(task, &plan);
     }
-    auto_snapshot::before_start(task);
-    boot(task).map_err(|failure| auto_snapshot::failed_with_no_way_back(task, failure))?;
-    auto_snapshot::start_succeeded(task);
+    auto_snapshot::around_start(task, boot)?;
     crate::started_on::note(task);
-    if !task.auto.note.is_empty() {
-        task.error = [task.auto.note.as_str(), &task.error].join(" ").trim().to_owned();
-    }
     if !machine.uses_startup_ram()
         && let Some(gib) = task.ram_this_run
     {
@@ -340,12 +349,12 @@ pub fn start(task: &mut Task) -> Result<()> {
     Ok(())
 }
 
-/// What a machine that started with less RAM than its own is told.
-pub fn smaller_start_note(gib: u32, own: u32) -> String {
-    format!(
-        "Only room for {gib} GiB of RAM, so Windows has {gib} GiB this time, not {own}. Close some programs \
-         before the next start to give it all {own}."
-    )
+/// Starts a machine that is no Windows on its plan, as its last step.
+fn start_plan(task: &mut Task, plan: &VmPlan) -> Result<()> {
+    auto_snapshot::around_start(task, |task| {
+        task.step("Starting the VM");
+        task.host.start(plan, &task.machine)
+    })
 }
 
 /// Starts a GPU machine. One that fails leaves nothing running, and says why.
@@ -379,12 +388,14 @@ fn tell_what_is_left(task: &mut Task) {
 }
 
 /// Brings what Guesthouse keeps in Windows to this app's version and this PC's driver: the rights on its
-/// folder first, as the rest goes into it, and the driver last, as that may restart Windows, which is
-/// only free to happen while nothing here uses the GPU.
+/// folder first, as the rest goes into it, then the tools and the driver of their port for the host's
+/// commands, and the GPU's driver last, as that may restart Windows, which is only free to happen while
+/// nothing here uses the GPU.
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
     // A machine starts with older tools too. The task has a note of it, for the start to tell.
     let _ = guest_tools::keep_guest_tools(task);
+    virtio_serial::keep_driver(task);
     nv_store::refresh_driver_store(task)
 }
 
@@ -435,10 +446,13 @@ fn start_gpu_vm_once(task: &mut Task) -> Result<PciIdentity> {
         plan.live_ram = crate::live_ram::Layout::new(machine.ram_gib, budget.ceiling_gib);
     }
     plan.driver_disc = nv_store::driver_disc_for_start(task);
-    let started = task.host.start(&plan, &machine);
-    if started.is_err() && task.pid().is_none() {
-        // The daemon and shared memory are still there.
-        task.host.release()?;
+    let mut started = task.host.start(&plan, &machine);
+    if let Err(why) = &started
+        && task.pid().is_none()
+    {
+        // The daemon and shared memory are still there. One that stays doesn't hide why the start failed.
+        let released = task.host.release().or_else(|again| if again == *why { Ok(()) } else { Err(again) });
+        started = crate::stopped::with_cleanup(started, released);
     }
     started.map(|()| plan.render_identity)
 }
@@ -660,26 +674,14 @@ fn start_again_in_new_vm(task: &mut Task, new_identity: bool, moving: &str) -> R
 /// that, so what goes wrong here is logged and the first reason stays.
 fn turn_off_after_failed_start(task: &mut Task) {
     task.step("Turning off the VM");
-    if task.host.stop(&task.machine, FAILED_START_STOP_SECONDS).is_ok() {
+    // One that waits for room on the host's disk stays, as cutting its power would lose what it wrote.
+    if task.host.stop(&task.machine, FAILED_START_STOP_SECONDS).is_ok()
+        || crate::vm_control::disk_full::before_off(task.context, &task.machine).is_some()
+    {
         return;
     }
     if let Err(failure) = force(task, None) {
         let _ = write_log(task.context, &format!("after a failed start: {}", failure.0));
-    }
-}
-
-/// Starts what has just been installed, if it fits. An install that worked is good news, and a full
-/// PC doesn't change that: the machine stays Off with Start ready.
-pub(super) fn start_if_there_is_room(task: &mut Task, what: &str) -> Result<()> {
-    let too_large = !task.machine.uses_startup_ram()
-        && u64::from(task.machine.ram_gib) > ram_limit_for(task.context, &task.machine)?;
-    let started = if too_large { Err(Failure::new("")) } else { start(task) };
-    match started {
-        Err(failure) if too_large || is_no_room(&failure) => {
-            task.error = format!("{what} is installed. There isn't room to start it right now.");
-            Ok(())
-        }
-        other => other,
     }
 }
 
@@ -726,17 +728,20 @@ fn restart(task: &mut Task) -> Result<()> {
     start(task).map(|()| recipe::after_start(task))
 }
 
+/// Why the VM did not do as asked, as the end of a sentence of ours.
+fn reason(error: &std::io::Error) -> String {
+    error.to_string().trim_end_matches('.').to_owned()
+}
+
 /// For a guest left paused.
 fn resume(task: &mut Task) -> Result<()> {
     task.step("Resuming the VM");
-    let vm = vm_in_slot(task.context, None);
-    let _ = vm.cont();
-    task.error = if matches!(vm.is_running(), Ok(Some(true))) {
-        "The VM had been left paused. It is running again."
-    } else {
-        "The VM is paused and would not resume."
-    }
-    .to_owned();
+    let (vm, asked) = crate::vm_control::resume(task.context, true);
+    task.error = match (vm.is_running(), asked) {
+        (Ok(Some(true)), _) => "The VM had been left paused. It is running again.".to_owned(),
+        (_, Ok(())) => "The VM is paused and would not resume.".to_owned(),
+        (_, Err(why)) => format!("The VM is paused and would not resume: {}.", reason(&why)),
+    };
     Ok(())
 }
 
@@ -766,7 +771,11 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
 }
 
 /// What earlier tasks were cut short at, before this one does anything to the machine.
-fn finish_all_cut_short(task: &mut Task) -> Result<()> {
+pub(crate) fn finish_all_cut_short(task: &mut Task) -> Result<()> {
+    // While its VM is on, only that can write to the disk.
+    if task.pid().is_none() {
+        clean_state::put_back_cut_short(task)?;
+    }
     finish_cut_short(task)?;
     if let Some(note) = crate::old_disk::finish_cut_short(task.context, &mut task.machine)? {
         task.error = note;
@@ -775,6 +784,8 @@ fn finish_all_cut_short(task: &mut Task) -> Result<()> {
 }
 
 fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
+    // First, so that a copy its user goes on with isn't deleted by itself once this is done with it.
+    crate::lease::end_for_task(task.context, &task.machine, &task.action, arguments)?;
     let first = arguments.first().map(String::as_str);
     let text = first.unwrap_or_default();
     if task.machine.starts_from_drive() {
@@ -795,18 +806,20 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         finish_all_cut_short(task)?;
     }
     match task.action.as_str() {
+        PAUSE_TASK if first == Some(SLEEP_WORD) => pause::pause_for_sleep(task),
         PAUSE_TASK => pause::pause(task),
+        CONTINUE_TASK if first == Some(SLEEP_WORD) => pause::go_on_after_sleep(task),
         CONTINUE_TASK => {
             // Continued by the user, it is theirs to pause again.
             if first != Some(KEEP_WORD) {
                 crate::app_windows::rest::forget(task.context, None);
             }
-            pause::go_on(task)
+            if first == Some(KEEP_WORD) { pause::go_on_automatically(task) } else { pause::go_on(task) }
         }
         "start" => {
             crate::app_windows::rest::forget(task.context, None);
             // Each start is a look at the library, as the app's is.
-            crate::throwaway::delete_finished(task.context);
+            crate::throwaway::delete_finished(task.context, false);
             start(task).map(|()| {
                 apply_plugins(task);
                 recipe::after_start(task);
@@ -842,17 +855,17 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         "go_back" => go_back(task, text),
         "delete_snapshot" => delete_snapshot(task, text),
         crate::export::EXPORT_TASK => crate::export::export(task, text),
-        backend_switch::SWITCH_TASK => {
+        backend_switch::SWITCH_TASK | backend_switch::COPY_TASK => {
             let to = VmmBackend::parse(text).ok_or_else(|| Failure::new("That is no backend."))?;
-            backend_switch::switch(task, to)
+            if task.action == backend_switch::COPY_TASK {
+                backend_switch::switch_keeping(task, to)
+            } else {
+                backend_switch::switch(task, to)
+            }
         }
         backend_switch::PUT_BACK_TASK => backend_switch::put_back(task, text),
         backend_switch::FORGET_TASK => backend_switch::forget_old(task, arguments),
-        crate::duplicate::DUPLICATE_TASK => {
-            let said = |word: &str| arguments.iter().skip(1).any(|given| given == word);
-            let throwaway = said(crate::duplicate::THROWAWAY_WORD);
-            crate::duplicate::duplicate(task, text, throwaway, said(crate::duplicate::DELETE_WORD))
-        }
+        crate::duplicate::DUPLICATE_TASK => crate::duplicate::run(task, arguments),
         other => Err(Failure(format!("There is no action called {}.", shell_quote(other)))),
     }
 }
@@ -873,37 +886,59 @@ fn take_lock(context: &Context) -> Result<File> {
     Ok(lock)
 }
 
-/// The task program's whole life: runs the action, and leaves what happened for the app to read.
-/// The error comes back too, so the program can exit with a failure when the action didn't happen.
+/// [`run_task_for`] what a person names, who says no more than that.
 pub fn run_task(
     context: &Context,
     host: &dyn VmHost,
+    action: &str,
+    id: &str,
+    words: &[String],
+) -> Result<()> {
+    run_task_for(context, host, TaskFor::default(), action, id, words)
+}
+
+/// The task program's whole life: runs the action, and leaves what happened for the app to read.
+/// The error comes back too, so the program can exit with a failure when the action didn't happen.
+pub fn run_task_for(
+    context: &Context,
+    host: &dyn VmHost,
+    meant: TaskFor,
     action: &str,
     machine_id: &str,
     arguments: &[String],
 ) -> Result<()> {
     wait_for_launch(context);
-    let machine =
-        match crate::machine::id_from_argument(context, machine_id).and_then(|id| load(context, &id)) {
-            Ok(machine) => machine,
-            Err(error) => {
-                let record = TaskRecord {
-                    action: action.to_owned(),
-                    machine: machine_id.to_owned(),
-                    pid: 0,
-                    started: None,
-                    step: String::new(),
-                    error: error.0.clone(),
-                };
-                let _ = write_task(context, None, &record);
-                return Err(error);
-            }
-        };
+    let id = crate::machine::id_from_argument(context, machine_id);
+    let machine = id.and_then(|id| {
+        meant.machine(context, action, &id)?;
+        crate::lease::for_task(context, &id, action, arguments)
+    });
+    let (machine, _held) = match machine {
+        Ok(found) => found,
+        Err(error) => {
+            let record = TaskRecord {
+                action: action.to_owned(),
+                machine: machine_id.to_owned(),
+                error: error.0.clone(),
+                failed: true,
+                ..TaskRecord::default()
+            };
+            let _ = write_task(context, None, &record);
+            return Err(error);
+        }
+    };
     let mut task = Task::new(context, host, action, machine);
     let lock = if action == "force" { Ok(None) } else { take_lock(context).map(Some) };
-    let result = lock.and_then(|_lock| run_action(&mut task, arguments));
+    let result = lock.and_then(|_lock| {
+        if meant.has_its_vm(context, task.pid()) {
+            return run_action(&mut task, arguments);
+        }
+        let _ = write_log(context, &format!("{action}: the VM it was for has gone, so nothing was done"));
+        Ok(())
+    });
     if let Err(error) = &result {
         task.error = error.0.clone();
+        task.failed = true;
     }
     #[cfg(feature = "live-ram-preview")]
     let watched = if result.is_ok() && action == "start" && task.machine.uses_startup_ram() {
@@ -942,17 +977,7 @@ pub fn run_task(
     result
 }
 
-/// Once a VM has ended, its logs are copied where a reboot leaves them. A run that ended unseen is
-/// kept at the next start in its slot instead.
-fn keep_ended_run(context: &Context, action: &str) {
-    let ending = matches!(action, "stop" | "force" | "clean_up");
-    if ending
-        && qemu_pid(context, None).is_none()
-        && let Err(error) = kept_logs::keep_run(context, &context.run_folder(None))
-    {
-        let _ = write_log(context, &format!("{action}: the run's logs could not be kept: {error}"));
-    }
-}
+use slot_cleanup::keep_ended_run;
 
 #[cfg(test)]
 mod automatic_ram_tests;

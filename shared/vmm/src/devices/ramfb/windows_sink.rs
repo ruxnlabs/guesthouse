@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::wire::Packet;
@@ -34,11 +34,13 @@ use super::{
 use crate::mem::GuestMemory;
 use crate::os::{PipeEnd, RawObject};
 
+mod gpu_screen;
 mod painter;
 mod pointer;
 mod seats;
 mod viewer;
 
+pub use gpu_screen::GpuScreen;
 pub use seats::FramePipeSeats;
 
 /// One on the viewer's screen, one on its way there, and one to fill.
@@ -109,6 +111,7 @@ struct Sink<C: Cards> {
     last_ring: Option<Instant>,
     last_mapping: Option<Instant>,
     pointer: Newest,
+    gpu_screen: Option<Arc<GpuScreen>>,
 }
 
 impl<C: Cards> Sink<C> {
@@ -157,10 +160,52 @@ impl<C: Cards> Sink<C> {
 
     fn send_away(&mut self) {
         self.studio.clear();
-        if let Some(gone) = self.viewer.take() {
+        if let Some(mut gone) = self.viewer.take() {
+            gone.release_all_gpu(self.gpu_screen.as_deref());
             let all_read = self.free(gone.place);
             gone.has_gone(all_read);
         }
+    }
+
+    fn send_gpu_frame(&mut self) {
+        let (Some(viewer), Some(gs)) = (&mut self.viewer, self.gpu_screen.clone()) else { return };
+        let Some(formats) = viewer.formats.as_ref().filter(|_| viewer.is_up_to_date()) else { return };
+        let Some(latest) = gs.latest() else { return };
+        let Some(fourcc) = format_for(formats, latest.ring.fourcc) else { return };
+        if viewer.gpu_seq == latest.sequence && viewer.knows_gpu_ring(latest.ring.generation) {
+            return;
+        }
+        if !viewer.knows_gpu_ring(latest.ring.generation) {
+            if !viewer.may_get_gpu_ring() {
+                return;
+            }
+            if let Err(e) = viewer.give_gpu_ring(Arc::clone(&latest.ring)) {
+                self.complaints.say(format!("the viewer is sent away: {e}"));
+                self.send_away();
+                return;
+            }
+        }
+        if !viewer.has_gpu_slot_free(latest.ring.generation, latest.slot) {
+            return;
+        }
+        let descriptor = Descriptor {
+            width: latest.ring.width,
+            height: latest.ring.height,
+            stride: latest.ring.width * 4,
+            offset: 0,
+            format: Format { fourcc, modifier: LINEAR },
+            colour: Colour::SRGB,
+        };
+        let frame = Frame {
+            generation: latest.ring.generation,
+            slot: latest.slot,
+            sequence: latest.sequence,
+            descriptor,
+        };
+        viewer.say(&Packet::Message(Message::Frame(frame)));
+        viewer.take_gpu_slot(latest.slot, &gs);
+        viewer.gpu_seq = latest.sequence;
+        viewer.settled = true;
     }
 
     /// Whether a picture could be sent to the viewer now, or is on its way. If not, it says something first.
@@ -174,6 +219,9 @@ impl<C: Cards> Sink<C> {
 
     /// Have the guest's picture copied for the viewer, if it doesn't have that yet. Says whether that was begun.
     fn begin(&mut self, mem: &GuestMemory, cfg: &RamFbConfig) -> bool {
+        if self.gpu_screen.as_ref().is_some_and(|gs| gs.is_active()) {
+            return false;
+        }
         let Self { viewer: Some(viewer), studio, complaints, .. } = self else { return false };
         let Some(formats) = viewer.formats.as_ref().filter(|_| viewer.is_up_to_date()) else { return false };
         if studio.is_copying() {
@@ -294,6 +342,10 @@ impl<C: Cards> FramePipeRamFbSink<C> {
 
     /// The ends are unbuffered, to know which handles a viewer has read of when it goes.
     fn on(ends: Vec<PipeEnd>, cards: C) -> Self {
+        Self::on_with_gpu(ends, cards, None)
+    }
+
+    fn on_with_gpu(ends: Vec<PipeEnd>, cards: C, gpu_screen: Option<Arc<GpuScreen>>) -> Self {
         Self(Mutex::new(Sink {
             ends: ends.into_iter().map(Some).collect(),
             viewer: None,
@@ -304,6 +356,7 @@ impl<C: Cards> FramePipeRamFbSink<C> {
             last_ring: None,
             last_mapping: None,
             pointer: Newest::default(),
+            gpu_screen,
         }))
     }
 
@@ -338,6 +391,9 @@ impl<C: Cards> RamFbFrameSink for FramePipeRamFbSink<C> {
         let sink = self.sink();
         let mut events: Vec<_> = sink.ends.iter().flatten().map(|end| (end.input_event(), false)).collect();
         events.extend(sink.studio.events().map(|event| (event, false)));
+        if let Some(gs) = &sink.gpu_screen {
+            events.push((gs.event(), false));
+        }
         if let Some(viewer) = sink.viewer.as_ref().filter(|viewer| !viewer.is_up_to_date()) {
             events.extend(sink.ends[viewer.place].iter().map(|end| (end.output_event(), true)));
         }
@@ -354,14 +410,27 @@ impl<C: Cards> RamFbFrameSink for FramePipeRamFbSink<C> {
 
     fn service(&self) {
         let mut sink = self.sink();
+        if let Some(gs) = &sink.gpu_screen {
+            gs.take_event();
+        }
         sink.go_on();
         sink.let_in();
-        let Sink { ends, viewer: Some(viewer), .. } = &mut *sink else { return };
-        let Some(end) = &mut ends[viewer.place] else { return };
-        // One that goes says so by its end of the pipe, which is no error to speak of.
-        if viewer.hear(end).is_err() {
+        let gpu_screen = sink.gpu_screen.clone();
+        let gone = {
+            let Sink { ends, viewer, .. } = &mut *sink;
+            if let Some(viewer) = viewer
+                && let Some(end) = &mut ends[viewer.place]
+            {
+                // One that goes says so by its end of the pipe, which is no error to speak of.
+                viewer.hear(end, gpu_screen.as_deref()).is_err()
+            } else {
+                false
+            }
+        };
+        if gone {
             sink.send_away();
         }
+        sink.send_gpu_frame();
         sink.talk();
     }
 

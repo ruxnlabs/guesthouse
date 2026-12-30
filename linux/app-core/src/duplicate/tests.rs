@@ -3,7 +3,7 @@ use crate::disk_image::backing::{BackingFile, found_chain};
 use crate::disk_image::disk_info;
 use crate::disk_image::hold::tests::RawDiskUser;
 use crate::library::{NewMachine, create};
-use crate::machine::{Drive, ExtraDisk, Kind, load, load_all};
+use crate::machine::{Drive, ExtraDisk, Kind, load, load_all, sorted_names};
 use crate::processes::stand_in::fake_process;
 use crate::remote_access::Access;
 use crate::remote_view;
@@ -12,7 +12,8 @@ use crate::testing::{Scratch, scratch_context};
 use crate::token_change::next_token_file;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use rustix::fs::{FlockOperation, flock};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Child, Stdio};
 
 fn qemu_io(disk: &str, command: &str) -> bool {
@@ -170,27 +171,21 @@ fn every_disk_in_the_machines_own_folders_is_copied_and_any_other_is_named() {
 }
 
 #[test]
-fn a_copy_deleted_once_it_has_run_takes_no_disk_but_its_own_from_the_other_drive() {
+fn a_copy_that_would_have_disks_on_the_other_drive_is_not_made_to_go_by_itself() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let source = with_disks_all_over(&scratch, &context);
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, DUPLICATE_TASK, source.clone());
-    duplicate(&mut task, "Once", true, true).unwrap();
-    let mut copy = load(&context, "once").unwrap();
-    // The user moves a disk of the original's there, and attaches it.
-    let moved = Path::new(&copy.disk_folder).join("photos.qcow2").display().to_string();
-    fs::copy(&source.extra_disks[2].path, &moved).unwrap();
-    crate::extra_disks::attach_virtual_disk(&context, &mut copy, &moved).unwrap();
-    crate::throwaway::note_started(&context, &copy);
-    let gone = crate::throwaway::delete_finished(&context);
-    let far = Path::new(&copy.disk_folder).join("disk-2.qcow2").display().to_string();
-    let said = gone[0].left.as_ref().expect("nobody else would say what is still there");
-    assert!(gone[0].id == "once" && said.contains(&moved) && said.contains(&far), "{said}");
-    assert!(holds(&moved, 0x44) && !Path::new(&copy.disk).exists() && !copy.folder(&context).exists());
-    assert_eq!(sorted_names(Path::new(&copy.disk_folder)), ["disk-2.qcow2", "photos.qcow2"]);
-    assert!(crate::log::read_log(&context).contains(&format!("its disk {moved} was kept")));
-    assert!(source.extra_disks.iter().all(|disk| Path::new(&disk.path).exists()));
+    let refused = duplicate(&mut task, "Once", true, true).unwrap_err().0;
+    assert!(refused.contains("Nothing was copied") && refused.contains("deleted by itself"), "{refused}");
+    let words = ["Once", THROWAWAY_WORD, "lease=0123456789abcdef0123456789abcdef"].map(str::to_owned);
+    assert_eq!(run(&mut task, &words).unwrap_err().0, refused);
+    assert_eq!(sorted_names(&scratch.path("other-drive")), ["far"]);
+    assert_eq!(load_all(&context).0.len(), 1);
+    // One to keep is made there as ever.
+    duplicate(&mut task, "Once", true, false).unwrap();
+    assert!(Path::new(&load(&context, "once").unwrap().disk).starts_with(scratch.path("other-drive")));
 }
 
 #[test]
@@ -388,13 +383,17 @@ fn a_raw_disk_a_vm_has_is_neither_copied_nor_deleted() {
     for disk in ["disk.raw", "data.raw"] {
         let vm = RawDiskUser::of(&folder.join(disk));
         assert_eq!(copy_called(&context, &source, "Two").unwrap_err().0, DISK_IN_USE, "{disk}");
-        assert_eq!(crate::library::delete(&context, &source).unwrap_err().0, DISK_IN_USE, "{disk}");
+        assert_eq!(
+            crate::library::delete(&context, &crate::library::Removal::of(&context, &source)).unwrap_err().0,
+            DISK_IN_USE,
+            "{disk}"
+        );
         assert!(folder.join("disk.raw").exists() && folder.join("data.raw").exists());
         assert_eq!(sorted_names(&context.paths.machines), ["native"]);
         drop(vm);
     }
     copy_called(&context, &source, "Two").unwrap();
-    crate::library::delete(&context, &source).unwrap();
+    crate::library::delete(&context, &crate::library::Removal::of(&context, &source)).unwrap();
     assert!(!folder.exists());
 }
 
@@ -511,13 +510,15 @@ fn what_a_copy_cut_short_left_is_taken_away_and_one_at_work_is_not() {
     let context = scratch_context(&scratch);
     let other = scratch.path("other-drive");
     let root = staging_root(&context);
-    for id in ["cut", "working"] {
+    fs::create_dir(&other).unwrap();
+    let staged = ["cut", "working"].map(|id| {
         scratch.write(&format!("{}/{id}/machine/vars.fd", root.display()), "half");
         scratch.write(&format!("{}/{id}/lock", root.display()), "");
-        let staged = other.join(format!("{OTHER_DRIVE_PREFIX}{id}"));
-        scratch.write(&format!("{}/disk.qcow2", staged.display()), "half a disk");
-        fs::write(root.join(id).join(OTHER_DRIVE_NOTE), staged.to_string_lossy().as_bytes()).unwrap();
-    }
+        let staged = OtherDrive::make(&other.join(id)).unwrap();
+        scratch.write(&format!("{}/disk.qcow2", staged.path.display()), "half a disk");
+        staged.note(&root.join(id)).unwrap();
+        staged.path
+    });
     scratch.write(&format!("{}/cut/disk.qcow2", other.display()), "moved, with no machine");
     scratch.write(&format!("{}/kept/disk.qcow2", other.display()), "someone else's");
     // Cut short with its disks already in place, or with others there by now under the same names.
@@ -528,12 +529,14 @@ fn what_a_copy_cut_short_left_is_taken_away_and_one_at_work_is_not() {
         extra_disks: vec![ExtraDisk::attached(path("disk-2.qcow2"))],
         ..Machine::new("two", "Two", &path("disk.qcow2"), "/vars.fd")
     };
+    let [_, working] = staged;
     let staged = root.join("two");
     scratch.write(&format!("{}/lock", staged.display()), "");
     fs::create_dir(staged.join("machine")).unwrap();
     write_json(&staged.join("machine").join(MACHINE_FILE), &copy).unwrap();
-    let note = other.join(format!("{OTHER_DRIVE_PREFIX}two")).display().to_string();
-    fs::write(staged.join(OTHER_DRIVE_NOTE), note).unwrap();
+    let moved = OtherDrive::make(&place).unwrap();
+    moved.note(&staged).unwrap();
+    fs::rename(&moved.path, &place).unwrap();
     for name in ["disk.qcow2", "disk-2.qcow2"] {
         scratch.write(&path(name), "someone else's");
     }
@@ -541,9 +544,10 @@ fn what_a_copy_cut_short_left_is_taken_away_and_one_at_work_is_not() {
     flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
     sweep_abandoned(&context);
     assert_eq!(sorted_names(&root), ["working"]);
-    assert_eq!(sorted_names(&other), [".duplicate-working", "cut", "kept", "two"]);
+    let working = working.file_name().unwrap().to_str().unwrap();
+    assert_eq!(sorted_names(&other), [working, "cut", "kept", "two"]);
     assert_eq!(sorted_names(&place), ["disk-2.qcow2", "disk.qcow2"], "a name says nothing of whose it is");
-    assert!(crate::log::read_log(&context).contains(&format!("{} may be of a copy", place.display())));
+    assert!(crate::log::read_log(&context).contains(&format!("{} may be of a machine", place.display())));
     assert!(load_all(&context).1.is_empty(), "work in progress is not a broken machine");
 }
 
@@ -605,16 +609,16 @@ fn a_copy_asked_to_go_is_deleted_by_the_next_look_once_it_has_run_and_stopped() 
     assert!(duplicate(&mut task, "Plain Copy", false, true).unwrap_err().0.contains("Only a throwaway"));
     duplicate(&mut task, "Once", true, true).unwrap();
     let copy = load(&context, "once").unwrap();
-    assert!(crate::throwaway::delete_finished(&context).is_empty(), "it hasn't run yet");
+    assert!(crate::throwaway::delete_finished(&context, true).deleted.is_empty(), "it hasn't run yet");
     crate::throwaway::note_started(&context, &copy);
     let qemu = context.paths.qemu.display().to_string();
     let socket = format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slots::first()).display());
     let drive = format!("file={},format=qcow2", copy.disk);
     fake_process(&context, 60, &[&qemu, "-qmp", &socket, "-drive", &drive], &[], "");
-    assert!(crate::throwaway::delete_finished(&context).is_empty(), "it's running");
+    assert!(crate::throwaway::delete_finished(&context, true).deleted.is_empty(), "it's running");
     fs::remove_dir_all(context.processes.join("60")).unwrap();
-    let gone = crate::throwaway::delete_finished(&context);
-    assert_eq!(gone, [crate::throwaway::Finished { id: "once".into(), left: None }]);
+    let gone = crate::throwaway::delete_finished(&context, true);
+    assert_eq!((gone.deleted, gone.stay), (vec!["once".to_owned()], Vec::new()));
     assert!(!copy.folder(&context).exists() && source.folder(&context).exists());
 }
 
@@ -630,11 +634,9 @@ fn only_duplicate_marks_a_machine_to_go_and_nothing_carries_the_mark_on() {
     crate::throwaway::note_started(&context, &copy);
     let mut task = Task::new(&context, &host, DUPLICATE_TASK, copy.clone());
     duplicate(&mut task, "Of Once", false, false).unwrap();
-    assert!(
-        !load(&context, "of-once").unwrap().folder(&context).join(crate::throwaway::DELETE_MARK).exists()
-    );
+    assert_eq!(crate::lease::file_in(&load(&context, "of-once").unwrap().folder(&context)).unwrap(), None);
     crate::throwaway::set_throwaway(&context, &mut copy, false).unwrap();
-    assert!(crate::throwaway::delete_finished(&context).is_empty(), "made ordinary, it's kept");
+    assert!(crate::throwaway::delete_finished(&context, true).deleted.is_empty(), "made ordinary, it's kept");
     assert_eq!(load_all(&context).0.len(), 3);
 }
 
@@ -749,7 +751,7 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     }
     let one = taken_gib(&source.disk);
     let plan = plan_duplicate(&context, &source, "Copy", false).unwrap();
-    let kept: f64 = snapshot_disks(&context, &source).iter().map(|disk| taken_gib(disk)).sum();
+    let kept: f64 = snapshot_disks(&context, &source).unwrap().iter().map(|disk| taken_gib(disk)).sum();
     assert!(kept > 0.0 && (plan.disk_gib - one - kept).abs() < f64::EPSILON, "{}", plan.disk_gib);
     let copy = copy_called(&context, &source, "Copy").unwrap();
     let names = |machine: &Machine| -> Vec<String> {
@@ -762,4 +764,205 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     crate::snapshots::go_back(&mut task, &first).unwrap();
     assert_eq!(time_of(&context, &copy).0, 1);
     assert_eq!(time_of(&context, &source), (4, true), "the original goes nowhere");
+}
+
+/// A throwaway that a program made has to answer to it, and gets nothing more than that.
+#[test]
+fn a_copy_keeps_allow_mcp_and_none_of_what_reaches_further() {
+    use crate::machine::{McpFolder, McpFolderMode};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let source = Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![McpFolder {
+            name: "in".into(),
+            path: "/srv/in".into(),
+            mode: McpFolderMode::ReadWrite,
+            hidden: true,
+        }],
+        mcp_cp_max_mib: Some(128),
+        ..create(&context, &new_plain(&scratch, "Lab", "")).unwrap()
+    };
+    source.save(&context).unwrap();
+    let copy = copy_called(&context, &source, "Lab Copy").unwrap();
+    assert!(copy.allow_mcp);
+    assert!(!copy.allow_mcp_exec && !copy.allow_mcp_admin);
+    assert!(copy.mcp_folders.is_empty() && copy.mcp_cp_max_mib.is_none());
+    assert_eq!(
+        load(&context, &source.id).unwrap().mcp_folders,
+        source.mcp_folders,
+        "the original keeps its own"
+    );
+    assert!(!copy_of(&context, &Machine { allow_mcp: false, ..source }, "Other", true).allow_mcp);
+}
+
+#[test]
+fn a_copy_and_a_throwaway_copy_leave_passed_through_pci_devices_behind() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut source = create(&context, &new_plain(&scratch, "Storage", "")).unwrap();
+    source.pci_devices = vec!["0000:31:00.3".into()];
+    source.save(&context).unwrap();
+
+    let plan = plan_duplicate(&context, &source, "Storage Copy", false).unwrap();
+    assert!(plan.copy.pci_devices.is_empty(), "{:?}", plan.copy.pci_devices);
+    assert_eq!(plan.pci_devices_left_out, 1);
+    assert!(plan.cost_text().contains("PCI devices stay with the original."), "{}", plan.cost_text());
+
+    let copy = copy_called(&context, &source, "Storage Copy").unwrap();
+    assert!(copy.pci_devices.is_empty(), "{:?}", copy.pci_devices);
+    assert_eq!(load(&context, &source.id).unwrap().pci_devices, ["0000:31:00.3"]);
+
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, DUPLICATE_TASK, source.clone());
+    duplicate(&mut task, "Storage Throwaway", true, false).unwrap();
+    let throwaway = load(&context, "storage-throwaway").unwrap();
+    assert!(throwaway.throwaway && throwaway.pci_devices.is_empty(), "{:?}", throwaway.pci_devices);
+}
+
+#[test]
+fn copy_with_cp_preserves_contents_and_mode_with_nocow_match() {
+    let scratch = Scratch::new();
+    let src = scratch.write("src.raw", b"hello-nocow-reflink");
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+    let dst = scratch.path("dst.raw");
+    copy_with_cp(&src, &dst).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"hello-nocow-reflink");
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn copy_with_cp_and_shares_blocks_handle_mixed_nocow_directories() {
+    use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::new();
+    let cow_dir = scratch.path("cow");
+    let nocow_dir = scratch.path("nocow");
+    fs::create_dir_all(&cow_dir).unwrap();
+    fs::create_dir_all(&nocow_dir).unwrap();
+
+    let set_nocow = |dir: &Path, enabled: bool| -> bool {
+        let Ok(file) = File::open(dir) else { return false };
+        let Ok(mut flags) = ioctl_getflags(&file) else { return false };
+        flags.set(IFlags::NOCOW, enabled);
+        ioctl_setflags(&file, flags).is_ok()
+    };
+    if !set_nocow(&cow_dir, false) || !set_nocow(&nocow_dir, true) {
+        return; // Filesystem does not support FS_IOC_GETFLAGS / FS_NOCOW_FL (e.g. tmpfs).
+    }
+    let has_nocow = |path: &Path| ioctl_getflags(File::open(path).unwrap()).unwrap().contains(IFlags::NOCOW);
+    assert!(!has_nocow(&cow_dir), "cow_dir must not have +C");
+    assert!(has_nocow(&nocow_dir), "nocow_dir must retain +C");
+
+    let payload = vec![0x5Au8; 128 << 10];
+    let cow_src = cow_dir.join("src.raw");
+    let nocow_src = nocow_dir.join("src.raw");
+    for (path, fill_byte, expect_nocow) in [(&cow_src, 0x11u8, false), (&nocow_src, 0x22u8, true)] {
+        let mut data = payload.clone();
+        data[..4096].fill(fill_byte);
+        let file = File::create(path).unwrap();
+        file.write_all_at(&data, 0).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(has_nocow(path), expect_nocow, "{}", path.display());
+    }
+
+    // Skip if filesystem supports FS_NOCOW_FL but not FICLONE (e.g. ext4).
+    let probe_dst = cow_dir.join("probe.raw");
+    let ficlone_ok = {
+        let src = File::open(&cow_src).unwrap();
+        let dst = OpenOptions::new().write(true).create_new(true).open(&probe_dst).unwrap();
+        ioctl_ficlone(&dst, &src).is_ok()
+    };
+    let _ = fs::remove_file(&probe_dst);
+    if !ficlone_ok {
+        return;
+    }
+
+    // Negative control: raw FICLONE across mismatched COW/NOCOW fails without match_nocow_flag.
+    for (name, src_path, dst_dir) in
+        [("cow_to_nocow", &cow_src, &nocow_dir), ("nocow_to_cow", &nocow_src, &cow_dir)]
+    {
+        let raw_fail = dst_dir.join(format!("unmatched-{name}.raw"));
+        let src = File::open(src_path).unwrap();
+        let dst = OpenOptions::new().write(true).create_new(true).open(&raw_fail).unwrap();
+        let err = ioctl_ficlone(&dst, &src).unwrap_err();
+        drop(dst);
+        let _ = fs::remove_file(&raw_fail);
+        assert_eq!(err, rustix::io::Errno::INVAL, "{name}: {err:?}");
+    }
+
+    // All 4 combinations must succeed via shares_blocks, copy_with_cp, and copy_raw with matched +C.
+    let cases = [
+        ("cow_to_cow", &cow_src, &cow_dir),
+        ("cow_to_nocow", &cow_src, &nocow_dir),
+        ("nocow_to_cow", &nocow_src, &cow_dir),
+        ("nocow_to_nocow", &nocow_src, &nocow_dir),
+    ];
+    for (name, src_path, dst_dir) in cases {
+        let expected_nocow = has_nocow(src_path);
+        let expected_bytes = fs::read(src_path).unwrap();
+        assert!(shares_blocks(src_path, dst_dir), "shares_blocks should be true for {name}");
+
+        let dst_path = dst_dir.join(format!("cp-{name}.raw"));
+        copy_with_cp(src_path, &dst_path).unwrap();
+        assert_eq!(has_nocow(&dst_path), expected_nocow, "NOCOW mismatch for {name}");
+        assert_eq!(fs::read(&dst_path).unwrap(), expected_bytes, "bytes mismatch for {name}");
+
+        let raw_dst = dst_dir.join(format!("raw-{name}.raw"));
+        let src_file = File::open(src_path).unwrap();
+        crate::disk_image::whole::copy_raw(&src_file, &raw_dst, "The copy", &|bytes| {
+            panic!("expected reflink for {name}, got full copy of {bytes} bytes");
+        })
+        .unwrap();
+        assert_eq!(has_nocow(&raw_dst), expected_nocow, "copy_raw NOCOW mismatch for {name}");
+        assert_eq!(fs::read(&raw_dst).unwrap(), expected_bytes, "copy_raw bytes mismatch for {name}");
+
+        // Overwriting dst must leave src unchanged (COW isolation).
+        let overwrite = vec![0xEEu8; 4096];
+        OpenOptions::new().write(true).open(&dst_path).unwrap().write_all_at(&overwrite, 0).unwrap();
+        assert_eq!(fs::read(src_path).unwrap(), expected_bytes, "src mutated after writing {name}");
+    }
+}
+
+/// As on a drive of another PC that has gone away.
+#[test]
+fn a_disk_that_does_not_answer_is_not_waited_for_and_may_be_in_use() {
+    let scratch = Scratch::new();
+    let hangs = scratch.program("qemu-img", "#!/bin/sh\nexec sleep 60\n").display().to_string();
+    let started = std::time::Instant::now();
+    let looked = look(&hangs, "0.2", "/far/disk.qcow2", DiskFormat::Qcow2).unwrap();
+    assert!(started.elapsed().as_secs() < 30 && !looked.status.success());
+    let refused = in_use_by(&looked, "/far/disk.qcow2", DISK_IN_USE).unwrap().0;
+    assert!(refused.contains("/far/disk.qcow2") && refused.contains("doesn't answer"), "{refused}");
+}
+
+#[test]
+fn a_copy_keeps_the_sealed_agent_note_for_its_disk_and_snapshots() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let source = create(&context, &new_plain(&scratch, "Sealed", "")).unwrap();
+    crate::agent_link::write_mark(&context, &source).unwrap();
+    let host = RecordingHost::default();
+    let mut snap_task = Task::new(&context, &host, "take_snapshot", source.clone());
+    crate::snapshots::take_snapshot(&mut snap_task, "Marked").unwrap();
+    let tag = crate::snapshots::list_snapshots(&context, &source)[0].tag.clone();
+
+    let copy = copy_called(&context, &source, "Sealed Copy").unwrap();
+    for path in [
+        crate::agent_link::mark_file(&context, &copy),
+        copy.folder(&context).join(format!("snapshots/{tag}.state/agent-v2")),
+    ] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{}", path.display());
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", path.display());
+    }
+
+    // A throwaway copy also keeps `agent-v2` in its clean notes.
+    let mut task = Task::new(&context, &host, DUPLICATE_TASK, source.clone());
+    duplicate(&mut task, "Sealed Throwaway", true, false).unwrap();
+    let throwaway = load(&context, "sealed-throwaway").unwrap();
+    assert!(throwaway.folder(&context).join("throwaway-clean/agent-v2").is_file());
 }

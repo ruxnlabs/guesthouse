@@ -23,16 +23,18 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::io::{AsHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::copy_nonoverlapping;
 use std::time::{Duration, Instant};
 
 use guesthouse_jail::windows::registry::with_registry;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use crate::jailed::Jail;
 use crate::picture::bounds::Size;
 use crate::picture::direct3d::rows::InRows;
-use crate::picture::direct3d::{self, Direct3D, NotRead, Opened};
+use crate::picture::direct3d::{self, Direct3D, NotRead, Opened, normalized_screen_format};
 use crate::picture::events::{Event, wait_for_any};
 use crate::picture::pages::{PIXEL, View};
 use crate::pipe::Kernel;
@@ -46,7 +48,7 @@ pub mod wire;
 
 pub(crate) use measure::Measure;
 use measure::{Measured, Not};
-use wire::{Made, Model, NotMade, Order, Screen, Word, bytes_in_rows, is_direct3ds};
+use wire::{MOST_PRIMARY_PART, Made, Model, NotMade, Order, Screen, Word, bytes_in_rows, is_direct3ds};
 
 /// The first argument of the VMM where it is to be this process and nothing else.
 pub const GPU_COPY: &str = "gpu-copy";
@@ -150,6 +152,14 @@ impl Surface {
     }
 }
 
+struct PresentRing {
+    generation: u32,
+    size: Size,
+    format: DXGI_FORMAT,
+    textures: [ID3D12Resource; 3],
+    _handles: [OwnedHandle; 3],
+}
+
 struct Copier {
     direct3d: Direct3D,
     measure: Measure,
@@ -157,6 +167,8 @@ struct Copier {
     told: u32,
     surfaces: BTreeMap<u64, Surface>,
     buffer: Option<View>,
+    present_ring: Option<PresentRing>,
+    present_generations: u32,
 }
 
 /// Does what it's told, one thing at a time, until the other side closes the pipe. `start` starts Direct3D and says
@@ -176,7 +188,15 @@ pub(crate) fn serve(
         Err(why) => return Word::NoCard(why).send(&mut output),
     };
     Word::Ready(name).send(&mut output)?;
-    let mut copier = Copier { direct3d, measure, told: 0, surfaces: BTreeMap::new(), buffer: None };
+    let mut copier = Copier {
+        direct3d,
+        measure,
+        told: 0,
+        surfaces: BTreeMap::new(),
+        buffer: None,
+        present_ring: None,
+        present_generations: 0,
+    };
     while let Some(word) = Word::read(&mut input)? {
         match word {
             Word::Open { surface, handle } => {
@@ -185,7 +205,7 @@ pub(crate) fn serve(
             // No copy is under way, so the card is through with it.
             Word::Forget { surface } => drop(copier.surfaces.remove(&surface)),
             Word::Buffer { handle, .. } => copier.buffer = Some(View::of(own(handle).as_handle())?),
-            Word::Copy(_) | Word::Model(_) => {
+            Word::Copy(_) | Word::Model(_) | Word::PresentCopy { .. } | Word::Primary { .. } => {
                 let (number, done) = match word {
                     Word::Copy(order) => {
                         let number = order.number;
@@ -194,6 +214,28 @@ pub(crate) fn serve(
                     Word::Model(model) => {
                         let number = model.number;
                         (number, copier.model(&model).map(|data| Word::Modelled { number, data }))
+                    }
+                    Word::Primary { number, size } => (
+                        number,
+                        copier.primary(number, size).map(|desc| Word::PrimaryData {
+                            number,
+                            allocation: desc.allocation,
+                            resource: desc.resource,
+                            runtime: desc.runtime,
+                        }),
+                    ),
+                    Word::PresentCopy { number, surface, size, pitch, slot, within } => {
+                        let res = copier.present_copy(
+                            number,
+                            surface,
+                            size,
+                            pitch,
+                            slot,
+                            within,
+                            &before,
+                            &mut output,
+                        );
+                        (number, res)
                     }
                     _ => unreachable!(),
                 };
@@ -234,6 +276,31 @@ impl Copier {
         Ok(data)
     }
 
+    fn primary(&self, number: u64, size: Size) -> Result<measure::PrimaryDescription, (NotMade, String)> {
+        let refused = |why: String| (NotMade::Refused, why);
+        if !(Model { number, size, pitch: None }).is_right() {
+            return Err(refused("no card copies such a picture".into()));
+        }
+        let (_made, handle) = self.direct3d.shared_picture(size).map_err(not_read)?;
+        let desc = self.measure.primary_data(handle.as_handle()).map_err(|not| match not {
+            Not::Failed(why) if self.direct3d.is_lost() => (NotMade::Failed, why),
+            Not::Ever(why) | Not::Now(why) | Not::Failed(why) => refused(why),
+        })?;
+        let valid = !desc.allocation.is_empty()
+            && desc.allocation.len() <= MOST_PRIMARY_PART
+            && desc.resource.len() <= MOST_PRIMARY_PART
+            && is_direct3ds(&desc.runtime);
+        if !valid {
+            return Err(refused(format!(
+                "driver returned invalid primary data (alloc={} res={} rt={})",
+                desc.allocation.len(),
+                desc.resource.len(),
+                desc.runtime.len()
+            )));
+        }
+        Ok(desc)
+    }
+
     fn copy(&mut self, order: &Order, before: impl Fn(&Direct3D)) -> Result<Made, (NotMade, String)> {
         let failed = |why: String| (NotMade::Failed, why);
         let begun = Instant::now();
@@ -247,8 +314,8 @@ impl Copier {
         };
         if is_new {
             let handle = surface.handle.as_handle();
-            let is_card = self.measure.is_of_a_card();
             let measured = self.measure.check(handle, order.size, order.pitch, until);
+            let needs_room = self.measure.needs_direct3d_room();
             let is_told = self.told < MOST_TOLD;
             self.told += u32::from(is_told);
             let (width, height) = order.size;
@@ -268,7 +335,7 @@ impl Copier {
                         );
                     }
                     // Direct3D's number may be more than the surface needs, and never less. Windows' renderer takes less.
-                    if is_card {
+                    if needs_room {
                         has_room(there, taken)?;
                     }
                     Ok(known)
@@ -329,6 +396,131 @@ impl Copier {
         let (format, has_red_first) =
             read.map_err(|e| failed(format!("the processor can't read it: {e}")))?;
         Ok(Made { format, has_red_first, by_card, by_processor: micros(at_the_processor) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_copy(
+        &mut self,
+        number: u64,
+        surface_id: u64,
+        size: Size,
+        pitch: Option<u32>,
+        slot: u32,
+        within: u32,
+        before: impl Fn(&Direct3D),
+        output: &mut impl Write,
+    ) -> Result<Word, (NotMade, String)> {
+        let failed = |why: String| (NotMade::Failed, why);
+        if slot >= 3 || pitch.is_some() {
+            return Err((NotMade::Refused, "present copy requires a 2D surface and slot < 3".into()));
+        }
+        let begun = Instant::now();
+        let until = begun + PATIENCE.min(Duration::from_millis(within.into()));
+        let surface = self.surfaces.get_mut(&surface_id);
+        let surface = surface.ok_or_else(|| failed("there is no such surface".into()))?;
+        let is_new = match &surface.known {
+            Known::Nothing => true,
+            Known::Opened(_) | Known::InRows(_) => false,
+            Known::Refused(known_size, known_pitch, _) => (*known_size, *known_pitch) != (size, None),
+        };
+        if is_new {
+            let handle = surface.handle.as_handle();
+            let measured = self.measure.check(handle, size, None, until);
+            let needs_room = self.measure.needs_direct3d_room();
+            let dummy = Order {
+                number,
+                surface: surface_id,
+                size,
+                part: guesthouse_messages::queue::Rectangle {
+                    left: 0,
+                    top: 0,
+                    right: size.0 as i32,
+                    bottom: size.1 as i32,
+                },
+                pitch: None,
+                within,
+            };
+            let opened = match measured {
+                Ok(measured) => open(&self.direct3d, handle, &dummy).and_then(|(known, taken)| {
+                    if needs_room {
+                        has_room(measured.there, taken)?;
+                    }
+                    Ok(known)
+                }),
+                Err(Not::Ever(why)) => Err(NotRead::Refused(why)),
+                Err(Not::Now(why)) => return Err((NotMade::Refused, why)),
+                Err(Not::Failed(why)) => return Err(failed(why)),
+            };
+            surface.known = match opened {
+                Ok(known) => known,
+                Err(NotRead::Refused(why)) => Known::Refused(size, None, why),
+                Err(NotRead::Failed(why)) => return Err(failed(why)),
+            };
+        }
+        let opened = match &surface.known {
+            Known::Opened(opened) => opened.clone(),
+            Known::Refused(_, _, why) => return Err((NotMade::Refused, why.clone())),
+            _ => return Err((NotMade::Refused, "the surface is not a 2D picture".into())),
+        };
+        if opened.size != size {
+            return Err((NotMade::Refused, format!("to Direct3D it is {}x{}", opened.size.0, opened.size.1)));
+        }
+        let target_format = normalized_screen_format(opened.format)
+            .ok_or_else(|| (NotMade::Refused, format!("unsupported format {}", opened.format.0)))?;
+        let needs_ring =
+            self.present_ring.as_ref().is_none_or(|ring| ring.size != size || ring.format != target_format);
+        if needs_ring {
+            let (t0, h0) = self.direct3d.shared_screen_texture(size, target_format).map_err(not_read)?;
+            let (t1, h1) = self.direct3d.shared_screen_texture(size, target_format).map_err(not_read)?;
+            let (t2, h2) = self.direct3d.shared_screen_texture(size, target_format).map_err(not_read)?;
+            self.present_generations = self.present_generations.wrapping_add(1).max(1);
+            let generation = self.present_generations;
+            let raw = [h0.as_raw_handle() as u64, h1.as_raw_handle() as u64, h2.as_raw_handle() as u64];
+            Word::PresentRing {
+                generation,
+                width: size.0,
+                height: size.1,
+                format: target_format.0,
+                handles: raw,
+            }
+            .send(output)
+            .map_err(|e| failed(format!("send present ring: {e}")))?;
+            self.present_ring = Some(PresentRing {
+                generation,
+                size,
+                format: target_format,
+                textures: [t0, t1, t2],
+                _handles: [h0, h1, h2],
+            });
+        }
+        let ring = self.present_ring.as_ref().expect("created above");
+        let end = Event::new().map_err(|e| failed(e.to_string()))?;
+        let may_go_on = |direct3d: &Direct3D| {
+            before(direct3d);
+            Instant::now() + FOR_THE_CARD <= until
+        };
+        let target = &ring.textures[slot as usize];
+        self.direct3d.start_copy_to_texture(&opened, target, size, &end, may_go_on).map_err(not_read)?;
+        let until_end = begun + UNTIL_THE_END;
+        while !end.is_signaled() && Instant::now() < until_end {
+            wait_for_any([&end].into_iter(), Some(until_end)).map_err(|e| failed(e.to_string()))?;
+        }
+        if !end.is_signaled() {
+            return Err(failed("the card doesn't get to its end".into()));
+        }
+        if self.direct3d.is_lost() {
+            return Err(failed("the card was lost".into()));
+        }
+        let by_card = begun.elapsed().as_micros().try_into().unwrap_or(u32::MAX);
+        Ok(Word::Presented {
+            number,
+            generation: ring.generation,
+            slot,
+            width: size.0,
+            height: size.1,
+            format: target_format.0,
+            by_card,
+        })
     }
 }
 

@@ -426,7 +426,7 @@ the next start.
   plugins' ports beside the agent's. In the guest it is `com.ruxn.guesthouse.plugin.ID.PORT`: a
   Windows program opens it as `\\.\Global\com.ruxn.guesthouse.plugin.ID.PORT`, which only SYSTEM and
   administrators may do, and a Linux one finds it in `/dev/virtio-ports/`. It needs no network and no
-  firewall rule, so it suits a service. A machine has at most 30 serial ports for its plugins, and a
+  firewall rule, so it suits a service. A machine has at most 29 serial ports for its plugins, and a
   macOS or Android machine has none.
 - A **TCP** port is a forward from a loopback port QEMU picks to the port the guest listens on, as the
   agent's is. The guest service must configure its own access and authenticate local clients. Two plugins on one

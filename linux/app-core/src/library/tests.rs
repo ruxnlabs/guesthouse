@@ -343,8 +343,8 @@ fn an_imported_disk_is_never_deleted() {
     let imported = import(&scratch, &context);
     let disk = fs::metadata(&imported.disk).unwrap().ino();
     assert!(!imported.owns_files(&context));
-    assert!(delete(&context, &imported).unwrap_err().0.contains("only its entry"));
-    remove_entry(&context, &imported).unwrap();
+    assert!(delete(&context, &Removal::of(&context, &imported)).unwrap_err().0.contains("only its entry"));
+    remove_entry(&context, &Removal::of(&context, &imported)).unwrap();
     assert!(!imported.folder(&context).exists());
     assert_eq!(fs::metadata(&imported.disk).unwrap().ino(), disk);
     assert_eq!(import_existing(&context).unwrap(), None, "a removed entry does not come back by itself");
@@ -361,8 +361,8 @@ fn a_disk_in_the_folder_only_through_a_link_is_not_the_machines() {
     linked.save(&context).unwrap();
     symlink(&outside, &disk).unwrap();
     assert!(!linked.owns_files(&context));
-    assert!(delete(&context, &linked).unwrap_err().0.contains("only its entry"));
-    remove_entry(&context, &linked).unwrap();
+    assert!(delete(&context, &Removal::of(&context, &linked)).unwrap_err().0.contains("only its entry"));
+    remove_entry(&context, &Removal::of(&context, &linked)).unwrap();
     assert!(disk.is_symlink(), "what it does not own stays");
 }
 
@@ -379,8 +379,9 @@ fn a_folder_that_is_a_link_is_left_alone() {
     fs::write(&disk, "data").unwrap();
     fs::write(&firmware, "data").unwrap();
     let moved = Machine::new("moved", "Moved", &disk.to_string_lossy(), &firmware.to_string_lossy());
-    assert!(delete(&context, &moved).unwrap_err().0.contains("left alone"));
-    assert_eq!(sorted_names(&outside), ["disk.qcow2", "vars.fd"]);
+    moved.save(&context).unwrap();
+    assert!(delete(&context, &Removal::of(&context, &moved)).unwrap_err().0.contains("left alone"));
+    assert_eq!(sorted_names(&outside), ["disk.qcow2", "machine.json", "vars.fd"]);
 }
 
 #[test]
@@ -398,7 +399,7 @@ fn deleting_a_machine_takes_its_launcher_entries_and_no_other_machines() {
     };
     launcher::add(&context, &made, &program).unwrap();
     launcher::add(&context, &kept, &program).unwrap();
-    delete(&context, &made).unwrap();
+    delete(&context, &Removal::of(&context, &made)).unwrap();
     assert!(launcher::list_all(&context, &made).is_empty());
     assert_eq!(launcher::list_all(&context, &kept).len(), 1);
 }
@@ -409,12 +410,14 @@ fn a_running_machine_keeps_its_files() {
     let context = scratch_context(&scratch);
     let made = create(&context, &plain(&scratch, "Busy", None)).unwrap();
     run(&context, &made);
-    assert!(delete(&context, &made).unwrap_err().0.contains("Shut the VM down"));
-    assert!(remove_entry(&context, &made).unwrap_err().0.contains("Shut the VM down"));
+    assert!(delete(&context, &Removal::of(&context, &made)).unwrap_err().0.contains("Shut the VM down"));
+    assert!(
+        remove_entry(&context, &Removal::of(&context, &made)).unwrap_err().0.contains("Shut the VM down")
+    );
     assert!(Path::new(&made.disk).exists(), "a refused delete takes nothing");
     fs::remove_dir_all(context.processes.join("60")).unwrap();
     fs::create_dir_all(kept_logs::kept_folder(&context, &made.id)).unwrap();
-    delete(&context, &made).unwrap();
+    delete(&context, &Removal::of(&context, &made)).unwrap();
     assert!(!made.folder(&context).exists());
     assert!(!kept_logs::kept_folder(&context, &made.id).exists(), "its kept logs go with it");
 }
@@ -433,9 +436,9 @@ fn a_disk_on_another_drive_gets_a_folder_there_and_goes_with_the_machine() {
     assert_eq!(load(&context, "far").unwrap(), made);
     let again = create(&context, &NewMachine { name: "Far 2".into(), ..elsewhere.clone() }).unwrap();
     fs::write(other.join("far-2/notes.txt"), "the user's").unwrap();
-    delete(&context, &made).unwrap();
+    delete(&context, &Removal::of(&context, &made)).unwrap();
     assert!(!other.join("far").exists() && !made.folder(&context).exists());
-    delete(&context, &again).unwrap();
+    delete(&context, &Removal::of(&context, &again)).unwrap();
     assert!(!Path::new(&again.disk).exists());
     assert!(other.join("far-2/notes.txt").exists(), "what the user put beside the disk stays");
 }
@@ -450,8 +453,8 @@ fn a_machine_whose_other_drive_is_gone_can_be_forgotten_whole() {
     let made = create(&context, &elsewhere).unwrap();
     fs::remove_dir_all(&other).unwrap();
     assert!(!made.owns_files(&context));
-    assert!(delete(&context, &made).unwrap_err().0.contains("only its entry"));
-    remove_entry(&context, &made).unwrap();
+    assert!(delete(&context, &Removal::of(&context, &made)).unwrap_err().0.contains("only its entry"));
+    remove_entry(&context, &Removal::of(&context, &made)).unwrap();
     assert!(!made.folder(&context).exists(), "nothing is left to block the name");
     assert!(load_all(&context).1.is_empty());
 }
@@ -477,11 +480,14 @@ fn a_machine_whose_other_drive_is_gone_keeps_its_folder_while_a_vm_has_a_raw_dis
     fs::remove_dir_all(&other).unwrap();
     let before = sorted_names(&folder);
     let vm = crate::disk_image::hold::tests::RawDiskUser::of(&extra);
-    assert_eq!(remove_entry(&context, &made).unwrap_err().0, crate::duplicate::DISK_IN_USE);
+    assert_eq!(
+        remove_entry(&context, &Removal::of(&context, &made)).unwrap_err().0,
+        crate::duplicate::DISK_IN_USE
+    );
     assert_eq!(sorted_names(&folder), before);
     drop(vm);
     assert!(will_stay_text(&context, &made, false).contains("data.raw"));
-    remove_entry(&context, &made).unwrap();
+    remove_entry(&context, &Removal::of(&context, &made)).unwrap();
     assert!(fs::read(&extra).unwrap() == [0x33; 1 << 16], "it stays, as was said");
     assert!(left_behind(&context, &made, &[]).unwrap().contains("data.raw"));
     assert!(!folder.join("machine.json").exists());
@@ -520,8 +526,75 @@ fn eject_reaches_a_running_vm_and_a_refusal_changes_nothing() {
     machine.iso = iso.clone();
     machine.save(&context).unwrap();
     monitor.set_answer(Some(json!({"error": {"desc": "locked"}})));
-    assert!(eject(&context, &mut machine).unwrap_err().0.contains("would not eject"));
+    let refusal = eject(&context, &mut machine).unwrap_err().0;
+    assert!(refusal.contains("would not eject") && refusal.contains("locked"), "{refusal}");
+    assert!(!refusal.contains("QEMU"), "{refusal}");
     assert_eq!(load(&context, &machine.id).unwrap().iso, iso, "a failed eject changes nothing");
+}
+
+#[test]
+fn eject_is_refused_while_paused_without_clearing_the_iso() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {}}))));
+    context.monitor = monitor.clone();
+    let iso = plain(&scratch, "PausedEject", None).iso.clone();
+    let mut machine = create(&context, &plain(&scratch, "PausedEject", None)).unwrap();
+    run(&context, &machine);
+    crate::pause::write_note(&context, &machine).unwrap();
+    assert_eq!(status(&context, &machine).state, State::Paused);
+    let refusal = eject(&context, &mut machine).unwrap_err().0;
+    assert!(refusal.contains("paused") && refusal.contains("Continue"), "{refusal}");
+    assert!(monitor.asked().is_empty(), "a paused VM must not be asked to eject");
+    assert_eq!(machine.iso, iso);
+    assert_eq!(load(&context, &machine.id).unwrap().iso, iso);
+}
+
+#[test]
+fn native_eject_keeps_the_vmms_refusal_reason_without_blaming_qemu() {
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    for (vmm_error, expected) in [
+        ("tray is locked", "guest has locked the disc"),
+        ("no optical drive attached", "no optical drive attached"),
+    ] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let iso = plain(&scratch, "NativeEject", None).iso.clone();
+        let mut machine = create(&context, &plain(&scratch, "NativeEject", None)).unwrap();
+        machine.vmm_backend = VmmBackend::Native;
+        machine.save(&context).unwrap();
+        context.make_run_folder(None).unwrap();
+        let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let error_text = vmm_error.to_owned();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let reply = json!({"ok": false, "error": error_text});
+                    let _ = writeln!(writer, "{reply}");
+                }
+            }
+        });
+        crate::processes::stand_in::fake_process(
+            &context,
+            40,
+            &["/bin/guesthouse-vmm", "--vmm-sock", &sock.display().to_string(), "--disk", &machine.disk],
+            &[],
+            "",
+        );
+        let refusal = eject(&context, &mut machine).unwrap_err().0;
+        server.join().unwrap();
+        assert!(refusal.contains("would not eject") && refusal.contains(expected), "{refusal}");
+        assert!(!refusal.contains("QEMU"), "{refusal}");
+        assert_eq!(machine.iso, iso);
+        assert_eq!(load(&context, &machine.id).unwrap().iso, iso);
+    }
 }
 
 #[test]
@@ -535,11 +608,61 @@ fn a_macs_installer_is_taken_out_as_a_setting_and_its_copy_goes() {
     fs::write(&installer, "apple's").unwrap();
     mac.opencore = mac.folder(&context).join("opencore.qcow2").to_string_lossy().into_owned();
     mac.iso = installer.to_string_lossy().into_owned();
+    mac.save(&context).unwrap();
     run(&context, &mac);
     eject(&context, &mut mac).unwrap();
     assert!(monitor.asked().is_empty(), "a disk can't leave a running VM");
     assert_eq!(load(&context, &mac.id).unwrap().iso, "");
     assert!(!installer.exists());
+}
+
+/// Somebody gives it a disk, or makes a new machine of its name, while its user still reads the question.
+#[test]
+fn only_what_a_machine_was_when_its_user_was_asked_goes_with_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = create(&context, &plain(&scratch, "Lab", None)).unwrap();
+    let agreed = Removal::of(&context, &machine);
+    let added = crate::extra_disks::add_virtual_disk(&context, &mut machine.clone(), 1, None).unwrap();
+    for remove in [delete, remove_entry] {
+        let refused = remove(&context, &agreed).unwrap_err().0;
+        assert!(refused.contains("not the ones it had when you were asked"), "{refused}");
+    }
+    assert!(Path::new(&added.path).is_file() && Path::new(&machine.disk).is_file());
+    // Asked again, it goes, and a new machine gets its name and paths.
+    let now = load(&context, "lab").unwrap();
+    let agreed = Removal::of(&context, &now);
+    delete(&context, &agreed).unwrap();
+    let new = create(&context, &plain(&scratch, "Lab!", None)).unwrap();
+    assert_eq!((&new.id, &new.disk), (&machine.id, &machine.disk));
+    crate::extra_disks::add_virtual_disk(&context, &mut new.clone(), 1, None).unwrap();
+    assert!(delete(&context, &agreed).unwrap_err().0.contains("another machine by now"));
+    assert!(Path::new(&new.disk).is_file());
+}
+
+#[test]
+fn a_change_that_waits_for_a_machine_to_go_does_not_bring_it_back() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = create(&context, &plain(&scratch, "Lab", None)).unwrap();
+    let folder = machine.folder(&context);
+    let (agreed, still) = (Removal::of(&context, &machine), |_: &Machine| Ok(()));
+    let (reserved, _) = reserve_to_remove(&context, &agreed, &still).unwrap();
+    let held = hold_to_remove(&context, &agreed, &reserved, &still).unwrap();
+    std::thread::scope(|scope| {
+        let setting = scope.spawn(|| {
+            machine.clone().change(&context, |machine| {
+                machine.start_snapshots = 2;
+                Ok(())
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!setting.is_finished());
+        fs::remove_dir_all(&folder).unwrap();
+        drop(held);
+        assert!(setting.join().unwrap().unwrap_err().0.contains("Could not read"));
+    });
+    assert!(!folder.exists());
 }
 
 #[test]
@@ -553,7 +676,7 @@ fn a_thumbnail_is_for_this_user_only() {
     assert_eq!(fs::read(&path).unwrap(), b"png two");
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     assert!(!with_suffix(&path, ".new").exists());
-    remove_entry(&context, &imported).unwrap();
+    remove_entry(&context, &Removal::of(&context, &imported)).unwrap();
     assert!(!imported.folder(&context).exists(), "it goes with the entry");
 }
 
@@ -656,36 +779,49 @@ fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
     crate::testing::with_native_backend(&scratch, &context);
     let made = create_with(&context, &new, &extras).unwrap();
     assert_eq!(load(&context, "win").unwrap(), made);
-    assert!(is_made_for_native(&context, &made) && made.disk.ends_with("/disk.qcow2"));
+    assert!(is_made_for_native(&context, &made) && made.disk.ends_with("/disk.raw"));
     assert_eq!(made.vmm_backend, VmmBackend::Qemu);
+    assert_eq!(made.disk_format, Some(DiskFormat::Raw));
+    assert_eq!(fs::metadata(&made.disk).unwrap().len(), 64 * GIB);
     crate::native_limits::check_install(&context, &made).unwrap();
     let new = NewMachine { name: "Usual".into(), ..new };
     let usual = create_with(&context, &new, &Extras::default()).unwrap();
     assert!(!is_made_for_native(&context, &usual));
+    assert!(usual.disk.ends_with("/disk.qcow2"));
     let more = |name: &String| !usual.folder(&context).join(name).exists();
     let of_its_own: Vec<_> = sorted_names(&made.folder(&context)).into_iter().filter(more).collect();
-    assert_eq!(of_its_own, ["made-for-native", "virtio-disk-refused"], "the choice, and its disk's place");
+    assert_eq!(
+        of_its_own,
+        ["disk.raw", "made-for-native", "virtio-disk-refused"],
+        "the choice, and its disk's place"
+    );
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
-fn ubuntu_is_not_made_on_the_native_backend() {
+fn guided_ubuntu_only_gets_a_raw_disk_and_uefi_when_native_was_chosen() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     context.pci_devices = scratch.path("pci");
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.write("firmware/code.fd", "firmware");
     let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
     let new = |name: &str| NewMachine { kind: Kind::Linux, ..plain(&scratch, name, None) };
-    let expected = crate::native_limits::NO_UBUNTU.to_owned();
-    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected.clone()));
-    assert_eq!(create_with(&context, &new("Before"), &extras).unwrap_err().0, expected);
+    // A card without a worker here doesn't keep the installer, which uses no GPU, from starting.
     let card = "0000:01:00.0";
     crate::setup::cards::stand_in::fake_pci(&scratch, card, 0x2B85, "0x10de", "0x030000");
     crate::linux::card::stand_in::fake_listed_card(&scratch, card, 0, 128);
-    assert_eq!(create_with(&context, &new("After"), &extras).unwrap_err().0, expected);
-    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected));
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
-    create_with(&context, &new("After"), &Extras::default()).unwrap();
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), None);
+    let made = create_with(&context, &new("Native"), &extras).unwrap();
+    let made = load(&context, &made.id).unwrap();
+    assert_eq!(made.vmm_backend, VmmBackend::Native);
+    assert!(made.owns_files(&context) && made.installing && !made.tpm && !made.sound);
+    assert_eq!(made.disk_format, Some(DiskFormat::Raw));
+    assert!(made.disk.ends_with("/disk.raw"));
+    assert_eq!(fs::read(&made.vars).unwrap(), fs::read(&context.paths.firmware.vars).unwrap());
+    crate::native_limits::check_install(&context, &made).unwrap();
+    let usual = create_with(&context, &new("Usual"), &Extras::default()).unwrap();
+    assert_ne!(usual.vmm_backend, VmmBackend::Native);
+    assert!(usual.disk.ends_with("/disk.qcow2") && usual.vars.is_empty());
 }
 
 /// What the native backend takes: a raw disk that is all holes, and raw firmware settings whatever the
@@ -700,10 +836,6 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
     assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     crate::testing::with_native_backend(&scratch, &context);
-    let ubuntu = NewMachine { kind: Kind::Linux, windows_disc: false, ..new.clone() };
-    let refused = create_with(&context, &ubuntu, &extras).unwrap_err().0;
-    assert_eq!(refused, crate::native_limits::NO_UBUNTU);
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     let raw = scratch.write("firmware/keys.fd", vec![7; 1 << 16]);
     let template = scratch.path("firmware/keys.qcow2");
     let made = std::process::Command::new("qemu-img")
@@ -728,9 +860,73 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
     assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
     drop(vm);
+    // Nor does it go for firmware settings that can't be made.
+    let kept = || {
+        assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 16, "a new one is far larger");
+        assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
+        assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
+        assert_eq!(sorted_names(&machine.folder(&context)), ["disk.raw", "machine.json", "vars.fd"]);
+    };
+    for (name, holds) in [("no.qcow2", "no qcow2"), ("empty.qcow2", ""), ("empty.fd", "")] {
+        let mut broken = context.clone();
+        broken.paths.firmware.vars_secure = scratch.write(&format!("firmware/{name}"), holds);
+        let why = make_disk(&broken, &machine, 1).unwrap_err().0;
+        assert!(why.starts_with("The firmware settings could not be made"), "{name}: {why}");
+        kept();
+    }
     make_disk(&context, &machine, 1).unwrap();
     assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 1 << 30);
     assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
     let left = sorted_names(&machine.folder(&context));
     assert_eq!(left, ["disk.raw", "machine.json", "vars.fd"]);
+    // Nor do new settings stay beside the old ones where the disk can't be made.
+    let gone = Machine { disk: scratch.path("gone/disk.raw").display().to_string(), ..machine.clone() };
+    assert!(make_disk(&context, &gone, 1).unwrap_err().0.starts_with("The disk could not be made"));
+    let left = sorted_names(&machine.folder(&context));
+    assert_eq!(left.iter().filter(|name| name.starts_with("vars")).count(), 1, "{left:?}");
+}
+
+/// Its automatic snapshots go first, which takes as long as the disk's drive does.
+#[test]
+fn nobody_waits_for_the_settings_of_a_machine_whose_removal_takes_long() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = create(&context, &plain(&scratch, "Lab", None)).unwrap();
+    let agreed = Removal::of(&context, &machine);
+    let still = |_: &Machine| Ok(());
+    let (reserved, _) = reserve_to_remove(&context, &agreed, &still).unwrap();
+    fs::File::open(machine.folder(&context).join("machine.json")).unwrap().try_lock().unwrap();
+    // They hear at once that it is going, and nobody else removes it too.
+    let change = || machine.clone().change(&context, |_| Ok(()));
+    assert!(change().unwrap_err().0.contains("being removed"));
+    assert!(delete(&context, &agreed).unwrap_err().0.contains("being removed"));
+    drop(reserved);
+    change().unwrap();
+    delete(&context, &agreed).unwrap();
+}
+
+/// Unpacking a driver takes the place of the one before, so nothing else may be left to refuse after it.
+#[test]
+fn what_the_chosen_backend_lacks_is_said_before_a_driver_is_unpacked() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.install_room = Some(0);
+    let native = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine {
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        ..plain(&scratch, "Win", None)
+    };
+    refuse_before_its_driver(&context, &new, &Extras::default()).unwrap();
+    let why = |context: &Context| refuse_before_its_driver(context, &new, &native).unwrap_err().0;
+    assert!(why(&context).contains("guesthouse-vmm was not found"));
+    crate::testing::with_native_backend(&scratch, &context);
+    refuse_before_its_driver(&context, &new, &native).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    assert!(why(&context).contains("guesthouse-bus-helper"));
+    let missing = create_with(&context, &new, &Extras::default()).unwrap_err().0;
+    assert!(missing.contains("driver"), "only the driver was left to come: {missing}");
 }

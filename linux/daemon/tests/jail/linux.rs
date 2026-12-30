@@ -77,9 +77,89 @@ fn setup_runs_a_program(folder: &Path) {
     assert!(ran.unwrap().status.success());
 }
 
+/// The optional event log rotates its predecessor after Landlock and before seccomp, replaces a
+/// symlink at `.1` without following it, tightens permissions to 0600, and writes events through
+/// `log.full` once seccomp is active.
+fn lens_log(folder: &Path) {
+    use guesthouse_core::{SessionEvent, StampedEvent, VideoUse};
+    use guesthouse_daemon::lens_log::{LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensLog};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let own = folder.join("run-2");
+    let log_path = own.join(LENS_EVENTS_FILE);
+    let prev_path = own.join(LENS_EVENTS_PREVIOUS_FILE);
+    let target = own.join("target.jsonl");
+    fs::write(&log_path, "previous-run\n").unwrap();
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&target, "untouched\n").unwrap();
+    symlink(&target, &prev_path).unwrap();
+
+    let locked = lock_files(&Needs { run_folder: own.clone(), ..Needs::default() }).unwrap();
+    let cap = 512;
+    let mut log = LensLog::open(&own, "jailed-vm", cap).unwrap();
+    lock_calls(locked).unwrap();
+
+    for ts_ns in 1..=10 {
+        log.write_events(&[StampedEvent { ts_ns, event: SessionEvent::VmPaused }]);
+    }
+    log.write_video_use(VideoUse { on_card: 1024, spilled: 0, cap: Some(4096) });
+    drop(log);
+
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+    let prev_meta = fs::symlink_metadata(&prev_path).unwrap();
+    assert!(prev_meta.file_type().is_file(), "symlink at .1 must be replaced by a regular file");
+    assert_eq!(prev_meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(fs::read_to_string(&prev_path).unwrap(), "previous-run\n");
+
+    let cur_meta = fs::symlink_metadata(&log_path).unwrap();
+    assert!(cur_meta.file_type().is_file());
+    assert_eq!(cur_meta.permissions().mode() & 0o7777, 0o600);
+    let text = fs::read_to_string(&log_path).unwrap();
+    assert!(text.len() as u64 <= cap, "{} > {cap}", text.len());
+    let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(rows.len() >= 2, "{text}");
+    assert_eq!(rows.last().unwrap()["kind"], "log.full");
+    assert_eq!(rows.last().unwrap()["data"]["max_bytes"], cap);
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for wanted in [["NoNewPrivs:", "1"], ["Seccomp:", "2"]] {
+        assert!(status.lines().any(|line| line.split_whitespace().eq(wanted)), "{wanted:?}");
+    }
+}
+
 #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
 fn serving(folder: &Path) {
     serve_jailed(folder, &[]);
+}
+
+/// The real daemon with `GUESTHOUSE_LENS_EVENTS=1` rotates an existing log after Landlock and
+/// writes events while serving under Landlock and seccomp.
+#[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
+fn serving_with_lens_log(folder: &Path) {
+    use guesthouse_daemon::lens_log::{LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE};
+    use std::os::unix::fs::PermissionsExt;
+
+    let own = folder.join("run-2");
+    let log_path = own.join(LENS_EVENTS_FILE);
+    let prev_path = own.join(LENS_EVENTS_PREVIOUS_FILE);
+    fs::write(&log_path, "old-run\n").unwrap();
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    serve_jailed(folder, &[("GUESTHOUSE_LENS_EVENTS", "1"), ("GUESTHOUSE_VM_NAME", "jailed-vm")]);
+
+    let prev_meta = fs::symlink_metadata(&prev_path).unwrap();
+    assert!(prev_meta.file_type().is_file());
+    assert_eq!(prev_meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(fs::read_to_string(&prev_path).unwrap(), "old-run\n");
+
+    let cur_meta = fs::symlink_metadata(&log_path).unwrap();
+    assert!(cur_meta.file_type().is_file());
+    assert_eq!(cur_meta.permissions().mode() & 0o7777, 0o600);
+    let text = fs::read_to_string(&log_path).unwrap();
+    let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(
+        rows.iter().any(|row| row["vm"] == "jailed-vm" && row["kind"] == "vm.pause"),
+        "expected vm.pause event from jailed daemon: {text}"
+    );
 }
 
 /// The memory comes as two files that the daemon makes, which the jail names neither of.
@@ -177,11 +257,17 @@ const CASES: &[Case] = &[
     ("jailed", jailed),
     ("setup_runs_a_program", setup_runs_a_program),
     ("readings", readings),
+    ("lens_log", lens_log),
     #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
     ("serving", serving),
     #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
+    ("serving_with_lens_log", serving_with_lens_log),
+    #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
     ("serving_with_memory_files", serving_with_memory_files),
 ];
+
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
 
 pub fn main() {
     if let (Ok(case), Some(folder)) = (env::var(CASE_VARIABLE), env::var_os(FOLDER_VARIABLE)) {
@@ -190,7 +276,7 @@ pub fn main() {
         return;
     }
     if let Some(refusal) = Support::probe().refusal() {
-        println!("skipped: {refusal}");
+        skipped::skipped(refusal);
         return;
     }
     let mut failed = Vec::new();

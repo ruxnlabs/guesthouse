@@ -35,7 +35,7 @@ fn fail_is_the_prefix_and_the_error_and_exit_1() {
 fn fail_with_no_prefix_is_the_error_alone() {
     assert_eq!(
         failed("fail-bare"),
-        ("GUESTHOUSE_SLOT must be a number below 4, not \"x\"\n".to_owned(), Some(1))
+        ("GUESTHOUSE_SLOT must be a number below 16, not \"x\"\n".to_owned(), Some(1))
     );
 }
 
@@ -44,7 +44,7 @@ fn child(case: &str) -> ExitCode {
     match case {
         "fail" => guesthouse_daemon_shell::fail("x: ", "QEMU has gone"),
         "fail-bare" => {
-            guesthouse_daemon_shell::fail("", "GUESTHOUSE_SLOT must be a number below 4, not \"x\"")
+            guesthouse_daemon_shell::fail("", "GUESTHOUSE_SLOT must be a number below 16, not \"x\"")
         }
         #[cfg(unix)]
         other => {

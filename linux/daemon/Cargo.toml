@@ -53,6 +53,11 @@ libc = "0.2"
 [dev-dependencies]
 guesthouse-backend-standin.workspace = true
 guesthouse-backend-nvidia = { workspace = true, features = ["fake-rm"] }
+serde_json = "1"
+
+# The peer of the sockets, to try both ends against each other.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+guesthouse-vmm = { path = "../../shared/vmm" }
 
 [lints]
 workspace = true

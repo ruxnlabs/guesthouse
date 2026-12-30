@@ -138,8 +138,16 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     pub(super) fn create_shared_object(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let object = first_handle(message)?;
+        if self.shared_objects.len() >= super::limits::MOST_SHARED_OBJECTS {
+            log::warn!("refused to share {object:#x}, as this guest shares as many objects as it may");
+            // A handle of zero fails it.
+            put_u32(out, 0);
+            put_u32(out, 0);
+            return Ok(());
+        }
         let handle = self.take_handle()?;
         self.shared_objects.insert(handle, object);
+        self.note_held();
         put_u32(out, handle);
         put_u32(out, 0);
         Ok(())

@@ -323,6 +323,7 @@ impl Steps {
             let data = match self.vendor {
                 Vendor::Amd => amd::standard::data(&surface),
                 Vendor::Nvidia => nvidia::standard::data(&nvidia::ALLOCATION_617, &surface).unwrap(),
+                Vendor::Intel => surface.record_data(),
             };
             self.note(format_args!(
                 "a screen of {width}x{height} in format {format}, flags {flags:#x}, {} bytes of data",

@@ -75,11 +75,11 @@ mod linux {
 
     #[test]
     fn a_bad_slot_stops_it_with_the_value_it_was_given() {
-        for value in ["x", "4", "-1", "+1", " 1", "1 ", "256", "", "٣"] {
+        for value in ["x", "16", "-1", "+1", " 1", "1 ", "256", "", "٣"] {
             let output = run(&[], &[slot(value)]);
             assert_eq!(
                 stderr(&output),
-                format!("GUESTHOUSE_SLOT must be a number below 4, not {value:?}\n"),
+                format!("GUESTHOUSE_SLOT must be a number below 16, not {value:?}\n"),
                 "{value:?}"
             );
             assert!(output.stdout.is_empty(), "{value:?}");
@@ -93,7 +93,7 @@ mod linux {
     fn the_slot_is_read_before_anything_else() {
         let verbose = ("GUESTHOUSE_VERBOSE", OsStr::new("1"));
         let output = run(&["--help", "two"], &[slot("x"), verbose]);
-        assert_eq!(stderr(&output), "GUESTHOUSE_SLOT must be a number below 4, not \"x\"\n");
+        assert_eq!(stderr(&output), "GUESTHOUSE_SLOT must be a number below 16, not \"x\"\n");
         assert_eq!(output.status.code(), Some(1));
     }
 

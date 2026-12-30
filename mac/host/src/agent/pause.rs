@@ -166,22 +166,33 @@ impl Agent {
     pub(super) fn tell(&self, id: &str, ticket: u64, command: &str) {
         let run_state = self.run_state(id);
         let _turn = lock(&run_state);
-        if !self.is_latest(id, ticket) {
+        let Some(run) = self.latest_run(id, ticket) else {
             return;
-        }
+        };
         let result = if command == "stop" {
             // Tried again only while it is the same run: the next one was not asked to stand still.
-            let ctrl = vmm::control_for_socket(&self.control_socket(id));
-            match retry(|| ctrl.stop(), || self.may_repeat(id, ticket)) {
-                Ok(control::Stop::Held) => Ok(()),
-                Ok(control::Stop::Unconfirmed(error)) => {
+            let ctrl = vmm::NativeControl::new(self.control_socket(id));
+            match retry(|| ctrl.stop_with_pause_state(), || self.may_repeat(id, ticket)) {
+                Ok((control::Stop::Held, _)) => {
+                    self.lens_note_paused(id, run);
+                    Ok(())
+                }
+                Ok((control::Stop::Unconfirmed(error), paused_confirmed)) => {
+                    if paused_confirmed {
+                        self.lens_note_paused(id, run);
+                    }
                     eprintln!("guesthouse-agent: {id}: stop unconfirmed: {error}");
                     return;
                 }
                 Err(error) => Err(error),
             }
         } else {
-            self.continue_guest(id)
+            let result = self.continue_guest(id);
+            if result.is_ok() {
+                super::lens::remove_pause_stamp(&crate::store::run_folder(&self.shared.config.machines, id));
+                self.lens_note_resumed(id, run);
+            }
+            result
         };
         self.finish_change(id, ticket, command, result);
     }
@@ -210,15 +221,17 @@ impl Agent {
     pub(super) fn prepare_shutdown(&self, id: &str, ticket: u64, needs_cont: bool) -> bool {
         let run_state = self.run_state(id);
         let _turn = lock(&run_state);
-        if !self.is_latest(id, ticket) {
+        let Some(run) = self.latest_run(id, ticket) else {
             return false;
-        }
+        };
         if needs_cont {
             if let Err(error) = self.continue_guest(id) {
                 eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
                 self.stall(id, ticket);
                 return false;
             }
+            super::lens::remove_pause_stamp(&crate::store::run_folder(&self.shared.config.machines, id));
+            self.lens_note_resumed(id, run);
             if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.ticket == ticket) {
                 slot.resume_pending = false;
             }
@@ -226,8 +239,15 @@ impl Agent {
         self.is_latest(id, ticket)
     }
 
+    fn latest_run(&self, id: &str, ticket: u64) -> Option<u64> {
+        lock(&self.shared.slots)
+            .get(id)
+            .filter(|slot| slot.ticket == ticket && slot.status().is_alive())
+            .map(|slot| slot.run)
+    }
+
     fn is_latest(&self, id: &str, ticket: u64) -> bool {
-        lock(&self.shared.slots).get(id).is_some_and(|slot| slot.ticket == ticket && slot.status().is_alive())
+        self.latest_run(id, ticket).is_some()
     }
 
     /// Whether what was asked under `ticket` can be sent again: the VMM it was meant for is there. Another
@@ -237,9 +257,14 @@ impl Agent {
         self.is_latest(id, ticket) && pid.is_none_or(|pid| process::is_running(&pid))
     }
 
+    #[cfg(test)]
     pub(super) fn stop_guest(&self, id: &str) -> io::Result<control::Stop> {
-        let ctrl = vmm::control_for_socket(&self.control_socket(id));
-        retry(|| ctrl.stop(), || true)
+        self.stop_guest_with_pause_state(id).map(|(stop, _)| stop)
+    }
+
+    pub(super) fn stop_guest_with_pause_state(&self, id: &str) -> io::Result<(control::Stop, bool)> {
+        let ctrl = vmm::NativeControl::new(self.control_socket(id));
+        retry(|| ctrl.stop_with_pause_state(), || true)
     }
 
     pub(super) fn continue_guest(&self, id: &str) -> io::Result<()> {
@@ -306,6 +331,12 @@ impl Agent {
     }
 
     fn confirm_adopted(&self, id: &str, run: u64, ticket: u64, status: Status) {
+        let pause_stamp = (status == Status::Paused)
+            .then(|| {
+                let run_dir = crate::store::run_folder(&self.shared.config.machines, id);
+                self.read_pause_stamp_if_enabled(id, &run_dir)
+            })
+            .flatten();
         let mut slots = lock(&self.shared.slots);
         if let Some(slot) = slots.get_mut(id)
             && slot.run == run
@@ -316,6 +347,9 @@ impl Agent {
                 found.observe_pid(&crate::store::run_folder(&self.shared.config.machines, id), pid);
             }
             let running = status == Status::Running;
+            if status == Status::Paused {
+                super::lens::mark_adopted_paused(slot, pause_stamp);
+            }
             self.set(id, slot, status);
             drop(slots);
             if running {
@@ -759,5 +793,83 @@ pub(super) mod tests {
         // A continue whose answer the agent has not read yet is sent once more first.
         let next = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).find(|op| op != "cont");
         assert_eq!(next.as_deref(), Some("powerdown"));
+    }
+
+    #[test]
+    fn superseded_pause_and_continue_record_the_real_vmm_transitions_without_orphan_resumes() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let run_dir = crate::store::run_folder(&machines, "m");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let listener = UnixListener::bind(run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+        let (stop_entered_tx, stop_entered_rx) = mpsc::channel();
+        let (release_stop_tx, release_stop_rx) = mpsc::channel();
+        let (said, heard) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap_or_default().to_owned();
+                if op == "stop" {
+                    stop_entered_tx.send(()).unwrap();
+                    release_stop_rx.recv_timeout(WAIT).unwrap();
+                }
+                let _ = writeln!(stream, r#"{{"ok":true}}"#);
+                let _ = said.send(op);
+            }
+        });
+
+        let agent = Agent::new(config(machines));
+        {
+            let mut slots = lock(&agent.shared.slots);
+            let slot = slots.entry("m".into()).or_default();
+            slot.status = Some(Status::Running);
+            slot.run = 1;
+        }
+        agent.set_lens_enabled_for_test("m", true);
+
+        let pause_ticket = agent.change("m", Event::Pause, None).unwrap().unwrap();
+        let pauser = {
+            let agent = agent.clone();
+            thread::spawn(move || agent.tell("m", pause_ticket, "stop"))
+        };
+        stop_entered_rx.recv_timeout(WAIT).unwrap();
+
+        // Continue arrives while `stop` is still in flight, superseding `pause_ticket`.
+        let cont_ticket = agent.change("m", Event::Continue, None).unwrap().unwrap();
+        release_stop_tx.send(()).unwrap();
+        pauser.join().unwrap();
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
+
+        agent.tell("m", cont_ticket, "cont");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+        agent.flush_lens_for_test("m");
+
+        let text =
+            std::fs::read_to_string(run_dir.join(guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE)).unwrap();
+        let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert_eq!(rows[0]["data"], serde_json::json!({"state": "paused"}));
+        assert_eq!(rows[1]["data"]["state"], "resumed");
+        assert!(rows[1]["data"]["paused_ms"].is_u64(), "{rows:?}");
+    }
+
+    #[test]
+    fn queued_pause_overtaken_before_reaching_vmm_emits_no_orphan_resume() {
+        let (_dir, agent, heard) = agent_with(Status::Running, "");
+        let run_dir = crate::store::run_folder(&agent.shared.config.machines, "m");
+        agent.set_lens_enabled_for_test("m", true);
+        let run_state = agent.run_state("m");
+        let turn = lock(&run_state);
+        assert_eq!(ask(&agent, "pause")["ok"], true);
+        assert_eq!(ask(&agent, "continue")["ok"], true);
+        drop(turn);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+        agent.flush_lens_for_test("m");
+        assert!(!run_dir.join(guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE).exists());
     }
 }

@@ -127,6 +127,18 @@ t_a_vm_of_this_install_stops_the_uninstall() {
     check_there "$H/.local/lib/guesthouse/current"
 }
 
+t_an_agent_broker_stops_the_uninstall() {
+    install_plain
+    cp "$H/.local/lib/guesthouse/1.0/guesthouse-agent-broker" "$T/agent-broker.saved"
+    start_process_as "$H/.local/lib/guesthouse/1.0/guesthouse-agent-broker"
+    answering 'yes\n' "$SHELL_UNDER_TEST" "$(uninstaller)"
+    stop_process
+    mv "$T/agent-broker.saved" "$H/.local/lib/guesthouse/1.0/guesthouse-agent-broker"
+    check_exit 1
+    check_said "Guesthouse is running"
+    check_there "$H/.local/lib/guesthouse/current"
+}
+
 t_an_agents_server_does_not_stop_the_uninstall() {
     install_plain
     start_process_as "$H/.local/lib/guesthouse/1.0/ruxn-mcp"

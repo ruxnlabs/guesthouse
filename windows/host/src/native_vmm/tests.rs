@@ -59,6 +59,8 @@ fn launch(folder: &Folder) -> Launch {
         can_have_hyper_vs_devices: true,
         can_bridge: false,
         no_nesting: None,
+        gpu_card: None,
+        no_gpu_card: None,
         has_few_rights: true,
         console_log: folder.0.join("console.log"),
     }
@@ -376,7 +378,6 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
     for (settings, record, said) in [
         (machine(), Record { installed: false, ..linux() }, "its installer isn't there"),
         (machine(), windows(), "a TPM"),
-        (BootSettings { gpu: GpuChoice::Default, ..machine() }, linux(), "a graphics card"),
         (BootSettings { network: true, bridge, ..machine() }, linux(), "bridged"),
         (
             BootSettings { nested_virtualization: true, ..without_a_tpm() },
@@ -393,12 +394,18 @@ fn what_the_vmm_has_nothing_for_is_refused_by_name() {
         let nobodys = Launch { held: Held::Nobody, ..launch(&folder) };
         assert!(refusal(&settings, &record, &nobodys).contains("Turn off Native Backend"));
     }
+    let with_gpu = BootSettings { gpu: GpuChoice::Default, ..machine() };
+    let no_gpu = Launch { no_gpu_card: Some("no supported graphics card".into()), ..launch(&folder) };
+    assert!(refusal(&with_gpu, &linux(), &no_gpu).contains("no supported graphics card"));
     let on_an_old_windows = Launch { can_have_hyper_vs_devices: false, ..launch(&folder) };
+    assert!(refusal(&with_gpu, &linux(), &on_an_old_windows).contains("its graphics card needs"));
     assert!(refusal(&without_a_tpm(), &windows(), &on_an_old_windows).contains("Windows is too old"));
     assert!(needs(&plain, &linux(), &on_an_old_windows).is_ok());
     let shares = BootSettings { shares: vec![share], ..machine() };
     assert!(refusal(&shares, &linux(), &on_an_old_windows).contains("its shared folders need"));
     let nested = BootSettings { nested_virtualization: true, ..without_a_tpm() };
+    let nested_gpu = BootSettings { gpu: GpuChoice::Default, ..nested.clone() };
+    assert!(refusal(&nested_gpu, &linux(), &launch(&folder)).contains("its graphics card needs"));
     let without = Launch { no_nesting: Some("it has no NestedVirtSupport (0x0)".into()), ..launch(&folder) };
     for record in [linux(), windows()] {
         let refused = refusal(&nested, &record, &without);
@@ -445,10 +452,10 @@ fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
     }
     let share = Share { folder: folder.0.clone(), read_only: true, slot: 0 };
     let much = BootSettings { gpu: GpuChoice::Default, shares: vec![share], ..plain.clone() };
-    assert_eq!(lacks_for(&much, Guest::Linux, true, false, None), ["it has a graphics card"]);
+    assert_eq!(lacks_for(&much, Guest::Linux, true, false, None), [""; 0]);
     let on_an_old_windows = lacks_for(&much, Guest::Linux, false, false, None);
-    let [card, folders] = &on_an_old_windows[..] else { panic!("{on_an_old_windows:?}") };
-    assert_eq!(card, "it has a graphics card");
+    let [gpu, folders] = &on_an_old_windows[..] else { panic!("{on_an_old_windows:?}") };
+    assert!(gpu.contains("too old") && gpu.ends_with("which its graphics card needs"), "{gpu}");
     assert!(folders.contains("too old") && folders.ends_with("which its shared folders need"), "{folders}");
     assert!(lacks_for(&plain, Guest::Windows, false, false, None)[0].contains("Windows is too old"));
     let nested = BootSettings { nested_virtualization: true, ..plain };
@@ -459,6 +466,9 @@ fn what_its_settings_lack_the_vmm_for_is_known_before_a_start() {
     let sharing = BootSettings { shares: much.shares, ..nested.clone() };
     let lacks = lacks_for(&sharing, Guest::Linux, true, false, None);
     assert!(lacks.len() == 1 && lacks[0].ends_with("which its shared folders need"), "{lacks:?}");
+    let nested_gpu = BootSettings { gpu: GpuChoice::Default, ..nested.clone() };
+    let lacks = lacks_for(&nested_gpu, Guest::Linux, true, false, None);
+    assert!(lacks.len() == 1 && lacks[0].ends_with("which its graphics card needs"), "{lacks:?}");
     let on_this_pc = lacks_for(&nested, Guest::Linux, true, false, Some("not here".into()));
     assert!(on_this_pc[0].ends_with("doesn't offer on this PC: not here"), "{on_this_pc:?}");
 }
@@ -526,12 +536,39 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
     let folder = Folder::new("usual");
     let settings = BootSettings::new("guesthouse-win", folder.file("win.vhdx", b"vhdxfile"));
     let record = Record { installed: true, ..Record::default() };
-    let launch = Launch { start: None, held: Held::Unknown, has_few_rights: false, ..launch(&folder) };
-    let refused = refusal(&settings, &record, &launch);
-    for said in ["a graphics card", "a TPM", "the firmware", "all the rights"] {
+    let base_launch = launch(&folder);
+    let refused_launch =
+        Launch { start: None, held: Held::Unknown, has_few_rights: false, ..base_launch.clone() };
+    let refused = refusal(&settings, &record, &refused_launch);
+    for said in ["a TPM", "the firmware", "all the rights"] {
         assert!(refused.contains(said), "{refused}");
     }
-    assert_eq!(refused.matches("; ").count(), 3, "{refused}");
+    assert_eq!(refused.matches("; ").count(), 2, "{refused}");
+
+    let gpu_launch = Launch {
+        gpu_card: Some(GpuCard { vendor: GpuVendor::Nvidia, at: Some((1, 0, 0)) }),
+        ..base_launch.clone()
+    };
+    let no_net_no_tpm = BootSettings { tpm: false, network: false, ..settings };
+    let installed_win = Record { guest: Guest::Windows, installed: true, ..Record::default() };
+    let gpu_needs = needs(&no_net_no_tpm, &installed_win, &gpu_launch).unwrap();
+    let args: Vec<_> = gpu_needs.line.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    assert!(args.windows(2).any(|w| w == ["--gpu-card", "nvidia"]), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--gpu-card-at", "01:00.0"]), "{args:?}");
+    // First Windows setup boot omits --gpu-card, matching Hyper-V.
+    let setup_win = Record { guest: Guest::Windows, installed: false, ..Record::default() };
+    let setup_needs = needs(&no_net_no_tpm, &setup_win, &gpu_launch).unwrap();
+    let setup_args: Vec<_> = setup_needs.line.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    assert!(!setup_args.iter().any(|s| s == "--gpu-card"), "{setup_args:?}");
+    assert_eq!(setup_needs.gpu_card, None);
+
+    assert_eq!(GpuVendor::from_pci_vendor(0x8086), Some(GpuVendor::Intel));
+    let intel_launch =
+        Launch { gpu_card: Some(GpuCard { vendor: GpuVendor::Intel, at: Some((0, 2, 0)) }), ..base_launch };
+    let intel_needs = needs(&no_net_no_tpm, &installed_win, &intel_launch).unwrap();
+    let intel_args: Vec<_> = intel_needs.line.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    assert!(intel_args.windows(2).any(|w| w == ["--gpu-card", "intel"]), "{intel_args:?}");
+    assert!(intel_args.windows(2).any(|w| w == ["--gpu-card-at", "00:02.0"]), "{intel_args:?}");
 }
 
 #[test]

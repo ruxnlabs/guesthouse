@@ -166,9 +166,10 @@ fn a_machine_that_is_refused_gets_nothing() {
     let folder = Folder::new("refused-new");
     let settings = new_machine(&folder, Guest::Linux);
     let disk = &settings.disk;
-    let with_a_card = BootSettings { gpu: GpuChoice::Default, ..settings.clone() };
-    let refused = ready(&with_a_card, &HeldShares::default(), &Running::with(parts(&folder))).err().unwrap();
-    assert!(refused.contains("a graphics card"), "{refused}");
+    let too_many_cpus = BootSettings { processors: 65, ..settings.clone() };
+    let refused =
+        ready(&too_many_cpus, &HeldShares::default(), &Running::with(parts(&folder))).err().unwrap();
+    assert!(refused.contains("more than 64 processors"), "{refused}");
     let without_a_vmm = Parts { vmm: folder.path("none.exe"), ..parts(&folder) };
     ready(&settings, &HeldShares::default(), &Running::with(without_a_vmm)).err().unwrap();
     assert!(!variables(disk).exists());

@@ -65,8 +65,8 @@ fn main() {
         )
     };
     if has(system::SERVE) {
-        // One viewer's packets on standard input, from the helper that follows the session.
-        serve(std::io::stdin());
+        // One viewer's packets on standard input, clipboard replies on standard output.
+        serve(std::io::stdin(), std::io::stdout());
         return;
     }
     let listener = match listen::Listener::bind(SESSION_PORT) {
@@ -98,11 +98,12 @@ fn main() {
             let _ = thread.join();
         }
         let closer = stream.closer();
+        let sender = stream.sender();
         let serve_it = move || {
             if following {
-                system::relay(stream, &|line| log!("screen helper: {line}"));
+                system::relay(stream, sender, &|line| log!("screen helper: {line}"));
             } else {
-                serve(stream);
+                serve(stream, sender);
             }
         };
         serving = Some((closer, std::thread::spawn(serve_it)));
@@ -112,8 +113,10 @@ fn main() {
 /// One viewer, until its stream ends: its packets straight from the socket, or from the helper
 /// that follows the session, on standard input.
 #[cfg(windows)]
-fn serve(mut stream: impl std::io::Read) {
+fn serve(mut stream: impl std::io::Read, writer: impl std::io::Write + Send + 'static) {
     use guesthouse_frames_core::wire::{Packet, Reassembly, coalesce};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     // What finding the monitor costs here, as it was once paid on every pointer move.
     let start = std::time::Instant::now();
@@ -126,11 +129,15 @@ fn serve(mut stream: impl std::io::Read) {
     }
     // The driver asks for its ring on one frame and fills it on a later one.
     nudge::frames_soon();
+    let echo = Arc::new(Mutex::new(clipboard::EchoGuard::new(clipboard::sequence_number())));
+    let writer = Arc::new(Mutex::new(writer));
+    let done = Arc::new(AtomicBool::new(false));
+    let desktop_done = Arc::clone(&done);
     // When Windows moves to another desktop (the sign-in screen, a UAC prompt, and back), the
     // driver is given a new surface and needs its frames again.
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let mut was = None;
-        loop {
+        while !desktop_done.load(Ordering::Relaxed) {
             system::follow_input_desktop();
             let now = system::desktop_name();
             if now != was {
@@ -139,6 +146,31 @@ fn serve(mut stream: impl std::io::Read) {
                     nudge::frames_soon();
                 }
                 was = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+    let poll_done = Arc::clone(&done);
+    let poll_echo = Arc::clone(&echo);
+    let poll_writer = Arc::clone(&writer);
+    std::thread::spawn(move || {
+        while !poll_done.load(Ordering::Relaxed) {
+            system::follow_input_desktop();
+            let seq = clipboard::sequence_number();
+            let should_read =
+                poll_echo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).should_read(seq);
+            if should_read && let Ok(text) = clipboard::get_text() {
+                let to_send = poll_echo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_for_host(seq, text);
+                if let Some(text) = to_send {
+                    let encoded = Packet::Clipboard(text).encode();
+                    let mut out = poll_writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if out.write_all(&encoded).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
@@ -173,11 +205,15 @@ fn serve(mut stream: impl std::io::Read) {
                     injector.forget_monitor();
                     nudge::frames_soon();
                 }
-                Packet::Clipboard(text) => {
-                    if let Err(error) = clipboard::set_text(&text) {
-                        log!("screen helper: clipboard: {error}");
+                Packet::Clipboard(text) => match clipboard::set_text(&text) {
+                    Ok(()) => {
+                        let seq = clipboard::sequence_number();
+                        echo.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .note_from_host(text, seq);
                     }
-                }
+                    Err(error) => log!("screen helper: clipboard: {error}"),
+                },
                 _ => {}
             }
         }
@@ -186,6 +222,7 @@ fn serve(mut stream: impl std::io::Read) {
             break;
         }
     }
+    done.store(true, Ordering::Relaxed);
     injector.release_all();
     log!("screen helper: the viewer went");
 }

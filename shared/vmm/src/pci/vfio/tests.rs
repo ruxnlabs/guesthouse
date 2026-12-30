@@ -7,15 +7,20 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 
-use super::bars::{BarMmapSlice, compute_bar_mmap_slices, parse_region_caps};
-use super::config::{ConfigBacking, VfioConfigSpace, discover_bars, parse_pci_capabilities};
+use super::VfioPciDevice;
+use super::bars::{
+    BarMmapSlice, PreparedBarMmap, VfioBar, VfioMmapOwner, compute_bar_mmap_slices, parse_region_caps,
+};
+use super::config::{
+    ConfigBacking, VfioConfigSpace, discover_bars, parse_all_pci_capabilities, parse_pci_capabilities,
+};
 use super::ioctl::{
     VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_ACTION_UNMASK, VFIO_PCI_INTX_IRQ_INDEX, VFIO_PCI_MSI_IRQ_INDEX,
     VFIO_PCI_MSIX_IRQ_INDEX, VFIO_REGION_INFO_CAP_MSIX_MAPPABLE, VFIO_REGION_INFO_CAP_SPARSE_MMAP,
     VfioInfoCapHeader, VfioRegionInfoCapSparseMmap, VfioRegionSparseMmapArea, create_eventfd,
 };
 use super::iommufd::{DmaRamRegion, IommufdContainer, IommufdOps, select_dma_ram_regions_from_spans};
-use super::irqs::{VfioIrqBackend, VfioIrqCaps, VfioIrqManager, VfioIrqOps};
+use super::irqs::{IrqModeSummary, VfioIrqBackend, VfioIrqCaps, VfioIrqManager, VfioIrqOps};
 use crate::error::VmmError;
 use crate::hypervisor::MsiMessage;
 use crate::mem::GuestRamSpan;
@@ -25,6 +30,7 @@ use crate::pci::bus::{
 };
 use crate::pci::msi::PCI_CAP_ID_MSI;
 use crate::pci::msix::PCI_CAP_ID_MSIX;
+use crate::traits::Stage2Mapper;
 
 const PAGE: u64 = 4096;
 
@@ -516,7 +522,11 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     let msix = msix.as_mut().unwrap();
 
     // 1. Enable INTx with trigger + resamplefd.
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(
+        mgr.sync(false, Some(msi), Some(msix)).unwrap(),
+        Some((IrqModeSummary::Disabled, IrqModeSummary::Intx))
+    );
+    assert_eq!(mgr.sync(false, Some(msi), Some(msix)).unwrap(), None);
     {
         let st = state.lock().unwrap();
         assert_eq!(st.irqfds.len(), 1);
@@ -540,7 +550,10 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     msi.mme = 1; // 2 vectors
     msi.msg_addr_lo = 0xfee0_0000;
     msi.msg_data = 0x40;
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(
+        mgr.sync(false, Some(msi), Some(msix)).unwrap(),
+        Some((IrqModeSummary::Intx, IrqModeSummary::Msi(2)))
+    );
     {
         let st = state.lock().unwrap();
         assert_eq!(st.msi_routes.len(), 2);
@@ -553,7 +566,7 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     // 3. Update MSI address in place without tearing down eventfds.
     let calls_before = state.lock().unwrap().vfio_calls.len();
     msi.msg_addr_lo = 0xfee0_2000;
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(mgr.sync(false, Some(msi), Some(msix)).unwrap(), None);
     assert_eq!(state.lock().unwrap().vfio_calls.len(), calls_before);
     assert!(state.lock().unwrap().msi_routes.values().all(|m| m.address == 0xfee0_2000));
 
@@ -562,7 +575,10 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     msix.entries[1].msg_addr_lo = 0xfee0_3000;
     msix.entries[1].msg_data = 0x77;
     msix.entries[1].vector_ctrl = 0; // unmasked
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(
+        mgr.sync(false, Some(msi), Some(msix)).unwrap(),
+        Some((IrqModeSummary::Msi(2), IrqModeSummary::Msix(1)))
+    );
     {
         let st = state.lock().unwrap();
         assert_eq!(st.msi_routes.len(), 1);
@@ -580,4 +596,359 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     mgr.disable_all();
     assert!(state.lock().unwrap().msi_routes.is_empty());
     assert!(state.lock().unwrap().irqfds.is_empty());
+}
+
+fn sample_xhci_header_with_pm_and_pcie(hw_pmcsr: u16) -> Vec<u8> {
+    let mut cfg = sample_xhci_config_header();
+    cfg[0x34] = 0x40; // PM at 0x40 -> MSI at 0x50 -> MSI-X at 0x70 -> PCIe at 0x80
+
+    // PM cap at 0x40: version 3, no D1/D2 support, next = 0x50.
+    cfg[0x40] = 0x01;
+    cfg[0x41] = 0x50;
+    cfg[0x42..0x44].copy_from_slice(&0x0003u16.to_le_bytes());
+    cfg[0x44..0x46].copy_from_slice(&hw_pmcsr.to_le_bytes());
+
+    // Chain MSI-X -> PCIe at 0x80.
+    cfg[0x71] = 0x80;
+    cfg[0x80] = 0x10; // PCI_CAP_ID_EXP
+    cfg[0x81] = 0x00;
+    cfg[0x82..0x84].copy_from_slice(&0x0002u16.to_le_bytes()); // v2 endpoint
+    cfg[0x88..0x8a].copy_from_slice(&0x0000u16.to_le_bytes()); // DevCtl
+    cfg
+}
+
+#[test]
+fn pm_capability_virtualizes_d3_and_no_soft_reset_without_touching_hardware() {
+    // Hardware starts in D3hot (3) with NoSoftRst- (bit 3 = 0).
+    let raw = Arc::new(Mutex::new(sample_xhci_header_with_pm_and_pcie(0x0003)));
+    let (cfg, header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    // Hardware must be woken to D0 during attach.
+    assert_eq!(read_raw_u16(&raw, 0x44) & 0x3, 0, "physical hardware must wake to D0");
+
+    let parsed = parse_all_pci_capabilities(&header);
+    let pm = parsed.pm.expect("PM capability parsed");
+    assert_eq!(pm.offset, 0x40);
+    assert!(!pm.hw_no_soft_reset);
+    assert_eq!(parsed.pcie.as_ref().map(|p| p.offset), Some(0x80));
+
+    // Guest always sees D0 initially with NoSoftRst+ (bit 3 = 1).
+    assert_eq!(cfg.read(0x44, 2), 0x0008);
+
+    // Guest writes D3hot -> virtual state transitions, physical PMCSR stays in D0.
+    let eff = cfg.write(0x44, 2, 0x0003);
+    assert_eq!(eff.pm_transition, Some((0, 3)));
+    assert_eq!(cfg.read(0x44, 2), 0x000b);
+    assert_eq!(read_raw_u16(&raw, 0x44) & 0x3, 0, "physical PMCSR must remain in D0");
+
+    // Unsupported D1/D2 writes are ignored when PMC does not advertise them.
+    let eff = cfg.write(0x44, 2, 0x0001);
+    assert_eq!(eff.pm_transition, None);
+    assert_eq!(cfg.read(0x44, 2) & 0x3, 3);
+    let eff = cfg.write(0x44, 2, 0x0002);
+    assert_eq!(eff.pm_transition, None);
+    assert_eq!(cfg.read(0x44, 2) & 0x3, 3);
+
+    // Guest transitions D3hot -> D0.
+    let eff = cfg.write(0x44, 2, 0x0000);
+    assert_eq!(eff.pm_transition, Some((3, 0)));
+    assert_eq!(cfg.read(0x44, 2), 0x0008);
+}
+
+#[test]
+fn pcie_flr_write_is_intercepted_and_not_forwarded_to_hardware() {
+    let raw = Arc::new(Mutex::new(sample_xhci_header_with_pm_and_pcie(0x0000)));
+    let (cfg, _header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    // Write DevCtl (PCIe cap 0x80 + 8 = 0x88) with FLR (bit 15) + MaxPayload/RelaxedOrd bit (0x0020).
+    let eff = cfg.write(0x88, 2, 0x8020);
+    assert!(eff.flr_requested);
+    assert_eq!(cfg.read(0x88, 2), 0x0020, "DevCtl virtualized without latching FLR bit");
+    assert_eq!(read_raw_u16(&raw, 0x88), 0x0000, "PCIe cap writes must not reach physical hardware");
+
+    // Non-FLR DevCtl write updates virtualized DevCtl without requesting FLR or touching hardware.
+    let eff = cfg.write(0x88, 2, 0x0040);
+    assert!(!eff.flr_requested);
+    assert_eq!(cfg.read(0x88, 2), 0x0040);
+    assert_eq!(read_raw_u16(&raw, 0x88), 0x0000);
+}
+
+#[test]
+fn pcie_endpoint_on_root_bus_becomes_rciep_and_zeros_link_regs() {
+    // Mirror AMD Matisse 31:00.3 PCIe v2 Endpoint at 0x64 followed by MSI at 0xa0.
+    let mut header = vec![0u8; 4096];
+    header[0x00..0x02].copy_from_slice(&0x1022u16.to_le_bytes());
+    header[0x02..0x04].copy_from_slice(&0x149cu16.to_le_bytes());
+    header[0x06..0x08].copy_from_slice(&0x0010u16.to_le_bytes()); // Cap list
+    header[0x34] = 0x64;
+
+    // PCIe v2 Endpoint (type 0x0) with Slot bit (bit 8) set.
+    header[0x64] = 0x10;
+    header[0x65] = 0xa0;
+    header[0x66..0x68].copy_from_slice(&0x0102u16.to_le_bytes());
+    // DevCap: MPS=256 (1), L0s/L1 latency bits (0x0fc0), RBE (bit 15), FLR (bit 28).
+    header[0x68..0x6c].copy_from_slice(&0x1000_8fc1u32.to_le_bytes());
+    // DevCtl: RelaxedOrd (0x10) + NoSnoop (0x800).
+    header[0x6c..0x6e].copy_from_slice(&0x0810u16.to_le_bytes());
+    // DevSta: error + TransPend bits set -> cleared in virtual view.
+    header[0x6e..0x70].copy_from_slice(&0x002fu16.to_le_bytes());
+    // LnkCap, LnkCtl, LnkSta (16GT/s x16, ASPM L0s/L1).
+    header[0x70..0x74].copy_from_slice(&0x0003_cf04u32.to_le_bytes());
+    header[0x74..0x76].copy_from_slice(&0x0043u16.to_le_bytes());
+    header[0x76..0x78].copy_from_slice(&0x1104u16.to_le_bytes());
+    // DevCap2: completion timeout + LTR/TPH/10-bit tag/OBFF/ExtFmt/EETLPPrefix.
+    header[0x88..0x8c].copy_from_slice(&0x003f_381fu32.to_le_bytes());
+    header[0x8c..0x8e].copy_from_slice(&0x0400u16.to_le_bytes()); // DevCtl2
+    // LnkCap2, LnkCtl2, LnkSta2.
+    header[0x90..0x94].copy_from_slice(&0x0000_001eu32.to_le_bytes());
+    header[0x94..0x96].copy_from_slice(&0x0004u16.to_le_bytes());
+    header[0x96..0x98].copy_from_slice(&0x001fu16.to_le_bytes());
+
+    // MSI at 0xa0 (next = 0).
+    header[0xa0] = PCI_CAP_ID_MSI;
+    header[0xa1] = 0x00;
+    header[0xa2..0xa4].copy_from_slice(&0x0086u16.to_le_bytes());
+
+    let raw = Arc::new(Mutex::new(header));
+    let (cfg, _hdr) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    // Type rewritten 0x0 -> 0x9 (RC_END), Slot bit cleared, version 2 preserved.
+    assert_eq!(cfg.read(0x66, 2), 0x0092);
+    // L0s/L1 latency cleared; RBE + FLR + MPS preserved.
+    assert_eq!(cfg.read(0x68, 4), 0x1000_8001);
+    assert_eq!(cfg.read(0x6c, 2), 0x0810);
+    assert_eq!(cfg.read(0x6e, 2), 0x0000);
+    // Link/Link2 registers zeroed.
+    assert_eq!(cfg.read(0x70, 4), 0);
+    assert_eq!(cfg.read(0x74, 2), 0);
+    assert_eq!(cfg.read(0x76, 2), 0);
+    assert_eq!(cfg.read(0x90, 4), 0);
+    assert_eq!(cfg.read(0x94, 2), 0);
+    assert_eq!(cfg.read(0x96, 2), 0);
+    // DevCap2 fabric bits cleared; DevCtl2 starts at 0 and is virtualized.
+    assert_eq!(cfg.read(0x88, 4), 0x0000_001f);
+    assert_eq!(cfg.read(0x8c, 2), 0x0000);
+    let eff = cfg.write(0x8c, 2, 0x0010);
+    assert!(!eff.flr_requested);
+    assert_eq!(cfg.read(0x8c, 2), 0x0010);
+    assert_eq!(read_raw_u16(&raw, 0x8c), 0x0400, "DevCtl2 write must not touch hardware");
+
+    // Link writes are ignored and never forwarded to hardware.
+    cfg.write(0x74, 2, 0x00ff);
+    assert_eq!(cfg.read(0x74, 2), 0);
+    assert_eq!(read_raw_u16(&raw, 0x74), 0x0043);
+
+    // DevCtl FLR write triggers flr_requested without latching or forwarding.
+    let eff = cfg.write(0x6c, 2, 0x8810);
+    assert!(eff.flr_requested);
+    assert_eq!(cfg.read(0x6c, 2), 0x0810);
+    assert_eq!(read_raw_u16(&raw, 0x6c), 0x0810);
+
+    // Reset restores initial DevCtl and clears DevCtl2.
+    cfg.write(0x6c, 2, 0x0020);
+    cfg.reset();
+    assert_eq!(cfg.read(0x6c, 2), 0x0810);
+    assert_eq!(cfg.read(0x8c, 2), 0x0000);
+}
+
+#[test]
+fn extended_config_space_hidden_and_writes_blocked() {
+    let mut header = vec![0u8; 4096];
+    header[0x00..0x02].copy_from_slice(&0x1022u16.to_le_bytes());
+    header[0x02..0x04].copy_from_slice(&0x149cu16.to_le_bytes());
+    // VSEC at 0x100, AER at 0x150, ACS at 0x2a0, TPH at 0x370.
+    header[0x100..0x104].copy_from_slice(&0x1501_000bu32.to_le_bytes());
+    header[0x150..0x154].copy_from_slice(&0x2a02_0001u32.to_le_bytes());
+    header[0x2a0..0x2a4].copy_from_slice(&0x3701_000du32.to_le_bytes());
+    header[0x370..0x374].copy_from_slice(&0x0001_0017u32.to_le_bytes());
+
+    let raw = Arc::new(Mutex::new(header));
+    let (cfg, _hdr) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    for off in [0x100u16, 0x150, 0x2a0, 0x370, 0xffc] {
+        assert_eq!(cfg.read(off, 4), 0, "extended cap at 0x{off:x} must read as 0");
+        cfg.write(off, 4, 0xdead_beef);
+    }
+    // Cross-boundary read/write starting at 0xfe must mask bytes at 0x100+.
+    assert_eq!(cfg.read(0xfe, 4), 0);
+    cfg.write(0xfe, 4, 0xffff_0000);
+
+    let guard = raw.lock().unwrap();
+    assert_eq!(&guard[0x100..0x104], &0x1501_000bu32.to_le_bytes());
+    assert_eq!(&guard[0x150..0x154], &0x2a02_0001u32.to_le_bytes());
+    assert_eq!(&guard[0x2a0..0x2a4], &0x3701_000du32.to_le_bytes());
+    assert_eq!(&guard[0x370..0x374], &0x0001_0017u32.to_le_bytes());
+}
+
+#[test]
+fn pcie_cap_does_not_overlap_following_capability() {
+    let mut header = vec![0u8; 256];
+    header[0x00..0x02].copy_from_slice(&0x1022u16.to_le_bytes());
+    header[0x02..0x04].copy_from_slice(&0x149cu16.to_le_bytes());
+    header[0x06..0x08].copy_from_slice(&0x0010u16.to_le_bytes());
+    header[0x34] = 0x64;
+
+    // Compact PCIe v1 cap at 0x64 (20 bytes -> 0x78).
+    header[0x64] = 0x10;
+    header[0x65] = 0x78;
+    header[0x66..0x68].copy_from_slice(&0x0001u16.to_le_bytes()); // v1 endpoint
+
+    // MSI cap immediately after at 0x78.
+    header[0x78] = PCI_CAP_ID_MSI;
+    header[0x79] = 0x00;
+    header[0x7a..0x7c].copy_from_slice(&0x0086u16.to_le_bytes());
+
+    let raw = Arc::new(Mutex::new(header));
+    let (cfg, hdr) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+    let parsed = parse_all_pci_capabilities(&hdr);
+    let pcie = parsed.pcie.expect("PCIe cap parsed");
+    assert_eq!(pcie.cap_size, 0x14);
+    assert_eq!(pcie.offset + pcie.cap_size, 0x78);
+
+    // Reads/writes at 0x78 hit MSI, not PCIe.
+    assert_eq!(cfg.read(0x78, 1), u64::from(PCI_CAP_ID_MSI));
+    let eff = cfg.write(0x7a, 2, 0x0087);
+    assert!(eff.msi_changed);
+    assert_eq!(cfg.read(0x7a, 2), 0x0087);
+}
+
+#[derive(Default)]
+struct FailingStage2State {
+    fail_on_map: usize,
+    maps: usize,
+    mapped: Vec<(u64, usize)>,
+    unmapped: Vec<(u64, usize)>,
+}
+
+struct FailingStage2(Mutex<FailingStage2State>);
+
+impl Stage2Mapper for FailingStage2 {
+    fn map(&self, _host_ptr: *mut u8, _ipa: u64, _size: usize, _writable: bool) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    unsafe fn map_shared_slice(
+        &self,
+        _host_ptr: *mut u8,
+        ipa: u64,
+        size: usize,
+        _writable: bool,
+        _owner: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), VmmError> {
+        let mut st = self.0.lock().unwrap();
+        st.maps += 1;
+        if st.maps == st.fail_on_map {
+            return Err(VmmError::NoResources);
+        }
+        st.mapped.push((ipa, size));
+        Ok(())
+    }
+
+    fn unmap(&self, ipa: u64, size: usize) -> Result<(), VmmError> {
+        self.0.lock().unwrap().unmapped.push((ipa, size));
+        Ok(())
+    }
+}
+
+#[test]
+fn bar_stage2_map_failure_rolls_back_and_reports_error() {
+    let memfd = unsafe { libc::memfd_create(c"vfio-bar-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(memfd >= 0);
+    // SAFETY: `memfd` is a freshly created anonymous file descriptor owned by this test.
+    let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(memfd) };
+    file.set_len(0x4000).unwrap();
+
+    let m0 = Arc::new(VfioMmapOwner::map(file.as_raw_fd(), 0, 0x1000, true).unwrap());
+    let m1 = Arc::new(VfioMmapOwner::map(file.as_raw_fd(), 0x2000, 0x1000, true).unwrap());
+    let mut bar = VfioBar::prepare(
+        file.as_raw_fd(),
+        BarDef { index: 0, size: 0x4000, kind: BarKind::Mem64 { prefetchable: false } },
+        &super::bars::VfioRegionMeta {
+            index: 0,
+            flags: 0,
+            size: 0x4000,
+            offset: 0,
+            sparse_areas: Vec::new(),
+            msix_mappable: false,
+        },
+        &[],
+        PAGE,
+    )
+    .unwrap();
+    bar.mmaps = vec![
+        PreparedBarMmap { slice: BarMmapSlice { offset: 0x0000, size: 0x1000 }, writable: true, owner: m0 },
+        PreparedBarMmap { slice: BarMmapSlice { offset: 0x2000, size: 0x1000 }, writable: true, owner: m1 },
+    ];
+
+    let stage2 = FailingStage2(Mutex::new(FailingStage2State { fail_on_map: 2, ..Default::default() }));
+    let res = bar.map_into_stage2(0x8000_0000, &stage2);
+    assert!(res.is_err());
+
+    let st = stage2.0.lock().unwrap();
+    assert_eq!(st.mapped, vec![(0x8000_0000, 0x1000)]);
+    assert_eq!(st.unmapped, vec![(0x8000_0000, 0x1000)], "partial map must roll back");
+}
+
+#[test]
+fn reset_all_does_not_rearm_intx_on_vfio_device() {
+    let iommu_fd = create_eventfd().unwrap();
+    let container =
+        Arc::new(IommufdContainer::with_ops(iommu_fd, Box::new(FakeIommufdOps(Arc::default()))).unwrap());
+
+    let raw = Arc::new(Mutex::new(sample_xhci_config_header()));
+    let (cfg, header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+    let bar_defs = discover_bars(&header, &[0x10000, 0, 0, 0, 0, 0]);
+
+    let irq_state = Arc::new(Mutex::new(FakeIrqState::default()));
+    let caps = VfioIrqCaps { intx_count: 1, msi_count: 4, msix_count: 4 };
+    let irqs = VfioIrqManager::with_ops(
+        PciBdf::new(0, 8, 0).requester_id(),
+        16,
+        caps,
+        Arc::new(FakeIrqBackend(Arc::clone(&irq_state))),
+        Box::new(FakeVfioIrqOps(Arc::clone(&irq_state))),
+    );
+
+    let bdf = PciBdf::new(0, 8, 0);
+    let dev = Arc::new(VfioPciDevice::new_for_test(
+        bdf,
+        create_eventfd().unwrap(),
+        container,
+        cfg,
+        bar_defs,
+        Arc::new(FailingStage2(Mutex::new(FailingStage2State::default()))),
+        irqs,
+    ));
+    let bus = PciBus::new();
+    bus.add_device(dev).unwrap();
+
+    // Enabling MEM|MASTER arms INTx.
+    bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
+    assert!(!irq_state.lock().unwrap().irqfds.is_empty());
+
+    // Disabling INTx clears active irqfds.
+    bus.config_write(
+        bdf,
+        0x04,
+        2,
+        u64::from(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE),
+    );
+    assert!(irq_state.lock().unwrap().irqfds.is_empty());
+
+    // reset_all must not re-arm INTx via trailing on_command_changed(0).
+    irq_state.lock().unwrap().vfio_calls.clear();
+    bus.reset_all();
+    {
+        let st = irq_state.lock().unwrap();
+        assert!(st.irqfds.is_empty(), "reset_all must leave INTx disarmed");
+        assert!(
+            !st.vfio_calls.iter().any(|c| c.0 == VFIO_PCI_INTX_IRQ_INDEX && !c.3.is_empty()),
+            "reset_all must not register INTx eventfds: {:?}",
+            st.vfio_calls
+        );
+    }
+
+    // Subsequent guest enable after warm reset re-arms INTx normally.
+    bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
+    assert!(!irq_state.lock().unwrap().irqfds.is_empty());
 }

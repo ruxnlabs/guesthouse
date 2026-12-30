@@ -5,6 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 const BASE: &[&str] = &["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 const AGENT: &[&str] = &[
@@ -38,7 +39,13 @@ const GRAPHICS: &[&str] = &[
     "GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT",
     "GUESTHOUSE_KOSM",
     "GUESTHOUSE_PVG_FRAME_DIR",
+    LENS_EVENTS,
+    LENS_VM_NAME,
 ];
+/// `1` enables optional off-by-default L0 JSONL event logging to `<run_dir>/lens-events.jsonl`.
+pub const LENS_EVENTS: &str = "GUESTHOUSE_LENS_EVENTS";
+/// Optional VM name stamped on `lens-events.jsonl` rows when [`LENS_EVENTS`] is enabled.
+pub const LENS_VM_NAME: &str = "GUESTHOUSE_VM_NAME";
 const JAIL: &[&str] = &["GUESTHOUSE_JAIL"];
 const BROKER: &[&str] = &["GUESTHOUSE_NO_FRAME_SYNC_BROKER"];
 const VMM: &[&str] = &["GUESTHOUSE_NVME_STATS", "GUESTHOUSE_NVME_POLL_US"];
@@ -61,6 +68,32 @@ fn matches_requirement(required: Option<&OsStr>, selected: Option<&OsStr>) -> bo
 }
 
 pub const OPEN_APP: &str = "GUESTHOUSE_OPEN_APP";
+
+/// A switch with a default: `1` turns it on, `0` off, and anything else leaves the default.
+pub fn switch(value: Option<&str>, default: bool) -> bool {
+    match value {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
+/// Whether optional off-by-default L0 Lens event logging is enabled in this process's environment.
+/// Cached once per process so the disabled hot path is a single branch with zero allocations.
+pub fn lens_events_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| switch(std::env::var(LENS_EVENTS).ok().as_deref(), false))
+}
+
+/// VM name to stamp on `lens-events.jsonl` rows: explicit `GUESTHOUSE_VM_NAME` when non-empty,
+/// otherwise `fallback` (or `"vm"` if `fallback` is empty).
+pub fn lens_vm_name(fallback: &str) -> String {
+    std::env::var(LENS_VM_NAME)
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| (!fallback.is_empty()).then(|| fallback.to_owned()))
+        .unwrap_or_else(|| "vm".to_owned())
+}
 
 /// Runtime switches for development builds only. Do not even look up a release override.
 pub fn development(name: &str) -> Option<OsString> {
@@ -230,6 +263,17 @@ mod tests {
         assert!(has(Child::Agent(dir), "GUESTHOUSE_DEBUG_PRESSURE"));
         assert!(!has(Child::Graphics, "GUESTHOUSE_DEBUG_PRESSURE"));
         assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_HOST"));
+        assert!(has(Child::Agent(dir), LENS_EVENTS));
+        assert!(has(Child::Agent(dir), LENS_VM_NAME));
+        assert!(has(Child::Graphics, LENS_EVENTS));
+        assert!(has(Child::Graphics, LENS_VM_NAME));
+        assert!(!has(Child::Vmm, LENS_EVENTS));
+        assert!(!has(Child::Helper, LENS_EVENTS));
+        assert!(!has(Child::Tool, LENS_EVENTS));
+        assert!(switch(Some("1"), false));
+        assert!(!switch(Some("0"), true));
+        assert!(!switch(None, false));
+        assert!(!switch(Some("true"), false));
         assert!(has(Child::Helper, "GUESTHOUSE_JAIL"));
         assert!(!has(Child::Tool, "GUESTHOUSE_JAIL"));
         assert!(has(Child::Agent(dir), "GUESTHOUSE_NVME_STATS"));

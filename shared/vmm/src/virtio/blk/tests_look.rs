@@ -115,6 +115,20 @@ fn the_driver_does_not_notify_a_thread_that_looks() {
 }
 
 #[test]
+fn a_pause_includes_a_write_published_just_before_the_kick() {
+    let mut driver = Driver::new();
+    for nth in 1..=4 {
+        driver.h.blk.flush_sync(SOON).unwrap();
+        driver.h.queue_req(VIRTIO_BLK_T_OUT, 0, A_WRITE);
+        driver.h.offer();
+        // The vCPU stops before checking the event. The worker is already asleep.
+        driver.h.blk.flush_sync(SOON).unwrap();
+        assert_eq!(driver.disk.flushes.lock().unwrap().last(), Some(&nth));
+        driver.h.bus.mmio64_device().write(driver.h.bar4_rel + 0x1000, 2, 0);
+    }
+}
+
+#[test]
 fn a_pause_a_reset_and_the_end_come_while_the_thread_looks() {
     let mut driver = Driver::new();
     for round in 1..=300 {

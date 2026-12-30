@@ -7,7 +7,7 @@
 
 use guesthouse_messages::standard::{StandardRecord, StandardSurface};
 use guesthouse_surface_data_core::nvidia::allocation::Blocks;
-use guesthouse_surface_data_core::{REFRESH_NOT_SPECIFIED, Surface, amd, nvidia};
+use guesthouse_surface_data_core::{REFRESH_NOT_SPECIFIED, Surface, amd, intel, nvidia};
 
 use super::bounds::Size;
 use crate::Vendor;
@@ -57,6 +57,9 @@ const AMD: Choices = Choices {
 const NVIDIA: Choices =
     Choices { shared_primary: Data::Vendors, shadow: Data::Ours, staging: Data::Ours, gdi: Data::Ours };
 
+const INTEL: Choices =
+    Choices { shared_primary: Data::Ours, shadow: Data::Ours, staging: Data::Ours, gdi: Data::Ours };
+
 const SHARED_PRIMARY: u32 = 1;
 const SHADOW: u32 = 2;
 const STAGING: u32 = 3;
@@ -66,6 +69,7 @@ fn choice(vendor: Vendor, kind: u32) -> Data {
     let choices = match vendor {
         Vendor::Amd => AMD,
         Vendor::Nvidia => NVIDIA,
+        Vendor::Intel => INTEL,
     };
     match kind {
         SHARED_PRIMARY => choices.shared_primary,
@@ -100,6 +104,7 @@ fn data_by(choice: Data, vendor: Vendor, surface: &StandardSurface) -> Option<Ve
         (Data::Vendors | Data::Programs, Vendor::Nvidia) => {
             nvidia::standard::data(&nvidia::ALLOCATION_617, surface)
         }
+        (Data::Vendors | Data::Programs, Vendor::Intel) => None,
     };
     Some(vendors.unwrap_or_else(|| surface.record_data()))
 }
@@ -124,6 +129,7 @@ pub fn described(vendor: Vendor, private_data: &[u8]) -> Option<Surface> {
     match vendor {
         Vendor::Amd => amd::allocation::described(private_data),
         Vendor::Nvidia => nvidia::allocation::described(private_data),
+        Vendor::Intel => intel::allocation::described(private_data),
     }
 }
 
@@ -131,6 +137,9 @@ pub fn described(vendor: Vendor, private_data: &[u8]) -> Option<Surface> {
 pub fn layout_in_words(vendor: Vendor, private_data: &[u8]) -> Option<String> {
     if vendor == Vendor::Nvidia {
         return nvidias_layout_in_words(private_data);
+    }
+    if vendor == Vendor::Intel {
+        return intels_layout_in_words(private_data);
     }
     let read = amd::allocation::parse(private_data).ok()?;
     let first = read.surfaces.first()?;
@@ -161,6 +170,20 @@ fn nvidias_layout_in_words(private_data: &[u8]) -> Option<String> {
     Some(format!("{width}x{height}, rows {pitch} apart, {lies}, {bytes} by its data"))
 }
 
+fn intels_layout_in_words(private_data: &[u8]) -> Option<String> {
+    let res = intel::allocation::Resource::parse(private_data).ok()?;
+    let surface = intel::allocation::described(private_data)?;
+    let linear_or_tile =
+        if res.linear() { "one after the other".into() } else { format!("tile mode {}", res.tile_mode) };
+    Some(format!(
+        "{}x{}, rows {} apart, {linear_or_tile}, {:#x} bytes",
+        surface.width,
+        surface.height,
+        res.pitch,
+        res.bytes()
+    ))
+}
+
 /// How many bytes there are from one row to the next, for a surface that the guest's kernel had described. Its
 /// processor goes by the same number, which it got with the answer.
 pub fn row_length(vendor: Vendor, private_data: &[u8]) -> Option<u32> {
@@ -170,7 +193,7 @@ pub fn row_length(vendor: Vendor, private_data: &[u8]) -> Option<u32> {
     match vendor {
         Vendor::Amd => Some(amd::allocation::parse(private_data).ok()?.surfaces.first()?.pitch),
         // A staging surface has our own record there.
-        Vendor::Nvidia => None,
+        Vendor::Nvidia | Vendor::Intel => None,
     }
 }
 
@@ -201,6 +224,9 @@ pub fn in_rows(vendor: Vendor, private_data: &[u8]) -> Option<InRows> {
     if vendor == Vendor::Nvidia {
         return nvidias_in_rows(private_data);
     }
+    if vendor == Vendor::Intel {
+        return intels_in_rows(private_data);
+    }
     let read = amd::allocation::parse(private_data).ok()?;
     let &[surface] = read.surfaces.as_slice() else { return None };
     let (width, height, pitch) = (surface.width, surface.height, surface.pitch);
@@ -213,6 +239,16 @@ pub fn in_rows(vendor: Vendor, private_data: &[u8]) -> Option<InRows> {
 
 /// The size of a picture that lies in blocks which only the card's driver reads. AMD's are left to whoever made them.
 pub fn in_blocks(vendor: Vendor, private_data: &[u8]) -> Option<Size> {
+    if vendor == Vendor::Intel {
+        let res = intel::allocation::Resource::parse(private_data).ok()?;
+        let surface = intel::allocation::described(private_data)?;
+        let sides = 1..=LONGEST_SIDE;
+        return (!res.linear()
+            && res.bits_per_pixel == 32
+            && sides.contains(&surface.width)
+            && sides.contains(&surface.height))
+        .then_some((surface.width, surface.height));
+    }
     if vendor != Vendor::Nvidia || !nvidia::allocation::has_blue_first(private_data) {
         return None;
     }
@@ -220,6 +256,16 @@ pub fn in_blocks(vendor: Vendor, private_data: &[u8]) -> Option<Size> {
     nvidia::allocation::rows(private_data)?.blocks?;
     let size = (surface.width, surface.height);
     [size.0, size.1].iter().all(|side| (1..=LONGEST_SIDE).contains(side)).then_some(size)
+}
+
+fn intels_in_rows(private_data: &[u8]) -> Option<InRows> {
+    let res = intel::allocation::Resource::parse(private_data).ok()?;
+    let surface = intel::allocation::described(private_data)?;
+    let pitch = u32::try_from(res.pitch).ok()?;
+    let has_sides = [surface.width, surface.height].iter().all(|side| (1..=LONGEST_SIDE).contains(side));
+    let has_pixels = u64::from(pitch) >= u64::from(surface.width) * 4 && pitch.is_multiple_of(4);
+    (res.linear() && res.bits_per_pixel == 32 && has_sides && has_pixels)
+        .then_some(InRows { size: (surface.width, surface.height), pitch })
 }
 
 fn nvidias_in_rows(private_data: &[u8]) -> Option<InRows> {
@@ -238,7 +284,7 @@ mod tests {
 
     use super::*;
 
-    const VENDORS: [Vendor; 2] = [Vendor::Amd, Vendor::Nvidia];
+    const VENDORS: [Vendor; 3] = [Vendor::Amd, Vendor::Nvidia, Vendor::Intel];
 
     fn surface(kind: u32, width: u32, height: u32) -> StandardSurface {
         // As the message's reader does it, where a row that is far too long wraps.

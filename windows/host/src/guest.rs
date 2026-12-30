@@ -627,7 +627,7 @@ mod linux_tests {
         );
         assert!(gpu.contains("driver: %s\\n      dhcp4: true\\n' \"$driver\" > \"$netplan\"\n"));
         assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -f /etc/guesthouse/desktop ] && ! modprobe"));
-        assert!(gpu.contains("if [ \"$on_hyper_v\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
+        assert!(gpu.contains("if [ \"$has_gpupv\" = yes ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then\n"));
         // systemd would say that hv_sock failed if virtio's module came first, so it is not asked for it there.
         let list = "/etc/modules-load.d/guesthouse-hv_sock.conf";
         let taken_away = gpu.split_once("if [ \"$on_hyper_v\" = no ]; then\n").unwrap().1;
@@ -643,7 +643,7 @@ mod linux_tests {
                 .starts_with("\"$files/guesthouse/guesthouse-hv_sock.conf\"")
         );
         assert_eq!(install.matches("guesthouse-hv_sock.conf\" \"$target").count(), 1);
-        let elsewhere = place("\nif [ \"$on_hyper_v\" = no ]; then\n    say ");
+        let elsewhere = place("\nif [ \"$has_gpupv\" = no ]; then\n    say ");
         assert!(elsewhere < place("\nelif ! modprobe dxgkrnl"));
         assert!(!gpu[..elsewhere].contains("modprobe dxgkrnl"));
     }

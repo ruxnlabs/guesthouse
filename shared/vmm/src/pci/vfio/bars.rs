@@ -336,8 +336,11 @@ impl VfioBar {
                     writable: meta.is_writable(),
                     owner: Arc::new(owner),
                 }),
-                Err(_) => {
-                    // Fall back to trapped pread/pwrite if the host kernel refuses mmap on this slice.
+                Err(err) => {
+                    eprintln!(
+                        "guesthouse-vmm: vfio BAR {} mmap failed at offset 0x{:x} size 0x{:x} ({err}); using trapped MMIO",
+                        def.index, slice.offset, slice.size
+                    );
                 }
             }
         }
@@ -352,11 +355,16 @@ impl VfioBar {
         })
     }
 
+    /// Return whether this BAR is currently mapped into Stage-2 at `ipa`.
+    pub fn is_mapped_at(&self, ipa: u64) -> bool {
+        *self.mapped_ipa.lock().unwrap_or_else(|e| e.into_inner()) == Some(ipa)
+    }
+
     /// Map all mappable sub-slices into Stage-2 at `ipa + slice.offset`. Rolls back on error.
-    pub fn map_into_stage2(&self, ipa: u64, stage2: &dyn Stage2Mapper) -> bool {
+    pub fn map_into_stage2(&self, ipa: u64, stage2: &dyn Stage2Mapper) -> Result<usize, VmmError> {
         let mut guard = self.mapped_ipa.lock().unwrap_or_else(|e| e.into_inner());
         if *guard == Some(ipa) {
-            return true;
+            return Ok(self.mmaps.len());
         }
         let mut installed: Vec<(u64, usize)> = Vec::with_capacity(self.mmaps.len());
         for entry in &self.mmaps {
@@ -364,7 +372,10 @@ impl VfioBar {
                 for (old_ipa, size) in installed.into_iter().rev() {
                     let _ = stage2.unmap(old_ipa, size);
                 }
-                return false;
+                return Err(VmmError::bad_argument(format!(
+                    "VFIO BAR {} Stage-2 IPA overflow at 0x{ipa:x} + 0x{:x}",
+                    self.def.index, entry.slice.offset
+                )));
             };
             // SAFETY: `entry.owner` keeps the page-aligned VFIO BAR mmap alive until unmap.
             let res = unsafe {
@@ -376,16 +387,16 @@ impl VfioBar {
                     Arc::clone(&entry.owner) as Arc<dyn std::any::Any + Send + Sync>,
                 )
             };
-            if res.is_err() {
+            if let Err(err) = res {
                 for (old_ipa, size) in installed.into_iter().rev() {
                     let _ = stage2.unmap(old_ipa, size);
                 }
-                return false;
+                return Err(err);
             }
             installed.push((slot_ipa, entry.owner.size()));
         }
         *guard = Some(ipa);
-        true
+        Ok(installed.len())
     }
 
     /// Unmap all mapped Stage-2 sub-slices for this BAR from `old_ipa`.

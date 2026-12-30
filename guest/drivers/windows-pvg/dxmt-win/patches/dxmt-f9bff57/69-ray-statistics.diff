@@ -1,0 +1,124 @@
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 474f02e..c313dc6 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -166,6 +166,7 @@ struct RayVariant;
+ struct RaySegment {
+   RaySegment *next;
+   RayAsk ask;
++  const RayRecord *record; // at ask.record
+   bool beside;
+   RayVariant *variant;
+   wmtcmd_compute_nop launch, rest;
+diff --git a/src/d3d12/d3d12_command_list_rays.inc b/src/d3d12/d3d12_command_list_rays.inc
+index 953912f..d7b0d9d 100644
+--- a/src/d3d12/d3d12_command_list_rays.inc
++++ b/src/d3d12/d3d12_command_list_rays.inc
+@@ -33,6 +33,7 @@
+     auto *segment = allocator_->AllocateCommandData<RaySegment>(1);
+     memset(segment, 0, sizeof(*segment));
+     segment->ask = ask;
++    segment->record = record;
+     // Behind the launch before there may be other work of this pass.
+     segment->beside = beside && pass->last_rays &&
+                       pass->cmd_tail == reinterpret_cast<wmtcmd_base *>(&pass->last_rays->rest);
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 175b530..baf65eb 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -30,6 +30,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <utility>
+ #include <vector>
+ #include "d3d10_1.h"
+diff --git a/src/d3d12/d3d12_command_queue_rays.inc b/src/d3d12/d3d12_command_queue_rays.inc
+index 427ae7d..3318e01 100644
+--- a/src/d3d12/d3d12_command_queue_rays.inc
++++ b/src/d3d12/d3d12_command_queue_rays.inc
+@@ -10,6 +10,48 @@
+   WMT::Reference<WMT::Buffer> ray_answers_; // under mutex_commit_
+   void *ray_answers_mapped_ = nullptr;
+ 
++  // With RUXN_RAY_STATS=1 the log tells now and then what the asking costs, and
++  // where programs keep their records: what is in memory of the CPU's could be
++  // read there.
++  struct RayStats {
++    uint64_t asks = 0, launches = 0, microseconds = 0, most = 0;
++    uint64_t cpu = 0, gpu = 0, unknown = 0, indirect = 0;
++    size_t shaders = 0;
++    int on = -1;
++  } ray_stats_; // under mutex_commit_
++
++  bool
++  CountRays() {
++    if (ray_stats_.on < 0) {
++      char value[2];
++      ray_stats_.on = GetEnvironmentVariableA("RUXN_RAY_STATS", value, sizeof(value)) == 1 && value[0] == '1';
++    }
++    return ray_stats_.on;
++  }
++
++  void
++  NoteAsk(RaySegment *const *segments, uint32_t n, std::chrono::steady_clock::time_point start) {
++    auto &s = ray_stats_;
++    auto us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
++    s.asks++;
++    s.launches += n;
++    s.microseconds += us;
++    s.most = std::max(s.most, us);
++    for (uint32_t i = 0; i < n; ++i) {
++      uint64_t address, offset;
++      memcpy(&address, segments[i]->record->desc, sizeof(address));
++      s.indirect += segments[i]->ask.source != 0;
++      s.shaders = std::max(s.shaders, segments[i]->variant->each.size());
++      auto *buffer = device_->LookupBufferByVA(address, 32, &offset);
++      ++(!buffer ? s.unknown : buffer->flags().test(BufferAllocationFlag::CpuInvisible) ? s.gpu : s.cpu);
++    }
++    if (s.asks & (s.asks - 1) && s.asks % 1000)
++      return;
++    WARN("rays: asked ", s.asks, " times for ", s.launches, " launches, ", s.microseconds / s.asks, " us each, at most ",
++         s.most, "; records in memory of the CPU's ", s.cpu, ", of the GPU's ", s.gpu, ", unknown ", s.unknown,
++         "; indirect ", s.indirect, "; up to ", s.shaders, " ray generation shaders in an object");
++  }
++
+   bool
+   HaveRayAnswers() {
+     if (ray_answers_)
+@@ -78,11 +120,14 @@
+       end();
+       if (visibility_buffer)
+         scope.inflight->visibility_buffers.push_back(visibility_buffer);
++      auto start = std::chrono::steady_clock::now();
+       WMT::Reference<WMT::CommandBuffer> handed = scope.inflight->cmdbuf;
+       scope.Turn();
+       handed.waitUntilCompleted();
+       std::atomic_thread_fence(std::memory_order_acquire);
+       memcpy(answers, queue.ray_answers_mapped_, sizeof(RayAnswer) * n);
++      if (queue.CountRays())
++        queue.NoteAsk(segments, n, start);
+       begin();
+       return true;
+     }
+@@ -98,9 +143,16 @@
+         return true;
+       }
+       auto &kernels = queue.device_->GetRayKernels();
+-      if (!kernels.build(found->second)) {
+-        ERR("DispatchRays: no kernel for ray generation shader 0x", std::hex, shader, std::dec);
+-        return false;
++      if (!kernels.ready(found->second)) {
++        auto start = std::chrono::steady_clock::now();
++        if (!kernels.build(found->second)) {
++          ERR("DispatchRays: no kernel for ray generation shader 0x", std::hex, shader, std::dec);
++          return false;
++        }
++        if (queue.CountRays())
++          WARN("rays: ray generation shader 0x", std::hex, shader, std::dec, " was converted in ",
++               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
++               " ms at its first launch");
+       }
+       kernels.launched(*found->second);
+       kernel = found->second;

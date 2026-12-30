@@ -95,7 +95,8 @@ impl SessionPipe {
         is_sent
     }
 
-    fn write(&self, mut rest: &[u8]) -> bool {
+    /// Writes all of it, for one thread at a time; whether it went.
+    pub fn write(&self, mut rest: &[u8]) -> bool {
         while !rest.is_empty() {
             // SAFETY: the bytes live until the call is over, which `transfer` waits for.
             let written = self.transfer(|pipe, overlapped| unsafe {
