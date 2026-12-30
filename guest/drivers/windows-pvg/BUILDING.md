@@ -163,6 +163,8 @@ A program whose GPU work legally takes longer needs a higher limit, in milliseco
 
 Anything but a number means 10 s. A second limit is fixed: when the Mac's helper has work of the program and gets no further with it for 600 s, it is taken to hang, and the device is removed too. The log names which of the two it was. Neither counts while the Mac sleeps or the virtual machine is paused.
 
+`d3d12guard.exe system submit` and `system wait` try the path with 4 s of short jobs and a limit of 1 s, `d3d12guard.exe system counts` the limits of indirect dispatches.
+
 ## Checking private placed buffers
 
 Winemetal can keep a Metal buffer view after the guest releases its

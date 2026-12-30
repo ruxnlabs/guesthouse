@@ -85,6 +85,8 @@ cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11
 cp "$src/pvg_buffer_ranges.hpp" "$out/src/src/d3d12/"
 # The sample positions its 32-sample-positions.diff hands over.
 cp "$src/pvg_sample_positions.h" "$out/src/src/d3d12/"
+# The indirect dispatch bounds its 43-dispatch-guard.diff checks.
+cp "$src/pvg_dispatch_guard.hpp" "$out/src/src/d3d12/"
 
 # The stand-in's two libraries, from the triangle's shaders (standin/):
 # glslang and our airc, nothing of the host vendor's.
@@ -556,6 +558,8 @@ for arch in arm64 x64; do
 		-ldxgi -ld3d12 -ldxguid
 	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12logic.c" \
 		-o "$out/obj/d3d12logic$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
+	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12guard.c" \
+		-o "$out/obj/d3d12guard$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12conservative.c" \
 		-o "$out/obj/d3d12conservative$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	build_d3d12more "$arch_cc" "$suffix"
@@ -599,6 +603,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
 	"$out/obj/d3d12multi.exe" "$out/obj/d3d12multi-x64.exe" \
+	"$out/obj/d3d12guard.exe" "$out/obj/d3d12guard-x64.exe" \
 	"$out/obj/spin.exe" "$out/obj/bltwin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
