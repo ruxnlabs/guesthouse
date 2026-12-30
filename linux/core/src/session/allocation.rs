@@ -112,6 +112,17 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         on_card.map(|allocation| allocation.size).fold(0, u64::saturating_add)
     }
 
+    /// The memory first locks moved off the card, to pages of the host's that the guest shares.
+    /// It is held to the guest's RAM, or to its video memory if that is more, as the guest takes
+    /// these for video memory and nothing else counts them.
+    pub(super) fn locked_in_use(&self) -> u64 {
+        let locked = self
+            .allocations
+            .values()
+            .filter(|allocation| allocation.guest_address.is_some() && !allocation.in_video_for_cpu);
+        locked.map(|allocation| whole_pages(allocation.size)).fold(0, u64::saturating_add)
+    }
+
     /// The bytes and the count of the allocations that hold memory on the card, or in system
     /// memory the card reaches when `spilled`: all of them, or one process's.
     pub(super) fn memory_held(&self, owner: Option<u32>, spilled: bool) -> (u64, u32) {
@@ -611,6 +622,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let size = allocation.size;
         if allocation.in_video_for_cpu {
             return self.lock_in_vram(handle, memory, size, out);
+        }
+        let limits = &self.config.limits;
+        let room = limits.system_budget.max(limits.video_budget);
+        if self.locked_in_use().saturating_add(whole_pages(size)) > room {
+            log::warn!("a lock of {size:#x} bytes would take the locked memory past {room:#x}");
+            self.first_locks_waited.remove(&handle);
+            lock_answer(Status::NO_MEMORY, 0, out);
+            return Ok(());
         }
         let preserve = self.work_started > 0 && !allocation.mappings.is_empty();
         if preserve && !self.first_locks_waited.remove(&handle) {
