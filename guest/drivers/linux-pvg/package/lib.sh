@@ -175,23 +175,32 @@ pvg_kosm_x86_build() {
 	if [ -f "${PVG_KOSM_X86:-}" ]; then echo no; else echo "${PVG_KOSM_X86_BUILD:-}"; fi
 }
 
+# Usage: pvg_write_manifest_files OUT VERSION FILE...
+# Writes the manifest for the exact files listed in OUT.
+pvg_write_manifest_files() {
+	m_out=$1 m_ver=$2
+	shift 2
+	(
+		cd "$m_out" || exit 1
+		first=yes
+		printf '{"version": "%s", "files": [\n' "$m_ver"
+		for f in "$@"; do
+			[ -f "$f" ] || { echo "$f is missing" >&2; exit 1; }
+			[ $first = yes ] || printf ',\n'
+			first=no
+			printf '  {"name": "%s", "as": "%s", "sha256": "%s"}' "$(pvg_published_name "$m_ver" "$f")" "$f" "$(pvg_sha256 "$f")"
+		done
+		printf '\n]}\n'
+	) > "$m_out/$pvg_manifest_name.part"
+	mv "$m_out/$pvg_manifest_name.part" "$m_out/$pvg_manifest_name"
+}
+
 # Usage: pvg_write_manifest OUT VERSION. The manifest beside the files in OUT,
 # in the shape of the Windows one: every file once, its published name, its
 # name in the package and its SHA-256.
 pvg_write_manifest() {
-	(
-		cd "$1" || exit 1
-		first=yes
-		printf '{"version": "%s", "files": [\n' "$2"
-		for f in $(pvg_package_files "$2"); do
-			[ -f "$f" ] || { echo "$f is missing" >&2; exit 1; }
-			[ $first = yes ] || printf ',\n'
-			first=no
-			printf '  {"name": "%s", "as": "%s", "sha256": "%s"}' "$(pvg_published_name "$2" "$f")" "$f" "$(pvg_sha256 "$f")"
-		done
-		printf '\n]}\n'
-	) > "$1/$pvg_manifest_name.part"
-	mv "$1/$pvg_manifest_name.part" "$1/$pvg_manifest_name"
+	# shellcheck disable=SC2046 # package file names have no spaces
+	pvg_write_manifest_files "$1" "$2" $(pvg_package_files "$2")
 }
 
 # Usage: pvg_publish_folder OUT VERSION PUBLISH. Copies the package in OUT
@@ -199,6 +208,17 @@ pvg_write_manifest() {
 pvg_publish_folder() {
 	mkdir -p "$3"
 	for f in $(pvg_package_files "$2"); do
+		cp "$1/$f" "$3/$(pvg_published_name "$2" "$f")"
+	done
+	cp "$1/$pvg_manifest_name" "$3/"
+}
+
+# Usage: pvg_publish_manifest_files OUT VERSION PUBLISH. Copies every file
+# listed in OUT/$pvg_manifest_name into PUBLISH under its published name,
+# plus the manifest itself.
+pvg_publish_manifest_files() {
+	mkdir -p "$3"
+	for f in $(jq -r '.files[].as' "$1/$pvg_manifest_name"); do
 		cp "$1/$f" "$3/$(pvg_published_name "$2" "$f")"
 	done
 	cp "$1/$pvg_manifest_name" "$3/"

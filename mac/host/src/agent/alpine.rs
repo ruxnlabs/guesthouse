@@ -23,13 +23,22 @@ const PROTECTED: &str = "etc/apk/protected_paths.d/guesthouse-kosm.list";
 
 /// Keep both the original ISO and machine.json untouched. The extra disc exists
 /// for this QEMU process only. The serial console still works if preparation fails.
-pub(super) fn prepare(launch: &mut Launch) -> Option<TempDir> {
+pub(super) fn prepare_with_downloads(launch: &mut Launch, downloads: Option<&Path>) -> Option<TempDir> {
     let iso = launch.installer.as_deref()?;
     if !launch.manual_linux || launch.answer_disc.is_some() || launch.installer_boot.is_some() {
         return None;
     }
     let version = standard_iso(iso)?;
-    let bundle = driver_bundle(&version);
+    let bundled = driver_bundle(&version);
+    let bundle = match (version.starts_with("3.25."), downloads) {
+        (true, Some(dir)) => crate::install::driver::resolve_package_of(
+            &crate::install::driver::LINUX_ALPINE,
+            &mut crate::install::fetch::CurlTransport,
+            dir,
+            bundled,
+        ),
+        _ => bundled,
+    };
     match overlay(&launch.run_dir, bundle.as_deref(), launch.memory_mb) {
         Ok(dir) => {
             launch.answer_disc = Some(dir.path().join("display.iso"));

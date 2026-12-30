@@ -300,3 +300,118 @@ fn a_package_no_release_key_signed_is_not_fetched() {
     assert_eq!(package_files(&folder).unwrap().len(), REQUIRED.len());
     let _ = fs::remove_dir_all(dir);
 }
+
+struct PackageSite {
+    base: &'static str,
+    manifest: &'static str,
+    folder: PathBuf,
+    offline: bool,
+}
+
+impl Transport for PackageSite {
+    fn head(&mut self, url: &str) -> Result<fetch::Head, FetchError> {
+        if self.offline {
+            return Err(FetchError::new("offline"));
+        }
+        let name = url.strip_prefix(self.base).ok_or_else(|| FetchError::new("wrong base"))?;
+        let length = fs::metadata(self.folder.join(name)).map_err(|e| FetchError::new(e.to_string()))?.len();
+        Ok(fetch::Head { length: Some(length), ranges: true })
+    }
+
+    fn get_from(
+        &mut self,
+        url: &str,
+        from: u64,
+        out: &mut dyn std::io::Write,
+        _progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(), FetchError> {
+        if self.offline {
+            return Err(FetchError::new("offline"));
+        }
+        let name = url.strip_prefix(self.base).ok_or_else(|| FetchError::new("wrong base"))?;
+        let bytes = fs::read(self.folder.join(name)).map_err(|e| FetchError::new(e.to_string()))?;
+        out.write_all(&bytes[from as usize..]).map_err(|e| FetchError::new(e.to_string()))
+    }
+
+    fn text(&mut self, url: &str) -> Result<String, FetchError> {
+        if self.offline {
+            return Err(FetchError::new("offline"));
+        }
+        let expected = format!("{}{}", self.base, self.manifest);
+        if url != expected {
+            return Err(FetchError::new("wrong manifest url"));
+        }
+        fs::read_to_string(self.folder.join(self.manifest)).map_err(|e| FetchError::new(e.to_string()))
+    }
+
+    fn release_keys(&self) -> Vec<&'static str> {
+        vec![stand_in_key().1.as_str()]
+    }
+}
+
+fn publish_named(folder: &Path, package: &Package, version: &str, names: &[&str], sign_manifest: bool) {
+    fs::create_dir_all(folder).unwrap();
+    let mut entries = Vec::new();
+    for name in names {
+        let published_name = format!("guesthouse-linux-driver-{version}-{name}");
+        fs::write(folder.join(&published_name), name).unwrap();
+        let sum = fetch::sha256_of(&folder.join(&published_name)).unwrap();
+        entries.push(format!(r#"{{"name":"{published_name}","as":"{name}","sha256":"{sum}"}}"#));
+    }
+    let text = format!(r#"{{"version":"{version}","files":[{}]}}"#, entries.join(","));
+    let final_text = if sign_manifest {
+        driver_manifest::sign(&text, package.manifest, &stand_in_key().0).unwrap()
+    } else {
+        text
+    };
+    fs::write(folder.join(package.manifest), final_text).unwrap();
+}
+
+#[test]
+fn alpine_and_kali_resolve_signed_fetch_then_cached_then_bundled() {
+    let dir = scratch("alpine-kali");
+    let cases: [(&Package, &[&str]); 2] = [
+        (
+            &LINUX_ALPINE,
+            &[
+                "guesthouse-kosm-lts-0.1.28.7.3.11.0-r2.apk",
+                "guesthouse-kosm-mesa-0.1.28-r7.apk",
+                "guesthouse-kosm-mesa-openrc-0.1.28-r7.apk",
+                "builder-69f12345.rsa.pub",
+                "APKINDEX.tar.gz",
+                "SHA256SUMS",
+            ],
+        ),
+        (&LINUX_KALI, &["guesthouse-kosm-kmod.deb", "guesthouse-kosm-mesa.deb", "SHA256SUMS"]),
+    ];
+    for (package, names) in cases {
+        let sub = dir.join(package.folder);
+        let site_dir = sub.join("site");
+        let downloads = sub.join("downloads");
+        let bundled = sub.join("bundled");
+        fs::create_dir_all(&bundled).unwrap();
+
+        // Unsigned manifest is refused, falling back to bundled.
+        publish_named(&site_dir, package, "0.1.28", names, false);
+        let mut site = PackageSite {
+            base: package.base,
+            manifest: package.manifest,
+            folder: site_dir.clone(),
+            offline: false,
+        };
+        assert_eq!(
+            resolve_package_of(package, &mut site, &downloads, Some(bundled.clone())),
+            Some(bundled.clone())
+        );
+
+        // Signed manifest fetches cleanly.
+        publish_named(&site_dir, package, "0.1.28", names, true);
+        let fetched = resolve_package_of(package, &mut site, &downloads, Some(bundled.clone())).unwrap();
+        assert_eq!(fetched, downloads.join(package.folder).join("0.1.28"));
+
+        // Offline falls back to the verified cached version, not bundled.
+        site.offline = true;
+        assert_eq!(resolve_package_of(package, &mut site, &downloads, Some(bundled.clone())), Some(fetched));
+    }
+    let _ = fs::remove_dir_all(dir);
+}

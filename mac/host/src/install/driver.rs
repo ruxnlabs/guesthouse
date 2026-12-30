@@ -71,6 +71,12 @@ pub const LINUX_FEDORA_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-lin
 /// Where it serves the Debian guest's package: a project of its own, published by
 /// `.github/workflows/linux-package.yml`.
 pub const LINUX_DEBIAN_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-debian/";
+/// Where it serves the Alpine 3.25 guest's package (APKs): published by
+/// `.github/workflows/linux-package.yml`.
+pub const LINUX_ALPINE_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-alpine/";
+/// Where it serves the Kali 2026.3 guest's package (.deb files): published by
+/// `.github/workflows/linux-package.yml`.
+pub const LINUX_KALI_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-kali/";
 /// Where it serves the Windows driver's package: a project of its own, published by
 /// `.github/workflows/windows-pvg.yml`.
 pub const WINDOWS_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-windows-driver/";
@@ -124,6 +130,24 @@ pub const LINUX_DEBIAN: Package =
 /// Fedora's: made on Fedora 45 as RPMs, with the same `install.sh` and manifest.
 pub const LINUX_FEDORA: Package =
     Package { base: LINUX_FEDORA_BASE_URL, folder: "linux-driver-fedora", ..LINUX };
+
+/// Alpine 3.25's APKs, signing public key, APKINDEX and SHA256SUMS.
+pub const LINUX_ALPINE: Package = Package {
+    base: LINUX_ALPINE_BASE_URL,
+    manifest: "guesthouse-linux-driver-latest.json",
+    folder: "linux-driver-alpine",
+    required: &["APKINDEX.tar.gz", "SHA256SUMS"],
+    manifest_in_guest: false,
+};
+
+/// Kali 2026.3's two `.deb` packages and SHA256SUMS.
+pub const LINUX_KALI: Package = Package {
+    base: LINUX_KALI_BASE_URL,
+    manifest: "guesthouse-linux-driver-latest.json",
+    folder: "linux-driver-kali",
+    required: &["guesthouse-kosm-kmod.deb", "guesthouse-kosm-mesa.deb", "SHA256SUMS"],
+    manifest_in_guest: false,
+};
 
 /// Files that hold a private key. A package with one is refused, whoever made it.
 const PRIVATE_KEY_ENDINGS: [&str; 5] = [".pfx", ".p12", ".pvk", ".key", ".snk"];
@@ -323,6 +347,28 @@ pub(super) fn release_files(package: &Package, folder: &Path, keys: &[&str]) -> 
 
 pub(super) fn kept_release_files(package: &Package, downloads: &Path, keys: &[&str]) -> Option<Vec<PathBuf>> {
     cached_versions(package, downloads)?.find_map(|dir| release_files(package, &dir, keys))
+}
+
+/// Newest cached version directory whose manifest is signed by `keys` and whose files match SHA-256.
+pub(crate) fn kept_signed_package_of(package: &Package, downloads: &Path, keys: &[&str]) -> Option<PathBuf> {
+    cached_versions(package, downloads)?.find(|dir| release_files(package, dir, keys).is_some())
+}
+
+/// Fetches a signed package from `files.ruxn.com`, falling back to a verified cached version and
+/// finally to an app-bundled resource folder.
+pub(crate) fn resolve_package_of(
+    package: &Package,
+    transport: &mut dyn Transport,
+    downloads: &Path,
+    bundled: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Ok(dir) = fetch_package_of(package, transport, downloads) {
+        return Some(dir);
+    }
+    if let Some(dir) = kept_signed_package_of(package, downloads, &transport.release_keys()) {
+        return Some(dir);
+    }
+    bundled
 }
 
 pub fn kept_package_of(package: &Package, downloads: &Path) -> Option<PathBuf> {

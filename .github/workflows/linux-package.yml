@@ -109,12 +109,54 @@ jobs:
           path: target/linux-pvg/package
           retention-days: 14
 
+  build-alpine:
+    name: package on Alpine 3.25 arm64
+    runs-on: ubuntu-24.04-arm
+    container: alpine:3.25
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Alpine APKs
+        run: |
+          set -eu
+          sh guest/drivers/linux-pvg/package/alpine/build.sh target/linux-pvg/alpine
+          . guest/drivers/linux-pvg/package/lib.sh
+          out=target/linux-pvg/alpine/3.25/aarch64
+          version=$(tr -d '[:space:]' < guest/drivers/linux-pvg/package/version.txt)
+          files=$(cd "$out" && ls -1 guesthouse-kosm-lts-*.apk guesthouse-kosm-mesa-*.apk guesthouse-kosm-mesa-openrc-*.apk ./*.rsa.pub APKINDEX.tar.gz SHA256SUMS | sed 's|^\./||')
+          # shellcheck disable=SC2086 # APK filenames have no spaces
+          pvg_write_manifest_files "$out" "$version" $files
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-driver-package-alpine
+          path: target/linux-pvg/alpine/3.25/aarch64
+          retention-days: 14
+
+  build-kali:
+    name: package on Kali 2026.3 arm64
+    runs-on: ubuntu-24.04-arm
+    container: kalilinux/kali-rolling
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Kali packages
+        run: sh guest/drivers/linux-pvg/package/kali/build-here.sh "$PWD" target/linux-pvg/kali
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-driver-package-kali
+          path: target/linux-pvg/kali
+          retention-days: 14
+
   publish:
     name: put ${{ matrix.system }} on files.ruxn.com
     # Not skipped when the other system's build failed (!cancelled() runs after a failed need); this
     # system's own failed build leaves no artifact, and its download step fails.
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-    needs: build
+    needs: [build, build-alpine, build-kali]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -132,9 +174,18 @@ jobs:
             project: guesthouse-linux-driver-fedora
             # Fedora's files are .rpm, named with this release: lib.sh lists them when it is given.
             rpm_release: 1.fc45
+          - system: alpine
+            artifact: linux-driver-package-alpine
+            project: guesthouse-linux-driver-alpine
+            dynamic_files: "true"
+          - system: kali
+            artifact: linux-driver-package-kali
+            project: guesthouse-linux-driver-kali
+            dynamic_files: "true"
     env:
       PROJECT: ${{ matrix.project }}
       PVG_RPM_RELEASE: ${{ matrix.rpm_release }}
+      DYNAMIC_FILES: ${{ matrix.dynamic_files }}
     permissions:
       contents: read
       id-token: write
@@ -153,7 +204,13 @@ jobs:
           version=$(jq -r .version "package/$pvg_manifest_name")
           [ "$version" = "$(cat guest/drivers/linux-pvg/package/version.txt)" ]
           printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
-          for f in $(pvg_package_files "$version"); do
+          if [ "${DYNAMIC_FILES:-}" = true ]; then
+            list=$(jq -r '.files[].as' "package/$pvg_manifest_name")
+            [ -n "$list" ]
+          else
+            list=$(pvg_package_files "$version")
+          fi
+          for f in $list; do
             # A file the list names and the package doesn't have is a wrong list, not an empty match.
             [ -f "package/$f" ]
             want=$(jq -r --arg f "$f" '.files[] | select(.as == $f) | .sha256' "package/$pvg_manifest_name")
@@ -172,15 +229,21 @@ jobs:
             echo "up=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ "${DYNAMIC_FILES:-}" = true ]; then
+            list=$(jq -r '.files[].as' "package/$pvg_manifest_name")
+          else
+            list=$(pvg_package_files "$VERSION")
+          fi
           # A file of this version that's up already (from a run that stopped before the manifest)
           # never changes: take it as it is, and make the manifest from what's really up.
-          for f in $(pvg_package_files "$VERSION"); do
+          for f in $list; do
             if curl -fsL -o published "$site/$(pvg_published_name "$VERSION" "$f")"; then
               echo "$f is up already; using it as it is."
               mv published "package/$f"
             fi
           done
-          pvg_write_manifest package "$VERSION"
+          # shellcheck disable=SC2086 # package file names have no spaces
+          pvg_write_manifest_files package "$VERSION" $list
       - name: Build the manifest signer
         run: cargo build --locked --release -p guesthouse-update-check --example release_key
       - name: Sign the manifest with the release key
@@ -215,9 +278,15 @@ jobs:
             fi
             exit 0
           fi
-          pvg_publish_folder package "$VERSION" publish
+          if [ "${DYNAMIC_FILES:-}" = true ]; then
+            pvg_publish_manifest_files package "$VERSION" publish
+            list=$(jq -r '.files[].as' "package/$pvg_manifest_name")
+          else
+            pvg_publish_folder package "$VERSION" publish
+            list=$(pvg_package_files "$VERSION")
+          fi
           files=
-          for f in $(pvg_package_files "$VERSION"); do
+          for f in $list; do
             files="$files publish/$(pvg_published_name "$VERSION" "$f")"
           done
           # shellcheck disable=SC2086 # the names have no spaces

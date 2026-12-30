@@ -26,7 +26,12 @@ const PACKAGES: [&str; 2] = ["guesthouse-kosm-kmod.deb", "guesthouse-kosm-mesa.d
 // separator changes, so the installed kernel keeps its normal consoles.
 const ARGS: &str = "net.ifnames=0 console=tty1 preseed/file=/cdrom/simple-cdd/default.preseed simple-cdd/profiles=kali,offline --- quiet";
 
+#[cfg(test)]
 pub(super) fn prepare(launch: &mut Launch) -> Option<TempDir> {
+    prepare_with_downloads(launch, None)
+}
+
+pub(super) fn prepare_with_downloads(launch: &mut Launch, downloads: Option<&Path>) -> Option<TempDir> {
     let iso = launch.installer.as_deref()?;
     // The prepared kernel is the installer's own, so a guest that restarts would install again.
     if !launch.manual_linux
@@ -38,7 +43,17 @@ pub(super) fn prepare(launch: &mut Launch) -> Option<TempDir> {
     {
         return None;
     }
-    match stage(iso, &launch.run_dir, driver_bundle().as_deref()) {
+    let bundled = driver_bundle();
+    let bundle = match downloads {
+        Some(dir) => crate::install::driver::resolve_package_of(
+            &crate::install::driver::LINUX_KALI,
+            &mut crate::install::fetch::CurlTransport,
+            dir,
+            bundled,
+        ),
+        None => bundled,
+    };
+    match stage(iso, &launch.run_dir, bundle.as_deref()) {
         Ok((dir, boot)) => {
             launch.installer_boot = Some(boot);
             Some(dir)

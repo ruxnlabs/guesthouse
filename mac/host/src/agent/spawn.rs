@@ -291,7 +291,11 @@ impl Agent {
         launch: &mut Launch,
         vmm: VmmSpawn<'_>,
     ) -> Result<impl FnOnce() + use<>, String> {
-        let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
+        let downloads = (!self.shared.config.install.fake)
+            .then(|| self.shared.config.machines.parent().map(|p| p.join("Downloads")))
+            .flatten();
+        let overlay = alpine::prepare_with_downloads(launch, downloads.as_deref())
+            .or_else(|| kali::prepare_with_downloads(launch, downloads.as_deref()));
         let run_dir = &launch.run_dir;
         let _ = fs::write(
             run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
