@@ -5,12 +5,18 @@ use guesthouse_messages::wire::{align_up, checked_align_up};
 /// Ranges are made and joined in these units.
 pub const GUEST_RANGE_GRAIN: u64 = 64 << 10;
 
+/// How much may come back before the host is given what lies free. Ranges are handed out again
+/// with their memory still behind them, which is quick, and this is the most that waits so.
+pub const MOST_KEPT_FREE: u64 = 256 << 20;
+
 /// First-fit over a sorted free list, falling back on fresh space at the end.
 #[derive(Debug, Default)]
 pub struct GuestRanges {
     /// (address, size), in address order, with neighbours joined.
     free: Vec<(u64, u64)>,
     used: u64,
+    /// The bytes that came back since the host was last given what lay free.
+    came_back: u64,
 }
 
 impl GuestRanges {
@@ -40,6 +46,7 @@ impl GuestRanges {
     /// Takes a range back, joining it to any free neighbours.
     pub fn release(&mut self, address: u64, size: u64) {
         let size = align_up(size, GUEST_RANGE_GRAIN);
+        self.came_back = self.came_back.saturating_add(size);
         let index = self.free.partition_point(|&entry| entry < (address, size));
         self.free.insert(index, (address, size));
         if let Some(&(next, next_size)) = self.free.get(index + 1)
@@ -55,6 +62,16 @@ impl GuestRanges {
                 self.free.remove(index);
             }
         }
+    }
+
+    /// Every free range, once enough has come back that the host should have their memory, and
+    /// none until then. Nothing uses a free range, so its memory can go.
+    pub fn free_to_give_up(&mut self) -> &[(u64, u64)] {
+        if self.came_back < MOST_KEPT_FREE {
+            return &[];
+        }
+        self.came_back = 0;
+        &self.free
     }
 }
 
@@ -107,6 +124,21 @@ mod tests {
         assert_eq!(ranges.take(LIMIT, START, LIMIT), None);
         assert_eq!(ranges.take(LIMIT - START, START, LIMIT), Some((START, false)));
         assert_eq!(ranges.take(1, START, LIMIT), None);
+    }
+
+    #[test]
+    fn what_lies_free_is_given_up_once_enough_has_come_back_and_not_before() {
+        let mut ranges = GuestRanges::new();
+        let limit = START + 2 * MOST_KEPT_FREE;
+        let (small, _) = ranges.take(GRAIN, START, limit).unwrap();
+        let (held, _) = ranges.take(GRAIN, START, limit).unwrap();
+        let (large, _) = ranges.take(MOST_KEPT_FREE, START, limit).unwrap();
+        ranges.release(small, GRAIN);
+        assert!(ranges.free_to_give_up().is_empty(), "a little is kept for the next to take");
+        ranges.release(large, MOST_KEPT_FREE);
+        assert_eq!(ranges.free_to_give_up(), [(small, GRAIN), (large, MOST_KEPT_FREE)]);
+        assert!(ranges.free_to_give_up().is_empty(), "and the count starts again");
+        assert_eq!(held, small + GRAIN);
     }
 
     #[test]

@@ -193,6 +193,20 @@ impl GuestMemory for SharedMemory {
         Ok(())
     }
 
+    fn give_up(&mut self, address: u64, length: u64) {
+        let Ok(offset) = self.offset_of(address, length) else { return };
+        let flags = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        // SAFETY: a call on this process's own descriptor, which changes no mapping.
+        let done =
+            unsafe { libc::fallocate(self.window_file.as_raw_fd(), flags, offset as i64, length as i64) };
+        if done != 0 {
+            log::debug!(
+                "giving up {length:#x} bytes of the window at {address:#x}: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+
     fn host_address(&self, address: u64, length: u64) -> Result<u64, MemoryError> {
         Ok(self.window as u64 + self.offset_of(address, length)? as u64)
     }
@@ -439,6 +453,24 @@ mod tests {
         assert!(memory.host_address(window_base() - 0x1000, 0x1000).is_err());
         assert!(memory.host_address(u64::MAX, 2).is_err());
         fs::remove_file(window).unwrap();
+    }
+
+    #[test]
+    fn window_memory_given_up_goes_back_to_the_host_and_reads_as_zeroes() {
+        use std::os::unix::fs::MetadataExt;
+        let window = temporary_file("give-up", &[0xFF; 0x40_0000]);
+        let mut memory = window_only(&window);
+        let before = std::fs::metadata(&window).unwrap().blocks();
+        let base = memory.window().unwrap().start;
+        memory.give_up(base + 0x10_0000, 0x20_0000);
+        let after = std::fs::metadata(&window).unwrap().blocks();
+        assert!(before - after >= 0x20_0000 / 512, "{before} blocks before, {after} after");
+        let mut read = [0xAA; 8];
+        assert_eq!(memory.read_bytes(base + 0x10_0000, &mut read), 8);
+        assert_eq!(read, [0; 8]);
+        assert_eq!(memory.read_bytes(base + 0x30_0000, &mut read), 8);
+        assert_eq!(read, [0xFF; 8], "what is in use stays");
+        memory.give_up(base + 0x40_0000, 0x1000);
     }
 
     #[test]
