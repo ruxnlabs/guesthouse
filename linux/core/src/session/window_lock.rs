@@ -120,10 +120,20 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         (self.window.kept.len(), self.window.returning.len())
     }
 
+    /// A range of the window nothing uses any more can be handed out again. Once enough has come
+    /// back, the host is given the memory behind every free one, so a guest that locked a great
+    /// deal and freed it does not hold the host's memory for as long as it runs.
+    pub(super) fn release_window_range(&mut self, address: u64, length: u64) {
+        self.guest_ranges.release(address, length);
+        for &(address, length) in self.guest_ranges.free_to_give_up() {
+            self.memory.give_up(address, length);
+        }
+    }
+
     /// QEMU has restored the range at `address`, which can be handed out again.
     pub fn window_restored(&mut self, address: u64) {
         match self.window.returning.remove(&address) {
-            Some(length) => self.guest_ranges.release(address, length),
+            Some(length) => self.release_window_range(address, length),
             None => log::warn!("QEMU restored {address:#x}, which wasn't on its way back"),
         }
     }

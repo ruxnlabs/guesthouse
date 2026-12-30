@@ -120,6 +120,10 @@ pub trait GuestMemory {
 
     fn zero(&mut self, address: u64, length: u64) -> Result<(), MemoryError>;
 
+    /// Gives the host back the memory behind a stretch of the window that nothing uses. It reads as
+    /// zeroes afterward, and takes memory again when it is written.
+    fn give_up(&mut self, _address: u64, _length: u64) {}
+
     /// Where `length` bytes at a window address are in this process. All of them must be in the
     /// window.
     fn host_address(&self, address: u64, length: u64) -> Result<u64, MemoryError>;

@@ -167,7 +167,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if let Some((address, size)) = freed.shared
             && !self.give_back_window(address)
         {
-            self.guest_ranges.release(address, size);
+            self.release_window_range(address, size);
         }
     }
 
