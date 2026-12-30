@@ -486,6 +486,8 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
                 state.session.focused = false;
                 state.seat.repeat.clear();
                 state.session.release_all_input();
+                state.lmb_held.store(false, Ordering::Release);
+                state.drag_out_asked = false;
                 let (next, step) = state.session.capture.dropped();
                 state.session.capture = next;
                 state.apply_capture(step, qh);
@@ -636,6 +638,13 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
 
                 // Forward immediately to guest.
                 if let Some(name) = evdev_button_name(button) {
+                    if button == 0x110 {
+                        if down {
+                            state.seat.last_button_press_serial = serial;
+                        }
+                        state.drag_out_asked = false;
+                        state.lmb_held.store(down, Ordering::Release);
+                    }
                     state.session.send_button(name, down);
                 }
             }
@@ -867,30 +876,6 @@ impl Dispatch<WpImageDescriptionInfoV1, u32> for WaylandScreen {
         if state.colour.on_info_event(id, event) {
             let ans = state.colour.hdr_answer();
             state.session.remember_screen_hdr(ans);
-        }
-    }
-}
-
-impl WaylandScreen {
-    pub(super) fn handle_data_event(&mut self, ev: crate::wayland::clipboard::WaylandDataEvent) {
-        use crate::wayland::clipboard::WaylandDataEvent;
-        match ev {
-            WaylandDataEvent::HostText(text) => {
-                if let Some(cw) = self.session.clipboard.as_mut() {
-                    cw.host_text(text);
-                }
-            }
-            WaylandDataEvent::DndHover(paths) => {
-                if let Some(f) = &self.session.files {
-                    f.stage_drop(paths);
-                }
-            }
-            WaylandDataEvent::DndDrop => {
-                if let Some(f) = &self.session.files {
-                    f.finish();
-                }
-            }
-            WaylandDataEvent::DndLeave => {}
         }
     }
 }

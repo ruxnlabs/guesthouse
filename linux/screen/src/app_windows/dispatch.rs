@@ -526,6 +526,7 @@ impl Dispatch<WlPointer, ()> for AppWindowsHub {
                 if let Some(name) = evdev_button_name(button) {
                     if button == 0x110 {
                         if down {
+                            s.seat.last_button_press_serial = serial;
                             s.guest_drag.state.note_lmb_press(
                                 sid,
                                 serial,
@@ -535,6 +536,8 @@ impl Dispatch<WlPointer, ()> for AppWindowsHub {
                         } else {
                             s.guest_drag.state.clear_lmb_press();
                         }
+                        s.drag_out_asked = false;
+                        s.lmb_held.store(down, Ordering::Release);
                     }
                     s.handle_button(sid, name, down);
                 }

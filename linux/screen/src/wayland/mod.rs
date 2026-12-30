@@ -37,6 +37,8 @@ use own_surface::{OwnSurface, OwnSurfaceGlobals};
 use shm_pool::ShmPool;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager,
@@ -180,6 +182,9 @@ pub struct WaylandScreen {
     pub rel_rem_y: f64,
     pub saw_axis_v120: bool,
     pub bar_button_down: bool,
+    pub drag_out_asked: bool,
+    pub lmb_held: Arc<AtomicBool>,
+    pub dnd_pos: (f64, f64),
     pub pending_app_request: Option<AppRequest>,
     pub socket_fd_token: Option<RegistrationToken>,
     pub release_ping: calloop::ping::Ping,
@@ -280,6 +285,9 @@ impl WaylandScreen {
             rel_rem_y: 0.0,
             saw_axis_v120: false,
             bar_button_down: false,
+            drag_out_asked: false,
+            lmb_held: Arc::new(AtomicBool::new(false)),
+            dnd_pos: (0.0, 0.0),
             pending_app_request: None,
             socket_fd_token: None,
             release_ping,
@@ -341,19 +349,38 @@ impl WaylandScreen {
                         s.session.bar.show_toast(msg, false, Instant::now());
                         s.overlay_dirty = true;
                     }
-                    FileEvent::HoldPointer(held) => s.session.pointer_held = held,
-                    FileEvent::PressLeft(down) => s.session.send_button("left", down),
+                    FileEvent::HoldPointer(held) => {
+                        s.session.pointer_held = held;
+                        if !held && let Some((mx, my)) = s.session.pointer_missed.take() {
+                            s.session.send_abs_motion(mx, my, s.placement.width, s.placement.height);
+                        }
+                    }
+                    FileEvent::PressLeft(down) => {
+                        s.session.send_button("left", down);
+                        s.lmb_held.store(down, Ordering::Release);
+                    }
                     FileEvent::TapEscape => s.session.tap_key(crate::session::files_worker::ESCAPE_EVDEV),
                     FileEvent::StirPointer(x, y) => {
                         s.session.send_abs_motion(x, y, s.placement.width, s.placement.height);
                     }
-                    FileEvent::StartHostDrag { landing, .. } => {
-                        if let (Some(mgr), Some(surf)) = (&s.data_mgr, &s.surface)
-                            && let Ok(paths) = landing.wait()
+                    FileEvent::StartHostDrag { landing, stop, folder, ack, .. } => {
+                        let started = if s.session.buttons_down.contains("left")
+                            && let (Some(mgr), Some(surf)) = (&s.data_mgr, &s.surface)
                         {
                             let qh = s.qh.clone();
-                            s.data.start_drag_out(mgr, surf, s.seat.last_input_serial, paths, &qh);
-                        }
+                            s.data.start_drag_out(
+                                mgr,
+                                surf,
+                                s.seat.last_button_press_serial,
+                                landing,
+                                stop,
+                                folder,
+                                &qh,
+                            )
+                        } else {
+                            false
+                        };
+                        let _ = ack.send(started);
                     }
                 }
             }

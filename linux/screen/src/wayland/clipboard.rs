@@ -1,11 +1,13 @@
 //! Wayland clipboard (`wl_data_device` / `wl_data_source` / `wl_data_offer`) and file
 //! drag-and-drop (`text/uri-list`) without GTK.
 
-use crate::session::files_worker::parse_uri_list;
+use crate::session::files_worker::{DragLanding, parse_uri_list, paths_to_uri_list};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use wayland_client::protocol::{
     wl_data_device::{self, WlDataDevice},
@@ -27,6 +29,12 @@ struct OfferInfo {
     mimes: Vec<String>,
 }
 
+struct DragOutPayload {
+    landing: Arc<DragLanding>,
+    stop: Arc<AtomicBool>,
+    folder: PathBuf,
+}
+
 /// Manages Wayland clipboard selection and DnD offers/sources.
 #[derive(Default)]
 pub struct WaylandData {
@@ -35,13 +43,14 @@ pub struct WaylandData {
     selection_offer: Option<u32>,
     dnd_offer: Option<u32>,
     own_selection: Option<(WlDataSource, String)>,
-    own_drag: Option<(WlDataSource, Vec<PathBuf>)>,
+    own_drag: Option<(WlDataSource, DragOutPayload)>,
     async_tx: Option<calloop::channel::Sender<WaylandDataEvent>>,
 }
 
 /// Outcome of a `wl_data_device` event.
 pub enum WaylandDataEvent {
     HostText(String),
+    DndMotion(f64, f64),
     DndHover(Vec<PathBuf>),
     DndDrop,
     DndLeave,
@@ -115,7 +124,7 @@ impl WaylandData {
                 }
                 None
             }
-            wl_data_device::Event::Enter { serial, id, .. } => {
+            wl_data_device::Event::Enter { serial, x, y, id, .. } => {
                 if let Some(old) = self.dnd_offer.take()
                     && let Some((offer, _)) = self.offers.remove(&old)
                 {
@@ -124,6 +133,7 @@ impl WaylandData {
                 let offer = id?;
                 let oid = offer.id().protocol_id();
                 self.dnd_offer = Some(oid);
+                let mut accepted = false;
                 if let Some((offer, info)) = self.offers.get(&oid) {
                     if info.mimes.iter().any(|m| m == MIME_URIS) {
                         offer.accept(serial, Some(MIME_URIS.to_owned()));
@@ -131,13 +141,16 @@ impl WaylandData {
                         if let Some(tx) = &self.async_tx {
                             receive_offer_uris_async(conn, offer, tx.clone());
                         }
+                        accepted = true;
                     } else {
                         offer.accept(serial, None);
                     }
                 }
-                None
+                accepted.then_some(WaylandDataEvent::DndMotion(x, y))
             }
-            wl_data_device::Event::Motion { .. } => None,
+            wl_data_device::Event::Motion { x, y, .. } => {
+                self.dnd_offer.is_some().then_some(WaylandDataEvent::DndMotion(x, y))
+            }
             wl_data_device::Event::Leave => {
                 if let Some(old) = self.dnd_offer.take()
                     && let Some((offer, _)) = self.offers.remove(&old)
@@ -180,26 +193,34 @@ impl WaylandData {
         self.own_selection = Some((src, text));
     }
 
-    /// Starts an outgoing Wayland file drag with `text/uri-list` from the guest.
+    /// Starts an outgoing Wayland file drag with lazy `text/uri-list` backed by `landing`.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_drag_out<D>(
         &mut self,
         mgr: &WlDataDeviceManager,
         origin: &WlSurface,
         serial: u32,
-        paths: Vec<PathBuf>,
+        landing: Arc<DragLanding>,
+        stop: Arc<AtomicBool>,
+        folder: PathBuf,
         qh: &QueueHandle<D>,
-    ) where
+    ) -> bool
+    where
         D: Dispatch<WlDataSource, DataSourceKind> + 'static,
     {
-        let Some(dev) = &self.device else { return };
-        if let Some((old, _)) = self.own_drag.take() {
+        let Some(dev) = &self.device else { return false };
+        if let Some((old, payload)) = self.own_drag.take() {
+            payload.stop.store(true, Ordering::Relaxed);
             old.destroy();
         }
         let src = mgr.create_data_source(qh, DataSourceKind::Drag);
         src.offer(MIME_URIS.to_owned());
-        src.set_actions(DndAction::Copy);
+        if src.version() >= 3 {
+            src.set_actions(DndAction::Copy);
+        }
         dev.start_drag(Some(&src), origin, None, serial);
-        self.own_drag = Some((src, paths));
+        self.own_drag = Some((src, DragOutPayload { landing, stop, folder }));
+        true
     }
 
     pub fn on_source_event(&mut self, kind: DataSourceKind, event: wl_data_source::Event) {
@@ -214,16 +235,28 @@ impl WaylandData {
                     old.destroy();
                 }
             }
-            (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
-                if let Some((_, paths)) = &self.own_drag {
-                    let uris: String = paths
-                        .iter()
-                        .map(|p| format!("file://{}\r\n", percent_encode_path(&p.to_string_lossy())))
-                        .collect();
-                    write_fd_bg(fd, uris.into_bytes());
+            (DataSourceKind::Drag, wl_data_source::Event::Send { mime_type, fd }) => {
+                if mime_type == MIME_URIS
+                    && let Some((_, payload)) = &self.own_drag
+                {
+                    let landing = payload.landing.clone();
+                    thread::spawn(move || {
+                        if let Ok(paths) = landing.wait() {
+                            let uris = paths_to_uri_list(&paths);
+                            let mut f = std::fs::File::from(fd);
+                            let _ = f.write_all(uris.as_bytes());
+                        }
+                    });
                 }
             }
-            (DataSourceKind::Drag, wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished) => {
+            (DataSourceKind::Drag, wl_data_source::Event::Cancelled) => {
+                if let Some((old, payload)) = self.own_drag.take() {
+                    payload.stop.store(true, Ordering::Relaxed);
+                    let _ = std::fs::remove_dir_all(&payload.folder);
+                    old.destroy();
+                }
+            }
+            (DataSourceKind::Drag, wl_data_source::Event::DndFinished) => {
                 if let Some((old, _)) = self.own_drag.take() {
                     old.destroy();
                 }
@@ -290,17 +323,4 @@ fn write_fd_bg(fd: OwnedFd, bytes: Vec<u8>) {
         let mut f = std::fs::File::from(fd);
         let _ = f.write_all(&bytes);
     });
-}
-
-fn percent_encode_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }

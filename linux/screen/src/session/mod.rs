@@ -175,6 +175,7 @@ pub struct ScreenSession {
     pub clipboard: Option<ClipboardWorker>,
     pub clipboard_tx: calloop::channel::Sender<String>,
     pub files: Option<Arc<FileLink>>,
+    pub files_tx: calloop::channel::Sender<FileEvent>,
     pub bar: BarState,
     pub palette: ThemePalette,
     pub bench: LatencyTracker,
@@ -232,11 +233,8 @@ impl ScreenSession {
             .then(|| WindowSize::new(context.clone(), machine.clone(), slot))
             .flatten();
         let clipboard = start_clipboard(&context, &machine, slot, &run_folder, clipboard_tx.clone());
-        let files = if machine.kind == Kind::Windows {
-            Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx))
-        } else {
-            None
-        };
+        let files = (machine.kind == Kind::Windows && machine.file_drop())
+            .then(|| FileLink::new(context.clone(), machine.clone(), slot, files_tx.clone()));
         Self {
             saves: Saves::new(context.clone(), machine.which()),
             context,
@@ -285,6 +283,7 @@ impl ScreenSession {
             clipboard,
             clipboard_tx,
             files,
+            files_tx,
             bar,
             palette,
             bench: LatencyTracker::default(),
@@ -447,6 +446,22 @@ impl ScreenSession {
                         &self.run_folder,
                         self.clipboard_tx.clone(),
                     );
+                }
+                if fresh.file_drop_off != self.machine.file_drop_off {
+                    self.machine.file_drop_off = fresh.file_drop_off;
+                    if self.machine.kind == Kind::Windows && self.machine.file_drop() {
+                        if self.files.is_none() {
+                            let slot = slot_of(&self.context, &self.machine);
+                            self.files = Some(FileLink::new(
+                                self.context.clone(),
+                                self.machine.clone(),
+                                slot,
+                                self.files_tx.clone(),
+                            ));
+                        }
+                    } else if let Some(files) = self.files.take() {
+                        files.stop();
+                    }
                 }
             }
         }

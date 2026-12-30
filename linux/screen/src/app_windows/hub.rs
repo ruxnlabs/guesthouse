@@ -141,6 +141,8 @@ pub struct AppWindowsHub {
     pub super_tap: SuperTap,
     pub keys_down: BTreeSet<u32>,
     pub buttons_down: BTreeSet<&'static str>,
+    pub drag_out_asked: bool,
+    pub lmb_held: Arc<std::sync::atomic::AtomicBool>,
     pub last_pointer: Option<(i64, i64)>,
     pub pending_abs: Option<(i64, i64)>,
     pub last_abs_sent: Option<Instant>,
@@ -195,7 +197,8 @@ impl AppWindowsHub {
         let clipboard = machine
             .clipboard
             .then(|| ClipboardWorker::start(context.clone(), machine.clone(), slot, clip_tx));
-        let files = Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx));
+        let files =
+            machine.file_drop().then(|| FileLink::new(context.clone(), machine.clone(), slot, files_tx));
         let sizer = GuestSizer::start(context.clone(), machine.clone(), slot);
         let mem = memory_frames(&context, &machine);
         let card = machine_card(&context, &machine);
@@ -270,6 +273,8 @@ impl AppWindowsHub {
             super_tap: SuperTap::default(),
             keys_down: BTreeSet::new(),
             buttons_down: BTreeSet::new(),
+            drag_out_asked: false,
+            lmb_held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_pointer: None,
             pending_abs: None,
             last_abs_sent: None,

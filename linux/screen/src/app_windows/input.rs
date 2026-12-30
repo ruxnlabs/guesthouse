@@ -67,6 +67,26 @@ impl AppWindowsHub {
         if self.maybe_start_guest_drag(sid, x, y, qh) {
             return;
         }
+        if !self.has_other_drag_target(sid)
+            && self.buttons_down.contains("left")
+            && !self.dragging
+            && !self.guest_drag.is_active()
+            && !self.drag_out_asked
+            && let Some(view) = self.views.get(&sid)
+            && !matches!(view.role, ViewRole::Secure { .. })
+            && view.width > 0
+            && view.height > 0
+            && {
+                let m = super::drag::DRAG_EXIT_MARGIN;
+                x < -m || y < -m || x >= f64::from(view.width) + m || y >= f64::from(view.height) + m
+            }
+            && let Some(files) = &self.files
+            && files.is_ready()
+        {
+            self.drag_out_asked = true;
+            files.check_drag_out(self.lmb_held.clone());
+            return;
+        }
         self.move_guest_pointer_throttled(sid, x, y);
     }
 
@@ -211,6 +231,8 @@ impl AppWindowsHub {
     pub(super) fn release_held_input(&mut self) {
         self.cancel_guest_drag();
         self.super_tap.forget();
+        self.lmb_held.store(false, std::sync::atomic::Ordering::Release);
+        self.drag_out_asked = false;
         if let Some(guest) = self.guest_input.as_mut() {
             for &code in &self.keys_down {
                 guest.key(code, false);

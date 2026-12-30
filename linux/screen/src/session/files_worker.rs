@@ -10,15 +10,19 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ESCAPE_EVDEV: u32 = 1;
 const START_PATIENCE: Duration = Duration::from_secs(2);
+const READY_PATIENCE: Duration = Duration::from_secs(15);
+const BETWEEN_READY_LOOKS: Duration = Duration::from_millis(300);
 const END_PATIENCE: Duration = Duration::from_secs(20);
 const CANCEL_PATIENCE: Duration = Duration::from_secs(1);
 const CATCH_TIME: Duration = Duration::from_millis(150);
+const HANDOFF_ACK_PATIENCE: Duration = Duration::from_secs(2);
 const DRAGGED_FOLDER: &str = "guesthouse/dragged";
 
 static DROPS: AtomicU32 = AtomicU32::new(0);
@@ -31,7 +35,21 @@ pub enum FileEvent {
     TapEscape,
     StirPointer(f64, f64),
     Toast(String),
-    StartHostDrag { title: String, landing: Arc<DragLanding>, stop: Arc<AtomicBool>, folder: PathBuf },
+    StartHostDrag {
+        title: String,
+        landing: Arc<DragLanding>,
+        stop: Arc<AtomicBool>,
+        folder: PathBuf,
+        ack: SyncSender<bool>,
+    },
+}
+
+struct CatchGuard<'a>(&'a AtomicBool);
+
+impl Drop for CatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Synchronization handle for a lazy host drag-out: blocks the drop target's URI request until
@@ -118,7 +136,9 @@ pub struct FileLink {
     machine: Machine,
     slot: Option<Slot>,
     helper: Option<Helper>,
+    starting: Mutex<()>,
     ready: AtomicBool,
+    catching: AtomicBool,
     tx: calloop::channel::Sender<FileEvent>,
     active_drop: Mutex<Option<Arc<DropHandle>>>,
 }
@@ -136,7 +156,9 @@ impl FileLink {
             machine,
             slot,
             helper,
+            starting: Mutex::new(()),
             ready: AtomicBool::new(false),
+            catching: AtomicBool::new(false),
             tx,
             active_drop: Mutex::new(None),
         });
@@ -153,16 +175,32 @@ impl FileLink {
     }
 
     fn ensure(&self) -> bool {
-        if self.ready.load(Ordering::Relaxed) {
-            return true;
+        let _one = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(helper) = &self.helper else {
+            self.ready.store(false, Ordering::Release);
+            return false;
+        };
+        let ready = helper.answers() || self.start_and_wait(helper);
+        self.ready.store(ready, Ordering::Release);
+        ready
+    }
+
+    fn start_and_wait(&self, helper: &Helper) -> bool {
+        if !start_guest_files(&self.context, &self.machine, self.slot).unwrap_or(false) {
+            return false;
         }
-        let ok = start_guest_files(&self.context, &self.machine, self.slot).unwrap_or(false);
-        self.ready.store(ok, Ordering::Relaxed);
-        ok
+        let end = Instant::now() + READY_PATIENCE;
+        while Instant::now() < end {
+            if helper.answers() {
+                return true;
+            }
+            thread::sleep(BETWEEN_READY_LOOKS);
+        }
+        false
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+        self.ready.load(Ordering::Acquire)
     }
 
     fn drag_cache_folder(&self) -> PathBuf {
@@ -170,13 +208,13 @@ impl FileLink {
     }
 
     pub fn stop(&self) {
-        if self.ready.swap(false, Ordering::Relaxed) {
+        if self.ready.swap(false, Ordering::AcqRel) {
             stop_guest_files(&self.context, &self.machine, self.slot);
         }
     }
 
-    pub fn stage_drop(self: &Arc<Self>, paths: Vec<PathBuf>) {
-        let handle = self.begin_drop_in(paths, (0.0, 0.0));
+    pub fn stage_drop(self: &Arc<Self>, paths: Vec<PathBuf>, at: (f64, f64)) {
+        let handle = self.begin_drop_in(paths, at);
         if let Ok(mut guard) = self.active_drop.lock()
             && let Some(old) = guard.replace(handle)
         {
@@ -184,11 +222,19 @@ impl FileLink {
         }
     }
 
-    pub fn finish(&self) {
+    pub fn update_drop_position(&self, x: f64, y: f64) {
+        if let Ok(guard) = self.active_drop.lock()
+            && let Some(h) = guard.as_ref()
+        {
+            h.set_position(x, y);
+        }
+    }
+
+    pub fn finish(&self, at: Option<(f64, f64)>) {
         if let Ok(mut guard) = self.active_drop.lock()
             && let Some(h) = guard.take()
         {
-            let (x, y) = h.position();
+            let (x, y) = at.unwrap_or_else(|| h.position());
             h.drop_at(x, y);
         }
     }
@@ -218,21 +264,28 @@ impl FileLink {
     }
 
     /// Checks whether the guest is dragging files when the pointer leaves the screen with LMB held.
-    pub fn check_drag_out(self: &Arc<Self>) {
-        if !self.is_ready() {
+    pub fn check_drag_out(self: &Arc<Self>, still_held: Arc<AtomicBool>) {
+        if !self.is_ready() || self.catching.swap(true, Ordering::AcqRel) {
             return;
         }
         let link = self.clone();
         thread::spawn(move || {
+            let _guard = CatchGuard(&link.catching);
             let Some(helper) = &link.helper else { return };
             let _ = link.tx.send(FileEvent::HoldPointer(true));
             let caught = helper.catch(CATCH_TIME);
             let _ = link.tx.send(FileEvent::HoldPointer(false));
+            link.log(&format!(
+                "files: a drag left the screen, the guest's carries: {:?}",
+                caught.as_ref().map(|files| files.as_ref().map(Vec::len))
+            ));
             match caught {
-                Ok(Some(entries)) if !entries.is_empty() => link.start_drag_out(entries),
+                Ok(Some(entries)) if !entries.is_empty() && still_held.load(Ordering::Acquire) => {
+                    link.start_drag_out(entries);
+                }
                 Ok(_) => {}
                 Err(_) => {
-                    link.ready.store(false, Ordering::Relaxed);
+                    link.ready.store(false, Ordering::Release);
                     link.ensure();
                 }
             }
@@ -245,17 +298,22 @@ impl FileLink {
         let landing = Arc::new(DragLanding::default());
         let stop = Arc::new(AtomicBool::new(false));
         let folder = self.drag_cache_folder().join(DRAGS.fetch_add(1, Ordering::Relaxed).to_string());
+        let (ack_tx, ack_rx) = sync_channel(1);
         let _ = self.tx.send(FileEvent::StartHostDrag {
             title,
             landing: landing.clone(),
             stop: stop.clone(),
             folder: folder.clone(),
+            ack: ack_tx,
         });
+        if !matches!(ack_rx.recv_timeout(HANDOFF_ACK_PATIENCE), Ok(true)) {
+            return;
+        }
         let _ = self.tx.send(FileEvent::TapEscape);
         thread::sleep(Duration::from_millis(150));
         let _ = self.tx.send(FileEvent::PressLeft(false));
         let fetched = fetch(helper, &entries, &folder, &stop);
-        self.log(&format!("dragged out: {fetched:?}"));
+        self.log(&format!("files: dragged out: {fetched:?}"));
         if stop.load(Ordering::Relaxed) {
             let _ = fs::remove_dir_all(&folder);
         } else if let Err(error) = &fetched {
@@ -430,5 +488,20 @@ mod tests {
         assert_eq!(drag_title(&folder), "trip");
         let two = [entry("a.txt", false), entry("b.txt", false)];
         assert_eq!(drag_title(&two), "2 files");
+    }
+
+    #[test]
+    fn drop_handle_keeps_latest_position_for_drop() {
+        let handle = DropHandle {
+            drop: "d1".into(),
+            stop: AtomicBool::new(false),
+            decision: Mutex::new(DropDecision::Pending),
+            cv: Condvar::new(),
+            at: Mutex::new((10.0, 20.0)),
+        };
+        handle.set_position(123.5, 456.25);
+        assert_eq!(handle.position(), (123.5, 456.25));
+        handle.drop_at(300.0, 400.0);
+        assert!(matches!(handle.wait_decision(), DropDecision::Dropped((x, y)) if x == 300.0 && y == 400.0));
     }
 }
