@@ -695,3 +695,46 @@ fn reading_a_slot_pid_or_socket_file_does_not_count_as_a_running_vm() {
         fs::remove_dir_all(context.processes.join(pid.to_string())).unwrap();
     }
 }
+
+/// Another machine's disk can be an extra one of this VM's.
+#[test]
+fn a_vm_is_the_machine_s_whose_own_disk_it_starts_from() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let folder = context.paths.run_folder(slots::first());
+    let machine = |id: &str| Machine::new(id, id, &format!("/m/{id}.raw"), "/v");
+    let (own, extra) = (machine("own"), machine("extra"));
+    let run = folder.display().to_string();
+    let spec = r#"{"path":"/m/own.raw","controller":"nvme","cow":"auto","flush":"none","scratch_fd":7}"#;
+    let native = |main: [&'static str; 2]| {
+        [vec!["guesthouse-vmm", "--run-dir"], vec![&run], main.to_vec(), vec!["--disk", "/m/extra.raw"]]
+            .concat()
+    };
+    for words in [native(["--disk", "/m/own.raw"]), native(["--disk-spec", spec])] {
+        assert!(words_run_machine_in_folder(&words, &folder, &own));
+        assert!(!words_run_machine_in_folder(&words, &folder, &extra));
+    }
+    // QEMU has each disk as a node, and only the names of those for extra ones say so.
+    let node = |name: &str, id: &str| {
+        serde_json::json!({"driver": "raw", "node-name": name, "file": {"driver": "file", "filename": format!("/m/{id}.raw")}})
+            .to_string()
+    };
+    let qmp = format!("unix:{run}/qmp.sock,server=on");
+    let (first, second) = (node("system", "own"), node("extra1", "extra"));
+    let qemu = ["qemu", "-qmp", &qmp, "-blockdev", &first, "-blockdev", &second];
+    // The note of the slot can be an earlier VM's, and hides neither.
+    for noted in [None, Some("own"), Some("extra"), Some("earlier"), Some("")] {
+        if let Some(noted) = noted {
+            crate::run_files::plant_note(&folder, crate::vm_host::MACHINE_NOTE, noted);
+        }
+        assert!(words_run_machine_in_folder(&qemu, &folder, &own), "{noted:?}");
+        assert!(!words_run_machine_in_folder(&qemu, &folder, &extra), "{noted:?}");
+        assert!(words_run_machine_in_folder(&native(["--disk", "/m/own.raw"]), &folder, &own), "{noted:?}");
+    }
+    // As a QEMU of another build may have it.
+    assert!(words_run_machine_in_folder(
+        &["qemu", "-qmp", &qmp, "file=/m/own.raw,format=raw"],
+        &folder,
+        &own
+    ));
+}

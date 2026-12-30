@@ -4,9 +4,10 @@
 
 use super::{StorageMsg, ask, launch_with, take_ask};
 use crate::app::{App, Message};
-use guesthouse_app_core::backend_offer::{Kept, Standing, leave_virtio_disk, other, plan};
+use guesthouse_app_core::backend_offer::{Kept, Standing, bitlocker_note, leave_virtio_disk, other, plan};
 use guesthouse_app_core::backend_switch::{COPY_TASK, FORGET_TASK, PUT_BACK_TASK, SWITCH_TASK};
 use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::native_limits::override_note;
 use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::areas::storage::StorageAsk;
 
@@ -81,6 +82,9 @@ pub(super) fn ask_put_back(app: &mut App, machine: &Machine) {
             " It is then without {}, attached since, which stays where it is.",
             kept.left.join(", ")
         ));
+    }
+    for note in override_note(kept.backend).as_deref().into_iter().chain(bitlocker_note(machine)) {
+        body.push_str(&format!(" {note}"));
     }
     ask(app, &machine.id, StorageAsk::PutOldDiskBack { disk: kept.disk, body });
 }

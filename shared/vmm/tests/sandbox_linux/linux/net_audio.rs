@@ -4,7 +4,7 @@
 use super::*;
 
 pub(super) fn run_bus_net_helper_child(real_dir: &Path) {
-    if !guesthouse_jail::Support::probe().seccomp {
+    if !require_jail_support(&guesthouse_jail::Support::probe(), false) {
         return;
     }
     let preopened = OpenOptions::new()
@@ -119,7 +119,7 @@ pub(super) fn run_bus_net_helper_child(real_dir: &Path) {
 }
 
 pub(super) fn run_bus_net_helper_bridged_child(real_dir: &Path) {
-    if !guesthouse_jail::Support::probe().seccomp {
+    if !require_jail_support(&guesthouse_jail::Support::probe(), false) {
         return;
     }
     let preopened = OpenOptions::new()
@@ -191,7 +191,7 @@ pub(super) fn run_bus_net_helper_bridged_child(real_dir: &Path) {
 }
 
 pub(super) fn run_bus_net_helper_with_guestfwd_child(real_dir: &Path) {
-    if !guesthouse_jail::Support::probe().seccomp {
+    if !require_jail_support(&guesthouse_jail::Support::probe(), false) {
         return;
     }
     let target_path = real_dir.join("guestfwd-target.sock");
@@ -246,7 +246,7 @@ pub(super) fn run_bus_net_helper_with_guestfwd_child(real_dir: &Path) {
 }
 
 pub(super) fn run_bus_audio_helper_child(real_dir: &Path) {
-    if !guesthouse_jail::Support::probe().seccomp {
+    if !require_jail_support(&guesthouse_jail::Support::probe(), false) {
         return;
     }
     let preopened = OpenOptions::new()

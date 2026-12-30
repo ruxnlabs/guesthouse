@@ -10,6 +10,7 @@ use crate::machine::Kind;
 use crate::pause;
 use crate::process_stat::Seen;
 use crate::processes::still_running;
+use crate::vm_control::disk_full::before_off;
 use crate::vm_control::{Stop, VmmControl, vm_in_slot};
 use guesthouse_daemon::park::Op;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,14 +135,9 @@ fn continue_vm(task: &mut Task, automatic: bool) -> Result<()> {
     take(task, steps(task, &CONTINUE, &CONTINUE_PARKED), automatic)
 }
 
-fn held_write(task: &Task) -> Option<Failure> {
-    crate::vm_control::disk_full::message(task.context, &task.machine, None, None)
-        .map(|why| Failure(format!("{why} Once it is running again, shut it down.")))
-}
-
 /// A machine paused on purpose goes on before it is asked to shut down, so its guest hears it.
 pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
-    if let Some(why) = held_write(task) {
+    if let Some(why) = before_off(task.context, &task.machine) {
         return Err(why);
     }
     if !pause::noted(task.context, &task.machine, None) || task.pid().is_none() {
@@ -149,7 +145,7 @@ pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
     }
     task.step("Continuing the machine, so it can shut down");
     take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED), true)
-        .map_err(|_| held_write(task).unwrap_or_else(|| Failure::new(NOT_SHUT_DOWN)))
+        .map_err(|_| before_off(task.context, &task.machine).unwrap_or_else(|| Failure::new(NOT_SHUT_DOWN)))
 }
 
 fn take(task: &mut Task, steps: &[Step], automatic: bool) -> Result<()> {
@@ -229,7 +225,7 @@ fn let_go(task: &Task, held: Option<Seen>) -> Result<()> {
         }
         if task.now() >= end {
             log(task, &format!("the VM did not go on after a pause that failed: {why}"));
-            return Err(Failure(format!("{STILL_HELD} {}.", super::reason(&why))));
+            return Err(Failure(format!("{STILL_HELD} {}.", vm_detail(&why))));
         }
         task.sleep(LET_GO_POLL);
     }
@@ -254,9 +250,36 @@ fn hold(task: &mut Task) -> Result<()> {
         }
         Err(why) => {
             log(task, &format!("the VM did not pause: {why}"));
-            Err(Failure::new(STOP_REFUSED))
+            let message = if why.kind() == std::io::ErrorKind::NotConnected {
+                format!(
+                    "The VM did not answer when asked to pause: {}. Check status to see whether it is \
+                     running or paused.",
+                    vm_detail(&why)
+                )
+            } else {
+                refused_with(STOP_REFUSED, &why)
+            };
+            Err(Failure(message))
         }
     }
+}
+
+/// Trims internal control-socket prefixes so user-facing pause/continue errors do not repeat
+/// "did not answer" or expose the `guesthouse-vmm` binary name.
+fn vm_detail(error: &std::io::Error) -> String {
+    let detail = super::reason(error);
+    if let Some(rest) = detail.strip_prefix("guesthouse-vmm did not answer: ") {
+        rest.to_owned()
+    } else if detail == "guesthouse-vmm did not answer" {
+        "the control socket did not answer".to_owned()
+    } else {
+        detail
+    }
+}
+
+fn refused_with(base: &str, error: &std::io::Error) -> String {
+    let detail = vm_detail(error);
+    if detail.is_empty() { base.to_owned() } else { format!("{base} The VM said: {detail}.") }
 }
 
 fn held_warning(error: &std::io::Error) -> String {
@@ -310,10 +333,19 @@ fn release(task: &Task, automatic: bool) -> Result<()> {
     match vm.is_running() {
         Ok(Some(true)) => Ok(()),
         Ok(None) | Err(_) if answered.is_ok() => Ok(()),
-        _ => {
-            let why = answered.err().map_or_else(|| "it is still paused".to_owned(), |why| why.to_string());
-            log(task, &format!("the VM did not go on: {why}"));
-            Err(Failure::new(CONT_REFUSED))
+        status => {
+            let why = answered.as_ref().err().map(super::reason);
+            log(task, &format!("the VM did not go on: {}", why.as_deref().unwrap_or("it is still paused")));
+            let message = match (&answered, status) {
+                (Err(err), Ok(Some(false))) => refused_with(CONT_REFUSED, err),
+                (Err(err), _) => format!(
+                    "The VM would not go on, and its state could not be confirmed: {}. Check status to \
+                     see whether it is still paused.",
+                    vm_detail(err)
+                ),
+                (Ok(()), _) => CONT_REFUSED.to_owned(),
+            };
+            Err(Failure(message))
         }
     }
 }

@@ -335,7 +335,7 @@ fn linux_no_gpu_launch_plan_passes_fw_cfg_off_reason_file_without_requiring_gpu_
             flag_value(&native.args, "--frame-sock"),
             Some(plan.run_folder.join(FRAME_SOCKET).to_str().unwrap())
         );
-        assert_eq!(flag_value(&native.args, "--smm"), Some("auto"));
+        assert_eq!(flag_value(&native.args, "--smm"), Some("on"));
         assert_eq!(flag_value(&native.args, "--nvfwd-sock"), None);
         assert_eq!(flag_value(&native.args, "--virgl-sock"), None);
         assert!(
@@ -349,7 +349,7 @@ fn linux_no_gpu_launch_plan_passes_fw_cfg_off_reason_file_without_requiring_gpu_
         assert_eq!(native.helpers.iter().any(|spec| spec.kind == NativeHelperKind::Usb), own_linux);
     }
 
-    // Empty reason_file omits `--fw-cfg-file` while keeping `--smm auto`.
+    // Empty reason_file omits `--fw-cfg-file` while keeping `--smm on`.
     let empty_reason_plan = VmPlan::new(
         &context,
         &machine,
@@ -359,11 +359,11 @@ fn linux_no_gpu_launch_plan_passes_fw_cfg_off_reason_file_without_requiring_gpu_
     );
     let empty_reason_native = NativeVmmLaunchPlan::build(&empty_reason_plan, &machine, &bins).unwrap();
     assert_eq!(flag_value(&empty_reason_native.args, "--fw-cfg-file"), None);
-    assert_eq!(flag_value(&empty_reason_native.args, "--smm"), Some("auto"));
+    assert_eq!(flag_value(&empty_reason_native.args, "--smm"), Some("on"));
 }
 
 #[test]
-fn smm_policy_disables_smm_for_linux_gpu_workers_and_keeps_windows_tpm_on() {
+fn the_firmware_a_machine_starts_from_and_smm_go_together() {
     use crate::linux::amd::AmdCard;
 
     let scratch = Scratch::new();
@@ -371,15 +371,24 @@ fn smm_policy_disables_smm_for_linux_gpu_workers_and_keeps_windows_tpm_on() {
     context.paths.firmware.code_secure = scratch.write("firmware/OVMF_CODE.secboot.fd", vec![0u8; 64]);
     let bins = fake_binaries(&scratch);
 
+    let firmware = context.paths.firmware.clone();
+    let starts_from = |plan: &NativeVmmLaunchPlan| {
+        let flag = |name| flag_value(&plan.args, name).unwrap().to_owned();
+        (PathBuf::from(flag("--code")), flag("--vars"), flag("--smm"))
+    };
+    let with_smm = (firmware.code.clone(), "/vm/vars.fd".to_owned(), "on".to_owned());
+    let without_smm =
+        (firmware.code_without_smm.clone().unwrap(), "/vm/vars.fd".to_owned(), "off".to_owned());
+
     let linux = Machine {
         kind: Kind::Linux,
-        tpm: true,
+        tpm: false,
         sound: false,
         network_mode: Mode::None,
         ..Machine::new("linux-smm", "Linux SMM", "/vm/ubuntu.raw", "/vm/vars.fd")
     };
 
-    // Linux NVIDIA (`WithGpu`) -> `--smm off` even if TPM is enabled.
+    // A GPU's worker maps all of the RAM, so SMM stays off, with the firmware that does without.
     let nv_boot = Boot::Ubuntu(UbuntuBoot::WithGpu {
         image: PathBuf::new(),
         allow_list: PathBuf::from("/p/allow.txt"),
@@ -388,9 +397,8 @@ fn smm_policy_disables_smm_for_linux_gpu_workers_and_keeps_windows_tpm_on() {
     });
     let nv_plan = VmPlan::new(&context, &linux, nv_boot, slots::first(), 0);
     let nv_native = NativeVmmLaunchPlan::build(&nv_plan, &linux, &bins).unwrap();
-    assert_eq!(flag_value(&nv_native.args, "--smm"), Some("off"));
+    assert_eq!(starts_from(&nv_native), without_smm);
 
-    // Linux AMD/Intel (`Amd`) -> `--smm off` even if TPM is enabled.
     let amd_boot = Boot::Ubuntu(UbuntuBoot::Amd(AmdBoot {
         maker: GpuMaker::Amd,
         card: AmdCard {
@@ -404,15 +412,36 @@ fn smm_policy_disables_smm_for_linux_gpu_workers_and_keeps_windows_tpm_on() {
     }));
     let amd_plan = VmPlan::new(&context, &linux, amd_boot, slots::first(), 0);
     let amd_native = NativeVmmLaunchPlan::build(&amd_plan, &linux, &bins).unwrap();
-    assert_eq!(flag_value(&amd_native.args, "--smm"), Some("off"));
+    assert_eq!(starts_from(&amd_native), without_smm);
 
-    // Linux `NoGpu` -> `--smm auto`.
+    // Without a GPU this time, from the same settings file.
     let nogpu_boot = Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: PathBuf::new() });
     let nogpu_plan = VmPlan::new(&context, &linux, nogpu_boot, slots::first(), 0);
     let nogpu_native = NativeVmmLaunchPlan::build(&nogpu_plan, &linux, &bins).unwrap();
-    assert_eq!(flag_value(&nogpu_native.args, "--smm"), Some("auto"));
+    assert_eq!(starts_from(&nogpu_native), with_smm);
 
-    // Windows + TPM + GPU-PV -> `--smm on`.
+    // A TPM comes with Secure Boot, which would be gone without a word.
+    let secure = Machine { tpm: true, ..linux.clone() };
+    for (boot, starts) in [(&nv_plan.boot, false), (&amd_plan.boot, false), (&nogpu_plan.boot, true)] {
+        let plan = VmPlan::new(&context, &secure, boot.clone(), slots::first(), 0);
+        match NativeVmmLaunchPlan::build(&plan, &secure, &bins) {
+            Ok(native) => assert!(starts && flag_value(&native.args, "--smm") == Some("on")),
+            Err(refused) => assert!(!starts && refused.0.contains("Secure Boot"), "{refused}"),
+        }
+    }
+
+    // Where there is only the one build, a GPU machine is refused. It would hang before it shows anything.
+    let mut one_build = context.clone();
+    one_build.paths.firmware.code_without_smm = None;
+    for (boot, starts) in [(&nv_plan.boot, false), (&amd_plan.boot, false), (&nogpu_plan.boot, true)] {
+        let plan = VmPlan::new(&one_build, &linux, boot.clone(), slots::first(), 0);
+        match NativeVmmLaunchPlan::build(&plan, &linux, &bins) {
+            Ok(native) => assert!(starts && starts_from(&native) == with_smm),
+            Err(refused) => assert!(!starts && refused.0.contains("without SMM"), "{refused}"),
+        }
+    }
+
+    // Windows, whose GPU has no worker, and which has a TPM or doesn't.
     let win = Machine {
         kind: Kind::Windows,
         tpm: true,
@@ -421,5 +450,8 @@ fn smm_policy_disables_smm_for_linux_gpu_workers_and_keeps_windows_tpm_on() {
     };
     let win_plan = VmPlan::new(&context, &win, Boot::Gpu, slots::first(), 0);
     let win_native = NativeVmmLaunchPlan::build(&win_plan, &win, &bins).unwrap();
-    assert_eq!(flag_value(&win_native.args, "--smm"), Some("on"));
+    assert_eq!(starts_from(&win_native), (firmware.code_secure, "/vm/vars.fd".to_owned(), "on".to_owned()));
+    let win = Machine { tpm: false, ..win };
+    let win_plan = VmPlan::new(&context, &win, Boot::Gpu, slots::first(), 0);
+    assert_eq!(starts_from(&NativeVmmLaunchPlan::build(&win_plan, &win, &bins).unwrap()), with_smm);
 }

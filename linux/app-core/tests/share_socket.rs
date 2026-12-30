@@ -2,6 +2,9 @@
 //! brings the guest to it, and gone with that.
 #![cfg(target_os = "linux")]
 
+#[path = "../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_jail::{Grant, Plan, Support};
 use std::fs;
@@ -95,8 +98,8 @@ fn wait_for_the_server_to_end(socket: &Path) {
 /// signal of a parent's death to that too.
 #[test]
 fn the_server_ends_with_a_program_whose_jail_lets_it_signal_nobody() {
-    if Support::probe().refusal().is_some() {
-        eprintln!("no jail on this kernel");
+    if let Some(refusal) = Support::probe().refusal() {
+        skipped::skipped(refusal);
         return;
     }
     let folder = Scratch::new();

@@ -235,3 +235,13 @@ fn switching_repeatedly_before_a_start_keeps_the_virtio_device_windows_knows() {
     assert_eq!(rig.disks_started(), [(false, false), (true, false)]);
     assert!(!note.exists(), "Windows started from its known virtio device");
 }
+
+#[test]
+fn windows_on_a_native_qcow2_stays_on_nvme_for_its_return_to_qemu() {
+    let rig = rig("", "", "");
+    let mut vm = rig.task().machine;
+    vm.vmm_backend = VmmBackend::Native;
+    assert!(due(&rig.context, &vm));
+    vm.disk_format = Some(crate::disk_image::format::DiskFormat::Qcow2);
+    assert!(!due(&rig.context, &vm));
+}

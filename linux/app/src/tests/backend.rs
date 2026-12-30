@@ -21,6 +21,7 @@ fn on_the_card(scratch: &Scratch, has_native: bool) -> App {
     let mut all = machines(scratch);
     all[0].nvme = true;
     all[0].virtio_net = true;
+    all[0].tpm = true;
     let disk = all[0].disk.clone();
     std::fs::create_dir_all(std::path::Path::new(&disk).parent().unwrap()).unwrap();
     let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2", &disk, "1G"]).status().unwrap();
@@ -136,6 +137,7 @@ fn what_a_switch_kept_can_be_gone_back_to_and_forgotten() {
     };
     assert_eq!(disk, before.disk);
     assert!(body.contains("What was done on it since is not in there."), "{body}");
+    assert!(body.contains(guesthouse_app_core::backend_offer::BITLOCKER), "{body}");
     storage(&mut app, StorageAction::Confirm);
     assert!(app.jobs.whats().contains(&"put_old_disk_back w11".to_owned()));
     app.jobs.take();
@@ -176,4 +178,29 @@ fn the_normal_switch_on_raw_keeps_the_disk_and_ignores_a_stale_copy_estimate() {
     assert!(cost.contains("No copy is made"), "{cost}");
     storage(&mut app, StorageAction::Confirm);
     assert!(app.jobs.whats().contains(&"switch_backend w11".to_owned()));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn opting_in_offers_a_direct_qcow2_switch_but_still_checks_the_jail_before_asking() {
+    const FLAG: &str = "GUESTHOUSE_VMM_QCOW2";
+    if std::env::var(FLAG).as_deref() != Ok("1") {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut app = on_the_card(&scratch, true);
+    assert!(!card(&app).copy_only);
+    let model = storage(&mut app, StorageAction::AskSwitchBackend);
+    assert_eq!(asking(&model), Some(StorageAsk::SwitchBackend { native: true, keep_old: false, cost: None }));
+    run_jobs(&mut app);
+    // The test install has no jail launcher. No confirmation may switch the machine.
+    storage(&mut app, StorageAction::Confirm);
+    assert!(!app.jobs.whats().contains(&"switch_backend w11".to_owned()));
+    assert_eq!(load(&app.context, "w11").unwrap().vmm_backend, VmmBackend::Qemu);
 }

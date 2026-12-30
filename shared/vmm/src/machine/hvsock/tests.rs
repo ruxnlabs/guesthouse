@@ -628,6 +628,11 @@ fn abandoned_clients_are_reaped_while_full_without_blocking_connect_or_spinning(
             "live client dropped: {err}"
         );
     }
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    while hub.shared.peers.lock().unwrap().waiting[service_index(Service::Agent)].len() != 2 {
+        assert!(Instant::now() < settle_deadline, "abandoned waiting clients were not reaped in time");
+        thread::sleep(Duration::from_millis(5));
+    }
     thread::sleep(Duration::from_millis(40));
     let turns_before = hub.shared.turns.load(Ordering::Relaxed);
     thread::sleep(Duration::from_millis(150));
@@ -635,16 +640,35 @@ fn abandoned_clients_are_reaped_while_full_without_blocking_connect_or_spinning(
     assert!(turns_used <= 2, "worker spun with live waiting clients: {turns_used} turns");
 
     // Releasing two offers promotes only the two live waiting clients, with zero offers wasted on dead ones.
+    // Releasing the first closed slot wakes the worker, which may deliver OFFER_CHANNEL (type 1)
+    // before the second RESCIND (type 2) arrives, so collect both by message type in any order.
+    let mut rescinds = Vec::new();
+    let mut offers = 0usize;
     for &relid in &relids[..2] {
         assert_eq!(guest.post_words(7, &[relid]), 0);
-        let _ = guest.synic.recv_within(Duration::from_secs(1)).unwrap(); // RESCIND
+        loop {
+            let msg = guest.synic.recv_within(Duration::from_secs(5)).expect("expected RESCIND or OFFER");
+            match u32::from_le_bytes(msg[..4].try_into().unwrap()) {
+                2 => {
+                    rescinds.push(u32::from_le_bytes(msg[8..12].try_into().unwrap()));
+                    break;
+                }
+                1 => offers += 1,
+                other => panic!("unexpected VMBus message type {other}"),
+            }
+        }
         assert_eq!(guest.post_words(13, &[relid]), 0); // RELID_RELEASED
     }
-    for _ in 0..2 {
-        let next =
-            guest.synic.recv_within(Duration::from_secs(1)).expect("live waiting client must be offered");
-        assert_eq!(u32::from_le_bytes(next[..4].try_into().unwrap()), 1);
+    while offers < 2 {
+        let msg =
+            guest.synic.recv_within(Duration::from_secs(5)).expect("live waiting client must be offered");
+        match u32::from_le_bytes(msg[..4].try_into().unwrap()) {
+            1 => offers += 1,
+            other => panic!("unexpected VMBus message type {other} while waiting for offer"),
+        }
     }
+    assert_eq!(rescinds, relids[..2], "expected RESCIND for both closed relids");
+    assert_eq!(offers, 2, "expected exactly two offers for live waiting clients");
     assert!(
         guest.synic.recv_within(Duration::from_millis(100)).is_none(),
         "abandoned clients must not consume offers"

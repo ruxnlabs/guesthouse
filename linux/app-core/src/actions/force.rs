@@ -44,7 +44,9 @@ pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
     // SIGTERM lets QEMU write out its disk cache, and then nothing is left to stop.
     for (sent, seconds) in [(Signal::TERM, SIGTERM_WAIT_SECONDS), (Signal::KILL, SIGKILL_WAIT_SECONDS)] {
         let Some(pid) = task.pid() else { break };
-        signal(pid, sent);
+        if !crate::processes::closing_images(task.context, pid) {
+            signal(pid, sent);
+        }
         let end = task.now() + Duration::from_secs(seconds);
         while task.pid().is_some() && task.now() < end {
             task.sleep(FORCE_POLL);
@@ -56,8 +58,12 @@ pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
     if !crate::processes::wait_slot_clear(task.context, None, crate::processes::SLOT_CLEAR_WAIT) {
         return Err(Failure::new("The VM is still ending and will not stop, even when killed."));
     }
+    let closing = crate::qcow2::force_close_leftovers(task.context, &task.machine);
     if was_up && let Err(failure) = crate::stopped::saved(task.context, &task.machine) {
         task.error = failure.0;
+    }
+    if let Ok(Some(note)) = &closing {
+        task.error = [task.error.as_str(), note].join(" ").trim().to_owned();
     }
     crate::remote_view::end(task.context, None);
     crate::remote_view::sweep_clocks(task.context, &task.machine);
@@ -68,10 +74,11 @@ pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
     crate::vm_host::end_helpers(task.context);
     crate::vm_host::clean_recorded_native_files(task.context);
     let release = if task.machine.has_gpu() { task.host.release() } else { Ok(()) };
-    if release.is_err() && !task.error.is_empty() {
-        return crate::stopped::with_cleanup(Err(Failure(task.error.clone())), release);
+    let result = crate::stopped::with_cleanup(closing.map(drop), release);
+    if result.is_err() && !task.error.is_empty() {
+        return crate::stopped::with_cleanup(Err(Failure(task.error.clone())), result);
     }
-    release
+    result
 }
 
 pub(super) fn clean_up(task: &mut Task) -> Result<()> {

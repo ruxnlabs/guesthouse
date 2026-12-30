@@ -24,6 +24,7 @@ use crate::library::{
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load};
 use crate::macos_setup::{MACOS_SIZES, MACOS_TITLE, NewMac, create_macos, how_it_installs};
 use crate::made_for_native::is_made_for_native;
+use crate::native_limits::check_new;
 use crate::remote_access::{Access, Service};
 use crate::render_cards::render_card;
 use crate::setup::amd_driver::{read_amd_installer, unpack_amd};
@@ -81,7 +82,7 @@ fn disc_offered(context: &Context, path: &str, wanted: Option<&str>, out: &mut d
     let reason = plain_reason(context, found.kind);
     let verdict = match kind {
         Kind::Windows => format!("{}: {}.", found.title, kind_text(kind)),
-        Kind::Linux => format!("{}: {} {}", found.title, kind_text(kind), ubuntu_note(context)),
+        Kind::Linux => format!("{}. {}", found.title, ubuntu_note(context)),
         Kind::Plain => {
             format!("{}: {}. You install it by hand. {NO_GPU} {reason}", found.title, kind_text(kind))
         }
@@ -310,6 +311,7 @@ fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut Ou
             "An Android machine takes --iso, --play, --disk, --cores and --ram, and nothing else.",
         ));
     }
+    check_new(Kind::Plain, false)?;
     // With no image given, Guesthouse's own is downloaded, or the one downloaded before is used.
     let image = match options.iso {
         Some(image) => image.into(),
@@ -454,7 +456,7 @@ pub(super) fn new_machine(
         && (options.amd_driver.is_some() || options.intel_driver.is_some())
     {
         // Whatever else stops the machine is said before the driver is unpacked, not after.
-        refuse_before_its_driver(context, &new)?;
+        refuse_before_its_driver(context, &new, &extras)?;
         if let Some(installer) = options.amd_driver {
             unpack_amd_driver(context, pci, installer, &mut out.progress())?;
         }
@@ -474,6 +476,9 @@ pub(super) fn new_machine(
     }
     if machine.vmm_backend == VmmBackend::Native {
         writeln!(plain, "It runs on the native backend, with a raw disk.")?;
+        if machine.kind == Kind::Linux {
+            writeln!(plain, "Ubuntu installs and starts with UEFI. To use QEMU, make a new Ubuntu machine.")?;
+        }
         if machine.netvsp {
             writeln!(
                 plain,
@@ -482,7 +487,10 @@ pub(super) fn new_machine(
         }
     }
     if is_made_for_native(context, &machine) {
-        writeln!(plain, "Windows installs on QEMU and then uses the same raw disk on the native backend.")?;
+        writeln!(
+            plain,
+            "Windows installs on QEMU and then tries the native backend with the same raw disk."
+        )?;
     }
     if windows {
         writeln!(plain, "{}", access_text(&new.access))?;

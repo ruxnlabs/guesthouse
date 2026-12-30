@@ -8,6 +8,7 @@ use crate::daemon::{self, DaemonStart};
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::machine::{Kind, Machine};
+use crate::native_limits::override_note;
 use crate::network::Mode;
 use crate::setup::checks::machine_gpu_warning;
 use crate::start_checks::start_problems;
@@ -25,10 +26,14 @@ const SOCKET_WAIT: &str = "0.2";
 fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
     let name = &machine.name;
     if runs_native(machine) {
-        return Err(Failure(format!(
+        let mut why = format!(
             "{name} runs on the native backend, and command only writes out what QEMU would be started with. \
              Start it with Guesthouse."
-        )));
+        );
+        if let Some(note) = override_note(machine.vmm_backend) {
+            why.push_str(&format!(" {note}"));
+        }
+        return Err(Failure(why));
     }
     if machine.uses_startup_ram() {
         return Err(Failure::new("Choose a fixed RAM size before exporting a standalone command."));
@@ -46,21 +51,44 @@ fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
              Turn Throwaway off to run it this way."
         )));
     }
+    if machine.macos() {
+        let id = &machine.id;
+        return Err(Failure(format!(
+            "{name} is a macOS machine, which needs Guesthouse's macOS QEMU build, OpenCore, and \
+             firmware setup that command does not export. Start it with Guesthouse: guesthouse-vm start {id}."
+        )));
+    }
     if machine.android() {
         return crate::actions::android::plan(context, machine);
     }
+    let id = &machine.id;
     let boot = match machine.kind {
-        Kind::Windows if machine.installing => {
+        Kind::Windows | Kind::Linux if machine.installing => {
             return Err(Failure(format!(
                 "{name} isn't installed yet. Install it with Guesthouse first: install {name}."
             )));
         }
         Kind::Windows => Boot::Gpu,
         Kind::Plain if !machine.own_linux_gpu() => Boot::Plain { iso: machine.iso.clone() },
-        Kind::Plain | Kind::Linux => {
+        Kind::Plain => {
             return Err(Failure(format!(
-                "{name} is a Linux machine with a GPU, and command is for Windows machines for now. \
-                 docs/standalone.md has a short part on Linux guests."
+                "{name} is a plain Linux machine with Linux GPU acceleration on, which command does not \
+                 export. Start it with Guesthouse: guesthouse-vm start {id}, or turn off Linux GPU in the \
+                 app to export a plain QEMU command. docs/standalone.md has a short part on Linux guests."
+            )));
+        }
+        Kind::Linux if machine.gpu_preview => {
+            return Err(Failure(format!(
+                "{name} is an Ubuntu machine with a forwarded Linux GPU, which command does not export. \
+                 Start it with Guesthouse: guesthouse-vm start {id}. docs/standalone.md has a short part \
+                 on Linux guests."
+            )));
+        }
+        Kind::Linux => {
+            return Err(Failure(format!(
+                "{name} is an Ubuntu machine whose managed boot and SSH setup command does not export. \
+                 Start it with Guesthouse: guesthouse-vm start {id}. docs/standalone.md has a short part \
+                 on Linux guests."
             )));
         }
     };

@@ -484,13 +484,17 @@ impl OpenDrives {
         Ok(Self(opened))
     }
 
+    pub(crate) fn descriptors(&self) -> impl Iterator<Item = (&OwnedFd, RawFd)> {
+        self.0.iter().zip(FIRST_DRIVE_FD..)
+    }
+
     /// Leaves each open in what this command starts, at the numbers [`FIRST_DRIVE_FD`] and on. The
     /// app's own copies close on exec as before.
     pub fn hand_to(&self, command: &mut Command) {
         if self.0.is_empty() {
             return;
         }
-        let placed: Vec<(&OwnedFd, RawFd)> = self.0.iter().zip(FIRST_DRIVE_FD..).collect();
+        let placed: Vec<(&OwnedFd, RawFd)> = self.descriptors().collect();
         leave_open_at(command, &placed);
     }
 }

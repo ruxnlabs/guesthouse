@@ -279,7 +279,9 @@ pub fn native_in_use_of(
         || has_flag(vmm_words, b"--link-net-helper-sock")
         || vmm_words.windows(2).any(|pair| {
             pair[0] == b"--net-helper-sock"
-                && pair[1].ends_with(crate::native_vmm::BRIDGE_HELPER_SOCKET.as_bytes())
+                && [crate::native_vmm::BRIDGE_HELPER_SOCKET, "kosm-bridge.sock"]
+                    .iter()
+                    .any(|name| pair[1].ends_with(name.as_bytes()))
         })
     {
         return Some(InUse::Bridge);
@@ -299,7 +301,8 @@ pub fn native_in_use_of(
     crate::processes::is_native_vmm_words(vmm_words).then_some(InUse::NativeNat)
 }
 
-/// What these settings give the guest. `only_through` is the interface everything is held to, or empty.
+/// What these settings give the guest on QEMU. `only_through` is the interface everything is held
+/// to, or empty.
 pub fn describe(mode: Mode, passt: bool, installed: bool, only_through: &str) -> String {
     match mode {
         Mode::Nat if !only_through.is_empty() && installed => {
@@ -315,6 +318,20 @@ pub fn describe(mode: Mode, passt: bool, installed: bool, only_through: &str) ->
         Mode::Nat if passt && installed => format!("Uses passt. {SECOND_ADAPTER}"),
         Mode::Nat if passt => format!("passt is not installed, so this uses {SLIRP_NAME}."),
         Mode::Nat => format!("Uses {SLIRP_NAME}."),
+    }
+}
+
+/// What these settings give a guest on the native backend. `only_through` is the interface
+/// everything is held to, or empty. Native NAT uses the bus network helper on the main card,
+/// without passt or a second adapter; only Bridged adds a private second adapter.
+pub fn describe_native(mode: Mode, only_through: &str) -> String {
+    match mode {
+        Mode::Nat if !only_through.is_empty() => {
+            format!("Uses the native network helper, through {only_through} and nothing else.")
+        }
+        Mode::Nat => "Uses the native network helper.".into(),
+        Mode::None => "No internet. Guesthouse can still reach the guest.".into(),
+        Mode::Bridged => format!("On this PC's network, with an address from its router. {SECOND_ADAPTER}"),
     }
 }
 
@@ -468,6 +485,15 @@ mod tests {
             Some(InUse::Bridge)
         );
         assert_eq!(
+            native_in_use_of(
+                &v(&["/bin/guesthouse-vmm", "--net-helper-sock", "/r/kosm-bridge.sock"]),
+                None,
+                None
+            ),
+            Some(InUse::Bridge),
+            "as an earlier version started it"
+        );
+        assert_eq!(
             native_in_use_of(&v(&["/bin/guesthouse-vmm", "--no-net", "1"]), None, None),
             Some(InUse::Restricted)
         );
@@ -487,6 +513,25 @@ mod tests {
         }
         assert!(describe(Mode::Nat, false, false, "wg0").contains("needs passt"));
         assert_eq!(describe(Mode::None, false, true, "wg0"), describe(Mode::None, false, true, ""));
+    }
+
+    #[test]
+    fn native_network_descriptions_never_claim_passt_or_a_second_nat_adapter() {
+        let nat = describe_native(Mode::Nat, "");
+        assert_eq!(nat, "Uses the native network helper.");
+        assert!(!nat.contains("passt") && !nat.contains("second network adapter"));
+
+        let through = describe_native(Mode::Nat, "wg0");
+        assert!(
+            through.contains("native network helper") && through.contains("through wg0 and nothing else")
+        );
+        assert!(!through.contains("passt") && !through.contains("second network adapter"));
+
+        let none = describe_native(Mode::None, "wg0");
+        assert_eq!(none, "No internet. Guesthouse can still reach the guest.");
+
+        let bridged = describe_native(Mode::Bridged, "");
+        assert!(bridged.contains("from its router") && bridged.contains(SECOND_ADAPTER));
     }
 
     #[test]

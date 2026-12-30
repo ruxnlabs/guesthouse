@@ -24,7 +24,9 @@ fn rejects_unsealed_short_misaligned_or_wrapping_windows() {
 
 #[test]
 fn hugetlb_memfd_cannot_back_windows_overlays_or_arenas() {
-    let Some(fd) = crate::mem::sealed_hugetlb_memfd() else { return };
+    let Some(fd) = crate::mem::sealed_hugetlb_memfd() else {
+        return crate::skipped::skipped("hugetlbfs memfd is unavailable");
+    };
     let page = host_page_size();
     let (window, mapper) = window();
     let before = mapper.mappings();

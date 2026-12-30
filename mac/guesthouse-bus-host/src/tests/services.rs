@@ -649,7 +649,7 @@ fn agent_sock_queues_concurrent_clients_without_disconnecting() {
     client2.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
     client2.write_all(b"req2\n").expect("client2 write");
 
-    // Give kosm-stream a chance to accept client2 if the listener were still armed.
+    // Give the stream service a chance to accept client2 if the listener were still armed.
     thread::sleep(Duration::from_millis(30));
 
     guest_stream_write_all(

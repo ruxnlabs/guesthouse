@@ -97,6 +97,8 @@ pub struct Status {
     pub sets_screen: bool,
     /// Which VM it is, if it's running or has a task.
     pub slot: Option<u8>,
+    /// The machine waits for room on the host's disk, whatever task has it.
+    pub holds_write: bool,
     /// The VM's QEMU, while it's running.
     pub qemu: Option<Seen>,
     /// What's really on the guest's screen, in words, while it's up.
@@ -118,6 +120,15 @@ pub struct Status {
     /// The machine is off after a start that did not succeed, and Guesthouse took a snapshot before
     /// it. Going back to it is offered, never done by itself.
     pub restore_point: Option<RestorePoint>,
+}
+
+impl Status {
+    /// The machine waits for room on the host's disk, and a task that has it waits for its guest. Such a machine
+    /// is continued beside the task ([`crate::pause::go_on_from_full_disk`]). Any other task is let finish, as a
+    /// pause would undo what a continue did meanwhile.
+    pub fn waits_under_a_task(&self) -> bool {
+        self.holds_write && matches!(self.state, State::Starting | State::Installing | State::Stopping)
+    }
 }
 
 /// In the slot's notes folder, as Force off signals the pid it names.
@@ -241,7 +252,7 @@ fn status_with(
     if found.state == State::Running
         && let Some(note) = folder.as_ref().and_then(|folder| read_note(folder))
     {
-        found.error = note;
+        found.error = format!("{note} {}", found.error).trim_end().to_owned();
     }
     if found.state == State::Running && machine.amd_card().is_some() {
         // A guest on an AMD card shows its desktop on QEMU's display, whatever its GPU does.
@@ -278,13 +289,14 @@ fn status_with(
     let slot = found.slot.map(slots::number);
     let full =
         found.qemu.and_then(|vm| crate::vm_control::disk_full::status(context, machine, slot, Some(vm)));
-    if found.state == State::Running
-        && (full.as_ref().is_some_and(|p| p.held) || crate::pause::noted(context, machine, slot))
-    {
+    found.holds_write = full.as_ref().is_some_and(|problem| problem.held);
+    if found.state == State::Running && (found.holds_write || crate::pause::noted(context, machine, slot)) {
         found.state = State::Paused;
     }
     // A start or install still owns the slot. Show why it cannot make progress too.
-    if let Some(problem) = full {
+    if let Some(problem) = full
+        && !found.error.contains(&problem.message)
+    {
         found.error = format!("{} {}", problem.message, found.error).trim_end().to_owned();
     }
     found
@@ -310,7 +322,7 @@ fn task_died(context: &Context, number: u8, read: &TaskRecord) -> bool {
 fn how_it_ended(context: &Context, state: State, number: u8, task: &TaskRecord) -> (String, bool) {
     let died = if task_died(context, number, task) { TASK_DIED } else { "" };
     let error = if state == State::Off
-        && let Some(result) = crate::stopped::late_install_end(context, number, task)
+        && let Some(result) = crate::stopped::late_install_end(context, number, task, None)
     {
         result
     } else if task.error.is_empty() {

@@ -80,7 +80,8 @@ fn with_theirs_kept(context: &Context, disk_folder: &Path, places: &[PathBuf]) -
     fs::rename(&machine.disk, &far).unwrap();
     machine.disk = far.display().to_string();
     machine.disk_folder = disk_folder.display().to_string();
-    machine.save(context).unwrap();
+    machine.virtio_net = true;
+    machine.save_whole(context).unwrap();
     switch_keeping(&mut task(context, &machine), VmmBackend::Qemu).unwrap();
     gone_back(context, &machine);
     for place in places {
@@ -337,6 +338,8 @@ fn a_copy_and_an_export_have_only_the_snapshots_of_the_disk_the_machine_has() {
     with_native_backend(&scratch, &context);
     let mut machine = native(&context);
     machine.vmm_backend = VmmBackend::Native;
+    machine.virtio_net = true;
+    machine.save_whole(&context).unwrap();
     switch_keeping(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
     let here = make_snapshot(&mut task(&context, &machine), "Here", false).unwrap();
     gone_back(&context, &machine);

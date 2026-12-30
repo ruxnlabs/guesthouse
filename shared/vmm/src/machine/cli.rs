@@ -129,6 +129,10 @@ impl MachineConfig {
                     cfg.boot_order = Some(BootOrder::parse(&v)?);
                 }
                 "--kernel" => cfg.kernel = Some(PathBuf::from(next_val("--kernel", &mut iter)?)),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                "--uefi-kernel" => {
+                    cfg.uefi_kernel = Some(PathBuf::from(next_val("--uefi-kernel", &mut iter)?))
+                }
                 "--initrd" => cfg.initrd = Some(PathBuf::from(next_val("--initrd", &mut iter)?)),
                 "--append" => cfg.append = Some(next_val("--append", &mut iter)?),
                 "--disk-controller" => {
@@ -721,8 +725,9 @@ Options:
   --usb-helper-sock <path>        Out-of-process UsbHelper Unix socket for sandboxed host USB passthrough
   --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
   --kernel <path>                 Linux kernel to start: a bzImage on x86_64, an Image on ARM64
-  --initrd <path>                 Initrd image paired with --kernel
-  --append <cmdline>              Kernel command line paired with --kernel
+  --uefi-kernel <path>            Have OVMF start a Linux EFI image via fw_cfg (Linux x86_64, requires --code)
+  --initrd <path>                 Initrd image paired with --kernel or --uefi-kernel
+  --append <cmdline>              Command line for --kernel or --uefi-kernel
   --disk-controller <virtio|nvme> Primary boot disk controller, on Linux also sata (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
   --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4). UEFI firmware needs 2 to start

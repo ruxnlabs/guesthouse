@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-fn native_smm_policy_keeps_linux_nogpu_auto_and_windows_tpm_on() {
+fn native_smm_is_on_for_linux_without_a_gpu_and_windows_with_a_tpm() {
     use crate::vm_args::UbuntuBoot;
     use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
 
@@ -12,7 +12,7 @@ fn native_smm_policy_keeps_linux_nogpu_auto_and_windows_tpm_on() {
     context.paths.firmware.code_secure = scratch.write("firmware/OVMF_CODE.secboot.fd", vec![0u8; 64]);
     context.agent = Arc::new(ScriptedAgent::answering(&["up"]));
 
-    // 1. Linux `UbuntuBoot::NoGpu` keeps `--smm auto`.
+    // 1. Linux `UbuntuBoot::NoGpu` gets `--smm on`.
     let linux_vmm_args = scratch.path("linux-nogpu-vmm-args");
     let linux_vmm_script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho 'simulated stop' >&2\nexit 1\n",
@@ -41,7 +41,7 @@ fn native_smm_policy_keeps_linux_nogpu_auto_and_windows_tpm_on() {
         .unwrap_err();
     assert!(err.0.contains("simulated stop"), "{err}");
     let recorded_linux_args = fs::read_to_string(&linux_vmm_args).unwrap();
-    assert!(recorded_linux_args.contains("--smm\nauto\n"), "{recorded_linux_args}");
+    assert!(recorded_linux_args.contains("--smm\non\n"), "{recorded_linux_args}");
 
     // 2. Windows + TPM + GPU-PV stays strictly `--smm on`.
     let win_vmm_pid = scratch.path("win-tpm-vmm-pid");
@@ -215,4 +215,51 @@ fn native_start_never_reserves_a_live_ram_ceiling_memfd() {
     let err = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins)).unwrap_err();
     assert_eq!(err.0, "stop after reserve check");
     assert_eq!(RESERVED_BYTES.load(Ordering::SeqCst), 8 * crate::host::GIB);
+}
+
+#[test]
+fn raw_code_made_for_a_start_is_there_for_the_vm_and_gone_after() {
+    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    pretend_programs(&scratch, &mut context);
+    let (as_raw, code) = (scratch.write("as-raw", vec![5; 1 << 20]), scratch.path("firmware/CODE_4M.qcow2"));
+    let mut convert = std::process::Command::new("qemu-img");
+    convert.args(["convert", "-f", "raw", "-O", "qcow2"]).args([&as_raw, &code]);
+    assert!(convert.status().unwrap().success());
+    context.paths.firmware.code = code;
+    let copy = scratch.path("copy");
+    let vmm = format!(
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --code ] && cp \"$2\" {}; shift; done\n\
+         echo 'simulated stop' >&2\nexit 1\n",
+        copy.display()
+    );
+    let bins = NativeVmmBinaries {
+        vmm: scratch.program("bin/guesthouse-vmm", &vmm),
+        bus_helper: Some(pretend_net_helper(&scratch, &scratch.path("helper-pid"))),
+        nvfwd_worker: None,
+        virgl_worker: None,
+    };
+    let machine = Machine {
+        kind: Kind::Plain,
+        vmm_backend: VmmBackend::Native,
+        sound: false,
+        network_mode: crate::network::Mode::None,
+        ..Machine::new("plain", "Plain", "/vm/plain.raw", "/vm/vars.fd")
+    };
+    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+    let left = || {
+        let notes = fs::read_dir(context.notes_folder(None)).into_iter().flatten().flatten();
+        let names = notes.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        names.filter(|name| name.contains("uefi-code")).collect::<Vec<_>>()
+    };
+    // The helper is only missed after the firmware was looked at.
+    let without_helper = NativeVmmBinaries { bus_helper: None, ..bins.clone() };
+    LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(without_helper)).unwrap_err();
+    assert_eq!(left(), [""; 0]);
+    let start = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins));
+    assert!(start.unwrap_err().0.contains("simulated stop"));
+    assert_eq!(fs::read(copy).unwrap(), fs::read(as_raw).unwrap());
+    assert_eq!(left(), [""; 0]);
 }

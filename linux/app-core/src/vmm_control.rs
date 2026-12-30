@@ -254,9 +254,9 @@ pub struct VmmControlSession {
 
 /// A stream read until a given time. A socket's own timeout starts again with each byte, and so would
 /// wait for ever for a peer that sends one now and then.
-struct Timed {
-    stream: UnixStream,
-    end: Instant,
+pub(crate) struct Timed {
+    pub(crate) stream: UnixStream,
+    pub(crate) end: Instant,
 }
 
 impl Read for Timed {

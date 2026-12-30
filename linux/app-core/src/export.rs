@@ -101,6 +101,7 @@ fn refusal(context: &Context, machine: &Machine) -> Result<()> {
     if !Path::new(&machine.disk).is_file() {
         return Err(Failure(format!("Its disk, {}, is missing.", machine.disk)));
     }
+    crate::qcow2::close_leftovers(context, machine)?;
     if !disk_is_free(&machine.disk, DiskFormat::of_main(machine)) {
         return Err(Failure::new(DISK_IN_USE));
     }

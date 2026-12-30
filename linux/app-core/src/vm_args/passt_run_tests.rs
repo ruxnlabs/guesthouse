@@ -3,6 +3,9 @@
 //! server and a search domain. Skipped where passt, `ip` or such a namespace isn't to be had.
 
 use super::*;
+
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
 use crate::only_through::OnlyThrough;
 use crate::testing::{Scratch, scratch_context};
 use std::io::Write;
@@ -62,7 +65,7 @@ fn a_held_guest_is_told_no_dns_server_or_search_domain_of_the_hosts() {
     // After the machine's own words, which ask passt to be quiet.
     program.push("--debug");
     let Some(mut command) = in_namespace(&scratch, &program) else {
-        println!("skipped: no passt, ip or user namespace here");
+        skipped::skipped("no passt, ip or user namespace here");
         return;
     };
     let output = command.output().unwrap();
@@ -81,7 +84,7 @@ fn a_held_guests_ipv6_dns_question_goes_to_the_machines_resolver() {
     let test = "vm_args::passt_run_tests::asks_over_ipv6_inside_the_namespace";
     let program = [me.to_str().unwrap(), "--exact", test, "--include-ignored", "--test-threads=1"];
     let Some(mut command) = in_namespace(&scratch, &program) else {
-        println!("skipped: no passt, ip or user namespace here");
+        skipped::skipped("no passt, ip or user namespace here");
         return;
     };
     command.env(WORDS_VARIABLE, words).env("GUESTHOUSE_TEST_FOLDER", scratch.root());

@@ -193,6 +193,132 @@ mod tests {
         assert!(task.error.contains("guesthouse-virgl-worker"), "{}", task.error);
     }
 
+    /// What is asked before a machine is made for the native backend or moves to it, against its start there.
+    #[test]
+    fn the_question_before_a_move_and_the_start_agree_on_the_gpu_and_its_firmware() {
+        use crate::context::Context;
+        use crate::linux::amd::stand_in::fake_render_node;
+        use crate::linux::layout::GUEST_SETUP;
+        use crate::linux::xe::stand_in::fake_driver;
+        use crate::native_limits::check_native;
+        use crate::native_vmm::validate_and_resolve_firmware;
+        use crate::vmm_backend::{VIRGL_WORKER_BINARY, VmmBackend};
+
+        const AMD: &str = "0000:7c:00.0";
+        const XE: &str = "0000:03:00.0";
+        const I915: &str = "0000:00:02.0";
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Move {
+            Allowed,
+            Refused(&'static str),
+        }
+        use Move::{Allowed, Refused};
+        type Change = fn(&mut Context, &mut Machine);
+        // What is different, whether the machine starts with its GPU, and whether it may move there.
+        let cases: [(&str, Change, bool, Move); 14] = [
+            ("an AMD card", |_, _| {}, true, Allowed),
+            ("Intel's card on xe", |_, m| m.amd_gpu = XE.into(), true, Allowed),
+            ("Intel's card on i915", |_, m| m.amd_gpu = I915.into(), false, Allowed),
+            ("a card that has gone", |_, m| m.amd_gpu = "0000:09:00.0".into(), false, Allowed),
+            ("no NVIDIA card", |_, m| m.amd_gpu.clear(), false, Allowed),
+            ("the preview turned off", |_, m| m.gpu_preview = false, false, Allowed),
+            ("the GPU turned off", |_, m| m.linux_gpu = false, false, Allowed),
+            ("a TPM", |_, m| m.tpm = true, false, Refused("Secure Boot")),
+            (
+                "a TPM and a card that has gone",
+                |_, m| (m.tpm, m.amd_gpu) = (true, "0000:09:00.0".into()),
+                false,
+                Allowed,
+            ),
+            (
+                "one build only",
+                |c, _| c.paths.firmware.code_without_smm = None,
+                false,
+                Refused("without SMM"),
+            ),
+            (
+                "one build only and a card that has gone",
+                |c, m| {
+                    c.paths.firmware.code_without_smm = None;
+                    m.amd_gpu = "0000:09:00.0".into();
+                },
+                false,
+                Allowed,
+            ),
+            (
+                "firmware for a GPU that isn't there",
+                |c, _| fs::remove_file(c.paths.firmware.code_without_smm.as_ref().unwrap()).unwrap(),
+                false,
+                Refused("is missing"),
+            ),
+            (
+                "no worker",
+                |c, _| fs::remove_file(c.paths.binaries.join(VIRGL_WORKER_BINARY)).unwrap(),
+                false,
+                Refused("guesthouse-virgl-worker was not found"),
+            ),
+            (
+                "no worker and a card that has gone",
+                |c, m| {
+                    fs::remove_file(c.paths.binaries.join(VIRGL_WORKER_BINARY)).unwrap();
+                    m.amd_gpu = "0000:09:00.0".into();
+                },
+                false,
+                Allowed,
+            ),
+        ];
+        for (what, change, with_gpu, moves) in cases {
+            let scratch = Scratch::new();
+            let mut context = roomy(&scratch);
+            context.paths.qemu = scratch.path("no-qemu");
+            (context.drm_class, context.pci_devices) = (scratch.path("drm"), scratch.path("pci"));
+            fake_render_node(&scratch, 128, AMD, "0x1002", 0x13c0);
+            fake_render_node(&scratch, 129, XE, "0x8086", 0xe20b);
+            fake_render_node(&scratch, 130, I915, "0x8086", 0x4680);
+            fake_driver(&scratch, XE, "xe");
+            fake_driver(&scratch, I915, "i915");
+            let setup = context.paths.linux_sources().join(GUEST_SETUP);
+            fs::create_dir_all(&setup).unwrap();
+            fs::write(setup.join("setup-own.sh"), "echo ok\n").unwrap();
+            crate::testing::with_native_backend(&scratch, &context);
+            let worker = scratch.program("native/worker", "#!/bin/sh\nexit 0\n");
+            fs::rename(worker, context.paths.binaries.join(VIRGL_WORKER_BINARY)).unwrap();
+            let mut machine =
+                Machine { vmm_backend: VmmBackend::Native, amd_gpu: AMD.into(), ..fedora(&context) };
+            change(&mut context, &mut machine);
+
+            let asked = match check_native(&context, &machine) {
+                Ok(()) => Allowed,
+                Err(why) => match moves {
+                    Refused(part) if why.0.contains(part) => moves,
+                    _ => panic!("{what}: {why}"),
+                },
+            };
+            assert_eq!(asked, moves, "{what}");
+            // Whatever the answer was, a machine that is there already starts, and from the right firmware.
+            let host = RecordingHost::default();
+            let mut task = Task::new(&context, &host, "start", machine.clone());
+            let gpu = gpu_boot(&mut task).unwrap();
+            assert_eq!(matches!(gpu, UbuntuBoot::Amd(_)), with_gpu, "{what}: {gpu:?} {}", task.error);
+            let plan = plan_for(&context, &machine, Boot::OwnLinux { iso: String::new(), gpu });
+            let firmware = validate_and_resolve_firmware(&plan).unwrap();
+            assert!(firmware.code.is_file(), "{what}: {}", firmware.code.display());
+            assert_eq!(firmware.smm, if with_gpu { "off" } else { "on" }, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_machine_whose_gpu_can_go_is_not_moved_without_the_firmware_it_then_takes() {
+        let scratch = Scratch::new();
+        let context = roomy(&scratch);
+        crate::testing::with_native_backend(&scratch, &context);
+        let machine = fedora(&context);
+        crate::native_limits::check_native(&context, &machine).unwrap();
+        fs::remove_file(&context.paths.firmware.code).unwrap();
+        let refused = crate::native_limits::check_native(&context, &machine).unwrap_err();
+        assert!(refused.0.contains("is missing"), "{refused}");
+    }
+
     #[test]
     fn native_own_linux_nvidia_probe_checks_nvfwd_worker_instead_of_qemu() {
         use crate::vmm_backend::{NVFWD_WORKER_BINARY, VmmBackend};

@@ -83,10 +83,68 @@ fn the_words_typed_are_checked_before_anything_is_touched() {
 fn help_is_not_a_mistake() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
+    let expected = format!("{}\n", usage());
     for word in ["--help", "-h", "help"] {
         let (out, result) = said(&context, word);
-        assert_eq!((out, result), (format!("{USAGE}\n"), Ok(())));
+        assert_eq!((out, result), (expected.clone(), Ok(())));
     }
+}
+
+#[test]
+fn usage_lists_every_setting_supported_by_set_and_no_others() {
+    use std::collections::BTreeSet;
+    let marker = "set MACHINE SETTING VALUE  ";
+    let start = USAGE.find(marker).expect("set line in USAGE") + marker.len();
+    let mut keys = Vec::new();
+    for line in USAGE[start..].lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ram takes ") {
+            break;
+        }
+        for part in trimmed.split(',') {
+            let word = part.trim();
+            if !word.is_empty() {
+                keys.push(word);
+            }
+        }
+    }
+    let listed: BTreeSet<&str> = keys.iter().copied().collect();
+    assert_eq!(listed.len(), keys.len(), "duplicate key in USAGE: {keys:?}");
+    let supported: BTreeSet<&str> = change::SETTINGS.iter().copied().collect();
+    assert_eq!(listed, supported);
+}
+
+#[test]
+fn usage_explains_the_backend_choice_for_a_guided_ubuntu_install() {
+    assert!(USAGE.contains("Ubuntu Server installs and starts on the chosen backend"));
+    assert!(USAGE.contains("QEMU uses BIOS, native uses UEFI"));
+    let lower = USAGE.to_lowercase();
+    assert!(!lower.contains("desktop iso") && !lower.contains("as a plain vm"), "{USAGE}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn usage_reflects_qcow2_opt_in_for_help_empty_args_and_mistakes() {
+    const OPT_IN: &str = "Native qcow2 needs an isolated qemu-storage-daemon.";
+    const DEFAULT_LINE: &str = "Required for qcow2 to native.";
+    if std::env::var("GUESTHOUSE_VMM_QCOW2").as_deref() == Ok("1") {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let (help_out, help_res) = said(&context, "help");
+        assert_eq!(help_res, Ok(()));
+        for text in [help_out, usage_of(""), usage_of("frobnicate")] {
+            assert!(text.contains(OPT_IN) && !text.contains(DEFAULT_LINE), "{text}");
+        }
+        return;
+    }
+    assert!(USAGE.contains(DEFAULT_LINE) && !USAGE.contains(OPT_IN));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("GUESTHOUSE_VMM_QCOW2", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
 }
 
 #[test]
@@ -531,6 +589,7 @@ mod mcp_screen_tests;
 mod mcp_settings_tests;
 mod mcp_tries_tests;
 mod modes_tests;
+mod native_settings_tests;
 mod open_tests;
 mod pause_tests;
 mod plugins_tests;

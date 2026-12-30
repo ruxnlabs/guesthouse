@@ -94,15 +94,17 @@ Run `enable` first without confirmation. After reviewing the permissions, repeat
 
 ### Pausing on a full host disk
 
-On Linux with the native VMM, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1` for one start. The default is off, and the guest then gets a write error when the host has no space left.
+On Linux, when the host has no space left for a write, a machine on the native backend pauses and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. That works too while the machine is starting or shutting down. If `stop` runs out of time over it, the machine stays paused: continue it, then stop it again. `off` loses the write.
+
+While Windows Setup or Ubuntu's installer runs, the guest gets the write error instead.
+
+If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends.
+
+To have the guest get the error at any time, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0` for one start. `1` has an install wait for room too. Its task still waits only as long as it always does, and what it leaves then can be a paused machine:
 
 ```sh
-GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1 guesthouse-vm start NAME
+GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0 guesthouse-vm start NAME
 ```
-
-The VM pauses instead and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. Turning the VM off instead loses the write.
-
-If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends. Writes are slower with this on: about a third in a test of the disk code alone.
 
 ### Trying Hyper-V sockets on Linux
 
@@ -137,7 +139,7 @@ guesthouse-vm continue NAME
 - `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an Intel card, as pause has only been tried on AMD's and NVIDIA's so far. A machine with no GPU and a macOS machine can be paused.
 - A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. Once work already on the card finishes, the daemon moves the guest's video memory into host RAM when enough host RAM is available, and back to the card on continue. It says it is paused first and moves the memory in steps, so a machine with a lot of it can be continued at any time. On NVIDIA cards what is smaller than 1 MiB stays, and so do the screen's buffers, what the guest's CPU has locked, and what NVIDIA's driver keeps for each program. All of it is back before the machine goes on there, which takes about a second for each 9 GiB on an RTX 5090. What finds no room, as when a game on this PC has filled the card meanwhile, stays in host RAM and is slower there, until a later pause and continue finds room for it. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
 - `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent and that of an Ubuntu guest it installed through SSH; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
-- While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app` or `recipe`, says the machine is paused rather than wait.
+- While a machine is paused with `pause`, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app` or `recipe`, says the machine is paused rather than wait.
 - The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
 - Per-machine pause triggers can be set with `guesthouse-vm set NAME on-close default|keep|pause|shutdown`, `pause-on-sleep on|off` (holds a systemd-logind delay lock while the app is open), `idle-action off|pause|shutdown` (off by default; runs a detached watcher that outlives the app and never forces a shut down), and `idle-minutes 5..1440`. `idle-action` is only for a Windows machine, as no other guest says when it was last used. A machine that was continued has its whole `idle-minutes` before it counts as idle again. A setting that would pause a machine that can't be paused is refused.
 
@@ -206,7 +208,19 @@ It's one setting for the whole PC, the app goes by it too, and it counts from th
 
 ## Making a machine
 
-The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
+The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. Windows needs the GPU part for its guided install. Ubuntu needs the guest setup files and can start with a plain screen if the GPU is unavailable.
+
+On Linux x86-64 with KVM, you can choose the native backend for a guided Ubuntu Server install. It needs `guesthouse-vmm`, `guesthouse-bus-helper`, OVMF and internet access. For example, with the Ubuntu Server 26.04 live ISO in the current folder, run
+
+```sh
+guesthouse-vm new desk --kind ubuntu --backend native --iso "$PWD/ubuntu-26.04.1-live-server-amd64.iso"
+guesthouse-vm install desk
+guesthouse-vm status desk
+```
+
+The installer uses 8 GiB of RAM and shuts down when it finishes. Guesthouse then starts Ubuntu from its raw disk with the RAM chosen for the machine. The guest installs desktop packages on its first boot and restarts. SSH goes to guest port 22 through a loopback port on this PC, 2228 plus the slot number. To use a different port, set `SSH_PORT` for the install and subsequent commands.
+
+With `install desk --no-wait`, you can close the terminal and follow the same install with `status desk`. If you cut the power during installation, `install desk` starts the install over and replaces the unfinished disk.
 
 To try **Windows Server 2025** with GPU-PV, pass `--windows-server-index INDEX` to `new` with `--iso PATH` and `--kind windows`. Use the numeric WIM image index for x64 Standard or Datacenter with Desktop Experience, including Evaluation. Server Core is outside this path. Supply trusted media that can install without an interactive product key. The selected image must be build 26100.
 
@@ -261,7 +275,9 @@ A program that has to find its copy even if it is ended while the copy is made c
 
 ## Switching between QEMU and the native backend on Linux
 
-`guesthouse-vm backend NAME` shows the saved backend and the disk format. Shut down the guest before switching. In the app, use **Advanced → Backend**. For a machine with raw disks, the following commands use the same main and extra disks throughout.
+`guesthouse-vm backend NAME` shows the saved backend and the disk format. A guided Ubuntu machine stays on the backend chosen when it was made. QEMU, the default, installs for BIOS. The native backend installs for UEFI. To use the other backend, make a new Ubuntu machine.
+
+Shut down the guest before switching. In the app, use **Advanced → Backend**. For a machine with raw disks, the following commands use the same main and extra disks throughout.
 
 ```sh
 guesthouse-vm backend work qemu
@@ -270,15 +286,41 @@ guesthouse-vm stop work
 guesthouse-vm backend work native
 ```
 
-Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. Unset `GUESTHOUSE_VMM_BACKEND` if it disagrees with the saved backend.
+Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. If `GUESTHOUSE_VMM_BACKEND` disagrees with the saved backend, a start is refused until you unset it. A switch still goes through and says so.
 
-A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. The native backend cannot open qcow2 directly. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
+A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
 
-To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This is the way to move from qcow2 to native. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
+To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This works without the experimental qcow2 helper. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
 
 For Windows on virtio, first run `guesthouse-vm set NAME virtio-disk off`, start Windows once on its current backend and shut it down. The next switch uses NVMe. If a Windows snapshot boots from virtio, restore it on the backend that created it. A machine on the native backend does not go back to a snapshot whose Windows has no driver yet for a network card there. Switch it to QEMU first. Guesthouse treats older raw snapshots as native and older qcow2 snapshots as QEMU.
 
+If BitLocker is on in the guest, have its recovery key at hand before you switch. Guesthouse reminds you, but can't see how BitLocker is set up. The TPM and the firmware settings stay the machine's. `manage-bde -protectors -get C:` in the guest shows what BitLocker is bound to. Bound to Secure Boot, which shows as PCR 7 and 11, it has started on the other backend without asking. Bound to PCR 0, 2, 4 and 11, it can ask for the key at the first start after a switch, in either direction, and after going back to kept disks or to a snapshot from the other backend. On the native backend, a recovery screen nobody answers can turn the machine off after about a minute. To avoid the question, suspend BitLocker in the guest with the first of these as an administrator, shut it down and switch. Turn it on again with the second once Windows is up on the other backend:
+
+```powershell
+manage-bde -protectors -disable C: -RebootCount 1
+manage-bde -protectors -enable C:
+```
+
 Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Extra disks are separate. On ext4, each copy needs about as much space as the main disk currently uses. The app and `take-snapshot` show the estimate before copying. A direct switch keeps existing snapshots. When `--keep-old` leaves two raw disk sets, subsequent snapshots belong to the active one. Save any you need in an export and remove them before going back to the other set.
+
+### Reusing qcow2 disks on the native backend
+
+On x86-64 Linux, you can opt in to an experimental storage helper for existing qcow2 disks. Back up important data first. Shut down the machine and use the following commands. For the desktop app, set the same variable when starting Guesthouse.
+
+```sh
+GUESTHOUSE_VMM_QCOW2=1 guesthouse-vm backend work native
+GUESTHOUSE_VMM_QCOW2=1 guesthouse-vm start work
+guesthouse-vm stop work
+guesthouse-vm backend work qemu
+```
+
+The option is off by default. Each native start with these disks needs the option, working isolation, `qemu-storage-daemon`, `bwrap` and an `env` that supports `--block-signal`, `--ignore-signal` and `--default-signal`. Guesthouse looks in `/usr/bin`, `/bin` and `/run/current-system/sw/bin`, then in absolute system directories on `PATH`. It checks that root owns the programs and their directories and that other users cannot replace them. A package can supply the tools from `/nix/store`, which Guesthouse mounts read-only in the storage sandbox when the daemon or its jail launcher runs from there.
+
+Guesthouse checks the actual disks in a read-only sandbox before switching. If the check fails, keep using QEMU or choose a separate raw copy. You can switch back to QEMU with the option off or the storage helper uninstalled.
+
+One isolated daemon opens each disk. Its single client is the native VMM. Backing files must be listed in the machine's settings and stay read-only. External qcow2 data files are unsupported. The switch preserves internal snapshots. Restore a snapshot on the backend that created it, especially for Windows on virtio. Allow the VM and its storage helpers to stop before using the images elsewhere. If Guesthouse reports that a save failed, check the disk before starting the machine again.
+
+With [Throwaway](copies.md) on, the helper opens the main disk read-only. The native VMM keeps changes in a temporary file on the same drive until the run ends. The main disk can be up to 16 TiB. Extra disks keep their changes.
 
 ## Settings
 
@@ -287,9 +329,9 @@ Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Ext
 | Setting | Value | Machines |
 |---|---|---|
 | `cores` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
-| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows VMs | all |
+| `ram` | whole GiB within what this PC allows (at most 255 GiB on the native backend), or `auto` for installed Windows VMs | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
-| `sound` | on or off | Windows |
+| `sound` | on or off (PipeWire audio; on native plain/OwnLinux machines this toggles the audio helper) | Windows, macOS, Android, native plain |
 | `microphone` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
 | `dlss` | on or off: whether Guesthouse's NVAPI wrapper, which DLSS needs, is in System32 in place of NVIDIA's. Off for a game whose anti-cheat refuses the unsigned wrapper | Windows on an NVIDIA card |
@@ -298,8 +340,9 @@ Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Ext
 | `screen` | 1920x1080, 2560x1440 or 3840x2160 | Windows or a powered-off [macOS machine](macos.md#screen-size-and-refresh-rate) with a compatible part |
 | `refresh` | 30 to 360 Hz on Windows, [presets by screen size on macOS](macos.md#screen-size-and-refresh-rate) | Windows or a powered-off macOS machine with a compatible part |
 | `network` | nat, none or bridged | not Ubuntu |
-| `passt` | on or off, with NAT | not Ubuntu |
-| `virtio-net` | on or off: on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. It's faster and costs the host less, and the guest needs the driver, which every Linux has. Only while it's off | plain |
+| `passt` | on or off, with NAT on QEMU (the native backend uses its own network helper instead of passt and refuses turning passt on) | not Ubuntu (QEMU) |
+| `virtio-net` | on or off on plain machines: on QEMU, on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. On the native backend a plain machine uses virtio, or Hyper-V NetVSP when `netvsp` is on, with no e1000e. Without `guesthouse-bus-helper` it uses Guesthouse-Net on plain NAT if `start-unjailed` is on, has no card if `network` is none and it has no port forwards, sound or shared folder, and otherwise the start can be refused. On Windows, takes `retry` to clear a failed virtio-net trial so the next QEMU start tries again. Only while it's off | plain, Windows (`retry`) |
+| `netvsp` | on or off: on x86-64, uses the Hyper-V network card and Hyper-V settings on the native backend. Windows includes the driver (both for GPU-PV machines without NetKVM and for plain Windows VMs without GPU-PV); other guests need a Hyper-V NetVSP driver (such as Linux `hv_netvsc`). Requires `guesthouse-bus-helper`. Not for Ubuntu, macOS, Android, or Linux GPU machines. Older versions of Guesthouse can't open the machine while this is on, so turn it off before going back to one. Only while it's off | Windows, plain |
 | `bridge` | the bridge's name | not Ubuntu |
 | `only-through` | an interface's name such as wg0, or off, with NAT | not Ubuntu |
 | `dns` | an IPv4 address, or auto | not Ubuntu |
@@ -436,11 +479,11 @@ shut down fully and turn the switch off.
 
 ## A snapshot before every start
 
-`set NAME start-snapshots N` has a Windows or plain machine take a snapshot as every `start` begins and keep the last N of them, from 1 to 30; `off` stops it. The app has it as Snapshot Before Every Start in the machine's Snapshots settings. Each is named `Automatic: before a start`, or for the change it is before where the setting above has one due, and the oldest is deleted as a new one comes. Snapshots you took are never touched, and turning it off leaves the ones it took.
+`set NAME start-snapshots N` takes a snapshot before every start and keeps the last N, from 1 to 30. It works for Windows and plain machines and for Ubuntu installed on the native backend. Use `off` to stop it. The app has it as Snapshot Before Every Start in the machine's Snapshots settings. Each is named `Automatic: before a start`, or for the change it is before where the setting above has one due, and the oldest is deleted as a new one comes. Snapshots you took are never touched, and turning it off leaves the ones it took.
 
-The rest is as above. If a start fails, the newest one is offered and `go-back NAME` goes back to it. The next start takes none over it, as the disk may hold part of what the failed start did. A start right after going back takes none. One that can't be taken is said as a note and the start goes on. A snapshot holds what the guest has changed since it was taken, so the disk file is larger for each one kept. On a raw disk each one is a copy of the disk in a file of its own, which takes as much room again on a drive that can't share the blocks. Only the main disk, the firmware settings and the TPM go back: Android's data, a Mac's OpenCore disk and extra disks stay as they are, which `go-back` says. A throwaway, a machine that starts from a drive, and an Ubuntu machine take none. A plain machine's start counts as done once its VM runs, as nothing in its guest says more.
+The rest is as above. If a start fails, the newest one is offered and `go-back NAME` goes back to it. The next start takes none over it, as the disk may hold part of what the failed start did. A start right after going back takes none. One that can't be taken is said as a note and the start goes on. A snapshot holds what the guest has changed since it was taken, so the disk file is larger for each one kept. On a raw disk each one is a copy of the disk in a file of its own, which takes as much room again on a drive that can't share the blocks. Only the main disk, the firmware settings and the TPM go back: Android's data, a Mac's OpenCore disk and extra disks stay as they are, which `go-back` says. A throwaway, a machine that starts from a drive, and Ubuntu on QEMU take none before starting. A plain machine's start counts as done once its VM runs, as nothing in its guest says more.
 
-`snapshots NAME` gives each snapshot's tag in brackets. `take-snapshot NAME SNAPSHOT` takes one by that name, as Take Snapshot does in the app. `go-back NAME SNAPSHOT` goes back to the snapshot of that name, or of that tag when two share a name, and `delete-snapshot NAME SNAPSHOT` deletes it. Both say what is lost and do it only with `--yes`. All three refuse where the app's Snapshots page does: while the machine is running, a throwaway's run included, or busy with a task, and before its install has finished. On a throwaway, which is off, they change its clean state, as [Copies](copies.md) says. An Ubuntu machine takes none, as it has no firmware file for a snapshot to keep.
+`snapshots NAME` gives each snapshot's tag in brackets. `take-snapshot NAME SNAPSHOT` takes one by that name, as Take Snapshot does in the app. `go-back NAME SNAPSHOT` goes back to the snapshot of that name, or of that tag when two share a name, and `delete-snapshot NAME SNAPSHOT` deletes it. Both say what is lost and do it only with `--yes`. All three refuse where the app's Snapshots page does: while the machine is running, a throwaway's run included, or busy with a task, and before its install has finished. On a throwaway, which is off, they change its clean state, as [Copies](copies.md) says. For Ubuntu on the native backend, the snapshot includes the raw disk and its UEFI settings.
 
 A change made to a running Windows with no start after it, such as installing the display driver from the settings, takes no snapshot, as there is no moment to take one. Starting a machine with your own QEMU command from `command` takes none either.
 
@@ -452,7 +495,7 @@ I couldn't run `setup` on a real card, because the PC I tried this on has none. 
 
 ## What it doesn't do yet
 
-I've run a plain machine this way on a PC with no desktop session, from `new` to `remove`. I haven't tried a GPU machine with no window, or an install of Windows or Ubuntu with `install`.
+Headless tests covered a plain machine from `new` to `remove` and a guided Ubuntu Server install on the native backend without a GPU. GPU operation without a window and headless Windows installation remain unverified here.
 
 A plain VM that you install by hand has no screen here either, and a disc that waits for a key, as Windows' does, gets no key. QEMU's own monitor socket in the machine's run folder can send one, but Guesthouse doesn't wrap that yet.
 

@@ -13,6 +13,10 @@ let
   # and one without. Both need Secure Boot and SMM.
   # This firmware provides both the code and the firmware descriptors.
   firmware = pkgs.OVMFFull.fd;
+  # The native backend starts a Linux machine that has the GPU from firmware with neither. The app takes it
+  # only if its settings template is the same as the other's, so both have to be OVMF's 4 MiB size. That is
+  # what nixpkgs builds this one with too, and it is in the binary cache.
+  firmwareWithoutSmm = pkgs.OVMF.fd;
   nvidia = config.hardware.nvidia.package;
   # The NVIDIA driver branches Guesthouse is tested on, from TESTED_VERSIONS in
   # linux/app-core/src/linux/driver_versions.rs.
@@ -107,14 +111,15 @@ in
         })
       ]
       ++
-        map
-          (file: {
-            "qemu/firmware/${file}".source = "${firmware}/share/qemu/firmware/${file}";
+        lib.mapAttrsToList
+          (file: package: {
+            "qemu/firmware/${file}".source = "${package}/share/qemu/firmware/${file}";
           })
-          [
-            "40-edk2-x86_64-sb-enrolled.json"
-            "50-edk2-x86_64-sb.json"
-          ]
+          {
+            "40-edk2-x86_64-sb-enrolled.json" = firmware;
+            "50-edk2-x86_64-sb.json" = firmware;
+            "50-edk2-x86_64.json" = firmwareWithoutSmm;
+          }
     );
   };
 }

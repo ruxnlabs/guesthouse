@@ -21,8 +21,10 @@ use crate::failure::Result;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use crate::text::base64_encode;
-use crate::vmm_backend::VmmBackend;
-use std::fs;
+use crate::vmm_backend::runs_native;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const SCRIPT: &str = "virtio-net.ps1";
@@ -42,6 +44,9 @@ const CHECK_SECONDS: u64 = 60;
 const TRIAL_FILE: &str = "virtio-net-trial";
 /// The machine stays on the e1000e, and this says why.
 const REFUSED_FILE: &str = "virtio-net-refused";
+/// Cap on reading the guest-supplied refusal note from disk and showing it to the user.
+const MAX_REASON_BYTES: u64 = 1024;
+const MAX_REASON_CHARS: usize = 200;
 pub(super) const MOVING: &str = "Moving the network card to virtio";
 pub(super) const BACK_ON_E1000E: &str =
     "Windows got no network on the virtio card, so this machine is back on its Intel card.";
@@ -59,13 +64,62 @@ pub(crate) fn state_files(context: &Context, machine: &Machine) -> [PathBuf; 2] 
     [trial_file(context, machine), refused_file(context, machine)]
 }
 
+/// Whether an earlier virtio-net trial failed and left a refusal marker, stopping QEMU starts from
+/// trying again automatically.
+pub(crate) fn is_refused(context: &Context, machine: &Machine) -> bool {
+    refused_file(context, machine).exists()
+}
+
+/// Sanitized single-line reason from `virtio-net-refused`, or `None` when no refusal is recorded.
+/// Returns `Some("")` if the marker exists without a readable reason.
+pub(crate) fn refused_reason(context: &Context, machine: &Machine) -> Option<String> {
+    if !is_refused(context, machine) {
+        return None;
+    }
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let Ok(file) =
+        OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(refused_file(context, machine))
+    else {
+        return Some(String::new());
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Some(String::new());
+    }
+    let mut buf = Vec::new();
+    if file.take(MAX_REASON_BYTES).read_to_end(&mut buf).is_err() {
+        return Some(String::new());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let plain: String = text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded = match compact.char_indices().nth(MAX_REASON_CHARS) {
+        Some((end, _)) => format!("{}...", compact[..end].trim_end()),
+        None => compact,
+    };
+    Some(bounded)
+}
+
+/// Clears a recorded virtio-net refusal so the next QEMU start tries moving Windows to virtio-net
+/// again. Returns whether a refusal marker was present.
+pub(crate) fn retry(context: &Context, machine: &Machine) -> Result<bool> {
+    let cleared = match fs::remove_file(refused_file(context, machine)) {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if !machine.virtio_net {
+        let _ = fs::remove_file(trial_file(context, machine));
+    }
+    Ok(cleared)
+}
+
 /// Whether this machine is one to move: a Windows guest still on the e1000e, and not one that went back.
 fn due(context: &Context, machine: &Machine) -> bool {
     machine.kind == Kind::Windows
         && !machine.virtio_net
         && !machine.installing
         && !machine.throwaway
-        && !VmmBackend::starts_native(machine.vmm_backend)
+        && !runs_native(machine)
         && !refused_file(context, machine).exists()
 }
 
@@ -73,13 +127,27 @@ fn due(context: &Context, machine: &Machine) -> bool {
 fn on_trial(context: &Context, machine: &Machine) -> bool {
     machine.kind == Kind::Windows
         && machine.virtio_net
-        && !VmmBackend::starts_native(machine.vmm_backend)
+        && !runs_native(machine)
         && trial_file(context, machine).is_file()
 }
 
 /// Whether `folder` has every one of the driver's files.
 fn has_driver(folder: &Path) -> bool {
     DRIVER_FILES.iter().all(|name| folder.join(name).is_file())
+}
+
+/// Whether this build has every virtio network driver file that QEMU needs to move Windows to virtio.
+pub(crate) fn has_driver_files(context: &Context) -> bool {
+    has_driver(&context.paths.virtio_drivers())
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_driver_files(context: &Context) {
+    let folder = context.paths.virtio_drivers();
+    fs::create_dir_all(&folder).unwrap();
+    for name in DRIVER_FILES {
+        fs::write(folder.join(name), name).unwrap();
+    }
 }
 
 /// Puts the driver in Windows if this machine is one to move and this program folder has it, and says

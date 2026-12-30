@@ -243,8 +243,10 @@ pub struct Machine {
     /// it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub virtio_net: bool,
-    /// Keep the native Hyper-V adapter available even across a switch to QEMU. Older builds
-    /// cannot read a machine with this setting, so only write it when needed.
+    /// Use the native Hyper-V network card (and Hyper-V settings) on x86-64 instead of virtio,
+    /// kept across switches to QEMU. Enables networking for Windows without NetKVM and for plain
+    /// Windows VMs without GPU-PV. Older builds cannot read a machine with this setting, so only
+    /// write it when needed.
     #[serde(default, skip_serializing_if = "is_off")]
     pub netvsp: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.
@@ -603,6 +605,20 @@ impl Machine {
     /// goes on the GPU where the guest can put it there, and stays on QEMU's display where it can't.
     pub fn own_linux_gpu(&self) -> bool {
         self.kind == Kind::Plain && self.linux_gpu
+    }
+
+    /// The native backend has no Hyper-V network card for a guest with a Linux GPU, so it isn't turned on
+    /// beside one, as `netvsp` isn't beside it.
+    pub fn set_linux_gpu(&mut self, on: bool) -> Result<()> {
+        if on && self.netvsp {
+            return Err(Failure(format!(
+                "A Linux GPU can't be used together with the Hyper-V network card. Turn the card off first \
+                 with guesthouse-vm set {} netvsp off.",
+                self.id
+            )));
+        }
+        self.linux_gpu = on;
+        Ok(())
     }
 
     /// Whether this plain machine holds Android.

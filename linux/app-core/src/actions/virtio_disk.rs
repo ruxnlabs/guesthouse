@@ -90,6 +90,8 @@ fn due(context: &Context, machine: &Machine) -> bool {
         && !machine.virtio_disk
         && !machine.installing
         && !machine.throwaway
+        // The helper may not be available on the next start. Keep a direct route back to QEMU.
+        && !crate::qcow2::uses_helper(machine)
         && !super::nvme_move::on_trial(context, machine)
         && may_move(context, machine)
 }

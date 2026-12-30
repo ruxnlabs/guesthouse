@@ -187,6 +187,9 @@ fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
     if !Path::new(&source.disk).is_file() {
         return Some(Failure(format!("Its disk, {}, is missing.", source.disk)));
     }
+    if let Err(why) = crate::qcow2::close_leftovers(context, source) {
+        return Some(why);
+    }
     if !disk_is_free(&source.disk, DiskFormat::of_main(source)) {
         return Some(Failure::new(DISK_IN_USE));
     }
@@ -253,6 +256,10 @@ pub(crate) fn removal_problem(context: &Context, machine: &Machine) -> Option<Fa
     let current = status(context, machine);
     let busy = current.state != State::Off || current.busy;
     busy.then(|| Failure::new(SHUT_DOWN_FIRST))
+        .or_else(|| {
+            crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
+        })
+        .or_else(|| crate::qcow2::close_leftovers(context, machine).err())
         .or_else(|| {
             crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
         })
@@ -486,6 +493,9 @@ pub fn plan_duplicate(
 ) -> Result<DuplicatePlan> {
     if name.trim().is_empty() {
         return Err(Failure::new("The copy needs a name."));
+    }
+    if throwaway {
+        crate::qcow2::check_throwaway(source)?;
     }
     if let Some(problem) = refusal(context, source) {
         return Err(problem);

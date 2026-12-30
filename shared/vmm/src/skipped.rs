@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What a test says that can't run on this PC. `tests/control_windows.rs` has this file too.
+//! What a test says that can't run on this PC. Included via `#[path]` by integration tests too.
 
-/// Says that this test, or a part of it, is skipped. With `GUESTHOUSE_TEST_ALL=1` the test fails instead, for a
-/// run in which none may be left out.
+/// Says that this test, or a part of it, is skipped. With `GUESTHOUSE_TEST_STRICT=1` or
+/// `GUESTHOUSE_TEST_ALL=1` the test fails instead, for a run in which none may be left out.
 pub(crate) fn skipped(why: &str) {
-    let all = std::env::var_os("GUESTHOUSE_TEST_ALL").is_some_and(|all| all == "1");
-    assert!(!all, "can't be skipped with GUESTHOUSE_TEST_ALL=1: {why}");
+    for var in ["GUESTHOUSE_TEST_STRICT", "GUESTHOUSE_TEST_ALL"] {
+        let strict = std::env::var_os(var).is_some_and(|val| val == "1");
+        assert!(!strict, "can't be skipped with {var}=1: {why}");
+    }
     not_for_this_pc(why);
 }
 

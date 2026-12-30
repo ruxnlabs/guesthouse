@@ -62,7 +62,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.args, "--vars"), Some("/vm/OVMF_VARS.fd"));
     assert_eq!(flag_value(&native.args, "--disk"), Some("/vm/ubuntu.raw"));
     assert_eq!(flag_value(&native.args, "--disk-controller"), Some("virtio"));
-    assert_eq!(flag_value(&native.args, "--smm"), Some("auto"));
+    assert_eq!(flag_value(&native.args, "--smm"), Some("on"));
     assert_eq!(flag_value(&native.args, "--vmm-sock"), Some(run.join(VMM_CONTROL_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--frame-sock"), Some(run.join(FRAME_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--serial-sock"), Some(run.join(SERIAL_SOCKET).to_str().unwrap()));
@@ -118,7 +118,8 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.helpers[2].args, "--share-path"), Some("/home/user/shared"));
     assert_eq!(flag_value(&native.helpers[2].args, "--writable"), Some("0"));
 
-    // Direct Linux kernel install boot uses `--kernel`/`--initrd`/`--append` and `--smm off`.
+    // The live system needs more RAM than this guest, and the same firmware as its disk.
+    let machine = Machine { ram_gib: 2, forwards: vec![], ..machine };
     let install = Boot::UbuntuInstall(UbuntuInstall {
         iso: "/iso/ubuntu.iso".into(),
         seed: PathBuf::from("/vm/seed.iso"),
@@ -127,11 +128,18 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     });
     let install_plan = VmPlan::new(&context, &machine, install, slots::first(), 0);
     let install_native = NativeVmmLaunchPlan::build(&install_plan, &machine, &bins).unwrap();
-    assert_eq!(flag_value(&install_native.args, "--kernel"), Some("/vm/vmlinuz"));
+    assert_eq!(flag_value(&install_native.args, "--memory-mb"), Some("8192"));
+    assert_eq!(flag_value(&install_native.args, "--kernel"), None);
+    assert_eq!(flag_value(&install_native.args, "--uefi-kernel"), Some("/vm/vmlinuz"));
     assert_eq!(flag_value(&install_native.args, "--initrd"), Some("/vm/initrd"));
-    assert!(flag_value(&install_native.args, "--append").unwrap().contains("autoinstall"));
-    assert_eq!(flag_value(&install_native.args, "--code"), None);
-    assert_eq!(flag_value(&install_native.args, "--smm"), Some("off"));
+    assert_eq!(flag_value(&install_native.args, "--append"), Some(UbuntuInstall::COMMAND_LINE));
+    for flag in ["--code", "--vars", "--smm", "--disk", "--disk-controller"] {
+        assert_eq!(flag_value(&install_native.args, flag), flag_value(&native.args, flag), "{flag}");
+    }
+    assert!(install_native.forwards.is_empty());
+    let missing = NativeVmmBinaries { bus_helper: None, ..bins };
+    let refused = NativeVmmLaunchPlan::build(&install_plan, &machine, &missing).unwrap_err();
+    assert_eq!(refused.0, crate::native_limits::UBUNTU_NETWORK);
     assert_eq!(flag_value(&install_native.args, "--cdrom"), Some("/iso/ubuntu.iso"));
     assert_eq!(flag_value(&install_native.args, "--answer-disc"), Some("/vm/seed.iso"));
 }
@@ -364,6 +372,45 @@ fn missing_bus_helper_fails_closed_unless_start_without_jail_is_set() {
     assert!(!native.require_sandbox);
     assert_eq!(flag_value(&native.args, "--require-sandbox"), Some("0"));
     assert!(native.helpers.is_empty());
+}
+
+/// What is asked before a machine is made or switched must say no to the same ones the start does.
+#[test]
+fn without_the_bus_helper_the_settings_and_the_start_agree() {
+    let count = |has_plugin: bool| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let bins = NativeVmmBinaries { bus_helper: None, ..fake_binaries(&scratch) };
+        let vm = Machine { kind: Kind::Plain, ..Machine::new("vm", "VM", "/vm/d.raw", "/vm/v.fd") };
+        if has_plugin {
+            crate::testing::with_guest_port_plugin(&scratch, &context, &vm);
+        }
+        let mut starts = 0;
+        for (network_mode, bits) in
+            Mode::ALL.into_iter().flat_map(|mode| (0..8).map(move |bits| (mode, bits)))
+        {
+            let forwards = if bits & 1 == 0 { vec![] } else { vec![Forward::new(Protocol::Tcp, 2222, 22)] };
+            let machine = Machine {
+                network_mode,
+                forwards,
+                sound: bits & 2 != 0,
+                start_without_jail: bits & 4 != 0,
+                bridge: "br0".into(),
+                ..vm.clone()
+            };
+            let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+            let started = NativeVmmLaunchPlan::build(&plan, &machine, &bins);
+            assert_eq!(
+                started.as_ref().err(),
+                without_helper(&context, &machine).as_ref().err(),
+                "{network_mode:?} {bits:03b} {has_plugin}"
+            );
+            starts += usize::from(started.is_ok());
+        }
+        starts
+    };
+    assert_eq!(count(false), 7, "unjailed NAT, and no internet with nothing for the helper to do");
+    assert_eq!(count(true), 4, "only unjailed NAT, as the plugin's port is one of the host's");
 }
 
 #[test]

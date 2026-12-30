@@ -45,8 +45,9 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     } else {
         let entry = |label: &str, ask, enabled| PowerEntryVm { label: label.into(), ask, enabled };
         let mut menu = Vec::new();
-        if paused {
-            menu.push(entry("Continue", PowerAsk::Continue, !status.busy));
+        if paused || status.waits_under_a_task() {
+            // One that waits for room on the host's disk goes on under the task that has it.
+            menu.push(entry("Continue", PowerAsk::Continue, !status.busy || status.waits_under_a_task()));
         } else if status.state == State::Running {
             menu.push(entry("Pause", PowerAsk::Pause, running_idle));
         }
@@ -265,7 +266,11 @@ fn network_detail(machine: &Machine) -> String {
         1 => parts.push("1 port forward".to_owned()),
         many => parts.push(format!("{many} port forwards")),
     }
-    if parts.is_empty() {
+    if guesthouse_app_core::vmm_backend::runs_native(machine) && machine.kind != Kind::Linux {
+        if parts.is_empty() {
+            parts.extend(guesthouse_app_core::native_vmm::saved_card(machine).map(str::to_owned));
+        }
+    } else if parts.is_empty() {
         let virtio = machine.virtio_net || machine.kind == Kind::Linux || machine.macos();
         parts.push(if virtio { "virtio network card" } else { "Intel network card" }.to_owned());
     }

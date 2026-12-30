@@ -20,7 +20,6 @@ use guesthouse_app_core::settings::max_vram_gib_for;
 use guesthouse_app_core::setup::amd_driver::{read_amd_installer, unpack_amd};
 use guesthouse_app_core::setup::driver::Extraction;
 use guesthouse_app_core::setup::intel_driver::{read_intel_installer, unpack_intel};
-use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_app_core::{Failure, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -54,6 +53,7 @@ pub fn ready(app: &App, dialog: &Dialog) -> bool {
         && !dialog.name.trim().is_empty()
         && name.is_none()
         && password.is_none()
+        && dialog.backend_conflict().is_none()
         && !app.vm_running
         && !plan.is_some_and(|plan| plan.described.no_driver || !plan.ram.fits)
 }
@@ -134,7 +134,7 @@ pub fn make(app: &mut App) {
             let entry = dialog.chosen_recipe().cloned();
             let monitor = dialog.monitor.clone();
             let lean = windows && dialog.lean;
-            let backend = dialog.on_native().then_some(VmmBackend::Native);
+            let backend = dialog.backend();
             let skipped = match &entry {
                 Some(entry) if windows && dialog.skip_scanning => entry.recipe.scan_exclusions.clone(),
                 _ => Vec::new(),
@@ -203,7 +203,8 @@ fn extras(
 /// image, checked against the SHA-256 the app knows. One fetched before is used as it is.
 pub fn download(app: &mut App, android: bool) {
     let Some(dialog) = app.areas.new_machine.dialog.as_mut() else { return };
-    if dialog.downloading.is_some() {
+    // Only QEMU runs Android, while Ubuntu's disc is of use on either backend.
+    if dialog.downloading.is_some() || (android && dialog.backend_conflict().is_some()) {
         return;
     }
     let step = Arc::new(Mutex::new(String::new()));

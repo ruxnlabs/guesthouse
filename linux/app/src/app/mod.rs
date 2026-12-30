@@ -317,14 +317,27 @@ impl App {
         what: &str,
         change: impl FnOnce(&mut Machine) + Send + 'static,
     ) {
+        self.try_change_machine(id, what, |machine| {
+            change(machine);
+            Ok(())
+        });
+    }
+
+    /// [`Self::change_machine`] for a change the file as it is now can refuse. Nothing is saved then, and the
+    /// window says why.
+    pub fn try_change_machine(
+        &mut self,
+        id: &str,
+        what: &str,
+        change: impl FnOnce(&mut Machine) -> guesthouse_app_core::Result<()> + Send + 'static,
+    ) {
         self.writes += 1;
         let (id, which) = (id.to_owned(), self.which(id));
         self.jobs.spawn(format!("{what} {id}"), move |context| {
             let mut scheduling = None;
             let saved = change_saved(context, &which, |machine| {
                 scheduling = Some(machine.cpu_scheduling);
-                change(machine);
-                Ok(())
+                change(machine)
             });
             if let Ok(machine) = &saved
                 && scheduling != Some(machine.cpu_scheduling)

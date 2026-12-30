@@ -108,7 +108,9 @@ fn disk_full_keeps_the_virtio_request_out_of_the_used_ring_until_continue() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_reset_and_a_dma_exclusion_wait_for_every_write_in_a_ring_batch() {
-    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else { return };
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let mut h = BlkTestHarness::new(disk.clone());
     let hold = disk.batches.hold();
     for i in 0..8 {
@@ -135,7 +137,9 @@ fn a_reset_and_a_dma_exclusion_wait_for_every_write_in_a_ring_batch() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_virtio_flush_between_batches_cannot_pass_the_first_write() {
-    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else { return };
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let mut h = BlkTestHarness::new(disk.clone());
     let hold = disk.batches.hold();
     h.queue_req(VIRTIO_BLK_T_OUT, 0, A_WRITE);
@@ -156,7 +160,9 @@ fn a_virtio_flush_between_batches_cannot_pass_the_first_write() {
 #[test]
 #[cfg(target_os = "linux")]
 fn ready_virtio_reads_interrupt_while_a_pool_read_is_still_pending() {
-    let Some(disk) = HeldDisk::with_ring() else { return };
+    let Some(disk) = HeldDisk::with_ring() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let mut h = BlkTestHarness::new(disk.clone());
     let hold = disk.hold();
     let _ = h.irq.take_events();

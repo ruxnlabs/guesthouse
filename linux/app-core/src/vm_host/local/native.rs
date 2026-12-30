@@ -2,7 +2,7 @@
 //! Starting and ending the native VMM and what runs beside it.
 
 use super::*;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 
@@ -441,29 +441,45 @@ impl LocalHost<'_> {
                 return Err(err.into());
             }
         };
-        let mut vmm_cmd = Command::new(&native_plan.program);
-        vmm_cmd
-            .env_clear()
-            .args(&native_plan.args)
-            .envs(native_plan.env.iter().map(|(key, value)| (key, value)));
-        if let Some(ref memory) = memory {
-            memory.hand_to(&mut vmm_cmd);
-        }
-        drives.hand_to(&mut vmm_cmd);
-        pci.hand_to(&mut vmm_cmd);
-        if let Some(run) = run {
-            run.hand_to(&mut vmm_cmd);
-        }
-        let mut vmm = match detached(&mut vmm_cmd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_log))
-            .stderr(Stdio::from(output))
-            .spawn()
-        {
-            Ok(child) => child,
+        let spawn = || -> Result<(Child, Option<UnixStream>)> {
+            let (mut command, starter) = if crate::qcow2::uses_helper(machine) {
+                if !plan.pci_devices.is_empty() {
+                    return Err(Failure::new(
+                        "PCI passthrough is not supported with native qcow2 disks yet.",
+                    ));
+                }
+                let (command, starter) =
+                    crate::qcow2::launch(self.context, machine, &native_plan, memory.as_ref(), &drives, run)?;
+                (command, Some(starter))
+            } else {
+                let mut command = Command::new(&native_plan.program);
+                command
+                    .env_clear()
+                    .args(&native_plan.args)
+                    .stdin(Stdio::null())
+                    .envs(native_plan.env.iter().map(|(key, value)| (key, value)));
+                if let Some(ref memory) = memory {
+                    memory.hand_to(&mut command);
+                }
+                drives.hand_to(&mut command);
+                pci.hand_to(&mut command);
+                if let Some(run) = run {
+                    run.hand_to(&mut command);
+                }
+                (command, None)
+            };
+            let child = detached(&mut command)
+                .stdout(Stdio::from(stdout_log))
+                .stderr(Stdio::from(output))
+                .spawn()
+                .map_err(|why| not_run(&command.get_program().to_string_lossy(), &why))?;
+            Ok((child, starter))
+        };
+        let (mut vmm, mut starter) = match spawn() {
+            Ok(started) => started,
             Err(error) => {
                 cleanup_failed(&mut helpers, daemon, None, None);
-                return Err(not_run(&native_plan.program.display().to_string(), &error));
+                return Err(error);
             }
         };
         let vmm_started = self.note_native_pid(VMM_NOTE_FILE, vmm.id()).ok().flatten();
@@ -483,6 +499,12 @@ impl LocalHost<'_> {
             let wait = if native_plan.tpm.is_some() { NATIVE_TPM_MONITOR_WAIT } else { MONITOR_WAIT };
             self.wait_for_monitor_within(&mut vmm, wait, "guesthouse-vmm")
         };
+        let answered = answered.and_then(|()| {
+            if let Some(control) = starter.as_mut() {
+                control.write_all(&[1])?;
+            }
+            Ok(())
+        });
         if answered.is_ok() {
             let _ = run_files::record_manifest(
                 self.context,
@@ -493,7 +515,14 @@ impl LocalHost<'_> {
                 vmm_started,
             );
         } else {
-            self.end_qemu(&mut vmm);
+            if starter.is_some() {
+                // Closing before the start is acknowledged asks the supervisor to stop the
+                // VMM first, even if this task itself is killed during start.
+                drop(starter);
+                let _ = vmm.wait();
+            } else {
+                self.end_qemu(&mut vmm);
+            }
             cleanup_failed(&mut helpers, daemon, vmm_note, manifest_id);
         }
         answered

@@ -7,8 +7,8 @@
 //! nothing of the app. The disk itself is only read. A task that starts the VM again, as a start does
 //! for a new GPU identity, keeps the overlay it made, so the guest's own setup isn't lost halfway.
 //!
-//! The native VMM reads the disk itself, so what it's handed is an empty file, which it shares the disk's
-//! blocks with or keeps the changes in. Whatever VMM the same task starts next goes on with that file.
+//! The native VMM reads raw images directly and qcow2 images through read-only NBD. It gets an empty file
+//! to share the disk's blocks with or keep the changes in. The next VMM of the same task goes on with it.
 //!
 //! The firmware settings and the TPM change while a guest runs too, so each run gets fresh copies of
 //! them, and the notes the app keeps about what's in the guest go back to what they were when the
@@ -139,6 +139,9 @@ fn wait_for_run_lock(context: &Context, machine: &Machine) -> Result<File> {
 pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Result<()> {
     let mut held = crate::machine_save::Held::of(context, &machine.which())?;
     let now = &held.machine;
+    if on {
+        crate::qcow2::check_throwaway(now)?;
+    }
     if now.throwaway == on {
         *machine = held.release();
         return Ok(());
@@ -373,6 +376,9 @@ impl ThrowawayRun {
 
     /// Everything a run starts from, made fresh.
     pub fn prepare(context: &Context, machine: &Machine, backend: VmmBackend) -> Result<Self> {
+        if backend == VmmBackend::Native {
+            crate::qcow2::check_throwaway(machine)?;
+        }
         // qemu-img opens what the overlays made below are built on, before the start looks at any disk.
         // A raw one can never supply a backing name.
         if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
@@ -475,6 +481,14 @@ impl ThrowawayRun {
     pub fn hand_to(&self, command: &mut Command) {
         let placed: Vec<(&OwnedFd, i32)> = self.files().iter().zip(THROWAWAY_FDS).collect();
         leave_open_at(command, &placed);
+    }
+
+    /// With a storage supervisor the file travels over the private start socket, clear of QSD.
+    pub(crate) fn native_scratch(&self) -> Option<(&OwnedFd, i32)> {
+        match &self.writes {
+            Writes::Native(file) => Some((file, THROWAWAY_FDS[0])),
+            Writes::Overlay(_) => None,
+        }
     }
 
     fn files(&self) -> &[OwnedFd] {

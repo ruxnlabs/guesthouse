@@ -244,7 +244,7 @@ fn toggle(app: &mut App, machine: &Machine, switch: DisplaySwitch) {
         }
         DisplaySwitch::LinuxGpu => {
             let on = !machine.linux_gpu;
-            plain(app, id, "linux gpu", move |machine| machine.linux_gpu = on);
+            app.try_change_machine(id, "linux gpu", move |machine| machine.set_linux_gpu(on));
         }
         DisplaySwitch::Dlss => {
             let off = machine.nvapi_wrapper();

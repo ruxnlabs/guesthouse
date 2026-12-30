@@ -444,9 +444,10 @@ pub fn install(task: &mut Task) -> Result<()> {
         );
         return Err(attempt.failed(task, why));
     }
-    if let Err(why) = install_windows(task, &mut attempt) {
-        return Err(if direct { attempt.failed(task, why) } else { why });
-    }
+    let tight = match install_windows(task, &mut attempt) {
+        Ok(tight) => tight,
+        Err(why) => return Err(if direct { attempt.failed(task, why) } else { why }),
+    };
     // Its other settings can have been changed while Windows was installed.
     let installed = |machine: &mut Machine| {
         (machine.installing, machine.windows_server) = (false, None);
@@ -467,6 +468,9 @@ pub fn install(task: &mut Task) -> Result<()> {
         shut_down(task)?;
     }
     if !task.context.second_instance() {
+        if tight.as_deref() == Some(task.error.as_str()) {
+            task.error.clear();
+        }
         start_if_there_is_room(task, "Windows").map_err(|why| {
             if direct {
                 Failure(format!(
@@ -486,7 +490,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     Ok(())
 }
 
-fn install_windows(task: &mut Task, attempt: &mut native_setup::Attempt) -> Result<()> {
+fn install_windows(task: &mut Task, attempt: &mut native_setup::Attempt) -> Result<Option<String>> {
     let context = task.context;
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
@@ -501,30 +505,44 @@ fn install_windows(task: &mut Task, attempt: &mut native_setup::Attempt) -> Resu
     if let Some(problem) = found.into_iter().next() {
         return Err(Failure(problem));
     }
-    super::room::check_without_gpu(task)?;
-    task.step(steps::PREPARING);
-    recipe::reset(task);
-    // The answer file counts on it, and all that was here goes anyway.
-    task.machine.change(context, |machine| {
-        machine.tpm = true;
-        Ok(())
-    })?;
-    let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
-    complete_host_driver(task)?;
-    if task.machine.netvsp && task.machine.vmm_backend == VmmBackend::Native {
-        attempt.before_disc(task)?;
+    let tight = super::room::check_without_gpu(task)?;
+    if let Some(note) = &tight {
+        task.error = [task.error.as_str(), note.as_str()].join(" ").trim().to_owned();
     }
-    make_answer_disc(context, &task.machine)?;
-    make_disk(context, &task.machine, size)?;
-    attempt.disk_gib = Some(size);
-    forget_previous_windows(task);
-    task.step(steps::STARTING);
-    let answer = answer_disc_path(context, &task.machine);
-    let boot = Boot::Install { iso: task.machine.iso.clone(), answer };
-    let plan = plan_for(context, &task.machine, boot);
-    task.host.start(&plan, &task.machine)?;
-    attempt.started = true;
-    finish_setup(task)
+    let ran = (|| -> Result<()> {
+        task.step(steps::PREPARING);
+        recipe::reset(task);
+        // The answer file counts on it, and all that was here goes anyway.
+        task.machine.change(context, |machine| {
+            machine.tpm = true;
+            Ok(())
+        })?;
+        let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
+        complete_host_driver(task)?;
+        if task.machine.netvsp && task.machine.vmm_backend == VmmBackend::Native {
+            attempt.before_disc(task)?;
+        }
+        make_answer_disc(context, &task.machine)?;
+        make_disk(context, &task.machine, size)?;
+        attempt.disk_gib = Some(size);
+        forget_previous_windows(task);
+        task.step(steps::STARTING);
+        let answer = answer_disc_path(context, &task.machine);
+        let boot = Boot::Install { iso: task.machine.iso.clone(), answer };
+        let plan = plan_for(context, &task.machine, boot);
+        task.host.start(&plan, &task.machine)?;
+        attempt.started = true;
+        finish_setup(task)?;
+        Ok(())
+    })();
+    if let Err(Failure(why)) = ran {
+        let combined = match &tight {
+            Some(note) if !why.contains(note.as_str()) => format!("{why} {note}"),
+            _ => why,
+        };
+        return Err(Failure(combined));
+    }
+    Ok(tight)
 }
 
 fn forget_previous_windows(task: &Task) {
@@ -588,6 +606,57 @@ fn server_setup_uses_an_index_without_a_client_key() {
     let client = windows_guest::fill(template, "UTC", "gpupv", "a&b", None);
     assert!(client.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
     assert!(client.contains("<ProductKey>") && !client.contains("<AdministratorPassword>"));
+}
+
+#[test]
+fn a_windows_install_keeps_the_tight_ram_note_when_memory_is_low() {
+    let scratch = crate::testing::Scratch::new();
+    let mut context = super::tests::plain_task_context(&scratch);
+    context.ram_limit = None;
+    context.install_room = Some(0);
+    // 4 GiB machine with 4 GiB free (< 4 + 1 GiB) -> PlainRoom::Tight.
+    context.meminfo =
+        scratch.write("meminfo", "MemTotal: 16777216 kB\nMemAvailable: 4194304 kB\nSwapFree: 0 kB\n");
+    fs::create_dir_all(crate::settings::driver_folder(&context)).unwrap();
+    let iso = scratch.write("win.iso", "disc").display().to_string();
+    let new = crate::library::NewMachine {
+        name: "TightWin".into(),
+        iso,
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        refresh_hz: None,
+        user: String::new(),
+        password: String::new(),
+        amd_gpu: None,
+        disk_place: String::new(),
+        gpu_maker: None,
+        access: crate::remote_access::Access::NEW,
+    };
+    let vm = crate::library::create(&context, &new).unwrap();
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm.clone());
+    // Stops after PREPARING when install files are absent; the tight RAM note must be kept both
+    // during the task and in the failure reported through run_task.
+    let err = install(&mut task).unwrap_err().0;
+    assert!(
+        task.error.contains("It has 4 GiB of RAM") && task.error.contains("free as it started"),
+        "{}",
+        task.error
+    );
+    assert!(err.contains("It has 4 GiB of RAM") && err.contains("free as it started"), "{err}");
+    let recorded = crate::tasks::read_task(&context, None);
+    assert_eq!(recorded.error, task.error);
+
+    let via_runner = super::run_task(&context, &host, "install", &vm.id, &[]).unwrap_err().0;
+    assert!(
+        via_runner.contains("It has 4 GiB of RAM") && via_runner.contains("free as it started"),
+        "{via_runner}"
+    );
+    let final_record = crate::tasks::read_task(&context, None);
+    assert_eq!(final_record.error, via_runner);
 }
 
 #[cfg(test)]

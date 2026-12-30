@@ -13,7 +13,7 @@ use crate::only_through;
 use crate::processes::running_vms;
 use crate::slots;
 use crate::vm_args::passt_installed;
-use crate::vmm_backend::VmmBackend;
+use crate::vmm_backend::runs_native;
 use guesthouse_jail::launch::CUT_FILE;
 use std::collections::BTreeMap;
 
@@ -193,7 +193,7 @@ pub fn network_start_problems(context: &Context, machine: &Machine, others: &[Ma
     }
     // The native backend's own net helper is its NAT and holds a machine to an interface, so it
     // needs no passt for either.
-    let native = VmmBackend::from_env().unwrap_or(machine.vmm_backend) == VmmBackend::Native;
+    let native = runs_native(machine);
     found.extend(only_through_problems(
         machine,
         native || passt_installed(),
@@ -211,7 +211,7 @@ pub fn network_start_problems(context: &Context, machine: &Machine, others: &[Ma
         found.extend(crate::vm_args::passt_start_problem());
     }
     if native {
-        found.extend(crate::native_vmm::card_problem(machine));
+        found.extend(crate::native_vmm::card_problem(context, machine, true));
     }
     for item in &machine.forwards {
         let taken = || {
@@ -277,6 +277,7 @@ mod tests {
     use super::*;
     use crate::machine::load;
     use crate::testing::{Scratch, scratch_context};
+    use crate::vmm_backend::VmmBackend;
     use std::net::TcpListener;
 
     fn saved(context: &Context) -> Machine {
@@ -452,8 +453,49 @@ mod tests {
         let windows = Machine { kind: Kind::Windows, vmm_backend: VmmBackend::Native, ..saved(&context) };
         let found = network_start_problems(&context, &windows, &[]);
         assert!(matches!(&found[..], [why] if why.contains("no driver")), "{found:?}");
+        // Recorded virtio-net-refused goes through the same card check on start.
+        std::fs::create_dir_all(windows.folder(&context)).unwrap();
+        let [_, refused_file] = crate::actions::virtio_net_state_files(&context, &windows);
+        std::fs::write(&refused_file, "no dhcp lease\n").unwrap();
+        let refused_no_driver = network_start_problems(&context, &windows, &[]);
+        assert!(
+            matches!(
+                &refused_no_driver[..],
+                [why] if why.contains("no dhcp lease")
+                    && why.contains("no virtio network driver files")
+                    && !why.contains("virtio-net retry")
+            ),
+            "{refused_no_driver:?}"
+        );
+        crate::actions::install_test_virtio_net_driver(&context);
+        let refused = network_start_problems(&context, &windows, &[]);
+        assert!(
+            matches!(&refused[..], [why] if why.contains("no dhcp lease") && why.contains("virtio-net retry")),
+            "{refused:?}"
+        );
+        std::fs::remove_file(&refused_file).unwrap();
         let moved = Machine { virtio_net: true, ..windows.clone() };
         assert!(network_start_problems(&context, &moved, &[]).is_empty());
+        // With both bits set on Windows, virtio_net takes precedence even without bus_helper.
+        let both = Machine { virtio_net: true, netvsp: true, ..windows.clone() };
+        assert!(network_start_problems(&context, &both, &[]).is_empty());
+        // Saved Windows NetVSP without guesthouse-bus-helper is refused before launch.
+        crate::testing::with_native_backend(&scratch, &context);
+        crate::testing::without_bus_helper(&scratch);
+        let with_netvsp = Machine { netvsp: true, ..windows.clone() };
+        let missing_helper = network_start_problems(&context, &with_netvsp, &[]);
+        assert!(
+            matches!(
+                &missing_helper[..],
+                [why] if why.contains(if cfg!(target_arch = "x86_64") { "guesthouse-bus-helper" } else { "x86-64" })
+            ),
+            "{missing_helper:?}"
+        );
+        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            network_start_problems(&context, &with_netvsp, &[]).is_empty(),
+            cfg!(target_arch = "x86_64")
+        );
         let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..windows };
         assert!(network_start_problems(&context, &on_qemu, &[]).is_empty());
     }

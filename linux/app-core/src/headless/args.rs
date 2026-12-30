@@ -1,7 +1,7 @@
 //! The words typed after `guesthouse-vm`, by hand like the other programs here.
 
 use super::backend::OldDiskChange;
-use super::{Problem, USAGE};
+use super::{Problem, usage};
 use crate::host::HostUse;
 use std::fmt;
 
@@ -297,7 +297,7 @@ impl<'a> Command<'a> {
 }
 
 pub(super) fn mistake(why: impl fmt::Display) -> Problem {
-    Problem::Usage(format!("guesthouse-vm: {why}\n\n{USAGE}"))
+    Problem::Usage(format!("guesthouse-vm: {why}\n\n{}", usage()))
 }
 
 /// The words that aren't options, and the options with what they were given.
@@ -363,7 +363,7 @@ impl<'a> Split<'a> {
 }
 
 pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
-    let Some((command, rest)) = arguments.split_first() else { return Err(Problem::Usage(USAGE.to_owned())) };
+    let Some((command, rest)) = arguments.split_first() else { return Err(Problem::Usage(usage())) };
     let command = command.as_str();
     let machine = "a machine";
     let plain = |cmd| Parsed { command: cmd, json: false };

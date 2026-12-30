@@ -70,7 +70,7 @@ fn every_refusal_before_an_ubuntu_install_and_its_first_step() {
     assert_eq!(task.said.lock().unwrap().as_slice(), ["Preparing the install"]);
 }
 
-/// The disk an install makes is a qcow2, which the native backend can't start from.
+/// Changing just the saved backend cannot turn Ubuntu's BIOS disk into a native UEFI machine.
 #[test]
 fn an_ubuntu_machine_whose_backend_could_not_start_after_an_install_keeps_its_disk() {
     let scratch = Scratch::new();

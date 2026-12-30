@@ -60,7 +60,6 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::{PciIdentity, read_state};
 use crate::gpu_maker::GpuMaker;
 use crate::host::{GIB, cpu_list, fits_now, smaller_start};
-use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
 use crate::machine::{Kind, Machine};
@@ -117,7 +116,12 @@ pub(crate) use virtio_disk::{
     pending as virtio_disk_pending, scratch_disk as virtio_scratch_disk,
     state_files as virtio_disk_state_files, try_after_going_back as try_virtio_disk_after_going_back,
 };
-pub(crate) use virtio_net::state_files as virtio_net_state_files;
+#[cfg(test)]
+pub(crate) use virtio_net::install_test_driver_files as install_test_virtio_net_driver;
+pub(crate) use virtio_net::{
+    has_driver_files as has_virtio_net_driver, refused_reason as virtio_net_refused_reason,
+    retry as retry_virtio_net, state_files as virtio_net_state_files,
+};
 use window_speed::apply_window_speed;
 
 const LOCK_FILE: &str = "guesthouse.lock";
@@ -670,7 +674,10 @@ fn start_again_in_new_vm(task: &mut Task, new_identity: bool, moving: &str) -> R
 /// that, so what goes wrong here is logged and the first reason stays.
 fn turn_off_after_failed_start(task: &mut Task) {
     task.step("Turning off the VM");
-    if task.host.stop(&task.machine, FAILED_START_STOP_SECONDS).is_ok() {
+    // One that waits for room on the host's disk stays, as cutting its power would lose what it wrote.
+    if task.host.stop(&task.machine, FAILED_START_STOP_SECONDS).is_ok()
+        || crate::vm_control::disk_full::before_off(task.context, &task.machine).is_some()
+    {
         return;
     }
     if let Err(failure) = force(task, None) {
@@ -970,17 +977,7 @@ pub fn run_task_for(
     result
 }
 
-/// Once a VM has ended, its logs are copied where a reboot leaves them. A run that ended unseen is
-/// kept at the next start in its slot instead.
-fn keep_ended_run(context: &Context, action: &str) {
-    let ending = matches!(action, "stop" | "force" | "clean_up");
-    if ending
-        && qemu_pid(context, None).is_none()
-        && let Err(error) = kept_logs::keep_run(context, &context.run_folder(None))
-    {
-        let _ = write_log(context, &format!("{action}: the run's logs could not be kept: {error}"));
-    }
-}
+use slot_cleanup::keep_ended_run;
 
 #[cfg(test)]
 mod automatic_ram_tests;

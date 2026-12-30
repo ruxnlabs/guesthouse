@@ -664,14 +664,28 @@ impl VmHost for LocalHost<'_> {
                 left -= self.press_power_button(seconds);
             }
             if !self.wait_gone(left) {
-                terminate(qemu_pid(self.context, None));
+                // The guest may have been about to go. It can again once there is room.
+                if let Some(why) = crate::vm_control::disk_full::before_off(self.context, machine) {
+                    return Err(why);
+                }
+                terminate(
+                    qemu_pid(self.context, None)
+                        .filter(|pid| !crate::processes::closing_images(self.context, *pid)),
+                );
                 if !self.wait_gone(AFTER_SIGTERM_SECONDS) {
-                    return Err(Failure::new(STOPPED_LATE));
+                    // The VMM can take 15 s to give up on a stalled disk. Its supervisor then
+                    // has its own bounded wait for QSD to close the images.
+                    let closing = qemu_pid(self.context, None)
+                        .is_some_and(|pid| crate::processes::closing_images(self.context, pid));
+                    if !closing || !self.wait_gone(AFTER_SIGKILL_SECONDS) {
+                        return Err(Failure::new(STOPPED_LATE));
+                    }
                 }
                 how = Ok(Stopped::TurnedOff);
             }
             how = crate::stopped::saved(self.context, machine).and(how);
         }
+        how = crate::stopped::with_cleanup(how, crate::qcow2::close_leftovers(self.context, machine));
         if wait_slot_clear(self.context, None, SLOT_CLEAR_WAIT) {
             crate::remote_view::sweep_clocks(self.context, machine);
             if machine.has_gpu() {

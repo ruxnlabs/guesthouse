@@ -319,6 +319,8 @@ impl VmPlan {
         };
         let mac = card_address(context, machine, &boot);
         let plugin_ports = plugin_ports::plugin_ports_for(context, machine, &boot);
+        let ram_gib =
+            if matches!(boot, Boot::UbuntuInstall(_)) { UbuntuInstall::RAM_GIB } else { machine.ram_gib };
         let plan = Self {
             boot,
             slot,
@@ -333,7 +335,7 @@ impl VmPlan {
                 .then(remote_view_forward::free_loopback_udp_port)
                 .flatten(),
             cores,
-            ram: format!("{}G", machine.ram_gib),
+            ram: format!("{ram_gib}G"),
             #[cfg(feature = "live-ram-preview")]
             live_ram: None,
             refresh_hz: machine.screen_refresh_hz(),

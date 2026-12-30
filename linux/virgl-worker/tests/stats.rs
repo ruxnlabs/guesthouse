@@ -4,6 +4,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 use guesthouse_frame_socket::sized_buffer;
 use guesthouse_gpu_worker_proto::virgl::{
     VIRGL_OP_HELLO, VIRGL_OP_READY, VIRGL_OP_SHUTDOWN, VIRGL_PROXY_MAGIC, VIRGL_PROXY_VERSION, VirglHello,
@@ -62,7 +65,12 @@ fn real_software_worker_stays_non_dumpable_and_answers_stats_socket() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("virgl.sock");
     let stats = dir.path().join("virgl-stats.sock");
-    let require = if guesthouse_jail::landlock::abi() > 0 { "1" } else { "0" };
+    let require = if guesthouse_jail::landlock::abi() > 0 {
+        "1"
+    } else {
+        skipped::skipped("kernel lacks Landlock");
+        "0"
+    };
 
     let mut child = Command::new(WORKER)
         .args([
@@ -142,6 +150,8 @@ fn non_dumpable_landlock_and_virgl_seccomp_child_reads_its_own_proc_fdinfo() {
         plan.grant(guesthouse_jail::Grant::Read, &own_fdinfo);
         if guesthouse_jail::landlock::abi() > 0 {
             guesthouse_jail::landlock::apply(&plan).unwrap();
+        } else {
+            skipped::skipped("kernel lacks Landlock");
         }
         let filter = guesthouse_jail::filters::virgl_worker(false);
         guesthouse_jail::seccomp::install(&filter, guesthouse_jail::seccomp::Threads::All).unwrap();

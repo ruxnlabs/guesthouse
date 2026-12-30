@@ -160,20 +160,12 @@ fn disk_place_problem(new: &NewMachine, id: &str) -> Option<String> {
     taken.exists().then(|| format!("{} is already there. Choose another folder or name.", taken.display()))
 }
 
-/// Says why this new machine can't be made now.
-pub fn create_problems(context: &Context, new: &NewMachine, machine: &Machine) -> Result<Vec<String>> {
-    problems(context, new, machine, Driver::Needed)
-}
-
 /// Refuses a new machine for anything but its card's driver not being there. Unpacking a driver
 /// takes a while and takes the place of the one before, so a caller about to unpack one asks this
 /// first, and a machine that would be refused anyway leaves the driver as it was.
-pub fn refuse_before_its_driver(context: &Context, new: &NewMachine) -> Result<()> {
-    let machine = planned(context, new);
-    match problems(context, new, &machine, Driver::StillToCome)?.into_iter().next() {
-        Some(problem) => Err(Failure(problem)),
-        None => Ok(()),
-    }
+pub fn refuse_before_its_driver(context: &Context, new: &NewMachine, extras: &Extras) -> Result<()> {
+    extras.check_for(new.kind)?;
+    planned_with(context, new, extras, Driver::StillToCome).map(drop)
 }
 
 /// Whether a new machine's driver has to be there already.
@@ -183,6 +175,7 @@ enum Driver {
     StillToCome,
 }
 
+/// Says why this new machine can't be made now.
 fn problems(context: &Context, new: &NewMachine, machine: &Machine, driver: Driver) -> Result<Vec<String>> {
     let mut found = machine.problems(crate::settings::max_vram_gib_for(context, machine));
     found.extend(account::password_problem(&new.password));
@@ -250,20 +243,28 @@ pub fn make_disk(context: &Context, machine: &Machine, gib: u32) -> Result<()> {
         DiskFormat::Qcow2 => disk_in_use(&machine.disk, format, DISK_IN_USE).map_or_else(|| Ok(None), Err),
     };
     let _held = held?;
-    own_files::replace(context, machine, &disk, |new| make_empty(new, format, u64::from(gib) * GIB))
-        .map_err(|failure| Failure(format!("The disk could not be made: {}", failure.0)))?;
+    // First, as a template can be one they can't be made from.
     let firmware = &context.paths.firmware;
-    if !machine.vars.is_empty() {
-        let template = if machine.tpm { &firmware.vars_secure } else { &firmware.vars };
+    let template = if machine.tpm { &firmware.vars_secure } else { &firmware.vars };
+    let vars = Path::new(&machine.vars);
+    let settings = (!machine.vars.is_empty()).then(|| {
         let write = |new: &Path| make_settings(template, new, format == DiskFormat::Raw);
-        own_files::replace(context, machine, Path::new(&machine.vars), write)?;
+        own_files::write_beside(context, machine, vars, write)
+            .map_err(|failure| Failure(format!("The firmware settings could not be made: {}", failure.0)))
+    });
+    let settings = settings.transpose()?;
+    own_files::replace(context, machine, &disk, |new| make_empty(new, format, u64::from(gib) * GIB))
+        .inspect_err(|_| settings.iter().for_each(own_files::Unfinished::give_up))
+        .map_err(|failure| Failure(format!("The disk could not be made: {}", failure.0)))?;
+    if let Some(settings) = settings {
+        settings.take_place(vars)?;
     }
     let _ = fs::remove_dir_all(machine.tpm_folder(context));
     Ok(())
 }
 
 /// The machine a new one would be saved as. Nothing is made yet.
-fn planned(context: &Context, new: &NewMachine) -> Machine {
+fn planned(context: &Context, new: &NewMachine, native: bool) -> Machine {
     let id = new_id(context, &new.name);
     let folder = context.paths.machines.join(&id);
     let disk_folder = disk_home(context, new, &id);
@@ -271,9 +272,12 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
     let firmware = folder.join(FIRMWARE_FILE);
     let windows = new.kind == Kind::Windows;
     let installs = windows || new.kind == Kind::Linux;
-    // Ubuntu's firmware is in QEMU, so it has no settings file.
-    let firmware =
-        if new.kind == Kind::Linux { String::new() } else { firmware.to_string_lossy().into_owned() };
+    // QEMU's Ubuntu installs for SeaBIOS. A native install and the disk it makes both need UEFI.
+    let firmware = if new.kind == Kind::Linux && !native {
+        String::new()
+    } else {
+        firmware.to_string_lossy().into_owned()
+    };
     let amd_gpu = new.amd_gpu.clone().unwrap_or_else(|| crate::linux::amd::default_linux_gpu(context));
     Machine {
         refresh_hz: new
@@ -334,7 +338,32 @@ pub struct Extras {
 impl Extras {
     /// Refuses a kind of machine that can't be made for what is to run it.
     pub fn check_backend(&self, kind: Kind) -> Result<()> {
-        if self.is_native() { crate::native_limits::check_new(kind) } else { Ok(()) }
+        crate::native_limits::check_new(kind, self.is_native())
+    }
+
+    /// Refuses a kind of machine that can't have all of these.
+    fn check_for(&self, kind: Kind) -> Result<()> {
+        if let Some(chosen) = &self.recipe
+            && chosen.recipe.kind() != kind
+        {
+            let name = &chosen.recipe.name;
+            return Err(Failure(format!(
+                "The recipe {name} is for {}, and this machine is not.",
+                chosen.recipe.guest.name()
+            )));
+        }
+        if self.lean && kind != Kind::Windows {
+            return Err(Failure::new("Only a Windows machine can be made lean."));
+        }
+        if !self.scan_exclusions.is_empty() && kind != Kind::Windows {
+            return Err(Failure::new(
+                "Only a Windows machine has Defender to leave folders out of scanning.",
+            ));
+        }
+        if let Some(problem) = crate::scan_exclusions::list_problem(&self.scan_exclusions) {
+            return Err(Failure(problem));
+        }
+        self.check_backend(kind)
     }
 
     fn is_native(&self) -> bool {
@@ -348,33 +377,17 @@ fn made_for_native(machine: Machine, direct: bool) -> Machine {
     let disk = Path::new(&machine.disk).with_file_name(RAW_DISK_FILE).to_string_lossy().into_owned();
     let backend =
         if machine.kind == Kind::Windows && !direct { VmmBackend::Qemu } else { VmmBackend::Native };
-    Machine { vmm_backend: backend, disk, disk_format: Some(DiskFormat::Raw), ..machine }
+    // The guided Ubuntu profile has no sound setting or audio device on QEMU.
+    let sound = machine.kind != Kind::Linux && machine.sound;
+    Machine { vmm_backend: backend, disk, disk_format: Some(DiskFormat::Raw), sound, ..machine }
 }
 
 /// [`create`] for a machine that has a recipe. The cap is held to the same limit a setting is, and what
 /// the recipe is goes in the machine's folder.
 pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Result<Machine> {
-    if let Some(chosen) = &extras.recipe
-        && chosen.recipe.kind() != new.kind
-    {
-        let name = &chosen.recipe.name;
-        return Err(Failure(format!(
-            "The recipe {name} is for {}, and this machine is not.",
-            chosen.recipe.guest.name()
-        )));
-    }
-    if extras.lean && new.kind != Kind::Windows {
-        return Err(Failure::new("Only a Windows machine can be made lean."));
-    }
-    if !extras.scan_exclusions.is_empty() && new.kind != Kind::Windows {
-        return Err(Failure::new("Only a Windows machine has Defender to leave folders out of scanning."));
-    }
-    if let Some(problem) = crate::scan_exclusions::list_problem(&extras.scan_exclusions) {
-        return Err(Failure(problem));
-    }
-    extras.check_backend(new.kind)?;
+    extras.check_for(new.kind)?;
     let plan = || {
-        let machine = planned_with(context, new, extras)?;
+        let machine = planned_with(context, new, extras, Driver::Needed)?;
         crate::card_choice::learn_machines_card(context, &machine);
         Ok(machine)
     };
@@ -382,22 +395,22 @@ pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Resu
 }
 
 /// The machine that would be made, or why it can't be. Nothing is made yet.
-fn planned_with(context: &Context, new: &NewMachine, extras: &Extras) -> Result<Machine> {
+fn planned_with(context: &Context, new: &NewMachine, extras: &Extras, driver: Driver) -> Result<Machine> {
     let direct =
         extras.is_native() && new.kind == Kind::Windows && crate::native_limits::direct_windows_install();
     let machine = Machine {
         netvsp: direct,
         vram_gib: extras.vram_gib,
         windows_server: extras.windows_server.clone(),
-        ..planned(context, new)
+        ..planned(context, new, extras.is_native())
     };
     if extras.is_native() {
         crate::native_limits::check_native(context, &machine).map_err(|why| {
-            if direct { Failure(format!("{} {}", why.0, crate::native_limits::QEMU_SETUP)) } else { why }
+            if direct { Failure(format!("{} {}", why.0, crate::native_limits::ON_QEMU)) } else { why }
         })?;
     }
     let machine = if extras.is_native() { made_for_native(machine, direct) } else { machine };
-    match create_problems(context, new, &machine)?.into_iter().next() {
+    match problems(context, new, &machine, driver)?.into_iter().next() {
         Some(problem) => Err(Failure(problem)),
         None => Ok(machine),
     }
@@ -836,15 +849,43 @@ fn take_out_installer(context: &Context, machine: &mut Machine) -> Result<()> {
     Ok(())
 }
 
+/// Formats why the running VM refused to eject the ISO, without attributing native failures to QEMU.
+fn eject_failure(why: &str) -> String {
+    let detail = why.trim().trim_end_matches('.');
+    if detail.is_empty() {
+        "The VM would not eject the ISO.".to_owned()
+    } else if detail == guesthouse_vm_control_core::DISC_LOCKED.trim_end_matches('.') {
+        "The VM would not eject the ISO: the guest has locked the disc. Unmount it in the guest or shut \
+         the machine down first."
+            .to_owned()
+    } else {
+        format!("The VM would not eject the ISO: {detail}.")
+    }
+}
+
 /// Takes the ISO out, at once if the VM is running, so that it boots from its disk.
 pub fn eject(context: &Context, machine: &mut Machine) -> Result<()> {
     if machine.macos() {
         return take_out_installer(context, machine);
     }
-    if status(context, machine).state == State::Running {
-        vm_in_slot(context, slot_of(context, machine))
-            .change_disc(None, true)
-            .map_err(|_| Failure::new("QEMU would not eject the ISO."))?;
+    match status(context, machine).state {
+        State::Paused => {
+            return Err(Failure::new(
+                "The machine is paused, so the ISO cannot be ejected now. Continue it first, or shut it down.",
+            ));
+        }
+        State::Running => {
+            vm_in_slot(context, slot_of(context, machine))
+                .change_disc(None, true)
+                .map_err(|why| Failure(eject_failure(&why)))?;
+        }
+        State::Off => {}
+        state => {
+            return Err(Failure(format!(
+                "The machine is {}, so the ISO cannot be ejected now.",
+                state.name().to_lowercase()
+            )));
+        }
     }
     machine.change(context, |machine| {
         machine.iso.clear();

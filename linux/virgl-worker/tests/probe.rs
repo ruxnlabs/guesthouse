@@ -3,6 +3,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -11,11 +14,20 @@ use std::time::Duration;
 
 const WORKER: &str = env!("CARGO_BIN_EXE_guesthouse-virgl-worker");
 
+fn sandbox_require_arg() -> &'static str {
+    if guesthouse_jail::landlock::abi() > 0 {
+        "1"
+    } else {
+        skipped::skipped("kernel lacks Landlock");
+        "0"
+    }
+}
+
 #[test]
 fn probe_succeeds_in_software_mode_without_creating_sockets() {
     let dir = tempfile::tempdir().unwrap();
     // Run with the default sandbox policy (Landlock + seccomp + PR_SET_DUMPABLE=0) when Landlock is present.
-    let require = if guesthouse_jail::landlock::abi() > 0 { "1" } else { "0" };
+    let require = sandbox_require_arg();
     let out = Command::new(WORKER)
         .current_dir(dir.path())
         .args(["--probe", "--mode", "software", "--require-sandbox", require])
@@ -51,7 +63,7 @@ fn probe_fails_cleanly_on_unusable_native_render_node() {
 fn worker_reports_readiness_on_stdin_after_jail_and_init() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("virgl.sock");
-    let require = if guesthouse_jail::landlock::abi() > 0 { "1" } else { "0" };
+    let require = sandbox_require_arg();
     let (mut read, write) = UnixStream::pair().unwrap();
     read.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 

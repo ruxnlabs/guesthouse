@@ -526,8 +526,75 @@ fn eject_reaches_a_running_vm_and_a_refusal_changes_nothing() {
     machine.iso = iso.clone();
     machine.save(&context).unwrap();
     monitor.set_answer(Some(json!({"error": {"desc": "locked"}})));
-    assert!(eject(&context, &mut machine).unwrap_err().0.contains("would not eject"));
+    let refusal = eject(&context, &mut machine).unwrap_err().0;
+    assert!(refusal.contains("would not eject") && refusal.contains("locked"), "{refusal}");
+    assert!(!refusal.contains("QEMU"), "{refusal}");
     assert_eq!(load(&context, &machine.id).unwrap().iso, iso, "a failed eject changes nothing");
+}
+
+#[test]
+fn eject_is_refused_while_paused_without_clearing_the_iso() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {}}))));
+    context.monitor = monitor.clone();
+    let iso = plain(&scratch, "PausedEject", None).iso.clone();
+    let mut machine = create(&context, &plain(&scratch, "PausedEject", None)).unwrap();
+    run(&context, &machine);
+    crate::pause::write_note(&context, &machine).unwrap();
+    assert_eq!(status(&context, &machine).state, State::Paused);
+    let refusal = eject(&context, &mut machine).unwrap_err().0;
+    assert!(refusal.contains("paused") && refusal.contains("Continue"), "{refusal}");
+    assert!(monitor.asked().is_empty(), "a paused VM must not be asked to eject");
+    assert_eq!(machine.iso, iso);
+    assert_eq!(load(&context, &machine.id).unwrap().iso, iso);
+}
+
+#[test]
+fn native_eject_keeps_the_vmms_refusal_reason_without_blaming_qemu() {
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    for (vmm_error, expected) in [
+        ("tray is locked", "guest has locked the disc"),
+        ("no optical drive attached", "no optical drive attached"),
+    ] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let iso = plain(&scratch, "NativeEject", None).iso.clone();
+        let mut machine = create(&context, &plain(&scratch, "NativeEject", None)).unwrap();
+        machine.vmm_backend = VmmBackend::Native;
+        machine.save(&context).unwrap();
+        context.make_run_folder(None).unwrap();
+        let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let error_text = vmm_error.to_owned();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let reply = json!({"ok": false, "error": error_text});
+                    let _ = writeln!(writer, "{reply}");
+                }
+            }
+        });
+        crate::processes::stand_in::fake_process(
+            &context,
+            40,
+            &["/bin/guesthouse-vmm", "--vmm-sock", &sock.display().to_string(), "--disk", &machine.disk],
+            &[],
+            "",
+        );
+        let refusal = eject(&context, &mut machine).unwrap_err().0;
+        server.join().unwrap();
+        assert!(refusal.contains("would not eject") && refusal.contains(expected), "{refusal}");
+        assert!(!refusal.contains("QEMU"), "{refusal}");
+        assert_eq!(machine.iso, iso);
+        assert_eq!(load(&context, &machine.id).unwrap().iso, iso);
+    }
 }
 
 #[test]
@@ -730,25 +797,31 @@ fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
-fn ubuntu_is_not_made_on_the_native_backend() {
+fn guided_ubuntu_only_gets_a_raw_disk_and_uefi_when_native_was_chosen() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     context.pci_devices = scratch.path("pci");
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.write("firmware/code.fd", "firmware");
     let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
     let new = |name: &str| NewMachine { kind: Kind::Linux, ..plain(&scratch, name, None) };
-    let expected = crate::native_limits::NO_UBUNTU.to_owned();
-    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected.clone()));
-    assert_eq!(create_with(&context, &new("Before"), &extras).unwrap_err().0, expected);
+    // A card without a worker here doesn't keep the installer, which uses no GPU, from starting.
     let card = "0000:01:00.0";
     crate::setup::cards::stand_in::fake_pci(&scratch, card, 0x2B85, "0x10de", "0x030000");
     crate::linux::card::stand_in::fake_listed_card(&scratch, card, 0, 128);
-    assert_eq!(create_with(&context, &new("After"), &extras).unwrap_err().0, expected);
-    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected));
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
-    create_with(&context, &new("After"), &Extras::default()).unwrap();
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), None);
+    let made = create_with(&context, &new("Native"), &extras).unwrap();
+    let made = load(&context, &made.id).unwrap();
+    assert_eq!(made.vmm_backend, VmmBackend::Native);
+    assert!(made.owns_files(&context) && made.installing && !made.tpm && !made.sound);
+    assert_eq!(made.disk_format, Some(DiskFormat::Raw));
+    assert!(made.disk.ends_with("/disk.raw"));
+    assert_eq!(fs::read(&made.vars).unwrap(), fs::read(&context.paths.firmware.vars).unwrap());
+    crate::native_limits::check_install(&context, &made).unwrap();
+    let usual = create_with(&context, &new("Usual"), &Extras::default()).unwrap();
+    assert_ne!(usual.vmm_backend, VmmBackend::Native);
+    assert!(usual.disk.ends_with("/disk.qcow2") && usual.vars.is_empty());
 }
 
 /// What the native backend takes: a raw disk that is all holes, and raw firmware settings whatever the
@@ -763,10 +836,6 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
     assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     crate::testing::with_native_backend(&scratch, &context);
-    let ubuntu = NewMachine { kind: Kind::Linux, windows_disc: false, ..new.clone() };
-    let refused = create_with(&context, &ubuntu, &extras).unwrap_err().0;
-    assert_eq!(refused, crate::native_limits::NO_UBUNTU);
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     let raw = scratch.write("firmware/keys.fd", vec![7; 1 << 16]);
     let template = scratch.path("firmware/keys.qcow2");
     let made = std::process::Command::new("qemu-img")
@@ -791,11 +860,30 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
     assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
     drop(vm);
+    // Nor does it go for firmware settings that can't be made.
+    let kept = || {
+        assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 16, "a new one is far larger");
+        assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
+        assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
+        assert_eq!(sorted_names(&machine.folder(&context)), ["disk.raw", "machine.json", "vars.fd"]);
+    };
+    for (name, holds) in [("no.qcow2", "no qcow2"), ("empty.qcow2", ""), ("empty.fd", "")] {
+        let mut broken = context.clone();
+        broken.paths.firmware.vars_secure = scratch.write(&format!("firmware/{name}"), holds);
+        let why = make_disk(&broken, &machine, 1).unwrap_err().0;
+        assert!(why.starts_with("The firmware settings could not be made"), "{name}: {why}");
+        kept();
+    }
     make_disk(&context, &machine, 1).unwrap();
     assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 1 << 30);
     assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
     let left = sorted_names(&machine.folder(&context));
     assert_eq!(left, ["disk.raw", "machine.json", "vars.fd"]);
+    // Nor do new settings stay beside the old ones where the disk can't be made.
+    let gone = Machine { disk: scratch.path("gone/disk.raw").display().to_string(), ..machine.clone() };
+    assert!(make_disk(&context, &gone, 1).unwrap_err().0.starts_with("The disk could not be made"));
+    let left = sorted_names(&machine.folder(&context));
+    assert_eq!(left.iter().filter(|name| name.starts_with("vars")).count(), 1, "{left:?}");
 }
 
 /// Its automatic snapshots go first, which takes as long as the disk's drive does.
@@ -815,4 +903,30 @@ fn nobody_waits_for_the_settings_of_a_machine_whose_removal_takes_long() {
     drop(reserved);
     change().unwrap();
     delete(&context, &agreed).unwrap();
+}
+
+/// Unpacking a driver takes the place of the one before, so nothing else may be left to refuse after it.
+#[test]
+fn what_the_chosen_backend_lacks_is_said_before_a_driver_is_unpacked() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.install_room = Some(0);
+    let native = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine {
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        ..plain(&scratch, "Win", None)
+    };
+    refuse_before_its_driver(&context, &new, &Extras::default()).unwrap();
+    let why = |context: &Context| refuse_before_its_driver(context, &new, &native).unwrap_err().0;
+    assert!(why(&context).contains("guesthouse-vmm was not found"));
+    crate::testing::with_native_backend(&scratch, &context);
+    refuse_before_its_driver(&context, &new, &native).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    assert!(why(&context).contains("guesthouse-bus-helper"));
+    let missing = create_with(&context, &new, &Extras::default()).unwrap_err().0;
+    assert!(missing.contains("driver"), "only the driver was left to come: {missing}");
 }

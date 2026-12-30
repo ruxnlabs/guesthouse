@@ -7,6 +7,7 @@ use super::*;
 mod direct_tests;
 use crate::actions::run_task;
 use crate::cut::run_cut_at;
+use crate::disk_image::convert::convert;
 use crate::disk_image::hold::tests::RawDiskUser;
 use crate::disk_image::qemu_img;
 use crate::disk_image::whole::taken_bytes;
@@ -59,14 +60,14 @@ fn guest_sees(byte: u8) -> Vec<u8> {
 }
 
 /// Raw firmware settings, which begin as a firmware volume does.
-fn settings() -> Vec<u8> {
+pub(super) fn settings() -> Vec<u8> {
     let mut all = vec![9; 1 << 16];
     all[40..44].copy_from_slice(b"_FVH");
     all
 }
 
 /// A Windows machine on QEMU with firmware settings that are a qcow2, as Fedora's are.
-fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
+pub(super) fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
     with_native_backend(scratch, context);
     let folder = context.paths.machines.join("win");
     fs::create_dir_all(folder.join("tpm")).unwrap();
@@ -86,7 +87,7 @@ fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
     machine.with_its_folder(context)
 }
 
-fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
+pub(super) fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
     Task::new(context, &*HOST, action, load(context, "win").unwrap())
 }
 
@@ -343,7 +344,7 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
         qemu_img(&["snapshot", word, "by-hand"], &[machine.disk.as_ref()]).unwrap();
     };
     snapshot("-c");
-    refused("has 1 snapshot, which would be lost. Delete it first");
+    refused("1 internal qcow2 snapshot (1 not listed by Guesthouse)");
     snapshot("-d");
     for due in ["nvme-trial", "virtio-disk-trial", "virtio-scratch.img"] {
         fs::write(folder.join(due), "").unwrap();
@@ -352,9 +353,14 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
     }
     // A guest that starts only with its folder, where the backend has no helper to bring it there.
     let share = scratch.path("shared").display().to_string();
-    Machine { kind: Kind::Plain, share: share.clone(), ..machine.clone() }.save(&context).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    refused("only if Start without a jail is on");
+    let unjailed = Machine { start_without_jail: true, ..machine.clone() };
+    Machine { kind: Kind::Plain, share, ..unjailed }.save(&context).unwrap();
     refused("can't give this guest its shared folder");
+    with_native_backend(&scratch, &context);
     // Its first start on QEMU moves its card, and the native backend has none it knows before.
+    crate::actions::install_test_virtio_net_driver(&context);
     Machine { virtio_net: false, ..machine.clone() }.save_whole(&context).unwrap();
     refused("which moves it to the virtio network card");
     machine.save_whole(&context).unwrap();
@@ -628,7 +634,10 @@ fn a_windows_that_goes_without_its_shared_folder_is_told_so_at_the_switch() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = on_qemu(&scratch, &context);
-    Machine { share: scratch.path("shared").display().to_string(), ..machine }.save(&context).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    let share = scratch.path("shared").display().to_string();
+    // Only an unjailed one starts without the helper at all.
+    Machine { share, start_without_jail: true, ..machine }.save(&context).unwrap();
     let mut task = task(&context, SWITCH_TASK);
     switch_keeping(&mut task, VmmBackend::Native).unwrap();
     assert!(task.error.contains("can't give this guest its shared folder"), "{}", task.error);
@@ -835,4 +844,63 @@ fn each_disk_of_a_switch_keeps_the_token_its_windows_has() {
     assert!(folder.join("guest.token.next.again").is_file());
     gone_back(&context).unwrap();
     assert!(read(&token) == moved && private(&token));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn going_back_to_a_kept_native_disk_checks_the_target_card_before_changing_anything() {
+    use crate::network_settings::network_start_problems;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let base = on_qemu(&scratch, &context);
+
+    // Start from a native raw Windows machine with NetVSP and no NetKVM driver.
+    let raw_disk = base.folder(&context).join(RAW_DISK_FILE);
+    disk(&raw_disk, DiskFormat::Raw, 1);
+    let _ = fs::remove_file(&base.disk);
+    let native = Machine {
+        vmm_backend: VmmBackend::Native,
+        disk: raw_disk.display().to_string(),
+        disk_format: Some(DiskFormat::Raw),
+        nvme: true,
+        virtio_net: false,
+        netvsp: true,
+        ..base
+    };
+    native.save_whole(&context).unwrap();
+
+    // Switch to QEMU keeping the native disk, then turn netvsp off on QEMU (even if QEMU's copy
+    // later moves to virtio_net=true, the kept native disk still has virtio_net=false in place.json).
+    switch_keeping(&mut task(&context, COPY_TASK), VmmBackend::Qemu).unwrap();
+    let mut on_qemu_now = load(&context, "win").unwrap();
+    assert_eq!(on_qemu_now.vmm_backend, VmmBackend::Qemu);
+    on_qemu_now.netvsp = false;
+    on_qemu_now.virtio_net = true;
+    on_qemu_now.save_whole(&context).unwrap();
+
+    // Going back is refused before touching disks, and suggests enabling netvsp when helper exists.
+    let refused = gone_back(&context).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vm set win netvsp on"), "{refused}");
+    assert_eq!(load(&context, "win").unwrap(), on_qemu_now);
+    assert_eq!(old_disk(&context, &on_qemu_now).unwrap().kept.disk, native.disk);
+
+    // Without guesthouse-bus-helper, going back neither suggests netvsp on nor succeeds with it on.
+    crate::testing::without_bus_helper(&scratch);
+    let refused_no_helper = gone_back(&context).unwrap_err().0;
+    assert!(!refused_no_helper.contains("netvsp on"), "{refused_no_helper}");
+    on_qemu_now.netvsp = true;
+    on_qemu_now.save_whole(&context).unwrap();
+    let refused_helper_missing = gone_back(&context).unwrap_err().0;
+    assert!(refused_helper_missing.contains("guesthouse-bus-helper"), "{refused_helper_missing}");
+    assert_eq!(load(&context, "win").unwrap(), on_qemu_now);
+
+    // With both netvsp=true and guesthouse-bus-helper present, going back succeeds and can start.
+    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+    gone_back(&context).unwrap();
+    let restored = load(&context, "win").unwrap();
+    assert_eq!(restored.vmm_backend, VmmBackend::Native);
+    assert_eq!(restored.disk, native.disk);
+    assert!(restored.netvsp && !restored.virtio_net);
+    assert!(network_start_problems(&context, &restored, &[]).is_empty());
 }

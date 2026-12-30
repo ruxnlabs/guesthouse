@@ -104,11 +104,18 @@ pub fn applies_to(machine: &Machine) -> bool {
     machine.kind == Kind::Windows && can_take(machine)
 }
 
-/// Whether the machine can have a snapshot taken before a start at all: a Windows or plain machine
-/// whose disk is an image and stays as a run leaves it. An Ubuntu machine has no firmware file for a
-/// snapshot to keep.
+/// A guided Ubuntu install on QEMU uses BIOS, so there is no firmware file for a snapshot to keep.
+pub fn offers_start_snapshots(machine: &Machine) -> bool {
+    machine.kind != Kind::Linux
+        || (machine.vmm_backend == crate::vmm_backend::VmmBackend::Native && !machine.vars.is_empty())
+}
+
+/// Only a finished install whose disk is an image and stays as a run leaves it.
 pub fn can_take(machine: &Machine) -> bool {
-    machine.kind != Kind::Linux && !machine.installing && !machine.throwaway && !machine.starts_from_drive()
+    offers_start_snapshots(machine)
+        && !machine.installing
+        && !machine.throwaway
+        && !machine.starts_from_drive()
 }
 
 /// How many snapshots the machine keeps of those it takes before every start. 0 if it takes none.

@@ -167,7 +167,7 @@ fn a_switch_that_is_refused_leaves_windows_up_on_qemu() {
     let rig = rig(false, |_| {});
     qemu_img(&["snapshot", "-c", "mine"], &[rig.machine.disk.as_ref()]).unwrap();
     let (said, machine) = rig.finish();
-    assert!(said.contains("Its disk has 1 snapshot"), "{said}");
+    assert!(said.contains("1 internal qcow2 snapshot (1 not listed by Guesthouse)"), "{said}");
     assert_eq!(rig.host.inner.said(), ["stop 100", "start gpu", "qemu"]);
     assert_eq!((machine.vmm_backend, machine.disk), (VmmBackend::Qemu, rig.machine.disk.clone()));
 }

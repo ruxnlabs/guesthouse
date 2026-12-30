@@ -203,7 +203,9 @@ fn qcow2_extension_and_magic_are_rejected_before_raw_or_throwaway_use() {
 #[cfg(target_os = "linux")]
 #[test]
 fn uring_unsubmitted_submit_failure_retires_ring_and_falls_back_immediately() {
-    let Some(_probe) = uring::try_setup().unwrap() else { return };
+    let Some(_probe) = uring::try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let make_disabled = |mode: BlockFlushMode| {
         // An image each, as one serves a single writer at a time.
         let (_dir, path) = disk(&vec![0x42; 16384]);
@@ -289,7 +291,9 @@ fn short_transfers_retry_advance_across_iovecs_and_reject_no_progress() {
 fn restricted_uring_rejects_disallowed_opcodes_and_permits_block_ops() {
     use io_uring::opcode;
 
-    let Some(mut ring) = uring::try_setup().unwrap() else { return };
+    let Some(mut ring) = uring::try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
 
     // Disallowed SQE opcodes MUST be rejected by kernel restriction enforcement with -EACCES.
     let nop = opcode::Nop::new().build();
@@ -332,7 +336,9 @@ fn uring_flush_coalesces_retains_late_writes_and_never_forgets_a_failure() {
 
     let (_dir, path) = disk(&[0; 16384]);
     for mode in [BlockFlushMode::Barrier, BlockFlushMode::Full, BlockFlushMode::None] {
-        let Some(ring) = uring::try_setup().unwrap() else { return };
+        let Some(ring) = uring::try_setup().unwrap() else {
+            return crate::skipped::skipped("io_uring is unavailable");
+        };
         let file = open_image(&path, false).unwrap();
         let b = IoUringBlockBackend::with_ring(file, "flush".into(), mode, false, false, ring).unwrap();
         let calls = || b.sync_calls.load(Ordering::Relaxed);

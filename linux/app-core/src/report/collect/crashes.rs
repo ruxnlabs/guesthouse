@@ -19,12 +19,13 @@ const OWN_PROGRAMS: [&str; 7] = [
     "guesthouse-report",
 ];
 /// What a crash report adds: the VM's programs, whose crashes are as often the system's as ours.
-const VM_PROGRAMS: [&str; 7] = [
+const VM_PROGRAMS: [&str; 8] = [
     "qemu-system-x86_64",
     "swtpm",
     "guesthouse-jail",
     crate::vmm_backend::NATIVE_VMM_BINARY,
     crate::vmm_backend::BUS_HELPER_BINARY,
+    crate::vmm_backend::LEGACY_KOSM_HELPER_BINARY,
     crate::vmm_backend::VIRGL_WORKER_BINARY,
     crate::vmm_backend::NVFWD_WORKER_BINARY,
 ];
@@ -120,6 +121,7 @@ mod tests {
         for exe in [
             "/usr/lib/guesthouse/guesthouse-vmm",
             "/usr/lib/guesthouse/guesthouse-bus-helper",
+            "/usr/lib/guesthouse/guesthouse-kosm-helper",
             "/usr/lib/guesthouse/guesthouse-virgl-worker",
             "/usr/lib/guesthouse/guesthouse-nvfwd-worker",
         ] {

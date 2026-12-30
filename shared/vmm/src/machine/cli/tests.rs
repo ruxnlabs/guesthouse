@@ -6,6 +6,28 @@ use super::*;
 use crate::machine::{SecureBoot, resolve_smm_enabled};
 use crate::pci::PciBdf;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_installer_can_start_its_kernel_under_the_same_uefi_as_its_disk() {
+    let firmware = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--smm", "on"];
+    let installer = ["--uefi-kernel", "/vm/vmlinuz", "--initrd", "/vm/initrd", "--append", "autoinstall"];
+    let args = firmware.into_iter().chain(installer);
+    let CliParseOutcome::Run(cfg) = MachineConfig::parse_args(args).unwrap() else { panic!() };
+    assert_eq!(cfg.uefi_kernel.as_deref(), Some(Path::new("/vm/vmlinuz")));
+    assert!(cfg.kernel.is_none());
+    assert_eq!(cfg.initrd.as_deref(), Some(Path::new("/vm/initrd")));
+    assert_eq!(cfg.append.as_deref(), Some("autoinstall"));
+    assert_eq!(resolve_smm_enabled(&cfg, true), Ok(true));
+    assert!(MachineConfig::parse_args(installer).is_err());
+    for bad in [["--kernel", "/other"], ["--uefi-kernel", ""]] {
+        assert!(MachineConfig::parse_args(firmware.into_iter().chain(installer).chain(bad)).is_err());
+    }
+    for option in ["--initrd", "--append"] {
+        let why = MachineConfig::parse_args(firmware.into_iter().chain([option, "value"])).unwrap_err();
+        assert!(why.contains(option) && why.contains("--kernel") && why.contains("--uefi-kernel"), "{why}");
+    }
+}
+
 #[test]
 fn smm_mode_cli_parsing_and_resolve_smm_enabled_matrix() {
     assert_eq!(SmmMode::default(), SmmMode::Auto);

@@ -384,6 +384,9 @@ pub struct MachineConfig {
     pub usb_helper_sock: Option<PathBuf>,
     pub boot_order: Option<BootOrder>,
     pub kernel: Option<PathBuf>,
+    /// OVMF starts this kernel itself, so an installer sees the same firmware as the installed system.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub uefi_kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
     pub append: Option<String>,
     pub disk_controller: DiskController,
@@ -581,6 +584,8 @@ impl Default for MachineConfig {
             usb_helper_sock: None,
             boot_order: None,
             kernel: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            uefi_kernel: None,
             initrd: None,
             append: None,
             disk_controller: DiskController::Virtio,

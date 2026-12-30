@@ -1,6 +1,8 @@
 //! A machine's settings, changed by the calls the settings pages make. A page greys out what a running
 //! machine can't have changed, and here the same is refused in words.
 
+pub(super) mod net_card;
+
 use super::args::Forwarding;
 use super::json_out::{Output, non_empty};
 use super::{backend, drive, run_task};
@@ -26,6 +28,7 @@ use crate::settings::max_vram_gib_for;
 use crate::start_checks::share_problem;
 use crate::tasks::{State, status};
 use crate::vm_args::passt_installed;
+pub(super) use net_card::{NETVSP, VIRTIO_NET};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -33,7 +36,7 @@ use std::path::PathBuf;
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 41] = [
+pub(super) const SETTINGS: [&str; 42] = [
     "cores",
     "ram",
     PROFILE,
@@ -43,6 +46,7 @@ const SETTINGS: [&str; 41] = [
     "network",
     "passt",
     VIRTIO_NET,
+    NETVSP,
     VIRTIO_DISK,
     "bridge",
     "only-through",
@@ -77,7 +81,6 @@ const SETTINGS: [&str; 41] = [
     backend::SETTING,
 ];
 pub(super) use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
-pub(super) const VIRTIO_NET: &str = "virtio-net";
 pub(super) const VIRTIO_DISK: &str = "virtio-disk";
 const BACKING_FILES: &str = "backing-files";
 pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
@@ -85,8 +88,6 @@ pub(super) const PROFILE: &str = "profile";
 pub(super) const ALLOW_MCP_EXEC: &str = "allow-mcp-exec";
 pub(super) const ALLOW_MCP_ADMIN: &str = "allow-mcp-admin";
 pub(super) const MCP_CP_MAX_MIB: &str = "mcp-cp-max-mib";
-const VIRTIO_NET_IS_PLAIN: &str =
-    "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
 
 fn whole_number(key: &str, text: &str) -> Result<u32> {
@@ -145,6 +146,13 @@ fn must_be_pausable(context: &Context, machine: &Machine, pauses: bool) -> Resul
         return Ok(());
     }
     crate::pause::refusal(context, machine).map_or(Ok(()), |why| Err(Failure(why)))
+}
+
+pub(super) fn has_sound(machine: &Machine) -> bool {
+    machine.kind == Kind::Windows
+        || machine.macos()
+        || machine.android()
+        || (machine.kind == Kind::Plain && crate::vmm_backend::runs_native(machine))
 }
 
 fn only_for_windows(machine: &Machine, key: &str) -> Result<()> {
@@ -343,15 +351,25 @@ pub(super) fn set(
     if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
         apply_display(context, &machine, out)?;
     }
-    let note = (matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway)
-        .then_some("It has no effect while Throwaway is on, as a throwaway starts clean each time.");
+    let mut notes = Vec::new();
+    let mut card_note = Vec::new();
+    net_card::note_after_set(context, &machine, key, &mut card_note)?;
+    for line in String::from_utf8_lossy(&card_note).lines().filter(|line| !line.is_empty()) {
+        notes.push(line.to_owned());
+    }
+    if matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway {
+        notes.push(
+            "It has no effect while Throwaway is on, as a throwaway starts clean each time.".to_owned(),
+        );
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
     if out.is_json() {
-        return write_set_json(out, &machine, key, &done.value, note, &done.extra);
+        return write_set_json(out, &machine, key, &done.value, note.as_deref(), &done.extra);
     }
     let mut plain = out.plain();
     writeln!(plain, "{key} is now {}.", done.plain.as_deref().unwrap_or(&done.value))?;
-    if let Some(note) = note {
-        writeln!(plain, "{note}")?;
+    for line in notes {
+        writeln!(plain, "{line}")?;
     }
     Ok(())
 }
@@ -371,9 +389,7 @@ impl FieldDone {
 fn may_have_backing_files(context: &Context, machine: &Machine) -> Result<()> {
     must_be_off(context, machine)?;
     if DiskFormat::of_main(machine) == DiskFormat::Raw {
-        return Err(Failure::new(
-            "A machine on the native backend has raw disks, which are built on no file.",
-        ));
+        return Err(Failure::new("This machine has raw disks, which are built on no file."));
     }
     Ok(())
 }
@@ -428,7 +444,17 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
             must_be_off(context, machine)?;
             let field = ram_field(context, machine);
             let ram = whole_number(key, value)?;
-            in_range("RAM in GiB", ram, field.lower, field.upper.max(machine.ram_gib.into()))?;
+            let native = crate::vmm_backend::runs_native(machine);
+            let native_max = u64::from(crate::native_limits::MAX_RAM_GIB);
+            if native && ram > crate::native_limits::MAX_RAM_GIB && field.upper >= native_max {
+                crate::native_limits::check_ram(ram)?;
+            }
+            let most = if native {
+                field.upper.max(machine.ram_gib.into()).min(native_max)
+            } else {
+                field.upper.max(machine.ram_gib.into())
+            };
+            in_range("RAM in GiB", ram, field.lower, most)?;
             machine.automatic_ram = false;
             machine.ram_gib = ram;
         }
@@ -461,7 +487,11 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
             machine.vram_gib = cap;
         }
         "sound" => {
-            only_for_windows(machine, key)?;
+            if !has_sound(machine) {
+                return Err(Failure::new(
+                    "sound is only for Windows, macOS, Android, or plain machines on the native backend.",
+                ));
+            }
             must_be_off(context, machine)?;
             machine.sound = on_or_off(key, value)?;
         }
@@ -488,8 +518,8 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
             machine.auto_snapshot = Some(on_or_off(key, value)?);
         }
         START_SNAPSHOTS => {
-            if machine.kind == Kind::Linux {
-                return Err(Failure(format!("{key} is for Windows and plain machines.")));
+            if !crate::auto_snapshot::offers_start_snapshots(machine) {
+                return Err(Failure(format!("{key} isn't available for a guided Ubuntu install on QEMU.")));
             }
             machine.start_snapshots = start_snapshots(value)?;
         }
@@ -562,19 +592,23 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
                 return Err(Failure::new("passt is for the NAT network."));
             }
             let wanted = on_or_off(key, value)?;
-            if wanted && !passt_installed() {
-                return Err(Failure::new("passt is not installed."));
+            if crate::vmm_backend::runs_native(machine) {
+                if wanted {
+                    return Err(Failure::new(
+                        "The native backend uses its own network helper for NAT, not passt. Switch to \
+                         QEMU to use passt.",
+                    ));
+                }
+                machine.passt = false;
+            } else {
+                if wanted && !passt_installed() {
+                    return Err(Failure::new("passt is not installed."));
+                }
+                machine.passt = wanted;
             }
-            machine.passt = wanted;
         }
-        VIRTIO_NET => {
-            not_for_ubuntu(machine)?;
-            must_be_off(context, machine)?;
-            if machine.kind != Kind::Plain {
-                return Err(Failure::new(VIRTIO_NET_IS_PLAIN));
-            }
-            machine.virtio_net = on_or_off(key, value)?;
-        }
+        VIRTIO_NET => return Ok(net_card::set_virtio_net(context, machine, value)?.map(FieldDone::value)),
+        NETVSP => return Ok(net_card::set_netvsp(context, machine, value)?.map(FieldDone::value)),
         "bridge" => {
             not_for_ubuntu(machine)?;
             must_be_off(context, machine)?;
@@ -733,6 +767,15 @@ fn set_elsewhere(
             }
             Ok(())
         }
+        VIRTIO_NET => {
+            let mut buf = Vec::new();
+            net_card::retry_virtio_net(context, &machine, &mut buf)?;
+            let msg = String::from_utf8_lossy(&buf);
+            if out.is_json() {
+                return write_set_json(out, &machine, key, value, Some(msg.trim()), &[]);
+            }
+            Ok(write!(out.plain(), "{msg}")?)
+        }
         VIRTIO_DISK => {
             only_for_windows(&machine, key)?;
             must_be_off(context, &machine)?;
@@ -744,6 +787,12 @@ fn set_elsewhere(
             }
             let on = on_or_off(key, value)?;
             let says = if on {
+                if crate::qcow2::uses_helper(&machine) {
+                    return Err(Failure::new(
+                        "Windows on native qcow2 stays on NVMe so it can switch back to QEMU if the \
+                         qcow2 helper is unavailable. Switch to raw disks or QEMU to use virtio.",
+                    ));
+                }
                 crate::actions::allow_virtio(context, &machine)?;
                 "A start moves its disk to virtio once Windows is ready for it."
             } else {

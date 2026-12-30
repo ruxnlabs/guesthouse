@@ -81,6 +81,17 @@ impl MachineConfig {
         }
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         {
+            #[cfg(target_os = "linux")]
+            if let Some(kernel) = &self.uefi_kernel {
+                if self.kernel.is_some() {
+                    return Err("choose either --kernel or --uefi-kernel".to_string());
+                }
+                if kernel.as_os_str().is_empty() || self.code_path.as_os_str().is_empty() {
+                    return Err(
+                        "--uefi-kernel <path> requires both a kernel and --code <OVMF_CODE.fd>".to_string()
+                    );
+                }
+            }
             if self.kernel.is_none() && self.code_path.as_os_str().is_empty() {
                 return Err("either --kernel <bzImage> or --code <OVMF_CODE.fd> is required".to_string());
             }
@@ -541,16 +552,24 @@ impl MachineConfig {
         {
             return Err("--kernel path must not be empty".to_string());
         }
+        let has_kernel = self.kernel.is_some();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let has_kernel = has_kernel || self.uefi_kernel.is_some();
+        let kernel_options = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "--kernel <path> or --uefi-kernel <path>"
+        } else {
+            "--kernel <path>"
+        };
         if let Some(ref p) = self.initrd {
             if p.as_os_str().is_empty() {
                 return Err("--initrd path must not be empty".to_string());
             }
-            if self.kernel.is_none() {
-                return Err("--initrd requires --kernel <path>".to_string());
+            if !has_kernel {
+                return Err(format!("--initrd requires {kernel_options}"));
             }
         }
-        if self.append.is_some() && self.kernel.is_none() {
-            return Err("--append requires --kernel <path>".to_string());
+        if self.append.is_some() && !has_kernel {
+            return Err(format!("--append requires {kernel_options}"));
         }
         for (flag, path) in [
             ("--serial-sock", &self.serial_sock),

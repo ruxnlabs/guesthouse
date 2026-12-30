@@ -14,8 +14,7 @@ use crate::actions::{Task, backend_changes, nvme_state_files, virtio_disk_state_
 use crate::context::Context;
 use crate::cut;
 use crate::disk_image::backing::check_before_use;
-use crate::disk_image::convert::{convert, needed_bytes};
-use crate::disk_image::disk_info;
+use crate::disk_image::convert::{convert_to, needed_bytes};
 use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::header::looks_like_qcow2;
 use crate::disk_image::hold::{HeldDisk, hold};
@@ -66,6 +65,9 @@ pub(crate) fn check_off(context: &Context, machine: &Machine) -> Result<()> {
     if crate::processes::another_has_its_disk(context, machine, None) {
         return Err(Failure::new(DISK_IN_USE));
     }
+    if machine.kind == Kind::Linux {
+        return Err(Failure::new(crate::native_limits::UBUNTU_FIRMWARE));
+    }
     if machine.installing {
         return Err(Failure::new(if is_made_for_native(context, machine) {
             "It goes to the native backend by itself once it is installed."
@@ -76,21 +78,52 @@ pub(crate) fn check_off(context: &Context, machine: &Machine) -> Result<()> {
     Ok(())
 }
 
-/// How many snapshots the machine's disks have: those of a raw one, and all that a qcow2 has inside, whoever
-/// made them. An unreadable disk is no disk without any.
-fn snapshots_of(context: &Context, machine: &Machine) -> Result<usize> {
-    let mut found = snapshot_disks(context, machine)?.len();
-    for disk in Setup::of(machine).disks() {
-        if DiskFormat::of(machine, disk) == DiskFormat::Qcow2 {
-            let info = disk_info(disk, DiskFormat::Qcow2)?;
-            found += info["snapshots"].as_array().map_or(0, Vec::len);
+pub(crate) fn check_no_snapshots(context: &Context, machine: &Machine) -> Result<()> {
+    let mut found = Vec::new();
+    let mut has_listed = false;
+    let mut has_unlisted = false;
+    for (index, disk) in Setup::of(machine).disks().enumerate() {
+        if DiskFormat::of(machine, disk) != DiskFormat::Qcow2 {
+            continue;
+        }
+        let (count, unlisted) = crate::snapshots::internal_counts(context, machine, disk, index == 0)?;
+        if count != 0 {
+            has_listed |= count > unlisted;
+            has_unlisted |= unlisted != 0;
+            let plural = if count == 1 { "" } else { "s" };
+            let mut line = format!("{disk} has {count} internal qcow2 snapshot{plural}");
+            if unlisted != 0 {
+                line.push_str(&format!(" ({unlisted} not listed by Guesthouse)"));
+            }
+            found.push(line);
         }
     }
-    Ok(found)
-}
-
-pub(crate) fn check_no_snapshots(context: &Context, machine: &Machine) -> Result<()> {
-    match snapshots_of(context, machine)? {
+    if !found.is_empty() {
+        let mut advice = String::new();
+        if has_listed {
+            advice.push_str(" Delete the listed snapshots in Guesthouse if you no longer need them.");
+        }
+        if has_unlisted {
+            advice.push_str(
+                " With the VM off, use qemu-img snapshot -l DISK to review unlisted snapshots and \
+                 qemu-img snapshot -d ID DISK to remove only those you no longer need.",
+            );
+        }
+        let direct = if machine.vmm_backend == VmmBackend::Native {
+            " To use the same disks on QEMU, switch to QEMU without --keep-old."
+        } else if cfg!(target_arch = "x86_64") {
+            " If native qcow2 is available, set GUESTHOUSE_VMM_QCOW2=1 for the switch and each start, \
+             and switch without --keep-old to use the same disks."
+        } else {
+            ""
+        };
+        return Err(Failure(format!(
+            "{}. A conversion leaves these snapshots behind.{advice} For a separate disk, copy only the current \
+             state with qemu-img convert while the VM is off.{direct}",
+            found.join(". ")
+        )));
+    }
+    match snapshot_disks(context, machine)?.len() {
         0 => Ok(()),
         count => Err(Failure(format!(
             "Its disk has {count} snapshot{}, which would be lost. Delete {} first, or switch a copy of the \
@@ -145,7 +178,7 @@ pub(crate) fn rewrites(machine: &Machine, next: &Machine) -> Result<Vec<Rewrite>
         let copy_raw = format == DiskFormat::Raw
             && next.vmm_backend == VmmBackend::Native
             && machine.vmm_backend != VmmBackend::Native;
-        if !copy_raw && format == DiskFormat::on(next.vmm_backend) {
+        if !copy_raw && format == DiskFormat::on(next.vmm_backend) && !crate::qcow2::uses_helper(machine) {
             continue;
         }
         let from = file_of(Path::new(disk))
@@ -203,7 +236,7 @@ pub(crate) fn wanted(machine: &Machine, to: VmmBackend) -> Result<Machine> {
 /// Whether the native backend can run the machine here with a network. Gives what it goes without there.
 pub(crate) fn check_to_native(context: &Context, machine: &Machine) -> Result<Option<String>> {
     check_native(context, machine)?;
-    if let Some(problem) = card_problem(machine) {
+    if let Some(problem) = card_problem(context, machine, false) {
         return Err(Failure(problem));
     }
     // Windows starts without the folder, and any other guest would not start.
@@ -228,6 +261,7 @@ pub fn switch_keeping(task: &mut Task, to: VmmBackend) -> Result<()> {
 /// [`switch`] for a task that has shut the machine down itself, and is what [`check_off`] would find busy.
 pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend, keep: bool) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
+    crate::qcow2::close_leftovers(context, &machine)?;
     let mut next = wanted(&machine, to)?;
     if to == VmmBackend::Native
         && let Some(without) = check_to_native(context, &machine)?
@@ -324,7 +358,7 @@ fn copy_disks(task: &mut Task, machine: &Machine, next: &mut Machine, rewrites: 
     }
     let _held = hold_for_rewrite(rewrites)?;
     if to == VmmBackend::Native && DiskFormat::of_main(machine) == DiskFormat::Raw {
-        direct::check_images(machine, to)?;
+        direct::check_images(context, machine, to)?;
     }
     let bytes = check_all_room(rewrites)?;
     let mut setup =
@@ -378,12 +412,16 @@ fn publish(task: &mut Task, saved: Result<()>) -> Result<()> {
 fn put_on(context: &Context, before: &Machine, setup: &Setup) -> Result<Machine> {
     let mut held = Held::of(context, &before.which())?;
     let saved = &held.machine;
+    if saved.throwaway != before.throwaway {
+        return Err(Failure::new("Throwaway changed during the switch, so the machine was not switched."));
+    }
     if Setup::of(saved) != Setup::of(before)
         || saved.vars != before.vars
         || saved.tpm != before.tpm
         || saved.virtio_disk != before.virtio_disk
         || saved.nvme != before.nvme
         || saved.virtio_net != before.virtio_net
+        || saved.netvsp != before.netvsp
         || saved.installing != before.installing
         || saved.system_drive != before.system_drive
         || saved.kind != before.kind
@@ -422,7 +460,7 @@ fn write_all(
         if rewrite.copy_raw {
             copy_raw(&fs::File::open(&rewrite.from)?, &part.file.path, "The switch", &|_| {})?;
         } else {
-            convert(&rewrite.from, rewrite.format, &part.file.path)?;
+            convert_to(&rewrite.from, rewrite.format, &part.file.path, DiskFormat::on(to))?;
         }
     }
     cut::point();
@@ -446,9 +484,13 @@ fn write_all(
 /// Writes the firmware settings again as raw, which QEMU reads too: a switch cut short right after this
 /// leaves a machine that starts there as before.
 fn settings_to_raw(context: &Context, machine: &Machine) -> Result<()> {
+    native_settings(context, machine, Path::new(&machine.vars))
+}
+
+pub(crate) fn native_settings(context: &Context, machine: &Machine, file: &Path) -> Result<()> {
     let firmware = &context.paths.firmware;
     let code = if machine.tpm { &firmware.code_secure } else { &firmware.code };
-    let vars = fs::canonicalize(&machine.vars)?;
+    let vars = fs::canonicalize(file).map_err(|why| Failure(format!("{}: {why}", file.display())))?;
     // QEMU's guest can't change the start of a qcow2, so one without it is raw already.
     if settings_format(code, &vars) != DiskFormat::Qcow2.word() || !looks_like_qcow2(&vars) {
         return Ok(());
@@ -470,18 +512,48 @@ pub fn put_back(task: &mut Task, to: &str) -> Result<()> {
     go_back(task, &old)
 }
 
+/// Checks whether returning to a kept native disk produces a startable native machine, using the
+/// kept disk's driver state together with today's card and host settings.
+pub(crate) fn check_go_back_to_native(context: &Context, target: &Machine) -> Result<Option<String>> {
+    check_native(context, target)?;
+    if let Some(problem) = card_problem(context, target, false) {
+        if target.kind == Kind::Windows && !target.virtio_net && !target.netvsp {
+            if card_problem(context, &Machine { netvsp: true, ..target.clone() }, false).is_none() {
+                return Err(Failure(format!(
+                    "Windows on the kept native disk has no driver for a network card enabled by default on \
+                     the native backend. Enable the Hyper-V network card (Windows includes the driver) first \
+                     with guesthouse-vm set {} netvsp on, then go back to it.",
+                    target.id
+                )));
+            }
+            return Err(Failure::new(
+                "Windows on the kept native disk has no driver for a network card of the native backend \
+                 here.",
+            ));
+        }
+        return Err(Failure(problem));
+    }
+    match share_problem(context, target) {
+        Some(problem) if target.kind != Kind::Windows => Err(Failure(problem)),
+        without => Ok(without),
+    }
+}
+
 /// [`put_back`] to `old`, for a machine that is off.
 pub(crate) fn go_back(task: &mut Task, old: &OldDisk) -> Result<()> {
     let (context, machine, to) = (task.context, task.machine.clone(), &old.kept.disk);
-    if old.kept.backend == VmmBackend::Native {
-        check_native(context, &machine)?;
-    }
+    let share_without = if old.kept.backend == VmmBackend::Native {
+        let target = old_disk::preview_go_back(context, &machine, &old.kept)?;
+        check_go_back_to_native(context, &target)?
+    } else {
+        None
+    };
     task.step(&format!("Going back to {to}"));
     let left = old.left_by_going_back(&machine);
     let said = old_disk::put_back(context, &mut task.machine)?;
     let without = (!left.is_empty())
         .then(|| format!("No longer attached, as the other backend can't read it: {}.", left.join(", ")));
-    task.error = without.into_iter().chain(said).collect::<Vec<_>>().join(" ");
+    task.error = without.into_iter().chain(share_without).chain(said).collect::<Vec<_>>().join(" ");
     Ok(write_log(context, &format!("{} is back on {to}", machine.id))?)
 }
 

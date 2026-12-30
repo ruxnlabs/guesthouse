@@ -58,17 +58,22 @@ pub(crate) fn needed_bytes(disk: &Path, format: DiskFormat) -> Result<u64> {
 /// Writes `disk` again as `to`, a new file or an empty one the caller made, in the other format, and on the
 /// drive before this returns. qemu-img writes to the file that is there.
 pub(crate) fn convert(disk: &Path, format: DiskFormat, to: &Path) -> Result<()> {
+    convert_to(disk, format, to, format.other())
+}
+
+/// A separate disk for an explicit rollback point can have the same format as the original.
+/// Even then, let qemu-img flatten a qcow2's backing chain into the new file.
+pub(crate) fn convert_to(disk: &Path, format: DiskFormat, to: &Path, wanted: DiskFormat) -> Result<()> {
     drop(open_empty(to)?);
-    let made = write(disk, format, to);
+    let made = write(disk, format, to, wanted);
     if made.is_err() {
         let _ = fs::remove_file(to);
     }
     made
 }
 
-fn write(disk: &Path, format: DiskFormat, to: &Path) -> Result<()> {
+fn write(disk: &Path, format: DiskFormat, to: &Path, wanted: DiskFormat) -> Result<()> {
     let [kind, name] = source(disk, format);
-    let wanted = format.other();
     // What it has to write says how long it can take, and there is room for that much.
     let seconds = LEAST_SECONDS + needed_bytes(disk, format)? / SLOWEST_BYTES_A_SECOND;
     let mut writing = limited_qemu_img(seconds);

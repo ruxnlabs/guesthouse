@@ -20,7 +20,7 @@ pub const NATIVE_SWTPM_LOG: &str = "tpm/swtpm.log";
 /// the Linux GPU device's calls, and the small notes the app and the daemon leave for the machine's
 /// row (written in daemon/src/display_note.rs, daemon/src/gpu_note.rs, actions/ubuntu.rs and
 /// actions/desktop.rs). The jail's note is the app's own, in its notes folder: see `jailing.rs`.
-pub const HOST_LOGS: [&str; 18] = [
+pub const HOST_LOGS: [&str; 24] = [
     daemon::OUTPUT_FILE,
     vm_args::OUTPUT_FILE,
     "qemu.log",
@@ -33,6 +33,13 @@ pub const HOST_LOGS: [&str; 18] = [
     "bus-fs.log",
     "bus-usb.log",
     crate::native_vmm::BUS_SWTPM_LOG,
+    // The same logs of a run that an earlier version started.
+    "kosm-net.log",
+    "kosm-bridge.log",
+    "kosm-audio.log",
+    "kosm-fs.log",
+    "kosm-usb.log",
+    "kosm-swtpm.log",
     crate::native_vmm::VIRGL_WORKER_LOG,
     crate::native_vmm::NVFWD_WORKER_LOG,
     "display-ring",

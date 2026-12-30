@@ -175,3 +175,103 @@ fn a_pause_that_failed_is_a_failure_even_if_the_machine_stays_held() {
         }
     }
 }
+
+/// This process as the machine's own VMM, with the words that open its extra disks too.
+fn native_vm(context: &Context, machine: &Machine) -> crate::vmm_control::stand_in::MockVmmServer {
+    context.make_run_folder(None).unwrap();
+    let socket = context.run_folder(None).join(crate::vmm_control::VMM_CONTROL_SOCKET);
+    let vmm = crate::vmm_control::stand_in::MockVmmServer::start(socket.clone());
+    let socket = socket.display().to_string();
+    let mut words =
+        vec!["guesthouse-vmm", "--vmm-sock", &socket, "--on-disk-full", "pause", "--disk", &machine.disk];
+    words.extend(machine.extra_disks.iter().flat_map(|disk| ["--disk", disk.path.as_str()]));
+    fake_process(context, std::process::id(), &words, &[], "");
+    vmm
+}
+
+#[test]
+fn a_machine_that_is_off_is_not_the_one_that_has_its_disk_as_an_extra_one() {
+    use crate::machine::ExtraDisk;
+    use std::sync::atomic::Ordering;
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let a = make(&context, "a", "A", Kind::Plain);
+    let b = make(&context, "b", "B", Kind::Plain);
+    let b = Machine { extra_disks: vec![ExtraDisk::attached(a.disk.clone())], ..b };
+    b.save(&context).unwrap();
+    let vmm = native_vm(&context, &b);
+    vmm.disk_full.store(true, Ordering::SeqCst);
+    assert!(said(&context, "status a").0.contains("State: Off\n"));
+    assert!(said(&context, "status b").0.contains("State: Paused\n"));
+    assert_eq!(failed(said(&context, "continue a")), "A is off, not paused.");
+    for command in ["stop a", "off a"] {
+        assert_eq!(said(&context, command), ("A is already off.\n".to_owned(), Ok(())), "{command}");
+    }
+    assert!(vmm.recorded().iter().all(|asked| asked["op"] == "status"), "{:?}", vmm.recorded());
+    // Its disk is in use all the same, and stays.
+    let agreed = crate::library::Removal::of(&context, &a);
+    assert!(crate::library::delete(&context, &agreed).is_err());
+    context.slot = crate::slots::number(1);
+    let found = crate::start_checks::start_problems(&context, &a).unwrap();
+    assert!(found.contains(&"This machine is running.".to_owned()), "the words for a disk in use: {found:?}");
+}
+
+#[test]
+fn continue_does_not_overtake_a_pause() {
+    use std::sync::atomic::Ordering;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let lab = make(&context, "lab", "Lab", Kind::Plain);
+    let vmm = native_vm(&context, &lab);
+    vmm.disk_full.store(true, Ordering::SeqCst);
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let task = crate::actions::Task::new(&context, &host, crate::actions::PAUSE_TASK, lab.clone());
+    task.step("Pausing the machine");
+    failed(said(&context, "continue lab"));
+    assert!(vmm.disk_full.load(Ordering::SeqCst) && vmm.recorded().iter().all(|asked| asked["op"] != "cont"));
+}
+
+/// The test's files have no lock, as on a file system without them.
+#[test]
+fn a_disk_that_a_vm_of_another_library_has_as_an_extra_one_stays() {
+    use crate::machine::ExtraDisk;
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let a = make(&context, "a", "A", Kind::Plain);
+    let unknown = Machine {
+        extra_disks: vec![ExtraDisk::attached(a.disk.clone())],
+        ..Machine::new("b", "B", "/elsewhere/b.raw", "")
+    };
+    let _vmm = native_vm(&context, &unknown);
+    let in_use = crate::duplicate::DISK_IN_USE;
+    assert_eq!(crate::duplicate::removal_problem(&context, &a).unwrap().0, in_use);
+    assert_eq!(crate::backend_switch::check_off(&context, &a).unwrap_err().0, in_use);
+    context.slot = crate::slots::number(1);
+    let found = crate::start_checks::start_problems(&context, &a).unwrap();
+    assert!(found.contains(&"This machine is running.".to_owned()), "{found:?}");
+}
+
+#[test]
+fn continue_lets_a_machine_out_of_room_go_on_while_it_installs_starts_or_stops() {
+    use std::sync::atomic::Ordering;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let lab = make(&context, "lab", "Lab", Kind::Plain);
+    let vmm = native_vm(&context, &lab);
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    for action in ["install", "start", "stop"] {
+        let task = crate::actions::Task::new(&context, &host, action, lab.clone());
+        task.step("At work");
+        assert!(failed(said(&context, "continue lab")).ends_with("not paused."), "{action}");
+        vmm.disk_full.store(true, Ordering::SeqCst);
+        let (out, result) = said(&context, "continue lab");
+        assert_eq!((out.as_str(), result), ("Lab goes on, and so does what was under way.\n", Ok(())));
+        assert!(!vmm.disk_full.load(Ordering::SeqCst));
+        assert_eq!(crate::tasks::read_task(&context, None).action, action, "no other task was started");
+        task.finish();
+    }
+}

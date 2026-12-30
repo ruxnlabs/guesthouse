@@ -2,6 +2,7 @@
 //! The VMM inside bubblewrap.
 
 use super::*;
+use crate::trusted_program;
 
 /// What this host allows for unprivileged namespace isolation around `guesthouse-vmm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +13,8 @@ pub(crate) struct NamespaceHost {
     pub direct_namespaces: bool,
     /// Whether `bwrap` can enter unprivileged namespaces on this host (`sandbox_runs()`).
     pub bwrap_namespaces: bool,
-    /// Path to `bwrap`, if installed.
+    /// Path to `bwrap`, if installed where only root can put another in its place: it is what puts the VMM in
+    /// its jail.
     pub bwrap: Option<PathBuf>,
     /// What the kernel's Landlock can do.
     pub landlock_abi: u32,
@@ -26,21 +28,11 @@ impl NamespaceHost {
         Self {
             direct_namespaces,
             bwrap_namespaces,
-            bwrap: find_bwrap(),
+            bwrap: trusted_program::find("bwrap"),
             landlock_abi: support.landlock_abi,
             seccomp: support.seccomp,
         }
     }
-}
-
-pub(super) fn find_bwrap() -> Option<PathBuf> {
-    for candidate in ["/usr/bin/bwrap", "/bin/bwrap"] {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
-    }
-    None
 }
 
 impl NativeVmmLaunchPlan {
@@ -129,7 +121,7 @@ impl NativeVmmLaunchPlan {
             let flag = self.args[i].as_str();
             let val = self.args[i + 1].as_str();
             match flag {
-                "--code" | "--kernel" | "--initrd" | "--cdrom" | "--answer-disc" => {
+                "--code" | "--kernel" | "--uefi-kernel" | "--initrd" | "--cdrom" | "--answer-disc" => {
                     push_bind("--ro-bind-try", Path::new(val));
                     i += 2;
                 }

@@ -2,6 +2,7 @@
 //! The ports of the host that reach the guest.
 
 use super::*;
+use crate::plugins::PlannedPort;
 
 fn allocate_tcp_port(taken: &mut HashSet<(Protocol, u16)>, held: &mut Vec<TcpListener>) -> Result<u16> {
     for _ in 0..PORT_ALLOC_ATTEMPTS {
@@ -37,6 +38,12 @@ fn allocate_udp_port(taken: &mut HashSet<(Protocol, u16)>, held: &mut Vec<UdpSoc
         held.push(socket);
     }
     Err(Failure::new("Could not allocate an unused loopback UDP port for native VMM forwarding."))
+}
+
+/// The ports in the guest that a forward has to reach for its plugins.
+pub(super) fn plugin_tcp_ports(planned: &[PlannedPort]) -> BTreeSet<u16> {
+    let tcp = planned.iter().filter(|planned| planned.port.kind == PortKind::Tcp);
+    tcp.filter_map(|planned| planned.port.guest).collect()
 }
 
 /// Allocates the full host-to-guest forward table, the same in every network mode: user-configured
@@ -101,13 +108,7 @@ pub(super) fn allocate_native_forwards(plan: &VmPlan, is_windows: bool) -> Resul
     if plan.remote_view_forward {
         add_private(Protocol::Udp, REMOTEMAN_PORT)?;
     }
-    let plugin_tcp_ports: BTreeSet<u16> = plan
-        .plugin_ports
-        .iter()
-        .filter(|planned| planned.port.kind == PortKind::Tcp)
-        .filter_map(|planned| planned.port.guest)
-        .collect();
-    for guest_port in plugin_tcp_ports {
+    for guest_port in plugin_tcp_ports(&plan.plugin_ports) {
         add_private(Protocol::Tcp, guest_port)?;
     }
 

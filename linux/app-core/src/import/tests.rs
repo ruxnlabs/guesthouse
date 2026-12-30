@@ -106,6 +106,28 @@ fn a_native_machines_import_says_it_runs_on_qemu_here() {
 }
 
 #[test]
+fn an_imported_native_ubuntu_keeps_its_uefi_and_is_never_told_to_switch_to_bios() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let carried = Machine {
+        kind: Kind::Linux,
+        vmm_backend: VmmBackend::Native,
+        disk_format: Some(DiskFormat::Raw),
+        disk: RAW_DISK_FILE.into(),
+        vars: FIRMWARE_FILE.into(),
+        sound: true,
+        ..plain_settings()
+    };
+    let mut notes = Vec::new();
+    let made = machine_from(&context, &carried, "Moved", &mut notes).unwrap();
+    assert_eq!(made.vmm_backend, VmmBackend::Native);
+    assert!(!made.sound, "guided Ubuntu has no sound setting");
+    assert_eq!(Path::new(&made.vars), made.folder(&context).join(FIRMWARE_FILE));
+    assert!(notes.iter().any(|note| note.contains("needs the native backend")), "{notes:?}");
+    assert!(!notes.iter().any(|note| note.contains("QEMU")), "{notes:?}");
+}
+
+#[test]
 fn a_machine_exported_on_one_pc_is_whole_on_another() {
     let (here, there) = (Scratch::new(), Scratch::new());
     let (from, to) = (roomy_pc(&here), roomy_pc(&there));

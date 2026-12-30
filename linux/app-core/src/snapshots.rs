@@ -71,15 +71,49 @@ pub(crate) fn read_snapshots(context: &Context, machine: &Machine) -> Result<Vec
     }
     let mut snapshots = Vec::new();
     for (tag, taken) in tags_of(context, machine)? {
-        let Some(saved) = read_note_of(context, machine, &tag)? else { continue };
-        let Some(Note { name, automatic }) = read_note(&saved) else { continue };
-        // Ubuntu boots with no firmware file of its own.
-        if machine.vars.is_empty() || snapshot_file(context, machine, &tag, ".fd").try_exists()? {
+        if let Some(Note { name, automatic }) = listed_note(context, machine, &tag)? {
             snapshots.push(Snapshot { tag, name, taken, automatic });
         }
     }
     snapshots.sort_by_key(|snapshot| snapshot.taken);
     Ok(snapshots)
+}
+
+fn listed_note(context: &Context, machine: &Machine, tag: &str) -> Result<Option<Note>> {
+    // An internal snapshot name need not be ours. It must still be a single file name.
+    if tag.contains('/') {
+        return Ok(None);
+    }
+    let Some(saved) = read_note_of(context, machine, tag)? else { return Ok(None) };
+    let Some(note) = read_note(&saved) else { return Ok(None) };
+    // Ubuntu boots with no firmware file of its own.
+    if !machine.vars.is_empty() && !snapshot_file(context, machine, tag, ".fd").try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(note))
+}
+
+/// A conversion leaves behind even unnamed snapshots. Only the main disk can have
+/// matching notes, even if an extra disk is an exact copy of it.
+pub(crate) fn internal_counts(
+    context: &Context,
+    machine: &Machine,
+    disk: &str,
+    main: bool,
+) -> Result<(usize, usize)> {
+    let info = disk_info(disk, DiskFormat::Qcow2)?;
+    let Some(entries) = info["snapshots"].as_array() else { return Ok((0, 0)) };
+    let mut unlisted = entries.len();
+    if main {
+        for entry in entries {
+            if let Some(tag) = entry["name"].as_str()
+                && listed_note(context, machine, tag)?.is_some()
+            {
+                unlisted -= 1;
+            }
+        }
+    }
+    Ok((entries.len(), unlisted))
 }
 
 /// The tags of the snapshots there are of the machine's disk, each with when it was taken.
@@ -156,7 +190,12 @@ fn snapshot_problem(context: &Context, machine: &Machine) -> Option<Failure> {
     if running {
         return Some(Failure::new("Shut the VM down first."));
     }
-    machine.installing.then(|| Failure::new("Windows has not finished installing here."))
+    machine.installing.then(|| {
+        Failure::new(match machine.kind {
+            crate::machine::Kind::Windows => "Windows has not finished installing here.",
+            _ => "The install has not finished here.",
+        })
+    })
 }
 
 fn change_snapshots(context: &Context, machine: &Machine, arguments: &[&str]) -> Result<()> {
@@ -303,22 +342,61 @@ fn check_controller(context: &Context, machine: &Machine, tag: &str) -> Result<(
     Ok(())
 }
 
-/// Refuses a snapshot whose Windows has no driver for the network card it would have after going back, on the
-/// backend the machine is on. Its next start would be refused, with the disk of today gone by then. One that
-/// has none today either can't lose it.
+/// Refuses a snapshot whose Windows has no usable network card after going back, on the backend the
+/// machine is on. Its next start would be refused, with the disk of today gone by then. One that
+/// cannot start with a network today either can't lose it.
 fn check_card(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
-    if !runs_native(machine) || card_problem(machine).is_some() {
+    if !runs_native(machine) || card_problem(context, machine, false).is_some() {
         return Ok(());
     }
     let note = fs::read_to_string(snapshot_file(context, machine, tag, ".json"))?;
     let after = Machine { virtio_net: snapshot_state::card_after(machine, &note), ..machine.clone() };
-    if card_problem(&after).is_none() {
+    let Some(problem) = card_problem(context, &after, false) else {
         return Ok(());
+    };
+    // Back to one that starts from the native virtio disk only goes from the native backend.
+    let on_virtio =
+        serde_json::from_str::<serde_json::Value>(&note).is_ok_and(|note| note["virtio_disk"] == true);
+    let can_switch_qemu = !on_virtio
+        && !machine.virtio_disk
+        && !machine.installing
+        && !crate::backend_switch::first_start_is_due(context, machine)
+        && crate::old_disk::old_disk(context, machine).is_none();
+    if after.netvsp {
+        let qemu_hint = if can_switch_qemu {
+            format!(" Or switch the machine to QEMU first: guesthouse-vm backend {} qemu.", machine.id)
+        } else {
+            String::new()
+        };
+        return Err(Failure(format!(
+            "Windows in this snapshot would need the Hyper-V network card on the native backend. \
+             {problem}{qemu_hint}"
+        )));
     }
+    let netvsp = if card_problem(context, &Machine { netvsp: true, ..after }, false).is_none() {
+        format!(
+            " Or enable the Hyper-V network card (Windows includes the driver): guesthouse-vm set {} netvsp on.",
+            machine.id
+        )
+    } else {
+        String::new()
+    };
+    let qemu = if can_switch_qemu {
+        format!(
+            " Switch the machine to QEMU first: guesthouse-vm backend {} qemu. Then go back to the snapshot.",
+            machine.id
+        )
+    } else if machine.virtio_disk && !on_virtio {
+        format!(
+            " Move Windows off the native virtio disk first (guesthouse-vm set {} virtio-disk off, start \
+             and shut it down once), then switch to QEMU before going back to the snapshot.",
+            machine.id
+        )
+    } else {
+        String::new()
+    };
     Err(Failure(format!(
-        "Windows in this snapshot has no driver yet for a network card of the native backend. Switch the \
-         machine to QEMU first: guesthouse-vm backend {} qemu. Then go back to the snapshot.",
-        machine.id
+        "Windows in this snapshot has no driver yet for a network card of the native backend.{qemu}{netvsp}"
     )))
 }
 
@@ -347,9 +425,16 @@ pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
         return going_back::go_back(task, &snapshot);
     }
     prepare_snapshot_firmware(context, &machine, tag)?;
+    // A QEMU snapshot may have kept qcow2 VARS. Convert the staged settings before
+    // touching the disk, so a failed conversion leaves the current disk, VARS and TPM together.
     let restore = || -> Result<()> {
         if let Some(problem) = snapshot_problem(context, &machine) {
             return Err(problem);
+        }
+        if crate::qcow2::uses_helper(&machine) && !machine.vars.is_empty() {
+            let staged = with_suffix(Path::new(&machine.vars), ".new");
+            crate::backend_switch::native_settings(context, &machine, &staged)?;
+            crate::native_vmm::resolve_native_firmware_path(&staged, "UEFI NVRAM vars", false)?;
         }
         change_snapshots(context, &machine, &["-a", tag])
     };
@@ -710,6 +795,31 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_switch_names_every_disk_with_internal_snapshots_including_unlisted_ones() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut machine = make(&context, &scratch);
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
+        take_snapshot(&mut task, "listed").unwrap();
+        let listed = crate::backend_switch::check_no_snapshots(&context, &machine).unwrap_err().0;
+        assert!(listed.contains("Delete") && listed.contains("in Guesthouse"), "{listed}");
+        assert!(!listed.contains("snapshot -d"), "{listed}");
+        let extra = scratch.path("data.qcow2").display().to_string();
+        fs::copy(&machine.disk, &extra).unwrap();
+        machine.extra_disks.push(crate::machine::ExtraDisk::attached(extra.clone()));
+        qemu_img(&["snapshot", "-c", "by-hand"], &[machine.disk.as_ref()]).unwrap();
+        let why = crate::backend_switch::check_no_snapshots(&context, &machine).unwrap_err().0;
+        assert!(why.contains(&machine.disk) && why.contains(&extra), "{why}");
+        assert!(why.contains("2 internal qcow2 snapshots (1 not listed by Guesthouse)"), "{why}");
+        assert!(why.contains("1 internal qcow2 snapshot (1 not listed by Guesthouse)"), "{why}");
+        assert!(why.contains("current state") && why.contains("qemu-img snapshot -d"), "{why}");
+        assert!(why.find("Delete").unwrap() < why.find("qemu-img").unwrap(), "{why}");
+        assert!(!why.contains("switch a copy"), "{why}");
+        assert_eq!(list_snapshots(&context, &machine).len(), 1);
+    }
+
+    #[test]
     fn a_running_or_installing_machine_keeps_its_snapshots_as_they_are() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -727,7 +837,7 @@ mod tests {
         assert!(take_snapshot(&mut task, "on").unwrap_err().0.contains("Shut the VM down"));
         fs::remove_dir_all(context.processes.join("61")).unwrap();
         task.machine.installing = true;
-        assert!(take_snapshot(&mut task, "early").unwrap_err().0.contains("finished installing"));
+        assert_eq!(take_snapshot(&mut task, "early").unwrap_err().0, "The install has not finished here.");
         task.machine.installing = false;
         delete(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
         assert!(!machine.folder(&context).exists(), "a machine's snapshots go with it");

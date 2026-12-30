@@ -40,11 +40,24 @@ fn it_is_offered_only_where_the_machine_has_another_backend() {
     assert_eq!(offer(&context, &machine), Some(Offer { standing: Standing::Ready, kept: None }));
     let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine.clone() };
     assert_eq!(offer(&context, &mac), None);
-    let ubuntu = Machine { kind: Kind::Linux, ..machine };
-    assert_eq!(refusal(&context, &ubuntu), crate::native_limits::NO_UBUNTU);
+}
+
+#[test]
+fn guided_ubuntu_stays_on_the_backend_whose_firmware_it_installed_for() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_native_backend(&scratch, &context);
+    let machine = made(&scratch, &context, Kind::Linux);
     let host = RecordingHost::default();
-    let mut task = Task::new(&context, &host, SWITCH_TASK, ubuntu);
-    assert_eq!(switch(&mut task, VmmBackend::Native).unwrap_err().0, crate::native_limits::NO_UBUNTU);
+    use crate::native_limits::UBUNTU_FIRMWARE;
+    for (from, to) in [(VmmBackend::Qemu, VmmBackend::Native), (VmmBackend::Native, VmmBackend::Qemu)] {
+        let ubuntu = Machine { vmm_backend: from, ..machine.clone() };
+        ubuntu.save(&context).unwrap();
+        assert_eq!(refusal(&context, &ubuntu), UBUNTU_FIRMWARE);
+        let mut task = Task::new(&context, &host, SWITCH_TASK, ubuntu);
+        assert_eq!(switch(&mut task, to).unwrap_err().0, UBUNTU_FIRMWARE);
+        assert_eq!(load(&context, &machine.id).unwrap().vmm_backend, from);
+    }
 }
 
 #[test]
@@ -58,8 +71,10 @@ fn what_is_in_the_way_is_said_before_the_switch_is_asked_for() {
     let no_card = Machine { virtio_net: false, ..machine.clone() };
     assert!(refusal(&context, &no_card).contains("no driver for a network card"));
     qemu_img(&["snapshot", "-c", "mine"], &[machine.disk.as_ref()]).unwrap();
-    assert!(refusal(&context, &machine).starts_with("Its disk has 1 snapshot, which would be lost."));
-    assert!(plan(&context, &machine, true).unwrap_err().0.starts_with("Its disk has 1 snapshot"));
+    let why = refusal(&context, &machine);
+    assert!(why.contains("1 internal qcow2 snapshot (1 not listed by Guesthouse)"), "{why}");
+    assert!(why.contains("qemu-img snapshot -d") && !why.contains("Delete"), "{why}");
+    assert_eq!(plan(&context, &machine, true).unwrap_err().0, why);
 }
 
 #[test]
@@ -92,6 +107,12 @@ fn what_is_kept_after_a_switch_can_be_gone_back_to_or_forgotten() {
     let machine = made(&scratch, &context, Kind::Windows);
     let words = plan(&context, &machine, true).unwrap();
     assert!(words.starts_with("Its disk is written again") && words.contains("new network card"), "{words}");
+    assert!(!words.contains("BitLocker"), "without a TPM nothing asks: {words}");
+    let with_tpm = Machine { tpm: true, ..machine.clone() };
+    with_tpm.save_whole(&context).unwrap();
+    let words = plan(&context, &with_tpm, true).unwrap();
+    assert!(words.contains(BITLOCKER), "{words}");
+    machine.save_whole(&context).unwrap();
     let host = RecordingHost::default();
     let task = |action: &str| Task::new(&context, &host, action, load(&context, "vm").unwrap());
     crate::backend_switch::switch_keeping(&mut task(SWITCH_TASK), other(&machine)).unwrap();
@@ -110,4 +131,24 @@ fn what_is_kept_after_a_switch_can_be_gone_back_to_or_forgotten() {
     forget_old(&mut task(FORGET_TASK), &kept.asked).unwrap();
     assert_eq!(offer(&context, &back).unwrap().kept, None);
     assert!(std::path::Path::new(&native.disk).exists(), "nothing is deleted");
+}
+
+/// Going back can be the only way to a machine that starts, so the environment never stands in its way.
+#[test]
+fn a_switch_and_the_way_back_go_through_whatever_the_environment_says() {
+    crate::testing::whatever_the_backend_override(|forced| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        with_native_backend(&scratch, &context);
+        let machine = made(&scratch, &context, Kind::Windows);
+        let host = RecordingHost::default();
+        let task = |action: &str| Task::new(&context, &host, action, load(&context, "vm").unwrap());
+        let warned = |words: &str| words.contains("Unset it first");
+        let words = plan(&context, &machine, true).unwrap();
+        assert_eq!(warned(&words), forced.is_some_and(|forced| forced != VmmBackend::Native), "{words}");
+        crate::backend_switch::switch_keeping(&mut task(SWITCH_TASK), VmmBackend::Native).unwrap();
+        assert_eq!(load(&context, "vm").unwrap().vmm_backend, VmmBackend::Native);
+        put_back(&mut task(PUT_BACK_TASK), &machine.disk).unwrap();
+        assert_eq!(load(&context, "vm").unwrap().vmm_backend, VmmBackend::Qemu);
+    });
 }

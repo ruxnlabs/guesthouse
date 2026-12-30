@@ -167,6 +167,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     settings_problems.extend(crate::cpu_placement::problem(context, machine));
     settings_problems.extend(crate::native_limits::disk_problem(machine));
     settings_problems.extend(crate::native_limits::vcpu_problem(machine));
+    settings_problems.extend(crate::native_limits::ram_problem(machine));
     settings_problems.extend(system_drive_problems(context, machine));
     settings_problems.extend(crate::plugins::serial_port_problem(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
@@ -528,6 +529,34 @@ mod tests {
         let found = start_problems(&context, &native).unwrap();
         assert!(says(&found, "at most 64 vCPUs"), "{found:?}");
         assert_eq!(crate::limits::cores_range(&context, &Machine { cores: 8, ..native.clone() }).1, 64);
+    }
+
+    #[test]
+    fn native_machines_over_255_gib_ram_are_refused_before_launch_and_capped_in_limits() {
+        let scratch = Scratch::new();
+        let (mut context, machine) = startable(&scratch);
+        context.ram_limit = None;
+        context.meminfo =
+            scratch.write("meminfo-512g", "MemTotal:       536870912 kB\nMemAvailable:   500000000 kB\n");
+        let disk = scratch.write("disk.raw", vec![0; 512]).display().to_string();
+        let native = Machine {
+            disk,
+            vmm_backend: crate::vmm_backend::VmmBackend::Native,
+            ram_gib: 256,
+            ..machine.clone()
+        };
+        let found = start_problems(&context, &native).unwrap();
+        assert!(says(&found, "at most 255 GiB") && says(&found, "QEMU"), "{found:?}");
+        assert_eq!(native.ram_gib, 256, "saved setting must not be silently truncated");
+        let offered = crate::limits::ram_field(&context, &Machine { ram_gib: 16, ..native.clone() });
+        assert_eq!(offered.upper, 255);
+        assert!(offered.subtitle.contains("native backend runs at most 255 GiB"), "{}", offered.subtitle);
+        let at_limit = Machine { ram_gib: 255, ..native };
+        assert_eq!(start_problems(&context, &at_limit).unwrap(), Vec::<String>::new());
+        // QEMU on the same 512 GiB host is not held to the native 255 GiB cap.
+        let qemu_big = Machine { ram_gib: 256, ..machine };
+        assert_eq!(start_problems(&context, &qemu_big).unwrap(), Vec::<String>::new());
+        assert!(crate::limits::ram_field(&context, &qemu_big).upper > 255);
     }
 
     #[test]

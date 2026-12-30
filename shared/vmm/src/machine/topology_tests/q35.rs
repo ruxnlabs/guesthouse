@@ -2,6 +2,8 @@
 //! The x86 machine: its firmware, memory and devices.
 
 use super::*;
+use crate::devices::fw_cfg::FwCfg;
+use crate::machine::linux_x86_64::{AssembledQ35Platform, Q35HypervPlatformDeps};
 
 #[test]
 fn q35_linux_x86_64_topology_wires_ovmf_flash_ramfb_e820_acpi_smbios_and_slot_plan() {
@@ -15,7 +17,7 @@ fn q35_linux_x86_64_topology_wires_ovmf_flash_ramfb_e820_acpi_smbios_and_slot_pl
     use crate::arch::x86_64::{NoopSmiInjector, NoopSmmMemoryController};
     use crate::devices::ramfb::{DRM_FORMAT_XRGB8888, RAMFB_FW_CFG_FILE, RamFbConfig, RamFbFrameSink};
     use crate::gic::FakeIrqSink;
-    use crate::machine::linux_x86_64::{Q35HypervPlatformDeps, assemble_q35_platform, load_ovmf_flash};
+    use crate::machine::linux_x86_64::{assemble_q35_platform, load_ovmf_flash};
     use crate::mem::{FakeStage2Mapper, GuestMemory};
     use crate::pci::ecam::PciEcamDevice;
     use crate::traits::{FakeIoeventRegistry, IrqChip, MmioDevice};
@@ -55,6 +57,7 @@ fn q35_linux_x86_64_topology_wires_ovmf_flash_ramfb_e820_acpi_smbios_and_slot_pl
         disk_cow: DiskCowMode::Auto,
         smbios: true,
         smbios_oem: vec!["ds=nocloud".to_string()],
+        fw_cfg_strings: vec![("opt/nvfwd/gpu-off-reason".into(), "off".into())],
         no_net: true,
         ..MachineConfig::default()
     };
@@ -127,6 +130,7 @@ fn q35_linux_x86_64_topology_wires_ovmf_flash_ramfb_e820_acpi_smbios_and_slot_pl
     for required in [
         "etc/e820",
         "etc/ramfb",
+        "opt/nvfwd/gpu-off-reason",
         "etc/acpi/tables",
         "etc/acpi/rsdp",
         "etc/table-loader",
@@ -135,6 +139,11 @@ fn q35_linux_x86_64_topology_wires_ovmf_flash_ramfb_e820_acpi_smbios_and_slot_pl
     ] {
         assert!(names.iter().any(|n| n == required), "missing fw_cfg file '{required}' in {names:?}");
     }
+
+    // The guest needs the ACPI id and port range as well as the file, or sysfs stays empty.
+    let bytes = read_file(&platform.fw_cfg, "etc/acpi/tables");
+    assert!(bytes.windows(8).any(|s| s == b"QEMU0002"));
+    assert!(bytes.windows(8).any(|s| s == [0x47, 1, 0x10, 5, 0x10, 5, 1, 12]));
 
     // Configure ramfb via fw_cfg DMA write and verify capture_once publishes to the sink.
     let fb_gpa = 0x4_0000u64;
@@ -158,31 +167,107 @@ fn q35_linux_x86_64_topology_wires_ovmf_flash_ramfb_e820_acpi_smbios_and_slot_pl
     assert_eq!(sink.0.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
+fn test_platform(cfg: &MachineConfig, deps: Q35HypervPlatformDeps) -> AssembledQ35Platform {
     use std::sync::Arc;
 
     use crate::arch::x86_64::{NoopSmiInjector, NoopSmmMemoryController};
-    use crate::devices::fw_cfg::{FW_CFG_FILE_DIR, FwCfg};
     use crate::gic::FakeIrqSink;
-    use crate::machine::linux_x86_64::{Q35HypervPlatformDeps, assemble_q35_platform};
+    use crate::machine::linux_x86_64::assemble_q35_platform;
     use crate::mem::{FakeStage2Mapper, GuestMemory};
-    use crate::pci::PCI_COMMAND_MEMORY;
     use crate::traits::FakeIoeventRegistry;
 
-    fn read_file(fw: &FwCfg, name: &str) -> Vec<u8> {
-        fw.select_selector(FW_CFG_FILE_DIR);
-        let count = u32::from_be(fw.read_data_bytes(4) as u32);
-        for _ in 0..count {
-            let entry: [u8; 64] = std::array::from_fn(|_| fw.read_data_bytes(1) as u8);
-            if entry[8..].split(|&b| b == 0).next() == Some(name.as_bytes()) {
-                let len = u32::from_be_bytes(entry[..4].try_into().unwrap());
-                fw.select_selector(u16::from_be_bytes([entry[4], entry[5]]));
-                return (0..len).map(|_| fw.read_data_bytes(1) as u8).collect();
-            }
+    assemble_q35_platform(
+        cfg,
+        Arc::new(GuestMemory::new_shm(0, 16 << 20).unwrap()),
+        Arc::new(FakeIrqSink::new()),
+        Arc::new(FakeStage2Mapper::new()),
+        Arc::new(FakeIoeventRegistry::new()),
+        Arc::new(|| 0),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        None,
+        None,
+        false,
+        false,
+        Arc::new(NoopSmmMemoryController),
+        Arc::new(NoopSmiInjector),
+        deps,
+    )
+    .unwrap()
+}
+
+fn read_file(fw: &FwCfg, name: &str) -> Vec<u8> {
+    use crate::devices::fw_cfg::FW_CFG_FILE_DIR;
+
+    fw.select_selector(FW_CFG_FILE_DIR);
+    let count = u32::from_be(fw.read_data_bytes(4) as u32);
+    for _ in 0..count {
+        let entry: [u8; 64] = std::array::from_fn(|_| fw.read_data_bytes(1) as u8);
+        if entry[8..].split(|&b| b == 0).next() == Some(name.as_bytes()) {
+            let len = u32::from_be_bytes(entry[..4].try_into().unwrap());
+            fw.select_selector(u16::from_be_bytes([entry[4], entry[5]]));
+            return (0..len).map(|_| fw.read_data_bytes(1) as u8).collect();
         }
-        panic!("missing fw_cfg file {name}");
     }
+    panic!("missing fw_cfg file {name}");
+}
+
+#[test]
+fn q35_passes_the_install_kernel_initrd_and_command_line_to_ovmf() {
+    use crate::devices::fw_cfg::{
+        FW_CFG_CMDLINE_DATA, FW_CFG_CMDLINE_SIZE, FW_CFG_INITRD_DATA, FW_CFG_INITRD_SIZE, FW_CFG_KERNEL_DATA,
+        FW_CFG_KERNEL_SIZE,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("vmlinuz");
+    let initrd = dir.path().join("initrd");
+    std::fs::write(&kernel, b"installer").unwrap();
+    std::fs::write(&initrd, b"ramdisk").unwrap();
+    let CliParseOutcome::Run(cfg) = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--uefi-kernel",
+        kernel.to_str().unwrap(),
+        "--initrd",
+        initrd.to_str().unwrap(),
+        "--append",
+        "autoinstall",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    let platform = test_platform(&cfg, Q35HypervPlatformDeps::for_test(None));
+    let fw = &platform.fw_cfg;
+    for (size, data, expected) in [
+        (FW_CFG_KERNEL_SIZE, FW_CFG_KERNEL_DATA, b"installer".as_slice()),
+        (FW_CFG_INITRD_SIZE, FW_CFG_INITRD_DATA, b"ramdisk"),
+        (FW_CFG_CMDLINE_SIZE, FW_CFG_CMDLINE_DATA, b"autoinstall\0"),
+    ] {
+        fw.select_selector(size);
+        assert_eq!(fw.read_data_bytes(4), expected.len() as u64, "selector {size}");
+        fw.select_selector(data);
+        let bytes: Vec<_> = (0..expected.len()).map(|_| fw.read_data_bytes(1) as u8).collect();
+        assert_eq!(bytes, expected, "selector {data}");
+    }
+}
+
+#[test]
+fn q35_omits_the_fw_cfg_device_for_windows_and_for_linux_without_guest_files() {
+    for (guest, with_file) in [(GuestOs::Windows, false), (GuestOs::Windows, true), (GuestOs::Linux, false)] {
+        let mut cfg = MachineConfig { guest, ..MachineConfig::default() };
+        if with_file {
+            cfg.fw_cfg_strings.push(("opt/test".into(), "data".into()));
+        }
+        let platform = test_platform(&cfg, Q35HypervPlatformDeps::for_test(None));
+        let tables = read_file(&platform.fw_cfg, "etc/acpi/tables");
+        assert!(!tables.windows(8).any(|s| s == b"QEMU0002"), "{guest:?}, with file: {with_file}");
+    }
+}
+
+#[test]
+fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
+    use crate::pci::PCI_COMMAND_MEMORY;
 
     const GIB: u64 = 1 << 30;
     const HINT: &str = "opt/ovmf/X-PciMmio64Mb";
@@ -212,24 +297,8 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
             cfg.fw_cfg_strings.push((HINT.into(), mb.into()));
         }
         let limit = 1u64 << bits;
-        let platform = assemble_q35_platform(
-            &cfg,
-            Arc::new(GuestMemory::new_shm(0, 16 << 20).unwrap()),
-            Arc::new(FakeIrqSink::new()),
-            Arc::new(FakeStage2Mapper::new()),
-            Arc::new(FakeIoeventRegistry::new()),
-            Arc::new(|| 0),
-            Arc::new(|| {}),
-            Arc::new(|| {}),
-            None,
-            None,
-            false,
-            false,
-            Arc::new(NoopSmmMemoryController),
-            Arc::new(NoopSmiInjector),
-            Q35HypervPlatformDeps { ovmf_gpa_limit: limit, ..Q35HypervPlatformDeps::for_test(None) },
-        )
-        .unwrap();
+        let deps = Q35HypervPlatformDeps { ovmf_gpa_limit: limit, ..Q35HypervPlatformDeps::for_test(None) };
+        let platform = test_platform(&cfg, deps);
         let fw = &platform.fw_cfg;
         let floor = u64::from_le_bytes(read_file(fw, "etc/reserved-memory-end").try_into().unwrap());
         let size = String::from_utf8(read_file(fw, HINT)).unwrap().parse::<u64>().unwrap() << 20;
@@ -275,6 +344,13 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
     }
 
     // Oversized X-PciMmio64Mb override fails during Q35Plan::new.
+    use crate::arch::x86_64::{NoopSmiInjector, NoopSmmMemoryController};
+    use crate::gic::FakeIrqSink;
+    use crate::machine::linux_x86_64::assemble_q35_platform;
+    use crate::mem::{FakeStage2Mapper, GuestMemory};
+    use crate::traits::FakeIoeventRegistry;
+    use std::sync::Arc;
+
     let mut bad_cfg = MachineConfig {
         hyperv: HypervMode::On,
         vmbus_mmio_base: 256 * GIB,
@@ -315,7 +391,7 @@ fn q35_windows11_x64_topology_wires_smm_pflash_xhci_nvme_tpm_and_guesthouse_bus(
     use crate::arch::x86_64::{NoopSmmMemoryController, PORT_APM_CTRL, PORT_APM_STS, SmiInjector, SmiTarget};
     use crate::error::VmmError;
     use crate::gic::FakeIrqSink;
-    use crate::machine::linux_x86_64::{Q35HypervPlatformDeps, assemble_q35_platform, load_ovmf_flash};
+    use crate::machine::linux_x86_64::{assemble_q35_platform, load_ovmf_flash};
     use crate::mem::{FakeStage2Mapper, GuestMemory};
     use crate::pci::ecam::PciEcamDevice;
     use crate::traits::{FakeIoeventRegistry, IrqChip};

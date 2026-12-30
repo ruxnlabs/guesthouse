@@ -3,13 +3,12 @@
 use super::*;
 use crate::library::{Extras, create_with};
 use crate::made_for_native::is_made_for_native;
-use crate::testing::{opted_in_to_native_windows, with_native_backend};
+use crate::testing::{opted_in_to_native_windows, with_native_backend, without_bus_helper};
 use std::os::unix::fs::FileExt;
 
 fn new_native(scratch: &Scratch) -> (Context, Machine) {
     let (context, new) = install_fixture(scratch);
     with_native_backend(scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
     let vm = create_with(&context, &new, &extras).unwrap();
     assert_eq!(load(&context, &vm.id).unwrap(), vm);
@@ -31,9 +30,10 @@ fn the_direct_switch_still_needs_a_native_machine_and_its_network_helper() {
     let scratch = Scratch::new();
     let (context, new) = install_fixture(&scratch);
     with_native_backend(&scratch, &context);
+    without_bus_helper(&scratch);
     let native = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
     let refused = create_with(&context, &new, &native).unwrap_err().0;
-    assert!(refused.contains("guesthouse-bus-helper") && refused.contains("on QEMU instead"));
+    assert!(refused.contains("guesthouse-bus-helper") && refused.contains("use --backend qemu"));
     assert!(!context.paths.machines.join("steps").exists());
     let vm = crate::library::create(&context, &new).unwrap();
     assert_eq!(vm.vmm_backend, VmmBackend::Qemu);
