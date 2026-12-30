@@ -188,6 +188,9 @@ struct StandIn {
     caught: Mutex<Option<Vec<PathBuf>>>,
     shown_catcher: AtomicU32,
     hidden_catcher: AtomicU32,
+    clip_seq: AtomicU32,
+    clip_files: Mutex<Option<Vec<PathBuf>>>,
+    clip_busy: AtomicBool,
 }
 
 use std::sync::atomic::AtomicBool;
@@ -224,6 +227,25 @@ impl Desk for StandIn {
         self.caught.lock().unwrap().clone()
     }
     fn forget_caught(&self) {}
+    fn clipboard_seq(&self) -> u32 {
+        self.clip_seq.load(Ordering::SeqCst)
+    }
+    fn clipboard_files(&self) -> Option<(u32, Vec<PathBuf>)> {
+        if self.clip_busy.load(Ordering::SeqCst) {
+            return None;
+        }
+        let seq = self.clip_seq.load(Ordering::SeqCst);
+        let files = self.clip_files.lock().unwrap().clone().unwrap_or_default();
+        Some((seq, files))
+    }
+    fn set_clipboard_files(&self, paths: &[PathBuf]) -> Option<u32> {
+        if self.clip_busy.load(Ordering::SeqCst) {
+            return None;
+        }
+        *self.clip_files.lock().unwrap() = Some(paths.to_vec());
+        let next = self.clip_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(next)
+    }
 }
 
 struct Running {
@@ -393,4 +415,40 @@ fn only_the_host_with_the_key_is_answered() {
         let _ = fs::remove_dir_all(&running.root);
         let _ = fs::remove_dir_all(&running.desktop);
     }
+}
+
+#[test]
+fn clipboard_files_poll_fetch_and_set() {
+    let helper = start(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(ask_text(helper.port, "clip-files 0\n"), "none 0\n");
+
+    let src = scratch("clip-src");
+    fs::write(src.join("note.txt"), "copied").unwrap();
+    *helper.desk.clip_files.lock().unwrap() = Some(vec![src.join("note.txt")]);
+    helper.desk.clip_seq.store(7, Ordering::SeqCst);
+    assert_eq!(ask_text(helper.port, "clip-files 7\n"), "same 7\n");
+    assert_eq!(
+        ask_text(helper.port, "clip-files 6\n"),
+        format!("files 7\nfile 6 {}\n", wire::pack("note.txt"))
+    );
+    assert_eq!(ask_text(helper.port, &format!("get-clip {}\n", wire::pack("note.txt"))), "ok 6\ncopied");
+    assert_eq!(ask_text(helper.port, &format!("get-clip {}\n", wire::pack("other.txt"))), "gone\n");
+
+    helper.desk.clip_busy.store(true, Ordering::SeqCst);
+    assert_eq!(ask_text(helper.port, "clip-files 0\n"), "busy\n");
+    assert_eq!(ask_text(helper.port, "clip-set c1\n"), "empty\n");
+
+    let name = wire::pack("sent.txt");
+    let mut put = format!("put c1 {name} 4\n").into_bytes();
+    put.extend(b"data");
+    assert_eq!(ask(helper.port, KEY, &put).unwrap(), b"ok\n");
+    assert_eq!(ask_text(helper.port, "clip-set c1\n"), "busy\n");
+    helper.desk.clip_busy.store(false, Ordering::SeqCst);
+    assert_eq!(ask_text(helper.port, "clip-set c1\n"), "ok 8\n");
+    let stored = helper.desk.clip_files.lock().unwrap().clone().unwrap();
+    assert_eq!(stored, vec![helper.root.join("c1").join("sent.txt")]);
+
+    let _ = fs::remove_dir_all(src);
+    let _ = fs::remove_dir_all(&helper.root);
+    let _ = fs::remove_dir_all(&helper.desktop);
 }

@@ -1,8 +1,13 @@
 //! Pure-Rust file drag-in and drag-out helper bridge for Windows guests (zero GTK).
 
+use super::clipboard_files::{
+    CLIP_POLL_INTERVAL, COPIED_FOLDER, ClipboardFileOffer, check_dropped_limits, check_entries_limits,
+};
 use guesthouse_app_core::agent::{files_helper, start_guest_files, stop_guest_files};
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::guest_files::{DragState, Entry, Helper, Until, dropped_files, fetch, send};
+use guesthouse_app_core::guest_files::{
+    ClipFiles, DragState, Entry, Helper, Until, dropped_files, fetch, send,
+};
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_daemon::slot::Slot;
@@ -10,19 +15,24 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ESCAPE_EVDEV: u32 = 1;
 const START_PATIENCE: Duration = Duration::from_secs(2);
+const READY_PATIENCE: Duration = Duration::from_secs(15);
+const BETWEEN_READY_LOOKS: Duration = Duration::from_millis(300);
 const END_PATIENCE: Duration = Duration::from_secs(20);
 const CANCEL_PATIENCE: Duration = Duration::from_secs(1);
 const CATCH_TIME: Duration = Duration::from_millis(150);
+const HANDOFF_ACK_PATIENCE: Duration = Duration::from_secs(2);
 const DRAGGED_FOLDER: &str = "guesthouse/dragged";
 
 static DROPS: AtomicU32 = AtomicU32::new(0);
 static DRAGS: AtomicU32 = AtomicU32::new(0);
+static CLIP_DROPS: AtomicU32 = AtomicU32::new(0);
 
 /// Events posted back to the `calloop` main thread by background file-drop / drag-out threads.
 pub enum FileEvent {
@@ -31,7 +41,22 @@ pub enum FileEvent {
     TapEscape,
     StirPointer(f64, f64),
     Toast(String),
-    StartHostDrag { title: String, landing: Arc<DragLanding>, stop: Arc<AtomicBool>, folder: PathBuf },
+    GuestClipboardFiles(Arc<ClipboardFileOffer>),
+    StartHostDrag {
+        title: String,
+        landing: Arc<DragLanding>,
+        stop: Arc<AtomicBool>,
+        folder: PathBuf,
+        ack: SyncSender<bool>,
+    },
+}
+
+struct CatchGuard<'a>(&'a AtomicBool);
+
+impl Drop for CatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Synchronization handle for a lazy host drag-out: blocks the drop target's URI request until
@@ -118,7 +143,13 @@ pub struct FileLink {
     machine: Machine,
     slot: Option<Slot>,
     helper: Option<Helper>,
+    starting: Mutex<()>,
     ready: AtomicBool,
+    catching: AtomicBool,
+    clipboard_on: Arc<AtomicBool>,
+    stopped: AtomicBool,
+    clip_seq: AtomicU32,
+    clip_send_stop: Mutex<Option<Arc<AtomicBool>>>,
     tx: calloop::channel::Sender<FileEvent>,
     active_drop: Mutex<Option<Arc<DropHandle>>>,
 }
@@ -128,6 +159,7 @@ impl FileLink {
         context: Arc<Context>,
         machine: Machine,
         slot: Option<Slot>,
+        clipboard_on: bool,
         tx: calloop::channel::Sender<FileEvent>,
     ) -> Arc<Self> {
         let helper = files_helper(&context, &machine, slot);
@@ -136,16 +168,123 @@ impl FileLink {
             machine,
             slot,
             helper,
+            starting: Mutex::new(()),
             ready: AtomicBool::new(false),
+            catching: AtomicBool::new(false),
+            clipboard_on: Arc::new(AtomicBool::new(clipboard_on)),
+            stopped: AtomicBool::new(false),
+            clip_seq: AtomicU32::new(0),
+            clip_send_stop: Mutex::new(None),
             tx,
             active_drop: Mutex::new(None),
         });
         let _ = fs::remove_dir_all(link.drag_cache_folder());
+        let _ = fs::remove_dir_all(link.copied_cache_folder());
         let starting = link.clone();
         thread::spawn(move || {
             starting.ensure();
         });
+        let poller = link.clone();
+        thread::spawn(move || poller.poll_clipboard_files());
         link
+    }
+
+    pub fn set_clipboard_enabled(&self, on: bool) {
+        self.clipboard_on.store(on, Ordering::Release);
+    }
+
+    fn copied_cache_folder(&self) -> PathBuf {
+        self.context.paths.state.join(COPIED_FOLDER).join(&self.machine.id)
+    }
+
+    fn poll_clipboard_files(&self) {
+        let Some(helper) = &self.helper else { return };
+        loop {
+            thread::sleep(CLIP_POLL_INTERVAL);
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if !self.clipboard_on.load(Ordering::Acquire) || !self.is_ready() {
+                continue;
+            }
+            match helper.clip_files(self.clip_seq.load(Ordering::Acquire)) {
+                Ok(ClipFiles::Same(_) | ClipFiles::Busy) => {}
+                Ok(ClipFiles::Unsupported) => {
+                    self.log("files: guest helper does not support clipboard files");
+                    break;
+                }
+                Ok(ClipFiles::None(seq)) => {
+                    self.clip_seq.store(seq, Ordering::Release);
+                }
+                Ok(ClipFiles::Files { seq, entries }) => {
+                    self.clip_seq.store(seq, Ordering::Release);
+                    if let Err(msg) = check_entries_limits(&entries) {
+                        let _ = self.tx.send(FileEvent::Toast(msg));
+                        continue;
+                    }
+                    let folder = self.copied_cache_folder().join(seq.to_string());
+                    let offer = Arc::new(ClipboardFileOffer::new(seq, entries, helper.clone(), folder));
+                    let _ = self.tx.send(FileEvent::GuestClipboardFiles(offer));
+                }
+                Err(_) => {
+                    self.ready.store(false, Ordering::Release);
+                    self.ensure();
+                }
+            }
+        }
+    }
+
+    /// Uploads host clipboard files to the guest and publishes them as `CF_HDROP`.
+    pub fn send_clipboard_files(self: &Arc<Self>, paths: Vec<PathBuf>) {
+        if !self.clipboard_on.load(Ordering::Acquire) || paths.is_empty() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.clip_send_stop.lock()
+            && let Some(old) = guard.replace(stop.clone())
+        {
+            old.store(true, Ordering::Release);
+        }
+        let link = self.clone();
+        thread::spawn(move || {
+            let Some(helper) = &link.helper else { return };
+            let files = dropped_files(&paths);
+            if files.is_empty() {
+                return;
+            }
+            if let Err(msg) = check_dropped_limits(&files) {
+                let _ = link.tx.send(FileEvent::Toast(msg));
+                return;
+            }
+            if !link.ensure() {
+                return;
+            }
+            let drop_id = format!("c{}x{}", std::process::id(), CLIP_DROPS.fetch_add(1, Ordering::Relaxed));
+            if let Err(err) = send(helper, &drop_id, &files, &stop) {
+                let _ = helper.cancel(&drop_id);
+                if err.kind() != ErrorKind::Interrupted {
+                    link.log(&format!("files: clipboard upload failed: {err}"));
+                }
+                return;
+            }
+            if stop.load(Ordering::Acquire) {
+                let _ = helper.cancel(&drop_id);
+                return;
+            }
+            match helper.clip_set(&drop_id) {
+                Ok(Some(seq)) => {
+                    link.clip_seq.store(seq, Ordering::Release);
+                    link.log("files: clipboard files sent to guest");
+                }
+                Ok(None) => {
+                    let _ = helper.cancel(&drop_id);
+                }
+                Err(err) => {
+                    let _ = helper.cancel(&drop_id);
+                    link.log(&format!("files: clipboard set failed: {err}"));
+                }
+            }
+        });
     }
 
     fn log(&self, text: &str) {
@@ -153,16 +292,32 @@ impl FileLink {
     }
 
     fn ensure(&self) -> bool {
-        if self.ready.load(Ordering::Relaxed) {
-            return true;
+        let _one = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(helper) = &self.helper else {
+            self.ready.store(false, Ordering::Release);
+            return false;
+        };
+        let ready = helper.answers() || self.start_and_wait(helper);
+        self.ready.store(ready, Ordering::Release);
+        ready
+    }
+
+    fn start_and_wait(&self, helper: &Helper) -> bool {
+        if !start_guest_files(&self.context, &self.machine, self.slot).unwrap_or(false) {
+            return false;
         }
-        let ok = start_guest_files(&self.context, &self.machine, self.slot).unwrap_or(false);
-        self.ready.store(ok, Ordering::Relaxed);
-        ok
+        let end = Instant::now() + READY_PATIENCE;
+        while Instant::now() < end {
+            if helper.answers() {
+                return true;
+            }
+            thread::sleep(BETWEEN_READY_LOOKS);
+        }
+        false
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+        self.ready.load(Ordering::Acquire)
     }
 
     fn drag_cache_folder(&self) -> PathBuf {
@@ -170,13 +325,14 @@ impl FileLink {
     }
 
     pub fn stop(&self) {
-        if self.ready.swap(false, Ordering::Relaxed) {
+        self.stopped.store(true, Ordering::Release);
+        if self.ready.swap(false, Ordering::AcqRel) {
             stop_guest_files(&self.context, &self.machine, self.slot);
         }
     }
 
-    pub fn stage_drop(self: &Arc<Self>, paths: Vec<PathBuf>) {
-        let handle = self.begin_drop_in(paths, (0.0, 0.0));
+    pub fn stage_drop(self: &Arc<Self>, paths: Vec<PathBuf>, at: (f64, f64)) {
+        let handle = self.begin_drop_in(paths, at);
         if let Ok(mut guard) = self.active_drop.lock()
             && let Some(old) = guard.replace(handle)
         {
@@ -184,11 +340,19 @@ impl FileLink {
         }
     }
 
-    pub fn finish(&self) {
+    pub fn update_drop_position(&self, x: f64, y: f64) {
+        if let Ok(guard) = self.active_drop.lock()
+            && let Some(h) = guard.as_ref()
+        {
+            h.set_position(x, y);
+        }
+    }
+
+    pub fn finish(&self, at: Option<(f64, f64)>) {
         if let Ok(mut guard) = self.active_drop.lock()
             && let Some(h) = guard.take()
         {
-            let (x, y) = h.position();
+            let (x, y) = at.unwrap_or_else(|| h.position());
             h.drop_at(x, y);
         }
     }
@@ -218,21 +382,28 @@ impl FileLink {
     }
 
     /// Checks whether the guest is dragging files when the pointer leaves the screen with LMB held.
-    pub fn check_drag_out(self: &Arc<Self>) {
-        if !self.is_ready() {
+    pub fn check_drag_out(self: &Arc<Self>, still_held: Arc<AtomicBool>) {
+        if !self.is_ready() || self.catching.swap(true, Ordering::AcqRel) {
             return;
         }
         let link = self.clone();
         thread::spawn(move || {
+            let _guard = CatchGuard(&link.catching);
             let Some(helper) = &link.helper else { return };
             let _ = link.tx.send(FileEvent::HoldPointer(true));
             let caught = helper.catch(CATCH_TIME);
             let _ = link.tx.send(FileEvent::HoldPointer(false));
+            link.log(&format!(
+                "files: a drag left the screen, the guest's carries: {:?}",
+                caught.as_ref().map(|files| files.as_ref().map(Vec::len))
+            ));
             match caught {
-                Ok(Some(entries)) if !entries.is_empty() => link.start_drag_out(entries),
+                Ok(Some(entries)) if !entries.is_empty() && still_held.load(Ordering::Acquire) => {
+                    link.start_drag_out(entries);
+                }
                 Ok(_) => {}
                 Err(_) => {
-                    link.ready.store(false, Ordering::Relaxed);
+                    link.ready.store(false, Ordering::Release);
                     link.ensure();
                 }
             }
@@ -245,17 +416,22 @@ impl FileLink {
         let landing = Arc::new(DragLanding::default());
         let stop = Arc::new(AtomicBool::new(false));
         let folder = self.drag_cache_folder().join(DRAGS.fetch_add(1, Ordering::Relaxed).to_string());
+        let (ack_tx, ack_rx) = sync_channel(1);
         let _ = self.tx.send(FileEvent::StartHostDrag {
             title,
             landing: landing.clone(),
             stop: stop.clone(),
             folder: folder.clone(),
+            ack: ack_tx,
         });
+        if !matches!(ack_rx.recv_timeout(HANDOFF_ACK_PATIENCE), Ok(true)) {
+            return;
+        }
         let _ = self.tx.send(FileEvent::TapEscape);
         thread::sleep(Duration::from_millis(150));
         let _ = self.tx.send(FileEvent::PressLeft(false));
         let fetched = fetch(helper, &entries, &folder, &stop);
-        self.log(&format!("dragged out: {fetched:?}"));
+        self.log(&format!("files: dragged out: {fetched:?}"));
         if stop.load(Ordering::Relaxed) {
             let _ = fs::remove_dir_all(&folder);
         } else if let Err(error) = &fetched {
@@ -430,5 +606,20 @@ mod tests {
         assert_eq!(drag_title(&folder), "trip");
         let two = [entry("a.txt", false), entry("b.txt", false)];
         assert_eq!(drag_title(&two), "2 files");
+    }
+
+    #[test]
+    fn drop_handle_keeps_latest_position_for_drop() {
+        let handle = DropHandle {
+            drop: "d1".into(),
+            stop: AtomicBool::new(false),
+            decision: Mutex::new(DropDecision::Pending),
+            cv: Condvar::new(),
+            at: Mutex::new((10.0, 20.0)),
+        };
+        handle.set_position(123.5, 456.25);
+        assert_eq!(handle.position(), (123.5, 456.25));
+        handle.drop_at(300.0, 400.0);
+        assert!(matches!(handle.wait_decision(), DropDecision::Dropped((x, y)) if x == 300.0 && y == 400.0));
     }
 }

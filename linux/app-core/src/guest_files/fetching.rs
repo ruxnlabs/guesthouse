@@ -56,6 +56,26 @@ pub fn fetch(
     folder: &Path,
     stop: &AtomicBool,
 ) -> io::Result<Vec<PathBuf>> {
+    fetch_with(helper, entries, folder, stop, false)
+}
+
+/// Copies clipboard files offered by `clip-files` into `folder`, using `get-clip`.
+pub fn fetch_clip(
+    helper: &Helper,
+    entries: &[Entry],
+    folder: &Path,
+    stop: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
+    fetch_with(helper, entries, folder, stop, true)
+}
+
+fn fetch_with(
+    helper: &Helper,
+    entries: &[Entry],
+    folder: &Path,
+    stop: &AtomicBool,
+    from_clipboard: bool,
+) -> io::Result<Vec<PathBuf>> {
     fs::create_dir_all(folder)?;
     let mut dragged = Vec::new();
     for entry in entries {
@@ -66,7 +86,12 @@ pub fn fetch(
         if entry.is_folder {
             fs::create_dir_all(&place)?;
         } else {
-            helper.get(&entry.name, entry.size, &mut File::create_new(&place)?, stop)?;
+            let mut file = File::create_new(&place)?;
+            if from_clipboard {
+                helper.get_clip(&entry.name, entry.size, &mut file, stop)?;
+            } else {
+                helper.get(&entry.name, entry.size, &mut file, stop)?;
+            }
         }
         if entry.is_dragged_itself() {
             dragged.push(place);

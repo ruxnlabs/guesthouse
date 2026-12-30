@@ -27,6 +27,8 @@ fn clipboard(sharing: &SharingVm, cx: &PageCx) -> Option<Section> {
     if let Some(on) = sharing.clipboard {
         let line = if on_mac(cx) {
             "By default, guest apps can request Mac copies whenever this machine has focus."
+        } else if sharing.drag_files.is_some() {
+            "Copied text and files, both ways"
         } else {
             "Copied text, both ways"
         };

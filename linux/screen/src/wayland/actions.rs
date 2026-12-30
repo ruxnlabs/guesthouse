@@ -110,6 +110,22 @@ impl WaylandScreen {
         if dragging_guest {
             let px = x - f64::from(self.placement.x);
             let py = y - f64::from(self.placement.y);
+            let files_ready = self.session.files.as_ref().is_some_and(|f| f.is_ready());
+            if should_check_drag_out(
+                self.session.buttons_down.contains("left"),
+                self.session.capture.held(),
+                self.drag_out_asked,
+                files_ready,
+                px,
+                py,
+                self.placement.width,
+                self.placement.height,
+            ) && let Some(files) = &self.session.files
+            {
+                self.drag_out_asked = true;
+                files.check_drag_out(self.lmb_held.clone());
+                return;
+            }
             self.session.send_abs_motion(px, py, self.placement.width, self.placement.height);
             return;
         }
@@ -355,6 +371,53 @@ impl WaylandScreen {
         }
     }
 
+    pub(super) fn handle_data_event(&mut self, ev: crate::wayland::clipboard::WaylandDataEvent) {
+        use crate::wayland::clipboard::WaylandDataEvent;
+        match ev {
+            WaylandDataEvent::HostText(text) => {
+                if let Some(cw) = self.session.clipboard.as_mut() {
+                    cw.host_text(text);
+                }
+            }
+            WaylandDataEvent::HostFiles(paths) => {
+                if self.session.clipboard.is_some()
+                    && let Some(f) = &self.session.files
+                {
+                    f.send_clipboard_files(paths);
+                }
+            }
+            WaylandDataEvent::DndMotion(x, y) => {
+                self.dnd_pos = (x, y);
+                let px = x - f64::from(self.placement.x);
+                let py = y - f64::from(self.placement.y);
+                self.session.send_abs_motion(px, py, self.placement.width, self.placement.height);
+                if let Some(f) = &self.session.files {
+                    f.update_drop_position(px, py);
+                }
+            }
+            WaylandDataEvent::DndHover(paths) => {
+                let px = self.dnd_pos.0 - f64::from(self.placement.x);
+                let py = self.dnd_pos.1 - f64::from(self.placement.y);
+                self.session.send_abs_motion(px, py, self.placement.width, self.placement.height);
+                if let Some(f) = &self.session.files {
+                    f.stage_drop(paths, (px, py));
+                }
+            }
+            WaylandDataEvent::DndDrop => {
+                let px = self.dnd_pos.0 - f64::from(self.placement.x);
+                let py = self.dnd_pos.1 - f64::from(self.placement.y);
+                if let Some(f) = &self.session.files {
+                    f.finish(Some((px, py)));
+                }
+            }
+            WaylandDataEvent::DndLeave => {
+                if let Some(f) = &self.session.files {
+                    f.cancel_drop();
+                }
+            }
+        }
+    }
+
     pub(super) fn save_window_state(&self) {
         if self.fullscreen {
             return;
@@ -367,6 +430,24 @@ impl WaylandScreen {
             self.session.opened,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_check_drag_out(
+    left_held: bool,
+    captured: bool,
+    asked: bool,
+    files_ready: bool,
+    px: f64,
+    py: f64,
+    width: i32,
+    height: i32,
+) -> bool {
+    if !left_held || captured || asked || !files_ready || width <= 0 || height <= 0 {
+        return false;
+    }
+    let inside = (0.0..f64::from(width)).contains(&px) && (0.0..f64::from(height)).contains(&py);
+    !inside
 }
 
 pub(super) fn resize_edge_at(x: f32, y: f32, w: f32, h: f32) -> Option<xdg_toplevel::ResizeEdge> {
@@ -384,5 +465,29 @@ pub(super) fn resize_edge_at(x: f32, y: f32, w: f32, h: f32) -> Option<xdg_tople
         (_, _, true, _) => Some(xdg_toplevel::ResizeEdge::Top),
         (_, _, _, true) => Some(xdg_toplevel::ResizeEdge::Bottom),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_check_drag_out;
+
+    #[test]
+    fn drag_out_only_triggers_when_lmb_held_leaves_picture_unasked_and_ready() {
+        // Inside picture: never trigger.
+        assert!(!should_check_drag_out(true, false, false, true, 0.0, 0.0, 1280, 720));
+        assert!(!should_check_drag_out(true, false, false, true, 1279.9, 719.9, 1280, 720));
+        // Outside on any edge: trigger.
+        assert!(should_check_drag_out(true, false, false, true, -0.1, 100.0, 1280, 720));
+        assert!(should_check_drag_out(true, false, false, true, 100.0, -1.0, 1280, 720));
+        assert!(should_check_drag_out(true, false, false, true, 1280.0, 100.0, 1280, 720));
+        assert!(should_check_drag_out(true, false, false, true, 100.0, 720.0, 1280, 720));
+        // Guard conditions: no LMB, captured, already asked, not ready, zero bounds.
+        assert!(!should_check_drag_out(false, false, false, true, -10.0, 100.0, 1280, 720));
+        assert!(!should_check_drag_out(true, true, false, true, -10.0, 100.0, 1280, 720));
+        assert!(!should_check_drag_out(true, false, true, true, -10.0, 100.0, 1280, 720));
+        assert!(!should_check_drag_out(true, false, false, false, -10.0, 100.0, 1280, 720));
+        assert!(!should_check_drag_out(true, false, false, true, -10.0, 100.0, 0, 720));
+        assert!(!should_check_drag_out(true, false, false, true, -10.0, 100.0, 1280, 0));
     }
 }

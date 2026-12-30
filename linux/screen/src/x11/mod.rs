@@ -225,13 +225,26 @@ impl X11Screen {
                         s.session.bar.show_toast(msg, false, Instant::now());
                         s.overlay_dirty = true;
                     }
-                    FileEvent::HoldPointer(held) => s.session.pointer_held = held,
+                    FileEvent::GuestClipboardFiles(offer) => {
+                        if let Some(cw) = s.session.clipboard.as_mut() {
+                            cw.take_pending_for_host();
+                        }
+                        s.clip.set_clipboard_files(&s.conn, s.window, &s.atoms, offer);
+                    }
+                    FileEvent::HoldPointer(held) => {
+                        s.session.pointer_held = held;
+                        if !held && let Some((mx, my)) = s.session.pointer_missed.take() {
+                            s.session.send_abs_motion(mx, my, s.placement.width, s.placement.height);
+                        }
+                    }
                     FileEvent::PressLeft(down) => s.session.send_button("left", down),
                     FileEvent::TapEscape => s.session.tap_key(crate::session::files_worker::ESCAPE_EVDEV),
                     FileEvent::StirPointer(x, y) => {
                         s.session.send_abs_motion(x, y, s.placement.width, s.placement.height);
                     }
-                    FileEvent::StartHostDrag { .. } => {}
+                    FileEvent::StartHostDrag { ack, .. } => {
+                        let _ = ack.send(false);
+                    }
                 }
             }
         });
@@ -541,10 +554,19 @@ impl X11Screen {
                     cw.host_text(text);
                 }
             }
+            X11DataEvent::HostFiles(paths) => {
+                if self.session.clipboard.is_some()
+                    && let Some(f) = &self.session.files
+                {
+                    f.send_clipboard_files(paths);
+                }
+            }
             X11DataEvent::DndDrop(paths) => {
                 if let Some(f) = &self.session.files {
-                    f.stage_drop(paths);
-                    f.finish();
+                    let px = f64::from(self.pointer_x) - f64::from(self.placement.x);
+                    let py = f64::from(self.pointer_y) - f64::from(self.placement.y);
+                    f.stage_drop(paths, (px, py));
+                    f.finish(Some((px, py)));
                 }
             }
         }

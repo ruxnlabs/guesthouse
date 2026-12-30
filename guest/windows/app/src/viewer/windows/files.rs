@@ -32,6 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
+mod clip;
 mod com;
 mod dropped;
 mod offer;
@@ -137,6 +138,12 @@ pub trait Desk: Send + Sync + 'static {
     /// What the last drag that came onto that window carries, since it was forgotten.
     fn caught(&self) -> Option<Vec<PathBuf>>;
     fn forget_caught(&self);
+    /// Current Windows clipboard sequence number.
+    fn clipboard_seq(&self) -> u32;
+    /// Reads `CF_HDROP` paths from the clipboard, returning `None` if another program holds it.
+    fn clipboard_files(&self) -> Option<(u32, Vec<PathBuf>)>;
+    /// Replaces the clipboard with `CF_HDROP` for `paths`, returning the new sequence number.
+    fn set_clipboard_files(&self, paths: &[PathBuf]) -> Option<u32>;
 }
 
 /// Takes the host's requests.
@@ -147,11 +154,13 @@ pub struct Helper<D: Desk> {
     desk: Arc<D>,
     /// What the last drag out of the screen carried: the host may ask for these files and no others.
     offer: Mutex<Option<Arc<Offer>>>,
+    /// What the last `clip-files` poll saw on the clipboard: the host may ask via `get-clip`.
+    clip_offer: Mutex<Option<Arc<Offer>>>,
 }
 
 impl<D: Desk> Helper<D> {
     pub fn new(key: String, host: IpAddr, dropped: Arc<Dropped>, desk: Arc<D>) -> Self {
-        Helper { key, host, dropped, desk, offer: Mutex::new(None) }
+        Helper { key, host, dropped, desk, offer: Mutex::new(None), clip_offer: Mutex::new(None) }
     }
 
     /// Serves each caller on a thread of its own until the listener fails.
@@ -229,7 +238,16 @@ impl<D: Desk> Helper<D> {
                 "ok".to_owned()
             }
             "catch" => self.catch(milliseconds(1)?),
-            "get" => return self.get(&wire::unpack(word(1)?)?, stream),
+            "get" => {
+                let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                return self.send_offer_file(offer, &wire::unpack(word(1)?)?, stream);
+            }
+            "clip-files" => self.clip_files(wire::number(word(1)?)?),
+            "get-clip" => {
+                let offer = self.clip_offer.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                return self.send_offer_file(offer, &wire::unpack(word(1)?)?, stream);
+            }
+            "clip-set" => self.clip_set(&self.dropped.folder(word(1)?)?)?,
             _ => "unknown".to_owned(),
         };
         Ok(Some(said))
@@ -334,8 +352,43 @@ impl<D: Desk> Helper<D> {
         format!("files\n{}", offer.listing().trim_end())
     }
 
-    fn get(&self, name: &str, stream: &mut TcpStream) -> Result<Option<String>, Failure> {
-        let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    fn clip_files(&self, last_seq: u32) -> String {
+        let now_seq = self.desk.clipboard_seq();
+        if now_seq != 0 && now_seq == last_seq {
+            return format!("same {now_seq}");
+        }
+        let Some((seq, paths)) = self.desk.clipboard_files() else {
+            return "busy".to_owned();
+        };
+        if paths.is_empty() {
+            *self.clip_offer.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            return format!("none {seq}");
+        }
+        let offer = Arc::new(Offer::new(&paths));
+        *self.clip_offer.lock().unwrap_or_else(PoisonError::into_inner) = Some(offer.clone());
+        format!("files {seq}\n{}", offer.listing().trim_end())
+    }
+
+    fn clip_set(&self, folder: &Path) -> Result<String, Failure> {
+        if !folder.is_dir() {
+            return Ok("empty".to_owned());
+        }
+        let paths: Vec<PathBuf> = fs::read_dir(folder)?.filter_map(|e| Some(e.ok()?.path())).collect();
+        if paths.is_empty() {
+            return Ok("empty".to_owned());
+        }
+        Ok(match self.desk.set_clipboard_files(&paths) {
+            Some(seq) => format!("ok {seq}"),
+            None => "busy".to_owned(),
+        })
+    }
+
+    fn send_offer_file(
+        &self,
+        offer: Option<Arc<Offer>>,
+        name: &str,
+        stream: &mut TcpStream,
+    ) -> Result<Option<String>, Failure> {
         let Some(path) = offer.and_then(|offer| offer.path_of(name)) else {
             return Ok(Some("gone".to_owned()));
         };
