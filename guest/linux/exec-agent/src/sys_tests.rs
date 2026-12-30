@@ -183,6 +183,8 @@ fn who_is_gone_is_seen_even_with_something_left_to_be_read() {
     assert!(!has_hung_up(one.as_fd()));
     other.write_all(b"x").unwrap();
     assert!(!has_hung_up(one.as_fd()));
+    // A child that another test starts has a copy of it until its program runs, so it is shut down.
+    other.shutdown(std::net::Shutdown::Both).unwrap();
     drop(other);
     assert!(has_hung_up(one.as_fd()));
 }

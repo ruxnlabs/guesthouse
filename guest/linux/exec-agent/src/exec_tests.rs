@@ -5,6 +5,7 @@ use crate::cgroup::tests::{Pretend, can_make_groups};
 use crate::test_host::{Host, exec_open};
 use crate::test_host_v2::HostV2;
 use guesthouse_guest_exec::{ClientEvent, INITIAL_CREDIT, OpenKind};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -303,14 +304,19 @@ fn the_others_hear_that_the_connection_ends_with_a_command_that_cant_be_ended() 
     assert_eq!(ended, [stuck, other]);
 }
 
-/// A file that may be run, in a folder of its own.
+/// A file that may be run, in a folder of its own. A child writes it and not this process: one that another
+/// test starts has a copy of every open file until its program runs, and a file open for writing can't be run.
 fn program(name: &str, text: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("exec-agent-{}-{name}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     let path = folder.join(name);
-    fs::write(&path, text).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$1\" >\"$0\" && chmod 755 \"$0\""])
+        .arg(&path)
+        .arg(text)
+        .status();
+    assert!(written.unwrap().success());
     path
 }
 
@@ -651,6 +657,10 @@ fn stdin_buffer_compacts_within_window_and_drops_on_broken_pipe() {
 
     // Close the read end to trigger BrokenPipe: pump returns false and grants no credit.
     drop(reader);
+    // A child that another test starts has a copy of it until its program runs.
+    let mut ended = libc::pollfd { fd: stdin.pipe.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: the pointer is to one of them, which outlives the call.
+    unsafe { libc::poll(&raw mut ended, 1, 10_000) };
     link.receive(Frame { kind: FrameType::Data, stream_id: 1, payload: vec![0xCD; SMALL_WINDOW as usize] })
         .unwrap();
     assert!(!stdin.pump(&ticket));
