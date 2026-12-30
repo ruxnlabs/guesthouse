@@ -129,6 +129,7 @@ mod tests {
         let context = scratch_context(&scratch);
         let mut machine = on_a_drive();
         machine.save(&context).unwrap();
+        machine = machine.with_its_folder(&context);
         assert_eq!(load(&context, "win").unwrap(), machine);
         machine.system_drive = None;
         machine.save(&context).unwrap();

@@ -7,6 +7,7 @@ use crate::disk_image::hold::hold;
 use crate::disk_image::whole::{is_plain_file, put_in_new_place};
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine, load};
+use crate::machine_save::Held;
 use crate::native_limits::QEMU_SETUP;
 use crate::own_files::{self, FileId};
 use crate::vmm_backend::VmmBackend;
@@ -193,11 +194,19 @@ impl Attempt {
 
     /// Keep the folder locked until the new settings are on disk and the install
     /// files are gone. A concurrent status check must never collect these credentials.
-    pub(super) fn finished(self, context: &Context, installed: &Machine) -> Result<()> {
-        installed.save_disks(context)?;
-        fs::remove_file(answer_disc_path(context, installed))?;
+    pub(super) fn finished(
+        self,
+        context: &Context,
+        machine: &Machine,
+        installed: impl FnOnce(&mut Machine) -> Result<()>,
+    ) -> Result<Machine> {
+        let mut held = Held::of(context, &machine.which())?;
+        installed(&mut held.machine)?;
+        held.save_disks()?;
+        let installed = held.release();
+        fs::remove_file(answer_disc_path(context, &installed))?;
         fs::remove_file(installed.folder(context).join(NOTE))?;
-        Ok(())
+        Ok(installed)
     }
 
     pub(super) fn failed(self, task: &mut Task, why: Failure) -> Failure {

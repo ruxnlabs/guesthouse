@@ -36,7 +36,7 @@ pub(crate) fn native(context: &Context) -> Machine {
     machine.save(context).unwrap();
     fs::create_dir_all(machine.tpm_folder(context)).unwrap();
     fs::write(machine.tpm_folder(context).join("state"), "tpm 1").unwrap();
-    machine
+    machine.with_its_folder(context)
 }
 
 /// Has the guest write `byte` to its disk, its firmware settings and its TPM.
@@ -188,7 +188,13 @@ fn a_snapshot_another_machine_has_as_a_disk_is_not_deleted() {
     let link = scratch.path("link.raw");
     std::os::unix::fs::symlink(&kept, &link).unwrap();
     let extra_disks = vec![ExtraDisk::attached(link.display().to_string())];
-    let other = Machine { id: "other".into(), name: "Other".into(), extra_disks, ..machine.clone() };
+    let other = Machine {
+        id: "other".into(),
+        name: "Other".into(),
+        extra_disks,
+        read_from: crate::which_machine::ReadFrom::default(),
+        ..machine.clone()
+    };
     other.save(&context).unwrap();
     let refused = delete_snapshot(&mut task, &tag).unwrap_err().0;
     assert!(refused.contains("Other needs "), "{refused}");
@@ -298,7 +304,7 @@ fn windows_goes_back_to_a_virtio_snapshot_only_on_its_own_backend() {
             virtio_disk: true,
             ..native(&context)
         };
-        machine.save_disk_place(&context).unwrap();
+        machine.save_whole(&context).unwrap();
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
         let tag = make_snapshot(&mut task, "Before", false).unwrap();
@@ -311,13 +317,13 @@ fn windows_goes_back_to_a_virtio_snapshot_only_on_its_own_backend() {
         live_on(&context, &machine, 2);
         task.machine.virtio_disk = false;
         task.machine.vmm_backend = other;
-        task.machine.save_disk_place(&context).unwrap();
+        task.machine.save_whole(&context).unwrap();
         let why = go_back(&mut task, &tag).unwrap_err().0;
         assert!(why.contains(&format!("Switch to {} first", backend.as_str())), "{why}");
         assert_eq!(time_of(&context, &machine), (2, true));
         assert_eq!(crate::machine::load(&context, "raw").unwrap(), task.machine);
         task.machine.vmm_backend = backend;
-        task.machine.save_disk_place(&context).unwrap();
+        task.machine.save_whole(&context).unwrap();
         go_back(&mut task, &tag).unwrap();
         assert_eq!(time_of(&context, &machine), (1, true));
         assert!(task.machine.virtio_disk);
@@ -333,7 +339,7 @@ fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
         let early = Machine { nvme: true, vmm_backend: VmmBackend::Qemu, ..native(&context) };
         let raw = Some(crate::disk_image::format::DiskFormat::Raw);
         let early = Machine { disk_format: raw, ..early };
-        early.save(&context).unwrap();
+        early.save_whole(&context).unwrap();
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, "take_snapshot", early.clone());
         let tag = make_snapshot(&mut task, "Early", false).unwrap();
@@ -345,7 +351,7 @@ fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
         }
         live_on(&context, &early, 2);
         let now = Machine { virtio_net: true, vmm_backend: VmmBackend::Native, ..early };
-        now.save(&context).unwrap();
+        now.save_whole(&context).unwrap();
         task.machine = now.clone();
         let refused = go_back(&mut task, &tag).unwrap_err().0;
         assert!(refused.contains("guesthouse-vm backend raw qemu"), "{refused}");
@@ -356,7 +362,7 @@ fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
             Machine { vmm_backend: VmmBackend::Qemu, ..now.clone() },
         ] {
             live_on(&context, &now, 2);
-            fits.save(&context).unwrap();
+            fits.save_whole(&context).unwrap();
             task.machine = fits;
             go_back(&mut task, &tag).unwrap();
             assert_eq!(time_of(&context, &now), (1, true));

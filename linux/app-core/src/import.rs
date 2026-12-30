@@ -33,10 +33,12 @@ use crate::log::write_log;
 use crate::machine::{Kind, MACHINE_FILE, Machine};
 use crate::native_limits::check_native;
 use crate::network::Mode;
+use crate::new_folder::with_a_free_name;
 use crate::render_cards::render_cards;
 use crate::settings::{max_vram_gib_for, write_json};
 use crate::token_change::plan_token_change_at;
 use crate::vmm_backend::VmmBackend;
+use crate::which_machine::{FolderId, ReadFrom};
 use guesthouse_snapshot_core::linux_host::is_snapshot_tag;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -343,8 +345,6 @@ pub fn import(
     if name.trim().is_empty() {
         return Err(Failure::new("The machine needs a name."));
     }
-    let mut notes = Vec::new();
-    let machine = machine_from(context, &carried, &name, &mut notes)?;
     fs::create_dir_all(&context.paths.machines)?;
     let (gib, free) = (size as f64 / GIB as f64, free_gib(&context.paths.machines)?);
     if free < gib + SPARE_GIB {
@@ -355,16 +355,17 @@ pub fn import(
         )));
     }
     sweep_abandoned(context);
-    let staging = Staging::new(context, &machine)?;
+    let plan = || {
+        let mut notes = Vec::new();
+        machine_from(context, &carried, &name, &mut notes).map(|machine| (machine, notes))
+    };
+    let ((mut machine, mut notes), staging) =
+        with_a_free_name(plan, |(machine, _)| Staging::new(context, machine))?;
     step(&format!("Reading {gib:.1} GiB"));
     let made = make(context, &mut reader, &carried, &machine, &staging, &mut notes, step);
-    if made.is_err() {
-        let _ = fs::remove_dir_all(&staging.root);
-        let _ = fs::remove_dir(crate::duplicate::staging_root(context));
-        made?;
-    }
-    let _ = fs::remove_dir_all(&staging.root);
-    let _ = fs::remove_dir(crate::duplicate::staging_root(context));
+    staging.take_away(context);
+    made?;
+    machine.read_from = ReadFrom(FolderId::of(&machine.folder(context)));
     let _ = write_log(context, &format!("{} was imported from {}", machine.id, file.display()));
     Ok(Imported { machine, notes })
 }
@@ -446,8 +447,7 @@ fn make(
         return Err(Failure(problem));
     }
     write_json(&folder.join(MACHINE_FILE), machine)?;
-    fs::rename(&folder, machine.folder(context))?;
-    Ok(())
+    staging.put_in_place(context, machine)
 }
 
 fn left_out_note(count: usize) -> String {

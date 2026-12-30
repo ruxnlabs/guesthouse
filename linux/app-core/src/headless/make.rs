@@ -18,7 +18,7 @@ use crate::host::{RamField, physical_cores};
 use crate::iso::{Iso, read_windows_server, server_index};
 use crate::lease::Goes;
 use crate::library::{
-    Extras, NewMachine, create_with, delete, folders_text, kept_elsewhere, left_behind,
+    Extras, NewMachine, Removal, create_with, delete, folders_text, kept_elsewhere, left_behind,
     refuse_before_its_driver, remove_entry, will_stay_text,
 };
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load};
@@ -580,6 +580,7 @@ pub(super) fn remove(
     lease: Option<&str>,
     out: &mut Output<'_>,
 ) -> Result<()> {
+    let agreed = Removal::of(context, machine);
     let owned = machine.owns_files(context);
     let what = if owned {
         let places = folders_text(context, machine);
@@ -607,8 +608,8 @@ pub(super) fn remove(
     let kept = kept_elsewhere(context, machine);
     match lease {
         Some(lease) => crate::lease::delete(context, &machine.which(), Goes::ByLease(lease)),
-        None if owned => delete(context, machine),
-        None => remove_entry(context, machine),
+        None if owned => delete(context, &agreed),
+        None => remove_entry(context, &agreed),
     }?;
     let left = left_behind(context, machine, &kept);
     if out.is_json() {

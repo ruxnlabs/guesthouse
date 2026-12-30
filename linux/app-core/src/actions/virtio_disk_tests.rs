@@ -73,7 +73,7 @@ fn rig(looked: &'static str, staged: &'static str, readied: &'static str) -> Rig
 impl Rig {
     fn task(&self) -> Task<'_> {
         let vm = Machine { nvme: true, ..machine(&self.context) };
-        vm.save_disk_place(&self.context).unwrap();
+        vm.save_whole(&self.context).unwrap();
         crate::agent::make_token(&self.context, &vm).unwrap();
         Task::new(&self.context, &self.host, "start", vm)
     }
@@ -199,7 +199,7 @@ fn an_unsure_trial_that_fails_goes_back_to_nvme_and_moves_again() {
         Some(Failure::new("The VM did not start: the agent never answered."));
     let mut task = rig.task();
     task.machine.virtio_disk = true;
-    task.machine.save_disk_place(&rig.context).unwrap();
+    task.machine.save_whole(&rig.context).unwrap();
     try_after_going_back(&rig.context, &task.machine).unwrap();
     boot(&mut task).unwrap();
     assert_eq!(

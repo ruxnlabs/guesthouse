@@ -4,26 +4,31 @@
 //! (`MAX_DRIVES`). Snapshots and Throwaway apply to the main disk only.
 
 use crate::context::Context;
+use crate::cut;
 use crate::disk_image::backing::{check_before_use, checked_chain};
 use crate::disk_image::format::DiskFormat;
 use crate::disk_image::header::looks_like_qcow2;
 use crate::disk_image::hold::hold;
-use crate::disk_image::whole::make_empty;
+use crate::disk_image::whole::{make_empty, put_in_new_place};
 use crate::disk_image::{NOT_LARGER, disk_info, disk_size_gib, lengthen};
 use crate::disk_users::{self, But, is_same_file};
-use crate::duplicate::{disk_in_use, disk_is_free};
+use crate::duplicate::{disk_in_use, disk_is_free, is_being_built};
 use crate::failure::{Failure, Result};
 use crate::host::GIB;
 use crate::library::{MAX_DISK_GIB, MIN_PLAIN_DISK_GIB};
-use crate::machine::{ExtraDisk, Kind, MAX_DRIVES, Machine};
+use crate::machine::{ExtraDisk, Kind, MACHINE_FILE, MAX_DRIVES, Machine, load_all, load_known};
+use crate::machine_save::Held;
 use crate::native_limits::{check_growing, disk_ending, raw_problem};
-use crate::network_settings::other_machines;
+use crate::own_files::{self, FileId, KnownFile, Unfinished};
+use crate::processes::running_vms;
 use crate::tasks::{State, status};
+use crate::which_machine::WhichMachine;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 const IN_USE: &str = "That disk is in use by a running VM.";
+const PART_SUFFIX: &str = ".part";
 
 /// Whether a machine's QEMU has an AHCI/SATA controller and drivers for extra virtual disks.
 pub fn can_have_extra_disks(machine: &Machine) -> bool {
@@ -52,19 +57,21 @@ fn ensure_ready_for_change(context: &Context, machine: &Machine, what: &str) -> 
 
 /// Sets the ISO file mounted as the guest's optical drive (`cd0`) while the machine is off.
 pub fn mount_iso(context: &Context, machine: &mut Machine, path: &str) -> Result<()> {
-    if !can_mount_iso(machine) {
-        return Err(Failure::new("An ISO can only be mounted on a Windows or plain machine."));
-    }
-    ensure_ready_for_change(context, machine, "The ISO")?;
-    let file = Path::new(path);
-    if !file.is_absolute() {
-        return Err(Failure(format!("{path} must be a full path on this PC.")));
-    }
-    if !file.is_file() {
-        return Err(Failure(format!("{path} is not a file on this PC.")));
-    }
-    machine.iso = path.to_owned();
-    machine.save(context)
+    machine.change(context, |machine| {
+        if !can_mount_iso(machine) {
+            return Err(Failure::new("An ISO can only be mounted on a Windows or plain machine."));
+        }
+        ensure_ready_for_change(context, machine, "The ISO")?;
+        let file = Path::new(path);
+        if !file.is_absolute() {
+            return Err(Failure(format!("{path} must be a full path on this PC.")));
+        }
+        if !file.is_file() {
+            return Err(Failure(format!("{path} is not a file on this PC.")));
+        }
+        path.clone_into(&mut machine.iso);
+        Ok(())
+    })
 }
 
 fn ensure_slot_available(machine: &Machine) -> Result<()> {
@@ -107,15 +114,22 @@ fn next_disk_path(machine: &Machine, folder: &Path) -> PathBuf {
     unreachable!("unbounded range")
 }
 
+fn ensure_room_for_disk(context: &Context, machine: &Machine) -> Result<()> {
+    ensure_ready_for_change(context, machine, "Virtual disks")?;
+    ensure_slot_available(machine)
+}
+
 /// Creates a new standalone virtual disk and attaches it to the machine.
+///
+/// It is made under a name of its own. It gets the one it is known by with the settings held, so nobody
+/// finds it before it is the machine's.
 pub fn add_virtual_disk(
     context: &Context,
     machine: &mut Machine,
     gib: u32,
     folder: Option<&Path>,
 ) -> Result<ExtraDisk> {
-    ensure_ready_for_change(context, machine, "Virtual disks")?;
-    ensure_slot_available(machine)?;
+    ensure_room_for_disk(context, machine)?;
     if !(MIN_PLAIN_DISK_GIB..=MAX_DISK_GIB).contains(&gib) {
         return Err(Failure(format!(
             "The disk size must be a whole number from {MIN_PLAIN_DISK_GIB} to {MAX_DISK_GIB} GiB."
@@ -123,25 +137,103 @@ pub fn add_virtual_disk(
     }
     let dir = target_folder(context, machine, folder)?;
     fs::create_dir_all(&dir)?;
-    let path = next_disk_path(machine, &dir);
-    let path_str = path.to_string_lossy().into_owned();
-    make_empty(&path, DiskFormat::for_new(machine), u64::from(gib) * GIB)
-        .map_err(|failure| Failure(format!("The virtual disk could not be made: {}", failure.0)))?;
-    let added = ExtraDisk { path: path_str, made: true };
-    machine.extra_disks.push(added.clone());
-    if let Err(failure) = machine.save(context) {
-        machine.extra_disks.pop();
-        let _ = fs::remove_file(&path);
+    check_not_being_built(context, &dir)?;
+    let format = DiskFormat::for_new(machine);
+    let made = own_files::begin(context, machine, &dir.join("disk"), PART_SUFFIX)?;
+    let added = make_empty(&made.file.path, format, u64::from(gib) * GIB)
+        .map_err(|failure| Failure(format!("The virtual disk could not be made: {}", failure.0)))
+        .and_then(|()| put_in_machine(context, machine, &made, &dir, format));
+    if added.is_err() {
+        made.give_up();
+    }
+    added
+}
+
+fn check_not_being_built(context: &Context, path: &Path) -> Result<()> {
+    if !is_being_built(context, path)? {
+        return Ok(());
+    }
+    Err(Failure(format!(
+        "{} is where a machine is being made, or was when that was cut short, and goes with it.",
+        path.display()
+    )))
+}
+
+/// Gives the disk `made` its name in `dir` and the machine the disk, or takes away what is still nobody's.
+fn put_in_machine(
+    context: &Context,
+    machine: &mut Machine,
+    made: &Unfinished,
+    dir: &Path,
+    format: DiskFormat,
+) -> Result<ExtraDisk> {
+    let mut held = Held::of(context, &machine.which())?;
+    ensure_room_for_disk(context, &held.machine)?;
+    check_format(&held.machine, format)?;
+    let path = next_disk_path(&held.machine, dir);
+    let added = ExtraDisk { path: path.to_string_lossy().into_owned(), made: true };
+    held.machine.extra_disks.push(added.clone());
+    made.is_to_be(&path, &held.machine.folder(context).join(MACHINE_FILE))?;
+    let mut put = || {
+        cut::io()?;
+        put_in_new_place(&made.file.path, &path)?;
+        cut::io()?;
+        held.save()
+    };
+    // It can have its name by the time either of them fails.
+    if let Err(failure) = put() {
+        if disk_users::check_file(context, &path, But::Nobody).is_ok() {
+            KnownFile { path, id: made.file.id.clone() }.remove();
+        }
         return Err(failure);
     }
+    cut::point();
+    // While nobody can take the disk off the machine.
+    made.end();
+    *machine = held.release();
     Ok(added)
+}
+
+/// Refuses a disk that was made or looked at as `format` for a machine that has gone to its other backend.
+fn check_format(machine: &Machine, format: DiskFormat) -> Result<()> {
+    if DiskFormat::for_new(machine) == format {
+        return Ok(());
+    }
+    Err(Failure::new("The machine was switched to its other backend meanwhile. Try again."))
 }
 
 /// Attaches an existing standalone virtual disk file to the machine. Which format it is read in is the
 /// machine's, and never what the file looks like: one of the other format is refused.
 pub fn attach_virtual_disk(context: &Context, machine: &mut Machine, path: &str) -> Result<ExtraDisk> {
-    ensure_ready_for_change(context, machine, "Virtual disks")?;
-    ensure_slot_available(machine)?;
+    let format = DiskFormat::for_new(machine);
+    check_to_attach(context, machine, path)?;
+    let file = Path::new(path);
+    // These can wait for a program that has the disk, or read all of its header.
+    if format == DiskFormat::Raw {
+        if let Some(problem) = raw_problem(file) {
+            return Err(Failure(problem));
+        }
+        hold(file).map_err(|why| why.failure(file, IN_USE))?;
+    } else {
+        if !looks_like_qcow2(file) {
+            return Err(Failure(format!("{path} must be a qcow2 virtual disk.")));
+        }
+        checked_chain(file, &[])?;
+        disk_info(path, DiskFormat::Qcow2)?;
+    }
+    let added = ExtraDisk::attached(path.to_owned());
+    machine.change(context, |machine| {
+        check_to_attach(context, machine, path)?;
+        check_format(machine, format)?;
+        machine.extra_disks.push(added.clone());
+        Ok(())
+    })?;
+    Ok(added)
+}
+
+/// All that stands against the disk but what is in it.
+fn check_to_attach(context: &Context, machine: &Machine, path: &str) -> Result<()> {
+    ensure_room_for_disk(context, machine)?;
     let file = Path::new(path);
     if !file.is_absolute() {
         return Err(Failure(format!("{path} must be a full path on this PC.")));
@@ -156,72 +248,115 @@ pub fn attach_virtual_disk(context: &Context, machine: &mut Machine, path: &str)
         return Err(Failure(format!("{path} is already attached to this machine.")));
     }
     disk_users::check_stands_by_itself(context, file)?;
-    if let Some(other) = other_machines(context)
-        .into_iter()
-        .find(|other| other.disk == path || other.extra_disks.iter().any(|disk| disk.path == path))
-    {
-        return Err(Failure(format!("{path} is in use by {}, which is running.", other.name)));
+    check_not_being_built(context, file)?;
+    if own_files::is_unfinished(context, file) {
+        return Err(Failure(format!(
+            "{path} is a file Guesthouse is still at work on, or was when it was cut short."
+        )));
     }
-    if DiskFormat::for_new(machine) == DiskFormat::Raw {
-        if let Some(problem) = raw_problem(file) {
-            return Err(Failure(problem));
-        }
-        hold(file).map_err(|why| why.failure(file, IN_USE))?;
-    } else {
-        if !looks_like_qcow2(file) {
-            return Err(Failure(format!("{path} must be a qcow2 virtual disk.")));
-        }
-        checked_chain(file, &[])?;
-        disk_info(path, DiskFormat::Qcow2)?;
+    let has_it = |other: &Machine| {
+        let extra = other.extra_disks.iter().map(|disk| &disk.path);
+        extra.chain([&other.disk]).any(|disk| is_same_file(file, disk.as_ref()))
+    };
+    // In any slot: whoever attaches a disk has none, and is no task in one either.
+    let running = running_vms(context);
+    let runs = |other: &Machine| other.id != machine.id && running.values().any(|vm| vm.runs(other));
+    match load_all(context).0.into_iter().filter(runs).find(has_it) {
+        Some(other) => Err(Failure(format!("{path} is in use by {}, which is running.", other.name))),
+        None => Ok(()),
     }
-    let added = ExtraDisk::attached(path.to_owned());
-    machine.extra_disks.push(added.clone());
-    if let Err(failure) = machine.save(context) {
-        machine.extra_disks.pop();
-        return Err(failure);
-    }
-    Ok(added)
 }
 
-/// Detaches an extra virtual disk from the machine, optionally deleting its image file.
+/// An extra disk that its user chose something for: which machine's, by which name, and which file that was.
+/// That is what is done, or nothing: by then the name can be another disk's, and the id another machine's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenDisk {
+    pub which: WhichMachine,
+    pub path: String,
+    file: Option<FileId>,
+}
+
+impl ChosenDisk {
+    pub fn of(machine: &Machine, path: &str) -> Self {
+        Self { which: machine.which(), path: path.to_owned(), file: FileId::of(Path::new(path)).ok() }
+    }
+
+    /// Refuses if the machine doesn't have it, or if that name is another file's by now. A disk whose drive was
+    /// away then or is now can only be let go of (`may_be_away`).
+    fn check(&self, machine: &Machine, may_be_away: bool) -> Result<()> {
+        let path = &self.path;
+        if !machine.extra_disks.iter().any(|disk| disk.path == *path) {
+            return Err(Failure(format!("{path} is not attached to this machine.")));
+        }
+        let now = FileId::of(Path::new(path)).ok();
+        let is_it = match (&self.file, &now) {
+            (Some(then), Some(now)) => then.is_same(now),
+            (None, None) => true,
+            _ => may_be_away,
+        };
+        if is_it {
+            return Ok(());
+        }
+        Err(Failure(format!(
+            "{path} is not the disk it was when you chose it, so nothing was done. Look again."
+        )))
+    }
+}
+
+/// [`remove_chosen_disk`] for the disk that the machine has by this name now.
 pub fn remove_virtual_disk(
     context: &Context,
     machine: &mut Machine,
     path: &str,
     delete_file: bool,
 ) -> Result<()> {
-    ensure_off(context, machine)?;
-    if !machine.extra_disks.iter().any(|disk| disk.path == path) {
-        return Err(Failure(format!("{path} is not attached to this machine.")));
-    }
-    let mut after = machine.clone();
-    after.extra_disks.retain(|disk| disk.path != path);
-    if delete_file {
-        disk_users::check_file(context, Path::new(path), But::After(&after))?;
-    }
-    let format = DiskFormat::of(machine, path);
-    // Held until it is gone, so no VM starts with it meanwhile.
-    let _held = if delete_file && format == DiskFormat::Raw {
-        Some(hold(Path::new(path)).map_err(|why| why.failure(Path::new(path), IN_USE))?)
-    } else if delete_file && let Some(refused) = disk_in_use(path, format, IN_USE) {
-        return Err(refused);
-    } else {
-        None
-    };
-    after.save(context)?;
-    *machine = after;
-    if delete_file && Path::new(path).exists() {
-        fs::remove_file(path)?;
-    }
+    *machine = remove_chosen_disk(context, &ChosenDisk::of(machine, path), delete_file)?;
     Ok(())
 }
 
-/// Grows an attached extra virtual disk to `new_gib` GiB while the VM is off.
-pub fn grow_virtual_disk(context: &Context, machine: &Machine, path: &str, new_gib: u32) -> Result<()> {
-    ensure_ready_for_change(context, machine, "Virtual disks")?;
-    if !machine.extra_disks.iter().any(|disk| disk.path == path) {
-        return Err(Failure(format!("{path} is not attached to this machine.")));
+/// Detaches an extra virtual disk from its machine, optionally deleting its image file. That goes while the
+/// settings are still held, so nobody attaches it again first.
+pub fn remove_chosen_disk(context: &Context, chosen: &ChosenDisk, delete_file: bool) -> Result<Machine> {
+    let path = chosen.path.as_str();
+    let format = DiskFormat::of(&load_known(context, &chosen.which)?, path);
+    // Kept from any VM until it is gone. Whoever has it now is waited for a moment.
+    let kept_off = if delete_file && format == DiskFormat::Raw {
+        Some(hold(Path::new(path)).map_err(|why| why.failure(Path::new(path), IN_USE)))
+    } else if delete_file {
+        disk_in_use(path, format, IN_USE).map(Err)
+    } else {
+        None
+    };
+    let mut held = Held::of(context, &chosen.which)?;
+    ensure_off(context, &held.machine)?;
+    chosen.check(&held.machine, !delete_file)?;
+    held.machine.extra_disks.retain(|disk| disk.path != path);
+    if delete_file {
+        disk_users::check_file(context, Path::new(path), But::After(&held.machine))?;
     }
+    let _kept_off = kept_off.transpose()?;
+    own_files::let_go(context, &held.machine, Path::new(path))?;
+    held.save()?;
+    let gone = if delete_file && Path::new(path).exists() { fs::remove_file(path) } else { Ok(()) };
+    let machine = held.release();
+    gone?;
+    Ok(machine)
+}
+
+/// [`grow_chosen_disk`] for the disk that the machine has by this name now.
+pub fn grow_virtual_disk(context: &Context, machine: &Machine, path: &str, new_gib: u32) -> Result<()> {
+    grow(context, machine, &ChosenDisk::of(machine, path), new_gib)
+}
+
+/// Grows an attached extra virtual disk to `new_gib` GiB while the VM is off.
+pub fn grow_chosen_disk(context: &Context, chosen: &ChosenDisk, new_gib: u32) -> Result<()> {
+    grow(context, &load_known(context, &chosen.which)?, chosen, new_gib)
+}
+
+fn grow(context: &Context, machine: &Machine, chosen: &ChosenDisk, new_gib: u32) -> Result<()> {
+    let path = chosen.path.as_str();
+    ensure_ready_for_change(context, machine, "Virtual disks")?;
+    chosen.check(machine, false)?;
     check_growing(machine, path)?;
     if new_gib > MAX_DISK_GIB {
         return Err(Failure(format!("The largest disk here is {MAX_DISK_GIB} GiB.")));
@@ -240,6 +375,10 @@ pub fn grow_virtual_disk(context: &Context, machine: &Machine, path: &str, new_g
     lengthen(machine, path, new_gib)
         .map_err(|failure| Failure(format!("The virtual disk did not grow: {}", failure.0)))
 }
+
+#[cfg(test)]
+#[path = "extra_disks_tests.rs"]
+mod making_tests;
 
 #[cfg(test)]
 mod tests {
@@ -285,13 +424,16 @@ mod tests {
         assert!(mount_iso(&context, &mut vm, iso.to_str().unwrap()).is_err());
 
         let mut ubuntu = Machine { kind: Kind::Linux, ..machine(&context, "ub") };
+        ubuntu.save(&context).unwrap();
         assert!(mount_iso(&context, &mut ubuntu, iso.to_str().unwrap()).is_err());
 
         let mut android =
             Machine { kind: Kind::Plain, android_data: "/a.qcow2".into(), ..machine(&context, "and") };
+        android.save(&context).unwrap();
         assert!(mount_iso(&context, &mut android, iso.to_str().unwrap()).is_err());
 
         let mut mac = Machine { kind: Kind::Plain, opencore: "/oc.qcow2".into(), ..machine(&context, "mac") };
+        mac.save(&context).unwrap();
         assert!(mount_iso(&context, &mut mac, iso.to_str().unwrap()).is_err());
     }
 
@@ -316,8 +458,10 @@ mod tests {
         assert!(d2.path.ends_with("disk-2.qcow2"));
 
         vm.drives.push(Drive::new("host-drive"));
+        vm.save(&context).unwrap();
         assert!(add_virtual_disk(&context, &mut vm, 1, None).is_err(), "combined limit reached");
         vm.drives.clear();
+        vm.save(&context).unwrap();
 
         grow_virtual_disk(&context, &vm, &d1.path, 2).unwrap();
         assert_eq!(disk_size_gib(&d1.path, DiskFormat::Qcow2).unwrap(), 2.0);
@@ -493,6 +637,7 @@ mod tests {
             extra_disks: vec![ExtraDisk::attached(path.clone())],
             ..machine(&context, "win")
         };
+        vm.save(&context).unwrap();
         let other = crate::disk_image::hold::tests::RawDiskUser::of(&own);
         assert!(remove_virtual_disk(&context, &mut vm, &path, true).unwrap_err().0.contains("in use"));
         assert!(own.exists() && vm.extra_disks.len() == 1);
@@ -540,5 +685,43 @@ mod tests {
         assert!(added.path.ends_with(".qcow2") && looks_like_qcow2(Path::new(&added.path)));
         // Nor is one it has by another name read as raw.
         assert_eq!(DiskFormat::of(&vm, "/m/disk.img"), DiskFormat::Qcow2);
+    }
+
+    /// Whoever looks for disks to attach finds none that is still being made, and none is taken away again.
+    #[test]
+    fn a_new_disk_has_its_name_only_once_it_is_the_machines() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut vm = Machine { kind: Kind::Plain, ..machine(&context, "lab") };
+        vm.save(&context).unwrap();
+        let folder = vm.folder(&context);
+        let names = || crate::machine::sorted_names(&folder);
+        let before = names();
+        let held = Held::of(&context, &vm.which()).unwrap();
+        std::thread::scope(|scope| {
+            let adding = scope.spawn(|| add_virtual_disk(&context, &mut vm.clone(), 1, None));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let is_made = |name: &String| name.ends_with(PART_SUFFIX) && looks_like_qcow2(&folder.join(name));
+            while !names().iter().any(is_made) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!names().contains(&"disk-2.qcow2".to_owned()), "{:?}", names());
+            drop(held);
+            let added = adding.join().unwrap().unwrap();
+            assert!(looks_like_qcow2(Path::new(&added.path)));
+        });
+        assert_eq!(names().len(), before.len() + 1, "the disk and nothing beside it: {:?}", names());
+        // The machine went to its other backend while the next one was made.
+        let copy = crate::machine::load(&context, "lab").unwrap();
+        let after = names();
+        vm.change(&context, |machine| {
+            machine.vmm_backend = crate::vmm_backend::VmmBackend::Native;
+            machine.disk_format = Some(DiskFormat::Raw);
+            Ok(())
+        })
+        .unwrap();
+        let refused = add_virtual_disk(&context, &mut copy.clone(), 1, None).unwrap_err();
+        assert!(refused.0.contains("other backend meanwhile"), "{refused}");
+        assert_eq!(names(), after);
     }
 }

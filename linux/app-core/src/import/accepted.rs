@@ -15,7 +15,8 @@
 //! - `ssh/id` and `ssh/id.pub`: the key this PC's ssh logs in to an Ubuntu guest with.
 //!
 //! Carried once checked, and left out with a note if they fail:
-//! - `guest.token`, `guest.token.next`: an agent token, as the app makes them.
+//! - `guest.token`, `guest.token.next`: an agent token, as the app makes them. The same two in
+//!   `snapshots/TAG.state/`: the ones that snapshot's Windows has, for going back to it.
 //! - `windows-password`, `seed/desk-password`: one line, as an account's password must be.
 //!
 //! Made again here from what they hold:
@@ -170,7 +171,9 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
         let in_snapshot_notes =
             parent.strip_prefix("snapshots/").and_then(|notes| notes.strip_suffix(SNAPSHOT_NOTES));
         let note = path.file_name().and_then(|note| note.to_str()).unwrap_or_default();
-        if in_snapshot_notes.is_some_and(super::is_snapshot_tag) && is_guest_note(note) {
+        if in_snapshot_notes.is_some_and(super::is_snapshot_tag)
+            && (is_guest_note(note) || TOKENS.contains(&note))
+        {
             return Some(Handling::Small);
         }
     }
@@ -259,6 +262,8 @@ fn drop_half_snapshots(snapshots: &Path, firmware: bool, notes: &mut Vec<String>
 pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> Result<()> {
     const BAD_TOKEN: &str =
         "The agent's token in the export wasn't one, so the app can't reach the guest's agent.";
+    const BAD_SNAPSHOT_TOKEN: &str = "A snapshot's token of the agent wasn't one in the export, so the app may \
+                                      not reach the guest's agent after going back to it.";
     const BAD_PASSWORD: &str = "The account's password in the export wasn't one, so it was left out.";
     for file in TOKENS {
         keep_if(folder, file, |text| !is_token(text), BAD_TOKEN, notes)?;
@@ -276,6 +281,9 @@ pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> 
         let path = entry.path();
         if path.is_dir() && path.to_string_lossy().ends_with(SNAPSHOT_NOTES) {
             remake_notes(&path)?;
+            for file in TOKENS {
+                keep_if(&path, file, |text| !is_token(text), BAD_SNAPSHOT_TOKEN, notes)?;
+            }
         }
         if path.extension().is_some_and(|kind| kind == "json") {
             let said: Value =

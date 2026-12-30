@@ -16,7 +16,7 @@ pub mod usb;
 use crate::app::{App, Message};
 use facts::DevicesFacts;
 use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
-use guesthouse_app_core::library::{delete, kept_elsewhere, left_behind, remove_entry};
+use guesthouse_app_core::library::{Removal, delete, kept_elsewhere, left_behind, remove_entry};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::State;
@@ -56,8 +56,8 @@ pub struct DevicesState {
 /// A question the area asks in a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
-    /// Delete the machine with its disk (`owned`), or forget its entry.
-    Remove { owned: bool },
+    /// Delete the machine with its disk (`owned`), or forget its entry: the machine that was asked about.
+    Remove { owned: bool, agreed: Removal },
     /// A device this user can't open: the commands that give it, run as root.
     RootStep { body: String, commands: String },
     /// Host VFIO setup commands for a PCI passthrough device and its IOMMU group.
@@ -276,9 +276,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
             let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == id) else {
                 return;
             };
-            let owned = facts.owns_files;
+            let (owned, agreed) = (facts.owns_files, facts.removal.clone());
             if off {
-                app.areas.devices.question = Some((id, Asked::Remove { owned }));
+                app.areas.devices.question = Some((id, Asked::Remove { owned, agreed }));
             }
         }
         DevicesAction::UseWindowsDriver(key) if running => usb::driver::ask(app, &key),
@@ -453,6 +453,17 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
     }
 }
 
+/// Another machine has this id now: see `App::is_another`.
+pub fn forget(app: &mut App, id: &str) {
+    let state = &mut app.areas.devices;
+    if state.question.as_ref().is_some_and(|(about, _)| about == id) {
+        state.question = None;
+        state.plugins.package = None;
+    }
+    state.remove_asked = state.remove_asked.take().filter(|asked| asked != id);
+    state.facts = state.facts.take().filter(|facts| facts.machine != id);
+}
+
 fn answered(app: &mut App, yes: bool) {
     let Some((id, asked)) = app.areas.devices.question.take() else { return };
     if !yes {
@@ -462,12 +473,12 @@ fn answered(app: &mut App, yes: bool) {
     let Some(machine) = app.entry(&id).map(|entry| entry.machine.clone()) else { return };
     match asked {
         Asked::RemovePrinter(generation, receipt) => printers::remove(app, generation, &receipt),
-        Asked::Remove { owned } => {
+        Asked::Remove { owned, agreed } => {
             app.areas.devices.removing = Some(id.clone());
             let what = if owned { "delete" } else { "remove" };
             app.jobs.spawn(format!("{what} {id}"), move |context| {
                 let kept = kept_elsewhere(context, &machine);
-                let done = if owned { delete(context, &machine) } else { remove_entry(context, &machine) };
+                let done = if owned { delete(context, &agreed) } else { remove_entry(context, &agreed) };
                 let done = done.map(|()| left_behind(context, &machine, &kept)).map_err(|failure| failure.0);
                 Message::Devices(DevicesMsg::Removed(machine.id.clone(), done))
             });

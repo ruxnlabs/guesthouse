@@ -7,8 +7,8 @@
 //! therefore takes in what QEMU has sent, on every channel, until there is room. What it took in
 //! is handled once the frame in hand is done, in the order it came.
 //!
-//! It takes in only so much ([`MOST_TAKEN_IN`]), as a guest that doesn't take its answers can go on
-//! sending. Past that the connection closes, as neither side would ever read again.
+//! It takes in only so much ([`MOST_TAKEN_IN`]). Past that the connection closes, as neither side
+//! would ever read again.
 //!
 //! None of this is for Guesthouse's own VMM, which never waits to write. It stops taking the guest's
 //! packets once its queue for the daemon is full, and always goes on reading, so what it has sent
@@ -24,9 +24,8 @@ use std::time::Duration;
 
 /// The most bytes a send without room takes in from one of QEMU's channels. QEMU takes no packets of
 /// the guest while 16 MiB of answers wait for it, so a guest that takes its answers stays far below
-/// this. The frames being handled when a send gets
-/// stuck are held as well, and those were taken in under the same limit, so a channel never holds
-/// more than twice this.
+/// this. The frames being handled when a send gets stuck are held as well, and those were taken in
+/// under the same limit, so a channel never holds more than twice this.
 const MOST_TAKEN_IN: usize = 64 << 20;
 
 pub(crate) struct Connection {

@@ -139,16 +139,12 @@ fn make_files(context: &Context, new: &NewAndroid, machine: &Machine) -> Result<
 
 /// Makes an Android machine's folder and disks, ready to start.
 pub fn create_android(context: &Context, new: &NewAndroid) -> Result<Machine> {
-    let machine = planned(context, new);
-    if let Some(problem) = create_problems(context, new, &machine).into_iter().next() {
-        return Err(Failure(problem));
-    }
-    fs::create_dir_all(machine.folder(context))?;
-    if let Err(failure) = make_files(context, new, &machine).and_then(|()| machine.save(context)) {
-        let _ = fs::remove_dir_all(machine.folder(context));
-        return Err(failure);
-    }
-    Ok(machine)
+    let plan = || {
+        let machine = planned(context, new);
+        let problem = create_problems(context, new, &machine).into_iter().next();
+        problem.map_or(Ok(machine), |problem| Err(Failure(problem)))
+    };
+    crate::new_folder::make_new(context, plan, |context, machine| make_files(context, new, machine))
 }
 
 #[cfg(test)]

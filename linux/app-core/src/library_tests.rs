@@ -1,6 +1,6 @@
 //! More of what removing a machine does.
 
-use crate::library::{delete, left_behind, remove_entry, will_stay_text};
+use crate::library::{Removal, delete, left_behind, remove_entry, will_stay_text};
 use crate::machine::{ExtraDisk, Machine};
 use crate::testing::{Scratch, scratch_context};
 use std::fs;
@@ -34,13 +34,13 @@ fn a_disk_that_a_vm_outside_the_app_has_open_is_not_deleted() {
     // Looking at the disk meanwhile would take the lock from it, so it is only given time.
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(holder.try_wait().unwrap().is_none(), "the holder took the disk");
-    let refused = delete(&context, &held);
+    let refused = delete(&context, &Removal::of(&context, &held));
     let _ = holder.kill();
     let _ = holder.wait();
     let said = refused.unwrap_err().0;
     assert!(said.contains("in use by a VM"), "{said}");
     assert!(disk.exists());
-    delete(&context, &held).unwrap();
+    delete(&context, &Removal::of(&context, &held)).unwrap();
     assert!(!folder.exists());
 }
 
@@ -71,13 +71,13 @@ fn a_new_machine_with_a_removed_ones_id_has_none_of_its_usb_aliases() {
     fs::write(&vars, "v").unwrap();
     let owned = Machine::new("owned", "Owned", &disk.to_string_lossy(), &vars.to_string_lossy());
     let elsewhere = Machine::new("far", "Far", "/elsewhere/disk.qcow2", "/elsewhere/vars.fd");
-    type Removal = fn(&crate::context::Context, &Machine) -> crate::Result<()>;
-    let removals: [(&Machine, Removal); 2] = [(&owned, delete), (&elsewhere, remove_entry)];
+    type Remove = fn(&crate::context::Context, &Removal) -> crate::Result<()>;
+    let removals: [(&Machine, Remove); 2] = [(&owned, delete), (&elsewhere, remove_entry)];
     for (machine, remove) in removals {
         machine.save(&context).unwrap();
         save_alias(&context, machine, &device, "Desk sensor", true).unwrap();
         assert_eq!(alias(machine), "Desk sensor");
-        remove(&context, machine).unwrap();
+        remove(&context, &Removal::of(&context, machine)).unwrap();
         assert!(!machine.folder(&context).exists());
         assert_eq!(alias(machine), "", "{} took its aliases with it", machine.id);
     }
@@ -103,7 +103,7 @@ fn whoever_deletes_a_machine_is_told_which_of_its_disks_are_still_there_and_wher
     assert_eq!(will_stay_text(&context, &machine, true), format!("Its extra disk stays: {far}"));
     let entry_only = will_stay_text(&context, &machine, false);
     assert!(entry_only.contains(&inside("data.qcow2")) && entry_only.contains(&far), "{entry_only}");
-    delete(&context, &machine).unwrap();
+    delete(&context, &Removal::of(&context, &machine)).unwrap();
     let told = left_behind(&context, &machine, &[]).unwrap();
     assert!(told.contains("Many is gone") && told.contains(&far) && !told.contains("data.qcow2"), "{told}");
     assert!(!told.contains(&gone), "nobody can say that it is still there");

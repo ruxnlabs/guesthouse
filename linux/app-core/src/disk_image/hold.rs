@@ -89,7 +89,7 @@ pub(crate) fn hold(disk: &Path) -> Result<HeldDisk, NotHeld> {
     hold_within(disk, LAST_USER_LEAVES)
 }
 
-fn hold_within(disk: &Path, patience: Duration) -> Result<HeldDisk, NotHeld> {
+pub(crate) fn hold_within(disk: &Path, patience: Duration) -> Result<HeldDisk, NotHeld> {
     let Some((file, writable)) = open_disk(disk).map_err(NotHeld::Unknown)? else {
         return Ok(HeldDisk { file: None });
     };

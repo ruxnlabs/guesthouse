@@ -83,7 +83,7 @@ fn on_qemu(scratch: &Scratch, context: &Context) -> Machine {
         ..Machine::new("win", "Win", &name("disk.qcow2"), &name("vars.fd"))
     };
     machine.save(context).unwrap();
-    machine
+    machine.with_its_folder(context)
 }
 
 fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
@@ -266,7 +266,7 @@ fn going_back_to_the_old_disk_is_at_once_and_keeps_the_new_one() {
     fs::write(native.folder(&context).join("nvme-refused"), "why").unwrap();
     let mut moved = native.clone();
     (moved.nvme, moved.virtio_disk) = (false, true);
-    moved.save_disk_place(&context).unwrap();
+    moved.save_whole(&context).unwrap();
     let vm = RawDiskUser::of(Path::new(&native.disk));
     assert!(gone_back(&context).unwrap_err().0.contains("in use"));
     drop(vm);
@@ -355,9 +355,9 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
     Machine { kind: Kind::Plain, share: share.clone(), ..machine.clone() }.save(&context).unwrap();
     refused("can't give this guest its shared folder");
     // Its first start on QEMU moves its card, and the native backend has none it knows before.
-    Machine { virtio_net: false, ..machine.clone() }.save_disk_place(&context).unwrap();
+    Machine { virtio_net: false, ..machine.clone() }.save_whole(&context).unwrap();
     refused("which moves it to the virtio network card");
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     let vm = RawDiskUser::of_qcow2(Path::new(&machine.disk));
     refused("in use");
     drop(vm);
@@ -436,14 +436,14 @@ fn a_windows_on_virtio_is_told_to_leave_it_first_and_switched_once_it_has_starte
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = Machine { virtio_disk: true, ..on_qemu(&scratch, &context) };
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     let refused = switched(&context, VmmBackend::Native).unwrap_err().0;
     assert!(refused.contains("guesthouse-vm set win virtio-disk off, then start"), "{refused}");
     assert_eq!(load(&context, "win").unwrap(), machine);
     // As its next start leaves it, and then as that start is over.
     crate::actions::leave_virtio(&context, &machine).unwrap();
     let on_nvme = Machine { virtio_disk: false, ..machine };
-    on_nvme.save_disk_place(&context).unwrap();
+    on_nvme.save_whole(&context).unwrap();
     crate::actions::leave_virtio(&context, &on_nvme).unwrap();
     let [trial, _] = nvme_state_files(&context, &on_nvme);
     fs::write(&trial, "").unwrap();
@@ -477,7 +477,13 @@ fn disks_elsewhere_are_written_beside_what_they_are_and_all_stay() {
     let extra_disks = vec![ExtraDisk::attached(name(&shared))];
     let machine = Machine { disk: name(&link), extra_disks: extra_disks.clone(), ..machine };
     machine.save(&context).unwrap();
-    let other = Machine { id: "other".into(), name: "Other".into(), disk: name(&shared), ..machine.clone() };
+    let other = Machine {
+        id: "other".into(),
+        name: "Other".into(),
+        disk: name(&shared),
+        read_from: crate::which_machine::ReadFrom::default(),
+        ..machine.clone()
+    };
     Machine { extra_disks: Vec::new(), ..other }.save(&context).unwrap();
     // Somebody's file has the name the new disk would get.
     let theirs = scratch.write("big drive/system.raw", "somebody's");
@@ -506,15 +512,15 @@ fn a_copy_and_an_export_leave_the_old_disk_out_and_a_machine_is_not_deleted_with
     let file = scratch.path("out.guesthouse");
     exported(&context, &native, &file).unwrap();
     assert!(fs::metadata(&file).unwrap().len() < 2 * MIB, "neither the old disk nor any hole");
-    let refused = library::delete(&context, &native).unwrap_err().0;
+    let refused = library::delete(&context, &crate::library::Removal::of(&context, &native)).unwrap_err().0;
     assert!(refused.contains(&before.disk) && refused.contains("old-disk"), "{refused}");
     // As long as it is there, whether the machine knows it or not. A real one is large.
     fs::File::options().write(true).open(&before.disk).unwrap().set_len(2 * MIB).unwrap();
     forgotten(&mut task(&context, FORGET_TASK)).unwrap();
-    let refused = library::delete(&context, &native).unwrap_err().0;
+    let refused = library::delete(&context, &crate::library::Removal::of(&context, &native)).unwrap_err().0;
     assert!(refused.contains(&before.disk) && !refused.contains("disk.raw"), "{refused}");
     fs::rename(&before.disk, scratch.path("mine.qcow2")).unwrap();
-    library::delete(&context, &native).unwrap();
+    library::delete(&context, &crate::library::Removal::of(&context, &native)).unwrap();
     assert!(!native.folder(&context).exists());
 }
 
@@ -543,7 +549,8 @@ fn a_setting_changed_while_the_disks_are_written_stays_and_another_disk_stops_th
     let machine = on_qemu(&scratch, &context);
     let setup = Setup { backend: VmmBackend::Native, disk: "/new.raw".into(), ..Setup::of(&machine) };
     Machine { start_snapshots: 1, ..machine.clone() }.save(&context).unwrap();
-    let next = as_saved(&context, &machine, &setup).unwrap();
+    let switch = || put_on(&context, &machine, &setup);
+    let next = switch().unwrap();
     assert_eq!((next.start_snapshots, Setup::of(&next)), (1, setup.clone()));
     for other in [
         Machine { extra_disks: vec![ExtraDisk::attached("/x.qcow2".into())], ..machine.clone() },
@@ -555,8 +562,8 @@ fn a_setting_changed_while_the_disks_are_written_stays_and_another_disk_stops_th
         Machine { installing: true, ..machine.clone() },
         Machine { kind: Kind::Plain, ..machine.clone() },
     ] {
-        other.save_disk_place(&context).unwrap();
-        let why = as_saved(&context, &machine, &setup).unwrap_err();
+        other.save_whole(&context).unwrap();
+        let why = switch().unwrap_err();
         assert!(why.0.contains("changed during the switch"), "{why}");
         assert_eq!(load(&context, "win").unwrap(), other);
     }
@@ -667,6 +674,22 @@ fn a_file_of_somebodys_in_the_folders_of_a_switch_stays_and_holds_no_start_up() 
     let said = old_disk::undo_cut_short(&context, &load(&context, "win").unwrap()).unwrap().unwrap();
     assert!(said.contains("old-disk.new is not all Guesthouse's") && !new.join("vars.fd").exists(), "{said}");
     assert_eq!(fs::read_to_string(new.join("mine.raw")).unwrap(), "mine");
+}
+
+/// The power went while the record of what is kept was written.
+#[test]
+fn a_switch_cut_short_at_its_record_can_be_made_again() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = on_qemu(&scratch, &context);
+    let new = machine.folder(&context).join("old-disk.new");
+    fs::create_dir(&new).unwrap();
+    for left in ["record.json.123-0.new", "record.json.new"] {
+        fs::write(new.join(left), "{\"ke").unwrap();
+    }
+    assert_eq!(old_disk::undo_cut_short(&context, &machine).unwrap(), None);
+    assert!(!new.exists());
+    switched(&context, VmmBackend::Native).unwrap();
 }
 
 /// A link in one of those folders leads to what somebody else has.
@@ -787,4 +810,29 @@ fn going_back_without_all_that_goes_with_the_disk_is_refused_before_anything_cha
         fs::File::options().write(true).open(&native.disk).unwrap().set_len(64 * MIB).unwrap();
     }
     gone_back(&context).unwrap();
+}
+
+/// The machine moved on to another token on the disk it was switched to, and goes there and back.
+#[test]
+fn each_disk_of_a_switch_keeps_the_token_its_windows_has() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let folder = on_qemu(&scratch, &context).folder(&context);
+    let [token, next] = ["guest.token", "guest.token.next"].map(|name| folder.join(name));
+    let [first, moved] = ["1", "2"].map(|digit| digit.repeat(32));
+    fs::write(&token, &first).unwrap();
+    fs::write(&next, &moved).unwrap();
+    let read = |file: &Path| fs::read_to_string(file).unwrap().trim().to_owned();
+    let private = |file: &Path| fs::metadata(file).unwrap().mode() & 0o777 == 0o600;
+    switched(&context, VmmBackend::Native).unwrap();
+    for name in ["guest.token", "guest.token.next"] {
+        assert!(private(&folder.join("old-disk/state").join(name)));
+    }
+    fs::rename(&next, &token).unwrap();
+    gone_back(&context).unwrap();
+    assert_eq!((read(&token), read(&next)), (first, moved.clone()));
+    assert!(folder.join("guest.token.next.again").is_file());
+    gone_back(&context).unwrap();
+    assert!(read(&token) == moved && private(&token));
 }

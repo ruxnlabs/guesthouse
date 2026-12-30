@@ -447,18 +447,21 @@ pub fn install(task: &mut Task) -> Result<()> {
     if let Err(why) = install_windows(task, &mut attempt) {
         return Err(if direct { attempt.failed(task, why) } else { why });
     }
-    let installed =
-        Machine { installing: false, windows_server: None, iso: String::new(), ..task.machine.clone() };
+    // Its other settings can have been changed while Windows was installed.
+    let installed = |machine: &mut Machine| {
+        (machine.installing, machine.windows_server) = (false, None);
+        machine.iso.clear();
+        Ok(())
+    };
     if direct {
         // Force Off can kill the task during shutdown, even before Windows replies.
         // The next action must already be a start, or it would erase this Windows.
-        attempt.finished(task.context, &installed)?;
+        task.machine = attempt.finished(task.context, &task.machine, installed)?;
     } else {
         shut_down(task)?;
         fs::remove_file(answer_disc_path(task.context, &task.machine))?;
-        installed.save(task.context)?;
+        task.machine.change(task.context, installed)?;
     }
-    task.machine = installed;
     crate::throwaway::installed(task.context, &task.machine)?;
     if direct {
         shut_down(task)?;
@@ -502,8 +505,10 @@ fn install_windows(task: &mut Task, attempt: &mut native_setup::Attempt) -> Resu
     task.step(steps::PREPARING);
     recipe::reset(task);
     // The answer file counts on it, and all that was here goes anyway.
-    task.machine.tpm = true;
-    task.machine.save(context)?;
+    task.machine.change(context, |machine| {
+        machine.tpm = true;
+        Ok(())
+    })?;
     let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
     complete_host_driver(task)?;
     if task.machine.netvsp && task.machine.vmm_backend == VmmBackend::Native {

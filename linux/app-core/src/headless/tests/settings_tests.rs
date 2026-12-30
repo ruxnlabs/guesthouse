@@ -454,37 +454,123 @@ fn vendor_id_retry_gets_a_machine_kept_on_microsofts_number_tried_again() {
     assert_eq!(read_state(&context, &machine), settled);
 }
 
+/// The command reads the machine, looks at a few things and then saves, and a switch of its backend or the
+/// app can come to its end between.
 #[test]
-fn a_change_made_here_stays_when_the_app_saves_one_of_its_own_from_an_older_copy() {
+fn a_setting_changes_nothing_else_the_file_has_got_since_the_command_read_it() {
+    use crate::disk_image::format::DiskFormat;
+    use crate::extra_disks::remove_virtual_disk;
+    use crate::machine::ExtraDisk;
+    use crate::network::{Forward, Protocol};
+    use crate::network_settings::add_forward;
+    use crate::vmm_backend::VmmBackend;
+
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    make(&context, "work", "Office PC", Kind::Plain);
-    // The app's copy, as it read the machine when it opened.
-    let known = load(&context, "work").unwrap();
-    assert_eq!(said(&context, "set work network none").1, Ok(()));
-    assert_eq!(said(&context, "set work cores 2").1, Ok(()));
-    // Then a switch in the app's viewer, on its copy.
-    let mut copy = known.clone();
-    copy.bar_stays = !known.bar_stays;
-    let saved = copy.save_changes(&context, &known).unwrap();
+    let extra = |path: &str| ExtraDisk { path: path.to_owned(), made: false };
+    let mut read = make(&context, "work", "Office PC", Kind::Plain);
+    read.extra_disks = vec![extra("/old.qcow2")];
+    read.save(&context).unwrap();
+    read.clone()
+        .change(&context, |machine| {
+            (machine.vmm_backend, machine.disk_format) = (VmmBackend::Native, Some(DiskFormat::Raw));
+            machine.disk = "/new.raw".into();
+            machine.extra_disks = vec![extra("/new-extra.raw")];
+            machine.name = "Renamed".into();
+            Ok(())
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    for (key, value) in [("start-snapshots", "2"), ("network", "none"), ("cores", "3")] {
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut out),
+        )
+        .unwrap();
+    }
+    for host in [2222, 2223] {
+        let item = Forward::new(Protocol::Tcp, host, 22);
+        read.clone().change(&context, |machine| add_forward(&context, machine, item)).unwrap();
+    }
+    let gone = remove_virtual_disk(&context, &mut read.clone(), "/old.qcow2", false).unwrap_err();
+    assert!(gone.0.contains("is not attached"), "{gone}");
+    Machine { nvme: true, ..read.clone() }.save_disk_place(&context).unwrap();
     let file = load(&context, "work").unwrap();
-    assert_eq!((file.network_mode, file.cores), (Mode::None, 2), "what was set here stays");
-    assert_eq!(file.bar_stays, !known.bar_stays, "and the app's switch is saved");
-    assert_eq!(saved, file, "the app's copy is the file now");
+    assert_eq!(
+        (file.vmm_backend, file.disk.as_str(), file.name.as_str()),
+        (VmmBackend::Native, "/new.raw", "Renamed")
+    );
+    assert_eq!(file.extra_disks, [extra("/new-extra.raw")]);
+    assert_eq!((file.start_snapshots, file.network_mode, file.cores), (2, Mode::None, 3));
+    assert_eq!(file.forwards.len(), 2, "both forwards");
+    assert!(file.nvme);
+}
+
+/// Another command or the app saves between this one's look at the machine and its own change.
+#[test]
+fn a_command_sets_all_it_says_whatever_the_machine_was_when_it_was_read() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.meminfo = scratch.write("meminfo", "MemTotal: 100000000 kB\nMemAvailable: 100000000 kB\n");
+    let read = Machine { ram_gib: 6, ..make(&context, "win", "Win", Kind::Windows) };
+    read.save(&context).unwrap();
+    let later = |machine: &mut Machine| {
+        (machine.ram_gib, machine.automatic_ram, machine.start_snapshots) = (8, true, 3);
+        Ok(())
+    };
+    crate::machine_save::change_saved(&context, &read.which(), later).unwrap();
+    let set = |key: &str, value: &str| {
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut Vec::new()),
+        )
+    };
+    // Each is what the command read, and not what the file has.
+    set("ram", "6").unwrap();
+    set("start-snapshots", "off").unwrap();
+    let file = load(&context, "win").unwrap();
+    assert_eq!((file.ram_gib, file.automatic_ram, file.start_snapshots), (6, false, 0));
 }
 
 #[test]
-fn the_apps_copy_catches_up_with_the_file_and_keeps_what_it_has_not_saved() {
+fn what_a_machine_must_be_for_a_setting_is_asked_of_the_file_and_not_of_the_copy() {
+    use crate::disk_image::format::DiskFormat;
+    use crate::vmm_backend::VmmBackend;
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    make(&context, "work", "Office PC", Kind::Plain);
-    let known = load(&context, "work").unwrap();
-    assert_eq!(said(&context, "set work network none").1, Ok(()));
-    let file = load(&context, "work").unwrap();
-    assert_eq!(known.caught_up(&known, &file).unwrap(), file);
-    let copy = Machine { cores: 3, ..known.clone() };
-    let caught_up = copy.caught_up(&known, &file).unwrap();
-    assert_eq!((caught_up.network_mode, caught_up.cores), (Mode::None, 3));
+    let read = make(&context, "win", "Win", Kind::Windows);
+    let to_native = |machine: &mut Machine| {
+        (machine.vmm_backend, machine.disk_format) = (VmmBackend::Native, Some(DiskFormat::Qcow2));
+        Ok(())
+    };
+    crate::machine_save::change_saved(&context, &read.which(), to_native).unwrap();
+    let set = |key: &str, value: &str| {
+        super::super::change::set(
+            &context,
+            read.clone(),
+            key,
+            value,
+            None,
+            &mut super::super::json_out::Output::text(&mut Vec::new()),
+        )
+        .unwrap_err()
+        .0
+    };
+    crate::machine_save::change_saved(&context, &read.which(), |machine| {
+        machine.kind = Kind::Plain;
+        Ok(())
+    })
+    .unwrap();
+    assert!(set("sound", "off").contains("only for a Windows machine"));
+    assert!(!load(&context, "win").unwrap().throwaway);
 }
 
 /// A disk built on a file by hand is started once its settings name that file, and only that one.
@@ -740,7 +826,7 @@ fn a_windows_disk_is_sent_off_virtio_and_let_back() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = Machine { nvme: true, virtio_disk: true, ..make(&context, "win", "Win", Kind::Windows) };
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     let shows = |words: &str| said(&context, "show win").0.contains(&format!("\nvirtio-disk {words}\n"));
     assert!(shows("on"));
     let (out, result) = said(&context, "set win virtio-disk off");
@@ -749,7 +835,7 @@ fn a_windows_disk_is_sent_off_virtio_and_let_back() {
     assert!(shows("on, and off from its next start"));
     assert_eq!(said(&context, "set win virtio-disk on").1, Ok(()));
     assert!(shows("on"));
-    Machine { virtio_disk: false, ..machine }.save_disk_place(&context).unwrap();
+    Machine { virtio_disk: false, ..machine }.save_whole(&context).unwrap();
     assert!(said(&context, "set win virtio-disk off").0.starts_with("Its disk is not on virtio"));
     assert!(shows("off"));
     make(&context, "work", "Office PC", Kind::Plain);
@@ -786,4 +872,65 @@ fn backend_shows_the_format_and_only_an_explicit_option_keeps_a_copy() {
     let (shown, done) = said(&context, "backend work");
     assert_eq!(done, Ok(()));
     assert!(shown.contains("qemu (raw)") && shown.contains("MiB on ext4"), "{shown}");
+}
+
+/// Reading what a disk is built on takes as long as the drives do, and others want the settings meanwhile.
+#[test]
+fn the_files_a_disk_is_built_on_are_read_before_the_settings_are_held() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = make(&context, "win", "Win", Kind::Windows);
+    let held = fs::File::open(machine.folder(&context).join(crate::machine::MACHINE_FILE)).unwrap();
+    held.lock().unwrap();
+    let began = std::time::Instant::now();
+    let missing = scratch.path("missing.qcow2").display().to_string();
+    super::super::change::set(
+        &context,
+        machine,
+        "backing-files",
+        &missing,
+        None,
+        &mut super::super::json_out::Output::text(&mut Vec::new()),
+    )
+    .unwrap_err();
+    assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+/// The disk is another one by the time the settings are had, which nobody has looked at.
+#[test]
+fn the_files_a_disk_is_built_on_are_kept_only_for_the_disk_they_were_read_from() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let [base, disk, other] = ["base", "disk", "other"].map(|name| scratch.path(&format!("{name}.qcow2")));
+    let create = |words: &[&str]| {
+        let words = [&["create", "-q", "-f", "qcow2"], words].concat();
+        assert!(std::process::Command::new("qemu-img").args(words).status().unwrap().success());
+    };
+    let [base_path, disk_path] = [&base, &disk].map(|path| path.to_str().unwrap());
+    create(&[base_path, "1G"]);
+    create(&["-F", "qcow2", "-b", base_path, disk_path]);
+    create(&[other.to_str().unwrap(), "1G"]);
+    let machine = Machine { kind: Kind::Plain, ..Machine::new("work", "Work", disk_path, "/v") };
+    machine.save(&context).unwrap();
+    let held = fs::File::open(machine.folder(&context).join(crate::machine::MACHINE_FILE)).unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|scope| {
+        let set = scope.spawn(|| {
+            super::super::change::set(
+                &context,
+                machine.clone(),
+                "backing-files",
+                base_path,
+                None,
+                &mut super::super::json_out::Output::text(&mut Vec::new()),
+            )
+        });
+        // It has read them by then, and waits. Where it is slower it reads the other disk, and refuses too.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::rename(&other, &disk).unwrap();
+        drop(held);
+        set.join().unwrap().unwrap_err();
+    });
+    assert!(load(&context, "work").unwrap().backing_files.is_empty());
+    crate::disk_image::backing::checked_chain(&disk, &[]).unwrap();
 }

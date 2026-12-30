@@ -120,13 +120,50 @@ pub(crate) struct Held<'a> {
 
 impl<'a> Held<'a> {
     pub(crate) fn of(context: &'a Context, which: &WhichMachine) -> Result<Self> {
+        Self::of_any(context, which, true)
+    }
+
+    /// The same for whoever has reserved the machine, which nobody else gets then.
+    pub(crate) fn of_reserved(context: &'a Context, reserved: &crate::reserved::Reserved) -> Result<Self> {
+        Self::of_any(context, &reserved.which, false)
+    }
+
+    fn of_any(context: &'a Context, which: &WhichMachine, unreserved: bool) -> Result<Self> {
         let lock = lock_known(context, which)?;
+        if unreserved {
+            crate::reserved::check(&which.id, &context.paths.machines.join(&which.id))?;
+        }
         let read = load(context, &which.id)?;
         Ok(Self { context, lock: (lock, None), machine: read.clone(), read, by: By::default() })
     }
 
     pub(crate) fn save(&mut self) -> Result<()> {
         self.lock.1 = put(self.context, Some(&self.read), &self.machine, self.by, self.lock.0.is_some())?;
+        Ok(())
+    }
+
+    /// The same for a change of the disks themselves: the new file and the folder are on the drive before
+    /// it returns.
+    pub(crate) fn save_disks(&mut self) -> Result<()> {
+        let (context, machine) = (self.context, &self.machine);
+        machine.check_to_save(context)?;
+        let _ = lease::before_save(context, &self.read, machine, By::Somebody)?;
+        let text = serde_json::to_string_pretty(machine).map_err(|error| Failure(error.to_string()))?;
+        let mut next = None;
+        own_files::replace(context, machine, &machine.folder(context).join(MACHINE_FILE), |new| {
+            let mut file = File::create(new)?;
+            crate::cut::io()?;
+            file.write_all((text + "\n").as_bytes())?;
+            crate::cut::io()?;
+            file.sync_all()?;
+            if self.lock.0.is_some() {
+                let locked = File::options().read(true).write(true).open(new)?;
+                locked.try_lock().map_err(std::io::Error::from)?;
+                next = Some(Lock(locked));
+            }
+            Ok(())
+        })?;
+        self.lock.1 = next;
         Ok(())
     }
 
@@ -178,7 +215,7 @@ fn put(
 
 /// Changes the settings of the machine `which` is of: `change` gets them as their file has them, looks at all
 /// it depends on there, and changes them. If it refuses, nothing is saved. Gives the machine as it was saved.
-pub(crate) fn change_saved(
+pub fn change_saved(
     context: &Context,
     which: &WhichMachine,
     change: impl FnOnce(&mut Machine) -> Result<()>,
@@ -211,41 +248,40 @@ impl Machine {
         })
     }
 
-    /// Saves the machine with its disk on the controller this copy says, and a Windows machine's network
-    /// card as this copy has it.
+    /// [`change_saved`] for the machine this is a copy of. The copy is the machine as it was saved then, and
+    /// stays as it was if nothing was.
+    pub fn change(
+        &mut self,
+        context: &Context,
+        change: impl FnOnce(&mut Machine) -> Result<()>,
+    ) -> Result<()> {
+        *self = change_saved(context, &self.which(), change)?;
+        Ok(())
+    }
+
+    /// Saves which disk controller and network card this copy has, and nothing else of it. Only the task
+    /// that has the machine's slot moves them.
     pub fn save_disk_place(&self, context: &Context) -> Result<()> {
-        self.save_locked(context, By::Start, |_| ())
+        let mut held = Held::of(context, &self.which())?;
+        (held.machine.nvme, held.machine.virtio_disk) = (self.nvme, self.virtio_disk);
+        if held.machine.kind == Kind::Windows {
+            held.machine.virtio_net = self.virtio_net;
+        }
+        held.by = By::Start;
+        held.save()?;
+        held.release();
+        Ok(())
     }
 
     fn save_locked(&self, context: &Context, by: By, keep: impl FnOnce(&mut Machine)) -> Result<()> {
         let lock = lock(&self.folder(context).join(MACHINE_FILE))?;
         self.check_is_there(context)?;
+        crate::reserved::check(&self.id, &self.folder(context))?;
         let mut saving = self.clone();
         keep(&mut saving);
         // Settings that can't be read are only replaced. A copy's note doesn't hold for the new ones.
         let before = load(context, &self.id).ok();
         put(context, before.as_ref(), &saving, by, lock.is_some()).map(drop)
-    }
-
-    /// The same, for a save that names other disks than before: once this returns, a power cut can't take
-    /// it back, and before that it leaves the settings that name the old ones.
-    pub(crate) fn save_disks(&self, context: &Context) -> Result<()> {
-        let file = self.folder(context).join(MACHINE_FILE);
-        let _lock = lock(&file)?;
-        self.check_is_there(context)?;
-        self.check_to_save(context)?;
-        if let Ok(before) = load(context, &self.id) {
-            // Nobody makes such a change to a machine that is to go.
-            let _ = lease::before_save(context, &before, self, By::Somebody)?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
-        own_files::replace(context, self, &file, |new| {
-            let mut file = fs::File::create(new)?;
-            crate::cut::io()?;
-            file.write_all((text + "\n").as_bytes())?;
-            crate::cut::io()?;
-            Ok(file.sync_all()?)
-        })
     }
 
     /// Refuses a copy of a machine that was read and has gone since, or that another has the id of: a save would

@@ -68,8 +68,8 @@ pub(super) fn switch(task: &mut Task, to: VmmBackend) -> Result<()> {
     cut::io()?;
     sync_machine_files(context, machine)?;
     cut::io()?;
-    let next = as_saved(context, machine, &setup)?;
-    publish(task, next.save_disks(context))?;
+    let saved = put_on(context, machine, &setup);
+    publish(task, saved.map(drop))?;
     // Only the committed backend can release a Windows virtio restriction. If interrupted here,
     // a later start stays on NVMe, which both backends can use.
     cut::io()?;

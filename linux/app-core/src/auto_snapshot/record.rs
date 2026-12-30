@@ -2,11 +2,14 @@
 //! that followed it has finished, and which changes a finished start has already seen through.
 
 use crate::context::Context;
+use crate::disk_image::whole::sync_folder;
+use crate::failure::{Failure, Result};
 use crate::machine::Machine;
 use crate::settings::write_json;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 pub const RECORD_FILE: &str = "auto-snapshot.json";
 
@@ -59,13 +62,28 @@ pub fn read(context: &Context, machine: &Machine) -> Record {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn write(context: &Context, machine: &Machine, record: &Record) -> crate::failure::Result<()> {
+/// The same for whoever writes the record after, or deletes what it may name: one that is there and can't be
+/// read is not one that says nothing.
+pub(crate) fn read_known(context: &Context, machine: &Machine) -> Result<Record> {
+    read_if_there(&file(context, machine)).map(Option::unwrap_or_default)
+}
+
+fn read_if_there<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>> {
+    let unread = |why: &dyn std::fmt::Display| Failure(format!("{} can't be read: {why}.", file.display()));
+    let text = match fs::read_to_string(file) {
+        Err(why) if why.kind() == ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(|why| unread(&why))?,
+    };
+    serde_json::from_str(&text).map(Some).map_err(|why| unread(&why))
+}
+
+pub fn write(context: &Context, machine: &Machine, record: &Record) -> Result<()> {
     write_json(&file(context, machine), record)
 }
 
 /// The snapshot with this tag has gone, so there is nothing to go back to.
 pub fn forget_tag(context: &Context, machine: &Machine, tag: &str) {
-    let mut record = read(context, machine);
+    let Ok(mut record) = read_known(context, machine) else { return };
     if record.tag == tag {
         record.tag.clear();
         record.name.clear();
@@ -83,6 +101,81 @@ pub fn forget_tag(context: &Context, machine: &Machine, tag: &str) {
 /// the old one.
 pub fn forget(context: &Context, machine: &Machine) {
     let _ = fs::remove_file(file(context, machine));
+}
+
+/// Whether nothing has written to the disk since it was put back to a snapshot.
+pub fn is_back(context: &Context, machine: &Machine) -> bool {
+    let back = read(context, machine).back_to;
+    back.is_some_and(|back| disk_written(machine) == Some(back.written))
+}
+
+/// Beside the record while something writes to the disk that has a snapshot of its own to put it back with. It
+/// is on the drive for as long as that is not over, as going back itself changes the record.
+const LENT_FILE: &str = "clean-refresh-record.json";
+
+/// The record as it was, and whether the disk was what going back had put there.
+#[derive(Debug, Serialize, Deserialize)]
+struct Lent {
+    known: Record,
+    was_back: bool,
+    /// The snapshot that all of the machine is back at, once it is. Nothing else says that: a snapshot that is
+    /// not found can be one that nobody went back to.
+    #[serde(default)]
+    put_back: String,
+}
+
+fn lent_file(context: &Context, machine: &Machine) -> PathBuf {
+    machine.folder(context).join(LENT_FILE)
+}
+
+/// Keeps what the record says of the disk, before that is written to and maybe put back.
+pub fn lend(context: &Context, machine: &Machine) -> Result<()> {
+    let known = read_known(context, machine)?;
+    let lent = Lent { known, was_back: is_back(context, machine), put_back: String::new() };
+    write_json(&lent_file(context, machine), &lent)
+}
+
+/// The same once the disk may have been written to, if nobody did it before: `tag` is what puts it back.
+pub(crate) fn lend_if_not(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    if lent_file(context, machine).try_exists()? {
+        return Ok(());
+    }
+    let mut known = read_known(context, machine)?;
+    known.back_to = known.back_to.filter(|back| back.tag != tag);
+    write_json(&lent_file(context, machine), &Lent { known, was_back: false, put_back: String::new() })
+}
+
+/// Whether the machine is back at the snapshot `tag` by [`note_put_back`].
+pub(crate) fn is_put_back(context: &Context, machine: &Machine, tag: &str) -> Result<bool> {
+    let lent: Option<Lent> = read_if_there(&lent_file(context, machine))?;
+    Ok(!tag.is_empty() && lent.is_some_and(|lent| lent.put_back == tag))
+}
+
+/// The machine is back at the snapshot `tag`, which is on the drive before this says so. The snapshot is not
+/// needed for that any more.
+pub(crate) fn note_put_back(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    let file = lent_file(context, machine);
+    let lent: Lent = read_if_there(&file)?.ok_or_else(|| Failure(format!("{} is gone.", file.display())))?;
+    write_json(&file, &Lent { put_back: tag.to_owned(), ..lent })?;
+    Ok(sync_folder(&machine.folder(context))?)
+}
+
+/// The disk file holds what it did at [`lend`] again, and so does the record. It can be said again.
+pub fn given_back(context: &Context, machine: &Machine) -> Result<()> {
+    let Some(Lent { mut known, was_back, .. }) = read_if_there(&lent_file(context, machine))? else {
+        return Ok(());
+    };
+    if let (Some(back), Some(written)) = (known.back_to.as_mut(), disk_written(machine))
+        && was_back
+    {
+        back.written = written;
+    }
+    if read_known(context, machine)? != known { write(context, machine, &known) } else { Ok(()) }
+}
+
+/// It is over, one way or the other.
+pub(crate) fn end_lending(context: &Context, machine: &Machine) {
+    let _ = fs::remove_file(lent_file(context, machine));
 }
 
 /// Runs `change`, which writes the disk file but leaves the disk the guest sees as it was, as taking
@@ -103,7 +196,7 @@ pub fn keeping_back_to<T>(context: &Context, machine: &Machine, change: impl FnO
 /// changes it had met are to be met again, but that snapshot is the way back to this disk, so the
 /// automatic snapshot there is stays.
 pub fn went_back(context: &Context, machine: &Machine, tag: &str, name: &str) {
-    let mut record = read(context, machine);
+    let Ok(mut record) = read_known(context, machine) else { return };
     record.pending = false;
     record.covered.clear();
     record.back_to =

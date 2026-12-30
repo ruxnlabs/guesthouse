@@ -2,7 +2,7 @@
 //! guest's own drivers draw through the device, and the device draws on the host's Vulkan. Its QEMU
 //! opens the card itself, so it only starts jailed, as a GPU machine's does.
 
-use super::{Task, plan_for};
+use super::{Task, plan_for, start_plan};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::host::fallen_back_clock;
@@ -115,11 +115,10 @@ pub fn start(task: &mut Task) -> Result<()> {
     let choice = choose(task.context, &task.machine, &plan, &(task.context.jail_offer)(&plan))?;
     plan.jail = choice.qemu.map(|jail| plan.with_backing_files(jail)).transpose()?;
     plan.jail_note = choice.note;
-    task.step("Starting the VM");
-    task.host.start(&plan, &task.machine)?;
+    start_plan(task, &plan)?;
     // A note beside a start that happened, as a start without the GPU is.
     if let Some(note) = clock_note(task.machine.cores, fallen_back_clock(&task.context.cpus)) {
-        task.error = note;
+        task.error = [task.error.as_str(), &note].join(" ").trim().to_owned();
     }
     Ok(())
 }
@@ -200,7 +199,7 @@ mod tests {
         fs::write(macos_part::file(&context.paths, macos_part::REIMS_UTIL), "").unwrap();
         let iso = scratch.write("mac/installer.img", "installer").display().to_string();
         let machine = Machine { installing: true, ram_gib: 8, iso, ..mac(&context) };
-        machine.save(&context).unwrap();
+        machine.save_whole(&context).unwrap();
         let host = crate::vm_host::stand_in::RecordingHost::default();
         let mut task = Task::new(&context, &host, "install", machine);
         let refused = crate::actions::macos_install::install(&mut task).unwrap_err();

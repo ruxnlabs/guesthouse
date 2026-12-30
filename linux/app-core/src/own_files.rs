@@ -11,7 +11,8 @@ use crate::disk_image::whole::{is_plain_file, put_in_place, sync_folder};
 use crate::disk_users::{self, But};
 use crate::duplicate::disk_is_free;
 use crate::failure::Result;
-use crate::machine::{Machine, sorted_names};
+use crate::machine::{MACHINE_FILE, Machine, sorted_names};
+use crate::machine_save::Held;
 use crate::random::random_hex;
 use crate::settings::with_suffix;
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,7 @@ impl FileId {
         Self::of(path).is_ok_and(|found| self.is_same(&found) && self.size == found.size)
     }
 
-    fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         let drive = if self.born.is_some() { self.born == other.born } else { self.device == other.device };
         self.inode == other.inode && drive
     }
@@ -127,6 +128,18 @@ impl Unfinished {
         let _ = fs::remove_file(&self.note);
     }
 
+    /// Notes that the file is to be called `name`, before it is, for a machine whose settings are held. It is
+    /// not wanted until they have it, and a crash before that leaves it by this name. Any save of the settings
+    /// makes them another file, so from then on this says nothing any more: a disk that its user has had
+    /// since is never taken for that leftover.
+    pub(crate) fn is_to_be(&self, name: &Path, settings: &Path) -> Result<()> {
+        cut::io()?;
+        let to_be = ToBe { name: name.to_owned(), settings: Stamp::of(settings)? };
+        let mut note = OpenOptions::new().append(true).open(&self.note)?;
+        writeln!(note, "{}", serde_json::to_string(&to_be).map_err(io::Error::from)?)?;
+        Ok(note.sync_all()?)
+    }
+
     /// Deletes a file that will not be finished.
     pub(crate) fn give_up(&self) {
         self.file.remove();
@@ -187,30 +200,96 @@ pub(crate) fn replace(
     done
 }
 
-/// The notes in the machine's folder, each with the file it is of and which one that is, as far as it says.
-fn noted(context: &Context, machine: &Machine) -> Vec<(PathBuf, PathBuf, Option<FileId>)> {
-    let folder = machine.folder(context);
+/// The name a file gets in the settings of its machine, and which file those were before that.
+#[derive(Debug, Serialize, Deserialize)]
+struct ToBe {
+    name: PathBuf,
+    settings: Stamp,
+}
+
+/// What a note says, as far as it was written.
+struct Noted {
+    note: PathBuf,
+    path: PathBuf,
+    id: Option<FileId>,
+    /// By [`Unfinished::is_to_be`].
+    to_be: Option<PathBuf>,
+    /// Nobody has saved the settings since that was noted.
+    is_nobodys: bool,
+}
+
+impl Noted {
+    fn is_of(&self, file: &Path) -> bool {
+        self.path == file
+            || self.to_be.as_deref() == Some(file)
+            || self.id.as_ref().is_some_and(|id| id.is_at(file))
+    }
+}
+
+/// The notes in a machine's folder.
+fn noted(folder: &Path) -> Vec<Noted> {
+    let settings = folder.join(MACHINE_FILE);
     let read = |name: String| {
         let word = name.strip_prefix(NOTE_START)?.strip_suffix(NOTE_END)?;
         let text = fs::read_to_string(folder.join(&name)).ok()?;
-        let (path, id) = text.split_once('\n')?;
+        // Not one of ours without a whole first line.
+        let (path, rest) = text.split_once('\n')?;
         let path: PathBuf = serde_json::from_str(path).ok()?;
-        // Not one of ours otherwise.
+        let mut rest = rest.lines();
         let of_it = path.file_name()?.to_str()?.contains(&format!(".{word}."));
-        of_it.then(|| (folder.join(&name), path, serde_json::from_str(id).ok()))
+        of_it.then(|| {
+            let id = rest.next().and_then(|id| serde_json::from_str(id).ok());
+            let to_be: Option<ToBe> = rest.next().and_then(|to_be| serde_json::from_str(to_be).ok());
+            let is_nobodys = to_be.as_ref().is_some_and(|to_be| to_be.settings.is_at(&settings));
+            Noted { note: folder.join(&name), path, id, to_be: to_be.map(|to_be| to_be.name), is_nobodys }
+        })
     };
-    sorted_names(&folder).into_iter().filter_map(read).collect()
+    sorted_names(folder).into_iter().filter_map(read).collect()
+}
+
+/// Whether this file is one that some machine's task or change is at work on, or was when it was cut short.
+/// Nobody else may have it: it gets another name, or goes.
+pub(crate) fn is_unfinished(context: &Context, file: &Path) -> bool {
+    let machines = &context.paths.machines;
+    sorted_names(machines).iter().any(|id| noted(&machines.join(id)).iter().any(|noted| noted.is_of(file)))
+}
+
+/// Takes away any note of this file, before the machine lets go of it: from then on it is its user's.
+pub(crate) fn let_go(context: &Context, machine: &Machine, file: &Path) -> Result<()> {
+    let of_it = |noted: &Noted| noted.is_of(file);
+    noted(&machine.folder(context))
+        .iter()
+        .filter(|noted| of_it(noted))
+        .try_for_each(|noted| Ok(fs::remove_file(&noted.note)?))
 }
 
 /// The notes themselves, which no copy of the machine and no export has a use for.
 pub(crate) fn notes(context: &Context, machine: &Machine) -> Vec<PathBuf> {
-    noted(context, machine).into_iter().map(|(note, ..)| note).collect()
+    noted(&machine.folder(context)).into_iter().map(|noted| noted.note).collect()
 }
 
 /// Deletes the files a crash left, each of which can be as large as the disk. Whoever is at work on one has
 /// the machine's disk or the file itself, and then they stay noted.
 pub(crate) fn remove_unfinished(context: &Context, machine: &Machine) -> Result<()> {
-    for (note, path, id) in noted(context, machine) {
+    // Between its name and the settings that have it a disk is only told from a leftover with them held.
+    let is_to_be = noted(&machine.folder(context)).iter().any(|noted| noted.to_be.is_some());
+    let held = is_to_be.then(|| Held::of(context, &machine.which())).transpose()?;
+    remove_unfinished_of(context, held.as_ref().map_or(machine, |held| &held.machine))
+}
+
+/// The same for whoever holds the machine's settings, which are `machine`.
+pub(crate) fn remove_unfinished_of(context: &Context, machine: &Machine) -> Result<()> {
+    for Noted { note, path, id, to_be, is_nobodys } in noted(&machine.folder(context)) {
+        if let (Some(name), Some(id), true) = (&to_be, &id, is_nobodys)
+            && is_plain_file(name)
+            && id.is_at(name)
+        {
+            let held = hold(name);
+            if held.is_err() || disk_users::check_file(context, name, But::Nobody).is_err() {
+                continue;
+            }
+            fs::remove_file(name)?;
+        }
         if is_plain_file(&path) {
             let free = disk_is_free(&machine.disk, DiskFormat::of_main(machine));
             let held = hold(&path);

@@ -108,14 +108,21 @@ pub fn install(task: &mut Task) -> Result<()> {
     }
     let _ = fs::remove_dir_all(boot);
     fs::write(task.machine.network_by_name_marker(context), "")?;
-    task.machine.installing = false;
-    task.machine.iso.clear();
-    task.machine.save(context)?;
+    note_installed(task)?;
     crate::throwaway::installed(task.context, &task.machine)?;
     start_if_there_is_room(task, "Ubuntu")?;
     // Last, and after all of it has succeeded: what a recipe's steps do can't undo the install.
     super::recipe::after_install(task);
     Ok(())
+}
+
+/// Its other settings can have been changed while Ubuntu was installed.
+fn note_installed(task: &mut Task) -> Result<()> {
+    task.machine.change(task.context, |machine| {
+        machine.installing = false;
+        machine.iso.clear();
+        Ok(())
+    })
 }
 
 pub(super) fn wait_for_poweroff(task: &Task) -> Result<()> {
@@ -508,6 +515,26 @@ mod tests {
         let template = include_str!("../../../../guest/linux/setup/seed/user-data.template");
         let line = format!("echo {} > /dev/ttyS0", String::from_utf8_lossy(INSTALL_FINISHED));
         assert!(template.contains(&line));
+    }
+
+    #[test]
+    fn a_setting_changed_while_ubuntu_is_installed_stays() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let vm = Machine { installing: true, iso: "/ubuntu.iso".into(), ..ubuntu(&context) };
+        vm.save(&context).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "install", vm);
+        let ran = crate::headless::run(
+            &context,
+            &["set", "ubuntu", "allow-mcp", "on"].map(str::to_owned),
+            &mut Vec::new(),
+        );
+        ran.unwrap();
+        note_installed(&mut task).unwrap();
+        let file = crate::machine::load(&context, "ubuntu").unwrap();
+        assert_eq!((file.installing, file.iso.as_str(), file.allow_mcp), (false, "", true));
+        assert_eq!(task.machine, file);
     }
 
     #[test]

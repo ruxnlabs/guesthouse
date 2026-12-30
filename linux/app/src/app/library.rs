@@ -126,6 +126,10 @@ impl App {
         for machine in &report.saved {
             // A task made it, as a copy is: it's only seen once it's whole.
             let whole = machine.folder(&self.context).join(MACHINE_FILE).exists();
+            let another = |entry: &Entry| entry.machine.which().is_another(&machine.which());
+            if !stale && self.entry(&machine.id).is_some_and(another) {
+                self.is_another(&machine.id);
+            }
             match self.entry_mut(&machine.id) {
                 Some(entry) if !stale => entry.machine = machine.clone(),
                 Some(_) => {}
@@ -133,6 +137,20 @@ impl App {
                 None => {}
             }
         }
+    }
+
+    /// The machine with this id was deleted, and another one got its name. What was asked and read about the
+    /// first is not about this one, and a yes to it would be done to a machine nobody asked about.
+    fn is_another(&mut self, id: &str) {
+        let about = |question: &Question| match question {
+            Question::StartAnyway { id: asked, .. } | Question::ForceOff(asked) => asked == id,
+            Question::Told { .. } | Question::Update { .. } => false,
+        };
+        if self.question.as_ref().is_some_and(about) {
+            self.question = None;
+        }
+        crate::actions::storage::forget(self, id);
+        crate::actions::devices::forget(self, id);
     }
 
     /// What is only looked at now and then. Twice in a row counts, as something can stop the VM for a

@@ -2,6 +2,7 @@
 //! can state any host it likes.
 
 use crate::context::Context;
+use crate::disk_users::is_same_file;
 use crate::failure::Result;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
@@ -151,7 +152,9 @@ fn card_start_problems(context: &Context, machine: &Machine) -> Vec<String> {
     }
 }
 
-/// The images a machine's QEMU has open while it runs.
+/// The images a machine's QEMU has open while it runs. Two machines that are off may name the same one, and
+/// the one that starts second is refused: here, by which file it is whatever each calls it, and for two that
+/// start at the same moment by the locks that QEMU and `guesthouse-vmm` have on every image they open.
 fn disks_in_use(machine: &Machine) -> Vec<&str> {
     let image = (!machine.starts_from_drive()).then_some(&machine.disk);
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
@@ -200,10 +203,11 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let others = other_machines(context);
     settings_problems.extend(crate::pci::pci_start_problems(context, machine, &others));
     let own_disks = disks_in_use(machine);
-    let disk_in_use =
-        own_disks.iter().any(|disk| others.iter().any(|other| disks_in_use(other).contains(disk)))
-            || (!machine.starts_from_drive()
-                && crate::processes::another_has_its_disk(context, machine, Some(context.slot)));
+    let is_one = |disk: &str, other: &str| disk == other || is_same_file(disk.as_ref(), other.as_ref());
+    let has = |other: &Machine, disk: &str| disks_in_use(other).into_iter().any(|its| is_one(disk, its));
+    let disk_in_use = own_disks.iter().any(|disk| others.iter().any(|other| has(other, disk)))
+        || (!machine.starts_from_drive()
+            && crate::processes::another_has_its_disk(context, machine, Some(context.slot)));
     let drive_problems = drive_problems(context, machine, &OtherMachines::from_running(&others));
     let slot_taken = qemu_pid(context, None).is_some().then(|| slot_taken_text(context, context.slot));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);

@@ -67,8 +67,14 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
-fn new_beside(path: &Path) -> PathBuf {
-    with_suffix(path, ".new")
+/// What is in the folder, by name.
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
@@ -77,7 +83,7 @@ fn a_record_is_written_as_it_always_was() {
     let path = folder.join("deeper").join("machine.json");
     write_json(&path, &sample()).unwrap();
     assert_eq!(fs::read(&path).unwrap(), include_bytes!("json_write/record.json"));
-    assert!(!new_beside(&path).exists());
+    assert_eq!(names(&folder.join("deeper")), ["machine.json"]);
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -115,25 +121,25 @@ fn a_file_there_is_replaced_whole() {
     fs::write(&path, "a much longer file than the one that replaces it, with an end to lose\n").unwrap();
     write_json(&path, &serde_json::json!({"a": 1})).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "{\n  \"a\": 1\n}\n");
-    assert!(!new_beside(&path).exists());
+    assert_eq!(names(&folder), ["prefs.json"]);
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// An older build wrote `NAME.new`, and a crash can have left one.
 #[test]
-fn a_new_file_left_by_a_crash_is_written_over() {
+fn what_is_called_new_beside_the_file_is_in_nobodys_way() {
     let folder = folder("left");
-    fs::create_dir_all(&folder).unwrap();
     let path = folder.join("task.json");
-    fs::write(new_beside(&path), "half a fi").unwrap();
+    let left = with_suffix(&path, ".new");
+    fs::create_dir_all(&left).unwrap();
     write_json(&path, &serde_json::json!({"b": 2})).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "{\n  \"b\": 2\n}\n");
-    assert!(!new_beside(&path).exists());
+    assert!(left.is_dir());
     fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
-fn the_new_file_is_named_after_the_whole_name() {
-    assert_eq!(new_beside(Path::new("/a/machine.json")), Path::new("/a/machine.json.new"));
+fn a_suffix_goes_after_the_whole_name() {
     assert_eq!(with_suffix(Path::new("/a/disc.iso"), ".part"), Path::new("/a/disc.iso.part"));
     assert_eq!(with_suffix(Path::new("noextension"), ".new"), Path::new("noextension.new"));
     assert_eq!(with_suffix(Path::new("/a/b/"), ".new"), Path::new("/a/b/.new"));
@@ -160,25 +166,13 @@ fn a_file_where_the_folder_should_be_is_reported() {
 }
 
 #[test]
-fn a_folder_where_the_file_should_be_is_reported_and_the_new_file_stays() {
+fn a_folder_where_the_file_should_be_is_reported_and_no_new_file_stays() {
     let folder = folder("folder-for-file");
     let path = folder.join("machine.json");
     fs::create_dir_all(path.join("inside")).unwrap();
     let error = write_json(&path, &serde_json::json!({"c": 3})).unwrap_err();
     assert_eq!(error, Failure("Is a directory (os error 21)".into()));
-    assert_eq!(fs::read_to_string(new_beside(&path)).unwrap(), "{\n  \"c\": 3\n}\n");
+    assert_eq!(names(&folder), ["machine.json"]);
     assert!(path.join("inside").is_dir(), "the folder is left as it was");
-    fs::remove_dir_all(folder).unwrap();
-}
-
-#[test]
-fn a_folder_where_the_new_file_should_be_is_reported() {
-    let folder = folder("folder-for-new");
-    let path = folder.join("machine.json");
-    fs::create_dir_all(new_beside(&path)).unwrap();
-    fs::write(&path, "kept\n").unwrap();
-    let error = write_json(&path, &serde_json::json!({})).unwrap_err();
-    assert_eq!(error, Failure("Is a directory (os error 21)".into()));
-    assert_eq!(fs::read_to_string(&path).unwrap(), "kept\n", "the old file is untouched");
     fs::remove_dir_all(folder).unwrap();
 }

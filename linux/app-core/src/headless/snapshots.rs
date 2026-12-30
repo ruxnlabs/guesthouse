@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
 use crate::native_limits::check_snapshots;
-use crate::snapshots::{Snapshot, list_snapshots};
+use crate::snapshots::{Snapshot, list_snapshots, stays_in_going_back};
 use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
 use jiff::Timestamp;
@@ -19,15 +19,24 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 /// What a failed start tells, to say how to go back.
-pub(super) fn offer(id: &str, point: &RestorePoint) -> String {
-    let name = &point.name;
-    if point.automatic {
+pub(super) fn offer(machine: &Machine, point: &RestorePoint) -> String {
+    let (id, name) = (&machine.id, &point.name);
+    let offered = if point.automatic {
         format!("Guesthouse took a snapshot before it, {name}. guesthouse-vm go-back {id} goes back to it.")
     } else {
         format!(
             "It started from the snapshot {name}, which it had gone back to. guesthouse-vm go-back {id} goes \
              back to it again."
         )
+    };
+    format!("{offered}{}", also_stays(machine))
+}
+
+/// What going back doesn't reach, as a sentence more after another. Empty if there is nothing.
+fn also_stays(machine: &Machine) -> String {
+    match stays_in_going_back(machine) {
+        none if none.is_empty() => none,
+        stays => format!(" {stays}"),
     }
 }
 
@@ -88,8 +97,10 @@ pub(super) fn go_back(context: &Context, machine: &Machine, yes: bool, out: &mut
     if !yes {
         let message = format!(
             "Everything done on {} since {} is lost: files, programs and changes to the guest. Other \
-             snapshots stay. This cannot be undone. Run it again with --yes to go on.",
-            machine.name, point.name
+             snapshots stay.{} This cannot be undone. Run it again with --yes to go on.",
+            machine.name,
+            point.name,
+            also_stays(machine)
         );
         let mut fields = Map::new();
         fields.insert("id".to_owned(), json!(machine.id));
@@ -216,9 +227,10 @@ pub(super) fn go_back_to(
     if !yes {
         let message = format!(
             "Everything done on {} since {} is lost: files, programs and changes to the guest. Other \
-             snapshots stay. This cannot be undone. {ASK_AGAIN}",
+             snapshots stay.{} This cannot be undone. {ASK_AGAIN}",
             machine.name,
-            when(snapshot.taken)
+            when(snapshot.taken),
+            also_stays(machine)
         );
         let mut fields = Map::new();
         fields.insert("id".to_owned(), json!(machine.id));

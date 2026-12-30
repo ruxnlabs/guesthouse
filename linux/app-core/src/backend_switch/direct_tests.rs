@@ -26,7 +26,7 @@ fn raw(scratch: &Scratch, context: &Context, backend: VmmBackend) -> Machine {
         ..Machine::new("win", "Win", &name("disk.raw"), &name("vars.fd"))
     };
     before.save(context).unwrap();
-    before
+    before.with_its_folder(context)
 }
 
 fn identity(machine: &Machine) -> Vec<(u64, u64)> {
@@ -58,7 +58,7 @@ fn the_direct_switch_preserves_all_disks_snapshots_and_the_format_on_return() {
         assert!(kept.exists(), "Windows has not started yet");
         assert_eq!(files, identity(&saved));
         assert!(old_disk(&context, &saved).is_none());
-        assert_eq!(snapshot_disks(&context, &saved).len(), 1);
+        assert_eq!(snapshot_disks(&context, &saved).unwrap().len(), 1);
     }
 }
 
@@ -86,11 +86,11 @@ fn the_direct_switch_checks_virtio_busy_disks_real_files_and_native_headers() {
     let context = scratch_context(&scratch);
     let before = raw(&scratch, &context, VmmBackend::Qemu);
     let refused = || switch(&mut task(&context, SWITCH_TASK), VmmBackend::Native).unwrap_err().0;
-    Machine { virtio_disk: true, nvme: false, ..before.clone() }.save_disk_place(&context).unwrap();
+    Machine { virtio_disk: true, nvme: false, ..before.clone() }.save_whole(&context).unwrap();
     assert!(refused().contains("virtio-disk off"));
-    Machine { disk: "/dev/null".into(), ..before.clone() }.save_disk_place(&context).unwrap();
+    Machine { disk: "/dev/null".into(), ..before.clone() }.save_whole(&context).unwrap();
     assert!(refused().contains("regular file"));
-    before.save_disk_place(&context).unwrap();
+    before.save_whole(&context).unwrap();
     let mut vars = settings();
     vars[..4].copy_from_slice(&QCOW2_MAGIC);
     fs::write(&before.vars, &vars).unwrap();
@@ -237,7 +237,7 @@ fn the_two_raw_sets_do_not_inherit_one_anothers_snapshots() {
     assert_eq!(old.files(&context, &saved).len(), 1);
     assert!(gone_back(&context).unwrap_err().0.contains("current raw disk"));
     assert_eq!(load(&context, "win").unwrap(), saved);
-    assert_eq!(snapshot_disks(&context, &saved).len(), 1);
+    assert_eq!(snapshot_disks(&context, &saved).unwrap().len(), 1);
 }
 
 #[test]

@@ -10,13 +10,14 @@
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 /// A folder, whatever is in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderId {
     inode: u64,
     /// When it was made, in nanoseconds since 1970, where the drive knows that.
@@ -77,7 +78,7 @@ impl WhichMachine {
     }
 
     /// Whether these are two machines, as far as is known of both.
-    pub(crate) fn is_another(&self, other: &Self) -> bool {
+    pub fn is_another(&self, other: &Self) -> bool {
         self.id != other.id || self.folder.is_some() && other.folder.is_some() && self.folder != other.folder
     }
 }
@@ -86,6 +87,11 @@ impl Machine {
     /// Which machine this is a copy of.
     pub fn which(&self) -> WhichMachine {
         WhichMachine { id: self.id.clone(), folder: self.read_from.0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_its_folder(self, context: &Context) -> Self {
+        Self { read_from: ReadFrom(FolderId::of(&self.folder(context))), ..self }
     }
 }
 

@@ -5,8 +5,9 @@ use super::{StorageMsg, ask};
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::host_drives::system_drive::{Standing, find, offer as standings};
-use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::machine::{Machine, load_known};
 use guesthouse_app_core::system_drive::{first_steps, use_drive};
+use guesthouse_app_core::which_machine::WhichMachine;
 use guesthouse_ui::areas::storage::{StartDriveVm, StorageAsk};
 
 /// What a drive's row says when only the udev rule is missing.
@@ -53,19 +54,19 @@ pub(super) fn offered(app: &mut App, id: &str, list: Vec<StartDriveVm>) {
 pub(super) fn pick(app: &mut App, id: &str, drive: String) {
     app.areas.storage.asking = None;
     app.writes += 1;
-    let id = id.to_owned();
+    let (id, which) = (id.to_owned(), app.which(id));
     app.jobs.spawn(format!("start from drive {id}"), move |context| {
-        let set = choose(context, &id, &drive).map_err(|failure| failure.0);
+        let set = choose(context, &which, &drive).map_err(|failure| failure.0);
         Message::Storage(StorageMsg::StartsFromDrive(id, set))
     });
 }
 
 fn choose(
     context: &Context,
-    id: &str,
+    which: &WhichMachine,
     drive: &str,
 ) -> guesthouse_app_core::Result<(Box<Machine>, StorageAsk)> {
-    let mut machine = load(context, id)?;
+    let mut machine = load_known(context, which)?;
     use_drive(context, &mut machine, drive)?;
     let token = std::fs::read_to_string(machine.token_file(context))?;
     let first = StorageAsk::StartDriveStep {

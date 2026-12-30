@@ -11,14 +11,12 @@ use crate::actions::Task;
 use crate::context::Context;
 use crate::cut;
 use crate::disk_image::hold::{HeldDisk, hold};
-use crate::disk_image::whole::{
-    copy_raw, folder_of, is_plain_file, put_in_new_place, sync_folder, sync_tree,
-};
+use crate::disk_image::whole::{copy_raw, folder_of, is_plain_file, put_in_new_place, sync_folder};
 use crate::disk_users::{self, But};
 use crate::duplicate::DISK_IN_USE;
 use crate::failure::Result;
 use crate::host::GIB;
-use crate::machine::{Machine, sorted_names};
+use crate::machine::{Machine, names_in};
 use crate::own_files;
 use guesthouse_snapshot_core::linux_host::is_snapshot_tag;
 use serde_json::Value;
@@ -44,8 +42,8 @@ pub(super) fn hold_disk(machine: &Machine) -> Result<HeldDisk> {
 
 /// The tags of the snapshots whose disk is there, oldest first, each with the second it was taken. A link by such a name is no
 /// snapshot: nothing here makes one.
-pub(super) fn tags(folder: &Path, note_of: impl Fn(&str) -> PathBuf) -> Vec<(String, i64)> {
-    let mut found: Vec<(String, i64)> = sorted_names(folder)
+pub(super) fn tags(folder: &Path, note_of: impl Fn(&str) -> PathBuf) -> Result<Vec<(String, i64)>> {
+    let mut found: Vec<(String, i64)> = names_in(folder)?
         .iter()
         .filter_map(|name| name.strip_suffix(DISK_SUFFIX))
         .filter(|tag| is_snapshot_tag(tag) && is_plain_file(&folder.join(format!("{tag}{DISK_SUFFIX}"))))
@@ -57,7 +55,7 @@ pub(super) fn tags(folder: &Path, note_of: impl Fn(&str) -> PathBuf) -> Vec<(Str
         })
         .collect();
     found.sort_by_key(|(_, taken)| *taken);
-    found.into_iter().map(|(tag, taken)| (tag, taken / MICROSECONDS)).collect()
+    Ok(found.into_iter().map(|(tag, taken)| (tag, taken / MICROSECONDS)).collect())
 }
 
 /// Whether the snapshot is there, asked without reading any of it.
@@ -86,9 +84,7 @@ pub(super) fn keep(task: &Task, machine: &Machine, held: &HeldDisk, tag: &str) -
     });
     let kept = copied.and_then(|()| {
         cut::point();
-        for name in sorted_names(folder).iter().filter(|name| name.starts_with(tag)) {
-            sync_tree(&folder.join(name))?;
-        }
+        super::sync_beside(folder, tag)?;
         cut::point();
         Ok(put_in_new_place(&part.file.path, &whole)?)
     });

@@ -68,7 +68,7 @@ fn a_windows_on_a_virtio_disk_leaves_it_first() {
     let context = scratch_context(&scratch);
     with_native_backend(&scratch, &context);
     let machine = Machine { virtio_disk: true, ..made(&scratch, &context, Kind::Windows) };
-    machine.save_disk_place(&context).unwrap();
+    machine.save_whole(&context).unwrap();
     assert_eq!(offer(&context, &machine).unwrap().standing, Standing::OnVirtio);
     let throwaway = Machine { throwaway: true, ..machine.clone() };
     assert_eq!(refusal(&context, &throwaway), THROWAWAY_ON_VIRTIO);

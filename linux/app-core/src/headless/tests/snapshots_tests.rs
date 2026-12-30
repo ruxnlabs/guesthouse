@@ -180,3 +180,23 @@ fn snapshots_before_every_start_are_set_by_how_many_to_keep() {
     assert!(refused(&context, "set ubuntu start-snapshots 2").contains("Windows and plain machines"));
     assert!(!said(&context, "show ubuntu").0.contains("start-snapshots"));
 }
+
+#[test]
+fn going_back_names_the_disks_it_leaves_as_they_are() {
+    use crate::auto_snapshot::RestorePoint;
+    use crate::machine::ExtraDisk;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let plain = make(&context, "work", "Office PC", Kind::Plain);
+    let point = RestorePoint { tag: "t".into(), name: "Automatic: before a start".into(), automatic: true };
+    let offer = |machine: &Machine| super::super::snapshots::offer(machine, &point);
+    assert!(offer(&plain).ends_with("go-back work goes back to it."), "{}", offer(&plain));
+    let extra = vec![ExtraDisk::attached("/d/more".into())];
+    for (machine, stays) in [
+        (Machine { android_data: "/d/data".into(), ..plain.clone() }, "Android's data"),
+        (Machine { opencore: "/d/opencore".into(), ..plain.clone() }, "The OpenCore disk"),
+        (Machine { extra_disks: extra, ..plain.clone() }, "extra disks stay"),
+    ] {
+        assert!(offer(&machine).contains(stays), "{}", offer(&machine));
+    }
+}

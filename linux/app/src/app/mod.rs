@@ -32,10 +32,12 @@ use crate::shell::sleep::SleepGuard;
 use crate::shell::tray::Tray;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
-use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::machine_save::change_saved;
 use guesthouse_app_core::machine_use::{Counters, Use};
 use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_app_core::tasks::Status;
+use guesthouse_app_core::which_machine::WhichMachine;
 use guesthouse_ui::{AppModel, CustomThemeColors, TabId, UiImage};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -300,6 +302,12 @@ impl App {
         self.selected.as_deref().and_then(|id| self.entry(id)).or_else(|| self.machines.first())
     }
 
+    /// The machine with this id as the window has it, for a job that is done later.
+    pub fn which(&self, id: &str) -> WhichMachine {
+        let known = self.entry(id).map(|entry| entry.machine.which());
+        known.unwrap_or_else(|| WhichMachine { id: id.to_owned(), folder: None })
+    }
+
     /// Changes a machine's file on a job's thread: `change` is made to the file as it is now, so a
     /// change made meanwhile by a task or `guesthouse-vm` stays. The window shows the file as saved
     /// once it answers (`Message::Saved`). This is how a page saves a setting.
@@ -310,17 +318,19 @@ impl App {
         change: impl FnOnce(&mut Machine) + Send + 'static,
     ) {
         self.writes += 1;
-        let id = id.to_owned();
+        let (id, which) = (id.to_owned(), self.which(id));
         self.jobs.spawn(format!("{what} {id}"), move |context| {
-            let saved = load(context, &id).and_then(|known| {
-                let mut changed = known.clone();
-                change(&mut changed);
-                let current = changed.save_changes(context, &known)?;
-                if current.cpu_scheduling != known.cpu_scheduling {
-                    guesthouse_app_core::cpu_scheduling::start(context, &current);
-                }
-                Ok(current)
+            let mut scheduling = None;
+            let saved = change_saved(context, &which, |machine| {
+                scheduling = Some(machine.cpu_scheduling);
+                change(machine);
+                Ok(())
             });
+            if let Ok(machine) = &saved
+                && scheduling != Some(machine.cpu_scheduling)
+            {
+                guesthouse_app_core::cpu_scheduling::start(context, machine);
+            }
             Message::Saved(id, saved.map(Box::new).map_err(|failure| failure.0))
         });
     }

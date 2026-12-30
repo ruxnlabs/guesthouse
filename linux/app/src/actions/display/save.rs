@@ -5,7 +5,8 @@
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::machine_save::change_saved;
 
 /// What the job says: the machine's id, the file as saved or why it wasn't, and what went wrong after.
 pub struct Saved {
@@ -14,7 +15,7 @@ pub struct Saved {
     pub problem: Option<String>,
 }
 
-/// Changes the machine with this id with `change`, saves it, then runs `after` on what was saved.
+/// Changes this machine with `change`, saves it, then runs `after` on what was saved.
 /// `answer` makes the area's message of what happened.
 pub fn save_with(
     app: &mut App,
@@ -25,12 +26,11 @@ pub fn save_with(
     answer: fn(Saved) -> Message,
 ) {
     app.writes += 1;
-    let id = id.to_owned();
+    let (id, which) = (id.to_owned(), app.which(id));
     app.jobs.spawn(format!("{what} {id}"), move |context| {
-        let saved = load(context, &id).and_then(|known| {
-            let mut changed = known.clone();
-            change(context, &mut changed);
-            changed.save_changes(context, &known)
+        let saved = change_saved(context, &which, |machine| {
+            change(context, machine);
+            Ok(())
         });
         let problem = saved.as_ref().ok().and_then(|machine| after(context, machine).err());
         answer(Saved { id, saved: saved.map(Box::new).map_err(|failure| failure.0), problem })

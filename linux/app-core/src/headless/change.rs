@@ -5,7 +5,7 @@ use super::args::Forwarding;
 use super::json_out::{Output, non_empty};
 use super::{backend, drive, run_task};
 use crate::context::Context;
-use crate::disk_image::backing::chain_to_record;
+use crate::disk_image::backing::{BackingFile, chain_to_record};
 use crate::disk_image::format::DiskFormat;
 use crate::display::{forget_note, read_state};
 use crate::failure::{Failure, Result};
@@ -14,10 +14,12 @@ use crate::gpu_maker::GpuMaker;
 use crate::lease::By;
 use crate::limits::{cores_range, ram_field};
 use crate::machine::{Kind, MAX_MCP_CP_MAX_MIB, Machine, SCREENS, macos_rates, read_refresh};
+use crate::machine_save::Held;
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
 };
+use crate::own_files::Stamp;
 use crate::profile::{self, Profile};
 use crate::remote_access::{APPLY_TASK, Reaches, Service, choose, when_it_reaches};
 use crate::settings::max_vram_gib_for;
@@ -26,7 +28,7 @@ use crate::tasks::{State, status};
 use crate::vm_args::passt_installed;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
@@ -62,7 +64,7 @@ const SETTINGS: [&str; 41] = [
     START_SNAPSHOTS,
     "throwaway",
     "vendor-id",
-    "backing-files",
+    BACKING_FILES,
     drive::SETTING,
     "allow-mcp",
     ALLOW_MCP_EXEC,
@@ -77,6 +79,7 @@ const SETTINGS: [&str; 41] = [
 pub(super) use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 pub(super) const VIRTIO_NET: &str = "virtio-net";
 pub(super) const VIRTIO_DISK: &str = "virtio-disk";
+const BACKING_FILES: &str = "backing-files";
 pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
 pub(super) const PROFILE: &str = "profile";
 pub(super) const ALLOW_MCP_EXEC: &str = "allow-mcp-exec";
@@ -293,6 +296,8 @@ fn take_to_windows(
 }
 
 /// `set NAME KEY VALUE`. With a `lease`, only of the copy that has it when the change is saved.
+/// A setting that is in the machine's own file is looked at and changed with that file held, so what
+/// is refused, and what goes with it, is by what the machine is when it is saved.
 pub(super) fn set(
     context: &Context,
     mut machine: Machine,
@@ -301,99 +306,185 @@ pub(super) fn set(
     lease: Option<&str>,
     out: &mut Output<'_>,
 ) -> Result<()> {
+    // Reads every file the disk is built on, which takes as long as their drives do.
+    let chain = if key == BACKING_FILES { Some(Chain::read(context, &machine, value)?) } else { None };
     // From the look at the lease to the save nobody else changes the copy.
-    let mut held = lease.map(|lease| crate::lease::hold(context, &machine.which(), lease)).transpose()?;
-    if let Some(held) = &held {
-        machine = held.machine.clone();
+    let mut held = if let Some(lease) = lease {
+        let mut held = crate::lease::hold(context, &machine.which(), lease)?;
+        held.by = By::Lease;
+        held
+    } else {
+        Held::of(context, &machine.which())?
+    };
+    drive::refuse_setting(&held.machine, key)?;
+    let done = match chain {
+        Some(chain) => {
+            may_have_backing_files(context, &held.machine)?;
+            if held.machine.disk != machine.disk || !chain.is_still() {
+                return Err(Failure::new(
+                    "The machine's disk, or a file it is built on, changed meanwhile. Try again.",
+                ));
+            }
+            held.machine.backing_files = chain.files;
+            Some(FieldDone::value(value.to_owned()))
+        }
+        None => set_field(context, &mut held.machine, key, value)?,
+    };
+    let Some(done) = done else {
+        machine = held.release();
+        return set_elsewhere(context, machine, key, value, out);
+    };
+    held.save()?;
+    machine = held.release();
+    if key == STREAM_CLOCKS {
+        // As the switch in the app: a running machine's remote view holds or lets go at once.
+        crate::remote_view::stream_clocks_changed(context, &machine);
     }
-    drive::refuse_setting(&machine, key)?;
+    if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
+        apply_display(context, &machine, out)?;
+    }
+    let note = (matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway)
+        .then_some("It has no effect while Throwaway is on, as a throwaway starts clean each time.");
+    if out.is_json() {
+        return write_set_json(out, &machine, key, &done.value, note, &done.extra);
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "{key} is now {}.", done.plain.as_deref().unwrap_or(&done.value))?;
+    if let Some(note) = note {
+        writeln!(plain, "{note}")?;
+    }
+    Ok(())
+}
+
+struct FieldDone {
+    value: String,
+    plain: Option<String>,
+    extra: Vec<(&'static str, Value)>,
+}
+
+impl FieldDone {
+    fn value(value: String) -> Self {
+        Self { value, plain: None, extra: Vec::new() }
+    }
+}
+
+fn may_have_backing_files(context: &Context, machine: &Machine) -> Result<()> {
+    must_be_off(context, machine)?;
+    if DiskFormat::of_main(machine) == DiskFormat::Raw {
+        return Err(Failure::new(
+            "A machine on the native backend has raw disks, which are built on no file.",
+        ));
+    }
+    Ok(())
+}
+
+/// The files the user names as those the disk is built on, as its settings have them, and what each of them
+/// and the disk itself was while they were read.
+struct Chain {
+    files: Vec<BackingFile>,
+    looked_at: Vec<(PathBuf, Stamp)>,
+}
+
+impl Chain {
+    fn read(context: &Context, machine: &Machine, value: &str) -> Result<Self> {
+        drive::refuse_setting(machine, BACKING_FILES)?;
+        may_have_backing_files(context, machine)?;
+        let files: Vec<PathBuf> = match value {
+            "none" => Vec::new(),
+            named => std::env::split_paths(named).map(std::path::absolute).collect::<io::Result<_>>()?,
+        };
+        let disk = PathBuf::from(&machine.disk);
+        // One that can't be looked at is for the check to name.
+        let stamp = |file: &PathBuf| Some((file.clone(), Stamp::of(file).ok()?));
+        let looked_at = std::iter::once(&disk).chain(&files).filter_map(stamp).collect();
+        Ok(Self { files: chain_to_record(&disk, &files)?, looked_at })
+    }
+
+    fn is_still(&self) -> bool {
+        self.looked_at.iter().all(|(file, then)| then.is_at(file))
+    }
+}
+
+/// Sets `key` in settings that are held, and gives what was written. Nothing if it is no setting of the
+/// machine's file alone.
+fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -> Result<Option<FieldDone>> {
     match key {
         "cores" => {
-            cores_are_its_own(&machine)?;
-            must_be_off(context, &machine)?;
-            let (least, most) = cores_range(context, &machine);
+            cores_are_its_own(machine)?;
+            must_be_off(context, machine)?;
+            let (least, most) = cores_range(context, machine);
             let cores = whole_number(key, value)?;
             in_range("Cores", cores, least.into(), most.into())?;
             machine.cores = cores;
         }
         "ram" if value == "auto" => {
-            must_be_off(context, &machine)?;
+            must_be_off(context, machine)?;
             if !machine.offers_startup_ram() {
                 return Err(Failure::new("Automatic RAM is available for installed Windows VMs."));
             }
             machine.automatic_ram = true;
         }
         "ram" => {
-            must_be_off(context, &machine)?;
-            let field = ram_field(context, &machine);
+            must_be_off(context, machine)?;
+            let field = ram_field(context, machine);
             let ram = whole_number(key, value)?;
             in_range("RAM in GiB", ram, field.lower, field.upper.max(machine.ram_gib.into()))?;
             machine.automatic_ram = false;
             machine.ram_gib = ram;
         }
         PROFILE => {
-            cores_are_its_own(&machine)?;
-            must_be_off(context, &machine)?;
+            cores_are_its_own(machine)?;
+            must_be_off(context, machine)?;
             let Some(which) = Profile::named(value) else {
                 let names = profile::ALL.map(|each| each.name().to_lowercase()).join(", ");
                 return Err(Failure(format!("{key} is one of {names}.")));
             };
-            let sizes = profile::sizes(which, &profile::pc(context, &machine));
-            profile::apply(&mut machine, sizes);
-            machine.save(context)?;
+            let sizes = profile::sizes(which, &profile::pc(context, machine));
+            profile::apply(machine, sizes);
             let profile_name = which.name().to_lowercase();
             let detail = sizes.said();
-            if out.is_json() {
-                return write_set_json(
-                    out,
-                    &machine,
-                    key,
-                    &profile_name,
-                    None,
-                    &[
-                        ("cores", json!(machine.cores)),
-                        ("ram_gib", json!(machine.ram_gib)),
-                        ("detail", json!(detail)),
-                    ],
-                );
-            }
-            return Ok(writeln!(out.plain(), "{key} is now {profile_name}: {detail}.")?);
+            return Ok(Some(FieldDone {
+                plain: Some(format!("{profile_name}: {detail}")),
+                value: profile_name,
+                extra: vec![
+                    ("cores", json!(machine.cores)),
+                    ("ram_gib", json!(machine.ram_gib)),
+                    ("detail", json!(detail)),
+                ],
+            }));
         }
         "vram" => {
-            only_for_windows(&machine, key)?;
-            must_be_off(context, &machine)?;
+            only_for_windows(machine, key)?;
+            must_be_off(context, machine)?;
             let cap = whole_number(key, value)?;
-            in_range("The video memory cap in GiB", cap, 0, max_vram_gib_for(context, &machine).into())?;
+            in_range("The video memory cap in GiB", cap, 0, max_vram_gib_for(context, machine).into())?;
             machine.vram_gib = cap;
         }
         "sound" => {
-            only_for_windows(&machine, key)?;
-            must_be_off(context, &machine)?;
+            only_for_windows(machine, key)?;
+            must_be_off(context, machine)?;
             machine.sound = on_or_off(key, value)?;
         }
         "microphone" => {
-            only_for_windows(&machine, key)?;
-            must_be_off(context, &machine)?;
+            only_for_windows(machine, key)?;
+            must_be_off(context, machine)?;
             machine.microphone = on_or_off(key, value)?;
         }
         "window-speed" => {
-            only_for_windows(&machine, key)?;
+            only_for_windows(machine, key)?;
             machine.window_speed_off = !on_or_off(key, value)?;
         }
         "dlss" => {
-            only_for_nvidia(&machine, key)?;
+            only_for_nvidia(machine, key)?;
             machine.nvapi_wrapper_off = !on_or_off(key, value)?;
         }
         STREAM_CLOCKS => {
-            only_for_nvidia(&machine, key)?;
+            only_for_nvidia(machine, key)?;
             machine.stream_clocks_off = !on_or_off(key, value)?;
-            machine.save(context)?;
-            // As the switch in the app: a running machine's remote view holds or lets go at once.
-            crate::remote_view::stream_clocks_changed(context, &machine);
-            return said(out, &machine, key, switch(machine.stream_clocks()));
+            return Ok(Some(FieldDone::value(switch(machine.stream_clocks()).to_owned())));
         }
         "auto-snapshot" => {
-            only_for_windows(&machine, key)?;
+            only_for_windows(machine, key)?;
             machine.auto_snapshot = Some(on_or_off(key, value)?);
         }
         START_SNAPSHOTS => {
@@ -403,7 +494,7 @@ pub(super) fn set(
             machine.start_snapshots = start_snapshots(value)?;
         }
         "start-unjailed" => {
-            must_be_off(context, &machine)?;
+            must_be_off(context, machine)?;
             machine.start_without_jail = on_or_off(key, value)?;
         }
         "allow-mcp" => {
@@ -418,6 +509,120 @@ pub(super) fn set(
         MCP_CP_MAX_MIB => {
             machine.mcp_cp_max_mib = mcp_cp_max_mib(value)?;
         }
+        "screen" => {
+            check_display(context, machine, key)?;
+            if !SCREENS.contains(&value) {
+                return Err(Failure(format!("The screen size must be one of {}.", SCREENS.join(", "))));
+            }
+            if machine.macos() {
+                machine.set_macos_screen_size(value);
+            } else {
+                value.clone_into(&mut machine.screen);
+            }
+        }
+        "refresh" => {
+            check_display(context, machine, key)?;
+            let hz = read_refresh(value)?;
+            if machine.macos() {
+                if !macos_rates(&machine.screen).contains(&hz) {
+                    let rates = macos_rates(&machine.screen)
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(Failure(format!("Available rates for {} are {rates} Hz.", machine.screen)));
+                }
+                machine.macos_refresh_hz = Some(hz);
+            } else {
+                machine.refresh_hz = hz;
+            }
+        }
+        "network" => {
+            must_be_off(context, machine)?;
+            let mode = if value.eq_ignore_ascii_case("off") {
+                Some(Mode::None)
+            } else {
+                Mode::ALL.iter().copied().find(|mode| mode.name().eq_ignore_ascii_case(value))
+            };
+            let mode = mode.ok_or_else(|| Failure::new("The network is nat, none (or off) or bridged."))?;
+            if machine.kind == Kind::Linux && mode == Mode::Bridged {
+                return Err(Failure::new("An Ubuntu machine's network can be nat or none, not bridged."));
+            }
+            set_network(context, machine, mode);
+            return Ok(Some(FieldDone {
+                value: mode.name().to_lowercase(),
+                plain: Some(mode.name().to_owned()),
+                extra: Vec::new(),
+            }));
+        }
+        "passt" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            if machine.network_mode != Mode::Nat {
+                return Err(Failure::new("passt is for the NAT network."));
+            }
+            let wanted = on_or_off(key, value)?;
+            if wanted && !passt_installed() {
+                return Err(Failure::new("passt is not installed."));
+            }
+            machine.passt = wanted;
+        }
+        VIRTIO_NET => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            if machine.kind != Kind::Plain {
+                return Err(Failure::new(VIRTIO_NET_IS_PLAIN));
+            }
+            machine.virtio_net = on_or_off(key, value)?;
+        }
+        "bridge" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            set_bridge(machine, value)?;
+        }
+        "only-through" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            if machine.network_mode != Mode::Nat {
+                return Err(Failure::new("only-through is for the NAT network."));
+            }
+            let name = if value.eq_ignore_ascii_case("off") { "" } else { value };
+            set_only_through(machine, name)?;
+        }
+        "dns" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            let address = if value.eq_ignore_ascii_case("auto") { "" } else { value };
+            set_dns(machine, address)?;
+        }
+        "share" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            let folder = if value.eq_ignore_ascii_case("none") { "" } else { value };
+            if let Some(problem) = share_problem(context, folder) {
+                return Err(Failure(problem));
+            }
+            folder.clone_into(&mut machine.share);
+        }
+        "share-read-only" => {
+            not_for_ubuntu(machine)?;
+            must_be_off(context, machine)?;
+            machine.share_read_only = on_or_off(key, value)?;
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(FieldDone::value(value.to_owned())))
+}
+
+/// The settings that a file of their own has, or that need more than a look and a change.
+fn set_elsewhere(
+    context: &Context,
+    mut machine: Machine,
+    key: &str,
+    value: &str,
+    out: &mut Output<'_>,
+) -> Result<()> {
+    match key {
         "on-close" => {
             let mut settings = crate::pause::read_settings(context, &machine);
             settings.on_close = crate::pause::OnClose::parse(value)?;
@@ -426,12 +631,7 @@ pub(super) fn set(
             if out.is_json() {
                 return write_set_json(out, &machine, key, settings.on_close.name(), None, &[]);
             }
-            return Ok(writeln!(
-                out.plain(),
-                "{}: on-close set to {}.",
-                machine.name,
-                settings.on_close.name()
-            )?);
+            Ok(writeln!(out.plain(), "{}: on-close set to {}.", machine.name, settings.on_close.name())?)
         }
         "pause-on-sleep" => {
             let mut settings = crate::pause::read_settings(context, &machine);
@@ -441,12 +641,12 @@ pub(super) fn set(
             if out.is_json() {
                 return write_set_json(out, &machine, key, switch(settings.pause_on_sleep), None, &[]);
             }
-            return Ok(writeln!(
+            Ok(writeln!(
                 out.plain(),
                 "{}: pause-on-sleep set to {}.",
                 machine.name,
                 switch(settings.pause_on_sleep)
-            )?);
+            )?)
         }
         "idle-action" => {
             let mut settings = crate::pause::read_settings(context, &machine);
@@ -464,12 +664,12 @@ pub(super) fn set(
             if out.is_json() {
                 return write_set_json(out, &machine, key, settings.idle_action.name(), None, &[]);
             }
-            return Ok(writeln!(
+            Ok(writeln!(
                 out.plain(),
                 "{}: idle-action set to {}.",
                 machine.name,
                 settings.idle_action.name()
-            )?);
+            )?)
         }
         "idle-minutes" => {
             let minutes = whole_number(key, value)?;
@@ -486,13 +686,13 @@ pub(super) fn set(
             if out.is_json() {
                 return write_set_json(out, &machine, key, &minutes.to_string(), None, &[]);
             }
-            return Ok(writeln!(out.plain(), "{}: idle-minutes set to {minutes}.", machine.name)?);
+            Ok(writeln!(out.plain(), "{}: idle-minutes set to {minutes}.", machine.name)?)
         }
         "remote-desktop" | "ssh" => {
             let service = if key == "ssh" { Service::Ssh } else { Service::RemoteDesktop };
             let on = on_or_off(key, value)?;
             choose(context, &machine, service, on)?;
-            return take_to_windows(context, &machine, key, switch(on), out);
+            take_to_windows(context, &machine, key, switch(on), out)
         }
         crate::app_windows::SETTING => {
             only_for_windows(&machine, key)?;
@@ -509,7 +709,7 @@ pub(super) fn set(
             if let Some(note) = note {
                 writeln!(plain, "{note}")?;
             }
-            return Ok(());
+            Ok(())
         }
         crate::remote_view::SETTING => {
             only_for_windows(&machine, key)?;
@@ -531,72 +731,7 @@ pub(super) fn set(
             if let (true, Some(port)) = (on, shown.port) {
                 writeln!(plain, "Its port on this PC's network is {port}.")?;
             }
-            return Ok(());
-        }
-        "screen" => {
-            check_display(context, &machine, key)?;
-            if !SCREENS.contains(&value) {
-                return Err(Failure(format!("The screen size must be one of {}.", SCREENS.join(", "))));
-            }
-            if machine.macos() {
-                machine.set_macos_screen_size(value);
-            } else {
-                value.clone_into(&mut machine.screen);
-            }
-        }
-        "refresh" => {
-            check_display(context, &machine, key)?;
-            let hz = read_refresh(value)?;
-            if machine.macos() {
-                if !macos_rates(&machine.screen).contains(&hz) {
-                    let rates = macos_rates(&machine.screen)
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(Failure(format!("Available rates for {} are {rates} Hz.", machine.screen)));
-                }
-                machine.macos_refresh_hz = Some(hz);
-            } else {
-                machine.refresh_hz = hz;
-            }
-        }
-        "network" => {
-            must_be_off(context, &machine)?;
-            let mode = if value.eq_ignore_ascii_case("off") {
-                Some(Mode::None)
-            } else {
-                Mode::ALL.iter().copied().find(|mode| mode.name().eq_ignore_ascii_case(value))
-            };
-            let mode = mode.ok_or_else(|| Failure::new("The network is nat, none (or off) or bridged."))?;
-            if machine.kind == Kind::Linux && mode == Mode::Bridged {
-                return Err(Failure::new("An Ubuntu machine's network can be nat or none, not bridged."));
-            }
-            set_network(context, &mut machine, mode)?;
-            if out.is_json() {
-                return write_set_json(out, &machine, key, &mode.name().to_lowercase(), None, &[]);
-            }
-            return Ok(writeln!(out.plain(), "{key} is now {}.", mode.name())?);
-        }
-        "passt" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            if machine.network_mode != Mode::Nat {
-                return Err(Failure::new("passt is for the NAT network."));
-            }
-            let wanted = on_or_off(key, value)?;
-            if wanted && !passt_installed() {
-                return Err(Failure::new("passt is not installed."));
-            }
-            machine.passt = wanted;
-        }
-        VIRTIO_NET => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            if machine.kind != Kind::Plain {
-                return Err(Failure::new(VIRTIO_NET_IS_PLAIN));
-            }
-            machine.virtio_net = on_or_off(key, value)?;
+            Ok(())
         }
         VIRTIO_DISK => {
             only_for_windows(&machine, key)?;
@@ -622,73 +757,21 @@ pub(super) fn set(
             if out.is_json() {
                 return write_set_json(out, &machine, key, switch(on), Some(says), &[]);
             }
-            return Ok(writeln!(out.plain(), "{says}")?);
+            Ok(writeln!(out.plain(), "{says}")?)
         }
-        "bridge" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            set_bridge(context, &mut machine, value)?;
-            return said(out, &machine, key, value);
-        }
-        "only-through" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            if machine.network_mode != Mode::Nat {
-                return Err(Failure::new("only-through is for the NAT network."));
-            }
-            let name = if value.eq_ignore_ascii_case("off") { "" } else { value };
-            set_only_through(context, &mut machine, name)?;
-            return said(out, &machine, key, value);
-        }
-        "dns" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            let address = if value.eq_ignore_ascii_case("auto") { "" } else { value };
-            set_dns(context, &mut machine, address)?;
-            return said(out, &machine, key, value);
-        }
-        backend::SETTING => {
-            return backend::set(context, &machine, value, false, out);
-        }
+        backend::SETTING => backend::set(context, &machine, value, false, out),
         "vendor-id" => {
             only_for_windows(&machine, key)?;
             crate::lease::end_for_choice(context, &machine)?;
-            return try_vendor_again(context, &machine, value, out);
+            try_vendor_again(context, &machine, value, out)
         }
         "throwaway" => {
             crate::throwaway::set_throwaway(context, &mut machine, on_or_off(key, value)?)?;
-            return said(out, &machine, key, value);
-        }
-        "share" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            let folder = if value.eq_ignore_ascii_case("none") { "" } else { value };
-            if let Some(problem) = share_problem(context, folder) {
-                return Err(Failure(problem));
-            }
-            folder.clone_into(&mut machine.share);
-        }
-        "share-read-only" => {
-            not_for_ubuntu(&machine)?;
-            must_be_off(context, &machine)?;
-            machine.share_read_only = on_or_off(key, value)?;
+            said(out, &machine, key, value)
         }
         drive::SETTING => {
             only_for_windows(&machine, key)?;
-            return drive::set(context, &mut machine, value, out);
-        }
-        "backing-files" => {
-            must_be_off(context, &machine)?;
-            if DiskFormat::of_main(&machine) == DiskFormat::Raw {
-                return Err(Failure::new(
-                    "A machine on the native backend has raw disks, which are built on no file.",
-                ));
-            }
-            let files: Vec<PathBuf> = match value {
-                "none" => Vec::new(),
-                named => std::env::split_paths(named).map(std::path::absolute).collect::<io::Result<_>>()?,
-            };
-            machine.backing_files = chain_to_record(Path::new(&machine.disk), &files)?;
+            drive::set(context, &mut machine, value, out)
         }
         "iso" => {
             if value.eq_ignore_ascii_case("none") {
@@ -696,34 +779,13 @@ pub(super) fn set(
             } else {
                 crate::extra_disks::mount_iso(context, &mut machine, value)?;
             }
-            return said(out, &machine, key, value);
+            said(out, &machine, key, value)
         }
         other => {
             let known = SETTINGS.join(", ");
-            return Err(Failure(format!("There is no setting called {other}. They are {known}.")));
+            Err(Failure(format!("There is no setting called {other}. They are {known}.")))
         }
     }
-    if let Some(mut held) = held.take() {
-        (held.machine, held.by) = (machine, By::Lease);
-        held.save()?;
-        machine = held.release();
-    } else {
-        machine.save(context)?;
-    }
-    if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
-        apply_display(context, &machine, out)?;
-    }
-    let note = (matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway)
-        .then_some("It has no effect while Throwaway is on, as a throwaway starts clean each time.");
-    if out.is_json() {
-        return write_set_json(out, &machine, key, value, note, &[]);
-    }
-    let mut plain = out.plain();
-    writeln!(plain, "{key} is now {value}.")?;
-    if let Some(note) = note {
-        writeln!(plain, "{note}")?;
-    }
-    Ok(())
 }
 
 fn protocol_of(word: &str) -> Result<Protocol> {
@@ -737,12 +799,22 @@ pub(super) fn forward(
     change: &Forwarding,
     out: &mut Output<'_>,
 ) -> Result<()> {
-    not_for_ubuntu(&machine)?;
-    must_be_off(context, &machine)?;
+    let may_change = |machine: &Machine| {
+        not_for_ubuntu(machine)?;
+        must_be_off(context, machine)
+    };
     match change {
         Forwarding::Add { protocol, host, guest } => {
-            let item = read_forward(context, &machine, protocol_of(protocol)?, host, guest)?;
-            add_forward(context, &mut machine, item)?;
+            let protocol = protocol_of(protocol)?;
+            let mut added = None;
+            machine.change(context, |machine| {
+                may_change(machine)?;
+                let item = read_forward(context, machine, protocol, host, guest)?;
+                add_forward(context, machine, item)?;
+                added = Some(item);
+                Ok(())
+            })?;
+            let item = added.expect("set on Ok");
             if out.is_json() {
                 return out.write_json(&json!({
                     "id": machine.id,
@@ -760,10 +832,14 @@ pub(super) fn forward(
                 return Err(Failure::new("Ports must be whole numbers from 1 to 65535."));
             };
             let item = Forward::new(protocol_of(protocol)?, host, guest);
-            if !machine.forwards.contains(&item) {
-                return Err(Failure(format!("{} is not forwarded.", item.text())));
-            }
-            remove_forward(context, &mut machine, &item)?;
+            machine.change(context, |machine| {
+                may_change(machine)?;
+                if !machine.forwards.contains(&item) {
+                    return Err(Failure(format!("{} is not forwarded.", item.text())));
+                }
+                remove_forward(machine, &item);
+                Ok(())
+            })?;
             if out.is_json() {
                 return out.write_json(&json!({
                     "id": machine.id,

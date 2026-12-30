@@ -25,11 +25,12 @@ use crate::actions::Task;
 use crate::context::Context;
 use crate::disk_image::disk_info;
 use crate::disk_image::format::DiskFormat;
+use crate::disk_image::header::looks_like_qcow2;
 use crate::failure::{Failure, Result};
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use crate::native_limits::{NO_SNAPSHOTS, check_snapshots};
-use crate::snapshots::{delete_tag, list_snapshots, make_snapshot, raw::is_there};
+use crate::snapshots::{delete_tag, list_snapshots, make_snapshot, raw::is_there, read_snapshots};
 use risks::{Pending, Risk};
 use std::path::Path;
 
@@ -45,12 +46,18 @@ const NAME_START: &str = "Automatic: before ";
 const SEVERAL_CHANGES: &str = "changes";
 const A_START: &str = "a start";
 const NOT_TAKEN: &str = "No snapshot was taken before this start:";
+const NOT_OFFERED: &str = "The snapshot before this start is in the list, but it won't be offered if the start \
+                           fails, as that could not be noted:";
+const NOT_NOTED: &str = "That this start succeeded could not be noted, so the next one may take no snapshot:";
 const NO_WAY_BACK: &str = "What the start changes in Windows can't be undone.";
 pub const STEP: &str = "Saving a snapshot first";
 
 /// What a start remembers of this, to finish it once it has succeeded.
 #[derive(Debug, Clone, Default)]
 pub struct AutoStart {
+    /// The start is a step of something with a snapshot of its own behind it, so it takes none, and how it
+    /// ends says nothing of those there are.
+    pub left_out: bool,
     /// What a successful start has seen through. Empty when no snapshot stands behind this start.
     pub covers: Vec<String>,
     /// What the user is told if a snapshot was wanted and could not be taken.
@@ -78,6 +85,15 @@ pub fn disk_can_hold(machine: &Machine) -> bool {
     }
 }
 
+/// Whether the disk is of a kind that can't, whatever goes wrong with a look at it today.
+fn never_holds(machine: &Machine) -> bool {
+    let disk = Path::new(&machine.disk);
+    match DiskFormat::of_main(machine) {
+        DiskFormat::Qcow2 => !looks_like_qcow2(disk),
+        DiskFormat::Raw => !disk.is_file(),
+    }
+}
+
 /// Why a throwaway takes none: what a start changes is gone when it stops, so there is nothing to go
 /// back from, and its disk is the clean state, which a snapshot of a run's notes would not match.
 pub const NOT_FOR_THROWAWAY: &str = "A throwaway starts clean each time, so it takes none.";
@@ -100,8 +116,30 @@ pub fn each_start(machine: &Machine) -> u32 {
     if can_take(machine) { machine.start_snapshots.min(MOST_KEPT) } else { 0 }
 }
 
+/// Starts the VM with `start`, behind the snapshot that is due, if one is. Every kind of machine that can
+/// have one starts through this, once its start is known to go ahead. A start of Windows is `start`'s all
+/// the way to its desktop. Any other guest has nobody to ask, so its start has succeeded once the VM runs.
+pub fn around_start(task: &mut Task, start: impl FnOnce(&mut Task) -> Result<()>) -> Result<()> {
+    before_start(task);
+    start(task).map_err(|failure| failed_with_no_way_back(task, failure))?;
+    if let Err(failure) = start_succeeded(task) {
+        add_note(&mut task.auto.note, &format!("{NOT_NOTED} {}", failure.0));
+    }
+    if !task.auto.note.is_empty() {
+        task.error = [task.auto.note.as_str(), &task.error].join(" ").trim().to_owned();
+    }
+    Ok(())
+}
+
+fn add_note(note: &mut String, more: &str) {
+    *note = format!("{note} {more}").trim().to_owned();
+}
+
 /// The snapshot, if one is due. Called as a start begins, with nothing running.
 pub fn before_start(task: &mut Task) {
+    if task.auto.left_out {
+        return;
+    }
     let machine = task.machine.clone();
     let kept = each_start(&machine);
     let for_changes = applies_to(&machine) && machine.auto_snapshot_on();
@@ -109,7 +147,15 @@ pub fn before_start(task: &mut Task) {
         return;
     }
     let context = task.context;
-    let mut record = record::read(context, &machine);
+    let mut record = match record::read_known(context, &machine) {
+        Ok(record) => record,
+        // It may name the last disk that worked, which a new one would replace.
+        Err(failure) => {
+            let _ = write_log(context, &format!("auto snapshot: not taken: {}", failure.0));
+            task.auto.note = format!("{NOT_TAKEN} {}", failure.0);
+            return;
+        }
+    };
     let all = if for_changes { risks::pending(context, &machine) } else { Vec::new() };
     let due: Vec<&Pending> =
         all.iter().filter(|pending| !record.covered.contains(&pending.signature)).collect();
@@ -143,6 +189,7 @@ pub fn before_start(task: &mut Task) {
                         context,
                         &format!("auto snapshot: could not write its record: {}", failure.0),
                     );
+                    add_note(&mut task.auto.note, &format!("{NOT_OFFERED} {}", failure.0));
                 }
             }
             return;
@@ -150,7 +197,7 @@ pub fn before_start(task: &mut Task) {
         record.back_to = None;
     }
     // Told once in the settings, and a start does not nag about it.
-    if !disk_can_hold(&machine) {
+    if never_holds(&machine) {
         let _ = write_log(context, &format!("auto snapshot: {NO_SNAPSHOTS}"));
         task.auto.covers = signatures;
         return;
@@ -159,13 +206,21 @@ pub fn before_start(task: &mut Task) {
     let name = name_for(&due);
     match make_snapshot(task, &name, true) {
         Ok(tag) => {
-            let _ = keep_newest(task.context, &task.machine, &tag, kept.max(1));
+            let old = std::mem::take(&mut record.tag);
             record = record::Record { tag, name, pending: true, covered: record.covered, back_to: None };
+            // The one before it goes only once this one is known, and offered if the start fails.
             if let Err(failure) = record::write(context, &machine, &record) {
-                let _ =
-                    write_log(context, &format!("auto snapshot: could not write its record: {}", failure.0));
+                let _ = write_log(
+                    context,
+                    &format!(
+                        "auto snapshot: could not write its record, which still has {old}: {}",
+                        failure.0
+                    ),
+                );
+                add_note(&mut task.auto.note, &format!("{NOT_OFFERED} {}", failure.0));
                 return;
             }
+            let _ = keep_newest(task.context, &task.machine, &record.tag, kept.max(1));
             task.auto.covers = signatures;
         }
         Err(failure) => {
@@ -195,12 +250,12 @@ fn still_back(context: &Context, machine: &Machine, record: &record::Record) -> 
 /// says of its date, and never any other. The first failure stops it.
 fn keep_newest(context: &Context, machine: &Machine, new: &str, count: u32) -> Result<()> {
     // Oldest first, as the list is.
-    let mut older: Vec<String> = list_snapshots(context, machine)
+    let mut older: Vec<String> = read_snapshots(context, machine)?
         .into_iter()
         .filter(|snapshot| snapshot.automatic && snapshot.tag != new)
         .map(|snapshot| snapshot.tag)
         .collect();
-    let stay = (count as usize).saturating_sub(usize::from(!new.is_empty()));
+    let stay = (count as usize).saturating_sub(1);
     older.truncate(older.len().saturating_sub(stay));
     for tag in older {
         delete_tag(context, machine, &tag).inspect_err(|failure| {
@@ -211,22 +266,23 @@ fn keep_newest(context: &Context, machine: &Machine, new: &str, count: u32) -> R
     Ok(())
 }
 
-/// Every automatic snapshot of the machine goes, as when its entry is removed.
-pub fn delete_all(context: &Context, machine: &Machine) -> Result<()> {
-    keep_newest(context, machine, "", 0)
+/// Deletes these snapshots, each of which was looked at and is an automatic one.
+pub(crate) fn delete_these(context: &Context, machine: &Machine, tags: &[String]) -> Result<()> {
+    tags.iter().try_for_each(|tag| delete_tag(context, machine, tag))
 }
 
 /// The start finished, so the disk has been lived on: there is nothing to go back to for it, and the
 /// changes it met are met. That holds whatever the start had due, as the change that failed a start
 /// can be gone by the next one, and a user can have turned the switch off between.
-pub fn start_succeeded(task: &Task) {
-    // A start from a drive says nothing of the image's disk, whose record waits for its own start.
-    if task.machine.starts_from_drive() {
-        return;
+pub(crate) fn start_succeeded(task: &Task) -> Result<()> {
+    // A start from a drive or of a throwaway says nothing of the image's disk, whose record waits for its
+    // own start.
+    if task.auto.left_out || !can_take(&task.machine) {
+        return Ok(());
     }
-    let mut record = record::read(task.context, &task.machine);
+    let mut record = record::read_known(task.context, &task.machine)?;
     if !record.pending && task.auto.covers.is_empty() && record.back_to.is_none() {
-        return;
+        return Ok(());
     }
     record.pending = false;
     record.back_to = None;
@@ -235,9 +291,9 @@ pub fn start_succeeded(task: &Task) {
             record.covered.push(signature.clone());
         }
     }
-    if let Err(failure) = record::write(task.context, &task.machine, &record) {
+    record::write(task.context, &task.machine, &record).inspect_err(|failure| {
         let _ = write_log(task.context, &format!("auto snapshot: could not write its record: {}", failure.0));
-    }
+    })
 }
 
 /// What a failed start can offer.

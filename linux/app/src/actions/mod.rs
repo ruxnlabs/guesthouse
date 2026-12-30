@@ -12,6 +12,7 @@ pub mod storage;
 
 use crate::app::{App, Message};
 use crate::shell;
+use guesthouse_app_core::which_machine::WhichMachine;
 use guesthouse_ui::{CustomThemeColors, FileFilter, PathKind, PathRequest, TextFieldId, UiAction};
 use std::path::PathBuf;
 
@@ -27,6 +28,8 @@ pub struct AreaState {
     pub dialogs: dialogs::DialogsState,
     /// The chooser open now, and the area it answers.
     pub path: Option<(PathRequest, PathFor)>,
+    /// The machine the window showed when that was opened.
+    path_about: Option<WhichMachine>,
     path_ids: u64,
 }
 
@@ -47,6 +50,7 @@ impl App {
     #[allow(dead_code, reason = "each area's registration, there before the area uses it (README.md)")]
     pub fn choose_paths(&mut self, kind: PathKind, asker: PathFor) {
         self.areas.path_ids += 1;
+        self.areas.path_about = self.current().map(|entry| entry.machine.which());
         self.areas.path = Some((PathRequest::new(self.areas.path_ids, kind), asker));
     }
 
@@ -60,6 +64,7 @@ impl App {
         asker: PathFor,
     ) {
         self.areas.path_ids += 1;
+        self.areas.path_about = self.current().map(|entry| entry.machine.which());
         let request = PathRequest {
             title: Some(title.to_owned()),
             filters: filter.into_iter().collect(),
@@ -228,6 +233,21 @@ fn chosen(app: &mut App, id: u64, paths: Vec<PathBuf>) {
     let Some((request, asker)) = app.areas.path.take() else { return };
     if request.id != id {
         app.areas.path = Some((request, asker));
+        return;
+    }
+    let of_no_machine = matches!(
+        asker,
+        PathFor::NewMachine(_)
+            | PathFor::Dialogs(_)
+            | PathFor::Storage(storage::PathFor::Import)
+            | PathFor::Devices(devices::PathFor::AddPlugin)
+    );
+    let about = app.areas.path_about.take();
+    let is_here = |about: &WhichMachine| {
+        app.entry(&about.id).is_some_and(|entry| !entry.machine.which().is_another(about))
+    };
+    if !of_no_machine && about.is_some_and(|about| !is_here(&about)) {
+        app.problem("The machine this was for is gone, so nothing was done.");
         return;
     }
     match asker {

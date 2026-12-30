@@ -337,7 +337,12 @@ fn hostfwd_tcp_backs_off_on_emfile_and_recovers() {
     ex.release_all();
     drop(ex);
 
-    // After descriptors return and the backoff expires, the queued forward must be accepted
+    // On macOS, XNU dequeues and closes the pending backlog peer when `accept(2)` fails with
+    // `EMFILE`, so open a fresh client after descriptors return to prove the listener recovers.
+    let recovered =
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect TCP peer after EMFILE recovery");
+
+    // After descriptors return and the backoff expires, the post-recovery forward must be accepted
     // and trigger an outbound TCP SYN to guest port 80.
     let mut frame = Vec::new();
     wait_until("net-hostfwd-tcp", || {
@@ -353,6 +358,7 @@ fn hostfwd_tcp_backs_off_on_emfile_and_recovers() {
         }
         Err("no SYN for forwarded port 80 yet")
     });
+    drop(recovered);
     drop(queued);
     drop(bridge);
     drop(server);

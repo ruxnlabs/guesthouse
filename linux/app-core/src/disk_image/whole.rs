@@ -161,6 +161,12 @@ pub(crate) fn put_in_place(from: &Path, to: &Path) -> io::Result<()> {
 
 /// The same for a name nothing may have yet.
 pub(crate) fn put_in_new_place(from: &Path, to: &Path) -> io::Result<()> {
+    rename_to_new(from, to)?;
+    sync_folder(folder_of(to))
+}
+
+/// Gives a file or a folder a name that nothing has, and fails if anything does.
+pub(crate) fn rename_to_new(from: &Path, to: &Path) -> io::Result<()> {
     let cwd = rustix::fs::CWD;
     match renameat_with(cwd, from, cwd, to, RenameFlags::NOREPLACE) {
         // A drive that can't be told so. Nobody else makes files of this name here.
@@ -169,7 +175,7 @@ pub(crate) fn put_in_new_place(from: &Path, to: &Path) -> io::Result<()> {
         }
         renamed => renamed?,
     }
-    sync_folder(folder_of(to))
+    Ok(())
 }
 
 /// What a file takes on its drive, which for a raw disk is far less than its length.

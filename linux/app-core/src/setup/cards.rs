@@ -5,7 +5,9 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::linux::amd::{AmdCard, graphics_major};
 use crate::machine::sorted_names;
-use crate::settings::{CARD_MEMORIES_FIELD, CARD_MEMORY_FIELD, Fields, read_setup, write_setup};
+use crate::settings::{
+    CARD_MEMORIES_FIELD, CARD_MEMORY_FIELD, Fields, change_setup, read_setup, write_setup,
+};
 use crate::usb::sysfs_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -175,16 +177,22 @@ fn write_card(context: &Context, card: &Card) -> Result<()> {
 /// every look at one.
 pub fn learn_card_memory(context: &Context, pci: &str) -> Result<()> {
     let setup = read_setup(context);
-    let mut memories = setup.get(CARD_MEMORIES_FIELD).and_then(Value::as_object).cloned().unwrap_or_default();
-    if pci.is_empty() || !setup.contains_key("card") || memories.contains_key(&normal_address(pci)) {
+    let memories = |setup: &Fields| {
+        setup.get(CARD_MEMORIES_FIELD).and_then(Value::as_object).cloned().unwrap_or_default()
+    };
+    if pci.is_empty() || !setup.contains_key("card") || memories(&setup).contains_key(&normal_address(pci)) {
         return Ok(());
     }
     let found = card_memories_in(&(context.card_memories)());
     if !found.contains_key(&normal_address(pci)) {
         return Ok(());
     }
-    memories.extend(found);
-    write_setup(context, json!({ CARD_MEMORIES_FIELD: memories }).as_object().cloned().unwrap_or_default())
+    // Asking the driver takes a moment, in which setup can have found others.
+    change_setup(context, |setup| {
+        let mut memories = memories(setup);
+        memories.extend(found);
+        setup.insert(CARD_MEMORIES_FIELD.to_owned(), memories.into());
+    })
 }
 
 /// Workstation cards whose card check gave the same answers as a consumer card on the same chip, or that

@@ -3,7 +3,7 @@ use crate::disk_image::backing::{BackingFile, found_chain};
 use crate::disk_image::disk_info;
 use crate::disk_image::hold::tests::RawDiskUser;
 use crate::library::{NewMachine, create};
-use crate::machine::{Drive, ExtraDisk, Kind, load, load_all};
+use crate::machine::{Drive, ExtraDisk, Kind, load, load_all, sorted_names};
 use crate::processes::stand_in::fake_process;
 use crate::remote_access::Access;
 use crate::remote_view;
@@ -12,6 +12,7 @@ use crate::testing::{Scratch, scratch_context};
 use crate::token_change::next_token_file;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
+use rustix::fs::{FlockOperation, flock};
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Child, Stdio};
 
@@ -382,13 +383,17 @@ fn a_raw_disk_a_vm_has_is_neither_copied_nor_deleted() {
     for disk in ["disk.raw", "data.raw"] {
         let vm = RawDiskUser::of(&folder.join(disk));
         assert_eq!(copy_called(&context, &source, "Two").unwrap_err().0, DISK_IN_USE, "{disk}");
-        assert_eq!(crate::library::delete(&context, &source).unwrap_err().0, DISK_IN_USE, "{disk}");
+        assert_eq!(
+            crate::library::delete(&context, &crate::library::Removal::of(&context, &source)).unwrap_err().0,
+            DISK_IN_USE,
+            "{disk}"
+        );
         assert!(folder.join("disk.raw").exists() && folder.join("data.raw").exists());
         assert_eq!(sorted_names(&context.paths.machines), ["native"]);
         drop(vm);
     }
     copy_called(&context, &source, "Two").unwrap();
-    crate::library::delete(&context, &source).unwrap();
+    crate::library::delete(&context, &crate::library::Removal::of(&context, &source)).unwrap();
     assert!(!folder.exists());
 }
 
@@ -505,13 +510,15 @@ fn what_a_copy_cut_short_left_is_taken_away_and_one_at_work_is_not() {
     let context = scratch_context(&scratch);
     let other = scratch.path("other-drive");
     let root = staging_root(&context);
-    for id in ["cut", "working"] {
+    fs::create_dir(&other).unwrap();
+    let staged = ["cut", "working"].map(|id| {
         scratch.write(&format!("{}/{id}/machine/vars.fd", root.display()), "half");
         scratch.write(&format!("{}/{id}/lock", root.display()), "");
-        let staged = other.join(format!("{OTHER_DRIVE_PREFIX}{id}"));
-        scratch.write(&format!("{}/disk.qcow2", staged.display()), "half a disk");
-        fs::write(root.join(id).join(OTHER_DRIVE_NOTE), staged.to_string_lossy().as_bytes()).unwrap();
-    }
+        let staged = OtherDrive::make(&other.join(id)).unwrap();
+        scratch.write(&format!("{}/disk.qcow2", staged.path.display()), "half a disk");
+        staged.note(&root.join(id)).unwrap();
+        staged.path
+    });
     scratch.write(&format!("{}/cut/disk.qcow2", other.display()), "moved, with no machine");
     scratch.write(&format!("{}/kept/disk.qcow2", other.display()), "someone else's");
     // Cut short with its disks already in place, or with others there by now under the same names.
@@ -522,12 +529,14 @@ fn what_a_copy_cut_short_left_is_taken_away_and_one_at_work_is_not() {
         extra_disks: vec![ExtraDisk::attached(path("disk-2.qcow2"))],
         ..Machine::new("two", "Two", &path("disk.qcow2"), "/vars.fd")
     };
+    let [_, working] = staged;
     let staged = root.join("two");
     scratch.write(&format!("{}/lock", staged.display()), "");
     fs::create_dir(staged.join("machine")).unwrap();
     write_json(&staged.join("machine").join(MACHINE_FILE), &copy).unwrap();
-    let note = other.join(format!("{OTHER_DRIVE_PREFIX}two")).display().to_string();
-    fs::write(staged.join(OTHER_DRIVE_NOTE), note).unwrap();
+    let moved = OtherDrive::make(&place).unwrap();
+    moved.note(&staged).unwrap();
+    fs::rename(&moved.path, &place).unwrap();
     for name in ["disk.qcow2", "disk-2.qcow2"] {
         scratch.write(&path(name), "someone else's");
     }
@@ -535,9 +544,10 @@ fn what_a_copy_cut_short_left_is_taken_away_and_one_at_work_is_not() {
     flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
     sweep_abandoned(&context);
     assert_eq!(sorted_names(&root), ["working"]);
-    assert_eq!(sorted_names(&other), [".duplicate-working", "cut", "kept", "two"]);
+    let working = working.file_name().unwrap().to_str().unwrap();
+    assert_eq!(sorted_names(&other), [working, "cut", "kept", "two"]);
     assert_eq!(sorted_names(&place), ["disk-2.qcow2", "disk.qcow2"], "a name says nothing of whose it is");
-    assert!(crate::log::read_log(&context).contains(&format!("{} may be of a copy", place.display())));
+    assert!(crate::log::read_log(&context).contains(&format!("{} may be of a machine", place.display())));
     assert!(load_all(&context).1.is_empty(), "work in progress is not a broken machine");
 }
 
@@ -741,7 +751,7 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     }
     let one = taken_gib(&source.disk);
     let plan = plan_duplicate(&context, &source, "Copy", false).unwrap();
-    let kept: f64 = snapshot_disks(&context, &source).iter().map(|disk| taken_gib(disk)).sum();
+    let kept: f64 = snapshot_disks(&context, &source).unwrap().iter().map(|disk| taken_gib(disk)).sum();
     assert!(kept > 0.0 && (plan.disk_gib - one - kept).abs() < f64::EPSILON, "{}", plan.disk_gib);
     let copy = copy_called(&context, &source, "Copy").unwrap();
     let names = |machine: &Machine| -> Vec<String> {

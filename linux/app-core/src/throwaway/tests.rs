@@ -79,6 +79,7 @@ fn a_running_or_installing_machine_keeps_its_setting() {
     assert_eq!(set_throwaway(&context, &mut machine, true).unwrap_err().0, SHUT_DOWN_FIRST);
     fs::remove_dir_all(context.processes.join("60")).unwrap();
     machine.installing = true;
+    machine.save(&context).unwrap();
     assert!(set_throwaway(&context, &mut machine, true).unwrap_err().0.contains("installing"));
     assert!(!machine.throwaway && !load(&context, &machine.id).unwrap().throwaway);
 }

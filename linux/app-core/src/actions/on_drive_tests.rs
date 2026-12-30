@@ -452,7 +452,7 @@ fn a_start_from_a_drive_leaves_the_automatic_snapshots_and_their_record_alone() 
     let record = folder.join(crate::auto_snapshot::record::RECORD_FILE);
     let mut task = Task::new(&rig.context, &rig.host, "start", rig.machine.clone());
     crate::auto_snapshot::before_start(&mut task);
-    crate::auto_snapshot::start_succeeded(&task);
+    crate::auto_snapshot::start_succeeded(&task).unwrap();
     assert!(!Path::new(&record).exists());
     assert_eq!(task.auto.note, "");
 }

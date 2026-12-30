@@ -19,10 +19,12 @@ use crate::duplicate::{DISK_IN_USE, disk_in_use, snapshot_disks, taken_gib};
 use crate::failure::{Failure, Result};
 use crate::log::write_log;
 use crate::machine::{ExtraDisk, Machine, is_inside, sorted_names};
+use crate::machine_save::Held;
 use crate::settings::write_json;
 use crate::snapshot_state;
 use crate::snapshots::{copy_tree, place_firmware, prepare_firmware};
 use crate::vmm_backend::VmmBackend;
+use guesthouse_basics::json_file::is_unfinished;
 use guesthouse_snapshot_core::linux_host::{Place, note_text};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -35,7 +37,7 @@ const NEW_FOLDER: &str = "old-disk.new";
 /// Both, which no copy and no export takes along.
 pub(crate) const FOLDERS: [&str; 2] = [FOLDER, NEW_FOLDER];
 pub(crate) const RECORD_FILE: &str = "record.json";
-/// The same while it is written.
+/// The same while it is written, as an older build named it.
 const NEW_RECORD_FILE: &str = "record.json.new";
 const VARS_FILE: &str = "vars.fd";
 const PLACE_FILE: &str = "place.json";
@@ -121,7 +123,7 @@ impl OldDisk {
         let snapshots = if DiskFormat::of_main(machine) == DiskFormat::Raw {
             Vec::new()
         } else {
-            snapshot_disks(context, &self.kept.on(machine))
+            snapshot_disks(context, &self.kept.on(machine)).unwrap_or_default()
         };
         let all = self.kept.disks().map(str::to_owned).chain(snapshots);
         let there = all.filter(|disk| Path::new(disk).exists());
@@ -185,10 +187,16 @@ fn take_away(folder: &Path) -> bool {
     let Some(real) = fs::canonicalize(folder).ok().filter(|_| is_real(folder)) else {
         return fs::symlink_metadata(folder).is_err();
     };
-    let copied = read_record(folder).map(|record| record.copied).unwrap_or_default();
+    let copied = read_record(folder).map(|record| record.copied);
+    // What can't be read may be all there is of the disk's own settings.
+    if copied.is_none() && fs::symlink_metadata(folder.join(RECORD_FILE)).is_ok() {
+        return false;
+    }
+    let copied = copied.unwrap_or_default();
     // The record goes last, as it says what there is to take.
     let own = [VARS_FILE, PLACE_FILE, GOING_MARK, NEW_RECORD_FILE, RECORD_FILE].map(str::to_owned);
-    for name in copied.into_iter().chain(own) {
+    let unfinished = sorted_names(folder).into_iter().filter(|name| is_unfinished(name, RECORD_FILE));
+    for name in copied.into_iter().chain(unfinished).chain(own) {
         let path = folder.join(&name);
         // What a link leads to was not put there.
         if fs::canonicalize(&path).is_ok_and(|found| found == real.join(&name)) {
@@ -298,7 +306,7 @@ pub(crate) fn put_back(context: &Context, machine: &mut Machine) -> Result<Optio
     let kept_format = DiskFormat::of_main(&old.kept.on(machine));
     if kept_format == DiskFormat::Raw
         && DiskFormat::of_main(machine) == DiskFormat::Raw
-        && !snapshot_disks(context, machine).is_empty()
+        && !snapshot_disks(context, machine)?.is_empty()
     {
         return Err(Failure::new(
             "These snapshots belong to the current raw disk. Export the machine if you need them, \
@@ -321,6 +329,7 @@ pub(crate) fn put_back(context: &Context, machine: &mut Machine) -> Result<Optio
             )));
         }
     }
+    snapshot_state::check_kept(context, machine, &folder.join(STATE_FOLDER))?;
     gone_back(context, machine, &old.kept)?;
     cut::point();
     let new = inside(context, machine, NEW_FOLDER);
@@ -335,7 +344,7 @@ pub(crate) fn put_back(context: &Context, machine: &mut Machine) -> Result<Optio
 fn finish(context: &Context, machine: &mut Machine, to: &Setup) -> Result<Option<String>> {
     if !to.is_of(machine) {
         let folder = inside(context, machine, FOLDER);
-        let back = gone_back(context, machine, to)?;
+        gone_back(context, machine, to)?;
         prepare_firmware(context, machine, &folder.join(VARS_FILE), &folder.join(TPM_FOLDER))?;
         place_firmware(context, machine)?;
         cut::point();
@@ -343,8 +352,10 @@ fn finish(context: &Context, machine: &mut Machine, to: &Setup) -> Result<Option
         crate::auto_snapshot::record::forget(context, machine);
         cut::point();
         sync_machine_files(context, machine)?;
-        back.save_disks(context)?;
-        *machine = back;
+        let mut held = Held::of(context, &machine.which())?;
+        held.machine = gone_back(context, &held.machine, to)?;
+        held.save_disks()?;
+        *machine = held.release();
     }
     cut::point();
     // The machine is back. If the new folder has to wait for its name, the next task tries again.

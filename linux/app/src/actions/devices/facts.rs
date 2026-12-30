@@ -6,7 +6,7 @@
 
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::host::{one_l3_mib, physical_cores};
-use guesthouse_app_core::library::{folders_text, will_stay_text};
+use guesthouse_app_core::library::{Removal, folders_text, will_stay_text};
 use guesthouse_app_core::limits::{cores_range, ram_field};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::pause::{self, PauseSettings};
@@ -44,6 +44,8 @@ pub struct DevicesFacts {
     pub scanning: Option<String>,
     /// Its disk and firmware file are the app's to delete.
     pub owns_files: bool,
+    /// What goes with it, for the question whether it may.
+    pub removal: Removal,
     /// The folders a delete empties.
     pub folders: String,
     /// Which of its other disks stay then, or when only its entry goes. Empty if none do.
@@ -94,6 +96,7 @@ impl DevicesFacts {
             lean: None,
             scanning: None,
             owns_files: true,
+            removal: Removal::default(),
             folders: String::new(),
             will_stay: String::new(),
             pause: PauseSettings::default(),
@@ -140,6 +143,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         lean: lean::is_lean(context, machine).then(|| lean::state_text(context, machine)),
         scanning: scan_exclusions::state_text(context, machine),
         owns_files: machine.owns_files(context),
+        removal: Removal::of(context, machine),
         folders: folders_text(context, machine),
         will_stay: will_stay_text(context, machine, machine.owns_files(context)),
         pause: pause::read_settings(context, machine),

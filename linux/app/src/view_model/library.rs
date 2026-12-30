@@ -3,6 +3,7 @@
 
 use crate::app::{App, Entry};
 use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::snapshots::stays_in_going_back;
 use guesthouse_app_core::start_checks::SECOND_INSTANCE_REFUSAL;
 use guesthouse_app_core::tasks::{State, Status, no_slot_text};
 use guesthouse_ui::areas::dialogs::PowerAsk;
@@ -135,8 +136,9 @@ fn notices(machine: &Machine, status: &Status) -> Vec<(&'static str, String)> {
     notices
         .extend(notes.into_iter().filter(|(_, note)| !note.is_empty()).map(|(on, note)| (on, note.clone())));
     if let Some(point) = &status.restore_point {
-        let detail = format!("{}. Go back to it in Snapshots, on the Storage page.", point.name);
-        notices.push(("Snapshot from before the last start", detail));
+        let stays = stays_in_going_back(machine);
+        let detail = format!("{}. Go back to it in Snapshots, on the Storage page. {stays}", point.name);
+        notices.push(("Snapshot from before the last start", detail.trim_end().to_owned()));
     }
     notices
 }

@@ -36,7 +36,8 @@ pub const STAGES: &[Stage] = &[
     ("devices-remove", |app| {
         app.tab = on(CardId::Machine);
         made_up(app, "w11");
-        app.areas.devices.question = Some(("w11".into(), Asked::Remove { owned: true }));
+        app.areas.devices.question =
+            Some(("w11".into(), Asked::Remove { owned: true, agreed: Default::default() }));
     }),
     ("devices-advanced", |app| {
         app.tab = on(CardId::Processor);

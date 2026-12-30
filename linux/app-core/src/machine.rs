@@ -7,7 +7,7 @@ use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::network::{self, Forward, Mode};
-use crate::which_machine::{FolderId, ReadFrom};
+use crate::which_machine::{FolderId, ReadFrom, WhichMachine};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
@@ -47,7 +47,7 @@ const NETWORK_BY_NAME_FILE: &str = "network-by-name";
 const OTHER_MAKER: &str =
     "Windows here was installed for the card it has now. For a card from another maker, make a new machine.";
 const THUMBNAIL_FILE: &str = "thumbnail.png";
-const TOKEN_FILE: &str = "guest.token";
+pub(crate) const TOKEN_FILE: &str = "guest.token";
 pub const SHARE_KEY_FILE: &str = "share.key";
 const PASSWORD_FILE: &str = "windows-password";
 const LINUX_PASSWORD_FILE: &str = "seed/desk-password";
@@ -791,13 +791,25 @@ pub fn load(context: &Context, id: &str) -> Result<Machine> {
     let folder = context.paths.machines.join(id);
     // Before the file, so that a machine that takes its place in between is not taken for this one.
     let read_from = ReadFrom(FolderId::of(&folder));
-    let path = folder.join(MACHINE_FILE);
+    let read = from_text(context, id, fs::read_to_string(folder.join(MACHINE_FILE)))?;
+    Ok(Machine { read_from, ..read })
+}
+
+/// The machine that `which` is of, for whoever was asked for that one and does it now.
+pub fn load_known(context: &Context, which: &WhichMachine) -> Result<Machine> {
+    let machine = load(context, &which.id)?;
+    which.check(context)?;
+    Ok(machine)
+}
+
+/// The machine `id` by what its file was read as.
+pub(crate) fn from_text(context: &Context, id: &str, text: std::io::Result<String>) -> Result<Machine> {
+    let path = context.paths.machines.join(id).join(MACHINE_FILE);
     let could_not_read =
         |error: &dyn std::fmt::Display| Failure(format!("Could not read {}: {error}", path.display()));
-    let text = fs::read_to_string(&path).map_err(|error| could_not_read(&error))?;
+    let text = text.map_err(|error| could_not_read(&error))?;
     let mut machine: Machine = serde_json::from_str(&text).map_err(|error| could_not_read(&error))?;
     machine.id = id.to_owned();
-    machine.read_from = read_from;
     match machine.problems(crate::settings::max_vram_gib_for(context, &machine)).first() {
         Some(problem) => Err(Failure(format!("{}: {problem}", path.display()))),
         None => Ok(machine),
@@ -819,7 +831,8 @@ pub fn load_all(context: &Context) -> (Vec<Machine>, Vec<String>) {
     (machines, errors)
 }
 
-/// The names in a folder in order, which is none if there is no folder.
+/// The names in a folder in order, which is none if there is no folder. Nor if it can't be read: whoever
+/// deletes or writes something because a name is not there asks [`names_in`].
 pub fn sorted_names(folder: &Path) -> Vec<String> {
     names_in(folder).unwrap_or_default()
 }

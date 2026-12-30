@@ -434,7 +434,7 @@ fn a_launch_no_longer_wanted_while_its_slot_clears_starts_nothing() {
     context.clock = clock.clone();
 
     let still = || still.load(Ordering::SeqCst);
-    let error = launch_if(&context, "start", &machine("win"), &[], None, still).unwrap_err();
+    let error = launch_if(&context, "start", &machine("win"), &[], None, None, still).unwrap_err();
     assert_eq!(error.0, "It was no longer wanted once it could start.");
     assert_eq!(clock.sleeps(), 2);
     assert_eq!(
