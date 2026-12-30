@@ -2688,6 +2688,8 @@ dependencies = [
  "guesthouse-agent-link-core",
  "guesthouse-basics",
  "guesthouse-guest-exec",
+ "guesthouse-lens-capture",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

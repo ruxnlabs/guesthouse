@@ -19,6 +19,9 @@ guesthouse-basics.workspace = true
 guesthouse-agent-link-core.workspace = true
 # Shared wire format v1 framing, session state, credit accounting, result types, and Windows command quoting.
 guesthouse-guest-exec.workspace = true
+# Portable Lens capture core: frame spike correlator, VRAM tracker, PDB policy, digest & budget packer.
+guesthouse-lens-capture.workspace = true
+serde_json = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 # The host's end of the serial port, under which the tests have one agent give way to the next.
@@ -50,6 +53,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
@@ -58,6 +62,7 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
