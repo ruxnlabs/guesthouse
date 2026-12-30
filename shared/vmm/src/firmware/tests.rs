@@ -517,12 +517,16 @@ fn pflash_open_rejects_symlinks_and_directories() {
 fn pflash0_host_mapping_is_mprotected_read_only() {
     let rom = PFlashRom::from_bytes(&[0x1f, 0x20, 0x03, 0xd5]).unwrap();
     let ptr = rom.host_ptr();
-    // SAFETY: child performs only one volatile store into `ptr` and `_exit(0)` with no locks/alloc.
+    // SAFETY: child performs only a `prctl`, one volatile store into `ptr` and `_exit(0)` with no locks/alloc.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork failed");
     if pid == 0 {
         // SAFETY: testing that writing to `PROT_READ` ROM triggers SIGBUS/SIGSEGV.
         unsafe {
+            // The child has a copy of every file the other tests have open, with its lock, until its core
+            // is dumped, which can take seconds. So it leaves none.
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
             core::ptr::write_volatile(ptr, 0x99);
             libc::_exit(0);
         }
