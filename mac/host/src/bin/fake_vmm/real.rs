@@ -20,8 +20,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::exit;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ struct Quirks {
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static PRESSES: AtomicUsize = AtomicUsize::new(0);
 static KEYS: AtomicUsize = AtomicUsize::new(0);
+/// The Mac's USB devices that it was given.
+static USB: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PID_FILE: OnceLock<String> = OnceLock::new();
 
 fn leave(code: i32) -> ! {
@@ -257,6 +259,29 @@ fn answer(mut stream: UnixStream, quirks: Quirks) {
                 println!("guesthouse-vmm: the guest restarts");
                 println!("nvme0: reads=5 writes=2");
                 leave(75);
+            }
+            "usb_list" => json!({"ok": true, "devices": *USB.lock().unwrap()}),
+            // `usb-busy` has a line for each time that the device can't be opened.
+            "usb_attach" => {
+                let device_id = req["device_id"].as_str().unwrap_or_default().to_owned();
+                append_line("fake-vmm.usb-attaches", &device_id);
+                let busy = std::fs::read_to_string("usb-busy").unwrap_or_default();
+                if let Some((_, rest)) = busy.split_once('\n') {
+                    let _ = std::fs::write("usb-busy", rest);
+                    json!({"ok": false, "error": "it may be busy or detached"})
+                } else {
+                    let mut usb = USB.lock().unwrap();
+                    if usb.contains(&device_id) {
+                        json!({"ok": false, "error": format!("USB device {device_id} is already attached.")})
+                    } else {
+                        usb.push(device_id);
+                        json!({"ok": true})
+                    }
+                }
+            }
+            "usb_detach" => {
+                USB.lock().unwrap().retain(|id| req["device_id"] != id.as_str());
+                json!({"ok": true})
             }
             "send_key" => {
                 append_line("fake-vmm.keys", "send_key");

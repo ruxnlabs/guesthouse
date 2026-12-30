@@ -683,14 +683,9 @@ impl Agent {
         if new != Status::Running && !new.stalled() {
             slot.held_up = None;
         }
-        let was_starting = slot.status() == Status::Starting;
         let line = StateChange::line(slot.told(id, &new));
-        let auto_usb = was_starting && new == Status::Running;
         slot.status = Some(new);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
-        if auto_usb {
-            crate::usb_rules::spawn_auto_connect(self.shared.config.machines.clone(), id.to_owned());
-        }
         if (was_running || is_running)
             && let Some(watcher) = self.shared.host_power_watcher.get()
         {
