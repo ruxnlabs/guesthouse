@@ -30,16 +30,17 @@ pub fn image_path_of(pid: u32) -> Option<String> {
     is_known.then(|| String::from_utf16_lossy(&path[..(len as usize).min(path.len())]))
 }
 
-/// The command's own of these processes, which the worker and the consoles' processes are not.
-pub fn of_the_command(pids: Vec<u32>, worker: u32) -> Vec<u32> {
+/// The command's own of these processes, which the worker and the consoles' processes are not, each with the path
+/// of its program if Windows says it.
+pub fn of_the_command(pids: Vec<u32>, worker: u32) -> Vec<(u32, Option<String>)> {
     let system = system_folder().unwrap_or_default();
-    let is_console = |pid| {
-        image_path_of(pid).is_some_and(|image| {
-            !system.is_empty() && is_console_host(&image, &system)
-                || module_basename(&image).eq_ignore_ascii_case("conhost.exe")
-        })
+    let is_console = |image: &str| {
+        !system.is_empty() && is_console_host(image, &system)
+            || module_basename(image).eq_ignore_ascii_case("conhost.exe")
     };
-    pids.into_iter().filter(|&pid| pid != 0 && pid != worker && !is_console(pid)).collect()
+    let others = pids.into_iter().filter(|&pid| pid != 0 && pid != worker);
+    let named = others.map(|pid| (pid, image_path_of(pid)));
+    named.filter(|(_, image)| !image.as_deref().is_some_and(is_console)).collect()
 }
 
 /// Calls `each` with the number and the process of every thread there is.

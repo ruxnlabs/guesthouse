@@ -2,6 +2,7 @@
 
 use super::super::ask::DumpTold;
 use super::super::crash::{DumpFile, choose_dump};
+use super::super::dump_setting::LOCAL_DUMPS;
 use super::super::symbols::PathAttrKind;
 use super::dbghelp::DbgHelp;
 use super::dump_stack::stack_in;
@@ -14,8 +15,6 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
 };
 
-/// Where an administrator says that dumps are to be written, and to which folder.
-const LOCAL_DUMPS: &str = r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps";
 const DUMP_FOLDER: &str = "DumpFolder";
 /// The folder if none is said.
 const USUAL_FOLDER: &str = r"%LOCALAPPDATA%\CrashDumps";
@@ -52,7 +51,7 @@ pub fn dump_of(api: Option<&DbgHelp>, pids: &[u32], since_ms: u64, search_path: 
     Some(DumpTold { path, pid, proc_name: proc_name.unwrap_or(image), exception_code, frames })
 }
 
-/// `None` if Windows writes no dumps. A folder in the user's own is found as this runs with their environment.
+/// A folder in the user's own is found as this runs with their environment.
 fn dump_folder() -> Option<String> {
     let (key, name) = (wide(LOCAL_DUMPS), wide(DUMP_FOLDER));
     let mut folder = vec![0u16; MAX_FOLDER];
