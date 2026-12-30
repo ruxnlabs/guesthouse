@@ -73,7 +73,8 @@ void kosm_region_free(struct kref *ref)
 	} else {
 		if (region->hostmem_chunks) {
 			pvg_kosm_hostmem_free(kosm, region->hostmem_chunk,
-					      region->hostmem_chunks, true);
+					      region->hostmem_chunks, true,
+					      ctx->owner_id);
 		} else if (region->pieces.count) {
 			kosm_count(kosm, &kosm->counts.piece_bytes, -(s64)region->size);
 			kosm_count(kosm, &kosm->counts.pieces, -(s64)region->pieces.count);
@@ -416,6 +417,9 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	ctx->fence_context = dma_fence_context_alloc(KOSM_MAX_QUEUES);
 	mutex_lock(&kosm->lock);
 	ctx->open_serial = ++kosm->open_serial ?: ++kosm->open_serial;
+	if (++kosm->hostmem_owner_seq == 0 || kosm->hostmem_owner_seq == U64_MAX)
+		kosm->hostmem_owner_seq = 1;
+	ctx->owner_id = kosm->hostmem_owner_seq;
 	mutex_unlock(&kosm->lock);
 	hdr->ctx_index = index;
 	hdr->version = (KOSM_VERSION_MAJOR << 16) | minor;
@@ -690,7 +694,7 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 	 * Tier 3: contiguous guest RAM / CMA (KOSM_REGION_GUEST).
 	 */
 	if (pvg_kosm_hostmem_enabled(kosm) && region->size >= KOSM_HOSTMEM_CHUNK) {
-		if (pvg_kosm_hostmem_alloc(kosm, region->size,
+		if (pvg_kosm_hostmem_alloc(kosm, region->size, ctx->owner_id,
 					   &region->hostmem_chunk,
 					   &region->hostmem_chunks))
 			kosm_count(kosm, &kosm->counts.hostmem_fallbacks, 1);
@@ -766,7 +770,8 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 err:
 	if (region->hostmem_chunks)
 		pvg_kosm_hostmem_free(kosm, region->hostmem_chunk,
-				      region->hostmem_chunks, false);
+				      region->hostmem_chunks, false,
+				      ctx->owner_id);
 	else if (region->pieces.count)
 		kosm_pieces_free(&region->pieces);
 	else

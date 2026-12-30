@@ -145,6 +145,8 @@ struct pvg_kosm_counts {
 	atomic64_t hostmem_bytes;	/* BAR 2 bytes currently allocated */
 	atomic64_t hostmem_chunks;	/* BAR 2 2 MiB chunks currently allocated */
 	atomic64_t hostmem_fallbacks;	/* >=2 MiB requests that fell back from BAR 2 */
+	atomic64_t hostmem_zero_skipped;/* same-owner dirty chunks reused without zero */
+	atomic64_t hostmem_zeroed;	/* foreign-dirty chunks zeroed for isolation */
 };
 
 struct pvg_kosm {
@@ -186,6 +188,7 @@ struct pvg_kosm {
 	struct pvg_kosm_ctx *ctx[KOSM_MAX_CONTEXTS];
 	u32 serial;			/* regions' serials, under lock */
 	u32 open_serial;		/* contexts' K_CTX_OPEN serials, under lock */
+	u64 hostmem_owner_seq;		/* monotonic hostmem owner tokens, under lock */
 
 	spinlock_t reap_lock;
 	struct list_head reap;		/* regions and contexts the helper holds */
@@ -203,9 +206,10 @@ struct pvg_kosm {
 	u64 hostmem_size;
 	u32 hostmem_total_chunks;
 	bool hostmem_on;
-	spinlock_t hostmem_lock;	/* protects hostmem_used */
+	spinlock_t hostmem_lock;	/* protects hostmem_used, hostmem_dirty, hostmem_owner */
 	unsigned long *hostmem_used;
 	unsigned long *hostmem_dirty;
+	u64 *hostmem_owner;		/* last/current owner_id per 2 MiB chunk */
 	struct mutex discard_lock;	/* serializes DISCARD_OFF + DISCARD_LEN MMIO */
 
 	struct pvg_kosm_counts counts;
@@ -335,6 +339,7 @@ struct pvg_kosm_ctx {
 	struct kosm_kernel_ctx *kctx;
 	u32 queues, events_count, events_offset;
 	u32 open_serial;
+	u64 owner_id;			/* unique monotonic hostmem owner token */
 	pid_t pid;			/* who opened it, for debugfs */
 
 	struct mutex lock;		/* regions */
@@ -428,12 +433,13 @@ void kosm_close_retry_add(struct pvg_kosm *kosm, struct pvg_kosm_ctx *ctx);
 
 /* pvg_kosm_hostmem.c: host-memory PCI BAR 2 allocator. */
 void pvg_kosm_hostmem_init(struct pvg_kosm *kosm);
+void pvg_kosm_hostmem_fini(struct pvg_kosm *kosm);
 void pvg_kosm_hostmem_refresh(struct pvg_kosm *kosm, u32 features);
 bool pvg_kosm_hostmem_enabled(struct pvg_kosm *kosm);
-int pvg_kosm_hostmem_alloc(struct pvg_kosm *kosm, u64 size,
+int pvg_kosm_hostmem_alloc(struct pvg_kosm *kosm, u64 size, u64 owner_id,
 			   u32 *chunk_out, u32 *chunks_out);
 void pvg_kosm_hostmem_free(struct pvg_kosm *kosm, u32 chunk, u32 chunks,
-			   bool discard);
+			   bool discard, u64 owner_id);
 int pvg_kosm_hostmem_mmap(struct pvg_kosm *kosm,
 			  const struct pvg_kosm_region *region,
 			  struct vm_area_struct *vma,
