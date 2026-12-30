@@ -1,6 +1,6 @@
 //! What a run says of a crash, and which of Windows' dumps is the crashed process's.
 //!
-//! Windows Error Reporting writes a dump if it is set up to, named for the program and its process. The
+//! Windows Error Reporting writes a dump if it is told to, named for the program and its process. The
 //! [worker](super::worker) looks for it and reads it.
 
 use super::ask::DumpTold;
@@ -43,6 +43,22 @@ pub fn build_crash_event_data(
         "symbol_resolution": symbol_resolution,
         "top_frames": top_frames,
     })
+}
+
+/// The name of the program that a command starts, if it is a program and no script. Windows takes one without an
+/// ending for an `.exe`.
+pub fn program_of(command: &str) -> Option<String> {
+    let name = command.rsplit(['\\', '/']).next().unwrap_or(command).trim_matches(['"', ' ']);
+    if name.contains(char::is_control) {
+        return None;
+    }
+    match name.rsplit_once('.') {
+        None if !name.is_empty() => Some(format!("{name}.exe")),
+        Some((stem, ending)) if !stem.is_empty() && ending.eq_ignore_ascii_case("exe") => {
+            Some(name.to_owned())
+        }
+        _ => None,
+    }
 }
 
 /// Parses a WER LocalDumps filename (`<ImageName>.<PID>.dmp`) into `(image_name, pid)`.

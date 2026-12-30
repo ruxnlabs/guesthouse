@@ -11,7 +11,7 @@ use super::copy_run;
 use super::frames::{Frames, window_frame};
 use super::handover::{give_folder, take_folder};
 use super::job::{Job, end_process};
-use super::lens::{self, LensRun};
+use super::lens::{self, Arrivals, LensRun};
 use super::link::Ticket;
 use super::pipe::{Expected, PrivatePipe};
 use super::start::{Part, Worker, start_worker};
@@ -90,9 +90,15 @@ fn serve_command(ticket: Ticket, open: ExecOpen) {
     let lens_cfg = open.lens.clone().filter(|cfg| cfg.mode != LensMode::Off);
     let mut lens = lens_cfg.map(|cfg| {
         let result_by = time_up(&open, started).and_then(|time_up| time_up.checked_add(LENS_AFTER_TIME));
-        LensRun::start(result_by, lens::capture(cfg, running.user.clone(), running.id, open.timeout_ms))
+        LensRun::start(
+            result_by,
+            lens::capture(cfg, open.command.clone(), running.user.clone(), running.id, open.timeout_ms),
+        )
     });
+    // Without it, Lens still sees the processes that are there for a moment.
+    let arrivals = lens.as_ref().map(|lens| Arrivals::of(&running.job, lens.hears_of_new()));
     let outcome = running.talk(&ticket, open, started, lens.as_mut());
+    drop(arrivals);
     if let Some(lens) = &mut lens {
         match &outcome {
             Outcome::Said(result, _) => lens.over(result.exit_code, result.error),

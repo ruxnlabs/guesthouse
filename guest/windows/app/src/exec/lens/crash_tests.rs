@@ -98,3 +98,17 @@ fn a_crash_has_no_more_frames_than_its_event_has_room_for() {
 fn a_name_that_is_no_dump_s_breaks_nothing() {
     assert_eq!(parse_wer_dump_filename("a\u{4e2d}\u{4e2d}"), None);
 }
+
+#[test]
+fn the_program_of_a_command_is_its_file() {
+    let named = [r"C:\game\Game.exe", "game", r"..\bin/game", "C:/game/game.EXE"].map(program_of);
+    assert_eq!(
+        named.each_ref().map(Option::as_deref),
+        [Some("Game.exe"), Some("game.exe"), Some("game.exe"), Some("game.EXE")]
+    );
+    // What a script starts is seen once it runs.
+    assert_eq!(
+        [r"C:\ci\run.bat", "run.cmd", "", ".exe", r"C:\game\", "\0.exe"].map(program_of),
+        [const { None }; 6]
+    );
+}

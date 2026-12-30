@@ -7,9 +7,9 @@ use super::sys::{Rules, narrow, wide};
 use std::io::{Error, Result};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_CREATED_NEW_KEY,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_DWORD,
     REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SAM_FLAGS, REG_SZ,
-    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
 const GUESTHOUSE: &str = r"SOFTWARE\Guesthouse";
@@ -96,7 +96,8 @@ fn checked(error: WIN32_ERROR) -> Result<()> {
     if error == ERROR_SUCCESS { Ok(()) } else { Err(Error::from_raw_os_error(error as i32)) }
 }
 
-struct Key(HKEY);
+/// A key that is open to have its values set.
+pub struct Key(HKEY);
 
 impl Key {
     /// Makes a key in the machine's part of the registry. One with rules is volatile, and has to be
@@ -112,7 +113,8 @@ impl Key {
         Ok(key)
     }
 
-    fn open(
+    /// Opens the key, or makes it, and says whether it is new.
+    pub fn open(
         root: HKEY,
         path: &str,
         rules: Option<&Rules>,
@@ -141,8 +143,27 @@ impl Key {
         Ok((Self(key), disposition == REG_CREATED_NEW_KEY))
     }
 
+    /// The key if it is there.
+    pub fn existing(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> Result<Self> {
+        let path = wide(path);
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: the path ends with a nul, and the key is written during the call.
+        checked(unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, access, &mut key) })?;
+        Ok(Self(key))
+    }
+
+    pub fn raw(&self) -> HKEY {
+        self.0
+    }
+
     fn set(&self, name: &str, text: &str) -> Result<()> {
         self.set_units(name, &wide(text), REG_SZ)
+    }
+
+    pub fn set_number(&self, name: &str, number: u32) -> Result<()> {
+        let bytes = number.to_le_bytes();
+        let units = [[bytes[0], bytes[1]], [bytes[2], bytes[3]]].map(u16::from_le_bytes);
+        self.set_units(name, &units, REG_DWORD)
     }
 
     fn set_units(&self, name: &str, units: &[u16], kind: u32) -> Result<()> {
@@ -193,7 +214,7 @@ fn text_value(root: HKEY, path: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_EXPAND_SZ};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_EXPAND_SZ};
 
     #[test]
     fn a_text_value_is_read_up_to_its_nul_with_its_variables() {
@@ -203,7 +224,7 @@ mod tests {
         key.set_units("filled in", &wide(r"%SystemRoot%\x"), REG_EXPAND_SZ).unwrap();
         key.set_units("past its nul", &wide("one\0two"), REG_SZ).unwrap();
         key.set("long", &"x".repeat(5000)).unwrap();
-        key.set_units("a number", &[7, 0], REG_DWORD).unwrap();
+        key.set_number("a number", 7).unwrap();
         let read = |name| text_value(HKEY_CURRENT_USER, &path, name);
         let values = ["plain", "filled in", "past its nul", "long", "a number", "missing"].map(read);
         let root = std::env::var("SystemRoot").unwrap();

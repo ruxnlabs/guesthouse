@@ -7,14 +7,19 @@
 //! - The agent is SYSTEM, so it opens no image, no PDB and no dump, and names no address. [`ask`] is what it
 //!   asks of the [`worker`], which runs as the command's user, and [`helper`] starts that and doesn't wait
 //!   longer than it says. Without an answer an address stays module and offset, and the result says so.
+//! - Windows writes a crashed program's dump only if it is told to, which is what [`dump_setting`] does.
 //! - [`crash`], [`hang`], [`names`] and [`report`] make the events and the digest of it all.
 //!
 //! What has no Windows in it is tested everywhere.
 
+#[cfg(windows)]
+mod arrivals;
 mod ask;
 mod clock;
 mod correlate;
 mod crash;
+#[cfg(windows)]
+mod dump_setting;
 #[cfg(windows)]
 mod etw;
 #[cfg(windows)]
@@ -41,8 +46,8 @@ mod symbols;
 pub mod worker;
 
 #[cfg(windows)]
-pub use etw::stop_leftovers;
+pub use arrivals::Arrivals;
 #[cfg(windows)]
 pub use run::LensRun;
 #[cfg(windows)]
-pub use session::capture;
+pub use session::{capture, stop_leftovers};

@@ -2,15 +2,16 @@
 
 use super::ask::{Ask, AskedModule, MAX_ADDRS, MAX_MODULES, MAX_SEEN, Told};
 use super::clock::{ClockBracket, guest_now_ns, unix_ms};
-use super::crash::{crash_report, is_windows_crash_exit_code};
-use super::etw::EtwLease;
+use super::crash::{crash_report, is_windows_crash_exit_code, program_of};
+use super::dump_setting::{self, DumpLease};
+use super::etw::{self, EtwLease};
 use super::hang::{CapturedThread, Snapshots, StallDetector, Trigger, effective_hang_lead_ms};
 use super::helper::ask;
 use super::names::Names;
 use super::processes::of_the_command;
 use super::report::{Missing, VM_LABEL, finalize_result, make_run_id};
 use super::run::{Ears, NOT_STARTED, START_FOR, Word};
-use super::symbols::usable_pdb_paths;
+use super::symbols::{module_basename, usable_pdb_paths};
 use crate::exec::token::User;
 use guesthouse_guest_exec::{ExecError, ExecResultPayload, LensOpen};
 use std::sync::Arc;
@@ -33,16 +34,23 @@ const PATHS_LEFT_OUT: &str = "a PDB path that is none on a local drive was left 
 const NOT_ALL_WATCHED: &str = "the command had more processes than graphics' events can be captured of";
 const NO_PDB_FOLDER: &str = "no PDB path is a folder on a local drive that the user can read";
 
-/// The capture of a command that this user's worker runs.
+/// Stops and takes away what an agent left that was ended by force. Only the one agent that serves may call this.
+pub fn stop_leftovers() {
+    dump_setting::clear_leftover();
+    etw::stop_leftovers();
+}
+
+/// The capture of this command, which the user's worker runs.
 pub fn capture(
     open: LensOpen,
+    command: String,
     user: Arc<User>,
     worker: u32,
     timeout_ms: Option<u64>,
 ) -> impl FnOnce(&Ears) + Send + 'static {
     move |ears| {
         let asked = Instant::now();
-        let mut session = LensSession::start(&open, user, worker, timeout_ms);
+        let mut session = LensSession::start(&open, &command, user, worker, timeout_ms);
         if asked.elapsed() > START_FOR {
             session.is_blind = true;
             session.note(STARTED_LATE);
@@ -54,6 +62,7 @@ pub fn capture(
             let wait = hang_at.map_or(IDLE, |at| at.saturating_duration_since(now));
             match ears.words.recv_timeout(wait) {
                 Ok(Word::Starts { time_up }) => session.time_up = time_up,
+                Ok(Word::New { pid }) => session.meet(of_the_command(vec![pid], worker)),
                 Ok(Word::Seen { pids, cpu_100ns }) => session.see(pids, cpu_100ns, ears),
                 Ok(Word::Stacks { trigger, threads }) => session.take_stacks(trigger, threads),
                 Ok(Word::Over { exit_code, error, until }) => {
@@ -78,11 +87,13 @@ struct LensSession {
     hang_lead: Option<Duration>,
     time_up: Option<Instant>,
     pdb_paths: Vec<String>,
-    /// Every process of the command that was seen, and those that were there last.
+    /// Every process of the command that was seen, or the last of them if there were very many, and those that were there last.
     seen: Vec<u32>,
     alive: Vec<u32>,
     clock: ClockBracket,
     etw: Option<EtwLease>,
+    /// Without it there may be no dump of a crash, for this reason.
+    dumps: Result<DumpLease, String>,
     stall: StallDetector,
     snapshots: Snapshots,
     notes: Vec<String>,
@@ -91,11 +102,16 @@ struct LensSession {
 }
 
 impl LensSession {
-    fn start(open: &LensOpen, user: Arc<User>, worker: u32, timeout_ms: Option<u64>) -> Self {
+    fn start(open: &LensOpen, command: &str, user: Arc<User>, worker: u32, timeout_ms: Option<u64>) -> Self {
         let (run_id, track_vram) = (make_run_id(), open.effective_track_vram());
         // Before all that takes time, as the command may not wait for it.
         let since_ms = unix_ms();
         let (pdb_paths, are_all_good) = usable_pdb_paths(&open.pdb_paths);
+        let mut dumps =
+            DumpLease::take().map_err(|why| format!("Windows can't be told to write crash dumps: {why}"));
+        if let (Ok(dumps), Some(program)) = (&mut dumps, program_of(command)) {
+            dumps.watch(&program);
+        }
         let etw = EtwLease::acquire(&run_id, track_vram, &[]);
         let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
         let mut notes: Vec<String> = why_blind.into_iter().collect();
@@ -114,6 +130,7 @@ impl LensSession {
             pdb_paths,
             clock: ClockBracket::start(),
             etw: etw.ok(),
+            dumps,
             run_id,
             seen: Vec::new(),
             alive: Vec::new(),
@@ -138,17 +155,30 @@ impl LensSession {
     /// Takes in which processes there are, and takes their threads' stacks if they have done nothing for a
     /// while.
     fn see(&mut self, pids: Vec<u32>, cpu_100ns: u64, ears: &Ears) {
-        self.alive = of_the_command(pids, self.worker);
-        for &pid in &self.alive {
-            if self.seen.len() < MAX_SEEN && !self.seen.contains(&pid) {
-                self.seen.push(pid);
-            }
-        }
+        let alive = of_the_command(pids, self.worker);
+        self.alive = alive.iter().map(|&(pid, _)| pid).collect();
+        self.meet(alive);
         if let Some(etw) = &mut self.etw {
             etw.update_pids(&self.alive);
         }
         if self.stall.observe(Instant::now(), cpu_100ns, !self.alive.is_empty()) {
             self.ask_for_stacks(Trigger::Stall, ears);
+        }
+    }
+
+    /// Takes these processes of the command in, and has Windows write a dump of their programs should they crash.
+    fn meet(&mut self, processes: Vec<(u32, Option<String>)>) {
+        for (pid, image) in processes {
+            if !self.seen.contains(&pid) {
+                if self.seen.len() >= MAX_SEEN {
+                    self.seen.remove(0);
+                }
+                self.seen.push(pid);
+            }
+            // Also for a number that was there before, as Windows gives it to another program later.
+            if let (Ok(dumps), Some(image)) = (&mut self.dumps, image) {
+                dumps.watch(&module_basename(&image));
+            }
         }
     }
 
@@ -226,6 +256,11 @@ impl LensSession {
             let dump_until = Instant::now() + worker_until.saturating_duration_since(Instant::now()) / 2;
             let told = self.ask(&Ask::Dump { pids, since_ms: self.since_ms, pdb_paths }, dump_until);
             let dump = told.and_then(|told| if let Told::Dump(dump) = told { dump } else { None });
+            if dump.is_none()
+                && let Err(why) = &self.dumps
+            {
+                self.note(&why.clone());
+            }
             crash_report(code, dump, guest_now_ns())
         });
         let addrs = raw.addrs(MAX_ADDRS);

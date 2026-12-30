@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
     JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
@@ -64,6 +65,25 @@ impl Job {
     pub fn assign(&self, process: HANDLE) -> Result<()> {
         // SAFETY: both handles are open, the caller's for the length of the call.
         done(unsafe { AssignProcessToJobObject(self.0.raw(), process) })
+    }
+
+    /// Has Windows say to a completion port what happens in the job, under this key. It says each process that is
+    /// in it by now too.
+    pub fn tell(&self, port: HANDLE, key: usize) -> Result<()> {
+        let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: std::ptr::without_provenance_mut(key),
+            CompletionPort: port,
+        };
+        // SAFETY: the structure is the one this class of information has, with its own size, and the key is only
+        // given back.
+        done(unsafe {
+            SetInformationJobObject(
+                self.0.raw(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const to).cast(),
+                size_of_val(&to) as u32,
+            )
+        })
     }
 
     pub fn terminate(&self, exit_code: u32) -> Result<()> {
