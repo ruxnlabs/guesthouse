@@ -24,6 +24,11 @@ fn com1_bind_socket_replaces_stale_socket_but_refuses_active_listener_and_non_so
     let stale = UnixListener::bind(&sock).unwrap();
     let stale_ino = fs::symlink_metadata(&sock).unwrap().ino();
     drop(stale);
+    // A child that another test starts has a copy of it until its program runs, and listens on until then.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while UnixStream::connect(&sock).is_ok() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 
     let com1 = Arc::new(Com1Serial::new_unstarted(Arc::new(NoopIrqChip), None).unwrap());
     let bound = com1.bind_socket(&sock).expect("stale serial.sock must be replaced");

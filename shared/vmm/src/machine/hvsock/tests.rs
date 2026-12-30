@@ -17,6 +17,11 @@ fn bridge() -> Arc<VmbusBridge> {
     VmbusBridge::new(mem, Arc::new(NoopSynicBackend), 7, 0, 0).unwrap()
 }
 
+/// A client that has gone for good. A child that another test starts has a copy of it until its program runs.
+fn come_and_go(address: &Path) {
+    UnixStream::connect(address).unwrap().shutdown(Shutdown::Both).unwrap();
+}
+
 fn directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     super::super::validate_or_create_run_dir(&dir.path().join("run")).unwrap();
@@ -421,10 +426,10 @@ fn a_guest_connect_skips_dead_servers_but_keeps_a_half_closed_reader() {
     let address = run.join("hv-share.sock");
     let ask = || hub.shared.connect(Service::Share.id(), VmbusGuid([7; 16]));
     for _ in 0..BACKLOG {
-        drop(UnixStream::connect(&address).unwrap());
+        come_and_go(&address);
     }
     assert!(ask().is_none());
-    drop(UnixStream::connect(&address).unwrap());
+    come_and_go(&address);
     let mut reader = UnixStream::connect(&address).unwrap();
     reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     reader.shutdown(Shutdown::Write).unwrap();
@@ -456,7 +461,7 @@ fn a_host_accept_skips_dead_queued_clients_without_wasting_offers() {
 
     // Queue four dead clients and one live half-closed reader while the service is at its pending cap.
     for _ in 0..4 {
-        drop(UnixStream::connect(&address).unwrap());
+        come_and_go(&address);
     }
     let reader = UnixStream::connect(&address).unwrap();
     reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -703,7 +708,7 @@ fn abandoned_share_servers_are_reaped_without_guest_connects_or_spinning() {
             if i % 4 == 0 {
                 thread::sleep(Duration::from_millis(5));
             }
-            drop(dead);
+            let _ = dead.shutdown(Shutdown::Both);
         }
         let _ = done_tx.send(());
     });

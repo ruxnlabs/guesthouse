@@ -407,6 +407,10 @@ fn truncated_control_and_oversize_frames_close_every_received_descriptor() {
         }
         drop(write);
         assert!(matches!(receiver.recv(), Err(e) if e.kind() == ErrorKind::InvalidData));
+        // A child that another test starts has a copy of the writer until its program runs.
+        let mut ended = libc::pollfd { fd: read.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: the pointer is to one of them, which outlives the call.
+        unsafe { libc::poll(&raw mut ended, 1, 10_000) };
         // A leaked duplicate would leave this non-blocking read at EAGAIN.
         assert_eq!(File::from(read).read(&mut [0]).unwrap(), 0);
     }

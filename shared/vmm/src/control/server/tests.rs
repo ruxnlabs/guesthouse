@@ -477,6 +477,11 @@ fn send_input_parses_all_event_kinds_and_enforces_batch_cap() {
     server.shutdown();
 }
 
+/// Ends a client for good. A child that another test starts has a copy of it until its program runs.
+fn leave(client: UnixStream) {
+    client.shutdown(std::net::Shutdown::Both).unwrap();
+}
+
 #[test]
 fn a_full_guest_still_has_the_keys_of_a_gone_client_let_go_and_nobody_waits_for_it() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -492,7 +497,7 @@ fn a_full_guest_still_has_the_keys_of_a_gone_client_let_go_and_nobody_waits_for_
     assert!(press(&mut gone, [30, 42]));
     target.take_inputs();
     target.full.store(true, Ordering::SeqCst);
-    drop(gone);
+    leave(gone);
     let start = Instant::now();
     for _ in 0..20 {
         assert_eq!(rpc(&sock, json!({"op": "status"}))["ok"], true);
@@ -525,14 +530,14 @@ fn a_full_guest_still_has_the_keys_of_a_gone_client_let_go_and_nobody_waits_for_
     assert_eq!(rpc_on(&mut stays, json!({"op": "send_input", "events": events}))["ok"], false);
     target.full.store(false, Ordering::SeqCst);
     assert_eq!(wait(), [vec![up(30), VmmInputEvent::Sync]]);
-    drop(stays);
+    leave(stays);
     assert_eq!(wait(), [vec![up(42), VmmInputEvent::Sync]]);
 
     // The next client presses one of them. That is before it in the guest, or not at all.
     let mut gone = UnixStream::connect(&sock).unwrap();
     assert!(press(&mut gone, [30, 42]));
     target.full.store(true, Ordering::SeqCst);
-    drop(gone);
+    leave(gone);
     let mut next = UnixStream::connect(&sock).unwrap();
     assert!(!press(&mut next, [30, 31]));
     target.take_inputs();
