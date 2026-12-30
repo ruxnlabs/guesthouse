@@ -466,11 +466,15 @@ fn turning_a_machine_off_fails_if_its_gpu_daemon_stays_and_a_mere_note_is_no_fai
             ..Default::default()
         };
         let ended = scratch.write("record.json", serde_json::to_string(&record).unwrap());
+        let file = crate::tasks::task_path(&context, None);
         let script = format!(
-            "#!/bin/sh\nrm -r '{}'\ncat '{}' > '{}'\n",
+            "#!/bin/sh\nrm -r '{}'\nflock '{}' cat '{}' > '{}.end' && mv '{}.end' '{}'\n",
             context.processes.join("40").display(),
+            runtime,
             ended.display(),
-            crate::tasks::task_path(&context, None).display()
+            file.display(),
+            file.display(),
+            file.display()
         );
         scratch.program("program/guesthouse-task", &script);
         let refused = || Err(Problem::Failed(Failure::new(STAYS)));
