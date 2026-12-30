@@ -14,7 +14,7 @@ use guesthouse_guest_exec::{
 };
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -633,25 +633,32 @@ fn v2_exec_stdin_local_read_error_surfaces_promptly_while_data_is_backpressured(
 
 #[test]
 fn v2_exec_stdin_local_read_error_cancels_guest_and_never_sends_fake_eof() {
-    struct FailMidway(bool);
+    /// Fails once the broker has the first part: an error goes before input that still waits to be sent.
+    struct FailMidway {
+        started: bool,
+        part_arrived: mpsc::Receiver<()>,
+    }
     impl Read for FailMidway {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if !self.0 {
-                self.0 = true;
+            if !self.started {
+                self.started = true;
                 buf[..4].copy_from_slice(b"part");
                 Ok(4)
             } else {
+                let _ = self.part_arrived.recv();
                 Err(io::Error::new(ErrorKind::PermissionDenied, "disk read failed"))
             }
         }
     }
 
     let (connector, mut broker) = MockV2BrokerEnd::pair();
+    let (arrived, part_arrived) = mpsc::channel();
     let server = thread::spawn(move || {
         broker.handshake_hello(&["exec", FEATURE_EXEC_STDIN]);
         let _ = broker.read_open();
         let first = broker.next();
         assert_eq!((first.kind, first.payload.as_slice()), (FrameType::Data, &b"part"[..]));
+        arrived.send(()).unwrap();
         let cancel = broker.next();
         assert_eq!(cancel.kind, FrameType::Cancel, "local stdin error must cancel, not send 0-byte EOF");
         broker.close_immediately();
@@ -660,7 +667,7 @@ fn v2_exec_stdin_local_read_error_cancels_guest_and_never_sends_fake_eof() {
     let res = run_exec_with_stdin(
         &connector,
         command("cat", &[]),
-        StdinSource::Stream(Box::new(FailMidway(false))),
+        StdinSource::Stream(Box::new(FailMidway { started: false, part_arrived })),
         Output::Kept { limit: 1024 },
         &quick(),
     );
