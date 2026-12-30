@@ -1,0 +1,66 @@
+//! What a guest's capture sends back, made fit to stand beside the host's own rows and in a terminal.
+
+use serde_json::Value;
+use std::fmt::Write as _;
+
+/// Marks events that came from a guest as its own: from the machine `vm`, with `source` as `guest`, and with no
+/// `id` that a row of the host's log could have. `primary_id`, the digest's name for one of them, changes with it.
+/// An empty `vm` leaves the guest's word for its name.
+pub fn mark_guest_events(events: &mut [Value], primary_id: Option<&mut String>, vm: &str) {
+    for event in events.iter_mut().filter_map(Value::as_object_mut) {
+        event.insert("source".to_owned(), "guest".into());
+        if !vm.is_empty() {
+            event.insert("vm".to_owned(), vm.into());
+        }
+        if let Some(Value::String(id)) = event.get_mut("id") {
+            keep_off_host_ids(id);
+        }
+    }
+    if let Some(id) = primary_id {
+        keep_off_host_ids(id);
+    }
+}
+
+/// The host's ids are `h`, its process id, `-` and a number, as [`crate::format_host_line`] writes them.
+fn keep_off_host_ids(id: &mut String) {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let of_host = id
+        .strip_prefix('h')
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, count)| number(pid) && number(count));
+    if of_host {
+        id.insert_str(0, "g-");
+    }
+}
+
+/// A digest in one line for a person, or `None` if it has no signal. All of it is the guest's word, so it has to
+/// go through `shown_short` of `guesthouse-basics` before it is printed.
+pub fn digest_line(digest: &Value) -> Option<String> {
+    let mut line = digest["signal"].as_str()?.to_owned();
+    for (field, before) in [("exception", " "), ("own_frame", " in ")] {
+        if let Some(text) = digest[field].as_str() {
+            line.push_str(before);
+            line.push_str(text);
+        }
+    }
+    let frames = &digest["frames"];
+    if let Some(count) = frames["count"].as_u64() {
+        let _ = write!(line, ", {count} frames");
+        for (field, name) in [("p95_ms", "p95"), ("max_ms", "slowest")] {
+            if let Some(ms) = frames[field].as_f64() {
+                let _ = write!(line, ", {name} {ms:.1} ms");
+            }
+        }
+        if let Some(slow @ 1..) = frames["spikes"].as_u64() {
+            let _ = write!(line, ", {slow} slow");
+        }
+    }
+    let vram = &digest["vram"];
+    if let Some(peak) = vram["peak_mb"].as_u64() {
+        let _ = write!(line, ", video memory up to {peak} MB");
+        if let Some(cap) = vram["cap_mb"].as_u64() {
+            let _ = write!(line, " of {cap} MB");
+        }
+    }
+    Some(line)
+}
