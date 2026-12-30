@@ -116,11 +116,19 @@ pub fn restore_disk_place(context: &Context, machine: &mut Machine, saved: PathB
             }
         }
     }
-    if machine.kind == crate::machine::Kind::Windows {
-        machine.virtio_net = saved["virtio_net"].as_bool().unwrap_or(false);
-    }
+    machine.virtio_net = card_after(machine, &text);
     let now = (machine.nvme, machine.virtio_disk, machine.virtio_net);
     if now == was { Ok(()) } else { machine.save_disk_place(context) }
+}
+
+/// Whether the machine has virtio's network card once [`restore_disk_place`] went by the note `saved`.
+pub(crate) fn card_after(machine: &Machine, saved: &str) -> bool {
+    match serde_json::from_str::<Value>(saved) {
+        Ok(saved) if machine.kind == crate::machine::Kind::Windows => {
+            saved["virtio_net"].as_bool().unwrap_or(false)
+        }
+        _ => machine.virtio_net,
+    }
 }
 
 #[cfg(test)]

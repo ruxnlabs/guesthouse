@@ -65,11 +65,11 @@ pub struct StartsFromVm {
     pub needs_access: Option<String>,
 }
 
-/// What runs the machine: QEMU, or the native backend, which is an experiment. It is with the storage as
-/// each has disks of its own, so a switch writes them again and keeps the ones from before.
+/// What runs the machine and whether a switch needs a copy of the disks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackendVm {
     pub native: bool,
+    pub copy_only: bool,
     /// What runs it now.
     pub subtitle: String,
     pub can_change: bool,
@@ -299,6 +299,7 @@ pub enum StorageAsk {
     /// Switch the machine to the native backend, or to QEMU: `cost` is `None` while it is worked out.
     SwitchBackend {
         native: bool,
+        keep_old: bool,
         cost: Option<String>,
     },
     /// Go back to the disk from before the last switch, or have the machine forget it. What is asked for is
@@ -388,6 +389,7 @@ pub enum StorageAction {
     UseDiskImage,
     /// Works out what a switch to the other backend takes, then asks.
     AskSwitchBackend,
+    AskCopyBackend,
     /// Has the next start move the disk off virtio, which a switch needs.
     LeaveVirtio,
     AskPutOldDiskBack,

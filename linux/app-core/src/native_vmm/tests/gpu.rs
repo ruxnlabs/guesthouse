@@ -189,6 +189,7 @@ fn linux_amd_and_intel_virgl_launch_plans_wire_virgl_worker_icd_env_and_fail_clo
     assert_eq!(flag_value(&virgl.args, "--render-node"), Some("/dev/dri/renderD128"));
     assert_eq!(flag_value(&virgl.args, "--mode"), Some("native"));
     assert_eq!(flag_value(&virgl.args, "--frame-sock"), Some(run.join(FRAME_SOCKET).to_str().unwrap()));
+    assert_eq!(flag_value(&virgl.args, "--stats-sock"), Some(run.join(VIRGL_STATS_SOCKET).to_str().unwrap()));
     assert_eq!(
         flag_value(&virgl.args, "--cache-dir"),
         Some(run.join(VIRGL_SHADER_CACHE_DIR).to_str().unwrap())
@@ -337,7 +338,15 @@ fn linux_no_gpu_launch_plan_passes_fw_cfg_off_reason_file_without_requiring_gpu_
         assert_eq!(flag_value(&native.args, "--smm"), Some("auto"));
         assert_eq!(flag_value(&native.args, "--nvfwd-sock"), None);
         assert_eq!(flag_value(&native.args, "--virgl-sock"), None);
-        assert!(native.helpers.iter().all(|spec| spec.kind == NativeHelperKind::Net));
+        assert!(
+            !native
+                .helpers
+                .iter()
+                .any(|spec| matches!(spec.kind, NativeHelperKind::Nvfwd | NativeHelperKind::Virgl))
+        );
+        let own_linux = matches!(plan.boot, Boot::OwnLinux { .. });
+        assert_eq!(flag_value(&native.args, "--usb-helper-sock").is_some(), own_linux);
+        assert_eq!(native.helpers.iter().any(|spec| spec.kind == NativeHelperKind::Usb), own_linux);
     }
 
     // Empty reason_file omits `--fw-cfg-file` while keeping `--smm auto`.

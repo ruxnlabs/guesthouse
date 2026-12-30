@@ -46,3 +46,22 @@ fn a_native_start_takes_nothing_another_machines_guest_left_for_its_own() {
     let kept = fs::read_to_string(kept_folder(&context, "other").join(GUEST_SERIAL)).unwrap();
     assert_eq!(kept.trim(), said.trim(), "the other machine's log is kept as its own");
 }
+
+#[test]
+fn a_restart_cannot_override_the_saved_backend_even_with_the_same_disk_format() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    for (saved, wanted) in [(VmmBackend::Qemu, VmmBackend::Native), (VmmBackend::Native, VmmBackend::Qemu)] {
+        let machine = Machine {
+            kind: Kind::Plain,
+            vmm_backend: saved,
+            disk_format: Some(crate::disk_image::format::DiskFormat::Raw),
+            ..Machine::new("vm", "VM", "/d", "/v")
+        };
+        let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+        let why =
+            LocalHost::new(&context).start_with_resolution(&plan, &machine, Some(wanted), None).unwrap_err();
+        assert!(why.0.contains("GUESTHOUSE_VMM_BACKEND selects a different backend"), "{why}");
+        assert!(!plan.run_folder.exists());
+    }
+}

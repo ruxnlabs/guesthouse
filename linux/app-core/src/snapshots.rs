@@ -11,15 +11,18 @@ use crate::auto_snapshot;
 use crate::context::Context;
 use crate::disk_image::backing::check_before_use;
 use crate::disk_image::format::DiskFormat;
+use crate::disk_image::whole::taken_bytes;
 use crate::disk_image::{disk_info, qemu_img};
 use crate::failure::{Failure, Result};
 use crate::machine::{Machine, sorted_names};
 use crate::native_limits::check_snapshots;
+use crate::native_vmm::card_problem;
 use crate::own_files;
 use crate::processes::running_vms;
 use crate::random::random_hex;
 use crate::settings::with_suffix;
 use crate::snapshot_state;
+use crate::vmm_backend::{VmmBackend, runs_native};
 pub use guesthouse_snapshot_core::linux_host::{MAX_SNAPSHOT_NAME, SNAPSHOT_TAG};
 use guesthouse_snapshot_core::linux_host::{
     NAME_TAKEN, Note, Place, TAG_RANDOM_BYTES, checked_name, name_taken, note_text, read_note,
@@ -189,9 +192,14 @@ fn keep_beside(context: &Context, machine: &Machine, tag: &str, name: &str, auto
     snapshot_state::keep(context, machine, &snapshot_file(context, machine, tag, ".state"))?;
     let place =
         Place { nvme: machine.nvme, virtio_disk: machine.virtio_disk, virtio_net: machine.virtio_net };
-    let note = note_text(name, automatic, place);
-    let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
-    Ok(fs::write(snapshot_file(context, machine, tag, ".json"), if raw { raw::dated(&note) } else { note })?)
+    let text = note_text(name, automatic, place);
+    let mut note: serde_json::Value = serde_json::from_str(&text).map_err(|why| Failure(why.to_string()))?;
+    note["backend"] = backend_of(machine).as_str().into();
+    if DiskFormat::of_main(machine) == DiskFormat::Raw {
+        note[raw::TAKEN] = jiff::Timestamp::now().as_microsecond().into();
+    }
+    let text = guesthouse_basics::json_text::compact(&note);
+    Ok(fs::write(snapshot_file(context, machine, tag, ".json"), text)?)
 }
 
 fn remove_snapshot_files(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
@@ -206,18 +214,79 @@ fn remove_snapshot_files(context: &Context, machine: &Machine, tag: &str) -> Res
     Ok(())
 }
 
+fn backend_of(machine: &Machine) -> VmmBackend {
+    if machine.vmm_backend == VmmBackend::Native { VmmBackend::Native } else { VmmBackend::Qemu }
+}
+
+/// Windows only loads the virtio boot driver for the controller it has seen. A restore must
+/// not strand it on the other one, with no way to boot to prepare the move back to NVMe.
+fn check_controller(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    if machine.kind != crate::machine::Kind::Windows {
+        return Ok(());
+    }
+    let text = fs::read_to_string(snapshot_file(context, machine, tag, ".json"))?;
+    let note: serde_json::Value = serde_json::from_str(&text).map_err(|why| Failure(why.to_string()))?;
+    if note["virtio_disk"] != true {
+        return Ok(());
+    }
+    let origin = match note.get("backend") {
+        Some(value) if value == "qemu" => VmmBackend::Qemu,
+        Some(value) if value == "native" => VmmBackend::Native,
+        Some(_) => return Err(Failure::new("This snapshot names an unknown backend.")),
+        // Before the backend was recorded, only native machines had raw snapshots.
+        None if DiskFormat::of_main(machine) == DiskFormat::Raw => VmmBackend::Native,
+        None => VmmBackend::Qemu,
+    };
+    if origin != backend_of(machine) {
+        return Err(Failure(format!(
+            "Windows in this snapshot starts from the {} backend's virtio disk. Switch to {} first, \
+             then go back to the snapshot.",
+            origin.as_str(),
+            origin.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a snapshot whose Windows has no driver for the network card it would have after going back, on the
+/// backend the machine is on. Its next start would be refused, with the disk of today gone by then. One that
+/// has none today either can't lose it.
+fn check_card(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    if !runs_native(machine) || card_problem(machine).is_some() {
+        return Ok(());
+    }
+    let note = fs::read_to_string(snapshot_file(context, machine, tag, ".json"))?;
+    let after = Machine { virtio_net: snapshot_state::card_after(machine, &note), ..machine.clone() };
+    if card_problem(&after).is_none() {
+        return Ok(());
+    }
+    Err(Failure(format!(
+        "Windows in this snapshot has no driver yet for a network card of the native backend. Switch the \
+         machine to QEMU first: guesthouse-vm backend {} qemu. Then go back to the snapshot.",
+        machine.id
+    )))
+}
+
 /// Everything that can fail comes before the disk changes, and the firmware file then goes across in
 /// one step. The TPM goes with them: Windows may have sealed its disk's key in it. So do the notes
 /// the machine keeps about its guest, as they would otherwise say what the disk no longer holds.
 pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
     let snapshot = find_snapshot(context, &machine, tag)?;
+    check_controller(context, &machine, tag)?;
+    check_card(context, &machine, tag)?;
     task.step(&format!("Going back to {}", snapshot.name));
     if DiskFormat::of_main(&machine) == DiskFormat::Raw {
         return going_back::go_back(task, &snapshot);
     }
     prepare_snapshot_firmware(context, &machine, tag)?;
-    if let Err(failure) = change_snapshots(context, &machine, &["-a", tag]) {
+    let restore = || -> Result<()> {
+        if let Some(problem) = snapshot_problem(context, &machine) {
+            return Err(problem);
+        }
+        change_snapshots(context, &machine, &["-a", tag])
+    };
+    if let Err(failure) = restore() {
         drop_firmware(context, &machine);
         return Err(failure);
     }
@@ -332,6 +401,23 @@ pub(crate) fn delete_tag(context: &Context, machine: &Machine, tag: &str) -> Res
 
 #[cfg(test)]
 mod pins;
+
+/// Where blocks cannot be shared, each snapshot needs room for the allocated part of the main disk.
+pub fn raw_cost(machine: &Machine) -> Option<String> {
+    if DiskFormat::of_main(machine) != DiskFormat::Raw || machine.starts_from_drive() {
+        return None;
+    }
+    let path = std::path::Path::new(&machine.disk);
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = taken_bytes(path).ok()?;
+    let mib = bytes.div_ceil(1 << 20);
+    Some(format!(
+        "A snapshot of the main disk needs about {mib} MiB on ext4 at its current size. \
+         Drives that can share blocks may need less."
+    ))
+}
 
 #[cfg(test)]
 mod tests {

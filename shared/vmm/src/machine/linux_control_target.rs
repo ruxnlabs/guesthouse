@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Linux `x86_64` [`VmControlTarget`] implementation and quiescent `EventPoller`-based
-//! `SIGTERM`/`SIGINT` signal watcher for `guesthouse-vmm`.
+//! termination signal watcher for `guesthouse-vmm`.
 
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -25,7 +25,6 @@ use crate::pci::{AhciPci, GuesthouseBusPci, HdaPci, NvmePci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::last_saves::LastSaves;
-use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{AccelStats, BlockStats, DiscError, VmControlTarget, VmStatus, VmmInputEvent};
 use crate::virtio::VirtioBlkDevice;
 
@@ -50,6 +49,7 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) pflash1: Option<Arc<X86PFlash>>,
     /// The controller the machine's own disk is on. That disk is the first of its kind in the lists below.
     pub(crate) primary_disk: Option<DiskController>,
+    pub(crate) disk_errors: crate::storage::write_errors::DiskErrors,
     pub(crate) nvme_primary: Option<Arc<NvmePci>>,
     pub(crate) nvme_extras: Vec<Arc<NvmePci>>,
     pub(crate) blk_devices: Vec<Arc<VirtioBlkDevice>>,
@@ -126,7 +126,7 @@ impl VmControlTarget for LinuxControlTarget {
 
     fn stop(&self) -> Result<(), String> {
         // 1. Synchronously pause all KVM vCPUs and freeze `KvmVmClock` (`KVM_GET_CLOCK`).
-        self.coord.stop().map_err(|e| e.to_string())?;
+        let _turn = self.coord.stop_for_devices().map_err(|e| e.to_string())?;
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
         }
@@ -137,12 +137,14 @@ impl VmControlTarget for LinuxControlTarget {
         // 2. Flush all block devices and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        let mut errors = flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &self.sata_disks, stick);
-        if let Some(nvram) = &self.pflash1
-            && let Err(err) = nvram.flush()
-        {
-            errors.push(format!("flush OVMF NVRAM failed: {err}"));
-        }
+        let nvram = self.pflash1.clone().map(|vars| Box::new(move || vars.flush()) as _);
+        let errors = match self.disk_errors.flush_time() {
+            Ok(time) => {
+                let held = || self.disk_errors.flush_time().err();
+                flush_disks(time, nvme, &self.blk_devices, &self.sata_disks, stick, nvram, &held)
+            }
+            Err(why) => vec![why],
+        };
         // 3. Notify Guesthouse-Bus and park the `ramfb` publisher (0 idle wakeups while paused).
         for kb in self.guesthouse_bus.iter().chain(&self.link_bus) {
             kb.vm_state_change(false);
@@ -157,9 +159,8 @@ impl VmControlTarget for LinuxControlTarget {
     }
 
     fn cont(&self) -> Result<(), String> {
-        let was_paused = self.coord.status().paused;
         // 1. Restore `KvmVmClock` (`KVM_SET_CLOCK`) and resume all KVM vCPUs.
-        self.coord.cont().map_err(|e| e.to_string())?;
+        let (_turn, was_paused) = self.coord.cont_for_devices().map_err(|e| e.to_string())?;
         // 2. Strictly AFTER `cont()` refreshes clock offset, notify Guesthouse-Bus and resume `ramfb`.
         for kb in self.guesthouse_bus.iter().chain(&self.link_bus) {
             kb.vm_state_change(true);
@@ -192,11 +193,7 @@ impl VmControlTarget for LinuxControlTarget {
     fn reset(&self) -> Result<(), String> {
         // Like QEMU, acknowledge once the reset is latched: from here on no old guest code runs.
         // The machine thread carries it out, whether the VM is running or stopped.
-        if self.coord.is_shutting_down() {
-            return Err("the VM is shutting down".to_string());
-        }
-        self.coord.request_reset(ResetCause::Host);
-        Ok(())
+        self.coord.try_request_reset(ResetCause::Host).map_err(str::to_owned)
     }
 
     fn quit(&self) {
@@ -334,9 +331,13 @@ impl VmControlTarget for LinuxControlTarget {
     }
 }
 
-/// Async-signal-safe `SIGTERM` / `SIGINT` watcher backed by a self-pipe and [`EventPoller`]
+/// Async-signal-safe termination watcher backed by a self-pipe and [`EventPoller`]
 /// (`timeout = None` -> 0 idle wakeups/s).
+///
+/// A session that ends sends SIGHUP right behind SIGTERM, so both ask for the same end. Kept until the
+/// devices are gone, as either can come again while they close. That has a time limit of its own.
 pub(crate) struct LinuxSignalWatcher {
+    signals: Vec<libc::c_int>,
     write_fd: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
@@ -387,6 +388,7 @@ impl LinuxSignalWatcher {
             }
         })?;
 
+        let signals = crate::os::ending_signals();
         // Publish pipe fd and install handlers strictly AFTER thread spawn succeeds.
         LINUX_SIGNAL_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
         // SAFETY: `handle_linux_termination_signal` only executes async-signal-safe `write(2)`.
@@ -395,25 +397,27 @@ impl LinuxSignalWatcher {
             sa.sa_sigaction = handle_linux_termination_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = 0;
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            for &signal in &signals {
+                libc::sigaction(signal, &sa, std::ptr::null_mut());
+            }
         }
 
-        Ok(Self { write_fd, thread: Some(thread) })
+        Ok(Self { signals, write_fd, thread: Some(thread) })
     }
 }
 
 impl Drop for LinuxSignalWatcher {
     fn drop(&mut self) {
         LINUX_SIGNAL_PIPE_WR.store(-1, Ordering::Release);
-        // SAFETY: restoring `SIG_DFL` for `SIGTERM` and `SIGINT`.
+        // SAFETY: restoring `SIG_DFL` for the signals installed above.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = 0;
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            for &signal in &self.signals {
+                libc::sigaction(signal, &sa, std::ptr::null_mut());
+            }
         }
         let sentinel = [2u8; 1];
         // SAFETY: non-blocking write of sentinel byte 2 to wake `EventPoller`.
@@ -505,6 +509,42 @@ mod tests {
         fn send_msi_message(&self, _msg: MsiMessage) -> Result<(), VmmError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_session_that_ends_asks_for_the_same_end_as_sigterm_unless_hangups_are_ignored() {
+        const CHILD: &str = "GH_TEST_HANGUP";
+        let name = "machine::linux_control_target::tests::a_session_that_ends_asks_for_the_same_end_as_sigterm_unless_hangups_are_ignored";
+        let Some(ignored) = std::env::var_os(CHILD) else {
+            for ignored in ["no", "yes"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(CHILD, ignored)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ignored: {ignored}, {status}");
+            }
+            return;
+        };
+        // SAFETY: this process runs only this test, with its own signal handlers.
+        let raise = |signal| assert_eq!(unsafe { libc::raise(signal) }, 0);
+        let ignored = ignored == "yes";
+        // As `nohup` leaves it, and otherwise not as whoever runs the tests has it.
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGHUP, if ignored { libc::SIG_IGN } else { libc::SIG_DFL }) };
+        let coord = Arc::new(KvmVmCoordinator::new(1, Arc::new(MockClock::new())));
+        let _watch = LinuxSignalWatcher::install(coord.clone()).unwrap();
+        raise(libc::SIGHUP);
+        if ignored {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!coord.is_shutting_down());
+            raise(libc::SIGTERM);
+        }
+        crate::storage::held_disk::until("shutdown", || coord.is_shutting_down());
+        assert!(matches!(coord.exit_reason(), Some(ExitReason::Quit)));
+        // Neither may end the process while the devices close.
+        raise(libc::SIGTERM);
+        raise(libc::SIGHUP);
     }
 
     struct MockClock {
@@ -636,6 +676,7 @@ mod tests {
             usb_helper: None,
             guesthouse_bus: None,
             timesync: None,
+            disk_errors: Default::default(),
             netvsp: Vec::new(),
             net_cards: Vec::new(),
             hvsock: None,
@@ -859,6 +900,7 @@ mod tests {
             usb_helper: Some(Arc::clone(&client)),
             guesthouse_bus: None,
             timesync: None,
+            disk_errors: Default::default(),
             netvsp: Vec::new(),
             net_cards: Vec::new(),
             hvsock: None,

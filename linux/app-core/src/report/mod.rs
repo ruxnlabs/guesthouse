@@ -96,7 +96,10 @@ pub fn scrubber_for(context: &Context, about: Option<&str>) -> Scrubber {
         .with_machines(about, &ids)
         .with_drives(&drive_names(context));
     match about.and_then(|id| crate::machine::load(context, id).ok()) {
-        Some(machine) => scrubber.with_guest_account(&machine.user),
+        Some(machine) => scrubber
+            .with_guest_account(&machine.user)
+            .with_interface(&machine.only_through)
+            .with_share(&machine.share),
         None => scrubber,
     }
 }
@@ -192,5 +195,26 @@ mod tests {
         assert!(!link.contains("quillons") && !link.contains("work-box"), "{link}");
         assert!(link.contains("%3Cmachine%3E%20did%20not%20start%2C%20as%20%3Cmachine-2%3E"), "{link}");
         assert!(link.contains("%3Cmachine%3E%20went%20black"));
+    }
+
+    #[test]
+    fn the_vpn_interface_and_share_path_do_not_reach_a_report() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = crate::machine::Machine {
+            only_through: "wg-home".into(),
+            share: "/srv/private-files/shared".into(),
+            ..crate::machine::Machine::new("vpn-box", "VPN Box", "/d.raw", "/v.fd")
+        };
+        machine.save(&context).unwrap();
+        let scrubber = scrubber_for(&context, Some("vpn-box"));
+        let log = "bus-net: wg-home went away (--only-through wg-home, keep my-wg-home)\n\
+                   bus-fs: cannot open '/srv/private-files/shared' or /srv/private-files/shared/a, keep /srv/private-files/shared-other\n";
+        let scrubbed = scrubber.scrub(log);
+        assert_eq!(
+            scrubbed,
+            "bus-net: <interface> went away (--only-through <interface>, keep my-wg-home)\n\
+             bus-fs: cannot open '<share>' or <share>/a, keep /srv/private-files/shared-other\n"
+        );
     }
 }

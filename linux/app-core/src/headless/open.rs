@@ -199,7 +199,7 @@ fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result
         match status(context, machine).state {
             State::Running => return Ok(brought_up),
             State::Paused => {
-                super::pause::go_on(context, machine, &mut Output::text(out))?;
+                super::pause::go_on(context, machine, &mut Output::text(out), true)?;
                 brought_up = true;
             }
             State::Off => {

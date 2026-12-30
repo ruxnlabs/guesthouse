@@ -142,14 +142,18 @@ pub(crate) fn begin(context: &Context, machine: &Machine, file: &Path, suffix: &
     let folder = machine.folder(context);
     let note = folder.join(format!("{NOTE_START}{word}{NOTE_END}"));
     let new = |path: &Path| OpenOptions::new().write(true).create_new(true).mode(PRIVATE).open(path);
+    let first = serde_json::to_string(&path).map_err(io::Error::from)?;
     let mut noting = new(&note)?;
+    // Recovery cannot recognise a note whose first line did not fit. No file depends on it yet.
+    writeln!(noting, "{first}").inspect_err(|_| {
+        let _ = fs::remove_file(&note);
+    })?;
     let mut make = || -> io::Result<FileId> {
-        writeln!(noting, "{}", serde_json::to_string(&path)?)?;
         noting.sync_all()?;
         sync_folder(&folder)?;
-        cut::point();
+        cut::io()?;
         new(&path)?;
-        cut::point();
+        cut::io()?;
         let id = FileId::of(&path)?;
         writeln!(noting, "{}", serde_json::to_string(&id)?)?;
         noting.sync_all()?;
@@ -170,8 +174,9 @@ pub(crate) fn replace(
 ) -> Result<()> {
     let new = begin(context, machine, to, ".new")?;
     let done = fill(&new.file.path).and_then(|()| {
+        cut::io()?;
         File::open(&new.file.path)?.sync_all()?;
-        cut::point();
+        cut::io()?;
         Ok(put_in_place(&new.file.path, to)?)
     });
     if done.is_ok() {
@@ -231,6 +236,21 @@ mod tests {
     use crate::testing::{Scratch, scratch_context};
 
     #[test]
+    fn a_path_that_cannot_be_recorded_leaves_no_empty_note() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = native(&context);
+        let folder = machine.folder(&context);
+        let before = sorted_names(&folder);
+        let file = folder.join(OsStr::from_bytes(b"disk-\xff"));
+        begin(&context, &machine, &file, ".new").unwrap_err();
+        assert_eq!(sorted_names(&folder), before);
+    }
+
+    #[test]
     fn a_file_takes_the_old_ones_place_only_once_it_is_whole_and_a_cut_leaves_nothing_for_long() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -246,12 +266,17 @@ mod tests {
         let write = |path: &Path| Ok(fs::write(path, "new")?);
         let mut cuts = 0;
         while cut::run_cut_at(cuts, || replace(&context, &machine, &file, write).unwrap()).is_none() {
-            assert_eq!(fs::read_to_string(&file).unwrap(), "old", "cut at {cuts}");
+            // The last cut is after rename, before the directory sync.
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                if cuts == 4 { "new" } else { "old" },
+                "cut at {cuts}"
+            );
             remove_unfinished(&context, &machine).unwrap();
             assert_eq!(sorted_names(&folder), before, "cut at {cuts}");
             cuts += 1;
         }
-        assert!(cuts == 3 && fs::read_to_string(&file).unwrap() == "new");
+        assert!(cuts == 5 && fs::read_to_string(&file).unwrap() == "new");
         replace(&context, &machine, &file, |_| Err(Failure::new("no"))).unwrap_err();
         assert_eq!(sorted_names(&folder), before);
         for name in theirs {

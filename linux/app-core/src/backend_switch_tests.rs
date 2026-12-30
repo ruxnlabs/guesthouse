@@ -2,6 +2,9 @@
 //! until it is asked for, and being cut short anywhere leaves a machine that starts.
 
 use super::*;
+
+#[path = "backend_switch/direct_tests.rs"]
+mod direct_tests;
 use crate::actions::run_task;
 use crate::cut::run_cut_at;
 use crate::disk_image::hold::tests::RawDiskUser;
@@ -89,7 +92,7 @@ fn task<'a>(context: &'a Context, action: &str) -> Task<'a> {
 
 fn switched(context: &Context, to: VmmBackend) -> Result<Machine> {
     let mut task = task(context, SWITCH_TASK);
-    switch(&mut task, to).map(|()| task.machine)
+    switch_keeping(&mut task, to).map(|()| task.machine)
 }
 
 /// Whether the machine's settings name disks its backend takes, which are all there and hold `byte`.
@@ -186,6 +189,8 @@ fn a_switch_cut_short_anywhere_leaves_a_machine_that_starts_and_can_be_switched(
             let from = load(&context, "win").unwrap();
             let done = run_cut_at(points, || switched(&context, to));
             whole = done.is_some();
+            // The cut may be just after the settings rename, before its temporary note is removed.
+            own_files::remove_unfinished(&context, &load(&context, "win").unwrap()).unwrap();
             let now = starts_with(&context, 1);
             assert!(Path::new(&from.disk).exists(), "cut at {points}");
             if now.vmm_backend == to {
@@ -195,7 +200,7 @@ fn a_switch_cut_short_anywhere_leaves_a_machine_that_starts_and_can_be_switched(
                 assert_eq!(now.disk, from.disk, "cut at {points}");
                 assert_eq!(old_disk(&context, &now), None);
                 let mut again = task(&context, SWITCH_TASK);
-                switch(&mut again, to).unwrap();
+                switch_keeping(&mut again, to).unwrap();
                 let made = starts_with(&context, 1);
                 // One that had its name already is told, as nobody can say whose it is by now.
                 let other = if to == VmmBackend::Native { "disk.raw" } else { "disk.qcow2" };
@@ -207,7 +212,7 @@ fn a_switch_cut_short_anywhere_leaves_a_machine_that_starts_and_can_be_switched(
                 break;
             }
         }
-        assert!(whole && switched_when_cut == 0, "the settings are the last step");
+        assert!(whole && switched_when_cut == 2, "rename and the controller cleanup are past the commit");
     }
 }
 
@@ -224,6 +229,12 @@ fn every_disk_a_switch_cut_short_had_written_is_named() {
         machine.save(&context).unwrap();
         if run_cut_at(points, || switched(&context, VmmBackend::Native)).is_some() {
             break;
+        }
+        let saved = load(&context, "win").unwrap();
+        if saved.vmm_backend == VmmBackend::Native {
+            assert_eq!(old_disk(&context, &saved).unwrap().kept.disk, machine.disk);
+            assert!(Setup::of(&saved).disks().all(|disk| Path::new(disk).is_file()));
+            continue;
         }
         let left: Vec<PathBuf> = ["disk.raw", "disk-2.raw"]
             .map(|name| folder.join(name))
@@ -385,7 +396,9 @@ fn a_raw_disk_with_snapshots_stays_where_it_is() {
 fn a_snapshot_goes_along_with_the_disk_that_is_kept_and_stays_with_it() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    on_qemu(&scratch, &context);
+    // A previous direct switch left the format explicit. It must not hide old raw snapshots.
+    let before = Machine { disk_format: Some(DiskFormat::Qcow2), ..on_qemu(&scratch, &context) };
+    before.save(&context).unwrap();
     let native = switched(&context, VmmBackend::Native).unwrap();
     take_snapshot(&mut task(&context, "take_snapshot"), "There").unwrap();
     gone_back(&context).unwrap();
@@ -443,7 +456,7 @@ fn a_windows_on_virtio_is_told_to_leave_it_first_and_switched_once_it_has_starte
     assert!(off_virtio.exists());
     forget_and_delete(&context, &native);
     switched(&context, VmmBackend::Qemu).unwrap();
-    assert!(!off_virtio.exists());
+    assert!(off_virtio.exists(), "the known backend stays until Windows starts");
 }
 
 /// The disk is outside the folder behind a link, there are extra disks, and one belongs to another machine
@@ -494,11 +507,12 @@ fn a_copy_and_an_export_leave_the_old_disk_out_and_a_machine_is_not_deleted_with
     exported(&context, &native, &file).unwrap();
     assert!(fs::metadata(&file).unwrap().len() < 2 * MIB, "neither the old disk nor any hole");
     let refused = library::delete(&context, &native).unwrap_err().0;
-    assert!(refused.contains(&before.disk) && !refused.contains("disk.raw"), "{refused}");
+    assert!(refused.contains(&before.disk) && refused.contains("old-disk"), "{refused}");
     // As long as it is there, whether the machine knows it or not. A real one is large.
     fs::File::options().write(true).open(&before.disk).unwrap().set_len(2 * MIB).unwrap();
     forgotten(&mut task(&context, FORGET_TASK)).unwrap();
-    assert_eq!(library::delete(&context, &native).unwrap_err().0, refused);
+    let refused = library::delete(&context, &native).unwrap_err().0;
+    assert!(refused.contains(&before.disk) && !refused.contains("disk.raw"), "{refused}");
     fs::rename(&before.disk, scratch.path("mine.qcow2")).unwrap();
     library::delete(&context, &native).unwrap();
     assert!(!native.folder(&context).exists());
@@ -531,9 +545,21 @@ fn a_setting_changed_while_the_disks_are_written_stays_and_another_disk_stops_th
     Machine { start_snapshots: 1, ..machine.clone() }.save(&context).unwrap();
     let next = as_saved(&context, &machine, &setup).unwrap();
     assert_eq!((next.start_snapshots, Setup::of(&next)), (1, setup.clone()));
-    let other = Machine { extra_disks: vec![ExtraDisk::attached("/x.qcow2".into())], ..machine.clone() };
-    other.save(&context).unwrap();
-    assert!(as_saved(&context, &machine, &setup).unwrap_err().0.contains("not switched"));
+    for other in [
+        Machine { extra_disks: vec![ExtraDisk::attached("/x.qcow2".into())], ..machine.clone() },
+        Machine { vars: "/other.fd".into(), ..machine.clone() },
+        Machine { virtio_disk: true, ..machine.clone() },
+        Machine { nvme: false, ..machine.clone() },
+        Machine { virtio_net: false, ..machine.clone() },
+        Machine { tpm: false, ..machine.clone() },
+        Machine { installing: true, ..machine.clone() },
+        Machine { kind: Kind::Plain, ..machine.clone() },
+    ] {
+        other.save_disk_place(&context).unwrap();
+        let why = as_saved(&context, &machine, &setup).unwrap_err();
+        assert!(why.0.contains("changed during the switch"), "{why}");
+        assert_eq!(load(&context, "win").unwrap(), other);
+    }
 }
 
 /// Its settings were changed by hand, as they had to be before there was a switch.
@@ -549,10 +575,17 @@ fn a_machine_moved_by_hand_gets_the_disk_its_backend_takes() {
     assert_eq!(starts_with(&context, 1), native);
     // A raw disk that was only named: nothing is written again, and nothing is kept.
     fs::remove_dir_all(native.folder(&context).join("old-disk")).unwrap();
-    Machine { vmm_backend: VmmBackend::Auto, disk: machine.disk.clone(), ..native.clone() }
-        .save(&context)
-        .unwrap();
-    let on_qemu = switched(&context, VmmBackend::Qemu).unwrap();
+    Machine {
+        vmm_backend: VmmBackend::Auto,
+        disk_format: None,
+        disk: machine.disk.clone(),
+        ..native.clone()
+    }
+    .save(&context)
+    .unwrap();
+    let mut returning = task(&context, SWITCH_TASK);
+    switch(&mut returning, VmmBackend::Qemu).unwrap();
+    let on_qemu = returning.machine;
     assert_eq!((on_qemu.vmm_backend, on_qemu.disk), (VmmBackend::Qemu, machine.disk));
     assert_eq!(old_disk(&context, &load(&context, "win").unwrap()), None);
 }
@@ -569,7 +602,7 @@ fn a_machine_with_disks_of_both_formats_is_not_switched_until_the_odd_ones_are_d
     disk(&odd, DiskFormat::Qcow2, 5);
     fs::remove_dir_all(native.folder(&context).join("old-disk")).unwrap();
     let extra_disks = vec![ExtraDisk::attached(odd.display().to_string())];
-    Machine { extra_disks, ..native.clone() }.save(&context).unwrap();
+    Machine { extra_disks, disk_format: None, ..native.clone() }.save(&context).unwrap();
     take_snapshot(&mut task(&context, "take_snapshot"), "Mine").unwrap();
     let snapshots = sorted_names(&snapshots_folder(&context, &machine));
     let refused = switched(&context, VmmBackend::Native).unwrap_err().0;
@@ -590,7 +623,7 @@ fn a_windows_that_goes_without_its_shared_folder_is_told_so_at_the_switch() {
     let machine = on_qemu(&scratch, &context);
     Machine { share: scratch.path("shared").display().to_string(), ..machine }.save(&context).unwrap();
     let mut task = task(&context, SWITCH_TASK);
-    switch(&mut task, VmmBackend::Native).unwrap();
+    switch_keeping(&mut task, VmmBackend::Native).unwrap();
     assert!(task.error.contains("can't give this guest its shared folder"), "{}", task.error);
     starts_with(&context, 1);
 }

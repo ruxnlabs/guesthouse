@@ -18,6 +18,7 @@ mod io;
 mod queues;
 mod regs;
 mod shadow;
+mod shutdown;
 mod wake;
 
 use std::io as std_io;
@@ -26,7 +27,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use io::{IoScratch, NvmeIoJob, create_nvme_pool};
 use queues::{
@@ -35,6 +36,7 @@ use queues::{
 };
 use regs::*;
 use shadow::Pages;
+use shutdown::ShutdownFlush;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -107,6 +109,7 @@ struct NvmeCore {
     admin_sq_pending: AtomicBool,
     admin_wake: Arc<AdminWake>,
     admin_worker: Mutex<AdminWorkerSlot>,
+    shutdown_flush: ShutdownFlush,
     ctrl: Mutex<CtrlState>,
     doorbells: RwLock<DoorbellTable>,
     /// Lock-free immutable snapshot of active I/O queues with deterministic reclamation.
@@ -194,6 +197,7 @@ impl NvmePci {
             admin_sq_pending: AtomicBool::new(false),
             admin_wake: Arc::new(AdminWake::new()),
             admin_worker: Mutex::new(AdminWorkerSlot { closing: false, handle: None }),
+            shutdown_flush: ShutdownFlush::default(),
             ctrl: Mutex::new(CtrlState::new(vwc_present, max_io_queues)),
             doorbells: RwLock::new(doorbells),
             doorbell_snap: SnapshotCell::new(initial_snap),
@@ -221,12 +225,12 @@ impl NvmePci {
     /// disk.
     pub fn sync(&self, patience: Duration) -> std_io::Result<()> {
         settle(patience, || self.is_quiet())?;
-        self.core.backend.flush()
+        self.core.backend.flush_for_host()
     }
 
     /// Whether the disk has every write the guest has asked for.
     fn is_quiet(&self) -> bool {
-        self.resetting.wait(Duration::ZERO) && self.core.has_written()
+        self.resetting.wait(Duration::ZERO) && self.core.shutdown_flush.is_idle() && self.core.has_written()
     }
 
     /// Flush storage, stop and join all I/O worker threads, and deassert interrupts. Whether the disk took
@@ -234,6 +238,7 @@ impl NvmePci {
     pub fn shutdown(&self) -> bool {
         let _life = self.core.lifecycle();
         self.core.end_queues(false);
+        self.core.shutdown_flush.stop_and_join();
         if self.core.stats.is_enabled() && self.core.stats.has_activity() {
             crate::os::write_stderr_line(&self.core.stats.summary(&self.core.serial));
         }
@@ -404,55 +409,7 @@ impl NvmePci {
         }
     }
 
-    fn write_cc(&self, new_cc: u32) {
-        let _life = self.core.lifecycle();
-
-        let (do_shutdown, do_clear_shst, do_enable, do_reset) = {
-            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            let old_cc = st.cc;
-            st.cc = new_cc;
-
-            let old_shn = (old_cc >> CC_SHN_SHIFT) & CC_SHN_MASK;
-            let new_shn = (new_cc >> CC_SHN_SHIFT) & CC_SHN_MASK;
-            let old_en = (old_cc & CC_EN) != 0;
-            let new_en = (new_cc & CC_EN) != 0;
-
-            (new_shn != 0 && old_shn == 0, new_shn == 0 && old_shn != 0, new_en && !old_en, !new_en && old_en)
-        };
-
-        if do_reset {
-            self.core.stop_admin_worker();
-        }
-
-        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        if do_shutdown {
-            self.core.wait_pending_writes();
-            let flushed = self.core.backend.flush();
-            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            // SHN has no completion entry. End the driver's SHST poll even on failure and
-            // latch the controller error until reset so the guest can tell the difference.
-            st.csts = (st.csts & !CSTS_SHST_MASK) | CSTS_SHST_COMPLETE;
-            if let Err(err) = flushed {
-                st.csts |= CSTS_CFS;
-                eprintln!("guesthouse-vmm: NVMe shutdown flush failed for {}: {err}", self.core.serial);
-            }
-        } else if do_clear_shst {
-            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            st.csts &= !CSTS_SHST_MASK;
-        }
-
-        if do_reset {
-            self.core.end_queues_locked(false);
-            return;
-        }
-
-        if do_enable {
-            self.start_controller_locked(new_cc);
-        }
-    }
-
-    fn start_controller_locked(&self, cc: u32) {
+    pub(super) fn start_controller_locked(&self, cc: u32) {
         let css = (cc >> CC_CSS_SHIFT) & CC_CSS_MASK;
         let mps = (cc >> CC_MPS_SHIFT) & CC_MPS_MASK;
 
@@ -503,6 +460,7 @@ impl NvmePci {
             self.core.admin_wake.reset_for_start();
             slot.closing = false;
         }
+        self.core.shutdown_flush.reset_for_start();
         self.core.admin_sq_pending.store(false, Ordering::Release);
         {
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
@@ -588,12 +546,12 @@ impl NvmePci {
 }
 
 impl NvmeCore {
-    fn lifecycle(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn lifecycle(&self) -> MutexGuard<'_, ()> {
         self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Stop and join the lazy `nvme-admin` worker before taking `admin_lock` for teardown.
-    fn stop_admin_worker(&self) {
+    pub(super) fn stop_admin_worker(&self) {
         let handle = {
             let mut slot = self.admin_worker.lock().unwrap_or_else(|e| e.into_inner());
             slot.closing = true;
@@ -613,7 +571,7 @@ impl NvmeCore {
         self.end_queues_locked(clear_admin_regs);
     }
 
-    fn end_queues_locked(&self, clear_admin_regs: bool) {
+    pub(super) fn end_queues_locked(&self, clear_admin_regs: bool) {
         for worker in self.teardown_queues_locked(clear_admin_regs) {
             let _ = worker.join();
         }
@@ -654,6 +612,8 @@ impl NvmeCore {
         self.coalescing.reset();
         {
             let mut st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            st.reset_epoch = st.reset_epoch.wrapping_add(1);
+            st.shutdown_active = None;
             st.admin_sq = None;
             st.qs_created = false;
             st.negotiated_nsq = self.max_io_queues;
@@ -668,6 +628,7 @@ impl NvmeCore {
                 st.page_size = 4096;
             }
         }
+        self.shutdown_flush.cancel_pending();
         handles
     }
 
@@ -827,6 +788,7 @@ impl Drop for NvmePci {
     fn drop(&mut self) {
         let _life = self.core.lifecycle();
         self.core.end_queues(false);
+        self.core.shutdown_flush.stop_and_join();
     }
 }
 
@@ -954,10 +916,15 @@ impl PciDevice for NvmePci {
 
     /// `reset` returns before its workers have ended if the host's disk doesn't answer them.
     fn wait_quiet(&self, timeout: Duration) -> Result<(), String> {
-        if self.resetting.wait(timeout) {
-            return Ok(());
+        let deadline = Instant::now() + timeout;
+        if !self.resetting.wait(timeout) {
+            return Err(format!("a request of the disk {} has not ended", self.core.serial));
         }
-        Err(format!("a request of the disk {} has not ended", self.core.serial))
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !self.core.shutdown_flush.wait_idle(left) {
+            return Err(format!("a request of the disk {} has not ended", self.core.serial));
+        }
+        Ok(())
     }
 }
 
@@ -971,5 +938,7 @@ mod tests_perf;
 mod tests_poll;
 #[cfg(all(test, windows))]
 mod tests_shadow;
+#[cfg(test)]
+mod tests_shutdown;
 #[cfg(test)]
 mod tests_waits;

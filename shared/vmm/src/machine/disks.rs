@@ -84,9 +84,11 @@ pub struct HandedDrive {
 /// Per-disk attachment specification (`--disk <path>` or `--disk-spec <json>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskSpec {
-    /// The image, or empty for a [`Self::handed`] drive.
+    /// The image, or empty for a [`Self::handed`] drive or [`Self::nbd_image_fd`].
     pub path: PathBuf,
     pub handed: Option<HandedDrive>,
+    /// Socket to an NBD server (such as a confined `qemu-storage-daemon`) serving a disk image.
+    pub nbd_image_fd: Option<i32>,
     pub read_only: bool,
     /// Explicit per-disk controller (`None` inherits `MachineConfig::disk_controller`).
     pub controller: Option<DiskController>,
@@ -108,6 +110,7 @@ impl DiskSpec {
         Self {
             path,
             handed: None,
+            nbd_image_fd: None,
             read_only: false,
             controller: None,
             serial: None,
@@ -121,6 +124,24 @@ impl DiskSpec {
     #[inline]
     pub fn effective_controller(&self, default: DiskController) -> DiskController {
         self.controller.unwrap_or(default)
+    }
+
+    /// There is no directory beside an NBD socket in which to make a delta. Only the launcher
+    /// knows where it belongs. A machine-wide option must never turn a writable export into one.
+    pub(crate) fn nbd_scratch(&self, default: DiskCowMode) -> Result<Option<i32>, &'static str> {
+        match (self.cow, self.scratch_fd) {
+            (Some(DiskCowMode::Overlay), Some(fd)) if !self.read_only && self.nbd_image_fd != Some(fd) => {
+                Ok(Some(fd))
+            }
+            (None, None) if self.flush.is_none() => {
+                if !self.read_only && default != DiskCowMode::Off {
+                    return Err("an NBD image cannot use --disk-cow without its own overlay and scratch_fd");
+                }
+                Ok(None)
+            }
+            _ => Err("an NBD image takes 'cow' or 'flush' only with 'cow' set to 'overlay', \
+                      a separate 'scratch_fd' and a read-only export"),
+        }
     }
 
     /// Parse a `--disk-spec` value, one JSON object.
@@ -143,22 +164,23 @@ impl DiskSpec {
 
         let parsed: DiskSpecJson =
             serde_json::from_str(raw).map_err(|e| format!("invalid --disk-spec JSON: {e}"))?;
-        let handed = match (parsed.fd, parsed.requests_fd, parsed.kind.as_deref()) {
-            (None, None, None) => None,
-            (Some(fd), None, Some("block")) => Some(HandedDrive { fd, kind: HandedDriveKind::Block }),
-            (Some(fd), None, Some("nbd")) => Some(HandedDrive { fd, kind: HandedDriveKind::Nbd }),
+        let (handed, nbd_image_fd) = match (parsed.fd, parsed.requests_fd, parsed.kind.as_deref()) {
+            (None, None, None) => (None, None),
+            (Some(fd), None, Some("nbd-image")) => (None, Some(fd)),
+            (Some(fd), None, Some("block")) => (Some(HandedDrive { fd, kind: HandedDriveKind::Block }), None),
+            (Some(fd), None, Some("nbd")) => (Some(HandedDrive { fd, kind: HandedDriveKind::Nbd }), None),
             (Some(fd), Some(requests), Some("nbd")) => {
-                Some(HandedDrive { fd, kind: HandedDriveKind::NbdPipes { requests } })
+                (Some(HandedDrive { fd, kind: HandedDriveKind::NbdPipes { requests } }), None)
             }
             _ => {
                 return Err(
-                    "invalid --disk-spec: 'fd' needs a 'kind' of block or nbd, and only it, and 'requests_fd' \
+                    "invalid --disk-spec: 'fd' needs a 'kind' of block, nbd or nbd-image, and only it, and 'requests_fd' \
                      is for nbd"
                         .to_string(),
                 );
             }
         };
-        if parsed.path.is_empty() && handed.is_none() {
+        if parsed.path.is_empty() && handed.is_none() && nbd_image_fd.is_none() {
             return Err("invalid --disk-spec: 'path' must not be empty".to_string());
         }
         let controller = match parsed.controller {
@@ -183,16 +205,21 @@ impl DiskSpec {
         if parsed.scratch_fd.is_some() && !throwaway {
             return Err("invalid --disk-spec: 'scratch_fd' is for a disk with a 'cow'".to_string());
         }
-        Ok(Self {
+        let disk = Self {
             path: PathBuf::from(parsed.path),
             handed,
+            nbd_image_fd,
             read_only: parsed.read_only,
             controller: Some(controller),
             serial: parsed.serial,
             cow,
             flush,
             scratch_fd: parsed.scratch_fd,
-        })
+        };
+        if disk.nbd_image_fd.is_some() {
+            disk.nbd_scratch(DiskCowMode::Off).map_err(|why| format!("invalid --disk-spec: {why}"))?;
+        }
+        Ok(disk)
     }
 }
 
@@ -206,7 +233,7 @@ pub(super) fn refuse_what_only_linux_does(disks: &[DiskSpec], cow: DiskCowMode) 
         ("--disk-spec 'cow'", disks.iter().any(|disk| disk.cow.is_some_and(throwaway))),
         ("--disk-spec 'flush'", disks.iter().any(|disk| disk.flush.is_some())),
         ("--disk-spec 'scratch_fd'", disks.iter().any(|disk| disk.scratch_fd.is_some())),
-        ("--disk-spec 'fd'", disks.iter().any(|disk| disk.handed.is_some())),
+        ("--disk-spec 'fd'", disks.iter().any(|disk| disk.handed.is_some() || disk.nbd_image_fd.is_some())),
     ];
     match asked.iter().find(|(_, asked)| *asked) {
         Some((option, _)) => Err(format!("{option} is only there on Linux")),
@@ -240,6 +267,7 @@ mod tests {
             (r#"{"path":"/vm/a.raw","cow":"auto","read_only":true}"#, "'cow'"),
             (r#"{"path":"/vm/a.raw","flush":"full"}"#, "'flush'"),
             (r#"{"fd":40,"kind":"block","serial":"a"}"#, "'fd'"),
+            (r#"{"fd":41,"kind":"nbd-image","serial":"win0"}"#, "'fd'"),
         ] {
             assert!(refused(spec, DiskCowMode::Off).contains(option), "{spec}");
         }
@@ -258,6 +286,9 @@ mod tests {
         let spec = r#"{"path":"/vm/d.raw","controller":"nvme","cow":"overlay","flush":"none"}"#;
         let disk = DiskSpec::parse(spec).unwrap();
         assert_eq!((disk.cow, disk.flush), (Some(DiskCowMode::Overlay), Some(BlockFlushMode::None)));
+        let nbd = r#"{"fd":52,"kind":"nbd-image","cow":"overlay","scratch_fd":50,"flush":"none"}"#;
+        let disk = DiskSpec::parse(nbd).unwrap();
+        assert_eq!((disk.nbd_image_fd, disk.scratch_fd), (Some(52), Some(50)));
         let plain = DiskSpec::parse(r#"{"path":"/vm/d.raw"}"#).unwrap();
         assert_eq!((plain.cow, plain.flush), (None, None), "the machine's own modes");
         for wrong in [
@@ -265,6 +296,12 @@ mod tests {
             r#"{"path":"/vm/d.raw","flush":"sometimes"}"#,
             r#"{"fd":40,"kind":"block","serial":"a","cow":"auto"}"#,
             r#"{"fd":40,"kind":"block","serial":"a","flush":"none"}"#,
+            r#"{"fd":40,"kind":"nbd-image","cow":"auto"}"#,
+            r#"{"fd":40,"kind":"nbd-image","flush":"none"}"#,
+            r#"{"fd":40,"kind":"nbd-image","cow":"overlay"}"#,
+            r#"{"fd":40,"kind":"nbd-image","cow":"overlay","scratch_fd":40}"#,
+            r#"{"fd":40,"kind":"nbd-image","cow":"reflink","scratch_fd":50}"#,
+            r#"{"fd":40,"kind":"nbd-image","cow":"overlay","scratch_fd":50,"read_only":true}"#,
             r#"{"path":"/vm/d.raw","scratch_fd":50}"#,
             r#"{"path":"/vm/d.raw","cow":"off","scratch_fd":50}"#,
             r#"{"path":"/vm/d.raw","cow":"auto","read_only":true,"scratch_fd":50}"#,

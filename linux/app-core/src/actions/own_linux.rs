@@ -108,4 +108,113 @@ mod tests {
             assert_eq!(task.error, "");
         }
     }
+
+    #[test]
+    fn native_own_linux_with_amd_gpu_skips_qemu_probes_and_uses_virgl_worker() {
+        use crate::linux::amd::stand_in::fake_render_node;
+        use crate::linux::layout::GUEST_SETUP;
+        use crate::vmm_backend::{VIRGL_WORKER_BINARY, VmmBackend};
+
+        fn native_jail_offer(plan: &crate::vm_args::VmPlan) -> crate::jailing::Offer {
+            assert!(plan.qemu.as_os_str().is_empty(), "native jailed() must not probe QEMU");
+            assert!(plan.sound.is_none());
+            crate::jailing::Offer {
+                support: guesthouse_jail::Support { landlock_abi: 10, seccomp: true },
+                namespaces: true,
+                ..crate::jailing::Offer::nothing()
+            }
+        }
+
+        let scratch = Scratch::new();
+        let mut context = roomy(&scratch);
+        context.paths.qemu = scratch.path("no-qemu");
+        context.drm_class = scratch.path("drm");
+        context.jail_offer = native_jail_offer;
+        fake_render_node(&scratch, 128, "0000:7c:00.0", "0x1002", 0x13c0);
+        let setup_dir = context.paths.linux_sources().join(GUEST_SETUP);
+        fs::create_dir_all(&setup_dir).unwrap();
+        fs::write(setup_dir.join("setup-own.sh"), "echo ok\n").unwrap();
+
+        crate::testing::with_native_backend(&scratch, &context);
+        let virgl = context.paths.binaries.join(VIRGL_WORKER_BINARY);
+        let fake_virgl = scratch.program("native/guesthouse-virgl-worker", "#!/bin/sh\nexit 0\n");
+        fs::rename(fake_virgl, &virgl).unwrap();
+
+        let folder = context.paths.machines.join("native-fedora");
+        fs::create_dir_all(&folder).unwrap();
+        let (disk, vars) = (folder.join("disk.raw"), folder.join("vars.fd"));
+        fs::write(&disk, vec![0u8; 512]).unwrap();
+        fs::write(&vars, vec![0u8; 64]).unwrap();
+        let machine = Machine {
+            kind: Kind::Plain,
+            vmm_backend: VmmBackend::Native,
+            linux_gpu: true,
+            amd_gpu: "0000:7c:00.0".into(),
+            cores: 2,
+            ram_gib: 2,
+            ..Machine::new("native-fedora", "Native Fedora", &disk.to_string_lossy(), &vars.to_string_lossy())
+        };
+        machine.save(&context).unwrap();
+
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "start", machine.clone());
+        start(&mut task).unwrap();
+        let plans = host.plans.lock().unwrap();
+        assert!(
+            matches!(&plans[0].boot, Boot::OwnLinux { gpu: UbuntuBoot::Amd(_), .. }),
+            "expected native AMD GPU boot without QEMU, got: {:?} (error: {})",
+            plans[0].boot,
+            task.error
+        );
+        assert!(plans[0].jail.as_ref().is_some_and(|j| j.namespaces));
+        drop(plans);
+
+        // Without virgl-worker, native OwnLinux degrades cleanly to NoGpu citing the worker, not QEMU.
+        fs::remove_file(&virgl).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "start", machine);
+        start(&mut task).unwrap();
+        let plans = host.plans.lock().unwrap();
+        assert!(matches!(&plans[0].boot, Boot::OwnLinux { gpu: UbuntuBoot::NoGpu { .. }, .. }));
+        assert!(task.error.contains("guesthouse-virgl-worker"), "{}", task.error);
+    }
+
+    #[test]
+    fn native_own_linux_nvidia_probe_checks_nvfwd_worker_instead_of_qemu() {
+        use crate::vmm_backend::{NVFWD_WORKER_BINARY, VmmBackend};
+
+        let scratch = Scratch::new();
+        let mut context = roomy(&scratch);
+        context.paths.qemu = scratch.path("no-qemu");
+        crate::testing::with_native_backend(&scratch, &context);
+
+        let folder = context.paths.machines.join("native-nv");
+        fs::create_dir_all(&folder).unwrap();
+        let (disk, vars) = (folder.join("disk.raw"), folder.join("vars.fd"));
+        fs::write(&disk, vec![0u8; 512]).unwrap();
+        fs::write(&vars, vec![0u8; 64]).unwrap();
+        let machine = Machine {
+            kind: Kind::Plain,
+            vmm_backend: VmmBackend::Native,
+            linux_gpu: true,
+            cores: 2,
+            ram_gib: 2,
+            ..Machine::new("native-nv", "Native NV", &disk.to_string_lossy(), &vars.to_string_lossy())
+        };
+        machine.save(&context).unwrap();
+
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "start", machine.clone());
+        let boot = gpu_boot(&mut task).unwrap();
+        assert!(matches!(boot, UbuntuBoot::NoGpu { .. }));
+        assert!(task.error.contains("guesthouse-nvfwd-worker"), "{}", task.error);
+
+        let nvfwd = context.paths.binaries.join(NVFWD_WORKER_BINARY);
+        let fake_nvfwd = scratch.program("native/guesthouse-nvfwd-worker", "#!/bin/sh\nexit 0\n");
+        fs::rename(fake_nvfwd, &nvfwd).unwrap();
+        let mut task = Task::new(&context, &host, "start", machine);
+        let boot = gpu_boot(&mut task).unwrap();
+        assert!(matches!(boot, UbuntuBoot::NoGpu { .. }));
+        assert!(task.error.contains("allow.txt"), "{}", task.error);
+    }
 }

@@ -92,6 +92,7 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
     }
     let then = if is_made_for_native(context, machine) { ", and native once it is installed" } else { "" };
     line(out, backend::SETTING, &format!("{}{then}", machine.vmm_backend.as_str()))?;
+    line(out, "disk-format", &crate::disk_image::format::DiskFormat::of_main(machine).word())?;
     if let Some(old) = crate::old_disk::old_disk(context, machine) {
         line(out, "old-disk", &old.kept.disk)?;
     }

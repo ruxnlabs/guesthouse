@@ -155,6 +155,7 @@ fn backend(machine: &Machine, read: Option<&Read>, off: bool) -> Option<BackendV
     };
     Some(BackendVm {
         native: machine.vmm_backend == VmmBackend::Native,
+        copy_only: guesthouse_app_core::backend_offer::copy_only(machine),
         subtitle: format!("Runs on {}", name_of(machine.vmm_backend)),
         can_change: why_not.is_none(),
         can_leave_virtio: why_not == Some(ON_VIRTIO),
@@ -342,14 +343,21 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
             })
             .collect()
     });
+    let cost = read.and_then(|read| read.raw_snapshot_cost.as_deref());
+    let note = if is_raw(machine) { cost.unwrap_or(RAW_SNAPSHOTS_SHORT) } else { SNAPSHOTS_SHORT };
     SnapshotsVm {
-        note: if is_raw(machine) { RAW_SNAPSHOTS_SHORT } else { SNAPSHOTS_SHORT }.to_owned(),
+        note: note.to_owned(),
         auto,
         each_start: Some(each_start),
         snapshots,
         can_take: can_change,
         can_manage: can_change,
-        take_body: "This keeps the disk and the firmware settings as they are now.".into(),
+        take_body: format!(
+            "This keeps the main disk and firmware settings as they are now. {}",
+            cost.unwrap_or("")
+        )
+        .trim()
+        .to_owned(),
         why_not: cannot.or(why_not.map(str::to_owned)),
     }
 }

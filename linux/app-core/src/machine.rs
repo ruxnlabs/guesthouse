@@ -3,6 +3,7 @@
 use crate::account;
 use crate::context::Context;
 use crate::disk_image::backing::BackingFile;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::network::{self, Forward, Mode};
@@ -121,7 +122,7 @@ fn default_bridge() -> String {
     network::DEFAULT_BRIDGE.to_owned()
 }
 
-/// One extra virtual disk (`qcow2`), attached beside the machine's main disk.
+/// One extra virtual disk, attached beside the machine's main disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtraDisk {
@@ -149,6 +150,9 @@ pub struct Machine {
     pub read_from: ReadFrom,
     pub name: String,
     pub disk: String,
+    /// The format of all virtual disks. Older readers reject this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_format: Option<DiskFormat>,
     pub vars: String,
     #[serde(default = "default_cores")]
     pub cores: u32,
@@ -239,6 +243,10 @@ pub struct Machine {
     /// it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub virtio_net: bool,
+    /// Keep the native Hyper-V adapter available even across a switch to QEMU. Older builds
+    /// cannot read a machine with this setting, so only write it when needed.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub netvsp: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.
     #[serde(default)]
     pub mac: String,
@@ -302,7 +310,7 @@ pub struct Machine {
     /// app from before this setting refuses a file with it, so it can't start the image by mistake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_drive: Option<SystemDrive>,
-    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
+    /// Extra virtual disks, sharing the controller's free ports with `drives`. Left out of
     /// the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_disks: Vec<ExtraDisk>,
@@ -422,6 +430,7 @@ impl Machine {
             read_from: ReadFrom::default(),
             name: name.to_owned(),
             disk: disk.to_owned(),
+            disk_format: None,
             vars: vars.to_owned(),
             cores: default_cores(),
             ram_gib: default_ram(),
@@ -452,6 +461,7 @@ impl Machine {
             network_mode: Mode::Nat,
             passt: false,
             virtio_net: false,
+            netvsp: false,
             mac: String::new(),
             bridge: default_bridge(),
             only_through: String::new(),
@@ -828,12 +838,14 @@ pub(crate) fn names_in(folder: &Path) -> std::io::Result<Vec<String>> {
 }
 
 /// Fields a machine has from how it's made, which settings chosen before it's made don't replace.
-const MADE_FIELDS: [&str; 11] = [
+const MADE_FIELDS: [&str; 13] = [
     "name",
     "disk",
+    "disk_format",
     "vars",
     "iso",
     "installing",
+    "netvsp",
     "windows_server",
     "kind",
     "opencore",

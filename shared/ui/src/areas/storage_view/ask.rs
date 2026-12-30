@@ -246,13 +246,14 @@ pub(super) fn yes_no(title: &str, body: &str, yes: &str, cx: &PageCx) -> Div {
 }
 
 /// Switch to the native backend, or to QEMU, once it is known what that takes.
-pub(super) fn switch_backend(native: bool, cost: Option<&str>, cx: &PageCx) -> Div {
+pub(super) fn switch_backend(native: bool, keep_old: bool, cost: Option<&str>, cx: &PageCx) -> Div {
     let title = if native { "Switch to the Native Backend?" } else { "Switch to QEMU?" };
     let body = cost.unwrap_or("Looking at its disks");
+    let label = if keep_old { "Copy and Switch" } else { "Switch" };
     let ok = cost.is_some();
     frame(title, body, Tone::Plain, cx).child(answers(
         cx,
-        [button(cx, "st-ask-switch", "Switch", BtnKind::Primary, ok, StorageAction::Confirm)],
+        [button(cx, "st-ask-switch", label, BtnKind::Primary, ok, StorageAction::Confirm)],
     ))
 }
 

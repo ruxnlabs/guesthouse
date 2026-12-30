@@ -24,6 +24,8 @@ impl NativeHelperSpec {
             NativeHelperKind::Net if self.env.iter().any(|(name, _)| name == FOLDER_SETTING) => {
                 FOLDER_OPENS_WITHIN
             }
+            // It says so once its renderer is up, and a card that sleeps takes seconds to wake.
+            NativeHelperKind::Virgl => Duration::from_secs(15),
             _ => Duration::ZERO,
         };
         HELPER_LISTENS_WITHIN + extra

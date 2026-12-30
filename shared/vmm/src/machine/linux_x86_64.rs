@@ -16,7 +16,7 @@ use crate::control::qmp_input::BoundInputSocket;
 use crate::devices::gpupv::{
     GPUPV_VGPU_INSTANCE_GUID, GpupvChannelConfig, GpupvChannelDevice, GpupvIomemWindow,
 };
-use crate::devices::ramfb::{FrameSocketRamFbSink, RamFbFrameSink};
+use crate::devices::ramfb::RamFbFrameSink;
 use crate::devices::vmbus::{
     HvTimeSync, NoopSynicBackend, SynicBackend, VmbusBridge, VmbusDevice, VmbusExitHandler, VmbusGuid,
 };
@@ -31,6 +31,7 @@ use crate::machine::linux_control_target::{LinuxControlTarget, LinuxSignalWatche
 use crate::machine::q35::boot::{DirectLinuxBoot, X86Boot};
 use crate::machine::q35::reset::log_exit;
 use crate::machine::q35::{Q35Board, Q35Builder, Q35Host, Q35Plan, build_x86_acpi_config, ovmf_gpa_limit};
+use crate::machine::run_dir::RuntimePath;
 use crate::machine::{
     MachineConfig, NetCard, hvsock, net_cards, resolve_smm_enabled, validate_or_create_run_dir,
 };
@@ -58,11 +59,10 @@ use guesthouse_bus_proto::{
     GH_STREAM_WAKE_FILE,
 };
 use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::fs::{self, DirBuilder};
 use std::ops::Deref;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -297,23 +297,6 @@ fn adopt_kvm_fd(raw_fd: i32) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-fn write_pid_file(path: &Path) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("open --pid-file {}: {e}", path.display()))?;
-    let metadata = file.metadata().map_err(|e| format!("stat --pid-file {}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("--pid-file {} must be a regular file", path.display()));
-    }
-    file.set_len(0).map_err(|e| format!("truncate --pid-file {}: {e}", path.display()))?;
-    writeln!(file, "{}", std::process::id()).map_err(|e| format!("write --pid-file {}: {e}", path.display()))
-}
-
 fn namespaces_disabled_reason(
     cfg: &MachineConfig,
     helpers: HelperIsolation,
@@ -351,6 +334,8 @@ impl Machine {
     /// Run until shutdown. Preserve `Fatal` through teardown so the CLI can
     /// report the failing vCPU and return a nonzero exit status.
     pub fn run(mut cfg: MachineConfig) -> Result<ExitReason, String> {
+        // Declared first so even implicit device drops share the shutdown time limit.
+        let _teardown;
         cfg.validate()?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
@@ -518,6 +503,7 @@ impl Machine {
         });
 
         // 4. Bind optional `ramfb` frame socket BEFORE entering jail (0 threads spawned).
+        let _frame_path;
         let ramfb_sink: Option<Arc<dyn RamFbFrameSink>> = match cfg.frame_sock.as_deref() {
             Some(path) => {
                 if let Some(parent) = path.parent()
@@ -529,8 +515,9 @@ impl Machine {
                         .create(parent)
                         .map_err(|e| format!("mkdir --frame-sock parent: {e}"))?;
                 }
-                let sink = FrameSocketRamFbSink::bind(path)
+                let (sink, guard) = RuntimePath::bind_frames(path)
                     .map_err(|e| format!("bind --frame-sock {}: {e}", path.display()))?;
+                _frame_path = guard;
                 Some(Arc::new(sink))
             }
             None => None,
@@ -644,6 +631,7 @@ impl Machine {
 
         // 7. Write PID file before entering strict jail.
         let pid_file = cfg.resolved_pid_file().map(canonicalize_parent_for_unlink);
+        let _pid_guard;
         if let Some(ref pf) = pid_file {
             if let Some(parent) = pf.parent()
                 && !parent.as_os_str().is_empty()
@@ -654,7 +642,7 @@ impl Machine {
                     .create(parent)
                     .map_err(|e| format!("mkdir pid_file parent: {e}"))?;
             }
-            write_pid_file(pf)?;
+            _pid_guard = RuntimePath::write_pid_file(pf)?;
         }
 
         // 8. Enter optional unprivileged Linux namespaces and strict Landlock + `vmm_strict`
@@ -677,15 +665,7 @@ impl Machine {
             collect_strict_unlink_paths(&cfg, bus_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
         let sandbox_status =
-            match crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs) {
-                Ok(status) => status,
-                Err(err) => {
-                    if let Some(ref pf) = pid_file {
-                        let _ = fs::remove_file(pf);
-                    }
-                    return Err(err);
-                }
-            };
+            crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs)?;
         let report = SandboxReport::from_status(&sandbox_status);
         let unlink_rules = match sandbox_status {
             SandboxStatus::Applied { unlink_rules } => Some(unlink_rules),
@@ -744,6 +724,10 @@ impl Machine {
             }
         };
         let _ = coord_slot.set(Arc::downgrade(vcpus.coordinator()));
+        _teardown = last_saves.through_teardown();
+        if let Some(space) = &platform.disk_errors.space {
+            let _ = last_saves.space.set(space.clone());
+        }
         vcpus.coordinator().limit_the_end(Arc::clone(&last_saves));
 
         // 10. Activate KVM SynIC GSI routing and resample irqfds strictly AFTER every vCPU has
@@ -796,7 +780,18 @@ impl Machine {
             },
             None => None,
         };
-        let mut ramfb_publisher = platform.ramfb.as_ref().map(|fb| fb.start_publisher(RAMFB_REFRESH_HZ));
+        let mut ramfb_publisher =
+            match platform.ramfb.as_ref().map(|fb| fb.try_start_publisher(RAMFB_REFRESH_HZ)).transpose() {
+                Ok(publisher) => publisher,
+                Err(e) => {
+                    drop(start_guard);
+                    let _ = vcpus.wait();
+                    drop(serial_sock_guard);
+                    platform.shutdown_gpu_devices();
+                    platform.shutdown_hyperv_devices();
+                    return Err(format!("start ramfb publisher: {e}"));
+                }
+            };
 
         let control_target: Arc<dyn VmControlTarget> = Arc::new(LinuxControlTarget {
             coord: Arc::clone(vcpus.coordinator()),
@@ -804,6 +799,7 @@ impl Machine {
             ich9_pm: Arc::clone(&platform.ich9_pm),
             pflash1: pflash1_handle.clone(),
             primary_disk: cfg.disks.first().map(|disk| disk.effective_controller(cfg.disk_controller)),
+            disk_errors: platform.disk_errors.clone(),
             nvme_primary: platform.nvme_primary.clone(),
             nvme_extras: platform.nvme_extras.clone(),
             blk_devices: platform.blk_devices.clone(),
@@ -830,7 +826,9 @@ impl Machine {
         });
         let mut input_socket = None;
         let started = bound_control
-            .map(|bound| bound.start(Arc::clone(&control_target)))
+            .map(|bound| {
+                bound.with_disk_errors(platform.disk_errors.clone()).start(Arc::clone(&control_target))
+            })
             .transpose()
             .map_err(|e| format!("start ControlServer: {e}"))
             .and_then(|control| {
@@ -851,7 +849,8 @@ impl Machine {
                 return Err(e);
             }
         };
-        let sig_guard = LinuxSignalWatcher::install(Arc::clone(vcpus.coordinator()))
+        // Kept to the end, as a second SIGTERM would end the process with a flush or a device under way.
+        let _sig_guard = LinuxSignalWatcher::install(Arc::clone(vcpus.coordinator()))
             .inspect_err(|err| {
                 eprintln!("guesthouse-vmm: a SIGTERM will end the VM without its last saves: {err}");
             })
@@ -881,8 +880,6 @@ impl Machine {
         drop(ramfb_publisher);
         drop(serial_sock_guard);
         last_saves.wait();
-        // Not before, as a second SIGTERM would end the process with a flush under way.
-        drop(sig_guard);
 
         platform.pci_bus.reset_all();
         platform.shutdown_gpu_devices();
@@ -901,13 +898,6 @@ impl Machine {
         }
         if let Err(err) = stage2.unmap_guest_memory(&mem) {
             eprintln!("guesthouse-vmm: unmap guest memory: {err}");
-        }
-
-        if let Some(ref pf) = pid_file {
-            let _ = fs::remove_file(pf);
-        }
-        if let Some(ref fsock) = cfg.frame_sock {
-            let _ = fs::remove_file(fsock);
         }
 
         Ok(exit_reason)

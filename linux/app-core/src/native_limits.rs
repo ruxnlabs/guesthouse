@@ -14,13 +14,17 @@ use crate::vmm_backend::{
 };
 use std::path::Path;
 
+/// The native VMM's per-machine vCPU limit (`shared/vmm/src/machine/validate.rs`).
+pub const MAX_VCPUS: u32 = 64;
+
 pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a file.";
 pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not a file.";
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
 pub(crate) const NO_UBUNTU: &str = "The native backend doesn't run Ubuntu machines yet.";
-const NO_NEW_WINDOWS: &str = "Windows can't be installed on the native backend, as its setup has no driver \
-    for a network card there, and GUESTHOUSE_VMM_BACKEND keeps the install from running on QEMU. Make and \
-    install it without that, with --backend native.";
+const NO_NEW_WINDOWS: &str = "GUESTHOUSE_VMM_BACKEND keeps Windows Setup from running on QEMU. Make and \
+    install the machine without that variable, with --backend native.";
+pub(crate) const QEMU_SETUP: &str = "To make it on QEMU instead, unset GUESTHOUSE_VMM_WINDOWS_INSTALL and \
+    GUESTHOUSE_VMM_BACKEND, and use --backend qemu.";
 const NO_NVIDIA_LINUX: &str = "The native backend can't give a Linux machine an NVIDIA card yet.";
 const NO_AMD_LINUX: &str = "The native backend can't give a Linux machine its GPU in this build of Guesthouse: \
     guesthouse-virgl-worker was not found.";
@@ -28,6 +32,7 @@ const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk 
     drive of this PC. guesthouse-vm set NAME system-drive none has it start from its image.";
 const NO_PROGRAM: &str =
     "The native backend is not in this build of Guesthouse: guesthouse-vmm was not found.";
+pub(crate) const NO_NETVSP_HELPER: &str = "The Hyper-V network card needs guesthouse-bus-helper.";
 
 /// Whether `disk`, one of the machine's, is raw and something else than a file, such as a drive of this
 /// PC's somebody wrote into the settings. One that is missing is somebody else's to say.
@@ -45,12 +50,24 @@ pub fn check_growing(machine: &Machine, disk: &str) -> Result<()> {
     if is_no_file(machine, disk) { Err(Failure::new(NO_GROWING)) } else { Ok(()) }
 }
 
-/// Whether a new machine of this kind can be made for the native backend. Windows' setup brings a driver for
-/// none of the backend's network cards, and a machine without its network never finishes one. So its install
-/// runs on QEMU, which it can't where the environment sends every start to the native backend.
+/// Only consulted when making a machine. The install task and later starts use the saved adapter,
+/// even if they were launched from a different environment.
+pub fn direct_windows_install() -> bool {
+    cfg!(target_arch = "x86_64") && std::env::var("GUESTHOUSE_VMM_WINDOWS_INSTALL").as_deref() == Ok("direct")
+}
+
+/// Don't save a choice the current environment would immediately override at install time.
 pub(crate) fn check_new(kind: Kind) -> Result<()> {
-    let only_native = VmmBackend::from_env() == Some(VmmBackend::Native);
-    if kind == Kind::Windows && only_native { Err(Failure::new(NO_NEW_WINDOWS)) } else { Ok(()) }
+    if kind != Kind::Windows {
+        return Ok(());
+    }
+    match (direct_windows_install(), VmmBackend::from_env()) {
+        (false, Some(VmmBackend::Native)) => Err(Failure::new(NO_NEW_WINDOWS)),
+        (true, Some(VmmBackend::Qemu | VmmBackend::Auto)) => Err(Failure::new(
+            "Unset GUESTHOUSE_VMM_BACKEND to install Windows directly on the native backend.",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Why a Linux machine would not start there with the GPU it is to have. Its start fails then, and does not
@@ -83,6 +100,27 @@ pub fn new_ubuntu_problem(context: &Context) -> Option<String> {
     check_native(context, &ubuntu).err().map(|refused| refused.0)
 }
 
+/// Refuses a vCPU count above what the native VMM supports before spawning helpers or the VMM.
+pub(crate) fn check_vcpus(vcpus: u32) -> Result<()> {
+    if vcpus > MAX_VCPUS {
+        Err(Failure(format!(
+            "The native backend runs at most {MAX_VCPUS} vCPUs, and this machine asks for {vcpus}. Lower \
+             its cores to {MAX_VCPUS} or fewer, or use the QEMU backend."
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Why the machine's configured CPU count can't start on the native backend. When `entire_cpu` is on,
+/// [`crate::cpu_placement`] caps the live vCPU count at [`MAX_VCPUS`] automatically.
+pub fn vcpu_problem(machine: &Machine) -> Option<String> {
+    if !runs_native(machine) || machine.entire_cpu() {
+        return None;
+    }
+    check_vcpus(machine.cores).err().map(|refused| refused.0)
+}
+
 /// Refuses a machine set to start from a drive of this PC, whose image must not start in its place.
 pub(crate) fn check_start_disk(machine: &Machine) -> Result<()> {
     if machine.starts_from_drive() { Err(Failure::new(NOT_FROM_DRIVE)) } else { Ok(()) }
@@ -97,7 +135,13 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         return Err(Failure::new(NO_UBUNTU));
     }
     check_start_disk(machine)?;
+    if !machine.entire_cpu() {
+        check_vcpus(machine.cores)?;
+    }
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
+    if machine.netvsp && !machine.virtio_net && native.bus_helper.is_none() {
+        return Err(Failure::new(NO_NETVSP_HELPER));
+    }
     if let Some(problem) = linux_gpu_problem(context, machine, &native) {
         return Err(Failure::new(problem));
     }
@@ -114,32 +158,49 @@ pub fn check_install(context: &Context, machine: &Machine) -> Result<()> {
     if runs_native(machine) { check_native(context, machine) } else { Ok(()) }
 }
 
-/// Why the machine can't start from its disks on the backend a start uses now. Its settings go with its
-/// disks, and `GUESTHOUSE_VMM_BACKEND` can say something else. QEMU would take a raw disk for a qcow2, by
-/// a header its guest can have written.
+/// An override must not move Windows onto the other backend's virtio device, even during
+/// a start that begins on NVMe.
 pub fn disk_problem(machine: &Machine) -> Option<String> {
+    disk_problem_on(machine, runs_native(machine))
+}
+
+pub(crate) fn disk_problem_on(machine: &Machine, native: bool) -> Option<String> {
+    if native != (machine.vmm_backend == VmmBackend::Native) {
+        return Some(format!(
+            "{VMM_BACKEND_ENV} selects a different backend from the machine's settings. Unset it and \
+             switch the machine while it is shut down."
+        ));
+    }
     let extra = machine.extra_disks.iter().map(|disk| disk.path.as_str());
-    let disks = || std::iter::once(machine.disk.as_str()).chain(extra).filter(|disk| !disk.is_empty());
-    let native = runs_native(machine);
-    let other = if native { DiskFormat::Qcow2 } else { DiskFormat::Raw };
-    let wrong = disks().find(|disk| DiskFormat::of(machine, disk) == other)?;
-    Some(if native {
-        format!(
-            "{wrong} is a qcow2 disk, and the native backend takes raw ones. guesthouse-vm set {} backend \
-             native writes it again as one, and keeps this one.",
-            machine.id
-        )
-    } else {
-        format!(
-            "{wrong} is a raw disk, and {VMM_BACKEND_ENV} sends this start to QEMU, which takes qcow2 ones. \
-             Start it without that."
-        )
-    })
+    let main = (!machine.starts_from_drive()).then_some(machine.disk.as_str());
+    for disk in main.into_iter().chain(extra).filter(|disk| !disk.is_empty()) {
+        if native && DiskFormat::of(machine, disk) == DiskFormat::Qcow2 {
+            return Some(format!(
+                "{disk} is a qcow2 disk, and the native backend takes raw ones. To keep this disk and \
+                 write a raw copy, run guesthouse-vm set {} backend native --keep-old.",
+                machine.id
+            ));
+        }
+    }
+    None
 }
 
 /// What the file of a disk made for this machine is called, after `disk` or `disk-2`.
 pub(crate) fn disk_ending(machine: &Machine) -> &'static str {
-    if DiskFormat::of(machine, "") == DiskFormat::Raw { ".raw" } else { ".qcow2" }
+    if DiskFormat::for_new(machine) == DiskFormat::Raw { ".raw" } else { ".qcow2" }
+}
+
+/// QEMU sees a raw disk as data, including its first sector. Never parse that sector for a
+/// backing name, even in a throwaway run or when checking what the jail may grant.
+pub(crate) fn check_raw(path: &Path, backing: &[crate::disk_image::backing::BackingFile]) -> Result<()> {
+    if !backing.is_empty() {
+        return Err(Failure(format!("A raw disk cannot have backing files: {}.", path.display())));
+    }
+    let found = std::fs::metadata(path).map_err(|why| Failure(format!("{}: {why}", path.display())))?;
+    if !found.is_file() || found.len() == 0 || !found.len().is_multiple_of(512) {
+        return Err(Failure(format!("{} is not a regular file of whole sectors.", path.display())));
+    }
+    Ok(())
 }
 
 /// Whether the file is one a raw disk can be: whole sectors, and not a qcow2 by its name or its start.
@@ -147,10 +208,7 @@ pub(crate) fn raw_problem(path: &Path) -> Option<String> {
     const SECTOR_BYTES: u64 = 512;
     let named_qcow2 = path.extension().is_some_and(|name| name.eq_ignore_ascii_case("qcow2"));
     if named_qcow2 || crate::disk_image::header::looks_like_qcow2(path) {
-        return Some(format!(
-            "{} is a qcow2 disk, and this machine's disks are raw, as it runs on the native backend.",
-            path.display()
-        ));
+        return Some(format!("{} is a qcow2 disk, and this machine's disks are raw.", path.display()));
     }
     let length = std::fs::metadata(path).map_or(0, |found| found.len());
     (length == 0 || !length.is_multiple_of(SECTOR_BYTES))
@@ -165,6 +223,17 @@ mod tests {
 
     fn native(disk: &str) -> Machine {
         Machine { vmm_backend: VmmBackend::Native, ..Machine::new("vm", "VM", disk, "/v") }
+    }
+
+    #[test]
+    fn an_override_cannot_move_a_machine_even_with_a_shared_disk_format() {
+        for virtio_disk in [true, false] {
+            let vm = Machine { disk_format: Some(DiskFormat::Raw), virtio_disk, ..native("/m/disk.raw") };
+            assert!(disk_problem_on(&vm, false).unwrap().contains(VMM_BACKEND_ENV));
+            let qemu = Machine { vmm_backend: VmmBackend::Qemu, ..vm };
+            assert!(disk_problem_on(&qemu, true).unwrap().contains(VMM_BACKEND_ENV));
+            assert_eq!(disk_problem_on(&qemu, false), None);
+        }
     }
 
     #[test]
@@ -198,6 +267,13 @@ mod tests {
         assert_eq!(check_native(&context, &mac).unwrap_err().0, NOT_THIS_KIND);
         let ubuntu = Machine { kind: Kind::Linux, ..machine.clone() };
         assert_eq!(check_native(&context, &ubuntu).unwrap_err().0, NO_UBUNTU);
+        let too_many = Machine { cores: MAX_VCPUS + 1, ..machine.clone() };
+        assert!(check_native(&context, &too_many).unwrap_err().0.contains("at most 64 vCPUs"));
+        assert!(vcpu_problem(&too_many).is_some());
+        let mut full_cpu = too_many.clone();
+        full_cpu.cpu_placement.entire_cpu = true;
+        check_native(&context, &full_cpu).unwrap();
+        assert_eq!(vcpu_problem(&full_cpu), None);
         let mut fedora = context.clone();
         fedora.paths.firmware.code = scratch.write("firmware/CODE.qcow2", b"QFI\xfb");
         assert!(check_native(&fedora, &machine).unwrap_err().0.contains("raw .fd"));

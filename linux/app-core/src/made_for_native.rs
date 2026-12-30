@@ -1,4 +1,4 @@
-//! A Windows machine made for the native backend. Its install runs on QEMU, so until it is over, a file in
+//! A Windows machine that will move from QEMU to the native backend. Until its install is over, a file in
 //! the machine's folder keeps the choice, as one does for lean Windows. It is no setting: a Guesthouse
 //! from before it could not open the machine then.
 

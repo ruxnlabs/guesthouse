@@ -169,6 +169,10 @@ impl BootOrder {
 pub enum SmmMode {
     /// Automatically enable SMM for OVMF Windows 11 x64 or persistent `--vars` boots when host
     /// KVM supports `KVM_CAP_X86_SMM` and `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`.
+    ///
+    /// It doesn't know the firmware. One built without SMM needs [`Self::Off`] to keep its variables, and the VMM
+    /// says so at the latest when it ends. It never opens the flash by itself: nothing a guest does may switch off
+    /// what keeps its Secure Boot.
     #[default]
     Auto,
     /// Require full x86_64 SMM support (fail if direct `--kernel` boot or host lacks SMM).
@@ -383,6 +387,8 @@ pub struct MachineConfig {
     pub disk_queues: u16,
     pub disk_flush: BlockFlushMode,
     pub disk_nocache: bool,
+    #[cfg(target_os = "linux")]
+    pub pause_on_disk_full: bool,
     pub ram_swap_mb: u64,
     pub no_net: bool,
     /// Bind the private Hyper-V service sockets for this Windows guest.
@@ -576,6 +582,8 @@ impl Default for MachineConfig {
             disk_queues: 4,
             disk_flush: BlockFlushMode::Barrier,
             disk_nocache: false,
+            #[cfg(target_os = "linux")]
+            pause_on_disk_full: false,
             ram_swap_mb: 0,
             no_net: false,
             hvsock: false,

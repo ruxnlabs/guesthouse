@@ -25,9 +25,9 @@ impl Machine {
         self.has_gpu()
     }
 
-    /// Only a preview task can change a Windows guest's memory while it runs.
+    /// Only a preview task on QEMU can change a Windows guest's memory while it runs.
     pub fn offers_live_ram(&self) -> bool {
-        cfg!(feature = "live-ram-preview") && self.has_gpu()
+        cfg!(feature = "live-ram-preview") && self.has_gpu() && !crate::vmm_backend::runs_native(self)
     }
 
     pub fn uses_startup_ram(&self) -> bool {
@@ -527,5 +527,18 @@ mod tests {
             });
             assert!(check_launch(&context, &vm).unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn native_windows_does_not_offer_live_ram_or_reserve_a_balloon_ceiling() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        pc(&context, 64, 60);
+        let qemu_vm = windows();
+        let native_vm = Machine { vmm_backend: crate::vmm_backend::VmmBackend::Native, ..windows() };
+        assert_eq!(qemu_vm.offers_live_ram(), cfg!(feature = "live-ram-preview"));
+        assert!(!native_vm.offers_live_ram());
+        let native_budget = budget(&context, &native_vm).unwrap();
+        assert_eq!(native_budget.ceiling_gib, native_budget.capacity_gib);
     }
 }

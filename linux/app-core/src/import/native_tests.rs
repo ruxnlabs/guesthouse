@@ -58,6 +58,7 @@ fn a_native_machine_is_whole_on_another_pc_with_its_snapshots_and_says_what_runs
     let said = &made.notes[0];
     assert!(said.contains("can't start on it here") && said.contains("set raw backend qemu"), "{said}");
     with_native_backend(&there, &to);
+    there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let again = import(&to, &file, Some("Second"), &mut |_| {}).unwrap();
     assert_eq!(again.notes, ["It runs on the native backend, as it did there."]);
     assert!(copy.disk.ends_with("/raw/disk.raw") && copy.owns_files(&to));
@@ -96,7 +97,35 @@ fn a_raw_disk_that_begins_as_a_qcow2_stays_a_raw_one() {
 }
 
 #[test]
-fn a_raw_disk_is_only_taken_packed_whole_and_for_a_native_machine() {
+fn a_packed_raw_disk_and_its_snapshots_round_trip_on_qemu() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+    let machine = Machine {
+        vmm_backend: VmmBackend::Qemu,
+        disk_format: Some(DiskFormat::Raw),
+        netvsp: true,
+        ..native(&from)
+    };
+    machine.save(&from).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&from, &host, "take_snapshot", machine.clone());
+    take_snapshot(&mut task, "Before").unwrap();
+    let file = here.path("raw.guesthouse");
+    exported(&from, &machine, &file).unwrap();
+    let copy = import(&to, &file, None, &mut |_| {}).unwrap().machine;
+    assert_eq!(copy.vmm_backend, VmmBackend::Qemu);
+    assert_eq!(copy.disk_format, Some(DiskFormat::Raw));
+    assert!(copy.netvsp, "a switch to the native backend needs it");
+    assert_eq!(fs::read(&copy.disk).unwrap(), fs::read(&machine.disk).unwrap());
+    let snapshot = &list_snapshots(&to, &copy)[0];
+    assert_eq!(snapshot.name, "Before");
+    let file = crate::snapshots::snapshot_file(&to, &copy, &snapshot.tag, ".json");
+    let note: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(note["backend"], "qemu");
+}
+
+#[test]
+fn a_raw_disk_is_only_taken_packed_whole_and_with_raw_settings() {
     let scratch = Scratch::new();
     let context = roomy_pc(&scratch);
     let good = packed(&scratch, 7);
@@ -186,4 +215,48 @@ fn a_file_of_an_impossible_size_is_refused_and_leaves_nothing() {
     let refused = import(&context, &file, None, &mut |_| {}).unwrap_err().0;
     assert!(refused.contains("more room than there is"), "{refused}");
     nothing_left(&context);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn imported_native_windows_can_boot_and_switch_back_even_from_before_the_hyper_v_setting() {
+    use crate::backend_switch::{check_to_native, switch};
+    use crate::network_settings::network_start_problems;
+
+    for netvsp in [true, false] {
+        let (here, there) = (Scratch::new(), Scratch::new());
+        let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+        let machine = Machine { nvme: true, virtio_disk: true, netvsp, ..native(&from) };
+        machine.save(&from).unwrap();
+        let file = here.path("win.guesthouse");
+        exported(&from, &machine, &file).unwrap();
+        let mut reader = Reader::new(BufReader::new(File::open(&file).unwrap())).unwrap();
+        assert_eq!(read_settings(&mut reader).unwrap().netvsp, netvsp);
+        with_native_backend(&there, &to);
+        let made = import(&to, &file, None, &mut |_| {}).unwrap();
+        let copy = load(&to, &made.machine.id).unwrap();
+        assert_eq!(network_start_problems(&to, &copy, &[]), Vec::<String>::new());
+        assert!(copy.netvsp && !copy.virtio_net && copy.virtio_disk);
+        assert!(made.notes.iter().any(|note| note.contains("guesthouse-bus-helper")));
+        there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        check_to_native(&to, &copy).unwrap();
+
+        // The native start can now move the boot disk to NVMe before switching, as instructed.
+        let host = RecordingHost::default();
+        let mut task = Task::new(&to, &host, "switch", copy);
+        assert!(switch(&mut task, VmmBackend::Qemu).unwrap_err().0.contains("virtio-disk off"));
+        crate::actions::leave_virtio(&to, &task.machine).unwrap();
+        task.machine.virtio_disk = false;
+        task.machine.save_disk_place(&to).unwrap();
+        crate::actions::leave_virtio(&to, &task.machine).unwrap();
+        switch(&mut task, VmmBackend::Qemu).unwrap();
+        assert_eq!(task.machine.vmm_backend, VmmBackend::Qemu);
+        assert!(network_start_problems(&to, &task.machine, &[]).is_empty());
+        assert!(crate::old_disk::old_disk(&to, &task.machine).is_none());
+        assert_eq!(task.machine.disk_format, Some(DiskFormat::Raw));
+        switch(&mut task, VmmBackend::Native).unwrap();
+        let back = load(&to, &task.machine.id).unwrap();
+        assert!(back.netvsp && !back.virtio_net && back.vmm_backend == VmmBackend::Native);
+        assert!(network_start_problems(&to, &back, &[]).is_empty());
+    }
 }

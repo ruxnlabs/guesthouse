@@ -116,7 +116,7 @@ pub fn share_address(key: &str) -> String {
 }
 
 /// A file only this user can read, with a random value that stays.
-fn make_secret(path: &Path) -> Result<String> {
+pub(crate) fn make_secret(path: &Path) -> Result<String> {
     if !path.exists() {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
         writeln!(file, "{}", random_hex::<TOKEN_BYTES>())?;

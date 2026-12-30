@@ -51,6 +51,8 @@ pub(crate) const NONE_KEPT: &str = "This machine has no disk from before a switc
 pub struct Setup {
     pub backend: VmmBackend,
     pub disk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_format: Option<DiskFormat>,
     #[serde(default)]
     pub extra_disks: Vec<ExtraDisk>,
     #[serde(default)]
@@ -62,6 +64,7 @@ impl Setup {
         Self {
             backend: machine.vmm_backend,
             disk: machine.disk.clone(),
+            disk_format: machine.disk_format,
             extra_disks: machine.extra_disks.clone(),
             backing_files: machine.backing_files.clone(),
         }
@@ -70,6 +73,7 @@ impl Setup {
     pub(crate) fn give_to(&self, machine: &mut Machine) {
         machine.vmm_backend = self.backend;
         machine.disk.clone_from(&self.disk);
+        machine.disk_format = self.disk_format;
         machine.extra_disks.clone_from(&self.extra_disks);
         machine.backing_files.clone_from(&self.backing_files);
     }
@@ -87,7 +91,9 @@ impl Setup {
 
     /// Whether the machine is on it. An extra disk added or taken off since changes nothing about that.
     fn is_of(&self, machine: &Machine) -> bool {
-        self.backend == machine.vmm_backend && self.disk == machine.disk
+        self.backend == machine.vmm_backend
+            && self.disk == machine.disk
+            && self.disk_format == machine.disk_format
     }
 }
 
@@ -110,7 +116,13 @@ impl OldDisk {
 
     /// Every file of a disk that is kept, the snapshots of a raw one too, with what it takes in GiB.
     pub fn files(&self, context: &Context, machine: &Machine) -> Vec<(String, f64)> {
-        let snapshots = snapshot_disks(context, &self.kept.on(machine));
+        // A switch never copies existing raw snapshots. If both sets are raw, any
+        // snapshots in this folder therefore belong to the currently active disk.
+        let snapshots = if DiskFormat::of_main(machine) == DiskFormat::Raw {
+            Vec::new()
+        } else {
+            snapshot_disks(context, &self.kept.on(machine))
+        };
         let all = self.kept.disks().map(str::to_owned).chain(snapshots);
         let there = all.filter(|disk| Path::new(disk).exists());
         there.map(|disk| (disk.clone(), taken_gib(&disk))).collect()
@@ -283,7 +295,17 @@ pub(crate) fn put_back(context: &Context, machine: &mut Machine) -> Result<Optio
         return Err(Failure(format!("Its disk from before, {missing}, is missing.")));
     }
     let _held = (hold_all(&old.kept, machine)?, hold_all(&Setup::of(machine), machine)?);
-    if DiskFormat::of_main(&old.kept.on(machine)) == DiskFormat::Qcow2 {
+    let kept_format = DiskFormat::of_main(&old.kept.on(machine));
+    if kept_format == DiskFormat::Raw
+        && DiskFormat::of_main(machine) == DiskFormat::Raw
+        && !snapshot_disks(context, machine).is_empty()
+    {
+        return Err(Failure::new(
+            "These snapshots belong to the current raw disk. Export the machine if you need them, \
+             then delete the snapshots before going back to the other raw disk.",
+        ));
+    }
+    if kept_format == DiskFormat::Qcow2 {
         check_before_use(&old.kept.disk, &old.kept.backing_files, "The machine did not go back")?;
     }
     keep(context, machine, old.kept.clone())?;

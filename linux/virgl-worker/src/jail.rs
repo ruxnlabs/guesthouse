@@ -148,6 +148,10 @@ fn gpu_plan(cfg: &Config, node: &Path) -> io::Result<Plan> {
         plan.grant(Grant::Read, dir);
     }
     plan.grant(Grant::Read, pci).grant(Grant::List, "/dev/dri").grant(Grant::Device, node);
+    if cfg.stats_sock.is_some() {
+        // Non-dumpable workers cannot have `/proc/<pid>/fdinfo` read by the app; allow only self.
+        plan.grant(Grant::Read, format!("/proc/{}/fdinfo", std::process::id()));
+    }
 
     // Keep driver discovery consistent with app-core's amd.rs even when run directly.
     let vk = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/run/opengl-driver/share/vulkan/icd.d"]

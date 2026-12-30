@@ -211,3 +211,27 @@ fn an_unsure_trial_that_fails_goes_back_to_nvme_and_moves_again() {
     assert!(!saved.virtio_disk && !on_trial(&rig.context, &saved));
     assert!(!refused_file(&rig.context, &saved).exists(), "the next start moves it again");
 }
+
+#[test]
+fn switching_repeatedly_before_a_start_keeps_the_virtio_device_windows_knows() {
+    let rig = rig(READY_NOW, STAGED_NOW, READY_NOW);
+    let mut task = rig.task();
+    let context = &rig.context;
+    task.machine.vmm_backend = VmmBackend::Qemu;
+    leave_virtio(context, &task.machine).unwrap();
+    let note = refused_file(context, &task.machine);
+    assert!(!due(context, &task.machine));
+    for backend in [VmmBackend::Native, VmmBackend::Qemu, VmmBackend::Native, VmmBackend::Qemu] {
+        task.machine.vmm_backend = backend;
+        backend_changes(context, &task.machine, backend).unwrap();
+        assert_eq!(due(context, &task.machine), backend == VmmBackend::Qemu);
+        assert!(note.exists());
+    }
+    leave_virtio(context, &task.machine).unwrap();
+    assert!(!due(context, &task.machine), "the user can still keep it on NVMe");
+    backend_changes(context, &task.machine, VmmBackend::Qemu).unwrap();
+    task.machine.save(context).unwrap();
+    boot(&mut task).unwrap();
+    assert_eq!(rig.disks_started(), [(false, false), (true, false)]);
+    assert!(!note.exists(), "Windows started from its known virtio device");
+}

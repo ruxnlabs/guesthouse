@@ -36,13 +36,19 @@ struct Host {
     inner: RecordingHost,
     context: Context,
     native_fails: bool,
+    block_return: bool,
 }
 
 impl VmHost for Host {
     fn start(&self, plan: &VmPlan, machine: &Machine) -> Result<()> {
+        assert!(kept_off_virtio(&self.context, machine), "first boot and fallback stay on NVMe");
         self.inner.start(plan, machine)?;
         self.inner.calls.lock().unwrap().push(machine.vmm_backend.as_str().to_owned());
         if self.native_fails && machine.vmm_backend == VmmBackend::Native {
+            if self.block_return {
+                // The drive went away before the return to QEMU.
+                fs::rename(&machine.disk, format!("{}.away", machine.disk)).unwrap();
+            }
             return Err(Failure::new(NO_ANSWER));
         }
         with_vm_running(&self.context);
@@ -87,7 +93,11 @@ fn rig(native_fails: bool, change: impl Fn(&mut Machine)) -> Rig {
     };
     machine.use_windows_card(GpuMaker::Intel, CARD);
     change(&mut machine);
-    qemu_img(&["create", "-q", "-f", "qcow2"], &[machine.disk.as_ref(), "64M".as_ref()]).unwrap();
+    qemu_img(
+        &["create", "-q", "-f", DiskFormat::of_main(&machine).word()],
+        &[machine.disk.as_ref(), "64M".as_ref()],
+    )
+    .unwrap();
     let mut settings = vec![9; 1 << 16];
     settings[40..44].copy_from_slice(b"_FVH");
     fs::write(&machine.vars, settings).unwrap();
@@ -96,7 +106,8 @@ fn rig(native_fails: bool, change: impl Fn(&mut Machine)) -> Rig {
     crate::agent::make_token(&context, &machine).unwrap();
     fs::create_dir_all(context.run_folder(None)).unwrap();
     with_vm_running(&context);
-    let host = Host { inner: RecordingHost::default(), context: context.clone(), native_fails };
+    let host =
+        Host { inner: RecordingHost::default(), context: context.clone(), native_fails, block_return: false };
     Rig { _scratch: scratch, context, host, machine }
 }
 
@@ -176,4 +187,41 @@ fn a_machine_made_for_qemu_is_left_alone() {
     assert_eq!(made_for_native::take(&rig.context, &rig.machine), Ok(true));
     assert_eq!(rig.finish().0, "");
     assert!(rig.host.inner.said().is_empty());
+}
+
+fn install_on_raw(machine: &mut Machine) {
+    machine.disk = machine.disk.replace(".qcow2", ".raw");
+    machine.disk_format = Some(DiskFormat::Raw);
+}
+
+#[test]
+fn the_first_native_start_uses_the_setup_disk_and_only_then_allows_virtio() {
+    for failed in [false, true] {
+        let rig = rig(failed, install_on_raw);
+        let (said, machine) = rig.finish();
+        assert_eq!(machine.disk, rig.machine.disk);
+        assert!(old_disk(&rig.context, &machine).is_none());
+        assert_eq!(kept_off_virtio(&rig.context, &machine), failed);
+        let calls = rig.host.inner.said();
+        if failed {
+            assert_eq!(machine.vmm_backend, VmmBackend::Qemu);
+            assert!(said.starts_with(ON_QEMU) && said.contains(NO_ANSWER), "{said}");
+            assert_eq!(calls, ["stop 100", "start gpu", "native", "release", "start gpu", "qemu"]);
+        } else {
+            assert_eq!(machine.vmm_backend, VmmBackend::Native);
+            assert_eq!(said, "");
+            assert_eq!(calls, ["stop 100", "start gpu", "native"]);
+        }
+    }
+}
+
+#[test]
+fn a_refused_return_never_restarts_the_native_backend_as_if_it_were_qemu() {
+    let mut rig = rig(true, install_on_raw);
+    rig.host.block_return = true;
+    let (said, saved) = rig.finish();
+    assert_eq!(saved.vmm_backend, VmmBackend::Native);
+    assert!(!said.starts_with(ON_QEMU) && said.contains(NO_ANSWER), "{said}");
+    assert!(kept_off_virtio(&rig.context, &saved));
+    assert_eq!(rig.host.inner.said(), ["stop 100", "start gpu", "native", "release"]);
 }

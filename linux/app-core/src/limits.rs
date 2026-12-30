@@ -9,7 +9,13 @@ use crate::tasks::slot_of;
 /// isn't refused behind the user's back.
 pub fn cores_range(context: &Context, machine: &Machine) -> (u32, u32) {
     let least = if machine.kind == Kind::Plain { 1 } else { MIN_CORES };
-    (least, physical_cores(&context.cpus).max(machine.cores))
+    let host_most = physical_cores(&context.cpus);
+    let most = if crate::vmm_backend::runs_native(machine) {
+        host_most.min(crate::native_limits::MAX_VCPUS)
+    } else {
+        host_most
+    };
+    (least, most.max(machine.cores))
 }
 
 /// How its RAM is offered, with what it has as the wish.

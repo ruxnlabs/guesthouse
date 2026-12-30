@@ -155,6 +155,7 @@ pub(crate) fn is_plain_file(path: &Path) -> bool {
 /// Gives a finished file its name in one step, in place of any file that has it.
 pub(crate) fn put_in_place(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)?;
+    cut::io()?;
     sync_folder(folder_of(to))
 }
 
@@ -171,7 +172,6 @@ pub(crate) fn put_in_new_place(from: &Path, to: &Path) -> io::Result<()> {
     sync_folder(folder_of(to))
 }
 
-#[cfg(test)]
 /// What a file takes on its drive, which for a raw disk is far less than its length.
 pub(crate) fn taken_bytes(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.blocks() * BLOCK_BYTES)

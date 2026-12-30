@@ -52,6 +52,7 @@ fn asked(state: &str, mac: bool, folder: &str, extra: &str) -> Option<StorageAsk
         },
         "switch-backend" if !mac => StorageAsk::SwitchBackend {
             native: true,
+            keep_old: true,
             cost: Some(
                 "Its disk is written again for the other backend, which takes up to 41.3 GiB and can take some \
                  minutes. The one it has now stays, and the machine can go back to it."

@@ -367,9 +367,11 @@ impl ThrowawayRun {
     /// Everything a run starts from, made fresh.
     pub fn prepare(context: &Context, machine: &Machine, backend: VmmBackend) -> Result<Self> {
         // qemu-img opens what the overlays made below are built on, before the start looks at any disk.
-        // All of a raw one is the guest's, so what it begins with says nothing.
+        // A raw one can never supply a backing name.
         if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
             checked_chain(Path::new(&machine.disk), &machine.backing_files)?;
+        } else if backend != VmmBackend::Native {
+            crate::native_limits::check_raw(Path::new(&machine.disk), &machine.backing_files)?;
         }
         checked_chain(Path::new(&machine.android_data), &[])?;
         let lock = wait_for_run_lock(context, machine)?;
@@ -420,7 +422,9 @@ impl ThrowawayRun {
         let disk = Path::new(&machine.disk);
         let writes = match backend {
             VmmBackend::Native => Writes::Native(open_scratch(&machine.id, disk)?),
-            VmmBackend::Qemu | VmmBackend::Auto => Writes::Overlay(open_overlay(&machine.id, disk)?),
+            VmmBackend::Qemu | VmmBackend::Auto => {
+                Writes::Overlay(open_overlay(&machine.id, disk, DiskFormat::of_main(machine))?)
+            }
         };
         Ok(Self { machine: machine.id.clone(), writes, vars, tpm, macos, android_data, _lock: lock })
     }
@@ -495,14 +499,14 @@ fn name_beside(
 }
 
 /// Makes the overlay beside the disk, opens it twice, and deletes it.
-fn open_overlay(id: &str, disk: &Path) -> Result<[OwnedFd; 2]> {
+fn open_overlay(id: &str, disk: &Path, format: DiskFormat) -> Result<[OwnedFd; 2]> {
     let disk = std::path::absolute(disk)?;
     let folder = disk.parent().ok_or_else(|| Failure::new("The disk has no folder."))?;
     let overlay = name_beside(folder, id, OVERLAY_SUFFIX, |_| true)?;
     // Made first for this user alone, so it never has a name anyone else can open.
     OpenOptions::new().write(true).create_new(true).mode(PRIVATE).open(&overlay)?;
     let made = Command::new("qemu-img")
-        .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .args(["create", "-q", "-f", "qcow2", "-F", format.word(), "-b"])
         .arg(&disk)
         .arg(&overlay)
         .output()?;

@@ -10,9 +10,8 @@
 //! folder keep this if the app stops halfway: one while the trial is due, and one that says why a
 //! machine stays on the e1000e.
 //!
-//! The move is QEMU's alone. `guesthouse-vmm` has the virtio card and no e1000e: it starts no Windows that
-//! hasn't moved (see [`card_problem`](crate::native_vmm::card_problem)), and has no card a machine could go
-//! back to. So a start there moves no machine, and a trial that is due waits for the next start on QEMU.
+//! The move is QEMU's alone. A native install keeps its Hyper-V card, which Windows already drives.
+//! A trial that is due waits for the next start on QEMU, where it can go back to the e1000e.
 
 use super::Task;
 use super::virtio_disk::DRIVER_LICENCE;

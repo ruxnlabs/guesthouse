@@ -54,7 +54,7 @@ use crate::network::{self, InUse};
 use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
-use crate::tasks::{State, Status, launch_if, status, still_working};
+use crate::tasks::{State, Status, launch_if, status, status_after, still_working};
 use args::{Command, Parsed, parse};
 use json_out::{Output, non_empty};
 use pick::find;
@@ -172,8 +172,11 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              --windows-server-index opts into experimental GPU-PV for a specific
                              x64 Windows Server 2025 Desktop Experience image (Standard or Datacenter).
                              Use media that installs without a product key. GPU support is unverified.
-                             --backend native has guesthouse-vmm run it, with a raw disk, and not QEMU.
-                             It is experimental. Windows installs on QEMU and moves by itself at the end.
+                             --backend native creates a raw disk for guesthouse-vmm.
+                             Windows normally installs on QEMU and switches without copying the disk.
+                             On x86-64 set GUESTHOUSE_VMM_WINDOWS_INSTALL=direct for an experimental
+                             native install with the Hyper-V network card. Older Guesthouse versions
+                             can't read this machine's settings, even after a switch to QEMU.
                              It runs no Ubuntu machines yet
   new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
@@ -226,16 +229,18 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              by its name in /dev/disk/by-id or a path to it, or none for its image
                              virtio-disk off has a Windows machine's next start move its disk from
                              virtio to NVMe, which a change of its backend needs
-                             backend is native or qemu: the machine's disks are written again in the
-                             format that one takes, and the ones there are stay
+                             set MACHINE backend native|qemu also accepts --keep-old
+  backend MACHINE [native|qemu [--keep-old]]
+                             show the backend and disk format, or switch a stopped machine.
+                             Raw disks stay in place with all changes. Use --keep-old to keep
+                             independent disks from before the switch. Required for qcow2 to native.
   old-disk MACHINE [go-back|forget] [--yes]
                              what a machine keeps from before its last change of backend: say it, go
                              back to it, or forget it. Its disks stay, for you to delete
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]
-                             extra virtual disks of a machine that is off, qcow2 ones on QEMU and
-                             raw ones on the native backend
+                             extra virtual disks of a machine that is off, in its main disk's format
   pci list [MACHINE]|add MACHINE BDF|remove MACHINE BDF|setup BDF
                              inspect host PCI devices, attach or detach VFIO passthrough devices on
                              a QEMU machine that is off, or print the host sudo setup commands
@@ -429,7 +434,7 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::ScanAll { name, wait } => recipes::scan_all(context, &find(context, name)?, wait, out)?,
         Command::Stop(name) => stop(context, &find(context, name)?, "stop", out)?,
         Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
-        Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
+        Command::Continue(name) => pause::go_on(context, &find(context, name)?, out, false)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
         Command::Off { name, lease: None } => stop(context, &find(context, name)?, "force", out)?,
         Command::Off { name, lease: Some(lease) } => copies::off(context, name, lease, out)?,
@@ -468,6 +473,13 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         }
         Command::DeleteSnapshot { name, snapshot, yes } => {
             snapshots::delete(context, &find(context, name)?, snapshot, yes, out)?
+        }
+        Command::Backend { name, to, keep_old } => {
+            let machine = find(context, name)?;
+            match to {
+                Some(to) => backend::set(context, &machine, to, keep_old, out)?,
+                None => backend::show(context, &machine, out)?,
+            }
         }
         Command::OldDisk { name, change, yes } => {
             backend::old(context, &find(context, name)?, change, yes, out)?
@@ -625,7 +637,7 @@ fn show_status(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Re
     if let Some(point) = &found.restore_point {
         writeln!(plain, "{}", snapshots::offer(&machine.id, point))?;
     }
-    if in_use == Some(InUse::Cut) {
+    if in_use.is_some() {
         writeln!(plain, "{}", network::in_use_text(in_use))?;
     }
     Ok(())
@@ -635,18 +647,17 @@ fn show_status(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Re
 /// between two looks is in the log, so it is said all the same.
 fn follow(
     context: &Context,
-    machine: &Machine,
     steps: &mut Steps,
     out: &mut dyn Write,
     mut ended: impl FnMut() -> bool,
-) -> Result<Status> {
+) -> Result<()> {
     loop {
         let done = ended();
         for step in steps.new_steps() {
             writeln!(out, "{step}")?;
         }
         if done {
-            return Ok(status(context, machine));
+            return Ok(());
         }
         context.clock.sleep(POLL);
     }
@@ -686,7 +697,7 @@ fn run_task_if(
     still: impl Fn() -> bool,
 ) -> Result<Option<Status>> {
     let mut steps = Steps::from_end(context, action);
-    let mut task = launch_if(context, action, machine, arguments, None, still)?;
+    let (slot, mut task) = launch_if(context, action, machine, arguments, None, still)?;
     if !wait {
         return Ok(None);
     }
@@ -694,7 +705,8 @@ fn run_task_if(
     let pid = task.id();
     let ended = || !matches!(task.try_wait(), Ok(None)) || !still_working(context, pid);
     let mut progress = out.progress();
-    follow(context, machine, &mut steps, &mut progress, ended).map(Some)
+    follow(context, &mut steps, &mut progress, ended)?;
+    Ok(Some(status_after(context, machine, slot)))
 }
 
 /// What a task that ended without a word of its own still owes the person who waited for it.
@@ -797,6 +809,15 @@ fn stop_with(
     let name = &machine.name;
     let forced = action == "force";
     let before = status(context, machine);
+    // What the stop before this one left still holds its slot and the VM's memory.
+    if before.state == State::Off
+        && let Some(slot) = crate::vm_host::slot_of_gpu_daemon(context, machine)
+    {
+        let last = status_after(context, machine, slot);
+        if last.failed {
+            return Err(follow_up(&last, format!("The GPU daemon of {name} has not ended.")));
+        }
+    }
     match (before.state, action) {
         (State::Off, _) => {
             if out.is_json() {
@@ -821,6 +842,9 @@ fn stop_with(
     let found = run_task_if(context, machine, action, arguments, true, out, still)?.unwrap_or_default();
     if found.state != State::Off {
         return Err(follow_up(&found, format!("{name} is still running.")));
+    }
+    if found.failed {
+        return Err(follow_up(&found, format!("{name} is off, but something went wrong. log has more.")));
     }
     if !found.error.is_empty() {
         writeln!(out.progress(), "Note: {}", found.error)?;

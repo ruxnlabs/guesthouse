@@ -11,8 +11,8 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, FileTypeExt};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::nbd::NbdBackend;
 use super::sectors::{
@@ -20,7 +20,7 @@ use super::sectors::{
     write_in_parts, write_zero_sectors,
 };
 use super::uring::positioned_rw_iov;
-use super::{BlockBackend, check_range, checked_len, transfer};
+use super::{BlockBackend, Flushed, check_range, checked_len, transfer};
 use crate::machine::{HandedDrive, HandedDriveKind};
 
 // `linux/fs.h` block device ioctls.
@@ -112,6 +112,7 @@ pub struct HostDriveBackend {
     /// The drive said it has no discard, so it isn't asked again.
     no_discard: AtomicBool,
     locks: SectorLocks,
+    flushed: Mutex<Flushed>,
 }
 
 impl HostDriveBackend {
@@ -138,7 +139,14 @@ impl HostDriveBackend {
     }
 
     fn with_geometry(file: File, geometry: Geometry, serial: String) -> Self {
-        Self { file, geometry, serial, no_discard: AtomicBool::new(false), locks: SectorLocks::default() }
+        Self {
+            file,
+            geometry,
+            serial,
+            no_discard: AtomicBool::new(false),
+            locks: SectorLocks::default(),
+            flushed: Mutex::default(),
+        }
     }
 
     /// Whether the kernel can be expected to take these spans as they are. One it refuses anyway, for a
@@ -300,7 +308,7 @@ impl BlockBackend for HostDriveBackend {
 
     /// Nothing is in the host's cache, so this is for the drive's own.
     fn flush(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.flushed.lock().unwrap().sync(|| self.file.sync_data())
     }
 
     /// The drive's own discard, as QEMU's `discard=unmap` has it. Punching a hole would need no ioctl,
@@ -446,6 +454,16 @@ mod tests {
             drop(drive);
             assert!(open(libc::O_EXCL).is_ok(), "it is let go");
         }
+    }
+
+    #[test]
+    fn a_failed_flush_stays_lost_on_a_host_drive() {
+        let (_folder, mut drive) = stand_in(512);
+        let file = std::mem::replace(&mut drive.file, File::open("/dev/null").unwrap());
+        assert!(drive.flush().is_err());
+        drive.file = file;
+        drive.file.sync_data().unwrap();
+        assert!(drive.flush().is_err());
     }
 
     #[test]

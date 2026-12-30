@@ -10,6 +10,75 @@ use std::path::Path;
 #[cfg(windows)]
 mod windows;
 
+/// A failed start must leave the next machine's files alone. After strict confinement,
+/// only the launcher can clean up, since the VMM can no longer look up or remove any path.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) struct RuntimePath {
+    pub(super) path: std::path::PathBuf,
+    inode: u64,
+    // Keep the lock until after Drop has removed the PID file.
+    _pid: Option<fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+impl RuntimePath {
+    pub(super) fn socket(path: &Path, inode: u64) -> Self {
+        Self { path: path.to_owned(), inode, _pid: None }
+    }
+
+    pub(super) fn write_pid_file(path: &Path) -> Result<Self, String> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("open --pid-file {}: {e}", path.display()))?;
+        let metadata = file.metadata().map_err(|e| format!("stat --pid-file {}: {e}", path.display()))?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(format!("--pid-file {} must be a regular file with one name", path.display()));
+        }
+        // A second VMM must not truncate and reuse the very inode this one will remove.
+        file.try_lock().map_err(|e| format!("lock --pid-file {}: {e}", path.display()))?;
+        let mut guard = Self { path: path.to_owned(), inode: metadata.ino(), _pid: None };
+        file.set_len(0).map_err(|e| format!("truncate --pid-file {}: {e}", path.display()))?;
+        writeln!(file, "{}", std::process::id())
+            .map_err(|e| format!("write --pid-file {}: {e}", path.display()))?;
+        guard._pid = Some(file);
+        Ok(guard)
+    }
+
+    pub(super) fn bind_frames(
+        path: &Path,
+    ) -> io::Result<(crate::devices::ramfb::FrameSocketRamFbSink, Self)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let sink = crate::devices::ramfb::FrameSocketRamFbSink::bind(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::other("the frame socket has been replaced"));
+        }
+        Ok((sink, Self::socket(path, meta.ino())))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RuntimePath {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+
+        if fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.ino() == self.inode) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Validate an existing `run_dir` (refusing symlinks, foreign owners, or group/other access)
 /// or create it with owner-only `0700` permissions.
 #[cfg(unix)]

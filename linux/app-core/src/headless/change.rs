@@ -648,8 +648,7 @@ pub(super) fn set(
             return said(out, &machine, key, value);
         }
         backend::SETTING => {
-            must_be_off(context, &machine)?;
-            return backend::set(context, &machine, value, out);
+            return backend::set(context, &machine, value, false, out);
         }
         "vendor-id" => {
             only_for_windows(&machine, key)?;

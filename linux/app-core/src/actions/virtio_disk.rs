@@ -91,7 +91,14 @@ fn due(context: &Context, machine: &Machine) -> bool {
         && !machine.installing
         && !machine.throwaway
         && !super::nvme_move::on_trial(context, machine)
-        && !refused_file(context, machine).exists()
+        && may_move(context, machine)
+}
+
+fn may_move(context: &Context, machine: &Machine) -> bool {
+    match fs::read_to_string(refused_file(context, machine)) {
+        Ok(why) => why == returning(machine.vmm_backend),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn leaving_file(context: &Context, machine: &Machine) -> PathBuf {
@@ -121,7 +128,7 @@ pub(crate) fn leave_virtio(context: &Context, machine: &Machine) -> Result<()> {
         return Ok(fs::write(leaving_file(context, machine), "")?);
     }
     let refused = refused_file(context, machine);
-    if !refused.exists() {
+    if may_move(context, machine) {
         fs::write(refused, kept_off(machine.vmm_backend))?;
     }
     Ok(())
@@ -147,11 +154,19 @@ pub(super) fn has_left(context: &Context, machine: &Machine) {
     let _ = fs::remove_file(leaving_file(context, machine));
 }
 
-/// The machine goes to `backend`. A Windows kept on NVMe that knows that one's virtio disk can use it there.
+/// Keep the known backend in the same file that snapshots and a switch with a copy preserve.
+/// A second switch before Windows starts must still know which virtio device is safe to try.
+fn returning(backend: VmmBackend) -> String {
+    format!("{}Use it again on that backend.\n", kept_off(backend))
+}
+
+/// The machine can try virtio again when it returns to the backend whose device Windows knows.
 pub(crate) fn backend_changes(context: &Context, machine: &Machine, backend: VmmBackend) -> Result<()> {
     let refused = refused_file(context, machine);
-    if fs::read_to_string(&refused).is_ok_and(|why| why == kept_off(backend)) {
-        fs::remove_file(refused)?;
+    match fs::read_to_string(&refused) {
+        Ok(why) if why == kept_off(backend) => fs::write(refused, returning(backend))?,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
     }
     Ok(())
 }
@@ -244,6 +259,9 @@ pub(super) fn ready_windows(task: &mut Task) -> Result<bool> {
 /// Windows has come up on virtio, so the machine stays there.
 pub(super) fn passed(task: &Task) {
     if on_trial(task.context, &task.machine) {
+        if may_move(task.context, &task.machine) {
+            let _ = fs::remove_file(refused_file(task.context, &task.machine));
+        }
         let _ = fs::remove_file(trial_file(task.context, &task.machine));
         let _ = write_log(task.context, "virtio disk: Windows started from the virtio disk");
     }

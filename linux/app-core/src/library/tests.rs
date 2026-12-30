@@ -656,15 +656,22 @@ fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
     crate::testing::with_native_backend(&scratch, &context);
     let made = create_with(&context, &new, &extras).unwrap();
     assert_eq!(load(&context, "win").unwrap(), made);
-    assert!(is_made_for_native(&context, &made) && made.disk.ends_with("/disk.qcow2"));
+    assert!(is_made_for_native(&context, &made) && made.disk.ends_with("/disk.raw"));
     assert_eq!(made.vmm_backend, VmmBackend::Qemu);
+    assert_eq!(made.disk_format, Some(DiskFormat::Raw));
+    assert_eq!(fs::metadata(&made.disk).unwrap().len(), 64 * GIB);
     crate::native_limits::check_install(&context, &made).unwrap();
     let new = NewMachine { name: "Usual".into(), ..new };
     let usual = create_with(&context, &new, &Extras::default()).unwrap();
     assert!(!is_made_for_native(&context, &usual));
+    assert!(usual.disk.ends_with("/disk.qcow2"));
     let more = |name: &String| !usual.folder(&context).join(name).exists();
     let of_its_own: Vec<_> = sorted_names(&made.folder(&context)).into_iter().filter(more).collect();
-    assert_eq!(of_its_own, ["made-for-native", "virtio-disk-refused"], "the choice, and its disk's place");
+    assert_eq!(
+        of_its_own,
+        ["disk.raw", "made-for-native", "virtio-disk-refused"],
+        "the choice, and its disk's place"
+    );
 }
 
 #[test]

@@ -16,6 +16,8 @@ pub(crate) struct MockVmmServer {
     pub(crate) connections: Arc<AtomicUsize>,
     pub(crate) disconnects: Arc<AtomicUsize>,
     pub(crate) drop_replies: Arc<AtomicUsize>,
+    pub(crate) disk_full: Arc<AtomicBool>,
+    pub(crate) failed_flush: Arc<AtomicBool>,
     pub(crate) fail_stop: Arc<AtomicBool>,
     /// Holds the guest at a stop and hangs up without saying so.
     pub(crate) lose_stop_reply: Arc<AtomicBool>,
@@ -38,6 +40,10 @@ impl MockVmmServer {
         let drop_replies = Arc::new(AtomicUsize::new(0));
         let drop_replies_t = drop_replies.clone();
         let paused_t = Arc::new(AtomicBool::new(false));
+        let disk_full = Arc::new(AtomicBool::new(false));
+        let full = disk_full.clone();
+        let failed_flush = Arc::new(AtomicBool::new(false));
+        let failed = failed_flush.clone();
         let fail_stop = Arc::new(AtomicBool::new(false));
         let (lose_stop_reply, ending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (lose_stop_reply_t, ending_t) = (lose_stop_reply.clone(), ending.clone());
@@ -81,15 +87,23 @@ impl MockVmmServer {
                         break;
                     }
                     let reply = match req["op"].as_str() {
+                        Some("status") if full.load(Ordering::SeqCst) => json!({
+                            "ok": true, "paused": true, "running": false, "online_vcpus": 4, "total_vcpus": 4,
+                            "pause_reason": {"kind":"disk_full", "disks":[{"disk":0,"serial":"win0"}]}
+                        }),
                         Some("status") => {
                             let is_paused = paused_t.load(Ordering::SeqCst);
-                            json!({
+                            let mut status = json!({
                                 "ok": true,
                                 "running": !is_paused && !ending_t.load(Ordering::SeqCst),
                                 "paused": is_paused,
                                 "online_vcpus": 4,
                                 "total_vcpus": 4,
-                            })
+                            });
+                            if failed.load(Ordering::SeqCst) {
+                                status["disk_flush_error"] = json!("An earlier flush failed.");
+                            }
+                            status
                         }
                         Some("stop") => {
                             if fail_stop_t.load(Ordering::SeqCst) {
@@ -102,7 +116,11 @@ impl MockVmmServer {
                                 json!({"ok": true})
                             }
                         }
+                        Some("cont") if full.load(Ordering::SeqCst) && req["automatic"] == true => {
+                            json!({"ok":false, "error":"free space first"})
+                        }
                         Some("cont") => {
+                            full.store(false, Ordering::SeqCst);
                             paused_t.store(false, Ordering::SeqCst);
                             json!({"ok": true})
                         }
@@ -186,6 +204,8 @@ impl MockVmmServer {
             connections,
             disconnects,
             drop_replies,
+            disk_full,
+            failed_flush,
             fail_stop,
             lose_stop_reply,
             ending,

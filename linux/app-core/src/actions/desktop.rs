@@ -86,6 +86,7 @@ const SIGNED_OUT_SCRIPT: &str =
 const SIGNED_OUT_MARK: &str = "nobody signed in";
 const SIGNED_OUT_ANSWER_SECONDS: u64 = 20;
 /// What a start that found nobody signed in tells the user.
+const WENT_OFF_IN_START: &str = "The machine turned off before its Windows desktop came up.";
 pub(super) const START_SIGN_IN_NOTE: &str = "Windows is waiting for someone to sign in, so the VM was left \
      on. Sign in on its screen or by Remote Desktop. Its display and shared folder are set up once someone has.";
 /// The same, after Windows restarted by itself.
@@ -220,20 +221,25 @@ fn nobody_signed_in(task: &Task) -> bool {
 /// The wait for the desktop in a start, or after a restart of Windows. A Windows that answers with
 /// nobody signed in is up, only waiting for a password or PIN: the work that needs no session goes on,
 /// and the desktop's own setup waits for someone to sign in (see [`super::sign_in`]). A guest that
-/// doesn't answer, or has someone signed in and still no desktop, fails with `never_came`.
+/// doesn't answer, or has someone signed in and still no desktop, fails with `never_came`. A VM that
+/// goes away ends the wait at once.
 pub(super) fn wait_for_windows(task: &mut Task, never_came: &str) -> Result<()> {
-    wait_for_windows_watching(task, never_came, false).map(|_| ())
+    match wait_for_windows_while_on(task, never_came)? {
+        true => Ok(()),
+        // Nothing is left to wait for, and minutes of it would look like a start that hangs.
+        false => {
+            let why =
+                crate::stopped::said_for_a_stop(task.context, &task.machine, task.context.slot.number());
+            Err(Failure([WENT_OFF_IN_START, why.unwrap_or_default()].join(" ").trim_end().to_owned()))
+        }
+    }
 }
 
 /// As [`wait_for_windows`], for the wait after Windows restarted by itself: a VM that goes away
 /// (turned off at the recovery screen, or shut down before its desktop came) ends the wait at once.
 /// Says whether the VM is still on.
 pub(super) fn wait_for_windows_while_on(task: &mut Task, never_came: &str) -> Result<bool> {
-    wait_for_windows_watching(task, never_came, true)
-}
-
-fn wait_for_windows_watching(task: &mut Task, never_came: &str, watch: bool) -> Result<bool> {
-    let on = |task: &Task| !watch || task.pid().is_some();
+    let on = |task: &Task| task.pid().is_some();
     if (0..DESKTOP_ATTEMPTS).any(|_| !on(task) || desktop_up(task)) && on(task) {
         task.desktop_owed = false;
         return Ok(true);

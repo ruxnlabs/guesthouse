@@ -31,6 +31,7 @@ fn task_record(machine: &str, action: &str, pid: u32) -> TaskRecord {
         started: Some(pid.into()),
         step: "Working".to_owned(),
         error: String::new(),
+        failed: false,
     }
 }
 

@@ -239,6 +239,50 @@ fn a_host_drive_is_handed_by_descriptor_and_never_beside_a_path_or_without_a_ser
         assert!(error.contains(why), "{bad}: {error}");
     }
     assert!(parse(&[whole, whole]).unwrap_err().contains("same file descriptor"));
+
+    let image = r#"{"fd":42,"kind":"nbd-image","controller":"nvme","serial":"win0"}"#;
+    let image_ro = r#"{"fd":43,"kind":"nbd-image","read_only":true}"#;
+    let cfg = parse(&[image, image_ro]).unwrap();
+    assert_eq!(cfg.disks[1].handed, None);
+    assert_eq!(cfg.disks[1].nbd_image_fd, Some(42));
+    assert!(!cfg.disks[1].read_only);
+    assert_eq!(cfg.disks[2].handed, None);
+    assert_eq!(cfg.disks[2].nbd_image_fd, Some(43));
+    assert!(cfg.disks[2].read_only);
+    assert!(!cfg.has_whole_host_drive());
+    assert!(parse(&[image, image]).unwrap_err().contains("same file descriptor"));
+    let dup_with_handed = r#"{"fd":40,"kind":"nbd-image"}"#;
+    assert!(parse(&[whole, dup_with_handed]).unwrap_err().contains("same file descriptor"));
+    assert!(parse(&[r#"{"fd":2,"kind":"nbd-image"}"#]).unwrap_err().contains("must be >= 3"));
+
+    let mut both = parse(&[image]).unwrap();
+    both.disks[1].handed = Some(HandedDrive { fd: 44, kind: HandedDriveKind::Nbd });
+    assert!(both.validate().unwrap_err().contains("both a host drive and an NBD image fd"));
+
+    let cow_err = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--disk-cow",
+        "overlay",
+        "--disk-spec",
+        image,
+    ])
+    .unwrap_err();
+    assert!(cow_err.contains("--disk-cow"), "{cow_err}");
+
+    let cow_ro = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--disk-cow",
+        "overlay",
+        "--disk-spec",
+        image_ro,
+    ]);
+    assert!(cow_ro.is_ok(), "{cow_ro:?}");
 }
 
 /// Only as the two ends of its pipes, which are no other option's.
@@ -879,4 +923,11 @@ fn vfio_iommufd_cli_flags_validate_fds_and_platform() {
                 .contains("only supported on Linux x86_64")
         );
     }
+}
+
+#[test]
+fn disk_full_help_warns_about_flush_errors_even_when_pausing() {
+    let (_, usage) = CLI_USAGE.split_once("--on-disk-full").unwrap();
+    let (disk, _) = usage.split_once("--disk-flush").unwrap();
+    assert!(disk.contains("flush") && disk.contains("unsaved"), "{disk}");
 }

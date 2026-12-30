@@ -36,8 +36,8 @@ pub use crate::tasks_slot::{NoSlot, free_slot, no_slot_reason, no_slot_text, slo
 
 pub const TASK_PROGRAM: &str = "guesthouse-task";
 const TASK_FILE: &str = "guesthouse-task.json";
-const TOO_LATE: &str = "It was no longer wanted once it could start.";
 const STILL_BUSY: &str = "Something else is still in progress.";
+const TOO_LATE: &str = "It was no longer wanted once it could start.";
 const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 /// The tasks that set the guest's screen to the size in the machine's settings: the ones that end
 /// with Windows' desktop up, and a change to the display's settings.
@@ -66,6 +66,9 @@ pub struct TaskRecord {
     pub step: String,
     #[serde(default)]
     pub error: String,
+    /// The task ended without doing what it was for, and `error` says why. Otherwise that is only a note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Where a machine stands. Every host's states are in `guesthouse_state_core`.
@@ -78,6 +81,8 @@ pub struct Status {
     pub step: String,
     /// What went wrong last.
     pub error: String,
+    /// The machine's last task failed, for what `error` says.
+    pub failed: bool,
     /// A task for this machine is running.
     pub busy: bool,
     /// The running task's action, such as `start`, while there is one.
@@ -202,7 +207,30 @@ pub fn status_looking(
     before: Option<(u8, Seen)>,
     learn: bool,
 ) -> Status {
-    let mut found = what_is_running(context, machine, before);
+    status_with(context, machine, before, learn, None)
+}
+
+/// [`status`] for whoever knows which slot the machine's last task ran in: how it ended is told by that one,
+/// as an older task of the machine can have left its words in another.
+pub(crate) fn status_after(context: &Context, machine: &Machine, slot: Slot) -> Status {
+    status_with(context, machine, None, true, Some(slot))
+}
+
+fn status_with(
+    context: &Context,
+    machine: &Machine,
+    before: Option<(u8, Seen)>,
+    learn: bool,
+    last: Option<Slot>,
+) -> Status {
+    let mut found = what_is_running(context, machine, before, last);
+    if learn
+        && found.state == State::Off
+        && !found.busy
+        && let Err(why) = crate::actions::clear_interrupted_setup(context, machine)
+    {
+        found.error = format!("{} {}", found.error, why.0).trim().to_owned();
+    }
     let folder = found.slot.map(|number| context.run_folder(Some(slots::number(number))));
     if found.state == State::Running
         && let Some(note) = folder.as_ref().and_then(|folder| read_note(folder))
@@ -241,10 +269,17 @@ pub fn status_looking(
         found.jail_note = folder.as_deref().and_then(jailing::read_note).unwrap_or_default();
     }
     // Last, so a paused machine keeps what was found of it running: its screen and its GPU's words.
+    let slot = found.slot.map(slots::number);
+    let full =
+        found.qemu.and_then(|vm| crate::vm_control::disk_full::status(context, machine, slot, Some(vm)));
     if found.state == State::Running
-        && crate::pause::on_purpose(context, machine, found.slot.map(slots::number))
+        && (full.as_ref().is_some_and(|p| p.held) || crate::pause::noted(context, machine, slot))
     {
         found.state = State::Paused;
+    }
+    // A start or install still owns the slot. Show why it cannot make progress too.
+    if let Some(problem) = full {
+        found.error = format!("{} {}", problem.message, found.error).trim_end().to_owned();
     }
     found
 }
@@ -266,7 +301,12 @@ fn task_died(context: &Context, number: u8, read: &TaskRecord) -> bool {
 }
 
 /// Looks at what is really running, so a VM started some other way counts like any other.
-fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, Seen)>) -> Status {
+fn what_is_running(
+    context: &Context,
+    machine: &Machine,
+    before: Option<(u8, Seen)>,
+    last: Option<Slot>,
+) -> Status {
     let found = running_machine(context, machine).map(|(number, qemu)| (number, qemu.seen));
     let running = found.or_else(|| before.filter(|(_, qemu)| still_running(context, *qemu)));
     let (slot, qemu) = running.unzip();
@@ -281,12 +321,22 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
     let number = slot
         .filter(|running| mine.contains(running))
         .or_else(|| mine.iter().copied().find(|number| task_alive(context, &tasks[number])))
+        .or_else(|| last.map(Slot::number).filter(|last| mine.contains(last)))
         .unwrap_or(*first);
     let task = &tasks[&number];
     if !task_alive(context, task) {
         let died = if task_died(context, number, task) { TASK_DIED } else { "" };
-        let error = if task.error.is_empty() { died.to_owned() } else { task.error.clone() };
-        return Status { state, error, slot, qemu, ..Status::default() };
+        let error = if state == State::Off
+            && let Some(result) = crate::stopped::late_install_end(context, number, task)
+        {
+            result
+        } else if task.error.is_empty() {
+            died.to_owned()
+        } else {
+            task.error.clone()
+        };
+        let failed = task.failed || !died.is_empty();
+        return Status { state, error, failed, slot, qemu, ..Status::default() };
     }
     let state = match task.action.as_str() {
         "start" | "restart" | "force_restart" => State::Starting,
@@ -335,10 +385,11 @@ pub fn launch(
     arguments: &[String],
     slot: Option<Slot>,
 ) -> Result<Child> {
-    launch_if(context, action, machine, arguments, slot, || true)
+    launch_if(context, action, machine, arguments, slot, || true).map(|(_, task)| task)
 }
 
-/// The same, if `still` says so once no other task can begin before this one.
+/// The same, and says the slot. `still` is asked once no other launch is under way, as waiting for that can
+/// take longer than what the task is for lasts.
 pub(crate) fn launch_if(
     context: &Context,
     action: &str,
@@ -346,7 +397,7 @@ pub(crate) fn launch_if(
     arguments: &[String],
     slot: Option<Slot>,
     still: impl Fn() -> bool,
-) -> Result<Child> {
+) -> Result<(Slot, Child)> {
     let waits = slot.is_none() && !context.second_instance() && waits_for_clearing_slot(action);
     let deadline = context.clock.now() + SLOT_CLEAR_WAIT;
     let (_alone, slot) = loop {
@@ -419,9 +470,10 @@ pub(crate) fn launch_if(
         started: start_of(context, process.id()),
         step: "Getting ready".to_owned(),
         error: String::new(),
+        failed: false,
     };
     write_task(context, Some(slot), &record)?;
-    Ok(process)
+    Ok((slot, process))
 }
 
 #[cfg(test)]
@@ -562,6 +614,7 @@ mod tests {
             started: None,
             step: "x".into(),
             error: error.into(),
+            failed: false,
         }
     }
 

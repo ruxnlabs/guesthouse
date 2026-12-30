@@ -31,10 +31,10 @@ use crate::token_change::{next_token_file_at, plan_token_change_at};
 use crate::which_machine::ReadFrom;
 use rustix::fs::{FlockOperation, flock, ioctl_ficlone};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 pub const DUPLICATE_TASK: &str = "duplicate";
 /// The task's word after the name for a copy that is a throwaway.
@@ -82,6 +82,10 @@ const PROBE_RANDOM_BYTES: usize = 4;
 const SPARE_GIB: f64 = 2.0;
 const SECTOR_BYTES: u64 = 512;
 pub(crate) const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
+/// Less than whoever waits for a machine's settings does.
+const LOOK_SECONDS: &str = "10";
+/// What `timeout` ends with when it had to end what it ran.
+const TIMED_OUT: i32 = 124;
 /// How qemu-img ends when somebody else's locks are on a disk.
 const HELD_BY_QEMU: &str = "Is another process using the image";
 const NO_LEASE: &str =
@@ -199,8 +203,14 @@ pub(crate) fn disk_is_free(disk: &str, format: DiskFormat) -> bool {
     if format == DiskFormat::Raw || names_data_file(disk, format) {
         return hold(Path::new(disk)).is_ok();
     }
-    let looked = Command::new("qemu-img").args(["info", "-f", format.word(), "--output=json", disk]).output();
-    looked.is_ok_and(|done| done.status.success())
+    look("qemu-img", LOOK_SECONDS, disk, format).is_ok_and(|done| done.status.success())
+}
+
+/// What `qemu-img` says of a disk it opens as a VM would, for as long as `seconds`: whoever asks can hold the
+/// machine's settings, and a drive that hangs would keep them from everybody.
+fn look(qemu_img: &str, seconds: &str, disk: &str, format: DiskFormat) -> io::Result<Output> {
+    let words = [seconds, qemu_img, "info", "-f", format.word(), "--output=json", disk];
+    Command::new("timeout").args(words).output()
 }
 
 /// `in_use` if a QEMU or another program has the disk open to write, which qemu-img says by refusing it.
@@ -211,8 +221,16 @@ pub(crate) fn disk_in_use(disk: &str, format: DiskFormat, in_use: &str) -> Optio
         let disk = Path::new(disk);
         return hold(disk).err().map(|why| why.failure(disk, in_use));
     }
-    let looked =
-        Command::new("qemu-img").args(["info", "-f", format.word(), "--output=json", disk]).output().ok()?;
+    in_use_by(&look("qemu-img", LOOK_SECONDS, disk, format).ok()?, disk, in_use)
+}
+
+/// What a [`look`] says of it. One that did not come to its end says nothing, so the disk may be in use.
+fn in_use_by(looked: &Output, disk: &str, in_use: &str) -> Option<Failure> {
+    if looked.status.code() == Some(TIMED_OUT) {
+        return Some(Failure(format!(
+            "Whether {disk} is in use could not be read, as its drive doesn't answer."
+        )));
+    }
     // The disk's own path is in there too, and can have any word in it.
     let locked = !looked.status.success() && String::from_utf8_lossy(&looked.stderr).contains(HELD_BY_QEMU);
     locked.then(|| Failure::new(in_use))

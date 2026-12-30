@@ -47,11 +47,25 @@ pub fn capabilities(context: &Context, machine: &Machine) -> Option<Capabilities
     probe(context, machine, ask_with_listener)
 }
 
+fn native_capabilities(context: &Context, slot: u8, qemu: &crate::processes::Qemu) -> Capabilities {
+    let expected_sock =
+        context.run_folder(Some(slots::number(slot))).join(crate::native_vmm::USB_HELPER_SOCKET);
+    let attach = qemu.words.windows(2).any(|pair| {
+        pair[0] == b"--usb-helper-sock" && pair[1] == expected_sock.as_os_str().as_encoded_bytes()
+    }) && expected_sock.exists();
+    Capabilities { process: qemu.seen, attach, camera: false, microphone: false, gamepad: None }
+}
+
 fn probe(
     context: &Context,
     machine: &Machine,
     ask: impl FnOnce(&Path, &Command) -> Option<(u32, Value)>,
 ) -> Option<Capabilities> {
+    if let Some((slot, qemu)) = running_machine(context, machine)
+        && qemu.is_native_vmm()
+    {
+        return Some(native_capabilities(context, slot, &qemu));
+    }
     // A disk can be selected by more than one VM definition. Check which
     // component is actually running it before interpreting its USB models.
     let expected =
@@ -227,5 +241,62 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn native_vmm_reports_honest_usb_capabilities_without_asking_qmp() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = Machine {
+            kind: Kind::Plain,
+            vmm_backend: crate::vmm_backend::VmmBackend::Native,
+            ..Machine::new("plain", "Plain", "/vm/disk.raw", "/vm/vars.fd")
+        };
+        let run = context.run_folder(Some(slots::number(SLOT)));
+        std::fs::create_dir_all(&run).unwrap();
+        let vmm_sock = run.join(crate::vmm_control::VMM_CONTROL_SOCKET).display().to_string();
+        let usb_sock = run.join(crate::native_vmm::USB_HELPER_SOCKET);
+        let usb_sock_text = usb_sock.display().to_string();
+
+        // Native VMM with `--usb-helper-sock` and socket present -> attach = true, streaming = false.
+        std::fs::write(&usb_sock, "").unwrap();
+        fake_process(
+            &context,
+            PID,
+            &[
+                "/bin/guesthouse-vmm",
+                "--vmm-sock",
+                &vmm_sock,
+                "--disk",
+                "/vm/disk.raw",
+                "--usb-helper-sock",
+                &usb_sock_text,
+            ],
+            &[],
+            "",
+        );
+        let caps = probe(&context, &machine, |_, _| panic!("native VMM must not send qom-list-types"))
+            .expect("native capabilities");
+        assert_eq!(caps.process, Seen::now(&context, PID).unwrap());
+        assert!(caps.attach);
+        assert!(!caps.camera && !caps.microphone && caps.gamepad.is_none());
+
+        // Without the USB helper socket on disk -> attach = false.
+        std::fs::remove_file(&usb_sock).unwrap();
+        let without_sock =
+            probe(&context, &machine, |_, _| panic!("native VMM must not send qom-list-types")).unwrap();
+        assert!(!without_sock.attach);
+
+        // Without `--usb-helper-sock` at all -> attach = false.
+        fake_process(
+            &context,
+            PID,
+            &["/bin/guesthouse-vmm", "--vmm-sock", &vmm_sock, "--disk", "/vm/disk.raw"],
+            &[],
+            "",
+        );
+        let without_flag =
+            probe(&context, &machine, |_, _| panic!("native VMM must not send qom-list-types")).unwrap();
+        assert!(!without_flag.attach);
     }
 }

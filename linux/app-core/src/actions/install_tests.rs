@@ -31,6 +31,109 @@ fn install_steps_follow_the_serial_log() {
     }
 }
 
+#[test]
+fn native_setup_counts_disk_boots_even_before_the_boot_manager_has_a_name() {
+    let mut log = String::from("BdsDxe: starting Boot0001 USB CD\r\n");
+    for step in INSTALL_STEPS {
+        assert_eq!(setup_step(log.as_bytes(), true), step);
+        log.push_str("BdsDxe: loading Boot0002 NVMe\r\nBdsDxe: starting Boot0002 NVMe\r\n");
+    }
+    assert_eq!(setup_step(log.as_bytes(), true), INSTALL_STEPS[3]);
+    assert_eq!(setup_step(log.as_bytes(), false), INSTALL_STEPS[0]);
+}
+
+fn rewriting_one_sector(backend: VmmBackend, writes: u64, bytes: u64) -> (Duration, String) {
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct WritingGuest(fs::File, Mutex<u64>);
+    impl crate::agent::GuestAgent for WritingGuest {
+        fn ask(&self, _: &crate::guest_end::GuestEnd, _: &str, _: &str, _: u64) -> String {
+            let mut left = self.1.lock().unwrap();
+            if *left > 0 {
+                self.0.write_all_at(&[1; 512], 0).unwrap();
+                // The test clock advances faster than the filesystem clock.
+                self.0.set_modified(UNIX_EPOCH + Duration::from_secs(*left)).unwrap();
+                *left -= 1;
+            }
+            String::new()
+        }
+    }
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    with_finish_script(&scratch);
+    with_vm_running(&context);
+    let vm = Machine {
+        vmm_backend: backend,
+        disk: scratch.path("disk.raw").display().to_string(),
+        ..machine(&context)
+    };
+    crate::agent::make_token(&context, &vm).unwrap();
+    let disk = fs::File::create(&vm.disk).unwrap();
+    disk.set_len(bytes).unwrap();
+    disk.write_all_at(&[0; 512], 0).unwrap();
+    disk.sync_all().unwrap();
+    context.agent = Arc::new(WritingGuest(disk, Mutex::new(writes)));
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm);
+    let why = wait_for_setup(&mut task).unwrap_err();
+    (task.now(), why.0)
+}
+
+#[test]
+fn qemu_setup_needs_new_blocks_even_if_windows_keeps_writing_logs() {
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Qemu, 2000, 64 << 30);
+    assert_eq!(elapsed, Duration::from_secs(605));
+    assert_eq!(why, steps::stuck());
+}
+
+#[test]
+fn native_setup_can_rewrite_allocated_sectors_but_needs_new_blocks_within_half_an_hour() {
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 150, 64 << 30);
+    assert_eq!(elapsed, Duration::from_secs(150 * 5 + 605));
+    assert!(why.contains("10 minutes"), "{why}");
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 2000, 64 << 30);
+    assert_eq!(elapsed, Duration::from_secs(1805));
+    assert!(why.contains("30 minutes"), "{why}");
+}
+
+#[test]
+fn native_setup_on_a_fully_allocated_disk_keeps_the_idle_and_overall_limits() {
+    // All the space is used by the first write, as on a drive without sparse files.
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 400, 512);
+    assert_eq!(elapsed, Duration::from_secs(400 * 5 + 605));
+    assert!(why.contains("10 minutes"), "{why}");
+    let (elapsed, why) = rewriting_one_sector(VmmBackend::Native, 2000, 512);
+    assert_eq!(elapsed, Duration::from_secs(7200));
+    assert!(why.contains("2 hours"), "{why}");
+}
+
+#[test]
+fn native_setup_counts_growth_after_trim_even_below_the_old_high_water_mark() {
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let vm = machine(&context);
+    let disk = fs::File::create(&vm.disk).unwrap();
+    disk.set_len(64 << 30).unwrap();
+    disk.write_all_at(&vec![1; 1 << 20], 0).unwrap();
+    disk.sync_all().unwrap();
+    let before = disk.metadata().unwrap().blocks();
+    let mut watch = native_setup::DiskWatch::new(Duration::ZERO);
+    assert!(watch.stuck(Duration::ZERO, &vm).is_none());
+    // Drop the allocated extent without needing a drive that supports hole punching.
+    disk.set_len(0).unwrap();
+    disk.set_len(64 << 30).unwrap();
+    assert!(watch.stuck(Duration::from_secs(500), &vm).is_none());
+    for step in 1..=4 {
+        disk.write_all_at(&[1; 4096], step << 20).unwrap();
+        disk.sync_all().unwrap();
+        assert!(disk.metadata().unwrap().blocks() < before);
+        assert!(watch.stuck(Duration::from_secs(500 * (step + 1)), &vm).is_none());
+    }
+}
+
 fn with_finish_script(scratch: &Scratch) {
     scratch.write("program/guest/finish.ps1", "is it finished");
 }
@@ -51,6 +154,31 @@ fn a_disk_that_stops_growing_ends_the_wait_and_keeps_the_screen() {
     let error = wait_for_setup(&mut task).unwrap_err();
     assert!(error.0.contains("Show Screen"), "{error}");
     assert_eq!(monitor.asked()[0].name, "screendump");
+}
+
+#[test]
+fn a_stalled_native_setup_names_only_the_picture_saved_this_time() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    with_finish_script(&scratch);
+    with_vm_running(&context);
+    let vm = Machine { vmm_backend: VmmBackend::Native, ..machine(&context) };
+    let host = RecordingHost::default();
+    let file = context.run_folder(None).join(STUCK_SCREEN);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "an older screen").unwrap();
+    for saved in [true, false] {
+        let reply = if saved { json!({"return": {}}) } else { json!({"error": {}}) };
+        let monitor = Arc::new(RecordingMonitor::answering(Some(reply)));
+        context.monitor = monitor.clone();
+        let mut task = Task::new(&context, &host, "install", vm.clone());
+        let why = wait_for_setup(&mut task).unwrap_err().0;
+        let asked = monitor.asked();
+        let screen = asked.iter().find(|ask| ask.name == "screendump").unwrap();
+        assert_eq!(screen.arguments["filename"], file.to_str().unwrap());
+        assert_eq!(why.contains(file.to_str().unwrap()), saved, "{why}");
+        assert!(!why.contains("Show Screen"));
+    }
 }
 
 /// Grows the disk a little each time it's asked, as a slow install does.
@@ -92,6 +220,20 @@ fn a_vm_that_goes_away_during_the_install_says_so() {
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "install", machine(&context));
     assert!(wait_for_setup(&mut task).unwrap_err().0.contains("stopped during the install"));
+}
+
+#[test]
+fn a_native_shutdown_during_setup_is_seen_even_while_the_process_is_saving() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    with_finish_script(&scratch);
+    with_vm_running(&context);
+    context.monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {"status": "shutdown"}}))));
+    let vm = Machine { vmm_backend: VmmBackend::Native, ..machine(&context) };
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm);
+    assert!(wait_for_setup(&mut task).unwrap_err().0.contains("stopped during the install"));
+    assert_eq!(task.now(), Duration::ZERO);
 }
 
 #[test]
@@ -474,7 +616,7 @@ impl crate::agent::GuestAgent for InstalledGuest {
     }
 }
 
-fn install_setup(scratch: &Scratch) -> (Context, Machine) {
+fn install_fixture(scratch: &Scratch) -> (Context, crate::library::NewMachine) {
     let mut context = plain_task_context(scratch);
     context.install_room = Some(0);
     context.agent = Arc::new(InstalledGuest);
@@ -498,6 +640,11 @@ fn install_setup(scratch: &Scratch) -> (Context, Machine) {
         gpu_maker: None,
         access: crate::remote_access::Access::NEW,
     };
+    (context, new)
+}
+
+fn install_setup(scratch: &Scratch) -> (Context, Machine) {
+    let (context, new) = install_fixture(scratch);
     let vm = crate::library::create(&context, &new).unwrap();
     (context, vm)
 }
@@ -743,3 +890,7 @@ fn a_recipes_steps_wait_when_the_machine_ends_off_and_say_so() {
 
 #[path = "install_pins.rs"]
 mod pins;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "native_setup_tests.rs"]
+mod native;

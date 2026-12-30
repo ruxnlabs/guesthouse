@@ -14,6 +14,7 @@ pub(crate) mod look;
 #[cfg(any(target_os = "linux", windows))]
 mod machine_disk;
 #[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, path = "nbd_windows.rs")]
 mod nbd;
 pub(crate) mod patience;
 mod reflink;
@@ -27,6 +28,8 @@ mod share;
 mod uring;
 #[cfg(windows)]
 mod vhdx;
+#[cfg(target_os = "linux")]
+pub(crate) mod write_errors;
 #[cfg(all(test, windows))]
 pub(crate) use vhdx::tests::windows as vhdx_by_windows;
 
@@ -161,6 +164,13 @@ pub(crate) struct Flushed {
 }
 
 impl Flushed {
+    /// Keep the flush and its result under one lock so a second flush cannot report success in between.
+    #[cfg(target_os = "linux")]
+    fn sync(&mut self, save: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        save().inspect_err(|_| self.lost = true)?;
+        self.said()
+    }
+
     pub(crate) fn said(&self) -> io::Result<()> {
         let lost = || io::Error::other("an earlier flush failed, and what was written before it may be lost");
         if self.lost { Err(lost()) } else { Ok(()) }

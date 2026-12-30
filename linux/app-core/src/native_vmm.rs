@@ -57,6 +57,7 @@ pub(crate) use net::card_problem;
 use ports::allocate_native_forwards;
 use reach::{GuestReach, build_bridge_helper, build_net_helper};
 use serial::serial_log;
+pub(crate) use workers::virgl_worker_env;
 use workers::{
     build_audio_helper, build_fs_helper, build_nvfwd_worker, build_usb_helper, build_virgl_worker,
 };
@@ -124,11 +125,15 @@ pub const BRIDGE_HELPER_SOCKET: &str = "bus-bridge.sock";
 /// Capped stdout/stderr log for a bridge's net helper inside `<run>`.
 pub const BUS_BRIDGE_LOG: &str = "bus-bridge.log";
 
+/// Inherited descriptor number handed to `net-helper --only-through` for writing `<notes>/network-cut`.
+pub(crate) const NET_CUT_FD: RawFd = 14;
+
 pub const AUDIO_HELPER_SOCKET: &str = "bus-audio.sock";
 pub const FS_HELPER_SOCKET: &str = "bus-fs.sock";
 pub const USB_HELPER_SOCKET: &str = "bus-usb.sock";
 pub const NVFWD_WORKER_SOCKET: &str = "nvfwd.sock";
 pub const VIRGL_WORKER_SOCKET: &str = "virgl.sock";
+pub const VIRGL_STATS_SOCKET: &str = "virgl-stats.sock";
 
 /// Capped stdout/stderr logs for companion Linux GPU workers inside `<run>`.
 pub const NVFWD_WORKER_LOG: &str = "nvfwd-worker.log";
@@ -435,6 +440,7 @@ impl NativeVmmLaunchPlan {
                 "Native guesthouse-vmm does not support Android guests; use the QEMU backend.",
             ));
         }
+        crate::native_limits::check_vcpus(plan.cores)?;
         let guest_reach = GuestReach::of(plan)?;
 
         // Fail closed on any `.qcow2` disk or firmware image before allocating ports or planning helpers.
@@ -464,7 +470,7 @@ impl NativeVmmLaunchPlan {
         };
 
         let is_bridged = guest_reach == GuestReach::Bridge;
-        let card = Card::of(machine, binaries.bus_helper.is_some());
+        let card = Card::of(machine, binaries.bus_helper.is_some())?;
         let forwards = allocate_native_forwards(plan, is_windows)?;
         // The VMM's own NAT lets a guest go anywhere, so without the helper it would break the
         // machine's network settings and not only its isolation. A guest that's to reach nothing
@@ -481,8 +487,9 @@ impl NativeVmmLaunchPlan {
         // Landlock signal scoping for the processes it starts. Never move it into the VMM.
         let fs_share = plan.share.as_deref().filter(|_| host.landlock_abi >= SIGNAL_SCOPE_ABI);
         let fs_enabled = fs_share.is_some();
-        // Windows enables xHCI + USB passthrough by default; Linux/Plain can opt in when helper exists.
-        let usb_enabled = is_windows && binaries.bus_helper.is_some();
+        // Enable xHCI USB passthrough for Windows, Plain, and OwnLinux guests whenever the helper exists.
+        let usb_enabled = binaries.bus_helper.is_some()
+            && (is_windows || matches!(plan.boot, Boot::Plain { .. } | Boot::OwnLinux { .. }));
 
         let needs_mandatory_helper = net_enabled || audio_enabled || fs_enabled;
         if needs_mandatory_helper && binaries.bus_helper.is_none() && !machine.start_without_jail {
@@ -541,8 +548,7 @@ impl NativeVmmLaunchPlan {
             && (!audio_enabled || audio_sock.is_some())
             && (!fs_enabled || fs_sock.is_some());
         // "Start without a jail" is for a kernel that can't jail the machine. On any other it is jailed all
-        // the same, as with QEMU: each program then goes by what the kernel can do. Only the network helper
-        // may go without where there is a shared folder, and the row says so.
+        // the same, as with QEMU: each program then goes by what the kernel can do.
         let jail_off = machine.start_without_jail && (host.landlock_abi < JAIL_ABI || !host.seccomp);
         let jailed = helpers_cover_all && !jail_off;
         let require_sandbox = jailed && !machine.start_without_jail;
@@ -667,7 +673,9 @@ impl NativeVmmLaunchPlan {
             Boot::Install { iso, answer } => {
                 if !iso.is_empty() {
                     push("--cdrom", iso.clone());
-                    push("--boot-order", "cd,hd".to_owned());
+                    // The disk starts empty, so firmware falls through to the CD once. Setup
+                    // reboots in the same VMM, with the same boot order and a bootable disk.
+                    push("--boot-order", "hd,cd".to_owned());
                 }
                 push("--answer-disc", answer.display().to_string());
             }

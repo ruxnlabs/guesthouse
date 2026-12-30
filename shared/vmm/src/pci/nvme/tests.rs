@@ -331,10 +331,12 @@ fn pci_config_caps_register_access_reset_and_shutdown() {
     assert_eq!(h.reg_read(REG_ASQ_HI, 4), ASQ_GPA >> 32);
     assert_eq!(h.reg_read(REG_ACQ, 8), ACQ_GPA);
 
-    // Shutdown notification (CC.SHN = 1) flushes and sets CSTS.SHST = 2.
+    // Shutdown notification (CC.SHN = 1) flushes asynchronously and sets CSTS.SHST = 2.
     let cc_shn = h.reg_read(REG_CC, 4) | (1 << CC_SHN_SHIFT);
     h.reg_write(REG_CC, 4, cc_shn);
-    assert_eq!(h.reg_read(REG_CSTS, 4), u64::from(CSTS_RDY | CSTS_SHST_COMPLETE));
+    crate::storage::held_disk::until("shutdown notification did not finish", || {
+        h.reg_read(REG_CSTS, 4) == u64::from(CSTS_RDY | CSTS_SHST_COMPLETE)
+    });
 
     // Controller reset (CC.EN 1 -> 0) clears CSTS.RDY while preserving ASQ/ACQ/AQA.
     h.reg_write(REG_CC, 4, 0);

@@ -6,7 +6,7 @@ use crate::actions::{CONTINUE_TASK, PAUSE_TASK};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
-use crate::pause::Reconciled;
+use crate::pause::{Reconciled, for_sleep};
 use crate::slots;
 use crate::tasks::{State, status};
 use serde_json::{Value, json};
@@ -37,7 +37,10 @@ pub(super) fn reconcile_machine(context: &Context, machine: &Machine) {
 pub(super) fn pause(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     reconcile_machine(context, machine);
     let name = &machine.name;
-    match status(context, machine).state {
+    let before = status(context, machine);
+    match before.state {
+        // One the PC's sleep paused is the user's from now on, which the task sees to.
+        State::Paused if for_sleep(context, machine, before.slot.map(slots::number)) => {}
         State::Paused => {
             if out.is_json() {
                 return out.write_json(&json!({
@@ -57,7 +60,8 @@ pub(super) fn pause(context: &Context, machine: &Machine, out: &mut Output<'_>) 
         }
     }
     let found = run_task(context, machine, PAUSE_TASK, true, out)?.unwrap_or_default();
-    if found.state != State::Paused {
+    // One that failed can have left the machine held, which its words say.
+    if found.state != State::Paused || found.failed {
         return Err(follow_up(&found, format!("{name} was not paused.")));
     }
     if !found.error.is_empty() {
@@ -75,10 +79,16 @@ pub(super) fn pause(context: &Context, machine: &Machine, out: &mut Output<'_>) 
     Ok(writeln!(out.plain(), "{name} is paused. continue lets it go on.")?)
 }
 
-pub(super) fn go_on(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
+pub(super) fn go_on(
+    context: &Context,
+    machine: &Machine,
+    out: &mut Output<'_>,
+    automatic: bool,
+) -> Result<()> {
     reconcile_machine(context, machine);
     let name = &machine.name;
-    match status(context, machine).state {
+    let before = status(context, machine);
+    match before.state {
         State::Running => {
             if out.is_json() {
                 return out.write_json(&json!({
@@ -94,7 +104,10 @@ pub(super) fn go_on(context: &Context, machine: &Machine, out: &mut Output<'_>) 
         State::Paused => {}
         other => return Err(Failure(format!("{name} is {}, not paused.", other.name().to_lowercase()))),
     }
-    let found = run_task(context, machine, CONTINUE_TASK, true, out)?.unwrap_or_default();
+    let guard = automatic && before.qemu.is_some_and(|vm| crate::vm_control::disk_full::enabled(context, vm));
+    let args = guard.then(|| crate::actions::KEEP_WORD.to_owned());
+    let found = super::run_task_with(context, machine, CONTINUE_TASK, args.as_slice(), true, out)?
+        .unwrap_or_default();
     if found.state != State::Running {
         return Err(follow_up(&found, format!("{name} is still paused.")));
     }

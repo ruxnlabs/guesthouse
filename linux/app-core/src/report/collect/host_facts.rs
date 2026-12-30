@@ -122,6 +122,7 @@ pub fn collect(context: &Context, request: &Request, found: &mut Collection) {
 
     let qemu = context.paths.qemu.to_string_lossy().into_owned();
     facts.add("QEMU", version_of(&qemu, "--version"));
+    facts.add("Native VMM", native_vmm_version(context));
     facts.add("swtpm", version_of("swtpm", "--version"));
     facts.add("GTK", gtk_version().unwrap_or_else(|| "not found".to_owned()));
     for (name, value) in &request.app_facts {
@@ -233,6 +234,13 @@ fn loaded_modules() -> Vec<String> {
     names
 }
 
+fn native_vmm_version(context: &Context) -> String {
+    match crate::vmm_backend::find_native_vmm_binaries(&context.paths) {
+        Some(bins) => version_of(&bins.vmm.to_string_lossy(), "--version"),
+        None => "not found".to_owned(),
+    }
+}
+
 fn version_of(program: &str, option: &str) -> String {
     match output_of(program, &[option], VERSION_SECONDS) {
         Ok(said) => said.lines().next().unwrap_or("said nothing").trim().to_owned(),
@@ -308,5 +316,17 @@ mod tests {
         scratch.write("pci/0000:03:00.0/vendor", "0x8086\n");
         let on_xe = Machine { amd_gpu: "0000:03:00.0".into(), ..linux };
         assert_eq!(render_node_card(&on_xe), on(GpuMaker::Intel, "0000:03:00.0"));
+    }
+
+    #[test]
+    fn native_vmm_version_is_collected_when_present() {
+        let scratch = crate::testing::Scratch::new();
+        let context = crate::testing::scratch_context(&scratch);
+        assert_eq!(native_vmm_version(&context), "not found");
+        let bin = context.paths.binaries.join(crate::vmm_backend::NATIVE_VMM_BINARY);
+        fs::create_dir_all(&context.paths.binaries).unwrap();
+        let fake = scratch.program("fake-vmm", "#!/bin/sh\necho 'guesthouse-vmm 0.24.0'\n");
+        fs::rename(fake, &bin).unwrap();
+        assert_eq!(native_vmm_version(&context), "guesthouse-vmm 0.24.0");
     }
 }

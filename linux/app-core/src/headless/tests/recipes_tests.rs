@@ -37,7 +37,10 @@ fn windows_made_for_the_native_backend_is_said_to_install_on_qemu() {
     let words = format!("{} --backend native", windows_words(&scratch, "Win"));
     let (out, result) = said(&context, &words);
     assert_eq!(result, Ok(()), "{out}");
-    assert!(out.contains("Windows installs on QEMU, and goes to the native backend at the end"), "{out}");
+    assert!(
+        out.contains("Windows installs on QEMU and then uses the same raw disk on the native backend"),
+        "{out}"
+    );
     assert!(said(&context, "show win").0.contains("qemu, and native once it is installed"));
 }
 
@@ -261,4 +264,24 @@ fn folders_a_recipe_names_are_left_out_of_scanning_only_when_the_user_says_so() 
     let (out, result) =
         said(&context, &format!("{} --set-up-for games --skip-scanning on", windows_words(&scratch, "None")));
     assert!(failure_of(result).contains("names folders"), "{out}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn new_on_the_native_backend_says_when_windows_installs_there_directly() {
+    if !crate::testing::opted_in_to_native_windows() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let context = with_recipes(&scratch);
+    crate::testing::with_native_backend(&scratch, &context);
+    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+    let words = format!("{} --backend native", windows_words(&scratch, "Win"));
+    let (out, result) = said(&context, &words);
+    assert_eq!(result, Ok(()), "{out}");
+    assert!(out.contains("Windows installs directly on the native backend"), "{out}");
+    assert!(!out.contains("installs on QEMU"));
+    let machine = load(&context, "win").unwrap();
+    assert!(machine.netvsp && machine.nvme && machine.disk.ends_with("/disk.raw"));
+    assert!(!crate::made_for_native::is_made_for_native(&context, &machine));
 }

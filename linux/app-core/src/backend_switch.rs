@@ -1,18 +1,14 @@
-//! Taking a machine from QEMU to the native backend, or back. Each takes disks the other can't read, so
-//! they are written again in the other format, beside the ones there are, and so are firmware settings the
-//! native backend can't read. The machine's settings name the new ones only once all of them are whole.
-//! The old ones are kept as [`crate::old_disk`] says, which is also the way back from a switch that didn't
-//! work out.
-//!
-//! It is refused where something would be lost or Windows might not find its disk. A disk is not written
-//! again with its snapshots, so there can be none, whoever made them. A Windows whose disk was moved to
-//! another controller and has not started there yet does that first, so a start that fails has one reason.
+//! Switching a stopped machine changes its settings and leaves its raw disks in place. Only
+//! an explicit request to keep the previous state writes another set of disks. Those go beside
+//! the originals and become the machine's only once whole. See [`crate::old_disk`] for the way back.
 //!
 //! A Windows that starts from a virtio disk is refused too. Its driver is only set up to load at boot for
 //! the device it has met, and QEMU's virtio disk and the native backend's have different PCI IDs. NVMe's
 //! and SATA's drivers go by the kind of device, but Windows keeps those of a controller it hasn't seen for
 //! a while from loading. So the disk leaves virtio on the backend it is on, where Windows can be readied
 //! for it and shows that it starts: `virtio-disk off` has the next start do that.
+
+pub(crate) mod direct;
 
 use crate::actions::{Task, backend_changes, nvme_state_files, virtio_disk_state_files, virtio_scratch_disk};
 use crate::context::Context;
@@ -23,7 +19,7 @@ use crate::disk_image::disk_info;
 use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::header::looks_like_qcow2;
 use crate::disk_image::hold::{HeldDisk, hold};
-use crate::disk_image::whole::{check_room, file_of, folder_of, put_in_new_place};
+use crate::disk_image::whole::{check_room, copy_raw, file_of, folder_of, put_in_new_place, taken_bytes};
 use crate::duplicate::{DISK_IN_USE, disk_in_use, snapshot_disks};
 use crate::failure::{Failure, Result};
 use crate::firmware::{settings_as_raw, settings_format};
@@ -44,6 +40,8 @@ use std::path::{Path, PathBuf};
 /// What the app and `guesthouse-vm` ask the task program for: a switch to the backend named after it, going
 /// back to the disks from before one, and forgetting those.
 pub const SWITCH_TASK: &str = "switch_backend";
+pub const COPY_TASK: &str = "switch_keeping_disks";
+pub(crate) const INCOMPLETE: &str = "The backend changed, but the switch did not finish.";
 pub const PUT_BACK_TASK: &str = "put_old_disk_back";
 pub const FORGET_TASK: &str = "forget_old_disk";
 /// What a disk's name ends in while a switch writes it.
@@ -56,6 +54,7 @@ const FIRST_START_DUE: &str = "Windows' disk was moved to another controller, an
 pub(crate) struct Rewrite {
     from: PathBuf,
     format: DiskFormat,
+    copy_raw: bool,
     to: PathBuf,
 }
 
@@ -104,7 +103,12 @@ pub(crate) fn check_no_snapshots(context: &Context, machine: &Machine) -> Result
 /// Snapshots of a raw disk the machine had before would be the new one's, as they are found by their place.
 pub(crate) fn check_no_raw_snapshots(context: &Context, machine: &Machine) -> Result<()> {
     let disk = RAW_DISK_FILE.to_owned();
-    let raw = Machine { vmm_backend: VmmBackend::Native, disk, ..machine.clone() };
+    let raw = Machine {
+        vmm_backend: VmmBackend::Native,
+        disk_format: Some(DiskFormat::Raw),
+        disk,
+        ..machine.clone()
+    };
     match &snapshot_disks(context, &raw)[..] {
         [] => Ok(()),
         found => Err(Failure(format!(
@@ -132,18 +136,21 @@ fn new_name(disk: &Path, ending: &str, taken: &[Rewrite]) -> PathBuf {
     names.map(|name| disk.with_file_name(name)).find(free).unwrap_or_default()
 }
 
-/// Every disk the other backend can't read, with where it goes: beside the file it is, through any link.
+/// The copies for an explicit rollback point. A raw disk already in the right format needs a copy too.
 pub(crate) fn rewrites(machine: &Machine, next: &Machine) -> Result<Vec<Rewrite>> {
     let mut found: Vec<Rewrite> = Vec::new();
     for disk in Setup::of(machine).disks() {
         let format = DiskFormat::of(machine, disk);
-        if format == DiskFormat::on(next.vmm_backend) {
+        let copy_raw = format == DiskFormat::Raw
+            && next.vmm_backend == VmmBackend::Native
+            && machine.vmm_backend != VmmBackend::Native;
+        if !copy_raw && format == DiskFormat::on(next.vmm_backend) {
             continue;
         }
         let from = file_of(Path::new(disk))
             .map_err(|error| Failure(format!("Its disk {disk} can't be found: {error}")))?;
         let to = new_name(&from, disk_ending(next), &found);
-        found.push(Rewrite { from, format, to });
+        found.push(Rewrite { from, format, copy_raw, to });
     }
     Ok(found)
 }
@@ -152,7 +159,12 @@ pub(crate) fn rewrites(machine: &Machine, next: &Machine) -> Result<Vec<Rewrite>
 pub(crate) fn check_all_room(rewrites: &[Rewrite]) -> Result<u64> {
     let mut drives: Vec<(u64, &Path, u64)> = Vec::new();
     for rewrite in rewrites {
-        let (folder, bytes) = (folder_of(&rewrite.to), needed_bytes(&rewrite.from, rewrite.format)?);
+        let folder = folder_of(&rewrite.to);
+        let bytes = if rewrite.copy_raw {
+            taken_bytes(&rewrite.from)?
+        } else {
+            needed_bytes(&rewrite.from, rewrite.format)?
+        };
         let drive = fs::metadata(folder)?.dev();
         match drives.iter_mut().find(|(other, ..)| *other == drive) {
             Some((.., needed)) => *needed += bytes,
@@ -184,7 +196,7 @@ pub(crate) fn wanted(machine: &Machine, to: VmmBackend) -> Result<Machine> {
     if to == VmmBackend::Auto {
         return Err(Failure::new("A machine runs on native or qemu."));
     }
-    Ok(Machine { vmm_backend: to, ..machine.clone() })
+    Ok(Machine { vmm_backend: to, disk_format: Some(DiskFormat::on(to)), ..machine.clone() })
 }
 
 /// Whether the native backend can run the machine here with a network. Gives what it goes without there.
@@ -203,11 +215,17 @@ pub(crate) fn check_to_native(context: &Context, machine: &Machine) -> Result<Op
 /// Has the machine run on `to` from its next start.
 pub fn switch(task: &mut Task, to: VmmBackend) -> Result<()> {
     check_off(task.context, &task.machine)?;
-    switch_when_off(task, to)
+    switch_when_off(task, to, false)
+}
+
+/// Retain the disks and guest state from before the switch.
+pub fn switch_keeping(task: &mut Task, to: VmmBackend) -> Result<()> {
+    check_off(task.context, &task.machine)?;
+    switch_when_off(task, to, true)
 }
 
 /// [`switch`] for a task that has shut the machine down itself, and is what [`check_off`] would find busy.
-pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
+pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend, keep: bool) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
     let mut next = wanted(&machine, to)?;
     if to == VmmBackend::Native
@@ -220,8 +238,9 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
     }
     // Before the disk is held here.
     own_files::remove_unfinished(context, &machine)?;
-    let rewrites = rewrites(&machine, &next)?;
-    if rewrites.is_empty() && machine.vmm_backend == to {
+    check_formats(&machine, to)?;
+    let format = DiskFormat::of_main(&machine);
+    if machine.vmm_backend == to && !(keep && to == VmmBackend::Native && format == DiskFormat::Qcow2) {
         return Err(Failure(format!("{} runs on the {} backend already.", machine.name, to.as_str())));
     }
     if let Some(old) = old_disk::old_disk(context, &machine) {
@@ -237,8 +256,41 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
             folder.display()
         )));
     }
-    // Some are what that backend takes already. Then the machine and what is kept of it would share those.
-    if !rewrites.is_empty() && rewrites.len() < Setup::of(&machine).disks().count() {
+    if first_start_is_due(context, &machine) {
+        return Err(Failure::new(FIRST_START_DUE));
+    }
+    if machine.kind == Kind::Windows
+        && machine.virtio_disk
+        && (to == VmmBackend::Native || machine.vmm_backend == VmmBackend::Native)
+    {
+        return Err(Failure(format!(
+            "Windows starts from a virtio disk here, and the other backend's is a device it doesn't know and \
+             would not start from. Move the disk to NVMe first: guesthouse-vm set {} virtio-disk off, then \
+             start the machine once, shut it down, and switch it.",
+            machine.id
+        )));
+    }
+    let done = if keep {
+        let rewrites = rewrites(&machine, &next)?;
+        if rewrites.is_empty() {
+            return Err(Failure::new(
+                "This switch would not keep an independent copy. Switch without --keep-old.",
+            ));
+        }
+        copy_disks(task, &machine, &mut next, &rewrites)
+    } else {
+        direct::switch(task, to)
+    };
+    match done {
+        Err(why) if Setup::of(&machine) != Setup::of(&task.machine) => {
+            Err(Failure(format!("{INCOMPLETE} {}", why.0)))
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn check_formats(machine: &Machine, to: VmmBackend) -> Result<()> {
+    if Setup::of(machine).disks().any(|disk| DiskFormat::of(machine, disk) != DiskFormat::of_main(machine)) {
         return Err(Failure(format!(
             "Some of its disks are qcow2 and some are raw, so its settings were changed by hand. Detach its \
              extra disks first: guesthouse-vm disk {} remove PATH. Attach those the {} backend takes again \
@@ -247,17 +299,11 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
             to.as_str()
         )));
     }
-    if first_start_is_due(context, &machine) {
-        return Err(Failure::new(FIRST_START_DUE));
-    }
-    if machine.kind == Kind::Windows && machine.virtio_disk && !rewrites.is_empty() {
-        return Err(Failure(format!(
-            "Windows starts from a virtio disk here, and the other backend's is a device it doesn't know and \
-             would not start from. Move the disk to NVMe first: guesthouse-vm set {} virtio-disk off, then \
-             start the machine once, shut it down, and switch it.",
-            machine.id
-        )));
-    }
+    Ok(())
+}
+
+fn copy_disks(task: &mut Task, machine: &Machine, next: &mut Machine, rewrites: &[Rewrite]) -> Result<()> {
+    let (context, to) = (task.context, next.vmm_backend);
     if let Some(device) = rewrites.iter().find(|rewrite| !rewrite.from.is_file()) {
         let disk = device.from.display();
         return Err(Failure(format!(
@@ -265,28 +311,23 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
         )));
     }
     // Before qemu-img opens them for anything else.
-    for (at, disk) in Setup::of(&machine).disks().enumerate() {
-        if DiskFormat::of(&machine, disk) == DiskFormat::Qcow2 {
+    for (at, disk) in Setup::of(machine).disks().enumerate() {
+        if DiskFormat::of(machine, disk) == DiskFormat::Qcow2 {
             let backing = if at == 0 { &machine.backing_files[..] } else { &[] };
             check_before_use(disk, backing, "The machine was not switched")?;
         }
     }
-    check_no_snapshots(context, &machine)?;
+    check_no_snapshots(context, machine)?;
     if to == VmmBackend::Native {
-        check_no_raw_snapshots(context, &machine)?;
+        check_no_raw_snapshots(context, machine)?;
     }
-    let _held = hold_for_rewrite(&rewrites)?;
-    if rewrites.is_empty() {
-        // Its disks are what this backend takes, as with a machine whose settings were changed by hand.
-        if to == VmmBackend::Native && !machine.vars.is_empty() {
-            settings_to_raw(context, &machine)?;
-        }
-        next.save_disks(context)?;
-        task.machine = next;
-        return Ok(());
+    let _held = hold_for_rewrite(rewrites)?;
+    if to == VmmBackend::Native && DiskFormat::of_main(machine) == DiskFormat::Raw {
+        direct::check_images(machine, to)?;
     }
-    let bytes = check_all_room(&rewrites)?;
-    let mut setup = Setup { backend: to, backing_files: Vec::new(), ..Setup::of(&machine) };
+    let bytes = check_all_room(rewrites)?;
+    let mut setup =
+        Setup { backend: to, disk_format: next.disk_format, backing_files: Vec::new(), ..Setup::of(machine) };
     let mut left = rewrites.iter();
     let mut to_next = |disk: &mut String| {
         if let Some(rewrite) = left.next() {
@@ -295,12 +336,14 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
     };
     to_next(&mut setup.disk);
     // Whose an extra one is stays as it was.
-    setup.extra_disks.iter_mut().for_each(|disk| to_next(&mut disk.path));
-    setup.give_to(&mut next);
+    for disk in &mut setup.extra_disks {
+        to_next(&mut disk.path);
+    }
+    setup.give_to(next);
     next.check_to_save(context)?;
     let mut made = Vec::new();
-    let done = write_all(task, &rewrites, bytes, setup.clone(), &mut made).and_then(|()| {
-        next = as_saved(context, &machine, &setup)?;
+    let done = write_all(task, rewrites, bytes, setup.clone(), &mut made).and_then(|()| {
+        *next = as_saved(context, machine, &setup)?;
         // The one step that switches it. Anything before this left the machine as it was.
         next.save_disks(context)
     });
@@ -308,24 +351,42 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
     // nobody knows, and the new disks stay.
     let as_it_was = || load(context, &machine.id).is_ok_and(|saved| saved.disk == machine.disk);
     if done.is_err() && as_it_was() {
-        for (part, rewrite) in made.iter().zip(&rewrites) {
+        for (part, rewrite) in made.iter().zip(rewrites) {
             part.give_up();
             KnownFile { path: rewrite.to.clone(), id: part.file.id.clone() }.remove();
         }
-        let _ = old_disk::undo_cut_short(context, &machine);
+        let _ = old_disk::undo_cut_short(context, machine);
     }
-    done?;
-    task.machine = next;
+    publish(task, done)?;
+    backend_changes(context, &task.machine, to)?;
+    cut::point();
+    crate::disk_image::whole::sync_folder(&task.machine.folder(context))?;
     Ok(write_log(context, &format!("{} runs on the {} backend now", machine.id, to.as_str()))?)
+}
+
+/// A failed directory sync can come after rename. Only the settings on disk say what a
+/// later start must use. Never retry a start from a stale task, even after an error.
+fn publish(task: &mut Task, saved: Result<()>) -> Result<()> {
+    task.machine = load(task.context, &task.machine.id)?;
+    saved
 }
 
 /// The machine as it is saved now, on `setup`. Its other settings may have been changed while the disks were
 /// written, which can take long.
 fn as_saved(context: &Context, before: &Machine, setup: &Setup) -> Result<Machine> {
     let mut saved = load(context, &before.id)?;
-    if Setup::of(&saved) != Setup::of(before) || saved.vars != before.vars || saved.tpm != before.tpm {
+    if Setup::of(&saved) != Setup::of(before)
+        || saved.vars != before.vars
+        || saved.tpm != before.tpm
+        || saved.virtio_disk != before.virtio_disk
+        || saved.nvme != before.nvme
+        || saved.virtio_net != before.virtio_net
+        || saved.installing != before.installing
+        || saved.system_drive != before.system_drive
+        || saved.kind != before.kind
+    {
         return Err(Failure::new(
-            "The machine's disks or firmware were changed while they were written again, so it was not switched.",
+            "The machine's disks or firmware changed during the switch, so it was not switched.",
         ));
     }
     setup.give_to(&mut saved);
@@ -351,7 +412,11 @@ fn write_all(
     task.step(&format!("Writing the disk again as {format}, {:.1} GiB", bytes as f64 / GIB as f64));
     for (rewrite, part) in rewrites.iter().zip(&*made) {
         cut::point();
-        convert(&rewrite.from, rewrite.format, &part.file.path)?;
+        if rewrite.copy_raw {
+            copy_raw(&fs::File::open(&rewrite.from)?, &part.file.path, "The switch", &|_| {})?;
+        } else {
+            convert(&rewrite.from, rewrite.format, &part.file.path)?;
+        }
     }
     cut::point();
     for (rewrite, part) in rewrites.iter().zip(&*made) {
@@ -359,13 +424,14 @@ fn write_all(
         part.end();
         cut::point();
     }
-    if to == VmmBackend::Native && !machine.vars.is_empty() {
+    if to == VmmBackend::Native
+        && DiskFormat::of_main(machine) == DiskFormat::Qcow2
+        && !machine.vars.is_empty()
+    {
         settings_to_raw(context, machine)?;
         cut::point();
     }
     old_disk::put_in_force(context, machine)?;
-    cut::point();
-    backend_changes(context, machine, to)?;
     cut::point();
     sync_machine_files(context, machine)
 }

@@ -47,7 +47,7 @@ pub fn collect(context: &Context, machine: &Machine, request: &Request, found: &
         if let Some(since) = run_of(&folder, &machine.id) {
             found.has_run_logs = true;
             found.add_file_if_there(&format!("{place}/jail-note"), &crate::jailing::note_path(&folder));
-            add_all(found, &place, files_since(&folder, &current, "", since));
+            add_all(found, &place, &folder, files_since(&folder, &current, "", since));
             found.notes.push(format!(
                 "The logs in {place} are from the run folder, of the run that started at {}.",
                 local_time(since)
@@ -55,7 +55,7 @@ pub fn collect(context: &Context, machine: &Machine, request: &Request, found: &
         }
         if let Some(since) = kept_run_of(&folder, &machine.id) {
             let kept: Vec<&str> = wanted(&[&KEPT_HOST_LOGS[..], &[GUEST_SERIAL]].concat());
-            add_all(found, &place, files_since(&folder, &kept, KEPT_SUFFIX, since));
+            add_all(found, &place, &folder, files_since(&folder, &kept, KEPT_SUFFIX, since));
         }
     }
     if !found.has_run_logs {
@@ -63,7 +63,7 @@ pub fn collect(context: &Context, machine: &Machine, request: &Request, found: &
         if let Some(started) = kept_started(context, &machine.id) {
             found.has_run_logs = true;
             let names: Vec<&str> = wanted(&kept_names()).into_iter().collect();
-            add_all(found, "runs/kept", files_since(&kept, &names, "", UNIX_EPOCH));
+            add_all(found, "runs/kept", &kept, files_since(&kept, &names, "", UNIX_EPOCH));
             found.notes.push(format!(
                 "No run folder holds this machine's last run, so runs/kept is the copy the app kept of it. \
                  That run started at {started}."
@@ -77,10 +77,15 @@ pub fn collect(context: &Context, machine: &Machine, request: &Request, found: &
     }
 }
 
-fn add_all(found: &mut Collection, place: &str, files: Vec<(String, std::path::PathBuf)>) {
-    for (name, path) in files {
+fn add_all(
+    found: &mut Collection,
+    place: &str,
+    folder: &std::path::Path,
+    files: Vec<(String, std::path::PathBuf)>,
+) {
+    for (name, _path) in files {
         let before = found.items.len();
-        found.add_run_file(&format!("{place}/{name}"), &path);
+        found.add_run_file_in(&format!("{place}/{name}"), folder, &name);
         // Apps write what they like to logcat, an account's address among it.
         if name == GUEST_LOGCAT
             && let Some(item) = found.items.get_mut(before)
@@ -255,5 +260,72 @@ mod tests {
         collect(&context, &Machine::new("w11", "W11", "/d", "/v"), &request(true), &mut found);
         assert!(!found.has_run_logs);
         assert!(found.notes.iter().any(|note| note.contains("no logs of this machine running")));
+    }
+
+    #[test]
+    fn native_helper_logs_and_previous_vmm_output_are_collected() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let folder = context.run_folder(Some(slots::first()));
+        fs::create_dir_all(&folder).unwrap();
+        crate::run_files::plant_note(&folder, MACHINE_NOTE, "nat");
+        crate::run_files::plant_note(&folder, "run-machine.1", "nat");
+        let expected = [
+            "bus-net.log",
+            "bus-bridge.log",
+            "bus-audio.log",
+            "bus-fs.log",
+            "bus-usb.log",
+            "bus-swtpm.log",
+            "virgl-worker.log",
+            "nvfwd-worker.log",
+            "vm-gpupv.out.1",
+        ];
+        for name in expected {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let mut found = Collection::default();
+        collect(&context, &Machine::new("nat", "Native", "/d", "/v"), &request(true), &mut found);
+        let names: Vec<&str> = found.names().collect();
+        for name in expected {
+            assert!(names.contains(&format!("runs/slot-0/{name}").as_str()), "missing {name} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn native_swtpm_log_under_tpm_subdir_is_collected_and_kept_without_following_links() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let folder = context.run_folder(Some(slots::first()));
+        fs::create_dir_all(folder.join("tpm")).unwrap();
+        crate::run_files::plant_note(&folder, MACHINE_NOTE, "nat");
+        fs::write(folder.join("tpm/swtpm.log"), "swtpm started\n").unwrap();
+
+        let machine = Machine::new("nat", "Native", "/d", "/v");
+        let mut found = Collection::default();
+        collect(&context, &machine, &request(true), &mut found);
+        assert_eq!(found.names().collect::<Vec<_>>(), ["runs/slot-0/tpm/swtpm.log"]);
+        assert_eq!(found.items[0].text, "swtpm started\n");
+
+        // `keep_run` preserves `tpm/swtpm.log` for post-reboot reports too (when runtime and notes are gone).
+        keep_run(&context, &folder).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        fs::remove_dir_all(crate::paths::notes_beside(&folder)).unwrap();
+        let mut kept_found = Collection::default();
+        collect(&context, &machine, &request(true), &mut kept_found);
+        assert_eq!(kept_found.names().collect::<Vec<_>>(), ["runs/kept/tpm/swtpm.log"]);
+        assert_eq!(kept_found.items[0].text, "swtpm started\n");
+
+        // A symlinked `tpm` directory inside the run folder must never be followed.
+        fs::create_dir_all(&folder).unwrap();
+        crate::run_files::plant_note(&folder, MACHINE_NOTE, "nat");
+        let elsewhere = scratch.path("elsewhere-tpm");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("swtpm.log"), "secret outside run").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join("tpm")).unwrap();
+        let mut symlinked = Collection::default();
+        collect(&context, &machine, &request(true), &mut symlinked);
+        assert!(symlinked.items.iter().all(|item| !item.text.contains("secret outside run")));
+        assert!(!symlinked.names().any(|name| name.contains("swtpm.log")));
     }
 }

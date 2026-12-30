@@ -16,14 +16,14 @@ pub fn watch_for_end() -> io::Result<()> {
     watch(&[libc::SIGTERM, libc::SIGINT])
 }
 
-/// As [`watch_for_end`], and for SIGHUP, which a login session that ends can send as well. A program started
-/// with hangups ignored, as with `nohup`, goes on ignoring them.
+/// A login session can send SIGHUP as well as SIGTERM to the storage supervisor. Started with hangups
+/// ignored, as with `nohup`, it goes on ignoring them, as the VMM beside it does.
 pub fn watch_for_logout() -> io::Result<()> {
     watch_for_end()?;
     if hangups_ignored() { Ok(()) } else { watch(&[libc::SIGHUP]) }
 }
 
-fn hangups_ignored() -> bool {
+pub fn hangups_ignored() -> bool {
     // SAFETY: with no new action this only reads the current one into zeroed memory.
     unsafe {
         let mut now: libc::sigaction = std::mem::zeroed();

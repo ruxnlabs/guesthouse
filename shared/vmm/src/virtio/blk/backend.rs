@@ -129,6 +129,12 @@ pub trait BlockBackend: Send + Sync {
     unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()>;
 
     fn flush(&self) -> io::Result<()>;
+
+    /// A pause or shutdown cannot wait for the user to continue the machine.
+    fn flush_for_host(&self) -> io::Result<()> {
+        self.flush()
+    }
+
     fn discard(&self, offset: u64, len: u64) -> io::Result<()>;
     fn write_zeroes(&self, offset: u64, len: u64, unmap: bool) -> io::Result<()>;
 }

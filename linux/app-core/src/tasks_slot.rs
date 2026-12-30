@@ -1,7 +1,7 @@
 //! Slot state, human-readable refusal reasons, and free-slot choice for [`crate::tasks`].
 
 use crate::context::Context;
-use crate::processes::{MemoryState, running_slots, slot_memory};
+use crate::processes::{MemoryState, any_vm_slots, running_slots, slot_memory, slot_memory_occupied};
 use crate::slots;
 use crate::tasks::{read_task, task_alive};
 use guesthouse_daemon::slot::{SLOTS, Slot};
@@ -167,13 +167,18 @@ pub fn no_slot_reason(context: &Context) -> Option<NoSlot> {
     }
 }
 
-/// The lowest slot with no VM, no task, nothing left behind and no other VM on its memory.
+/// The lowest slot with no VM (of any install), no live task, and no held shared memory.
+/// Leftover helpers without a VM do not block a slot: the next start cleans them up.
 pub fn free_slot(context: &Context) -> Option<Slot> {
-    let running = running_slots(context);
-    let is_free = |slot: &Slot| slot_state(context, &running, *slot) == SlotState::Free;
     // A window started with a slot named keeps to it, so it can stay clear of the others.
-    if let Some(slot) = fixed_slot(context) {
-        return Some(slot).filter(is_free);
-    }
-    slots::all().find(is_free)
+    let candidates: Vec<Slot> = match fixed_slot(context) {
+        Some(slot) => vec![slot],
+        None => slots::all().collect(),
+    };
+    let busy_vms = any_vm_slots(context, &candidates);
+    candidates.into_iter().find(|slot| {
+        !busy_vms.contains(&slot.number())
+            && !task_alive(context, &read_task(context, Some(*slot)))
+            && !slot_memory_occupied(context, *slot)
+    })
 }

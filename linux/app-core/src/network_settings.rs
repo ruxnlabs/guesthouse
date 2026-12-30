@@ -4,6 +4,9 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::library::unused_mac;
 use crate::machine::{Kind, Machine, load_all};
+use crate::native_vmm::{
+    BUS_BRIDGE_PID_FILE, BUS_NET_PID_FILE, LEGACY_KOSM_BRIDGE_PID_FILE, LEGACY_KOSM_NET_PID_FILE,
+};
 use crate::network::{self, Forward, InUse, Mode, Protocol};
 use crate::only_through;
 use crate::processes::running_vms;
@@ -220,20 +223,52 @@ pub fn network_start_problems(context: &Context, machine: &Machine, others: &[Ma
     found
 }
 
+/// Whether `<notes>/network-cut` is a non-empty plain file (never following symlinks).
+/// Native `net-helper` pre-creates an empty file before entering its sandbox and writes a notice
+/// only once its `--only-through` interface vanishes; QEMU's guard creates it with a notice on cut.
+fn cut_noted(notes_folder: &std::path::Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = notes_folder.join(CUT_FILE);
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(&path)
+    else {
+        return false;
+    };
+    file.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 /// What this running machine's network really is, or `None` if it's off. It may not be what the
-/// settings say now: they can change while it runs, and passt can be removed. A passt held to one
-/// interface has its guard leave a file in the run folder once that interface has gone. Only a start
-/// with a guard clears that file, so one left by an earlier machine says nothing of a machine that
-/// isn't held to an interface.
+/// settings say now: they can change while it runs, and passt can be removed. A passt or native
+/// net helper held to one interface leaves a notice in `<notes>/network-cut` once that interface
+/// has gone. Only a start with that guard clears that file, so one left by an earlier machine says
+/// nothing of a machine that isn't held to an interface.
 pub fn network_in_use(context: &Context, machine: &Machine) -> Option<InUse> {
     let running = running_vms(context);
     let (slot, qemu) = running.iter().find(|(_, qemu)| qemu.runs(machine))?;
-    let found = network::in_use_of(&qemu.words)?;
-    let cut = slots::all()
-        .find(|known| known.number() == *slot)
-        .is_some_and(|slot| context.paths.notes_folder(slot).join(CUT_FILE).exists());
+    let slot_ref = slots::all().find(|known| known.number() == *slot);
+    let found = if qemu.is_native_vmm() {
+        let (net_words, bridge_words) = slot_ref.map_or((None, None), |slot| {
+            let notes = context.paths.notes_folder(slot);
+            let read = |file: &str| {
+                let pid = crate::processes::verified_noted_pid(&context.processes, &notes.join(file))?;
+                crate::processes::process_words(context, pid)
+            };
+            // A machine that an earlier version started still has the notes under their old names.
+            let either = |files: [&str; 2]| files.into_iter().find_map(&read);
+            (
+                either([BUS_NET_PID_FILE, LEGACY_KOSM_NET_PID_FILE]),
+                either([BUS_BRIDGE_PID_FILE, LEGACY_KOSM_BRIDGE_PID_FILE]),
+            )
+        });
+        network::native_in_use_of(&qemu.words, net_words.as_deref(), bridge_words.as_deref())?
+    } else {
+        network::in_use_of(&qemu.words)?
+    };
+    let cut = slot_ref.is_some_and(|slot| cut_noted(&context.paths.notes_folder(slot)));
     let held = !machine.only_through.is_empty();
-    Some(if found == InUse::Passt && held && cut { InUse::Cut } else { found })
+    let can_cut = matches!(found, InUse::Passt | InUse::NativeNat);
+    Some(if can_cut && held && cut { InUse::Cut } else { found })
 }
 
 #[cfg(test)]
@@ -426,5 +461,111 @@ mod tests {
         let reserved = reserved_ports();
         assert!(slots::all().all(|slot| reserved.contains_key(&slot.debug_port().into())));
         assert!(!reserved.contains_key(&18765), "QEMU picks the agent's port when it starts");
+    }
+
+    #[test]
+    fn native_network_in_use_reads_helper_modes_and_non_empty_cut_note() {
+        use crate::native_vmm::{BRIDGE_HELPER_SOCKET, NET_HELPER_SOCKET};
+        use crate::processes::stand_in::fake_process;
+        use guesthouse_jail::launch::start_time;
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = Machine {
+            kind: Kind::Plain,
+            vmm_backend: VmmBackend::Native,
+            only_through: "wg0".into(),
+            ..Machine::new("n", "Native", "/vm/d.raw", "/vm/v.fd")
+        };
+        let run = context.run_folder(None);
+        let notes = context.notes_folder(None);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        let vmm_sock = run.join(crate::vmm_control::VMM_CONTROL_SOCKET).display().to_string();
+        let net_sock = run.join(NET_HELPER_SOCKET).display().to_string();
+        let bridge_sock = run.join(BRIDGE_HELPER_SOCKET).display().to_string();
+
+        let note_pid = |file: &str, pid: u32| {
+            let stat = std::fs::read_to_string(context.processes.join(format!("{pid}/stat"))).unwrap();
+            let started = start_time(&stat).unwrap();
+            std::fs::write(notes.join(file), format!("{pid} {started}\n")).unwrap();
+        };
+
+        // Native NAT held to wg0 with empty pre-created cut file -> NativeNat.
+        fake_process(
+            &context,
+            60,
+            &[
+                "/bin/guesthouse-vmm",
+                "--vmm-sock",
+                &vmm_sock,
+                "--disk",
+                "/vm/d.raw",
+                "--net-helper-sock",
+                &net_sock,
+            ],
+            &[],
+            "",
+        );
+        fake_process(
+            &context,
+            61,
+            &["/bin/guesthouse-bus-helper", "net-helper", "--socket", &net_sock, "--only-through", "wg0"],
+            &[],
+            "",
+        );
+        note_pid(BUS_NET_PID_FILE, 61);
+        std::fs::write(notes.join(CUT_FILE), "").unwrap();
+        assert_eq!(network_in_use(&context, &machine), Some(InUse::NativeNat));
+
+        // Symlink at network-cut is never followed.
+        let target = scratch.write("outside", "cut\n");
+        std::fs::remove_file(notes.join(CUT_FILE)).unwrap();
+        std::os::unix::fs::symlink(&target, notes.join(CUT_FILE)).unwrap();
+        assert_eq!(network_in_use(&context, &machine), Some(InUse::NativeNat));
+
+        // Non-empty plain file at <notes>/network-cut -> Cut.
+        std::fs::remove_file(notes.join(CUT_FILE)).unwrap();
+        std::fs::write(notes.join(CUT_FILE), "wg0 went away\n").unwrap();
+        assert_eq!(network_in_use(&context, &machine), Some(InUse::Cut));
+
+        // Restricted helper (including one carrying a private share channel) -> Restricted (never Cut).
+        fake_process(
+            &context,
+            61,
+            &[
+                "/bin/guesthouse-bus-helper",
+                "net-helper",
+                "--socket",
+                &net_sock,
+                "--restrict",
+                "1",
+                "--share-channel",
+                "10.0.2.4:80:15",
+            ],
+            &[],
+            "",
+        );
+        note_pid(BUS_NET_PID_FILE, 61);
+        assert_eq!(network_in_use(&context, &machine), Some(InUse::Restricted));
+
+        // Bridge helper -> Bridge.
+        fake_process(
+            &context,
+            62,
+            &["/bin/guesthouse-bus-helper", "net-helper", "--socket", &bridge_sock, "--bridge", "br0"],
+            &[],
+            "",
+        );
+        note_pid(BUS_BRIDGE_PID_FILE, 62);
+        assert_eq!(network_in_use(&context, &machine), Some(InUse::Bridge));
+
+        // The same machine, started before the notes had their new names.
+        for (new, old) in
+            [(BUS_NET_PID_FILE, LEGACY_KOSM_NET_PID_FILE), (BUS_BRIDGE_PID_FILE, LEGACY_KOSM_BRIDGE_PID_FILE)]
+        {
+            std::fs::rename(notes.join(new), notes.join(old)).unwrap();
+        }
+        assert_eq!(network_in_use(&context, &machine), Some(InUse::Bridge));
     }
 }

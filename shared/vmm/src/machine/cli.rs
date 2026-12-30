@@ -140,6 +140,15 @@ impl MachineConfig {
                     let v = next_val("--disk-queues", &mut iter)?;
                     cfg.disk_queues = v.parse::<u16>().map_err(|_| format!("invalid --disk-queues '{v}'"))?;
                 }
+                #[cfg(target_os = "linux")]
+                "--on-disk-full" => {
+                    let v = next_val("--on-disk-full", &mut iter)?;
+                    cfg.pause_on_disk_full = match v.as_str() {
+                        "pause" => true,
+                        "report" => false,
+                        _ => return Err("expected --on-disk-full pause or report".into()),
+                    };
+                }
                 "--disk-flush" => {
                     let v = next_val("--disk-flush", &mut iter)?;
                     cfg.disk_flush = BlockFlushMode::parse(&v)?;
@@ -687,9 +696,11 @@ Options:
                                   signature, until this process ends (default: 0)
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
-                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
-                                  for a host drive left open, is Linux only. On Windows it is
-                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it
+                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"|\"nbd-image\"} for \"path\",
+                                  for a host drive or an image left open, is Linux only. On Windows it is
+                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it.
+                                  A throwaway nbd-image needs a read-only export, \"cow\":\"overlay\" and a
+                                  nameless file in \"scratch_fd\"
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
@@ -702,6 +713,11 @@ Options:
   --disk-controller <virtio|nvme> Primary boot disk controller, on Linux also sata (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
   --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
+  --on-disk-full <action>         Linux: report (default) or pause on a full host disk
+                                  Continue retries held writes, zeroes and discards.
+                                  If space runs out only on flush, even with qcow2,
+                                  the guest gets an error. A retry cannot prove the
+                                  earlier writes reached disk, so the VM ends as unsaved.
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
@@ -799,7 +815,8 @@ Options:
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation
-  --smm <auto|on|off>             x86_64 Q35 System Management Mode policy (default: auto)
+  --smm <auto|on|off>             x86_64 Q35 System Management Mode policy (default: auto). Firmware built without
+                                  SMM needs off, or it loses its variables. Firmware built for it hangs with off
   --hyperv [auto|on|off]          Hyper-V enlightenments and VMBus policy (default: auto)
   --gpupv-iomem-fd <fd>           Pre-opened sealed memfd for GPU-PV VMBus IOMEM window (>= 3)
   --iommufd <fd>                  Pre-opened /dev/iommu file descriptor for VFIO passthrough (>= 3; Linux x86_64)

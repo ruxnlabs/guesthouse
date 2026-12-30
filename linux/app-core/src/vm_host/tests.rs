@@ -24,7 +24,8 @@ pub(super) const PRETEND_LIFE_SECONDS: u32 = 60;
 const NOTICE_WITHIN: Duration = Duration::from_secs(1);
 
 /// Time that moves when something sleeps, so a test doesn't sit out the wait for an agent. A real
-/// process still needs a moment, so each sleep gives it a little of the real thing.
+/// process still needs a moment, so each sleep gives it a little of the real thing: the wait for a daemon
+/// is over a second then, which its script has long enough of on a busy PC too.
 #[derive(Default)]
 struct QuickClock(AtomicU64);
 
@@ -35,7 +36,7 @@ impl Clock for QuickClock {
 
     fn sleep(&self, time: Duration) {
         self.0.fetch_add(time.as_millis() as u64, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(4));
     }
 }
 
@@ -234,6 +235,67 @@ fn a_daemon_that_stops_says_why_and_no_qemu_is_started() {
     assert!(!marker.exists());
 }
 
+/// As when the card's driver hangs while the daemon opens the card.
+#[test]
+fn a_daemon_that_is_never_ready_ends_the_start_and_goes() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let (daemon_pid, qemu_pid) = pretend_programs(&scratch, &mut context);
+    let daemon =
+        format!("#!/bin/sh\necho $$ > {}\nexec sleep {PRETEND_LIFE_SECONDS}\n", daemon_pid.display());
+    scratch.program("bin/guesthouse-daemon", &daemon);
+    let (machine, plan) = windows_plan(&context);
+    let started = thread::scope(|scope| {
+        let start = scope.spawn(|| LocalHost::new(&context).start(&plan, &machine));
+        let end = Instant::now() + NOTICE_WITHIN * 10;
+        while !start.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let in_time = start.is_finished();
+        let left = left_running(&daemon_pid);
+        end_pretend_program(&daemon_pid);
+        assert!(in_time, "the start waited on and on");
+        assert_eq!(left, None, "the daemon was left running");
+        start.join().unwrap()
+    });
+    let said = started.unwrap_err().0;
+    assert!(said.contains("not ready after 60 seconds"), "{said}");
+    assert!(!qemu_pid.exists(), "QEMU was started without its daemon");
+}
+
+/// One inside its driver ends for no signal. A program that ignores them stands in for it.
+#[test]
+fn a_daemon_that_does_not_end_is_said_and_no_stop_passes_for_a_clean_one() {
+    use crate::processes::stand_in::fake_process;
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+    let ready = scratch.path("ready");
+    let script = format!("trap '' TERM; touch {}; sleep {PRETEND_LIFE_SECONDS}", ready.display());
+    let mut stuck = Command::new("sh").args(["-c", &script]).spawn().unwrap();
+    let end = Instant::now() + NOTICE_WITHIN;
+    while !ready.exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let daemon = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+    let runtime = context.paths.runtime.display().to_string();
+    fake_process(&context, stuck.id(), &[&daemon, &runtime], &["GUESTHOUSE_SLOT=0"], "");
+
+    let host = LocalHost::new(&context);
+    let released = host.release();
+    let stopped = host.stop(&gpu_machine(), 1);
+    fs::remove_dir_all(context.processes.join(stuck.id().to_string())).unwrap();
+    let after = host.release();
+    // Its sleep goes by itself.
+    let _ = stuck.kill();
+    let _ = stuck.wait();
+    assert!(released.unwrap_err().0.contains("has not ended"));
+    assert!(stopped.unwrap_err().0.contains("has not ended"));
+    assert_eq!(after, Ok(()), "once it has gone all is well");
+}
+
 #[test]
 fn release_frees_memory_only_when_no_other_vm_has_it() {
     let scratch = Scratch::new();
@@ -253,6 +315,69 @@ fn release_frees_memory_only_when_no_other_vm_has_it() {
     fs::remove_dir_all(context.processes.join("300")).unwrap();
     host.release().unwrap();
     assert!(!memory.exists());
+}
+
+#[test]
+fn release_never_stops_the_gpu_daemon_while_a_qemu_or_native_vm_runs() {
+    use crate::processes::stand_in::fake_process;
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+
+    let mut daemon_proc = Command::new("sleep").arg(PRETEND_LIFE_SECONDS.to_string()).spawn().unwrap();
+    let mut vm_proc = Command::new("sleep").arg(PRETEND_LIFE_SECONDS.to_string()).spawn().unwrap();
+
+    let daemon_bin = context.paths.binary(crate::daemon::DAEMON_PROGRAM).display().to_string();
+    let runtime = context.paths.runtime.display().to_string();
+    fake_process(&context, daemon_proc.id(), &[&daemon_bin, &runtime], &["GUESTHOUSE_SLOT=0"], "");
+
+    let run_dir = context.run_folder(None);
+    let qemu_bin = context.paths.qemu.display().to_string();
+    let qmp_sock = format!("unix:{}/qmp.sock,server=on", run_dir.display());
+    fake_process(&context, vm_proc.id(), &[&qemu_bin, "-qmp", &qmp_sock], &[], "");
+
+    let host = LocalHost::new(&context);
+    assert!(host.release().is_err(), "release must report an error while QEMU is running");
+    thread::sleep(Duration::from_millis(50));
+    let alive_with_qemu = daemon_proc.try_wait().unwrap().is_none();
+
+    let vmm_sock = run_dir.join(VMM_CONTROL_SOCKET).display().to_string();
+    let run_dir_str = run_dir.display().to_string();
+    fake_process(
+        &context,
+        vm_proc.id(),
+        &["/usr/libexec/guesthouse/guesthouse-vmm", "--run-dir", &run_dir_str, "--vmm-sock", &vmm_sock],
+        &[],
+        "",
+    );
+    assert!(host.release().is_err(), "release must report an error while native VMM is running");
+    thread::sleep(Duration::from_millis(50));
+    let alive_with_native = daemon_proc.try_wait().unwrap().is_none();
+
+    fs::remove_dir_all(context.processes.join(vm_proc.id().to_string())).unwrap();
+    // The pretend `/proc` goes on showing the daemon, so this says it is still there.
+    let _ = host.release();
+    let end = Instant::now() + NOTICE_WITHIN;
+    let mut ended_when_off = false;
+    while Instant::now() < end {
+        if daemon_proc.try_wait().unwrap().is_some() {
+            ended_when_off = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = vm_proc.kill();
+    let _ = vm_proc.wait();
+    let _ = daemon_proc.kill();
+    let _ = daemon_proc.wait();
+
+    assert!(alive_with_qemu, "release stopped the GPU daemon while QEMU was running");
+    assert!(alive_with_native, "release stopped the GPU daemon while native guesthouse-vmm was running");
+    assert!(ended_when_off, "release should stop the GPU daemon once no VM runs in the slot");
 }
 
 #[test]

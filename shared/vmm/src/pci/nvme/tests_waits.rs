@@ -174,3 +174,22 @@ fn an_admin_command_does_not_miss_the_room_that_another_processor_makes_as_it_fi
         assert_eq!(h.reap_cqe(ACQ_GPA, 0, &mut head, &mut phase, COMPLETIONS), (cid, 0, NVME_SUCCESS));
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_keeps_the_nvme_write_and_its_fua_until_continue() {
+    let full = crate::storage::write_errors::space_tests::FullDisk::new();
+    let mut h = NvmeTestHarness::with_backend(4, full.disk.clone());
+    let _hold = full.hold();
+    h.enable_controller(0);
+    create_io_q1(&mut h, QUEUE);
+    h.write_sqe(IO_SQ1_GPA, 0, IO_WRITE, 0, 1, WR_DATA_BASE, 0, 0, 0, 7 | (1 << 30), 0);
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, 1);
+    full.still_full();
+    assert_eq!(h.nvme.wr_bytes(), 0);
+    assert!(h.nvme.sync(Duration::ZERO).is_err());
+    full.resume(|| h.nvme.sync(SOON).map_err(|e| e.to_string()));
+    assert_eq!(h.reap_cqe(super::tests::IO_CQ1_GPA, 1, &mut 0, &mut 1, QUEUE), (0, 0, NVME_SUCCESS));
+    assert_eq!(h.nvme.wr_bytes(), 4096);
+    assert!(full.inner.flushes() >= 2);
+}

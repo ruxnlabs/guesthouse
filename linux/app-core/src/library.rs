@@ -317,7 +317,7 @@ pub struct Extras {
     /// Folders Defender's real-time scanning leaves out, which the user turned on. Windows only.
     pub scan_exclusions: Vec<String>,
     /// What runs it. None is QEMU, unless `GUESTHOUSE_VMM_BACKEND` says that this program's machines are
-    /// the native backend's. Windows is installed on QEMU whatever this says, and moves at the install's end.
+    /// the native backend's. By default Windows moves there at the end of its QEMU install.
     pub backend: Option<VmmBackend>,
 }
 
@@ -334,9 +334,11 @@ impl Extras {
 
 /// The new machine on the native backend, with the raw disk it takes. The settings say so, as a start from
 /// another program goes by them.
-fn on_native(machine: Machine) -> Machine {
+fn made_for_native(machine: Machine, direct: bool) -> Machine {
     let disk = Path::new(&machine.disk).with_file_name(RAW_DISK_FILE).to_string_lossy().into_owned();
-    Machine { vmm_backend: VmmBackend::Native, disk, ..machine }
+    let backend =
+        if machine.kind == Kind::Windows && !direct { VmmBackend::Qemu } else { VmmBackend::Native };
+    Machine { vmm_backend: backend, disk, disk_format: Some(DiskFormat::Raw), ..machine }
 }
 
 /// [`create`] for a machine that has a recipe. The cap is held to the same limit a setting is, and what
@@ -361,16 +363,20 @@ pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Resu
         return Err(Failure(problem));
     }
     extras.check_backend(new.kind)?;
+    let direct =
+        extras.is_native() && new.kind == Kind::Windows && crate::native_limits::direct_windows_install();
     let machine = Machine {
+        netvsp: direct,
         vram_gib: extras.vram_gib,
         windows_server: extras.windows_server.clone(),
         ..planned(context, new)
     };
     if extras.is_native() {
-        crate::native_limits::check_native(context, &machine)?;
+        crate::native_limits::check_native(context, &machine).map_err(|why| {
+            if direct { Failure(format!("{} {}", why.0, crate::native_limits::QEMU_SETUP)) } else { why }
+        })?;
     }
-    let native_now = extras.is_native() && new.kind != Kind::Windows;
-    let machine = if native_now { on_native(machine) } else { machine };
+    let machine = if extras.is_native() { made_for_native(machine, direct) } else { machine };
     let folder = context.paths.machines.join(&machine.id);
     if let Some(problem) = create_problems(context, new, &machine)?.into_iter().next() {
         return Err(Failure(problem));
@@ -409,7 +415,7 @@ fn make_files(context: &Context, new: &NewMachine, machine: &Machine, extras: &E
     if machine.kind == Kind::Windows {
         write_access(context, machine, &new.access)?;
         crate::lean::write_lean(context, machine, extras.lean)?;
-        if extras.is_native() {
+        if extras.is_native() && !machine.netvsp {
             crate::made_for_native::keep(context, machine)?;
         }
         crate::scan_exclusions::write_exclusions(context, machine, &extras.scan_exclusions)?;
@@ -569,6 +575,14 @@ fn folder_to_delete(context: &Context, machine: &Machine) -> Result<PathBuf> {
     own_files::remove_unfinished(context, machine)?;
     let others = disk_users::others_in_folder(context, machine);
     if !others.is_empty() {
+        // The list has the disk of a switch in it too, but doesn't say how to let go of it.
+        let kept = crate::old_disk::old_disk(context, machine);
+        if kept.is_some_and(|old| {
+            old.kept.disks().any(|disk| others.iter().any(|other| other == Path::new(disk)))
+        }) && let Some(problem) = kept_disk_problem(context, machine)
+        {
+            return Err(problem);
+        }
         return Err(Failure(format!(
             "Nothing was deleted, as the machine's folder has other files in it: {}. Move away what you want to \
              keep, and delete the rest.",
@@ -586,6 +600,16 @@ fn forget(context: &Context, machine: &Machine) {
     crate::app_windows::launcher::remove_all(context, machine);
 }
 
+/// The disk a switch of the backend left is the user's way back, so it goes only by their word.
+fn kept_disk_problem(context: &Context, machine: &Machine) -> Option<Failure> {
+    let old = crate::old_disk::old_disk(context, machine)?;
+    Some(Failure(format!(
+        "{} is still kept from before the last switch of its backend. Have the machine forget it first: \
+         guesthouse-vm old-disk {} forget.",
+        old.kept.disk, machine.id
+    )))
+}
+
 /// Forgets a machine whose files live elsewhere. Only its own settings file goes.
 pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
     if let Some(problem) = removal_problem(context, machine) {
@@ -601,13 +625,8 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
             "Delete its snapshots first. They are inside the disk, which stays."
         }));
     }
-    if let Some(old) = crate::old_disk::old_disk(context, machine) {
-        let kept = &old.kept.disk;
-        return Err(Failure(format!(
-            "{kept} is still kept from before the last switch of its backend. Have the machine forget it first: \
-             guesthouse-vm old-disk {} forget.",
-            machine.id
-        )));
+    if let Some(problem) = kept_disk_problem(context, machine) {
+        return Err(problem);
     }
     let folder = machine.folder(context);
     let snapshots = snapshots_folder(context, machine);

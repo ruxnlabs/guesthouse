@@ -916,3 +916,15 @@ fn copy_with_cp_and_shares_blocks_handle_mixed_nocow_directories() {
         assert_eq!(fs::read(src_path).unwrap(), expected_bytes, "src mutated after writing {name}");
     }
 }
+
+/// As on a drive of another PC that has gone away.
+#[test]
+fn a_disk_that_does_not_answer_is_not_waited_for_and_may_be_in_use() {
+    let scratch = Scratch::new();
+    let hangs = scratch.program("qemu-img", "#!/bin/sh\nexec sleep 60\n").display().to_string();
+    let started = std::time::Instant::now();
+    let looked = look(&hangs, "0.2", "/far/disk.qcow2", DiskFormat::Qcow2).unwrap();
+    assert!(started.elapsed().as_secs() < 30 && !looked.status.success());
+    let refused = in_use_by(&looked, "/far/disk.qcow2", DISK_IN_USE).unwrap().0;
+    assert!(refused.contains("/far/disk.qcow2") && refused.contains("doesn't answer"), "{refused}");
+}

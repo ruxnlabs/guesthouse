@@ -6,6 +6,7 @@ use crate::backend::{GuestRam, VirglBackend};
 use crate::engine::{DispatchResult, Engine};
 use crate::proto::*;
 use crate::scanout::Publisher;
+use crate::stats::StatsListener;
 use crate::{Config, edid, jail};
 use guesthouse_gpu_worker_proto::{MAX_GPU_WORKER_PAYLOAD, WorkerFrameHeader};
 use std::io::{self, ErrorKind, Write};
@@ -168,6 +169,7 @@ pub(crate) fn serve(
     cfg: &Config,
     backend: Box<dyn VirglBackend>,
     publisher: Option<Publisher>,
+    stats: Option<StatsListener>,
 ) -> io::Result<()> {
     jail::verify_peer(stream.as_fd())?;
     let Some(Packet { op: VIRGL_OP_HELLO, data, fd: Some(fd) }) = receive(&stream)? else {
@@ -192,7 +194,7 @@ pub(crate) fn serve(
         return Err(invalid("invalid display or hostmem size"));
     }
     let ram = GuestRam::new(fd, std::mem::take(&mut hello.ram_spans))?;
-    let mut engine = Engine::new(&hello, ram, backend, publisher);
+    let mut engine = Engine::new(&hello, ram, backend, publisher, stats);
     let ready = engine.ready();
     send(&stream, VIRGL_OP_READY, &ready.encode(), None)?;
     loop {

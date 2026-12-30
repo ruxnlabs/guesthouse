@@ -873,6 +873,7 @@ mod tests {
             started: Some(79),
             step: "Starting".to_owned(),
             error: String::new(),
+            failed: false,
         };
         write_task(&context, None, &running).unwrap();
 

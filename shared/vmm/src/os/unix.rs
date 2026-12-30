@@ -106,6 +106,22 @@ pub fn ignore_sigpipe() {
     }
 }
 
+/// The signals that ask a machine to end with its last saves. SIGHUP comes from a session that ends, and
+/// not at all to whoever was started with it ignored, as with `nohup`.
+#[cfg(target_os = "linux")]
+pub(crate) fn ending_signals() -> Vec<libc::c_int> {
+    let mut signals = vec![libc::SIGTERM, libc::SIGINT];
+    // SAFETY: with no new action this only reads the current one into zeroed memory.
+    let ignored = unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    };
+    if !ignored {
+        signals.push(libc::SIGHUP);
+    }
+    signals
+}
+
 /// Suppress `SIGPIPE` on a socket descriptor (`SO_NOSIGPIPE` on macOS, no-op on Linux).
 #[inline]
 pub fn disable_sigpipe(fd: RawFd) {

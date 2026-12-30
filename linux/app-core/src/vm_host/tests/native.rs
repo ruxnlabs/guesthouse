@@ -671,7 +671,7 @@ fn native_virgl_worker_creates_private_cache_sets_vendor_env_and_stops_cleanly()
     let ready_flag = scratch.path("virgl-vmm-ready");
 
     let virgl_script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         virgl_args.display(),
         virgl_env.display(),
         virgl_pid.display()

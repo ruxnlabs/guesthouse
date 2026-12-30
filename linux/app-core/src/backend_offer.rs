@@ -4,10 +4,11 @@
 
 use crate::actions::{leave_virtio, virtio_disk_is_leaving};
 use crate::backend_switch::{
-    check_all_room, check_no_raw_snapshots, check_no_snapshots, check_off, check_to_native,
-    first_start_is_due, rewrites, wanted,
+    check_all_room, check_formats, check_no_raw_snapshots, check_no_snapshots, check_off, check_to_native,
+    direct, first_start_is_due, rewrites, wanted,
 };
 use crate::context::Context;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::host::GIB;
 use crate::machine::{Kind, Machine};
@@ -69,6 +70,11 @@ pub fn offer(context: &Context, machine: &Machine) -> Option<Offer> {
     Some(Offer { standing, kept: kept(context, machine) })
 }
 
+/// QEMU's qcow2 has to be written again for the native backend, which opens raw disks.
+pub fn copy_only(machine: &Machine) -> bool {
+    DiskFormat::of_main(machine) == DiskFormat::Qcow2 && other(machine) == VmmBackend::Native
+}
+
 /// Only what is looked at without a lock on a disk, as a start could find that one in its way.
 fn stands(context: &Context, machine: &Machine) -> Result<Standing> {
     check_off(context, machine)?;
@@ -86,9 +92,12 @@ fn stands(context: &Context, machine: &Machine) -> Result<Standing> {
             (false, false) => Ok(Standing::OnVirtio),
         };
     }
-    check_no_snapshots(context, machine)?;
-    if to == VmmBackend::Native {
-        check_no_raw_snapshots(context, machine)?;
+    check_formats(machine, to)?;
+    if DiskFormat::of_main(machine) == DiskFormat::Qcow2 {
+        check_no_snapshots(context, machine)?;
+        if to == VmmBackend::Native {
+            check_no_raw_snapshots(context, machine)?;
+        }
     }
     Ok(Standing::Ready)
 }
@@ -108,7 +117,7 @@ fn kept(context: &Context, machine: &Machine) -> Option<Kept> {
 
 /// What a switch to the backend the machine isn't on takes, for the question before it, or why there can't be
 /// one now. It reads through the disks, which holds them for that long.
-pub fn plan(context: &Context, machine: &Machine) -> Result<String> {
+pub fn plan(context: &Context, machine: &Machine, keep_old: bool) -> Result<String> {
     match stands(context, machine)? {
         Standing::Ready => {}
         Standing::Refused(why) => return Err(Failure(why)),
@@ -118,12 +127,26 @@ pub fn plan(context: &Context, machine: &Machine) -> Result<String> {
     }
     let to = other(machine);
     let without = if to == VmmBackend::Native { check_to_native(context, machine)? } else { None };
-    let bytes = check_all_room(&rewrites(machine, &wanted(machine, to)?)?)?;
-    let mut words = format!(
-        "Its disk is written again for the other backend, which takes up to {:.1} GiB and can take some \
-         minutes. The one it has now stays, and the machine can go back to it.",
-        bytes as f64 / GIB as f64
-    );
+    let mut words = if keep_old {
+        check_no_snapshots(context, machine)?;
+        if to == VmmBackend::Native {
+            check_no_raw_snapshots(context, machine)?;
+            if DiskFormat::of_main(machine) == DiskFormat::Raw {
+                direct::check_images(machine, to)?;
+            }
+        }
+        let bytes = check_all_room(&rewrites(machine, &wanted(machine, to)?)?)?;
+        format!(
+            "Its disk is written again for the other backend, which takes up to {:.1} GiB and can take some \
+             minutes. The original disks stay, and the machine can go back to them.",
+            bytes as f64 / GIB as f64
+        )
+    } else {
+        direct::check_images(machine, to)?;
+        "The same disks stay in use. Changes made on either backend stay when you switch back. \
+         No copy is made."
+            .to_owned()
+    };
     if machine.kind == Kind::Windows {
         words.push_str(
             " Windows sees a new network card there, so an address set by hand has to be set again.",
@@ -132,9 +155,7 @@ pub fn plan(context: &Context, machine: &Machine) -> Result<String> {
     if let Some(without) = without {
         words = format!("{words} {without}");
     }
-    if to == VmmBackend::Native {
-        words.push_str(" While it is on the native backend, an older Guesthouse can't open this machine.");
-    }
+    words.push_str(" Older versions of Guesthouse cannot open the new settings, even after switching back.");
     Ok(words)
 }
 

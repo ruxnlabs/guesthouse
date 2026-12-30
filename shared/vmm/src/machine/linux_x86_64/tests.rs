@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -165,14 +168,39 @@ fn pid_file_rejects_fifo_and_truncates_only_regular_files() {
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: cpath is a NUL-terminated path in the test directory.
     assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
-    assert!(write_pid_file(&path).is_err());
+    assert!(RuntimePath::write_pid_file(&path).is_err());
     // With a reader attached even a nonblocking open succeeds. Reject the open FIFO too.
     let _reader = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path).unwrap();
-    assert!(write_pid_file(&path).unwrap_err().contains("regular file"));
+    assert!(RuntimePath::write_pid_file(&path).unwrap_err().contains("regular file"));
     fs::remove_file(&path).unwrap();
     fs::write(&path, "1234567890123456789\n").unwrap();
-    write_pid_file(&path).unwrap();
+    let _pid = RuntimePath::write_pid_file(&path).unwrap();
+    assert!(RuntimePath::write_pid_file(&path).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), format!("{}\n", std::process::id()));
+}
+
+#[test]
+fn a_failed_start_removes_only_its_own_runtime_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid = dir.path().join("vmm.pid");
+    let frames = dir.path().join("frames.sock");
+    let start = |replace: bool| -> Result<(), String> {
+        let _frames = RuntimePath::bind_frames(&frames).unwrap();
+        let _pid = RuntimePath::write_pid_file(&pid)?;
+        if replace {
+            for path in [&pid, &frames] {
+                fs::rename(path, path.with_extension("old")).unwrap();
+                fs::write(path, "another machine").unwrap();
+            }
+        }
+        Err("startup failed".into())
+    };
+    assert_eq!(start(false).unwrap_err(), "startup failed");
+    assert!(!pid.exists() && !frames.exists());
+    assert_eq!(start(true).unwrap_err(), "startup failed");
+    for path in [pid, frames] {
+        assert_eq!(fs::read_to_string(path).unwrap(), "another machine");
+    }
 }
 
 #[test]

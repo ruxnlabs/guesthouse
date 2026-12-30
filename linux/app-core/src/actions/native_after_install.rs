@@ -1,7 +1,7 @@
-//! The end of an install of Windows made for the native backend. Setup has no driver for a network card
-//! there, and nor has the Windows it leaves. The first start on QEMU puts the driver in. So the install runs
+//! The end of a QEMU install of Windows made for the native backend. Setup has no virtio network
+//! driver. The first start on QEMU puts the driver in. So the default install runs
 //! on QEMU up to and with that start, with the disk on NVMe, which both backends have, and then this shuts
-//! Windows down, writes its disk again and starts it on the native backend.
+//! Windows down and starts it on the native backend, keeping the raw disk in place.
 //!
 //! None of it can undo the install. A machine that can't be switched is started on QEMU again, and so is one
 //! that doesn't start on the native backend, from the disk it had. The install then says why. It is tried
@@ -9,8 +9,10 @@
 
 use super::{Task, allow_virtio, leave_virtio, start, start_if_there_is_room, stop};
 use crate::backend_switch::{check_to_native, go_back, switch_when_off};
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::log::write_log;
+use crate::machine::load;
 use crate::made_for_native;
 use crate::old_disk::old_disk;
 use crate::vmm_backend::VmmBackend;
@@ -28,8 +30,13 @@ pub(super) fn after_install(task: &mut Task) {
     }
     let started = std::mem::take(&mut task.error);
     let Err(why) = made_for_it.and_then(|_| to_native(task)) else { return };
-    let _ = write_log(task.context, &format!("{} stays on QEMU: {}", task.machine.id, why.0));
-    let told = [ON_QEMU, &why.0, &started, &task.error].map(str::trim);
+    let where_left = match load(task.context, &task.machine.id) {
+        Ok(saved) if saved.vmm_backend == VmmBackend::Qemu => ON_QEMU,
+        Ok(_) => "Windows is installed. Check its native start before switching it again.",
+        Err(_) => "Windows is installed. Its saved backend could not be read.",
+    };
+    let _ = write_log(task.context, &format!("{} {where_left} {}", task.machine.id, why.0));
+    let told = [where_left, &why.0, &started, &task.error].map(str::trim);
     task.error = told.into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
 }
 
@@ -50,20 +57,31 @@ fn to_native(task: &mut Task) -> Result<()> {
     check_to_native(task.context, &task.machine)?;
     task.step(STEP);
     stop(task)?;
-    if let Err(why) = switch_when_off(task, VmmBackend::Native) {
+    // Finish old installs on their original terms. New ones start on raw even during Setup.
+    let legacy =
+        task.machine.disk_format.is_none() && DiskFormat::of_main(&task.machine) == DiskFormat::Qcow2;
+    if let Err(why) = switch_when_off(task, VmmBackend::Native, legacy) {
         return Err(on_qemu_again(task, why));
     }
-    // Windows has met no virtio disk yet, so it can move to the one here.
-    allow_virtio(task.context, &task.machine)?;
     let without = std::mem::take(&mut task.error);
     if let Err(why) = start_if_there_is_room(task, "Windows") {
         let why = Failure(format!("it did not start on the native backend. {}", why.0));
-        let old = old_disk(task.context, &task.machine);
-        let back = old.map_or(Ok(()), |old| go_back(task, &old));
+        if task.pid().is_some() || crate::stopped::was_not_saved(task.context) {
+            return Err(why);
+        }
+        let back = match old_disk(task.context, &task.machine) {
+            Some(old) => go_back(task, &old),
+            None if !legacy => switch_when_off(task, VmmBackend::Qemu, false),
+            None => Err(Failure::new("Its previous disk could not be found.")),
+        };
         return Err(match back {
             Ok(()) => on_qemu_again(task, why),
             Err(failure) => Failure(format!("{} Its disk from QEMU was not put back: {}", why.0, failure.0)),
         });
+    }
+    // The first native start must still use NVMe. Only a running Windows can learn native virtio.
+    if task.pid().is_some() {
+        allow_virtio(task.context, &task.machine)?;
     }
     task.error = [without.as_str(), &task.error].join(" ").trim().to_owned();
     Ok(())
@@ -71,9 +89,19 @@ fn to_native(task: &mut Task) -> Result<()> {
 
 /// Starts the machine where it was, and gives `why` it is there, with what is wrong if that fails too.
 fn on_qemu_again(task: &mut Task, why: Failure) -> Failure {
+    let Ok(saved) = load(task.context, &task.machine.id) else { return why };
+    if saved.vmm_backend != VmmBackend::Qemu
+        || task.pid().is_some()
+        || crate::stopped::was_not_saved(task.context)
+    {
+        return why;
+    }
+    task.machine = saved;
     task.error.clear();
     // Going back lets the starts move the disk to QEMU's virtio, and then it could not be switched again.
-    let _ = leave_virtio(task.context, &task.machine);
+    if let Err(failure) = leave_virtio(task.context, &task.machine) {
+        return Failure(format!("{} {}", why.0, failure.0));
+    }
     match start(task) {
         Ok(()) => why,
         Err(failure) => Failure(format!("{} It did not start on QEMU again: {}", why.0, failure.0)),

@@ -28,6 +28,7 @@ pub struct Key {
     pub busy: bool,
     pub off: bool,
     pub disk: String,
+    pub format: Option<DiskFormat>,
     pub extra: Vec<String>,
     pub drives: Vec<String>,
     pub throwaway: bool,
@@ -44,6 +45,7 @@ impl Key {
             busy: entry.status.busy,
             off: is_off(&entry.status),
             disk: size_file(machine).to_owned(),
+            format: machine.disk_format,
             extra: machine.extra_disks.iter().map(|disk| disk.path.clone()).collect(),
             drives: machine.drives.iter().map(|drive| drive.title()).collect(),
             throwaway: machine.throwaway,
@@ -60,6 +62,7 @@ pub struct Read {
     pub key: Key,
     /// The disk's size in GiB, or why it couldn't be read.
     pub disk: Option<Result<f64, String>>,
+    pub raw_snapshot_cost: Option<String>,
     /// Each extra disk's size, by its path; none where it is missing.
     pub extra: BTreeMap<String, Option<f64>>,
     /// Oldest first, each with when it was taken in words.
@@ -155,6 +158,7 @@ pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> 
     Read {
         key,
         disk,
+        raw_snapshot_cost: guesthouse_app_core::snapshots::raw_cost(machine),
         extra,
         snapshots,
         can_hold: disk_can_hold(machine),

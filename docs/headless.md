@@ -12,6 +12,8 @@ guesthouse-vm pause NAME [--json]
 guesthouse-vm continue NAME [--json]
 guesthouse-vm log NAME
 guesthouse-vm command NAME
+guesthouse-vm backend NAME [native|qemu [--keep-old]]
+guesthouse-vm old-disk NAME [go-back|forget] [--yes]
 guesthouse-vm snapshots NAME [--json]
 guesthouse-vm take-snapshot NAME SNAPSHOT [--json]
 guesthouse-vm go-back NAME [SNAPSHOT] [--yes] [--json]
@@ -89,6 +91,18 @@ Run `enable` first without confirmation. After reviewing the permissions, repeat
 - `stop` asks the guest to shut down and waits. If the guest doesn't shut down in time, the VM is turned off and it says so. `off` is Force Off: the power is cut and the guest gets no chance to save anything.
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
+
+### Pausing on a full host disk
+
+On Linux with the native VMM, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1` for one start. The default is off, and the guest then gets a write error when the host has no space left.
+
+```sh
+GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1 guesthouse-vm start NAME
+```
+
+The VM pauses instead and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. Turning the VM off instead loses the write.
+
+If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends. Writes are slower with this on: about a third in a test of the disk code alone.
 
 ### Trying Hyper-V sockets on Linux
 
@@ -188,7 +202,7 @@ A GPU machine's RAM is claimed whole when it starts, and what the GPU uses of it
 
 `server` is for a Linux that only runs machines, with no desktop, browser or viewer of its own. It makes no difference whether that Linux is a PC or itself a VM: what counts is the RAM it sees. `host-ram` with no word says which it is and what that comes to.
 
-It's one setting for the whole PC, the app goes by it too, and it counts from the next start of a machine. A start still checks what is free at that moment, and refuses a machine that doesn't fit. On Proxmox VE, where Proxmox starts the VMs, it changes nothing: the hookscript there only asks that 2 GiB stay free.
+It's one setting for the whole PC, the app goes by it too, and it counts from the next start of a machine. A start still checks what is free at that moment, and refuses a machine that doesn't fit. A machine with no GPU can have its RAM in swap, so free swap counts for it too. On Proxmox VE, where Proxmox starts the VMs, it changes nothing: the hookscript there only asks that 2 GiB stay free.
 
 ## Making a machine
 
@@ -244,6 +258,27 @@ After that, and once the machine is gone, `set`, `off` and `remove` with the lea
 A program that has to find its copy even if it is ended while the copy is made can choose the lease itself, note it first, and pass it in place of `new`. It takes 32 to 64 digits of `0-9` and `a-f`. Use a new random one for each copy. The lease is no secret that protects anything: whoever can run `guesthouse-vm` can remove the machine without it.
 
 `export` writes a machine that is off to one file, for Guesthouse on another PC, and follows the task like `start`. `import` makes a machine of such a file, called what it was called there unless `--name` says otherwise, and says what it changed on the way. [Copies](copies.md) says what goes in the file and how an import checks it.
+
+## Switching between QEMU and the native backend on Linux
+
+`guesthouse-vm backend NAME` shows the saved backend and the disk format. Shut down the guest before switching. In the app, use **Advanced → Backend**. For a machine with raw disks, the following commands use the same main and extra disks throughout.
+
+```sh
+guesthouse-vm backend work qemu
+guesthouse-vm start work
+guesthouse-vm stop work
+guesthouse-vm backend work native
+```
+
+Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. Unset `GUESTHOUSE_VMM_BACKEND` if it disagrees with the saved backend.
+
+A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. The native backend cannot open qcow2 directly. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
+
+To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This is the way to move from qcow2 to native. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
+
+For Windows on virtio, first run `guesthouse-vm set NAME virtio-disk off`, start Windows once on its current backend and shut it down. The next switch uses NVMe. If a Windows snapshot boots from virtio, restore it on the backend that created it. A machine on the native backend does not go back to a snapshot whose Windows has no driver yet for a network card there. Switch it to QEMU first. Guesthouse treats older raw snapshots as native and older qcow2 snapshots as QEMU.
+
+Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Extra disks are separate. On ext4, each copy needs about as much space as the main disk currently uses. The app and `take-snapshot` show the estimate before copying. A direct switch keeps existing snapshots. When `--keep-old` leaves two raw disk sets, subsequent snapshots belong to the active one. Save any you need in an export and remove them before going back to the other set.
 
 ## Settings
 

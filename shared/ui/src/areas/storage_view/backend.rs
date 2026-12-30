@@ -17,7 +17,7 @@ pub(super) fn section(
     cx: &PageCx,
 ) -> Section {
     let ask = UiAction::Storage(StorageAction::AskSwitchBackend);
-    let switch = toggle_switch("st-backend", vm.native, vm.can_change, cx.p, cx.on(ask));
+    let switch = toggle_switch("st-backend", vm.native, vm.can_change && !vm.copy_only, cx.p, cx.on(ask));
     let words = with_why(&vm.subtitle, vm.why_not.as_deref());
     let mut section = titled(cx, "Backend", "").child(explained_row(
         ["st-backend-row", "Native Backend (Experimental)", &words, NATIVE_TEXT],
@@ -25,8 +25,22 @@ pub(super) fn section(
         explain,
         cx,
     ));
-    if let Some(StorageAsk::SwitchBackend { native, cost }) = asking {
-        section = section.child(ask::switch_backend(*native, cost.as_deref(), cx));
+    let copy = button(
+        cx,
+        "st-backend-copy",
+        "Switch and Keep Old Disks",
+        BtnKind::Secondary,
+        vm.can_change,
+        StorageAction::AskCopyBackend,
+    );
+    let note = if vm.copy_only {
+        "The native backend needs a raw copy of this qcow2 disk."
+    } else {
+        "The switch above keeps using the same disks. To return to this point later, keep a separate copy."
+    };
+    section = section.child(setting_row("Keep the Current State", note, copy, cx.p));
+    if let Some(StorageAsk::SwitchBackend { native, keep_old, cost }) = asking {
+        section = section.child(ask::switch_backend(*native, *keep_old, cost.as_deref(), cx));
     }
     let secondary = |id, label, enabled, action| button(cx, id, label, BtnKind::Secondary, enabled, action);
     if vm.can_leave_virtio {
@@ -53,7 +67,6 @@ pub(super) fn section(
 
 const NATIVE_TEXT: &str = "Guesthouse's own VMM runs the machine in place of QEMU. It is new and has run on few \
                            PCs, so keep a copy of what matters in this machine. There, a machine on an NVIDIA \
-                           card can't be paused, and none starts from a drive of this PC. The disk from before \
-                           stays, so the machine can go back.";
+                           card can't be paused, and none starts from a drive of this PC.";
 const LEAVE_TEXT: &str = "The next start moves it from virtio to NVMe, which both backends have. Start the \
                           machine once after this, shut it down, and switch it then.";

@@ -290,10 +290,14 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
     );
     assert!(native.require_sandbox);
     let kinds: Vec<NativeHelperKind> = native.helpers.iter().map(|h| h.kind).collect();
-    assert_eq!(kinds, [NativeHelperKind::Bridge, NativeHelperKind::Net]);
+    assert_eq!(kinds, [NativeHelperKind::Bridge, NativeHelperKind::Net, NativeHelperKind::Usb]);
     assert!(native.helpers[0].args.contains(&"--detached".to_owned()));
     assert_eq!(flag_value(&native.helpers[0].args, "--bridge"), Some("br0"));
     assert!(flag_value(&native.helpers[0].args, "--bridge-helper").is_some());
+    assert_eq!(
+        flag_value(&native.args, "--usb-helper-sock"),
+        Some(run.join(USB_HELPER_SOCKET).to_str().unwrap())
+    );
 
     // Bridged mode without helper fails closed even without a jail, as the VMM's own NAT would
     // take the bridge's place.
@@ -322,8 +326,13 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
     assert!(!offline_native.helpers.is_empty());
     assert_eq!(flag_value(&offline_native.args, "--no-net"), None);
     assert_eq!(flag_value(&offline_native.args, "--guesthouse-bus"), Some("input+stream"));
-    assert_eq!(offline_native.helpers.len(), 1);
+    let offline_kinds: Vec<NativeHelperKind> = offline_native.helpers.iter().map(|h| h.kind).collect();
+    assert_eq!(offline_kinds, [NativeHelperKind::Net, NativeHelperKind::Usb]);
     assert_eq!(flag_value(&offline_native.helpers[0].args, "--restrict"), Some("1"));
+    assert_eq!(
+        flag_value(&offline_native.args, "--usb-helper-sock"),
+        Some(offline_plan.run_folder.join(USB_HELPER_SOCKET).to_str().unwrap())
+    );
 
     // Without a helper it has no card at all, unless a forward has to arrive by one.
     let cardless = NativeVmmLaunchPlan::build(&offline_plan, &offline, &no_helper).unwrap();
@@ -788,6 +797,18 @@ fn bwrap_wrapper_isolates_namespaces_binds_paths_and_sets_no_namespaces_for_inne
     assert_eq!(after[0], bins.vmm.display().to_string());
     assert_eq!(flag_value(after, "--no-namespaces"), Some("1"));
     assert_eq!(flag_value(after, "--require-sandbox"), Some("1"));
+}
+
+#[test]
+fn native_launch_plan_refuses_more_than_64_vcpus_clearly() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let bins = fake_binaries(&scratch);
+    let machine =
+        Machine { kind: Kind::Plain, cores: 80, ..Machine::new("big", "Big", "/vm/big.raw", "/vm/vars.fd") };
+    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+    let err = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap_err();
+    assert!(err.0.contains("at most 64 vCPUs") && err.0.contains("80"), "{}", err.0);
 }
 
 #[test]

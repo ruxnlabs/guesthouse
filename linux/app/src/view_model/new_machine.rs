@@ -39,9 +39,8 @@ const CARD_NOTE: &str = "Windows is installed for this card's maker. It can move
 const QEMU_NOTE: &str = "QEMU has everything Guesthouse offers. The native backend is Guesthouse's own VMM, which is \
                          new and has run on few PCs.";
 const NATIVE_NOTE: &str = "Guesthouse's own VMM runs the machine. It is new and has run on few PCs.";
-const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and moves by itself at the end, which writes its disk \
-                                   again and takes a few minutes more. The disk from QEMU stays, so the machine can \
-                                   go back.";
+const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and then starts on the native backend using the \
+                                   same raw disk. Switching back keeps later changes.";
 const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
@@ -191,6 +190,9 @@ fn backend(dialog: &Dialog, windows: bool) -> NewBackendVm {
     let native = dialog.on_native();
     let note = match problem {
         Some(problem) => format!("{problem} This one runs on QEMU."),
+        None if native && windows && guesthouse_app_core::native_limits::direct_windows_install() => {
+            format!("{NATIVE_NOTE} Windows installs directly on it with the Hyper-V network card.")
+        }
         None if native && windows => format!("{NATIVE_NOTE} {NATIVE_WINDOWS_NOTE}"),
         None => if native { NATIVE_NOTE } else { QEMU_NOTE }.to_owned(),
     };

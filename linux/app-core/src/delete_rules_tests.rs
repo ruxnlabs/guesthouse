@@ -2,7 +2,7 @@
 //! any machine still needs.
 
 use crate::actions::{Task, run_task};
-use crate::backend_switch::{SWITCH_TASK, forget_old, put_back, switch};
+use crate::backend_switch::{COPY_TASK, forget_old, put_back, switch_keeping};
 use crate::context::Context;
 use crate::disk_image::backing::BackingFile;
 use crate::disk_image::whole::tests::sparse;
@@ -59,8 +59,8 @@ fn a_disk_of_the_users_stays_whatever_it_is_called() {
     sparse(&qcow2, 1, 9);
     crate::snapshots::delete_snapshot(&mut task(&context, &machine), &tag).unwrap();
     let mut switching = task(&context, &machine);
-    switching.action = SWITCH_TASK.to_owned();
-    switch(&mut switching, VmmBackend::Qemu).unwrap();
+    switching.action = COPY_TASK.to_owned();
+    switch_keeping(&mut switching, VmmBackend::Qemu).unwrap();
     for disk in theirs.iter().chain([&qcow2]) {
         assert!(is_whole(disk), "{}", disk.display());
     }
@@ -81,7 +81,7 @@ fn with_theirs_kept(context: &Context, disk_folder: &Path, places: &[PathBuf]) -
     machine.disk = far.display().to_string();
     machine.disk_folder = disk_folder.display().to_string();
     machine.save(context).unwrap();
-    switch(&mut task(context, &machine), VmmBackend::Qemu).unwrap();
+    switch_keeping(&mut task(context, &machine), VmmBackend::Qemu).unwrap();
     gone_back(context, &machine);
     for place in places {
         attached(context, &machine, place);
@@ -104,6 +104,20 @@ fn what_a_machine_forgets_from_before_a_switch_all_stays() {
     assert!(Path::new(&kept).exists() && Path::new(&machine.disk).exists());
     assert!(theirs.iter().all(|disk| is_whole(disk)));
     assert_eq!(old_disk(&context, &machine), None);
+}
+
+#[test]
+fn a_delete_that_the_disk_of_a_switch_stops_says_how_to_let_go_of_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_native_backend(&scratch, &context);
+    let machine = native(&context);
+    switch_keeping(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
+    let machine = load(&context, &machine.id).unwrap();
+    let kept = old_disk(&context, &machine).unwrap().kept.disk;
+    let refused = library::delete(&context, &machine).unwrap_err().0;
+    assert!(refused.contains(&kept) && refused.contains("old-disk raw forget"), "{refused}");
+    assert!(Path::new(&kept).exists() && Path::new(&machine.disk).exists());
 }
 
 /// One of them by a path that only begins in the machine's folder.
@@ -319,7 +333,7 @@ fn a_copy_and_an_export_have_only_the_snapshots_of_the_disk_the_machine_has() {
     with_native_backend(&scratch, &context);
     let mut machine = native(&context);
     machine.vmm_backend = VmmBackend::Native;
-    switch(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
+    switch_keeping(&mut task(&context, &machine), VmmBackend::Qemu).unwrap();
     let here = make_snapshot(&mut task(&context, &machine), "Here", false).unwrap();
     gone_back(&context, &machine);
     let there = make_snapshot(&mut task(&context, &machine), "There", false).unwrap();

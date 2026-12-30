@@ -55,19 +55,50 @@ fn in_state(status: &str) -> Value {
 }
 
 #[test]
-fn a_force_restart_fails_only_when_qemu_says_nothing() {
-    for (answer, works) in [(Some(json!({"return": {}})), true), (Some(refused()), true), (None, false)] {
+fn a_force_restart_that_did_not_happen_says_why() {
+    for (answer, failure) in [
+        (Some(json!({"return": {}})), None),
+        (Some(refused()), Some("The machine was not restarted: no.")),
+        (None, Some("The machine was not restarted: QEMU's monitor did not answer.")),
+    ] {
         let scratch = Scratch::new();
         let (context, monitor) = answering(&scratch, answer.clone());
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, "force_restart", machine(&context));
         let done = force_restart(&mut task);
-        assert_eq!(done.is_ok(), works, "{answer:?}");
-        if let Err(failure) = done {
-            assert_eq!(failure.0, "Could not reach QEMU to force restart the machine.");
-        }
+        assert_eq!(done.err().map(|failure| failure.0).as_deref(), failure, "{answer:?}");
         assert_eq!(monitor.heard(), [("qmp.sock".to_owned(), Qmp::bare("system_reset"))]);
     }
+}
+
+/// `guesthouse-vmm` on its way out refuses, and nothing of QEMU is said of a machine it runs.
+#[test]
+fn what_a_native_vm_refuses_is_said_in_its_own_words() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    context.make_run_folder(None).unwrap();
+    let socket = context.run_folder(None).join(crate::vmm_control::VMM_CONTROL_SOCKET);
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for caller in listener.incoming() {
+            let mut caller = caller.unwrap();
+            let mut lines = BufReader::new(caller.try_clone().unwrap());
+            while guesthouse_basics::capped_line::read_capped_line(&mut lines, 4096)
+                .is_ok_and(|line| line.is_some())
+            {
+                let _ = caller.write_all(b"{\"ok\": false, \"error\": \"the VM is shutting down\"}\n");
+            }
+        }
+    });
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "force_restart", machine(&context));
+    let failure = force_restart(&mut task).unwrap_err().0;
+    assert_eq!(failure, "The machine was not restarted: the VM is shutting down.");
+    resume(&mut task).unwrap();
+    assert_eq!(task.error, "The VM is paused and would not resume: the VM is shutting down.");
 }
 
 #[test]
@@ -78,8 +109,8 @@ fn a_vm_left_paused_is_let_go_and_only_qemus_word_says_it_runs() {
     for (answer, said) in [
         (Some(in_state("running")), RUNS),
         (Some(in_state("paused")), STAYS),
-        (Some(refused()), STAYS),
-        (None, STAYS),
+        (Some(refused()), "The VM is paused and would not resume: no."),
+        (None, "The VM is paused and would not resume: QEMU's monitor did not answer."),
         (Some(json!({"return": {}})), STAYS),
     ] {
         let scratch = Scratch::new();

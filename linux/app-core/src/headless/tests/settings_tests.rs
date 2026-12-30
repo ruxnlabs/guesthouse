@@ -693,7 +693,7 @@ fn microphone_is_opt_in_and_follows_sound_for_windows() {
 #[test]
 fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten_with_a_yes() {
     use crate::actions::Task;
-    use crate::backend_switch::{SWITCH_TASK, switch};
+    use crate::backend_switch::{COPY_TASK as SWITCH_TASK, switch_keeping as switch};
     use crate::vmm_backend::VmmBackend;
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -754,4 +754,36 @@ fn a_windows_disk_is_sent_off_virtio_and_let_back() {
     assert!(shows("off"));
     make(&context, "work", "Office PC", Kind::Plain);
     assert!(refused(&context, "set work virtio-disk off").contains("only for a Windows machine"));
+}
+
+#[test]
+fn backend_shows_the_format_and_only_an_explicit_option_keeps_a_copy() {
+    use crate::headless::args::{Command, parse};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    make(&context, "work", "Office PC", Kind::Plain);
+    assert_eq!(said(&context, "backend work"), ("qemu (qcow2)\n".into(), Ok(())));
+    for input in ["backend work native --keep-old", "set work backend native --keep-old"] {
+        assert!(matches!(
+            parse(&words(input)).map(|parsed| parsed.command),
+            Ok(Command::Backend { name: "work", to: Some("native"), keep_old: true })
+        ));
+    }
+    assert!(matches!(
+        parse(&words("backend work qemu")).map(|parsed| parsed.command),
+        Ok(Command::Backend { name: "work", to: Some("qemu"), keep_old: false })
+    ));
+    for input in ["backend work --keep-old", "set work cores 1 --keep-old", "backend work qemu --copy"] {
+        assert!(parse(&words(input)).is_err());
+    }
+    let disk = scratch.write("disk.raw", [0; 8192]).display().to_string();
+    let raw = Machine {
+        disk_format: Some(crate::disk_image::format::DiskFormat::Raw),
+        disk,
+        ..load(&context, "work").unwrap()
+    };
+    raw.save(&context).unwrap();
+    let (shown, done) = said(&context, "backend work");
+    assert_eq!(done, Ok(()));
+    assert!(shown.contains("qemu (raw)") && shown.contains("MiB on ext4"), "{shown}");
 }

@@ -9,6 +9,7 @@ mod jail;
 pub mod proto;
 mod scanout;
 mod server;
+mod stats;
 mod virgl_ffi;
 
 #[cfg(test)]
@@ -18,11 +19,56 @@ use backend::{SoftwareVirglBackend, VirglBackend};
 use guesthouse_frame_socket::FrameListener;
 use proto::VIRTIO_GPU_DEFAULT_HOSTMEM_SIZE;
 use scanout::Publisher;
+use stats::StatsListener;
 use std::ffi::OsString;
-use std::io;
-use std::os::unix::net::UnixListener;
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use virgl_ffi::{Api, DynamicVirglBackend};
+
+/// Backoff duration after a transient descriptor-exhaustion `accept(2)` error (`EMFILE`/`ENFILE`).
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+#[inline]
+pub(crate) fn is_accept_retryable_now(err: &io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset)
+}
+
+#[inline]
+pub(crate) fn is_accept_resource_exhausted(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS))
+}
+
+/// Computes a `poll(2)` timeout in milliseconds for any active accept-backoff deadlines, returning
+/// `-1` (sleep indefinitely with zero idle wakeups) when no listener is backed off.
+pub(crate) fn poll_timeout_ms(deadlines: &[Option<Instant>], now: Instant) -> libc::c_int {
+    let mut earliest: Option<Duration> = None;
+    for deadline in deadlines.iter().flatten() {
+        let rem = deadline.saturating_duration_since(now).max(Duration::from_millis(1));
+        earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+    }
+    match earliest {
+        None => -1,
+        Some(dur) => dur.as_nanos().div_ceil(1_000_000).clamp(1, i32::MAX as u128) as libc::c_int,
+    }
+}
+
+pub(crate) fn accept_vmm(listener: &UnixListener) -> io::Result<UnixStream> {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return Ok(stream),
+            Err(err) if is_accept_retryable_now(&err) => continue,
+            Err(err) if is_accept_resource_exhausted(&err) => {
+                std::thread::sleep(ACCEPT_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 pub const WORKER_NAME: &str = "guesthouse-virgl-worker";
 const HELP: &str = "\
@@ -31,10 +77,12 @@ Usage: guesthouse-virgl-worker --sock PATH [OPTIONS]
   --mode auto|native|venus|software   Auto uses native with a render node, otherwise 2D
   --render-node PATH             /dev/dri/renderD* (required for native or venus)
   --frame-sock PATH              Publish scanout to guesthouse-screen
+  --stats-sock PATH              Serve own DRM fdinfo over a private socket
   --cache-dir PATH               Mesa shader cache directory
   --width N --height N           Override VMM display size (default 1920 x 1080)
   --hostmem-mb N                 VMM host-visible aperture size in MiB (default 8192)
   --detached, --no-pdeathsig     Survive launcher exit
+  --probe                        Check library, sandbox, and renderer init, then exit
   --require-sandbox 0|1          Require Landlock even in software mode (default 1)
   --help                         Print this help
   --version                      Print version";
@@ -51,6 +99,7 @@ enum Mode {
 struct Config {
     sock: PathBuf,
     frame_sock: Option<PathBuf>,
+    stats_sock: Option<PathBuf>,
     node: Option<PathBuf>,
     cache: Option<PathBuf>,
     mode: Mode,
@@ -58,6 +107,7 @@ struct Config {
     height: Option<u32>,
     hostmem: u64,
     detached: bool,
+    probe: bool,
     require_sandbox: bool,
 }
 
@@ -70,6 +120,7 @@ impl Config {
         let mut cfg = Self {
             sock: PathBuf::new(),
             frame_sock: None,
+            stats_sock: None,
             node: None,
             cache: None,
             mode: Mode::Auto,
@@ -77,6 +128,7 @@ impl Config {
             height: None,
             hostmem: VIRTIO_GPU_DEFAULT_HOSTMEM_SIZE,
             detached: false,
+            probe: false,
             require_sandbox: true,
         };
         let mut args = args.into_iter();
@@ -99,6 +151,7 @@ impl Config {
                 }
                 "--sock" | "--socket" => cfg.sock = value()?.into(),
                 "--frame-sock" => cfg.frame_sock = Some(value()?.into()),
+                "--stats-sock" => cfg.stats_sock = Some(value()?.into()),
                 "--render-node" => cfg.node = Some(value()?.into()),
                 "--cache-dir" => cfg.cache = Some(value()?.into()),
                 "--mode" => {
@@ -131,6 +184,7 @@ impl Config {
                         .ok_or_else(invalid)?;
                 }
                 "--detached" | "--no-pdeathsig" => cfg.detached = true,
+                "--probe" => cfg.probe = true,
                 "--require-sandbox" => {
                     cfg.require_sandbox = match value()?.to_str() {
                         Some("0") => false,
@@ -141,11 +195,20 @@ impl Config {
                 _ => return Err(usage(format!("unknown option {flag}"))),
             }
         }
-        if cfg.sock.as_os_str().is_empty() {
-            return Err(usage("--sock is required"));
-        }
-        if cfg.frame_sock.as_ref() == Some(&cfg.sock) {
-            return Err(usage("socket paths must differ"));
+        if cfg.probe {
+            if !cfg.sock.as_os_str().is_empty() || cfg.frame_sock.is_some() || cfg.stats_sock.is_some() {
+                return Err(usage("--probe takes no socket paths"));
+            }
+        } else {
+            if cfg.sock.as_os_str().is_empty() {
+                return Err(usage("--sock is required"));
+            }
+            if cfg.frame_sock.as_ref() == Some(&cfg.sock)
+                || cfg.stats_sock.as_ref() == Some(&cfg.sock)
+                || (cfg.stats_sock.is_some() && cfg.stats_sock == cfg.frame_sock)
+            {
+                return Err(usage("socket paths must differ"));
+            }
         }
         if matches!(cfg.mode, Mode::Native | Mode::Venus) && cfg.node.is_none() {
             return Err(usage("--render-node is required in native and venus modes"));
@@ -154,9 +217,52 @@ impl Config {
     }
 }
 
+/// Take ownership of the optional readiness socket from stdin with `FD_CLOEXEC` and point fd 0 at
+/// `/dev/null` before entering the jail or initializing the renderer so a Venus
+/// `virgl_render_server` child never inherits the readiness write end.
+fn take_ready_socket() -> io::Result<Option<File>> {
+    if std::env::var_os("GUESTHOUSE_READY_ON_STDIN").is_none() {
+        return Ok(None);
+    }
+    let ready = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let devnull = File::open("/dev/null")?;
+    // SAFETY: single-threaded startup; replaces fd 0 atomically with a live `/dev/null` fd.
+    if unsafe { libc::dup2(devnull.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(File::from(ready)))
+}
+
+/// CLI entry point used by `main.rs`. Flushes any startup error to stderr before closing the
+/// optional `GUESTHOUSE_READY_ON_STDIN` socket so the launcher always captures the full reason.
+pub fn main_linux() -> ExitCode {
+    let mut ready = match take_ready_socket() {
+        Ok(ready) => ready,
+        Err(error) => {
+            eprintln!("{WORKER_NAME}: {error}");
+            let _ = io::stderr().flush();
+            return ExitCode::from(2);
+        }
+    };
+    match run_with_ready(&mut ready) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{WORKER_NAME}: {error}");
+            let _ = io::stderr().flush();
+            drop(ready);
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// Entry point for the standalone worker. Confinement is irreversible and must
 /// precede both renderer initialization (which can spawn threads) and accept.
 pub fn run() -> io::Result<()> {
+    let mut ready = take_ready_socket()?;
+    run_with_ready(&mut ready)
+}
+
+fn run_with_ready(ready: &mut Option<File>) -> io::Result<()> {
     let Some(cfg) = Config::parse(std::env::args_os().skip(1))? else { return Ok(()) };
     jail::prepare(cfg.detached)?;
     // SAFETY: startup is single-threaded; enforce owner-only creation modes
@@ -175,10 +281,32 @@ pub fn run() -> io::Result<()> {
             Err(e) => return Err(io::Error::other(format!("{mode:?} requires libvirglrenderer.so.1: {e}"))),
         },
     };
+    if cfg.probe {
+        jail::enter(&cfg, renderer.as_ref().map(|(_, node)| *node))?;
+        if let Some((api, node)) = renderer {
+            match DynamicVirglBackend::init(api, cfg.mode, node) {
+                Ok(_backend) => {}
+                Err(e) if cfg.mode == Mode::Auto => {
+                    eprintln!("{WORKER_NAME}: {e}, using software rendering");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
+    }
     let publisher = cfg
         .frame_sock
         .as_deref()
         .map(|path| Publisher::new(jail::bind(path, FrameListener::bind)?))
+        .transpose()?;
+    let stats = cfg
+        .stats_sock
+        .as_deref()
+        .map(|path| {
+            let fdinfo =
+                renderer.as_ref().map(|_| PathBuf::from(format!("/proc/{}/fdinfo", std::process::id())));
+            StatsListener::new(jail::bind(path, |p| UnixListener::bind(p))?, fdinfo)
+        })
         .transpose()?;
     let listener = jail::bind(&cfg.sock, |path| UnixListener::bind(path))?;
     jail::enter(&cfg, renderer.as_ref().map(|(_, node)| *node))?;
@@ -193,7 +321,11 @@ pub fn run() -> io::Result<()> {
         },
         None => Box::<SoftwareVirglBackend>::default(),
     };
-    let (stream, _) = listener.accept()?;
+    // Report readiness only once sockets are bound, confinement is active, and the renderer initialized.
+    if let Some(mut ready_fd) = ready.take() {
+        ready_fd.write_all(b"\n")?;
+    }
+    let stream = accept_vmm(&listener)?;
     drop(listener);
-    server::serve(stream, &cfg, backend, publisher)
+    server::serve(stream, &cfg, backend, publisher, stats)
 }

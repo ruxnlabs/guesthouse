@@ -239,7 +239,13 @@ impl Machine {
             let _ = lease::before_save(context, &before, self, By::Somebody)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
-        own_files::replace(context, self, &file, |new| Ok(fs::write(new, text + "\n")?))
+        own_files::replace(context, self, &file, |new| {
+            let mut file = fs::File::create(new)?;
+            crate::cut::io()?;
+            file.write_all((text + "\n").as_bytes())?;
+            crate::cut::io()?;
+            Ok(file.sync_all()?)
+        })
     }
 
     /// Refuses a copy of a machine that was read and has gone since, or that another has the id of: a save would

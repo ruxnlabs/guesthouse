@@ -139,7 +139,12 @@ fn a_native_machine_s_storage_is_whole() {
         let disk = shown.disk.as_ref().unwrap();
         assert_eq!((disk.can_grow, disk.why_not.as_deref()), (whole, (!whole).then_some(NO_GROWING)));
         let snapshots = shown.snapshots.as_ref().unwrap();
-        assert!(snapshots.note.starts_with("Copies of the disk"));
+        if whole {
+            assert!(snapshots.note.contains("1 MiB on ext4"), "{}", snapshots.note);
+            assert!(snapshots.take_body.contains("1 MiB on ext4"));
+        } else {
+            assert!(snapshots.note.starts_with("Copies of the disk"));
+        }
         assert_eq!((snapshots.can_take, snapshots.can_manage), (whole, whole));
         assert_eq!(snapshots.why_not.as_deref(), (!whole).then_some(NO_SNAPSHOTS));
         assert_eq!(snapshots.auto.as_ref().unwrap().can_change, whole);

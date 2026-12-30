@@ -117,19 +117,19 @@ fn a_snapshot_is_kept_under_a_tag_with_its_file_beside_it_in_these_bytes() {
             false,
             false,
             "first",
-            r#"{"auto":false,"name":"first","nvme":false,"virtio_disk":false,"virtio_net":false}"#,
+            r#"{"auto":false,"backend":"qemu","name":"first","nvme":false,"virtio_disk":false,"virtio_net":false}"#,
         ),
         (
             false,
             true,
             "Automatic: before \"x\"",
-            r#"{"auto":true,"name":"Automatic: before \"x\"","nvme":false,"virtio_disk":false,"virtio_net":false}"#,
+            r#"{"auto":true,"backend":"qemu","name":"Automatic: before \"x\"","nvme":false,"virtio_disk":false,"virtio_net":false}"#,
         ),
         (
             true,
             false,
             " Ünï\tcødé ",
-            r#"{"auto":false,"name":"Ünï\tcødé","nvme":true,"virtio_disk":false,"virtio_net":false}"#,
+            r#"{"auto":false,"backend":"qemu","name":"Ünï\tcødé","nvme":true,"virtio_disk":false,"virtio_net":false}"#,
         ),
     ] {
         let machine = machine(&context, &scratch, nvme);

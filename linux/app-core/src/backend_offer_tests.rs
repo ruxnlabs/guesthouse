@@ -59,7 +59,7 @@ fn what_is_in_the_way_is_said_before_the_switch_is_asked_for() {
     assert!(refusal(&context, &no_card).contains("no driver for a network card"));
     qemu_img(&["snapshot", "-c", "mine"], &[machine.disk.as_ref()]).unwrap();
     assert!(refusal(&context, &machine).starts_with("Its disk has 1 snapshot, which would be lost."));
-    assert!(plan(&context, &machine).unwrap_err().0.starts_with("Its disk has 1 snapshot"));
+    assert!(plan(&context, &machine, true).unwrap_err().0.starts_with("Its disk has 1 snapshot"));
 }
 
 #[test]
@@ -90,11 +90,11 @@ fn what_is_kept_after_a_switch_can_be_gone_back_to_or_forgotten() {
     let context = scratch_context(&scratch);
     with_native_backend(&scratch, &context);
     let machine = made(&scratch, &context, Kind::Windows);
-    let words = plan(&context, &machine).unwrap();
+    let words = plan(&context, &machine, true).unwrap();
     assert!(words.starts_with("Its disk is written again") && words.contains("new network card"), "{words}");
     let host = RecordingHost::default();
     let task = |action: &str| Task::new(&context, &host, action, load(&context, "vm").unwrap());
-    switch(&mut task(SWITCH_TASK), other(&machine)).unwrap();
+    crate::backend_switch::switch_keeping(&mut task(SWITCH_TASK), other(&machine)).unwrap();
     let native = load(&context, "vm").unwrap();
     assert_eq!((native.vmm_backend, other(&native)), (VmmBackend::Native, VmmBackend::Qemu));
 
