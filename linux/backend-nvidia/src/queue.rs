@@ -24,7 +24,7 @@ mod migration;
 /// position on a source ring. The low 32 bits remain the hardware index.
 const MOVE_DOORBELL: u64 = 1 << 32;
 use listing::{
-    command_buffers, patch_copy_semaphores, release_host_semaphores, ring_entries_of,
+    each_command_buffer, patch_copy_semaphores, release_host_semaphores, ring_entries_of,
     sets_zero_extended_base, without_zero_extended_bases,
 };
 
@@ -209,9 +209,10 @@ impl<R: Rm> NvidiaBackend<R> {
         if self.local_window.window(work.space).is_some() {
             return;
         }
-        for words in command_buffers(host, work.space, listing) {
-            self.local_window.read(work.space, work.queue, &words);
-        }
+        let local_window = &mut self.local_window;
+        each_command_buffer(host, work.space, listing, |words| {
+            local_window.read(work.space, work.queue, words)
+        });
     }
 
     /// Reads a compute context's graphics submission for a pool its driver sets itself.
@@ -219,9 +220,8 @@ impl<R: Rm> NvidiaBackend<R> {
         if !mirrors_pool(work) || self.engine_for(work) != Engine::Graphics {
             return;
         }
-        for words in command_buffers(host, work.space, listing) {
-            self.pool_mirror.read((work.space, work.client_hint), work.queue, &words);
-        }
+        let (pool_mirror, key) = (&mut self.pool_mirror, (work.space, work.client_hint));
+        each_command_buffer(host, work.space, listing, |words| pool_mirror.read(key, work.queue, words));
     }
 
     /// Points a queue's graphics channel at the pool its context's driver set on another channel,
