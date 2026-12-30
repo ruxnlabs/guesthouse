@@ -76,6 +76,7 @@ default-members = [
     "shared/install-steps",
     "windows/setup",
     "shared/jail",
+    "shared/lens-capture",
     "shared/lens-l0",
     "shared/mcp",
     "shared/nbd-server",
@@ -142,6 +143,7 @@ guesthouse-start-checks-core = { path = "shared/start-checks" }
 guesthouse-state-core = { path = "shared/state" }
 guesthouse-surface-data-core = { path = "shared/surface-data" }
 guesthouse-jail = { path = "shared/jail" }
+guesthouse-lens-capture = { path = "shared/lens-capture" }
 guesthouse-lens-l0 = { path = "shared/lens-l0" }
 guesthouse-drive-layout = { path = "shared/drive-layout" }
 guesthouse-nbd-server = { path = "shared/nbd-server" }

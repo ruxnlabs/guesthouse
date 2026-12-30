@@ -2896,6 +2896,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-lens-capture"
+version = "0.27.0"
+dependencies = [
+ "guesthouse-guest-exec",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "guesthouse-lens-l0"
 version = "0.27.0"
 dependencies = [
