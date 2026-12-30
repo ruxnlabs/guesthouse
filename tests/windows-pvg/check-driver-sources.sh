@@ -30,6 +30,9 @@
 # 9. A texture in a heap is reported as large as Metal makes it, and one that
 #    cannot be has no size.
 #
+# 10. The thread that completes a Direct3D 11 device's frames touches nothing
+#     that went with the device, and no close waits for it for ever.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -40,6 +43,7 @@ trap 'rm -rf "$work"' EXIT
 fail=0
 
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/vdec-mux.c" -o "$work/vdec-mux"
+sh "$drv/ruxnwddm/tests/async-close.sh" "$work/async-close"
 "$work/vdec-mux"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/bitstream.c" -o "$work/bitstream"
 (cd "$root/mac/vdec/tests" && "$work/bitstream")
