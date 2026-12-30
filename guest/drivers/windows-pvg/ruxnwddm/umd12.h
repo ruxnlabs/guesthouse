@@ -9,6 +9,8 @@
 
 #define COBJMACROS
 #include "umd.h"
+#include "umd12_surf_rtv.h"
+#include "umd12_fence_ops.h"
 #include <d3d12umddi.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -57,6 +59,7 @@ typedef struct umd12_device {
 	struct umd12_command_queue *async_queues[UMD12_ASYNC_QUEUES];
 	// RTV descriptors targeting shared display surfaces (umd_surfsync.c).
 	SRWLOCK surf_rtv_lock;
+	struct umd12_surf_rtv_bounds surf_rtv_bounds;
 	struct umd12_surf_rtv surf_rtvs[UMD12_SURF_RTV_MAX];
 	volatile LONG surf_rtv_count;
 	UINT rtv_inc;
@@ -192,6 +195,7 @@ typedef struct umd12_command_queue {
 	D3D12_COMMAND_LIST_TYPE type;
 	struct tile_commands *tiles;
 	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
+	volatile LONG unmarked_wait;	// inner GPU wait queued since last async mark/drain
 	struct umd12_overlay_slot overlay[UMD12_OWN_SLOTS];
 	ULONG64 active_writes[UMD12_Q_SYNC_MAX];
 	UINT active_write_holds[UMD12_Q_SYNC_MAX];
@@ -201,6 +205,15 @@ typedef struct umd12_command_queue {
 
 typedef struct umd12_fence {
 	D3D12DDI_FENCE ddi;
+	UMD12_DEVICE *dev;
+	ID3D12Fence *inner;		// lazily created on first async q_signal_fence12
+	SRWLOCK inner_lock;		// guards inner_values, head, count, and min_signalled
+	uint64_t inner_values[UMD12_FENCE_RING_SIZE];
+	uint32_t inner_value_head;
+	uint32_t inner_value_count;
+	uint64_t inner_min_signalled;
+	uint64_t inner_evicted_max;
+	volatile int64_t inner_signalled;	// max value signalled via q_signal_fence12 on inner
 	UINT64 last_value;
 } UMD12_FENCE;
 

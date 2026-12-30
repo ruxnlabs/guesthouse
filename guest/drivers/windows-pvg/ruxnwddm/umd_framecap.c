@@ -193,7 +193,7 @@ void umd_frame_cap_turn(struct umd_frame_cap *cap)
 	if (cap->owed) {
 		UINT interval = cap->interval;
 
-		cap->owed = 0;
+		__atomic_store_n(&cap->owed, 0, __ATOMIC_RELEASE);
 		wait_locked(cap, &cap->next, interval, TRUE);
 	}
 	ReleaseSRWLockExclusive(&cap->lock);
@@ -207,11 +207,11 @@ void umd_frame_cap_owe(struct umd_frame_cap *cap, UINT flip_interval)
 	if (cap->owed) {
 		UINT prev = cap->interval;
 
-		cap->owed = 0;
+		__atomic_store_n(&cap->owed, 0, __ATOMIC_RELEASE);
 		wait_locked(cap, &cap->next, prev, TRUE);	// two presents with no submit between
 	}
 	cap->interval = flip_interval;
-	cap->owed = 1;
+	__atomic_store_n(&cap->owed, 1, __ATOMIC_RELEASE);
 	ReleaseSRWLockExclusive(&cap->lock);
 }
 

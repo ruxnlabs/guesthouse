@@ -188,17 +188,19 @@ static HRESULT kernel_signal(struct umd12_async *a, UINT64 v)
 static void release_pending_writes(struct umd12_async *a, UINT64 up_to)
 {
 	ULONG64 toks[ASYNC_PENDING_WRITES];
-	UINT i = 0, n = 0;
+	UINT i = 0, n = 0, cnt;
 
 	AcquireSRWLockExclusive(&a->write_lock);
-	while (i < a->pending_write_count) {
+	cnt = a->pending_write_count;
+	while (i < cnt) {
 		if (a->pending_writes[i].fence_val <= up_to) {
 			toks[n++] = a->pending_writes[i].token;
-			a->pending_writes[i] = a->pending_writes[--a->pending_write_count];
+			a->pending_writes[i] = a->pending_writes[--cnt];
 		} else {
 			i++;
 		}
 	}
+	__atomic_store_n(&a->pending_write_count, cnt, __ATOMIC_RELEASE);
 	ReleaseSRWLockExclusive(&a->write_lock);
 	for (i = 0; i < n; i++)
 		umd_surfsync_write_end(toks[i]);
@@ -234,7 +236,8 @@ static void complete(struct umd12_async *a)
 
 		// Release completed write locks before waking dxgkrnl/DWM so DWM
 		// sees writers == 0 immediately when it latches the frame.
-		release_pending_writes(a, done);
+		if (__atomic_load_n(&a->pending_write_count, __ATOMIC_ACQUIRE))
+			release_pending_writes(a, done);
 		switch (umd12_async_next(done, signalled, issued, lost)) {
 		case UMD12_ASYNC_SIGNAL:
 			if (umd12_stats_on) {
@@ -517,7 +520,7 @@ void umd12_async_release_write(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mar
 	if (a->pending_write_count < ASYNC_PENDING_WRITES) {
 		a->pending_writes[a->pending_write_count].token = token;
 		a->pending_writes[a->pending_write_count].fence_val = mark_v;
-		a->pending_write_count++;
+		__atomic_store_n(&a->pending_write_count, a->pending_write_count + 1, __ATOMIC_RELEASE);
 		ReleaseSRWLockExclusive(&a->write_lock);
 		SetEvent(a->wake);
 		return;
@@ -569,6 +572,7 @@ UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q)
 
 	if (!a)
 		return 0;
+	InterlockedExchange(&q->unmarked_wait, 0);
 	v = ++q->internal_value;
 	if (umd12_stats_on)
 		QueryPerformanceCounter(&a->issued_at[v & 63]);
@@ -621,15 +625,18 @@ BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 
 	if (!dev || !q || !q->async)
 		return FALSE;
+	if (InterlockedCompareExchange(&q->unmarked_wait, 0, 0) != 0 && !umd12_async_mark(q))
+		return FALSE;
 	AcquireSRWLockShared(&dev->async_lock);
 	for (i = 0; i < UMD12_ASYNC_QUEUES; i++) {
 		struct umd12_async *a = dev->async_queues[i] ? dev->async_queues[i]->async : NULL;
 
 		if (a && dev->async_queues[i] != q) {
 			UINT64 issued = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0);
+			UINT64 signalled = (UINT64)InterlockedCompareExchange64(&a->signalled, 0, 0);
 
-			// The trial signal reached 1 before this queue joined the list.
-			if (issued) {
+			// Skip queues whose kernel monitored fence has already reached issued + 1.
+			if (umd12_async_queue_needs_present_wait(issued, signalled)) {
 				fences[n] = a->fence;
 				values[n++] = issued + 1;
 			}

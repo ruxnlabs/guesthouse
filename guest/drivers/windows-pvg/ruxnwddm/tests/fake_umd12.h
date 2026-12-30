@@ -107,6 +107,9 @@ static inline BOOL QueryPerformanceCounter(LARGE_INTEGER *v) { v->QuadPart = 0; 
 static inline BOOL QueryPerformanceFrequency(LARGE_INTEGER *v) { v->QuadPart = 1; return TRUE; }
 static inline int MulDiv(int a, int b, int c) { return (int)((int64_t)a * b / c); }
 
+#include "umd12_surf_rtv.h"
+#include "umd12_fence_ops.h"
+
 // The inner device: a fence the GPU raises, and a queue.
 typedef struct { UINT64 value; struct { UINT64 at; HANDLE event; } asked[64]; unsigned count; } ID3D12Fence;
 typedef struct { int unused; } ID3D12CommandQueue, ID3D12Device, ID3D12Resource, ID3D12CommandList;
@@ -114,6 +117,18 @@ UINT64 ID3D12Fence_GetCompletedValue(ID3D12Fence *f);
 HRESULT ID3D12Fence_SetEventOnCompletion(ID3D12Fence *f, UINT64 value, HANDLE event);
 HRESULT ID3D12CommandQueue_Signal(ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 value);
 void ID3D12CommandQueue_ExecuteCommandLists(ID3D12CommandQueue *q, UINT n, ID3D12CommandList **lists);
+#define D3D12_FENCE_FLAG_NONE 0
+static const int IID_ID3D12Fence = 0;
+static inline HRESULT ID3D12Device_CreateFence(ID3D12Device *d, UINT64 init, int flags, const int *iid, void **out)
+{
+	(void)d; (void)init; (void)flags; (void)iid; (void)out;
+	return E_NOTIMPL;
+}
+static inline HRESULT ID3D12CommandQueue_Wait(ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 value)
+{
+	(void)q; (void)f; (void)value;
+	return E_NOTIMPL;
+}
 #define D3D12_DESCRIPTOR_HEAP_TYPE_RTV 0
 static inline UINT ID3D12Device_GetDescriptorHandleIncrementSize(ID3D12Device *d, int t) { (void)d; (void)t; return 1; }
 typedef unsigned D3D12_RESOURCE_STATES, D3D12_COMMAND_LIST_TYPE;
@@ -150,7 +165,8 @@ typedef struct {
 #define UMD12_SURF_RTV_MAX 4
 #define UMD12_CL_SYNC_MAX 4
 #define UMD12_Q_SYNC_MAX 8
-struct umd_frame_cap { int unused; };
+struct umd_frame_cap { volatile LONG owed; };
+struct umd12_surf_rtv { SIZE_T cpu_ptr; ULONG64 token; };
 struct umd12_command_queue;
 typedef struct {
 	D3D12DDI_HRTDEVICE runtime;
@@ -160,8 +176,9 @@ typedef struct {
 	SRWLOCK async_lock;
 	struct umd12_command_queue *async_queues[UMD12_ASYNC_QUEUES];
 	SRWLOCK surf_rtv_lock;
-	struct { SIZE_T cpu_ptr; ULONG64 token; } surf_rtvs[UMD12_SURF_RTV_MAX];
-	LONG surf_rtv_count;
+	struct umd12_surf_rtv_bounds surf_rtv_bounds;
+	struct umd12_surf_rtv surf_rtvs[UMD12_SURF_RTV_MAX];
+	volatile LONG surf_rtv_count;
 	UINT rtv_inc;
 } UMD12_DEVICE;
 typedef struct umd12_command_queue {
@@ -173,6 +190,7 @@ typedef struct umd12_command_queue {
 	D3D12DDI_HRTCOMMANDQUEUE runtime;
 	UMD12_DEVICE *dev;
 	struct umd12_async *async;
+	volatile LONG unmarked_wait;
 	ULONG64 active_writes[UMD12_Q_SYNC_MAX];
 	UINT active_write_holds[UMD12_Q_SYNC_MAX], active_write_count;
 	struct umd_frame_cap frame_cap;
@@ -185,7 +203,18 @@ typedef struct {
 	UINT write_token_count, release_token_count;
 } UMD12_COMMAND_LIST;
 typedef struct { ULONG64 surface_token; } UMD12_RESOURCE;
-typedef struct { UINT64 last_value; } UMD12_FENCE;
+typedef struct {
+	UMD12_DEVICE *dev;
+	ID3D12Fence *inner;
+	SRWLOCK inner_lock;
+	uint64_t inner_values[UMD12_FENCE_RING_SIZE];
+	uint32_t inner_value_head;
+	uint32_t inner_value_count;
+	uint64_t inner_min_signalled;
+	uint64_t inner_evicted_max;
+	volatile int64_t inner_signalled;
+	UINT64 last_value;
+} UMD12_FENCE;
 extern BOOL umd12_async_on;
 enum { UMD12_ST_EXECUTE, UMD12_ST_LISTS, UMD12_ST_SIGNALS, UMD12_ST_WAITS, UMD12_ST_DRAIN_US, UMD12_ST_MARKS, UMD12_ST_MARKS_MOST,
        UMD12_ST_MARK_TIMEOUTS, UMD12_ST_BOUND_WAITS, UMD12_ST_BOUND_US, UMD12_ST_PRESENT_ORDERS };
@@ -205,6 +234,9 @@ static inline void umd12_nothing(int first, ...) { (void)first; }
 #define umd12_fill_tiled_queue(f) ((void)(f))
 #define umd12_tr_execute(q, n, l) ((void)(q), (void)(n), (void)(l), FALSE)
 #define umd_zero(p, n) memset(p, 0, n)
+#define umd_copy(d, s, n) memcpy(d, s, n)
+#define umd12_lock(dev) ((void)(dev))
+#define umd12_unlock(dev) ((void)(dev))
 #define umd_alloc malloc
 #define umd_free free
 void umd12_async_queue_start(UMD12_COMMAND_QUEUE *q);

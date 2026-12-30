@@ -189,7 +189,7 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		present_ready(cl ? cl->dev : NULL, q);
 		if (q && src && src->surface_token)
 			umd12_q_write_release(q, src->surface_token, q->internal_value);
-		if (!dst && src && src->surface_token)
+		if (!dst && src && src->surface_token && args && args->Flags.Blt)
 			umd12_blt_copy_queue(cl ? cl->dev : NULL, q, src);
 		out->AddedGpuWork = FALSE;
 	}
@@ -215,7 +215,8 @@ static UMD12_DEVICE *dxgi_dev12(DXGI_DDI_HDEVICE h)
 	return (UMD12_DEVICE *)h;
 }
 
-static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12_RESOURCE *dst)
+static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12_RESOURCE *dst,
+				   BOOL blt)
 {
 	UMD12_COMMAND_QUEUE *q;
 	D3DDDICB_PRESENT cb;
@@ -228,7 +229,7 @@ static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12
 	present_ready(dev, q);
 	if (q && src && src->surface_token)
 		umd12_q_write_release(q, src->surface_token, q->internal_value);
-	if (!dst && src && src->surface_token)
+	if (blt && !dst && src && src->surface_token)
 		umd12_blt_copy_queue(dev, q, src);
 	umd12_tell_removed(dev);
 	umd_zero(&cb, sizeof(cb));
@@ -241,7 +242,7 @@ static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12
 static HRESULT APIENTRY dxgi_present12(DXGI_DDI_ARG_PRESENT *args)
 {
 	return dxgi_submit_present(dxgi_dev12(args->hDevice), (UMD12_RESOURCE *)args->hSurfaceToPresent,
-				   (UMD12_RESOURCE *)args->hDstResource);
+				   (UMD12_RESOURCE *)args->hDstResource, args->Flags.Blt != 0);
 }
 
 static HRESULT APIENTRY dxgi_present1_12(DXGI_DDI_ARG_PRESENT1 *args)
@@ -250,7 +251,8 @@ static HRESULT APIENTRY dxgi_present1_12(DXGI_DDI_ARG_PRESENT1 *args)
 
 	if (args->SurfacesToPresent && args->phSurfacesToPresent)
 		src = (UMD12_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
-	return dxgi_submit_present(dxgi_dev12(args->hDevice), src, (UMD12_RESOURCE *)args->hDstResource);
+	return dxgi_submit_present(dxgi_dev12(args->hDevice), src, (UMD12_RESOURCE *)args->hDstResource,
+				   args->Flags.Blt != 0);
 }
 
 static HRESULT APIENTRY dxgi_rotate12(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
