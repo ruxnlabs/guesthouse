@@ -254,7 +254,11 @@ impl LocalHost<'_> {
         crate::snapshots::finish_tpm_swap(state);
         fs::create_dir_all(state)?;
         let (program, arguments) = command.split_first().ok_or_else(|| Failure::new("Nothing to run."))?;
-        let done = Command::new(program).args(arguments).stdin(Stdio::null()).status()?;
+        let mut tpm = Command::new(program);
+        if let Some(environment) = plan.swtpm_environment() {
+            tpm.env_clear().envs(environment);
+        }
+        let done = tpm.args(arguments).stdin(Stdio::null()).status()?;
         if !done.success() {
             let rules = missing_rules(self.context);
             if rules.is_empty() {
