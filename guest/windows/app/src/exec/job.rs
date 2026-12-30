@@ -71,8 +71,8 @@ impl Job {
         done(unsafe { TerminateJobObject(self.0.raw(), exit_code) })
     }
 
-    /// How many processes in it run, those of the jobs inside of it too.
-    pub fn active_processes(&self) -> Result<u32> {
+    /// Accounting totals (user/kernel CPU times and active process count) for this job.
+    pub fn accounting(&self) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         let mut about = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: the structure is the one this class of information has, with its own size.
         let read = unsafe {
@@ -84,7 +84,12 @@ impl Job {
                 std::ptr::null_mut(),
             )
         };
-        done(read).map(|()| about.ActiveProcesses)
+        done(read).map(|()| about)
+    }
+
+    /// How many processes in it run, those of the jobs inside of it too.
+    pub fn active_processes(&self) -> Result<u32> {
+        self.accounting().map(|about| about.ActiveProcesses)
     }
 
     /// Whether anything runs in it but `known` and consoles' own processes.
@@ -131,7 +136,7 @@ impl Job {
     }
 
     /// The numbers of the processes in it.
-    fn processes(&self) -> Result<Vec<u32>> {
+    pub fn processes(&self) -> Result<Vec<u32>> {
         /// The two counts before the list, which together take as much as one entry.
         const HEAD: usize = 8 / size_of::<usize>();
         let mut room = USUAL_PROCESSES;

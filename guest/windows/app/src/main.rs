@@ -8,7 +8,9 @@
 //! the copies go by their own name. `service DATA` and `session` name the same parts by hand.
 //! `guesthouse-guest in-session` is the agent's scripts' way to a user's session ([`in_session`]),
 //! `guesthouse-guest take-over` makes the display driver's display the only one ([`take_over`]), and
-//! `guesthouse-guest exec-worker` runs one command of the host's in a user's session ([`exec`]).
+//! `guesthouse-guest exec-worker` runs one command of the host's in a user's session ([`exec`]), and
+//! `guesthouse-guest lens-worker` looks into that command's files and processes for the agent
+//! ([`lens`](exec::lens)).
 
 // No console window in any part: the service and the agent have no screen, and the session's helper
 // would flash one at each sign-in. The agent's PowerShell still talks to it through pipes.
@@ -42,7 +44,7 @@ const PROGRAM: &str = "guesthouse-guest.exe";
 /// The parts any copy does when it is asked by word: the viewer's helpers run as whichever copy the
 /// session's helper is, and the agent as the service's when the program itself doesn't run. A command's
 /// worker is whatever the agent is.
-const BY_WORD: [&str; 3] = ["viewer", "agent", "exec-worker"];
+const BY_WORD: [&str; 4] = ["viewer", "agent", "exec-worker", "lens-worker"];
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -57,6 +59,7 @@ fn main() {
         Some("in-session") => run_in_session(&words[1..]),
         Some("take-over") => run_take_over(&words[1..]),
         Some("exec-worker") => run_exec_worker(&words[1..]),
+        Some("lens-worker") => run_lens_worker(&words[1..]),
         Some("agent") => match agent::Options::parse(&words[1..]) {
             Ok(options) => run_agent(options),
             Err(why) => {
@@ -165,6 +168,17 @@ fn run_exec_worker(_args: &[String]) -> i32 {
     1
 }
 
+#[cfg(windows)]
+fn run_lens_worker(args: &[String]) -> i32 {
+    exec::lens::worker::run(args)
+}
+
+#[cfg(not(windows))]
+fn run_lens_worker(_args: &[String]) -> i32 {
+    eprintln!("the host's commands run in a Windows guest");
+    1
+}
+
 #[cfg(not(windows))]
 fn run_service(_args: &[String]) -> i32 {
     eprintln!("the service runs in a Windows guest");
@@ -197,6 +211,7 @@ mod tests {
         assert_eq!(super::mode_of(service, Some(r"C:\ProgramData\Guesthouse")), Some("service"));
         assert_eq!(super::mode_of(service, Some("agent")), None);
         assert_eq!(super::mode_of(service, Some("exec-worker")), None);
+        assert_eq!(super::mode_of(service, Some("lens-worker")), None);
         assert_eq!(super::mode_of("guesthouse-session-d95ee88f3c82", Some("viewer")), None);
     }
 }

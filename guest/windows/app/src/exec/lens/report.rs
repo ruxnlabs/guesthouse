@@ -1,0 +1,272 @@
+//! What a run comes to: its events, and the digest that says the most important of them in a few words.
+
+use super::crash::{
+    build_crash_event_data, format_exception_code, format_exception_hex, is_windows_crash_exit_code,
+};
+use super::etw_parse::EtwDropStats;
+use guesthouse_guest_exec::{ClockSync, ExecError, ExecResultPayload, LensResult};
+use guesthouse_lens_capture::{
+    DigestInput, FrameProfileReport, VramSummary, build_digest, is_system_frame, make_v1_event, pack_events,
+};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The kind of the event that says what is missing from a run's data, and why.
+pub const STATUS_KIND: &str = "lens.status";
+
+/// What the events say they come from. The host puts the VM's name in its place.
+pub const VM_LABEL: &str = "windows-guest";
+
+static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a filesystem-safe, unique Lens run identifier (`r-<pid>-<seq>`).
+pub fn make_run_id() -> String {
+    let seq = NEXT_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("r-{}-{seq}", std::process::id())
+}
+
+/// Generates a V1-canonical guest Lens event identifier (`g<pid>-<seq>`).
+pub fn make_event_id() -> String {
+    let seq = NEXT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("g{}-{seq}", std::process::id())
+}
+
+#[derive(Debug, Clone)]
+pub struct HangReport {
+    pub event_id: String,
+    pub ts_ns: u64,
+    pub threads: u32,
+    pub own_frame: Option<String>,
+    pub pid: Option<u32>,
+    pub proc_name: Option<String>,
+    pub event_data: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct CrashReport {
+    pub event_id: String,
+    pub ts_ns: u64,
+    pub exception: String,
+    pub own_frame: Option<String>,
+    pub pid: Option<u32>,
+    pub proc_name: Option<String>,
+    pub event_data: Value,
+}
+
+/// What is missing from a run's data.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Missing<'a> {
+    /// In words, each with the reason.
+    pub notes: &'a [&'a str],
+    /// Nothing or not all of the run was captured, so it can't be said to have been quiet.
+    pub is_blind: bool,
+}
+
+/// Portable finalizer that builds `lens_digest` (`<= 600` B), packs `lens_events` (`<= 49_152` B),
+/// and attaches `clock_sync` + `lens_events_dropped` (including ETW session/raw-cap drops) to `result`.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_result(
+    run_id: &str,
+    vm_label: &str,
+    slow_frame_ms: f64,
+    clock_sync: ClockSync,
+    frame_report: &FrameProfileReport,
+    vram_summary: Option<&VramSummary>,
+    hang_report: Option<&HangReport>,
+    crash_report: Option<&CrashReport>,
+    etw_drops: EtwDropStats,
+    missing: Missing<'_>,
+    result: &mut ExecResultPayload,
+) {
+    let mut events = Vec::new();
+    let mut primary_id = None;
+    let mut exception = None;
+    let mut own_frame = None;
+    let mut threads = None;
+
+    let crash_detected = crash_report.is_some() || result.exit_code.is_some_and(is_windows_crash_exit_code);
+    if let Some(crash) = crash_report {
+        primary_id = Some(crash.event_id.clone());
+        exception = Some(crash.exception.clone());
+        own_frame = crash.own_frame.clone();
+        events.push(make_v1_event(
+            crash.event_id.clone(),
+            crash.ts_ns,
+            Some(crash.ts_ns),
+            "guest",
+            vm_label,
+            "crash.dump",
+            crash.pid,
+            crash.proc_name.as_deref(),
+            crash.event_data.clone(),
+        ));
+    } else if let Some(code) = result.exit_code.filter(|&c| is_windows_crash_exit_code(c)) {
+        let id = make_event_id();
+        let exc = format_exception_code(code);
+        let exc_hex = format_exception_hex(code);
+        primary_id = Some(id.clone());
+        exception = Some(exc.clone());
+        events.push(make_v1_event(
+            id,
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            "crash.dump",
+            None,
+            None,
+            build_crash_event_data(code, &exc, &exc_hex, None, None, &[]),
+        ));
+    }
+
+    // Threads that do nothing are no hang by themselves, only a command that didn't end in its time is.
+    let hang_detected = result.error == Some(ExecError::Timeout);
+    if let Some(hang) = hang_report {
+        if hang_detected {
+            primary_id.get_or_insert_with(|| hang.event_id.clone());
+            own_frame = own_frame.or_else(|| hang.own_frame.clone());
+            threads = Some(hang.threads);
+        }
+        events.push(make_v1_event(
+            hang.event_id.clone(),
+            hang.ts_ns,
+            Some(hang.ts_ns),
+            "guest",
+            vm_label,
+            "hang.stacks",
+            hang.pid,
+            hang.proc_name.as_deref(),
+            hang.event_data.clone(),
+        ));
+    }
+
+    const HIGH_VRAM_PEAK_BYTES: u64 = 256 * 1024 * 1024;
+    let vram_cap = vram_summary.is_some_and(|v| v.cap_exceeded);
+
+    let frame_stall = frame_report.frames.as_ref().is_some_and(|f| f.spikes > 0);
+    if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() {
+        let id = make_event_id();
+        if primary_id.is_none() && frame_stall && !vram_cap {
+            primary_id = Some(id.clone());
+        }
+        if own_frame.is_none() && !vram_cap {
+            own_frame = frame_report
+                .hotspots
+                .iter()
+                .find(|h| !is_system_frame(&h.frame) && h.frame != "<unknown>")
+                .map(|h| h.frame.clone());
+        }
+        let mut data = frame_report.to_event_data(slow_frame_ms);
+        if etw_drops.total() > 0
+            && let Some(obj) = data.as_object_mut()
+        {
+            let events_lost = etw_drops.etw_events_lost.saturating_add(etw_drops.raw_cap_drops);
+            obj.insert("events_lost".into(), json!(events_lost));
+            obj.insert("dropped_buffers".into(), json!(etw_drops.etw_buffers_lost));
+        }
+        events.push(make_v1_event(
+            id,
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            "frame.profile",
+            None,
+            None,
+            data,
+        ));
+    }
+
+    let mut vram_notable = false;
+    if let Some(vram) = vram_summary
+        && (vram.peak_bytes > 0 || vram.total_allocs > 0 || vram.live_bytes > 0)
+    {
+        let id = make_event_id();
+        let vram_significant = vram.peak_bytes >= HIGH_VRAM_PEAK_BYTES || vram.cap_exceeded;
+        if primary_id.is_none() && vram_significant {
+            primary_id = Some(id.clone());
+            vram_notable = true;
+            if own_frame.is_none() {
+                own_frame = vram
+                    .hotspots
+                    .iter()
+                    .find(|h| !is_system_frame(&h.frame) && h.frame != "<unknown>")
+                    .map(|h| h.frame.clone());
+            }
+        }
+        events.push(make_v1_event(
+            id,
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            "vram.alloc",
+            None,
+            None,
+            vram.to_event_data(),
+        ));
+    }
+
+    if !missing.notes.is_empty() {
+        events.push(make_v1_event(
+            make_event_id(),
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            STATUS_KIND,
+            None,
+            None,
+            json!({ "complete": false, "notes": missing.notes }),
+        ));
+    }
+    let (packed, packed_dropped) = pack_events(events);
+    let total_dropped = packed_dropped.unwrap_or(0).saturating_add(etw_drops.total());
+
+    let next = if crash_detected {
+        Some("inspect crash.dump".to_owned())
+    } else if vram_cap {
+        Some("inspect vram.alloc".to_owned())
+    } else if hang_detected && hang_report.is_some() {
+        Some("inspect hang.stacks".to_owned())
+    } else if frame_stall {
+        Some("inspect frame.profile".to_owned())
+    } else if vram_notable {
+        Some("inspect vram.alloc".to_owned())
+    } else if !missing.notes.is_empty() {
+        Some(format!("inspect {STATUS_KIND}"))
+    } else {
+        None
+    };
+
+    let digest = build_digest(DigestInput {
+        run_id: run_id.to_owned(),
+        crash: crash_detected,
+        gpu_stall: false,
+        vram_cap,
+        hang: hang_detected,
+        frame_stall,
+        is_blind: missing.is_blind,
+        primary_id,
+        exception,
+        own_frame,
+        threads,
+        frames: frame_report.frames,
+        hotspots: frame_report.to_digest_hotspots(4),
+        vram: vram_summary.map(VramSummary::to_digest_vram),
+        alloc_hotspots: vram_summary.map_or_else(Vec::new, |v| v.to_digest_allocs(4)),
+        next,
+    });
+
+    result.lens = Some(Box::new(LensResult {
+        clock_sync: Some(clock_sync),
+        lens_digest: Some(digest),
+        lens_events: packed,
+        lens_events_dropped: (total_dropped > 0).then_some(total_dropped),
+    }));
+}
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod tests;
