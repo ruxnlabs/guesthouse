@@ -258,9 +258,9 @@ fn locked_allocations_are_held_to_the_guests_ram() {
 }
 
 #[test]
-fn a_guest_with_more_video_memory_than_ram_may_lock_as_much_as_that() {
+fn a_guest_with_more_video_memory_than_ram_is_still_held_to_its_ram() {
     let mut session = session_of(MemoryLimits::new(StandIn::new().facts(), Some(2 * RAM), RAM));
-    for _ in 0..2 * RAM / EACH {
+    for _ in 0..RAM / EACH {
         let (_, handle) = made(&mut session);
         assert_eq!(lock(&mut session, handle).0, SUCCESS);
     }

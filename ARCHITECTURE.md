@@ -135,7 +135,7 @@ A handler answers everything, and nothing a message says may stop the daemon. So
 - an answer is at most 128 KiB, the most the guest's channel carries in a packet
 - the IO space must hold the whole fence area, on a page, inside the shared window, and can't move once fences exist
 - video memory stops at the end of the GPU address ranges, and memory waiting for its page list stops at the guest's RAM
-- memory a lock moves off the card stops at the guest's RAM, or at its video memory if that is more
+- memory a lock moves off the card stops at the guest's RAM
 - window memory a guest has freed goes back to the host once 256 MiB of it has come back
 - a list stops at a channel's ring
 - a copy stops at its memory

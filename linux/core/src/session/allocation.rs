@@ -113,8 +113,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// The memory first locks moved off the card, to pages of the host's that the guest shares.
-    /// It is held to the guest's RAM, or to its video memory if that is more, as the guest takes
-    /// these for video memory and nothing else counts them.
+    /// It is held to the guest's RAM, as it is the host's own memory and nothing else counts it. The
+    /// card's size is no measure of what the host can spare.
     pub(super) fn locked_in_use(&self) -> u64 {
         let locked = self
             .allocations
@@ -619,8 +619,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if allocation.in_video_for_cpu {
             return self.lock_in_vram(handle, memory, size, out);
         }
-        let limits = &self.config.limits;
-        let room = limits.system_budget.max(limits.video_budget);
+        let room = self.config.limits.system_budget;
         if self.locked_in_use().saturating_add(whole_pages(size)) > room {
             log::warn!("a lock of {size:#x} bytes would take the locked memory past {room:#x}");
             self.first_locks_waited.remove(&handle);
