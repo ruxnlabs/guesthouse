@@ -589,6 +589,25 @@ unsafe extern "system" fn target_drop(_: This, _: This, _: u32, _: POINTL, effec
     unsafe { refuse(effect) }
 }
 
+/// Extracts the paths stored in a `CF_HDROP` global memory handle.
+///
+/// # Safety
+/// `files` must be a valid `HDROP` / `HGLOBAL` containing a `DROPFILES` structure.
+pub(super) unsafe fn hdrop_paths(files: *mut c_void) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    // SAFETY: caller guarantees `files` is a valid HDROP; each name is read into room for it and its nul.
+    unsafe {
+        let count = DragQueryFileW(files, u32::MAX, std::ptr::null_mut(), 0);
+        for index in 0..count {
+            let length = DragQueryFileW(files, index, std::ptr::null_mut(), 0) as usize;
+            let mut name = vec![0u16; length + 1];
+            let length = DragQueryFileW(files, index, name.as_mut_ptr(), name.len() as u32) as usize;
+            paths.push(PathBuf::from(OsString::from_wide(&name[..length.min(name.len())])));
+        }
+    }
+    paths
+}
+
 /// The files a drag's data carries as CF_HDROP, if it carries any that way.
 ///
 /// # Safety
@@ -599,7 +618,7 @@ unsafe fn files_of(data: This) -> Option<Vec<PathBuf>> {
     }
     let asked = format(CF_HDROP);
     // SAFETY: an IDataObject's table is laid out as DataObjectTable; the medium it fills is let go
-    // once its files are read; each name is read into room for it and its nul.
+    // once its files are read.
     unsafe {
         let table = &**(data as *const *const DataObjectTable);
         if (table.query_get_data)(data, &asked) != S_OK {
@@ -611,14 +630,7 @@ unsafe fn files_of(data: This) -> Option<Vec<PathBuf>> {
         }
         let mut paths = Vec::new();
         if medium.tymed == TYMED_HGLOBAL as u32 {
-            let files = medium.u.hGlobal;
-            let count = DragQueryFileW(files, u32::MAX, std::ptr::null_mut(), 0);
-            for index in 0..count {
-                let length = DragQueryFileW(files, index, std::ptr::null_mut(), 0) as usize;
-                let mut name = vec![0u16; length + 1];
-                let length = DragQueryFileW(files, index, name.as_mut_ptr(), name.len() as u32) as usize;
-                paths.push(PathBuf::from(OsString::from_wide(&name[..length.min(name.len())])));
-            }
+            paths = hdrop_paths(medium.u.hGlobal);
         }
         ReleaseStgMedium(&mut medium);
         Some(paths)

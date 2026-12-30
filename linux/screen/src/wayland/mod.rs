@@ -185,6 +185,7 @@ pub struct WaylandScreen {
     pub drag_out_asked: bool,
     pub lmb_held: Arc<AtomicBool>,
     pub dnd_pos: (f64, f64),
+    pub pending_guest_files: Option<Arc<crate::session::clipboard_files::ClipboardFileOffer>>,
     pub pending_app_request: Option<AppRequest>,
     pub socket_fd_token: Option<RegistrationToken>,
     pub release_ping: calloop::ping::Ping,
@@ -288,6 +289,7 @@ impl WaylandScreen {
             drag_out_asked: false,
             lmb_held: Arc::new(AtomicBool::new(false)),
             dnd_pos: (0.0, 0.0),
+            pending_guest_files: None,
             pending_app_request: None,
             socket_fd_token: None,
             release_ping,
@@ -336,6 +338,7 @@ impl WaylandScreen {
                 && let Some(text) = cw.take_pending_for_host()
                 && let Some(mgr) = &s.data_mgr
             {
+                s.pending_guest_files = None;
                 let qh = s.qh.clone();
                 s.data.set_clipboard_text(mgr, s.seat.last_input_serial, text, &qh);
             }
@@ -348,6 +351,20 @@ impl WaylandScreen {
                     FileEvent::Toast(msg) => {
                         s.session.bar.show_toast(msg, false, Instant::now());
                         s.overlay_dirty = true;
+                    }
+                    FileEvent::GuestClipboardFiles(offer) => {
+                        if let Some(cw) = s.session.clipboard.as_mut() {
+                            cw.take_pending_for_host();
+                        }
+                        if s.session.focused
+                            && let Some(mgr) = &s.data_mgr
+                        {
+                            s.pending_guest_files = None;
+                            let qh = s.qh.clone();
+                            s.data.set_clipboard_files(mgr, s.seat.last_input_serial, offer, &qh);
+                        } else {
+                            s.pending_guest_files = Some(offer);
+                        }
                     }
                     FileEvent::HoldPointer(held) => {
                         s.session.pointer_held = held;

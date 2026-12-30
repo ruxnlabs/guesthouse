@@ -13,7 +13,7 @@ mod sending;
 #[cfg(test)]
 mod tests;
 
-pub use fetching::{Entry, fetch};
+pub use fetching::{Entry, fetch, fetch_clip};
 pub use sending::{DroppedFile, dropped_files, send};
 
 use crate::guest_end::GuestEnd;
@@ -81,6 +81,16 @@ impl DragState {
     pub fn has_ended(self) -> bool {
         !matches!(self, Self::Shown | Self::Dragging)
     }
+}
+
+/// What a `clip-files` poll found on the Windows clipboard.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClipFiles {
+    Same(u32),
+    None(u32),
+    Files { seq: u32, entries: Vec<Entry> },
+    Busy,
+    Unsupported,
 }
 
 /// What a wait is for.
@@ -191,6 +201,44 @@ impl Helper {
         self.expect(&format!("cancel {drop}"), "ok")
     }
 
+    /// Polls the guest Windows clipboard for `CF_HDROP` files if its sequence changed from `last_seq`.
+    pub fn clip_files(&self, last_seq: u32) -> io::Result<ClipFiles> {
+        let stream = self.ask(&format!("clip-files {last_seq}"), SOON)?;
+        let mut reader = BufReader::new(stream);
+        let first = read_capped_line(&mut reader, LONGEST_LINE)?.unwrap_or_default();
+        let line = first.trim_end();
+        if line == "unknown" {
+            return Ok(ClipFiles::Unsupported);
+        }
+        if line == "busy" {
+            return Ok(ClipFiles::Busy);
+        }
+        if let Some(rest) = line.strip_prefix("same ") {
+            return rest.parse().map(ClipFiles::Same).map_err(|_| refused(line));
+        }
+        if let Some(rest) = line.strip_prefix("none ") {
+            return rest.parse().map(ClipFiles::None).map_err(|_| refused(line));
+        }
+        if let Some(rest) = line.strip_prefix("files ") {
+            let seq = rest.parse().map_err(|_| refused(line))?;
+            let entries = read_entries(&mut reader)?;
+            return Ok(ClipFiles::Files { seq, entries });
+        }
+        Err(refused(line))
+    }
+
+    /// Sets the guest Windows clipboard to the top-level files staged in `drop`.
+    pub fn clip_set(&self, drop: &str) -> io::Result<Option<u32>> {
+        let answer = Self::answer(self.ask(&format!("clip-set {drop}"), SOON)?)?;
+        if let Some(rest) = answer.strip_prefix("ok ") {
+            return rest.parse().map(Some).map_err(|_| refused(&answer));
+        }
+        if matches!(answer.as_str(), "unknown" | "busy" | "empty") {
+            return Ok(None);
+        }
+        Err(refused(&answer))
+    }
+
     /// What a drag in the guest carries, if there is one under its pointer and it has files. The
     /// helper looks for as long as `time`.
     pub fn catch(&self, time: Duration) -> io::Result<Option<Vec<Entry>>> {
@@ -201,14 +249,7 @@ impl Helper {
             Some("none") => return Ok(None),
             answer => return Err(refused(answer.unwrap_or_default())),
         }
-        let mut entries = Vec::new();
-        while let Some(line) = read_capped_line(&mut reader, LONGEST_LINE)? {
-            if entries.len() == MOST_ENTRIES {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            entries.push(Entry::from_line(&line).ok_or(ErrorKind::InvalidData)?);
-        }
-        Ok(Some(entries))
+        read_entries(&mut reader).map(Some)
     }
 
     /// Copies one file of the last drag caught into `to`, and says how long it was. The file is no
@@ -216,7 +257,29 @@ impl Helper {
     /// which `stop` is looked at and the time the whole may take, which grows with the size, is.
     /// `Interrupted` when `stop` is set.
     pub fn get(&self, name: &str, listed: u64, to: &mut impl Write, stop: &AtomicBool) -> io::Result<u64> {
-        let stream = self.ask(&format!("get {}", base64_encode(name.as_bytes())), PATIENCE)?;
+        self.get_from("get", name, listed, to, stop)
+    }
+
+    /// Copies one file of the last `clip-files` offer into `to`.
+    pub fn get_clip(
+        &self,
+        name: &str,
+        listed: u64,
+        to: &mut impl Write,
+        stop: &AtomicBool,
+    ) -> io::Result<u64> {
+        self.get_from("get-clip", name, listed, to, stop)
+    }
+
+    fn get_from(
+        &self,
+        verb: &str,
+        name: &str,
+        listed: u64,
+        to: &mut impl Write,
+        stop: &AtomicBool,
+    ) -> io::Result<u64> {
+        let stream = self.ask(&format!("{verb} {}", base64_encode(name.as_bytes())), PATIENCE)?;
         let mut reader = BufReader::new(stream);
         let line = read_capped_line(&mut reader, LONGEST_LINE)?.unwrap_or_default();
         let length = line.trim_end().strip_prefix("ok ").and_then(|length| length.parse::<u64>().ok());
@@ -247,6 +310,17 @@ impl Helper {
         }
         Ok(length)
     }
+}
+
+fn read_entries(reader: &mut impl io::BufRead) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    while let Some(line) = read_capped_line(reader, LONGEST_LINE)? {
+        if entries.len() == MOST_ENTRIES {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        entries.push(Entry::from_line(&line).ok_or(ErrorKind::InvalidData)?);
+    }
+    Ok(entries)
 }
 
 fn unpacked(name: &str) -> Option<String> {

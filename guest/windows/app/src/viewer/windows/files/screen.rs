@@ -379,6 +379,18 @@ impl Desk for Screen {
         on_windows(|| shared().map(|shared| hide(shared.catcher())));
     }
 
+    fn clipboard_seq(&self) -> u32 {
+        super::clip::sequence_number()
+    }
+
+    fn clipboard_files(&self) -> Option<(u32, Vec<PathBuf>)> {
+        super::clip::read_files()
+    }
+
+    fn set_clipboard_files(&self, paths: &[PathBuf]) -> Option<u32> {
+        super::clip::write_files(paths)
+    }
+
     fn caught(&self) -> Option<Vec<PathBuf>> {
         shared()?.caught.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }

@@ -379,6 +379,13 @@ impl WaylandScreen {
                     cw.host_text(text);
                 }
             }
+            WaylandDataEvent::HostFiles(paths) => {
+                if self.session.clipboard.is_some()
+                    && let Some(f) = &self.session.files
+                {
+                    f.send_clipboard_files(paths);
+                }
+            }
             WaylandDataEvent::DndMotion(x, y) => {
                 self.dnd_pos = (x, y);
                 let px = x - f64::from(self.placement.x);

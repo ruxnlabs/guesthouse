@@ -524,6 +524,13 @@ impl AppWindowsHub {
                     cw.host_text(text);
                 }
             }
+            WaylandDataEvent::HostFiles(paths) => {
+                if self.clipboard.is_some()
+                    && let Some(f) = &self.files
+                {
+                    f.send_clipboard_files(paths);
+                }
+            }
             WaylandDataEvent::DndMotion(_, _) => {}
             WaylandDataEvent::DndHover(paths) => {
                 if let Some(f) = &self.files {
@@ -546,6 +553,20 @@ impl AppWindowsHub {
     pub(super) fn handle_file_event(&mut self, ev: FileEvent) {
         match ev {
             FileEvent::Toast(msg) => self.log(&format!("app windows: {msg}")),
+            FileEvent::GuestClipboardFiles(offer) => {
+                if let Some(cw) = self.clipboard.as_mut() {
+                    cw.take_pending_for_host();
+                }
+                if self.focused_surface.is_some()
+                    && let Some(mgr) = &self.data_mgr
+                {
+                    self.pending_guest_files = None;
+                    let qh = self.qh.clone();
+                    self.data.set_clipboard_files(mgr, self.seat.last_input_serial, offer, &qh);
+                } else {
+                    self.pending_guest_files = Some(offer);
+                }
+            }
             FileEvent::HoldPointer(_) => {}
             FileEvent::PressLeft(down) => {
                 self.set_guest_left_button(down);

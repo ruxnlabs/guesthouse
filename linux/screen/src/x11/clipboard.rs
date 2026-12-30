@@ -1,7 +1,11 @@
 //! X11 `CLIPBOARD` (UTF-8 + `INCR`) and XDND (`text/uri-list`) support via `x11rb`.
 
-use crate::session::files_worker::parse_uri_list;
+use crate::session::clipboard_files::{
+    ClipboardFileOffer, parse_gnome_copied_files, paths_to_gnome_copied_files,
+};
+use crate::session::files_worker::{parse_uri_list, paths_to_uri_list};
 use std::path::PathBuf;
+use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask, PropMode,
@@ -26,6 +30,7 @@ pub struct X11Atoms {
     pub xdnd_selection: Atom,
     pub xdnd_action_copy: Atom,
     pub uri_list: Atom,
+    pub gnome_copied_files: Atom,
     pub gh_dnd_prop: Atom,
     pub wm_protocols: Atom,
     pub wm_delete_window: Atom,
@@ -64,6 +69,7 @@ impl X11Atoms {
             xdnd_selection: get("XdndSelection")?,
             xdnd_action_copy: get("XdndActionCopy")?,
             uri_list: get("text/uri-list")?,
+            gnome_copied_files: get("x-special/gnome-copied-files")?,
             gh_dnd_prop: get("GH_DND_DATA")?,
             wm_protocols: get("WM_PROTOCOLS")?,
             wm_delete_window: get("WM_DELETE_WINDOW")?,
@@ -81,11 +87,17 @@ impl X11Atoms {
 
 pub enum X11DataEvent {
     HostText(String),
+    HostFiles(Vec<PathBuf>),
     DndDrop(Vec<PathBuf>),
 }
 
+enum X11OwnSelection {
+    Text(String),
+    Files(Arc<ClipboardFileOffer>),
+}
+
 pub struct X11ClipboardDnd {
-    pub own_text: Option<String>,
+    own_selection: Option<X11OwnSelection>,
     pub owns_clipboard: bool,
     incr_buf: Vec<u8>,
     incr_active: bool,
@@ -96,7 +108,7 @@ pub struct X11ClipboardDnd {
 impl X11ClipboardDnd {
     pub fn new() -> Self {
         Self {
-            own_text: None,
+            own_selection: None,
             owns_clipboard: false,
             incr_buf: Vec::new(),
             incr_active: false,
@@ -111,7 +123,20 @@ impl X11ClipboardDnd {
     }
 
     pub fn set_clipboard(&mut self, conn: &XCBConnection, win: Window, atoms: &X11Atoms, text: String) {
-        self.own_text = Some(text);
+        self.own_selection = Some(X11OwnSelection::Text(text));
+        self.owns_clipboard = true;
+        let _ = conn.set_selection_owner(win, atoms.clipboard, x11rb::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+
+    pub fn set_clipboard_files(
+        &mut self,
+        conn: &XCBConnection,
+        win: Window,
+        atoms: &X11Atoms,
+        offer: Arc<ClipboardFileOffer>,
+    ) {
+        self.own_selection = Some(X11OwnSelection::Files(offer));
         self.owns_clipboard = true;
         let _ = conn.set_selection_owner(win, atoms.clipboard, x11rb::CURRENT_TIME);
         let _ = conn.flush();
@@ -124,7 +149,7 @@ impl X11ClipboardDnd {
         let _ = conn.convert_selection(
             win,
             atoms.clipboard,
-            atoms.utf8_string,
+            atoms.targets,
             atoms.gh_clip_prop,
             x11rb::CURRENT_TIME,
         );
@@ -141,27 +166,60 @@ impl X11ClipboardDnd {
         let prop = if req.property == 0 { req.target } else { req.property };
         let mut answered = false;
         if req.selection == atoms.clipboard
-            && let Some(text) = &self.own_text
+            && let Some(sel) = &self.own_selection
         {
-            if req.target == atoms.targets {
-                let supported = [atoms.targets, atoms.utf8_string, atoms.string];
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    req.requestor,
-                    prop,
-                    AtomEnum::ATOM,
-                    &supported,
-                );
-                answered = true;
-            } else if req.target == atoms.utf8_string || req.target == atoms.string {
-                let _ = conn.change_property8(
-                    PropMode::REPLACE,
-                    req.requestor,
-                    prop,
-                    req.target,
-                    text.as_bytes(),
-                );
-                answered = true;
+            match sel {
+                X11OwnSelection::Text(text) => {
+                    if req.target == atoms.targets {
+                        let supported = [atoms.targets, atoms.utf8_string, atoms.string];
+                        let _ = conn.change_property32(
+                            PropMode::REPLACE,
+                            req.requestor,
+                            prop,
+                            AtomEnum::ATOM,
+                            &supported,
+                        );
+                        answered = true;
+                    } else if req.target == atoms.utf8_string || req.target == atoms.string {
+                        let _ = conn.change_property8(
+                            PropMode::REPLACE,
+                            req.requestor,
+                            prop,
+                            req.target,
+                            text.as_bytes(),
+                        );
+                        answered = true;
+                    }
+                }
+                X11OwnSelection::Files(offer) => {
+                    if req.target == atoms.targets {
+                        let supported = [atoms.targets, atoms.gnome_copied_files, atoms.uri_list];
+                        let _ = conn.change_property32(
+                            PropMode::REPLACE,
+                            req.requestor,
+                            prop,
+                            AtomEnum::ATOM,
+                            &supported,
+                        );
+                        answered = true;
+                    } else if (req.target == atoms.gnome_copied_files || req.target == atoms.uri_list)
+                        && let Ok(paths) = offer.fetch_once()
+                    {
+                        let body = if req.target == atoms.gnome_copied_files {
+                            paths_to_gnome_copied_files(&paths)
+                        } else {
+                            paths_to_uri_list(&paths)
+                        };
+                        let _ = conn.change_property8(
+                            PropMode::REPLACE,
+                            req.requestor,
+                            prop,
+                            req.target,
+                            body.as_bytes(),
+                        );
+                        answered = true;
+                    }
+                }
             }
         }
         let reply = SelectionNotifyEvent {
@@ -192,9 +250,48 @@ impl X11ClipboardDnd {
             .ok()
             .and_then(|c| c.reply().ok())?;
         if ev.selection == atoms.clipboard {
+            if ev.target == atoms.targets {
+                let offered: Vec<Atom> = reply.value32().map(Iterator::collect).unwrap_or_default();
+                let next_target = if offered.contains(&atoms.gnome_copied_files) {
+                    Some(atoms.gnome_copied_files)
+                } else if offered.contains(&atoms.uri_list) {
+                    Some(atoms.uri_list)
+                } else if offered.contains(&atoms.utf8_string) {
+                    Some(atoms.utf8_string)
+                } else {
+                    None
+                };
+                if let Some(target) = next_target {
+                    let _ = conn.convert_selection(
+                        win,
+                        atoms.clipboard,
+                        target,
+                        atoms.gh_clip_prop,
+                        x11rb::CURRENT_TIME,
+                    );
+                    let _ = conn.flush();
+                }
+                return None;
+            }
             if reply.type_ == atoms.incr {
                 self.incr_active = true;
                 self.incr_buf.clear();
+                return None;
+            }
+            if ev.target == atoms.gnome_copied_files {
+                let text = String::from_utf8_lossy(&reply.value);
+                let paths = parse_gnome_copied_files(&text);
+                if !paths.is_empty() {
+                    return Some(X11DataEvent::HostFiles(paths));
+                }
+                return None;
+            }
+            if ev.target == atoms.uri_list {
+                let text = String::from_utf8_lossy(&reply.value);
+                let paths = parse_uri_list(&text);
+                if !paths.is_empty() {
+                    return Some(X11DataEvent::HostFiles(paths));
+                }
                 return None;
             }
             if let Ok(text) = String::from_utf8(reply.value)

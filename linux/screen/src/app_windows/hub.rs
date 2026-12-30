@@ -108,6 +108,7 @@ pub struct AppWindowsHub {
     pub guest_tablet_primed: bool,
     pub clipboard: Option<ClipboardWorker>,
     pub files: Option<Arc<FileLink>>,
+    pub pending_guest_files: Option<Arc<crate::session::clipboard_files::ClipboardFileOffer>>,
     pub published: Published,
     pub views: HashMap<u32, AppView>,
     pub by_cell: HashMap<String, u32>,
@@ -197,8 +198,9 @@ impl AppWindowsHub {
         let clipboard = machine
             .clipboard
             .then(|| ClipboardWorker::start(context.clone(), machine.clone(), slot, clip_tx));
-        let files =
-            machine.file_drop().then(|| FileLink::new(context.clone(), machine.clone(), slot, files_tx));
+        let files = machine
+            .file_drop()
+            .then(|| FileLink::new(context.clone(), machine.clone(), slot, machine.clipboard, files_tx));
         let sizer = GuestSizer::start(context.clone(), machine.clone(), slot);
         let mem = memory_frames(&context, &machine);
         let card = machine_card(&context, &machine);
@@ -249,6 +251,7 @@ impl AppWindowsHub {
             guest_tablet_primed: false,
             clipboard,
             files,
+            pending_guest_files: None,
             published: Published::new(run_folder),
             views: HashMap::new(),
             by_cell: HashMap::new(),
@@ -315,6 +318,7 @@ impl AppWindowsHub {
                 && let Some(text) = cw.on_guest_text(text)
                 && let Some(mgr) = &h.data_mgr
             {
+                h.pending_guest_files = None;
                 let qh = h.qh.clone();
                 h.data.set_clipboard_text(mgr, h.seat.last_input_serial, text, &qh);
             }

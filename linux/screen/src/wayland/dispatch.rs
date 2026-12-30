@@ -475,7 +475,11 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
                 state.seat.last_input_serial = serial;
                 state.session.focused = true;
                 state.sync_shortcuts_inhibit(qh);
-                if let Some(cw) = state.session.clipboard.as_mut()
+                if let Some(offer) = state.pending_guest_files.take()
+                    && let Some(mgr) = &state.data_mgr
+                {
+                    state.data.set_clipboard_files(mgr, serial, offer, qh);
+                } else if let Some(cw) = state.session.clipboard.as_mut()
                     && let Some(text) = cw.take_pending_for_host()
                     && let Some(mgr) = &state.data_mgr
                 {

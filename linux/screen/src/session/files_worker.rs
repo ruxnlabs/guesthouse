@@ -1,8 +1,13 @@
 //! Pure-Rust file drag-in and drag-out helper bridge for Windows guests (zero GTK).
 
+use super::clipboard_files::{
+    CLIP_POLL_INTERVAL, COPIED_FOLDER, ClipboardFileOffer, check_dropped_limits, check_entries_limits,
+};
 use guesthouse_app_core::agent::{files_helper, start_guest_files, stop_guest_files};
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::guest_files::{DragState, Entry, Helper, Until, dropped_files, fetch, send};
+use guesthouse_app_core::guest_files::{
+    ClipFiles, DragState, Entry, Helper, Until, dropped_files, fetch, send,
+};
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_daemon::slot::Slot;
@@ -27,6 +32,7 @@ const DRAGGED_FOLDER: &str = "guesthouse/dragged";
 
 static DROPS: AtomicU32 = AtomicU32::new(0);
 static DRAGS: AtomicU32 = AtomicU32::new(0);
+static CLIP_DROPS: AtomicU32 = AtomicU32::new(0);
 
 /// Events posted back to the `calloop` main thread by background file-drop / drag-out threads.
 pub enum FileEvent {
@@ -35,6 +41,7 @@ pub enum FileEvent {
     TapEscape,
     StirPointer(f64, f64),
     Toast(String),
+    GuestClipboardFiles(Arc<ClipboardFileOffer>),
     StartHostDrag {
         title: String,
         landing: Arc<DragLanding>,
@@ -139,6 +146,10 @@ pub struct FileLink {
     starting: Mutex<()>,
     ready: AtomicBool,
     catching: AtomicBool,
+    clipboard_on: Arc<AtomicBool>,
+    stopped: AtomicBool,
+    clip_seq: AtomicU32,
+    clip_send_stop: Mutex<Option<Arc<AtomicBool>>>,
     tx: calloop::channel::Sender<FileEvent>,
     active_drop: Mutex<Option<Arc<DropHandle>>>,
 }
@@ -148,6 +159,7 @@ impl FileLink {
         context: Arc<Context>,
         machine: Machine,
         slot: Option<Slot>,
+        clipboard_on: bool,
         tx: calloop::channel::Sender<FileEvent>,
     ) -> Arc<Self> {
         let helper = files_helper(&context, &machine, slot);
@@ -159,15 +171,120 @@ impl FileLink {
             starting: Mutex::new(()),
             ready: AtomicBool::new(false),
             catching: AtomicBool::new(false),
+            clipboard_on: Arc::new(AtomicBool::new(clipboard_on)),
+            stopped: AtomicBool::new(false),
+            clip_seq: AtomicU32::new(0),
+            clip_send_stop: Mutex::new(None),
             tx,
             active_drop: Mutex::new(None),
         });
         let _ = fs::remove_dir_all(link.drag_cache_folder());
+        let _ = fs::remove_dir_all(link.copied_cache_folder());
         let starting = link.clone();
         thread::spawn(move || {
             starting.ensure();
         });
+        let poller = link.clone();
+        thread::spawn(move || poller.poll_clipboard_files());
         link
+    }
+
+    pub fn set_clipboard_enabled(&self, on: bool) {
+        self.clipboard_on.store(on, Ordering::Release);
+    }
+
+    fn copied_cache_folder(&self) -> PathBuf {
+        self.context.paths.state.join(COPIED_FOLDER).join(&self.machine.id)
+    }
+
+    fn poll_clipboard_files(&self) {
+        let Some(helper) = &self.helper else { return };
+        loop {
+            thread::sleep(CLIP_POLL_INTERVAL);
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if !self.clipboard_on.load(Ordering::Acquire) || !self.is_ready() {
+                continue;
+            }
+            match helper.clip_files(self.clip_seq.load(Ordering::Acquire)) {
+                Ok(ClipFiles::Same(_) | ClipFiles::Busy) => {}
+                Ok(ClipFiles::Unsupported) => {
+                    self.log("files: guest helper does not support clipboard files");
+                    break;
+                }
+                Ok(ClipFiles::None(seq)) => {
+                    self.clip_seq.store(seq, Ordering::Release);
+                }
+                Ok(ClipFiles::Files { seq, entries }) => {
+                    self.clip_seq.store(seq, Ordering::Release);
+                    if let Err(msg) = check_entries_limits(&entries) {
+                        let _ = self.tx.send(FileEvent::Toast(msg));
+                        continue;
+                    }
+                    let folder = self.copied_cache_folder().join(seq.to_string());
+                    let offer = Arc::new(ClipboardFileOffer::new(seq, entries, helper.clone(), folder));
+                    let _ = self.tx.send(FileEvent::GuestClipboardFiles(offer));
+                }
+                Err(_) => {
+                    self.ready.store(false, Ordering::Release);
+                    self.ensure();
+                }
+            }
+        }
+    }
+
+    /// Uploads host clipboard files to the guest and publishes them as `CF_HDROP`.
+    pub fn send_clipboard_files(self: &Arc<Self>, paths: Vec<PathBuf>) {
+        if !self.clipboard_on.load(Ordering::Acquire) || paths.is_empty() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.clip_send_stop.lock()
+            && let Some(old) = guard.replace(stop.clone())
+        {
+            old.store(true, Ordering::Release);
+        }
+        let link = self.clone();
+        thread::spawn(move || {
+            let Some(helper) = &link.helper else { return };
+            let files = dropped_files(&paths);
+            if files.is_empty() {
+                return;
+            }
+            if let Err(msg) = check_dropped_limits(&files) {
+                let _ = link.tx.send(FileEvent::Toast(msg));
+                return;
+            }
+            if !link.ensure() {
+                return;
+            }
+            let drop_id = format!("c{}x{}", std::process::id(), CLIP_DROPS.fetch_add(1, Ordering::Relaxed));
+            if let Err(err) = send(helper, &drop_id, &files, &stop) {
+                let _ = helper.cancel(&drop_id);
+                if err.kind() != ErrorKind::Interrupted {
+                    link.log(&format!("files: clipboard upload failed: {err}"));
+                }
+                return;
+            }
+            if stop.load(Ordering::Acquire) {
+                let _ = helper.cancel(&drop_id);
+                return;
+            }
+            match helper.clip_set(&drop_id) {
+                Ok(Some(seq)) => {
+                    link.clip_seq.store(seq, Ordering::Release);
+                    link.log("files: clipboard files sent to guest");
+                }
+                Ok(None) => {
+                    let _ = helper.cancel(&drop_id);
+                }
+                Err(err) => {
+                    let _ = helper.cancel(&drop_id);
+                    link.log(&format!("files: clipboard set failed: {err}"));
+                }
+            }
+        });
     }
 
     fn log(&self, text: &str) {
@@ -208,6 +325,7 @@ impl FileLink {
     }
 
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         if self.ready.swap(false, Ordering::AcqRel) {
             stop_guest_files(&self.context, &self.machine, self.slot);
         }

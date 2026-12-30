@@ -433,12 +433,19 @@ impl Dispatch<WlKeyboard, ()> for AppWindowsHub {
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 s.seat.kbd.update_modifiers(mods_depressed, mods_latched, mods_locked, group);
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter { serial, surface, .. } => {
                 let sid = surface.id().protocol_id();
+                s.seat.last_input_serial = serial;
                 s.focused_surface = Some(sid);
                 s.blur_at = None;
                 s.dragging = false;
                 s.on_surface_focused(sid);
+                if let Some(offer) = s.pending_guest_files.take()
+                    && let Some(mgr) = &s.data_mgr
+                {
+                    let qh = s.qh.clone();
+                    s.data.set_clipboard_files(mgr, serial, offer, &qh);
+                }
             }
             wl_keyboard::Event::Leave { .. } => {
                 s.focused_surface = None;

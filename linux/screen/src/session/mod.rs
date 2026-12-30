@@ -2,6 +2,7 @@
 //! window-size negotiation, clipboard/files workers, performance overlay sampler, and thumbnails.
 
 pub mod capture_state;
+pub mod clipboard_files;
 pub mod clipboard_worker;
 pub mod files_worker;
 mod picture;
@@ -233,8 +234,9 @@ impl ScreenSession {
             .then(|| WindowSize::new(context.clone(), machine.clone(), slot))
             .flatten();
         let clipboard = start_clipboard(&context, &machine, slot, &run_folder, clipboard_tx.clone());
-        let files = (machine.kind == Kind::Windows && machine.file_drop())
-            .then(|| FileLink::new(context.clone(), machine.clone(), slot, files_tx.clone()));
+        let files = (machine.kind == Kind::Windows && machine.file_drop()).then(|| {
+            FileLink::new(context.clone(), machine.clone(), slot, machine.clipboard, files_tx.clone())
+        });
         Self {
             saves: Saves::new(context.clone(), machine.which()),
             context,
@@ -446,6 +448,9 @@ impl ScreenSession {
                         &self.run_folder,
                         self.clipboard_tx.clone(),
                     );
+                    if let Some(files) = &self.files {
+                        files.set_clipboard_enabled(fresh.clipboard);
+                    }
                 }
                 if fresh.file_drop_off != self.machine.file_drop_off {
                     self.machine.file_drop_off = fresh.file_drop_off;
@@ -456,6 +461,7 @@ impl ScreenSession {
                                 self.context.clone(),
                                 self.machine.clone(),
                                 slot,
+                                self.machine.clipboard,
                                 self.files_tx.clone(),
                             ));
                         }

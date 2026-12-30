@@ -326,3 +326,37 @@ fn a_length_line_with_no_end_is_refused() {
     let error = helper.get("a.txt", 9, &mut Vec::new(), &AtomicBool::new(false)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
+
+#[test]
+fn clipboard_files_round_trip_and_handle_old_helpers() {
+    let listing = b"files 7\nfile 5 YS50eHQ=\n";
+    let (helper, requests, _qemu) = fake_helper(&[
+        b"unknown\n",
+        b"busy\n",
+        b"same 7\n",
+        b"none 8\n",
+        listing,
+        b"ok 5\nhello",
+        b"ok 9\n",
+        b"busy\n",
+        b"unknown\n",
+    ]);
+    assert_eq!(helper.clip_files(0).unwrap(), ClipFiles::Unsupported);
+    assert_eq!(helper.clip_files(0).unwrap(), ClipFiles::Busy);
+    assert_eq!(helper.clip_files(7).unwrap(), ClipFiles::Same(7));
+    assert_eq!(helper.clip_files(7).unwrap(), ClipFiles::None(8));
+    let ClipFiles::Files { seq, entries } = helper.clip_files(6).unwrap() else {
+        panic!("expected files");
+    };
+    assert_eq!(seq, 7);
+    let scratch = Scratch::new();
+    let got = fetch_clip(&helper, &entries, &scratch.path("clip"), &AtomicBool::new(false)).unwrap();
+    assert_eq!(got, [scratch.path("clip/a.txt")]);
+    assert_eq!(fs::read_to_string(scratch.path("clip/a.txt")).unwrap(), "hello");
+    assert_eq!(helper.clip_set("c1").unwrap(), Some(9));
+    assert_eq!(helper.clip_set("c2").unwrap(), None);
+    assert_eq!(helper.clip_set("c3").unwrap(), None);
+    let asked: Vec<String> = requests.iter().map(|r| text(&r)).collect();
+    assert_eq!(asked[5], "get-clip YS50eHQ=\n");
+    assert_eq!(asked[6], "clip-set c1\n");
+}

@@ -225,6 +225,12 @@ impl X11Screen {
                         s.session.bar.show_toast(msg, false, Instant::now());
                         s.overlay_dirty = true;
                     }
+                    FileEvent::GuestClipboardFiles(offer) => {
+                        if let Some(cw) = s.session.clipboard.as_mut() {
+                            cw.take_pending_for_host();
+                        }
+                        s.clip.set_clipboard_files(&s.conn, s.window, &s.atoms, offer);
+                    }
                     FileEvent::HoldPointer(held) => {
                         s.session.pointer_held = held;
                         if !held && let Some((mx, my)) = s.session.pointer_missed.take() {
@@ -546,6 +552,13 @@ impl X11Screen {
             X11DataEvent::HostText(text) => {
                 if let Some(cw) = self.session.clipboard.as_mut() {
                     cw.host_text(text);
+                }
+            }
+            X11DataEvent::HostFiles(paths) => {
+                if self.session.clipboard.is_some()
+                    && let Some(f) = &self.session.files
+                {
+                    f.send_clipboard_files(paths);
                 }
             }
             X11DataEvent::DndDrop(paths) => {
