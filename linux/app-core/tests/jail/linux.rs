@@ -438,7 +438,9 @@ fn tpm_runs_jailed() -> bool {
     };
     let plan = VmPlan { jail: Some(jail), ..plan };
     let command = plan.swtpm_command().unwrap();
-    if !Command::new(&command[0]).args(&command[1..]).status().unwrap().success() {
+    let mut tpm = Command::new(&command[0]);
+    tpm.env_clear().envs(plan.swtpm_environment().unwrap());
+    if !tpm.args(&command[1..]).status().unwrap().success() {
         eprintln!("swtpm didn't start: {:?}", fs::read_to_string(plan.run_folder.join("swtpm.log")));
         return false;
     }

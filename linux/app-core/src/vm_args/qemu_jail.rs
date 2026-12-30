@@ -101,7 +101,7 @@ const BUBBLEWRAP: &str = "bwrap";
 const IN_THE_BASE: [&str; 3] = ["/usr", "/proc", "/sys"];
 /// A jailed QEMU's `PATH`, which `setarch`, `taskset` and `prlimit` in front of the launcher are also
 /// found on. NixOS has them in its system's programs, which are among the folders a jail grants.
-const PATH: &str = "/usr/bin:/usr/sbin:/run/current-system/sw/bin";
+pub(super) const PATH: &str = "/usr/bin:/usr/sbin:/run/current-system/sw/bin";
 
 /// Where QEMU's own files are beside the folder above its own, which it loads firmware, libraries
 /// and helpers from: a build folder's next to it, or an install's in its prefix.

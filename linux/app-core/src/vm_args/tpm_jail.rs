@@ -37,6 +37,16 @@ impl VmPlan {
         Some(plan)
     }
 
+    /// What a jailed swtpm starts with in its environment, in place of the app's: as little as a
+    /// jailed QEMU, as the user's may hold secrets. With QEMU unjailed it keeps the app's.
+    pub fn swtpm_environment(&self) -> Option<Vec<(String, String)>> {
+        self.jail.as_ref()?;
+        Some(vec![
+            ("PATH".to_owned(), super::qemu_jail::PATH.to_owned()),
+            ("TMPDIR".to_owned(), self.run_folder.display().to_string()),
+        ])
+    }
+
     /// The words that start the virtual TPM: in the launcher's jail when QEMU has one.
     pub fn swtpm_command(&self) -> Option<Vec<String>> {
         let arguments = self.swtpm_arguments()?;
@@ -85,6 +95,16 @@ mod tests {
             backing_files: Vec::new(),
         });
         (scratch, VmPlan { jail, ..plan })
+    }
+
+    #[test]
+    fn a_jailed_machines_tpm_gets_an_environment_of_its_own_and_an_unjailed_one_keeps_the_apps() {
+        let (_scratch, plan) = with_tpm(true);
+        let names: Vec<String> =
+            plan.swtpm_environment().unwrap().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["PATH", "TMPDIR"]);
+        let (_scratch, plan) = with_tpm(false);
+        assert_eq!(plan.swtpm_environment(), None);
     }
 
     #[test]
