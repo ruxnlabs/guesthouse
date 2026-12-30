@@ -200,6 +200,23 @@ fn qemu_with_no_new_unix_sockets() {
     assert!(TcpListener::bind(("127.0.0.1", 0)).is_ok(), "the user network stays");
 }
 
+/// Its own limits are its to read and set, by no pid or its own. The process that started it is the
+/// same user's, and keeps the limits it has.
+fn qemu_limits() {
+    seccomp::install(&filters::qemu(false, false, false), Threads::This).unwrap();
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let ask = |pid: libc::pid_t, set: *const libc::rlimit, got: *mut libc::rlimit| unsafe {
+        let done = libc::prlimit(pid, libc::RLIMIT_NOFILE, set, got);
+        (done, if done == 0 { None } else { std::io::Error::last_os_error().raw_os_error() })
+    };
+    assert_eq!(ask(0, std::ptr::null(), &mut limit), (0, None));
+    assert_eq!(ask(0, &limit, std::ptr::null_mut()), (0, None), "set to what it was");
+    assert_eq!(ask(process::id() as libc::pid_t, std::ptr::null(), &mut limit), (0, None));
+    let parent = unsafe { libc::getppid() };
+    assert_eq!(ask(parent, std::ptr::null(), &mut limit), (-1, Some(libc::EPERM)), "read");
+    assert_eq!(ask(parent, &limit, std::ptr::null_mut()), (-1, Some(libc::EPERM)), "set");
+}
+
 /// System V's shared memory, queues and semaphores, which no path names.
 fn qemu_shared_memory() {
     seccomp::install(&filters::qemu(false, false, false), Threads::This).unwrap();
@@ -405,13 +422,14 @@ fn share_server_only_read() {
     a_taken_over_share_server(false);
 }
 
-const CASES: [(&str, fn()); 15] = [
+const CASES: [(&str, fn()); 16] = [
     ("share_server", share_server),
     ("share_server_only_read", share_server_only_read),
     ("times_of_a_share", times_of_a_share),
     ("times_of_a_share_only_read", times_of_a_share_only_read),
     ("qemu_file_metadata", qemu_file_metadata),
     ("qemu_shared_memory", qemu_shared_memory),
+    ("qemu_limits", qemu_limits),
     ("qemu_socket_kinds", qemu_socket_kinds),
     ("qemu_with_no_new_unix_sockets", qemu_with_no_new_unix_sockets),
     ("passt_connection", passt_connection),

@@ -186,6 +186,16 @@ fn sockets(no_new_unix_sockets: bool, pings: bool) -> Vec<Rule> {
     rules
 }
 
+/// Reading and setting resource limits, for itself only: the C library asks with no pid, and the pid
+/// stays its own across the exec. Another process of the user's keeps the limits it has.
+fn own_limits() -> [Rule; 3] {
+    [
+        Rule::when(SYS_prlimit64, Condition::Equals(0, 0), Action::Allow),
+        Rule::when(SYS_prlimit64, Condition::Equals(0, std::process::id()), Action::Allow),
+        Rule::always(SYS_prlimit64, Action::Fail(EPERM)),
+    ]
+}
+
 /// The filter for QEMU. passt, which makes namespaces of its own, is started before it, outside.
 /// `pings` lets it send the guest's pings, for a QEMU whose user network is the guest's NAT.
 pub fn qemu(no_new_unix_sockets: bool, reads_own_memory: bool, pings: bool) -> Filter {
@@ -199,6 +209,7 @@ pub fn qemu(no_new_unix_sockets: bool, reads_own_memory: bool, pings: bool) -> F
         rules.push(Rule::when(SYS_process_vm_readv, own_memory, Action::Allow));
     }
     rules.extend(all(DENIED, Action::Fail(EPERM)));
+    rules.extend(own_limits());
     rules.extend(all(BY_PATH, Action::Fail(EPERM)));
     rules.extend(all(IPC, Action::Fail(EPERM)));
     rules.extend(
@@ -235,6 +246,16 @@ mod tests {
         assert_eq!(rules[0].action, Action::Allow);
         assert_eq!((rules[1].when, rules[1].action), (None, Action::Fail(EPERM)), "any other pid");
         assert!(denies(&filter, SYS_process_vm_writev));
+    }
+
+    #[test]
+    fn limits_are_its_own_to_read_and_set_and_no_other_processes() {
+        for filter in [qemu(false, false, false), tpm()] {
+            let rules: Vec<&Rule> = filter.rules.iter().filter(|rule| rule.call == SYS_prlimit64).collect();
+            assert_eq!((rules[0].when, rules[0].action), (Some(Condition::Equals(0, 0)), Action::Allow));
+            assert_eq!(rules[1].when, Some(Condition::Equals(0, std::process::id())));
+            assert_eq!((rules[2].when, rules[2].action), (None, Action::Fail(EPERM)), "any other pid");
+        }
     }
 
     #[test]
