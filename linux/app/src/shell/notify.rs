@@ -35,6 +35,24 @@ pub fn of_change(name: &str, before: &Status, now: &Status) -> Option<(String, S
     }
 }
 
+/// The most of a body that is sent, in characters. A desktop shows a few lines of one.
+const BODY_LONGEST: usize = 400;
+
+/// A body as the service takes it: it reads one as markup where it can, so the marks are written out,
+/// and it is cut to a length worth showing. Some of what is said comes from a guest.
+fn plain(body: &str) -> String {
+    let mut out = String::new();
+    for mark in body.chars().filter(|mark| !mark.is_control() || *mark == '\n').take(BODY_LONGEST) {
+        match mark {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 struct Note {
     /// What it's about, so a newer one about the same thing takes the place of the older.
     about: String,
@@ -66,7 +84,7 @@ impl Notifier {
                         replaces,
                         APP_ID,
                         &note.title,
-                        &note.body,
+                        &plain(&note.body),
                         &actions[..],
                         hints,
                         ITS_OWN_TIME,
@@ -128,6 +146,16 @@ mod tests {
         );
         let stopped = of_change("W11", &status(State::Running, ""), &status(State::Off, "It stopped."));
         assert_eq!(stopped, Some(("W11".to_owned(), "It stopped.".to_owned())));
+    }
+
+    #[test]
+    fn a_body_is_sent_as_plain_words_and_no_longer_than_is_shown() {
+        assert_eq!(
+            plain("Windows said: <a href=\"x\">1 & 2</a>\u{1b}[0m"),
+            "Windows said: &lt;a href=\"x\"&gt;1 &amp; 2&lt;/a&gt;[0m"
+        );
+        assert_eq!(plain("two\nlines"), "two\nlines");
+        assert_eq!(plain(&"<".repeat(5000)).len(), BODY_LONGEST * 4);
     }
 
     #[test]
