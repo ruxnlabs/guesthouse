@@ -565,3 +565,47 @@ fn ending_falls_back_when_fast_tail_is_only_padding_or_end_sits_at_boundary() {
     let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(4, 1)) else { panic!() };
     assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
 }
+
+#[test]
+fn runs_ended_and_look_at_runs_share_the_reached_watermark() {
+    let mut rig = ready(Stage::Everything);
+    for value in 1..=10 {
+        let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(1, value)) else { panic!() };
+        assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::Rung);
+    }
+    assert_eq!(rig.work.runs_sent(), 10);
+    assert_eq!(rig.work.runs_ended(), 10);
+    assert_eq!(rig.xe.calls_named("point_reached").len(), 1);
+    assert_eq!(rig.work.runs_ended(), 10);
+    assert_eq!(rig.xe.calls_named("point_reached").len(), 1);
+    rig.work.look_at_runs(&mut rig.host, 1, Instant::now());
+    assert_eq!(rig.xe.calls_named("point_reached").len(), 1);
+    assert!(rig.work.queues[&1].in_flight.is_empty());
+}
+
+#[test]
+fn runs_ended_finds_partial_completion_and_advances_watermark() {
+    let mut rig = ready(Stage::Everything);
+    for value in 1..=5 {
+        let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(1, value)) else { panic!() };
+        assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::Rung);
+    }
+    rig.xe.hold_runs();
+    for value in 6..=8 {
+        let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(1, value)) else { panic!() };
+        assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::Rung);
+    }
+    assert_eq!(rig.work.runs_ended(), 5);
+    let before = rig.xe.calls_named("point_reached").len();
+    assert_eq!(rig.work.runs_ended(), 5);
+    let queried: Vec<u64> = rig.xe.calls_named("point_reached")[before..]
+        .iter()
+        .map(|call| match call {
+            Call::PointReached { point, .. } => *point,
+            _ => panic!("expected point_reached"),
+        })
+        .collect();
+    assert!(!queried.is_empty() && queried.iter().all(|&point| point > 5), "{queried:?}");
+    rig.xe.release_runs();
+    assert_eq!(rig.work.runs_ended(), 8);
+}

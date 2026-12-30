@@ -351,14 +351,17 @@ impl CardWork {
             return Err(BackendError::new("unmapping memory that does not exist"));
         }
         let Some(space) = self.spaces.get_mut(&unmap.space) else { return Ok(()) };
+        if unmap.length == 0 {
+            return Ok(());
+        }
         let end = unmap.address.saturating_add(unmap.length);
         let removed: Vec<(u64, Mapping)> = space
             .mappings
-            .iter()
-            .filter(|&(&start, mapping)| start >= unmap.address && start + mapping.length <= end)
+            .range(unmap.address..end)
+            .filter(|&(&start, mapping)| start.saturating_add(mapping.length) <= end)
             .map(|(&start, &mapping)| (start, mapping))
             .collect();
-        if removed.is_empty() || unmap.length == 0 {
+        if removed.is_empty() {
             return Ok(());
         }
         if let Err(error) = self.bind(unmap.space, &plan::unbind_for(unmap)) {
@@ -639,5 +642,23 @@ mod tests {
         let word = unsafe { &*(word as *const AtomicU64) };
         word.store(7, Ordering::Release);
         assert_eq!(word.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn unmap_handles_zero_length_and_multiple_mappings_in_range() {
+        let (mut work, xe) = testing::work(Stage::Compute);
+        let space = work.create_space(&GPU_RANGES).unwrap();
+        let (memory, _) = work.allocate(0x4000, BufferUse::Card).unwrap();
+        work.map(&map_request(space, memory, 0x400_0000, 0, 0x1000)).unwrap();
+        work.map(&map_request(space, memory, 0x400_1000, 0x1000, 0x1000)).unwrap();
+        work.map(&map_request(space, memory, 0x400_4000, 0x2000, 0x1000)).unwrap();
+
+        let binds_before = xe.calls_named("bind").len();
+        work.unmap(&UnmapRequest { space, memory, address: 0x400_0000, length: 0 }).unwrap();
+        assert_eq!(xe.calls_named("bind").len(), binds_before);
+
+        work.unmap(&UnmapRequest { space, memory, address: 0x400_0000, length: 0x2000 }).unwrap();
+        assert_eq!(work.spaces[&space].mappings.len(), 1);
+        assert!(work.spaces[&space].mappings.contains_key(&0x400_4000));
     }
 }

@@ -60,6 +60,8 @@ pub(super) struct Queue {
     /// The xe queue for batches that end, with the timeline its runs signal.
     pub(super) ordinary: Option<(u32, u32)>,
     next_point: u64,
+    /// The highest timeline point confirmed reached on this `ordinary` xe queue.
+    reached_point: u64,
     /// The highest `Space::bind_point` already waited on by an accepted exec on this FIFO
     /// `ordinary` xe queue.
     last_bind_waited: u64,
@@ -295,6 +297,7 @@ impl CardWork {
             space,
             ordinary: None,
             next_point: 0,
+            reached_point: 0,
             last_bind_waited: 0,
             in_flight: VecDeque::new(),
             ring: None,
@@ -726,14 +729,14 @@ impl CardWork {
         let Some((xe_queue, done)) = queue.ordinary else { return };
         let space = queue.space;
         let mut ended = Vec::new();
+        if let Err(error) =
+            advance_reached(self.xe.as_mut(), done, &queue.in_flight, &mut queue.reached_point)
+        {
+            log::warn!("intel work: queue {id:#x}: asking xe whether a run ended failed: {error}");
+        }
         while let Some(run) = queue.in_flight.front().copied() {
             // A context's submission that ran nothing waits only for the runs before it.
-            let reached = run.point == 0
-                || self.xe.point_reached(done, run.point, Duration::ZERO).unwrap_or_else(|error| {
-                    log::warn!("intel work: queue {id:#x}: asking xe whether a run ended failed: {error}");
-                    false
-                });
-            if !reached {
+            if run.point != 0 && run.point > queue.reached_point {
                 break;
             }
             queue.in_flight.pop_front();
@@ -850,15 +853,13 @@ impl CardWork {
     pub fn runs_ended(&mut self) -> u64 {
         let mut oldest: Option<u64> = None;
         let mut note = |number: u64| oldest = Some(oldest.map_or(number, |oldest| oldest.min(number)));
-        for queue in self.queues.values() {
+        for queue in self.queues.values_mut() {
             let Some((_, done)) = queue.ordinary else { continue };
-            // A queue's runs end in order, so the first that hasn't is the oldest.
-            let unended = queue
-                .in_flight
-                .iter()
-                .filter(|run| run.point != 0)
-                .find(|run| !self.xe.point_reached(done, run.point, Duration::ZERO).unwrap_or(true));
-            if let Some(run) = unended {
+            // A queue's runs end in order, so the first past the watermark is the oldest.
+            if advance_reached(self.xe.as_mut(), done, &queue.in_flight, &mut queue.reached_point).is_err() {
+                continue;
+            }
+            if let Some(run) = queue.in_flight.iter().find(|run| run.point > queue.reached_point) {
                 note(run.number);
             }
         }
@@ -886,6 +887,56 @@ impl CardWork {
     pub fn live_queues(&self) -> usize {
         self.queues.len()
     }
+}
+
+/// Advances `reached_point` along a queue's ordered in-flight timeline points using O(1) checks
+/// when all or none have finished and binary search otherwise.
+fn advance_reached(
+    xe: &mut dyn crate::xe::device::Xe,
+    done: u32,
+    in_flight: &VecDeque<Run>,
+    reached_point: &mut u64,
+) -> std::io::Result<()> {
+    let Some(last_idx) = in_flight.iter().rposition(|run| run.point != 0) else {
+        return Ok(());
+    };
+    let last_point = in_flight[last_idx].point;
+    if last_point <= *reached_point {
+        return Ok(());
+    }
+    if xe.point_reached(done, last_point, Duration::ZERO)? {
+        *reached_point = last_point;
+        return Ok(());
+    }
+    let Some(first_idx) = in_flight.iter().position(|run| run.point > *reached_point) else {
+        return Ok(());
+    };
+    if first_idx == last_idx {
+        return Ok(());
+    }
+    let first_point = in_flight[first_idx].point;
+    if !xe.point_reached(done, first_point, Duration::ZERO)? {
+        return Ok(());
+    }
+    *reached_point = first_point;
+    let (mut lo, mut hi) = (first_idx, last_idx);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let Some(probe) = (mid..hi)
+            .find(|&i| in_flight[i].point != 0)
+            .or_else(|| (lo + 1..mid).rev().find(|&i| in_flight[i].point != 0))
+        else {
+            break;
+        };
+        let point = in_flight[probe].point;
+        if xe.point_reached(done, point, Duration::ZERO)? {
+            *reached_point = point;
+            lo = probe;
+        } else {
+            hi = probe;
+        }
+    }
+    Ok(())
 }
 
 /// Writes a fence the card never wrote, for a run that will never get there. Says whether it had to.
