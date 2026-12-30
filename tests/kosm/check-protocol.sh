@@ -46,9 +46,12 @@ check_header() {
 fail=0
 for header in \
 	guest/drivers/linux-pvg/driver/kosm_protocol.h \
+	guest/drivers/linux-pvg/driver/kosm_kernel_records.h \
 	guest/drivers/linux-pvg/uapi/kosm_drm.h \
 	guest/drivers/windows-pvg/ruxnwddm/kosm_protocol.h \
-	guest/drivers/windows-pvg/dxmt-win/kosm_records.h; do
+	guest/drivers/windows-pvg/ruxnwddm/kosm_kernel_records.h \
+	guest/drivers/windows-pvg/dxmt-win/kosm_records.h \
+	guest/drivers/windows-pvg/dxmt-win/kosm_records_mesh.h; do
 	check_header "$header" || fail=1
 done
 [ "$fail" = 0 ] && echo "Kosmodrom header copies match pinned Mesa tree $effective (base $commit)"

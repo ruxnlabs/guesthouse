@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Compile with the same local includes as each isolated driver. _KERNEL_MODE
 # selects the kernel records with host stdint types for these native tests.
 mkdir "$tmp/linux" "$tmp/windows"
-for header in kosm_cursor.h kosm_protocol.h; do
+for header in kosm_cursor.h kosm_protocol.h kosm_kernel_records.h; do
 	cp -L "$drivers/linux-pvg/driver/$header" "$tmp/linux/"
 	cp "$drivers/windows-pvg/ruxnwddm/$header" "$tmp/windows/"
 done

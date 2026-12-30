@@ -17,6 +17,7 @@ path = [
   "guest/drivers/linux-pvg/uapi/**",
   "guest/drivers/linux-pvg/vdec/**",
   "guest/drivers/linux-pvg/driver/kosm_protocol.h",
+  "guest/drivers/linux-pvg/driver/kosm_kernel_records.h",
   "guest/drivers/linux-pvg/package/build-mesa.sh",
   "guest/drivers/linux-pvg/package/vm-mesa.sh",
   "guest/drivers/linux-pvg/package/drirc/10-pvg.conf",

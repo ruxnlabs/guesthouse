@@ -9,7 +9,8 @@ pvg-y := pvg_pci.o pvg_debugfs.o pvg_kms.o pvg_hotplug.o pvg_flip.o pvg_surface.
 # The interface for programs is beside the driver, and includes DRM's own as
 # programs do.
 ccflags-y += -I$(src)/../uapi -I$(srctree)/include/uapi/drm
-# kosm_protocol.h is Mesa's copy byte for byte: under __KERNEL__ it takes
+# kosm_protocol.h and kosm_kernel_records.h, which it includes, are Mesa's
+# copies byte for byte: under __KERNEL__ the first takes
 # <linux/types.h> and <linux/stddef.h>.
 # Newer kernels call DRM's atomic state struct drm_atomic_commit (pvg_kms.c).
 ccflags-y += $(if $(shell grep -s "^struct drm_atomic_commit {" $(srctree)/include/drm/drm_atomic.h),-DPVG_DRM_ATOMIC_COMMIT)
