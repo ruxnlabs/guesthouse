@@ -36,6 +36,8 @@ guesthouse-core.workspace = true
 guesthouse-frame-socket.workspace = true
 # The jail the daemon puts itself in once its setup is done.
 guesthouse-jail.workspace = true
+# Shared Host L0 telemetry rollup and pre-jail 2-file ring rotation primitives.
+guesthouse-lens-l0.workspace = true
 guesthouse-messages.workspace = true
 guesthouse-transport.workspace = true
 # The sensors' snapshot file, which the jail has to name, and the file the guest's video memory goes

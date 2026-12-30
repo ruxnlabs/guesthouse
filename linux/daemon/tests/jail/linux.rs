@@ -82,7 +82,7 @@ fn setup_runs_a_program(folder: &Path) {
 /// `log.full` once seccomp is active.
 fn lens_log(folder: &Path) {
     use guesthouse_core::{SessionEvent, StampedEvent, VideoUse};
-    use guesthouse_daemon::lens_log::{LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensLog};
+    use guesthouse_daemon::lens_log::{LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensLog, RotationMode};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let own = folder.join("run-2");
@@ -96,11 +96,14 @@ fn lens_log(folder: &Path) {
 
     let locked = lock_files(&Needs { run_folder: own.clone(), ..Needs::default() }).unwrap();
     let cap = 512;
-    let mut log = LensLog::open(&own, "jailed-vm", cap).unwrap();
+    let mut log = LensLog::open(&own, "jailed-vm", cap)
+        .unwrap()
+        .with_rotation_mode(RotationMode::StopAtCap)
+        .with_present_rollup(false);
     lock_calls(locked).unwrap();
 
     for ts_ns in 1..=10 {
-        log.write_events(&[StampedEvent { ts_ns, event: SessionEvent::VmPaused }]);
+        log.write_events(&[StampedEvent { ts_ns, mono_ns: ts_ns, event: SessionEvent::VmPaused }]);
     }
     log.write_video_use(VideoUse { on_card: 1024, spilled: 0, cap: Some(4096) });
     drop(log);
@@ -124,6 +127,94 @@ fn lens_log(folder: &Path) {
     for wanted in [["NoNewPrivs:", "1"], ["Seccomp:", "2"]] {
         assert!(status.lines().any(|line| line.split_whitespace().eq(wanted)), "{wanted:?}");
     }
+}
+
+/// Pre-opened 2-file ring rotation and 1-second `gpu.present` rollups succeed inside Landlock + seccomp
+/// without opening, renaming, or unlinking files post-jail, and preserve late faults after rotation.
+fn lens_log_ring2_rollup(folder: &Path) {
+    use guesthouse_core::{SessionEvent, StampedEvent};
+    use guesthouse_daemon::lens_log::{LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensLog};
+    use std::os::unix::fs::PermissionsExt;
+
+    let own = folder.join("run-2");
+    let locked = lock_files(&Needs { run_folder: own.clone(), ..Needs::default() }).unwrap();
+    // Small per-file cap forces multiple post-jail in-place rotations between slots[0] and slots[1].
+    let cap = 900;
+    let mut log = LensLog::open(&own, "jailed-ring2", cap).unwrap();
+    lock_calls(locked).unwrap();
+
+    let frame_ns = 8_333_333u64;
+    let mut mono = 0u64;
+    for i in 0..=480u64 {
+        if i == 200 {
+            mono += 50_000_000; // 50 ms spike passes through immediately
+        } else if i > 0 {
+            mono += frame_ns;
+        }
+        let ts_ns = 1_700_000_000_000_000_000 + mono;
+        log.write_events(&[StampedEvent {
+            ts_ns,
+            mono_ns: mono,
+            event: SessionEvent::FrameDone { windows_frame: i, present_time: mono, slot: Some(0) },
+        }]);
+    }
+    log.write_events(&[StampedEvent {
+        ts_ns: 1_700_000_010_000_000_000,
+        mono_ns: mono + 1_000_000,
+        event: SessionEvent::GpuFault { space: Some(9), stopped: true },
+    }]);
+    drop(log);
+
+    let log_path = own.join(LENS_EVENTS_FILE);
+    let prev_path = own.join(LENS_EVENTS_PREVIOUS_FILE);
+    assert_eq!(fs::symlink_metadata(&log_path).unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(fs::symlink_metadata(&prev_path).unwrap().permissions().mode() & 0o7777, 0o600);
+    let cur = fs::read_to_string(&log_path).unwrap();
+    let prev = fs::read_to_string(&prev_path).unwrap();
+    assert!(cur.len() as u64 <= cap, "cur {} > {cap}", cur.len());
+    assert!(prev.len() as u64 <= cap, "prev {} > {cap}", prev.len());
+    assert!(!prev.is_empty(), "expected rotated previous generation in .1.jsonl");
+    let combined = format!("{prev}{cur}");
+    let rows: Vec<serde_json::Value> = combined.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(rows.iter().any(|r| r["data"]["layer"] == "rollup"), "missing rollup rows:\n{combined}");
+    assert!(rows.iter().any(|r| r["kind"] == "gpu.fault"), "late fault lost:\n{combined}");
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for wanted in [["NoNewPrivs:", "1"], ["Seccomp:", "2"]] {
+        assert!(status.lines().any(|line| line.split_whitespace().eq(wanted)), "{wanted:?}");
+    }
+}
+
+/// The thread that writes the log starts between the jail's two steps, has both of them, and rotates the files
+/// with no more than they allow.
+fn lens_log_writer(folder: &Path) {
+    use guesthouse_core::{SessionEvent, StampedEvent};
+    use guesthouse_daemon::lens_log::{LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensLog, LensWriter};
+
+    let own = folder.join("run-2");
+    let locked = lock_files(&Needs { run_folder: own.clone(), ..Needs::default() }).unwrap();
+    let cap = 900;
+    let writer = LensWriter::start(LensLog::open(&own, "jailed-writer", cap).unwrap()).unwrap();
+    lock_calls(locked).unwrap();
+
+    let threads: Vec<PathBuf> =
+        fs::read_dir("/proc/self/task").unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    for thread in threads {
+        let status = fs::read_to_string(thread.join("status")).unwrap();
+        assert!(status.lines().any(|line| line.split_whitespace().eq(["Seccomp:", "2"])), "{status}");
+    }
+
+    for i in 1..=20u64 {
+        writer.send(vec![StampedEvent { ts_ns: i, mono_ns: i, event: SessionEvent::VmPaused }], None);
+    }
+    let fault = SessionEvent::GpuFault { space: Some(9), stopped: true };
+    writer.send(vec![StampedEvent { ts_ns: 21, mono_ns: 21, event: fault }], None);
+    drop(writer);
+
+    let current = fs::read_to_string(own.join(LENS_EVENTS_FILE)).unwrap();
+    let previous = fs::read_to_string(own.join(LENS_EVENTS_PREVIOUS_FILE)).unwrap();
+    assert!(current.lines().last().unwrap().contains("gpu.fault"), "{current}");
+    assert!(!previous.is_empty() && previous.len() as u64 <= cap, "{previous}");
 }
 
 #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
@@ -258,6 +349,8 @@ const CASES: &[Case] = &[
     ("setup_runs_a_program", setup_runs_a_program),
     ("readings", readings),
     ("lens_log", lens_log),
+    ("lens_log_ring2_rollup", lens_log_ring2_rollup),
+    ("lens_log_writer", lens_log_writer),
     #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
     ("serving", serving),
     #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]

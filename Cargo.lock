@@ -2580,6 +2580,7 @@ dependencies = [
  "guesthouse-backend-standin",
  "guesthouse-frames-core",
  "guesthouse-messages",
+ "libc",
  "log",
 ]
 
@@ -2596,6 +2597,7 @@ dependencies = [
  "guesthouse-daemon-shell",
  "guesthouse-frame-socket",
  "guesthouse-jail",
+ "guesthouse-lens-l0",
  "guesthouse-messages",
  "guesthouse-sensors",
  "guesthouse-transport",
