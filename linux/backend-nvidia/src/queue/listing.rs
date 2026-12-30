@@ -23,16 +23,27 @@ fn read_words(host: &dyn HostServices, space: SpaceId, address: u64, count: u32)
     })
 }
 
-/// The commands each ring entry of a listing points at, for those that can be read.
-pub(super) fn command_buffers(host: &dyn HostServices, space: SpaceId, listing: &[u8]) -> Vec<Vec<u32>> {
+/// Hands the commands each ring entry of a listing points at to `each`, for those that can be read.
+/// One entry's commands are held at a time: a list can name far more than the host should keep.
+pub(super) fn each_command_buffer(
+    host: &dyn HostServices,
+    space: SpaceId,
+    listing: &[u8],
+    mut each: impl FnMut(&[u32]),
+) {
     let (entries, _) = listing.as_chunks::<ENTRY_SIZE>();
-    let read = |entry: &[u8; ENTRY_SIZE]| {
+    let (mut bytes, mut words) = (Vec::new(), Vec::new());
+    for entry in entries {
         let entry = RingEntry::parse(*entry);
-        let mut bytes = vec![0; entry.length as usize * 4];
-        (entry.length != 0 && host.read_guest_span(space, entry.address, &mut bytes) == Some(bytes.len()))
-            .then(|| bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect())
-    };
-    entries.iter().filter_map(read).collect()
+        bytes.clear();
+        bytes.resize(entry.length as usize * 4, 0);
+        if entry.length == 0 || host.read_guest_span(space, entry.address, &mut bytes) != Some(bytes.len()) {
+            continue;
+        }
+        words.clear();
+        words.extend(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)));
+        each(&words);
+    }
 }
 
 /// The largest power of two entries that fit a mapping, if a channel can count that far.

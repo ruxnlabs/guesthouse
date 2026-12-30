@@ -1,6 +1,8 @@
 use super::*;
 use guesthouse_backend::MemoryError;
 
+mod list_reads;
+
 /// Where a ring entry's upper word keeps its length.
 const ONE_WORD_SHIFT: u32 = 10;
 
