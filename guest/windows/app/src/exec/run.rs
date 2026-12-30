@@ -10,13 +10,13 @@ use super::control::{Input, Stop, WithWorker};
 use super::copy_run;
 use super::frames::{Frames, window_frame};
 use super::handover::{give_folder, take_folder};
-use super::job::{Job, end_process, is_error, own_image, system_folder};
+use super::job::{Job, end_process};
 use super::link::Ticket;
 use super::pipe::{Expected, PrivatePipe};
+use super::start::{Part, Worker, start_worker};
 use super::token::{Refusal, User, command_user};
 use super::{Handed, control::lock};
-use crate::broker::windows::launch::Environment;
-use crate::broker::windows::sys::{Owned, wide};
+use crate::broker::windows::sys::Owned;
 use guesthouse_guest_exec::{
     CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN,
     OpenKind, ResultPayload, encode_open,
@@ -27,19 +27,13 @@ use std::os::windows::io::OwnedHandle;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, WaitForSingleObject,
-};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
 /// How long the worker has to start and connect, on a PC that is busy with a sign-in.
 pub const CONNECT_FOR: Duration = Duration::from_secs(20);
 /// While it does, how often the agent looks whether it is still there.
 pub const LOOK: Duration = Duration::from_millis(200);
-/// How often a worker is tried to be started while this program's file gets another name, and the pause between.
-const MOST_TRIES: u32 = 5;
-const BETWEEN_TRIES: Duration = Duration::from_millis(20);
 /// How long the worker has to take a frame. It always reads.
 pub const TAKE_FOR: Duration = Duration::from_secs(3);
 /// How long the worker has for the RESULT after a CANCEL and after the command's time was up. The host
@@ -148,85 +142,9 @@ impl From<Error> for NotRunning {
 pub fn start(user: User) -> Result<Running, NotRunning> {
     let pipe = PrivatePipe::new(&user.account)?;
     let job = Job::create_kill_on_close()?;
-    let Worker { process, id, goes } = start_worker(&user, &pipe.name, &job)?;
+    let Worker { process, id, goes } = start_worker(&user, Part::Exec, &pipe.name, &job)?;
     let running = Running { user, pipe, process, id, job };
     if goes { Ok(running) } else { Err(NotRunning::Stuck(Box::new(running))) }
-}
-
-/// A worker's process that was made.
-struct Worker {
-    process: Owned,
-    id: u32,
-    /// Otherwise it stands still at its start, and Windows didn't say that it is gone.
-    goes: bool,
-}
-
-/// Starts this program again as the user's, on their desktop. It runs its first instruction inside the
-/// job. No secret is on its command line, which any program can read, only the pipe's name, and only
-/// this one process is let in there.
-fn start_worker(user: &User, pipe: &str, job: &Job) -> Result<Worker, Error> {
-    let environment = Environment::of(&user.token)?;
-    let mut tries = 1;
-    let made = loop {
-        // An agent that waits for a command before it gives way to a newer one still starts workers of its own
-        // kind.
-        let program = own_image().ok_or_else(Error::last_os_error)?;
-        match make_process(user, &program, pipe, &environment) {
-            // An update gave this program's file another name just now.
-            Err(error) if is_error(&error, ERROR_FILE_NOT_FOUND) && tries < MOST_TRIES => {
-                tries += 1;
-                thread::sleep(BETWEEN_TRIES);
-            }
-            made => break made?,
-        }
-    };
-    let (process, thread) = (Owned::new(made.hProcess)?, Owned::new(made.hThread)?);
-    let goes = job.assign(process.raw()).and_then(|()| {
-        // SAFETY: the handle is of the new process's one thread, which was made suspended.
-        if unsafe { ResumeThread(thread.raw()) } == u32::MAX { Err(Error::last_os_error()) } else { Ok(()) }
-    });
-    let id = made.dwProcessId;
-    match goes {
-        Ok(()) => Ok(Worker { process, id, goes: true }),
-        // It may not be in the job, and would stay as it is for ever.
-        Err(error) if end_process(&process, END_FOR) => Err(error),
-        Err(_) => Ok(Worker { process, id, goes: false }),
-    }
-}
-
-/// Makes the worker's process, which stands still at its start.
-fn make_process(
-    user: &User,
-    program: &str,
-    pipe: &str,
-    environment: &Environment,
-) -> Result<PROCESS_INFORMATION, Error> {
-    let (mut line, program) = (wide(&format!("\"{program}\" exec-worker {pipe}")), wide(program));
-    let (folder, mut desktop) = (wide(&system_folder()?), wide(r"winsta0\default"));
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: desktop.as_mut_ptr(),
-        ..Default::default()
-    };
-    let mut made = PROCESS_INFORMATION::default();
-    // SAFETY: every text ends with a nul and lives until after the call, as the token and the environment
-    // do. The new process inherits no handle.
-    let started = unsafe {
-        CreateProcessAsUserW(
-            user.token.raw(),
-            program.as_ptr(),
-            line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            environment.raw(),
-            folder.as_ptr(),
-            &startup,
-            &mut made,
-        )
-    };
-    if started == 0 { Err(Error::last_os_error()) } else { Ok(made) }
 }
 
 /// How the talk with the worker ended.
@@ -487,7 +405,7 @@ impl Running {
     pub fn start_again(&mut self) -> bool {
         let Ok(pipe) = PrivatePipe::new(&self.user.account) else { return false };
         let Ok(job) = Job::create_kill_on_close() else { return false };
-        let Ok(Worker { process, id, goes }) = start_worker(&self.user, &pipe.name, &job) else {
+        let Ok(Worker { process, id, goes }) = start_worker(&self.user, Part::Exec, &pipe.name, &job) else {
             return false;
         };
         (self.pipe, self.job, self.process, self.id) = (pipe, job, process, id);
