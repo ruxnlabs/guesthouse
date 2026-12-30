@@ -805,6 +805,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures",
  "rand_core 0.10.1",
 ]
@@ -2294,6 +2295,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-agent-link-core"
+version = "0.26.0"
+dependencies = [
+ "chacha20",
+ "hmac",
+ "sha2",
+]
+
+[[package]]
 name = "guesthouse-agent-proto"
 version = "0.26.0"
 dependencies = [
@@ -2337,6 +2347,7 @@ version = "0.26.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-agent-broker",
+ "guesthouse-agent-link-core",
  "guesthouse-answers-core",
  "guesthouse-backend-intel",
  "guesthouse-backend-nvidia",
@@ -2670,9 +2681,9 @@ name = "guesthouse-guest"
 version = "0.26.0"
 dependencies = [
  "guesthouse-agent-broker",
+ "guesthouse-agent-link-core",
  "guesthouse-basics",
  "guesthouse-guest-exec",
- "sha2",
  "windows-sys 0.61.2",
 ]
 

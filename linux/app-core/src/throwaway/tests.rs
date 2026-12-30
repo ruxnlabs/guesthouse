@@ -208,6 +208,61 @@ fn a_snapshot_keeps_the_clean_notes_and_going_back_makes_its_notes_the_clean_one
 }
 
 #[test]
+fn the_sealed_agent_note_follows_a_throwaways_clean_state_and_snapshots() {
+    use crate::snapshots::{go_back, list_snapshots, snapshot_file, take_snapshot};
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = plain(&scratch, &context);
+    let folder = machine.folder(&context);
+    let mark = crate::agent_link::mark_file(&context, &machine);
+    crate::agent_link::write_mark(&context, &machine).unwrap();
+
+    // Turning throwaway on keeps `agent-v2` in `throwaway-clean`.
+    set_throwaway(&context, &mut machine, true).unwrap();
+    let clean = clean_folder(&context, &machine);
+    assert!(clean.join("agent-v2").is_file());
+
+    // Each run starts from the clean note, even if removed beside settings after a run.
+    fs::remove_file(&mark).unwrap();
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    assert!(mark.is_file());
+
+    // Snapshot with `agent-v2`, then without `agent-v2`, and going back updates `throwaway-clean`.
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let mut task = crate::actions::Task::new(&context, &host, "take_snapshot", machine.clone());
+    take_snapshot(&mut task, "With v2").unwrap();
+    let with_v2 = list_snapshots(&context, &machine)[0].tag.clone();
+
+    fs::remove_file(clean.join("agent-v2")).unwrap();
+    take_snapshot(&mut task, "Without v2").unwrap();
+    let without_v2 =
+        list_snapshots(&context, &machine).into_iter().find(|s| s.name == "Without v2").unwrap().tag;
+
+    go_back(&mut task, &with_v2).unwrap();
+    assert!(clean.join("agent-v2").is_file());
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    assert!(mark.is_file());
+
+    go_back(&mut task, &without_v2).unwrap();
+    assert!(!clean.join("agent-v2").exists());
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
+    assert!(!mark.exists());
+
+    // Snapshot without any `.state` folder clears `agent-v2` in `throwaway-clean` too.
+    go_back(&mut task, &with_v2).unwrap();
+    assert!(clean.join("agent-v2").is_file());
+    fs::remove_dir_all(snapshot_file(&context, &machine, &without_v2, ".state")).unwrap();
+    go_back(&mut task, &without_v2).unwrap();
+    assert!(!clean.join("agent-v2").exists() && !mark.exists());
+
+    // Turning throwaway off restores the clean state's note (absent here) and removes any stray mark.
+    fs::write(&mark, "").unwrap();
+    set_throwaway(&context, &mut machine, false).unwrap();
+    assert!(!mark.exists() && !folder.join("throwaway-clean").exists());
+}
+
+#[test]
 fn turned_back_into_an_ordinary_machine_its_notes_say_what_its_disk_holds() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -586,4 +641,23 @@ fn a_copy_that_is_to_be_kept_is_never_deleted_however_that_was_cut_short() {
         assert!(delete_finished(&context, true).deleted.is_empty(), "cut at {points}");
         assert!(Path::new(&machine.disk).is_file());
     }
+}
+
+#[test]
+fn the_note_of_sealed_requests_is_written_through_no_link() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = throwaway(&scratch, &context);
+    let folder = machine.folder(&context);
+    crate::agent_link::write_mark(&context, &machine).unwrap();
+    keep_notes(&folder).unwrap();
+    let theirs = scratch.write("theirs", "somebody else's");
+    let mark = folder.join(crate::agent_link::MARK_FILE);
+    fs::remove_file(&mark).unwrap();
+    std::os::unix::fs::symlink(&theirs, &mark).unwrap();
+    restore_notes(&context, &machine).unwrap_err();
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "somebody else's");
+    fs::remove_file(&mark).unwrap();
+    restore_notes(&context, &machine).unwrap();
+    assert_eq!(fs::metadata(&mark).unwrap().mode() & 0o777, 0o600);
 }

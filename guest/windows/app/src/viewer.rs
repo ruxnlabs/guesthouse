@@ -14,7 +14,7 @@
 //! nothing later, and the first word keeps one end's proof from being sent back as the other's. A
 //! caller that gets it wrong is let go without a word.
 
-use sha2::{Digest, Sha256};
+use guesthouse_agent_link_core::{hmac_sha256, same};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -36,8 +36,6 @@ const LONGEST_PROOF: usize = 256;
 /// The shortest key: 16 bytes in hex.
 const SHORTEST_KEY: usize = 32;
 const NONCE_LENGTH: usize = 32;
-/// SHA-256 works on blocks of this many bytes, and HMAC pads its key to one.
-const BLOCK: usize = 64;
 
 /// The built-in helper that PowerShell's arguments ask for, if the script they run is one's.
 pub fn builtin(arguments: &str) -> Option<&'static str> {
@@ -61,32 +59,18 @@ pub fn builtin(arguments: &str) -> Option<&'static str> {
 
 /// The bytes in lowercase hex.
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    guesthouse_agent_link_core::hex(bytes)
 }
 
 /// What shows that its sender has the key: HMAC-SHA256 of the text, in lowercase hex.
 pub fn proof(key: &str, text: &str) -> String {
-    let mut block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let short = Sha256::digest(key.as_bytes());
-        block[..short.len()].copy_from_slice(&short);
-    } else {
-        block[..key.len()].copy_from_slice(key.as_bytes());
-    }
-    let inner = Sha256::new().chain_update(block.map(|byte| byte ^ 0x36)).chain_update(text).finalize();
-    let outer = Sha256::new().chain_update(block.map(|byte| byte ^ 0x5c)).chain_update(inner).finalize();
-    hex(&outer)
+    hex(&hmac_sha256(key.as_bytes(), text.as_bytes()))
 }
 
 /// Whether `given` is the text's proof. It takes as long for one that is nearly right as for one that
 /// is all wrong, so the time says nothing about where they differ.
 pub fn proof_holds(key: &str, text: &str, given: &str) -> bool {
-    let right = proof(key, text);
-    if right.len() != given.len() {
-        return false;
-    }
-    let differ = right.bytes().zip(given.bytes()).fold(0, |differ, (a, b)| differ | (a ^ b));
-    std::hint::black_box(differ) == 0
+    same(proof(key, text).as_bytes(), given.as_bytes())
 }
 
 /// The key in what a helper was given on its input: the first line, if it is long enough for one.

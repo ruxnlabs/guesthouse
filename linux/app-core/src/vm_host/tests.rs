@@ -790,3 +790,63 @@ fn the_pattern_for_a_tpms_socket_takes_its_path_literally() {
     let pattern = swtpm_pattern(Path::new("/run/user/1000/a.b+c(d)/tpm.sock"));
     assert_eq!(pattern, r"^[^ ]*swtpm socket .*path=/run/user/1000/a\.b\+c\(d\)/tpm\.sock");
 }
+
+#[test]
+fn wait_for_agent_appends_the_marked_machines_reason_on_empty_close_and_bad_proof() {
+    use crate::network::GUEST_AGENT_PORT;
+    use crate::testing::act_as_qemu;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    for send_bad_proof in [false, true] {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.clock = Arc::new(QuickClock::default());
+        context.agent = Arc::new(ScriptedAgent::answering(&[]));
+        let machine = gpu_machine();
+        machine.save(&context).unwrap();
+        make_token(&context, &machine).unwrap();
+        crate::agent_link::write_mark(&context, &machine).unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut byte = [0u8; 1];
+                while let Ok(1) = stream.read(&mut byte) {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                if send_bad_proof {
+                    let wrong = "0".repeat(64);
+                    let _ = stream.write_all(format!("gh-agent-2 {} {wrong}\n", "a".repeat(32)).as_bytes());
+                }
+            }
+        });
+        let _qemu_monitor = act_as_qemu(&context, &machine, None, &[(GUEST_AGENT_PORT, port)]);
+
+        let mut qemu = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut daemon = Command::new("sleep").arg("60").spawn().unwrap();
+        let error = LocalHost::new(&context).wait_for_agent(&machine, &mut qemu, &mut daemon).unwrap_err();
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+
+        assert!(error.0.starts_with("The VM did not start: the agent never answered."), "{error}");
+        let mark = crate::agent_link::mark_file(&context, &machine).display().to_string();
+        if send_bad_proof {
+            assert!(
+                error.0.contains("Something answered on the agent's port without the machine's token."),
+                "{error}"
+            );
+            assert!(!error.0.contains(&mark), "{error}");
+        } else {
+            assert!(
+                error.0.contains(&format!("Only if you did that, move {mark} away and start it again.")),
+                "{error}"
+            );
+        }
+    }
+}

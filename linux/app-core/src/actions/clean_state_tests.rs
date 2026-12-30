@@ -118,6 +118,45 @@ fn the_run_writes_to_the_disk_itself_and_that_is_the_clean_state_after() {
 }
 
 #[test]
+fn refreshing_a_clean_state_carries_or_reverts_the_sealed_agent_note() {
+    struct MarkingRun<'a>(&'a Context, bool);
+    impl VmHost for MarkingRun<'_> {
+        fn start(&self, plan: &VmPlan, machine: &Machine) -> Result<()> {
+            fill(&plan.disk, 0x22);
+            crate::agent_link::write_mark(self.0, machine)?;
+            if self.1 {
+                with_vm_running(self.0);
+            }
+            Ok(())
+        }
+        fn stop(&self, _machine: &Machine, _seconds: u64) -> Result<Stopped> {
+            Ok(Stopped::Cleanly)
+        }
+        fn release(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // Successful refresh carries `agent-v2` into `throwaway-clean`.
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    let machine = throwaway(&context, &scratch);
+    let host = MarkingRun(&context, true);
+    let mut task = Task::new(&context, &host, REFRESH_CLEAN_TASK, machine.clone());
+    refresh_clean_state(&mut task).unwrap();
+    assert!(clean_folder(&context, &machine).join("agent-v2").is_file());
+
+    // Failed refresh reverts `throwaway-clean` back to having no `agent-v2`.
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    let machine = throwaway(&context, &scratch);
+    let host = MarkingRun(&context, false);
+    let mut task = Task::new(&context, &host, REFRESH_CLEAN_TASK, machine.clone());
+    assert!(refresh_clean_state(&mut task).is_err());
+    assert!(!clean_folder(&context, &machine).join("agent-v2").exists());
+}
+
+#[test]
 fn a_refresh_that_fails_leaves_the_old_clean_state() {
     let scratch = Scratch::new();
     let context = plain_task_context(&scratch);

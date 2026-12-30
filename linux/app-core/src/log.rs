@@ -7,6 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::panic;
 
+use std::path::Path;
+
 /// How much of the end of the log is shown, as it can grow for months.
 pub const MOST_LOG_BYTES: u64 = 1 << 18;
 
@@ -30,28 +32,31 @@ pub const MOST_LOG_FILE_BYTES: u64 = 8 << 20;
 /// The most one entry holds, in characters. A longer one is cut.
 pub const MOST_ENTRY_CHARS: usize = 1 << 14;
 
-fn set_aside_when_large(context: &Context) {
-    let path = context.paths.log_file();
-    if fs::metadata(&path).is_ok_and(|found| found.len() > MOST_LOG_FILE_BYTES) {
-        let mut old = path.clone().into_os_string();
+fn set_aside_when_large(path: &Path) {
+    if fs::metadata(path).is_ok_and(|found| found.len() > MOST_LOG_FILE_BYTES) {
+        let mut old = path.as_os_str().to_os_string();
         old.push(".old");
-        let _ = fs::rename(&path, old);
+        let _ = fs::rename(path, old);
     }
+}
+
+/// Adds one entry directly to `path` with the same rotation and character escaping as [`write_log`].
+pub(crate) fn write_log_to(path: &Path, text: &str) -> io::Result<()> {
+    set_aside_when_large(path);
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let text = text.trim_end();
+    let cut = text.char_indices().nth(MOST_ENTRY_CHARS).map_or(text, |(end, _)| &text[..end]);
+    let more = if cut.len() < text.len() { "..." } else { "" };
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{} {}{more}", clock_text(), guesthouse_basics::text::shown(cut, true))
 }
 
 /// Adds one entry. Characters that move a terminal's cursor or hide text are written as codes, and
 /// an entry past [`MOST_ENTRY_CHARS`] is cut.
 pub fn write_log(context: &Context, text: &str) -> io::Result<()> {
-    set_aside_when_large(context);
-    let text = text.trim_end();
-    let cut = text.char_indices().nth(MOST_ENTRY_CHARS).map_or(text, |(end, _)| &text[..end]);
-    let more = if cut.len() < text.len() { "..." } else { "" };
-    writeln!(
-        open_for_appending(context)?,
-        "{} {}{more}",
-        clock_text(),
-        guesthouse_basics::text::shown(cut, true)
-    )
+    write_log_to(&context.paths.log_file(), text)
 }
 
 /// Writes any panic to the log too, with where it happened and how it got there, as the terminal

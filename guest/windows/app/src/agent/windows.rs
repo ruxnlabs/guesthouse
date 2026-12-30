@@ -54,7 +54,7 @@ pub fn run(options: &Options) -> i32 {
     let (mut turn, mut leaving) = (Turn::new(&folder), Leaving::default());
     let door = TcpListener::bind((options.listen_address, options.port)).and_then(|listener| {
         turn_away(&listener, || turn.has_to_wait())?;
-        Door::open(listener, options.host_address, token, LINE_TIME)
+        Door::open(listener, options.host_address, token, LINE_TIME, nonce)
     });
     let door = match door {
         Ok(door) => door,
@@ -63,6 +63,7 @@ pub fn run(options: &Options) -> i32 {
             return CANT_LISTEN;
         }
     };
+    super::hvsock::serve(door.sealed_entry());
     let mut shell = Shell::new(powershell(), folder, nonce);
     // The host's broker has a port of its own, which needs no token: only the host can have its other end.
     let stop = Arc::new(AtomicBool::new(false));

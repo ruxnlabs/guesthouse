@@ -126,7 +126,7 @@ pub fn make_firmware(context: &Context, machine: &Machine) -> Result<()> {
 }
 
 /// What a drive's Windows can have in its folder.
-const ITS_FILES: [&str; 10] = [
+const ITS_FILES: [&str; 11] = [
     "vars.fd",
     "guest.token",
     "guest.token.next",
@@ -137,6 +137,7 @@ const ITS_FILES: [&str; 10] = [
     "gpu-identity.json",
     "display.json",
     "guest-driver-version",
+    crate::agent_link::MARK_FILE,
 ];
 
 /// Takes away what every drive's Windows has in the machine's folder. Anything else in there stays.
@@ -294,5 +295,26 @@ mod tests {
         machine.system_drive = chosen();
         let said = needs_image(&machine, "It can't be exported").unwrap_err().0;
         assert!(said.starts_with("It can't be exported, as this machine starts from a drive"), "{said}");
+    }
+
+    #[test]
+    fn forgetting_a_drive_removes_its_sealed_agent_note_without_touching_the_images() {
+        let scratch = Scratch::new();
+        let context = pc_with_windows(&scratch);
+        let mut machine = saved(&context);
+        let image_mark = crate::agent_link::mark_file(&context, &machine);
+        crate::agent_link::write_mark(&context, &machine).unwrap();
+
+        use_drive(&context, &mut machine, DRIVE).unwrap();
+        let drive_mark = crate::agent_link::mark_file(&context, &machine);
+        assert_ne!(drive_mark, image_mark);
+        assert!(!drive_mark.exists());
+        crate::agent_link::write_mark(&context, &machine).unwrap();
+        assert!(drive_mark.is_file());
+
+        forget_drives(&context, &machine);
+        assert!(!drive_mark.exists());
+        assert!(!machine.folder(&context).join(DRIVES_FOLDER).exists());
+        assert!(image_mark.is_file(), "the image's own sealed note stays");
     }
 }

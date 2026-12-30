@@ -756,6 +756,7 @@ fn an_install_forgets_what_the_old_windows_had_taken_in() {
     write_state(&context, &vm, &old).unwrap();
     let display = vm.folder(&context).join("display.json");
     fs::write(&display, r#"{"driver":"installed"}"#).unwrap();
+    crate::agent_link::write_mark(&context, &vm).unwrap();
     let failed_start = crate::auto_snapshot::record::Record {
         tag: "guesthouse-0a1b2c3d".into(),
         name: "Automatic: before the vendor ID".into(),
@@ -771,6 +772,10 @@ fn an_install_forgets_what_the_old_windows_had_taken_in() {
     assert_eq!(record, Default::default(), "no way back to a snapshot that went with the old disk");
     assert!(read_state(&context, &vm).restart_due, "the new Windows was given the package again");
     assert!(!display.exists(), "and its display driver is looked at afresh");
+    assert!(
+        !crate::agent_link::mark_file(&context, &vm).exists(),
+        "and the sealed agent note from the previous Windows is gone"
+    );
 }
 
 #[test]

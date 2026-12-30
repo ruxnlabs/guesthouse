@@ -436,7 +436,13 @@ pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
             crate::backend_switch::native_settings(context, &machine, &staged)?;
             crate::native_vmm::resolve_native_firmware_path(&staged, "UEFI NVRAM vars", false)?;
         }
-        change_snapshots(context, &machine, &["-a", tag])
+        let state = snapshot_file(context, &machine, tag, ".state");
+        let cleared = snapshot_state::clear_mark_before_switch(context, &machine, &state)?;
+        let changed = change_snapshots(context, &machine, &["-a", tag]);
+        if changed.is_err() {
+            cleared.put_back();
+        }
+        changed
     };
     if let Err(failure) = restore() {
         drop_firmware(context, &machine);

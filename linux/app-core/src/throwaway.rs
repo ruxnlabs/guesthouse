@@ -46,7 +46,7 @@ const RUN_FOLDER: &str = "throwaway";
 /// The notes about the guest as they were when it became a throwaway.
 const CLEAN_FOLDER: &str = "throwaway-clean";
 /// The notes the app keeps about what's in the guest, which a run can change.
-const GUEST_NOTES: [&str; 11] = [
+const GUEST_NOTES: [&str; 12] = [
     crate::guest_driver_store::RECORD_FILE,
     crate::recipe::OUTCOME_FILE,
     crate::lean::RESULT_FILE,
@@ -58,6 +58,7 @@ const GUEST_NOTES: [&str; 11] = [
     "intel-software-desktop",
     "intel-device-off",
     "amd-fallback",
+    crate::agent_link::MARK_FILE,
 ];
 const VARS_FILE: &str = "vars.fd";
 const TPM_FOLDER: &str = "tpm";
@@ -320,10 +321,15 @@ pub(crate) fn restore_notes(context: &Context, machine: &Machine) -> Result<()> 
     if !clean.is_dir() {
         return Err(Failure::new("Its clean state is missing. Turn Throwaway off and on again."));
     }
+    let folder = machine.folder(context);
     for name in GUEST_NOTES {
-        let (kept, note) = (clean.join(name), machine.folder(context).join(name));
+        let (kept, note) = (clean.join(name), folder.join(name));
         if kept.is_file() {
-            fs::copy(kept, note)?;
+            if name == crate::agent_link::MARK_FILE {
+                crate::agent_link::write_mark_in(&folder)?;
+            } else {
+                fs::copy(kept, note)?;
+            }
         } else if note.exists() {
             fs::remove_file(note)?;
         }

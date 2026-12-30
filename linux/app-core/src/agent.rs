@@ -55,11 +55,11 @@ pub struct TcpAgent;
 
 impl GuestAgent for TcpAgent {
     fn ask(&self, end: &GuestEnd, token: &str, script: &str, seconds: u64) -> String {
-        talk(end, token, script, seconds).unwrap_or_default()
+        crate::agent_link::ask(end, token, script, seconds)
     }
 }
 
-fn talk(end: &GuestEnd, token: &str, script: &str, seconds: u64) -> std::io::Result<String> {
+pub(crate) fn talk(end: &GuestEnd, token: &str, script: &str, seconds: u64) -> std::io::Result<String> {
     let mut stream = end.connect(Duration::from_secs(CONNECT_SECONDS))?;
     stream.set_write_timeout(Some(Duration::from_secs(seconds.max(1))))?;
     writeln!(stream, "{token} {}", base64_encode(script.as_bytes()))?;
@@ -153,19 +153,35 @@ pub fn guest_script(context: &Context, name: &str) -> Result<String> {
 }
 
 impl Context {
-    /// Asks this machine's agent. Nothing comes back if the agent isn't up, or the machine has no
-    /// token, which from the app's side is the same thing.
-    pub fn ask_guest(&self, machine: &Machine, script: &str, seconds: u64, slot: Option<Slot>) -> String {
+    fn ask_with(&self, machine: &Machine, end: &GuestEnd, script: &str, seconds: u64) -> String {
         let Some(token) = read_token(self, machine) else { return String::new() };
-        let end = GuestEnd::agent(self, machine, slot);
-        let answer = self.agent.ask(&end, &token, script, seconds);
+        let answer = self.agent.ask(end, &token, script, seconds);
         if !answer.is_empty() {
             return answer;
         }
-        match crate::token_change::recovered_token(self, machine, &end) {
-            Some(token) => self.agent.ask(&end, &token, script, seconds),
+        match crate::token_change::recovered_token(self, machine, end) {
+            Some(token) => self.agent.ask(end, &token, script, seconds),
             None => answer,
         }
+    }
+
+    /// Asks this machine's agent. Nothing comes back if the agent isn't up, or the machine has no
+    /// token, which from the app's side is the same thing.
+    pub fn ask_guest(&self, machine: &Machine, script: &str, seconds: u64, slot: Option<Slot>) -> String {
+        let end = GuestEnd::agent(self, machine, slot);
+        self.ask_with(machine, &end, script, seconds)
+    }
+
+    /// Asks this machine's agent strictly with sealed requests, with no fallback.
+    pub(crate) fn ask_guest_sealed(
+        &self,
+        machine: &Machine,
+        script: &str,
+        seconds: u64,
+        slot: Option<Slot>,
+    ) -> String {
+        let end = GuestEnd::agent_sealed(self, machine, slot);
+        self.ask_with(machine, &end, script, seconds)
     }
 }
 

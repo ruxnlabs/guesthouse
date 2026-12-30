@@ -27,9 +27,10 @@
 //! - `snapshots/TAG.state/`: the same notes and marks as above, as the snapshot kept them, so going
 //!   back says what that disk holds.
 //! - `nvme-trial`, `nvme-refused`, `virtio-disk-trial`, `virtio-disk-refused`, `virtio-net-trial`,
-//!   `virtio-net-refused`, `intel-device-off`: marks, made again empty. A refused mark says what the
-//!   guest could not do, and a trial mark that a first start on the new place has not finished, so
-//!   the next start here makes it a trial again.
+//!   `virtio-net-refused`, `intel-device-off`, `agent-v2`: marks, made again empty. A refused mark
+//!   says what the guest could not do, a trial mark that a first start on the new place has not
+//!   finished so the next start here makes it a trial again, and `agent-v2` that the disk's guest
+//!   agent takes sealed requests.
 //! - `machine.json`: from the settings, as [`super::machine_from`] takes them.
 //! - `lean.json`: whether the machine is lean Windows, which only ever takes out apps on the app's
 //!   own list. `lean-result.json`: which of those it took out, with every name not on the list
@@ -82,7 +83,7 @@ pub(super) const MOST_SMALL_BYTES: u64 = 64 << 10;
 const TOKEN_HEX_DIGITS: usize = 32;
 const TOKENS: [&str; 2] = ["guest.token", "guest.token.next"];
 const PASSWORDS: [&str; 2] = ["windows-password", "seed/desk-password"];
-const MARKS: [&str; 7] = [
+const MARKS: [&str; 8] = [
     "nvme-trial",
     "nvme-refused",
     "virtio-disk-trial",
@@ -90,6 +91,7 @@ const MARKS: [&str; 7] = [
     "virtio-net-trial",
     "virtio-net-refused",
     "intel-device-off",
+    crate::agent_link::MARK_FILE,
 ];
 const DISPLAY_NOTE: &str = "display.json";
 const LEAN_NOTES: [&str; 2] = [crate::lean::LEAN_FILE, crate::lean::RESULT_FILE];
@@ -193,7 +195,11 @@ fn remake_notes(folder: &Path) -> Result<()> {
     for mark in MARKS {
         let path = folder.join(mark);
         if path.exists() {
-            fs::write(path, "")?;
+            if mark == crate::agent_link::MARK_FILE {
+                crate::agent_link::write_mark_in(folder)?;
+            } else {
+                fs::write(path, "")?;
+            }
         }
     }
     remade::<DisplayState>(folder, DISPLAY_NOTE)?;

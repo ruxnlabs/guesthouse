@@ -553,6 +553,7 @@ fn forget_previous_windows(task: &Task) {
     crate::display::forget_state(context, &task.machine);
     crate::auto_snapshot::record::forget(context, &task.machine);
     let _ = fs::remove_file(guest_driver_store::record_file(context, &task.machine));
+    crate::agent_link::remove_mark(context, &task.machine);
 }
 
 fn finish_setup(task: &mut Task) -> Result<()> {

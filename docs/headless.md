@@ -108,7 +108,7 @@ GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=0 guesthouse-vm start NAME
 
 ### Trying Hyper-V sockets on Linux
 
-For a Windows machine using the native x86_64 VMM, set `GUESTHOUSE_VMM_HVSOCK=1` for one start. The default is off. This enables the transport for testing. The app still reaches the agent, clipboard and shared folder as before.
+For a Windows machine using the native x86_64 VMM, set `GUESTHOUSE_VMM_HVSOCK=1` for one start. The default is off. When the machine also carries an `agent-v2` note and `GUESTHOUSE_AGENT_V2` is not `0`, Guesthouse tries `hv-agent.sock` first for sealed `gh-agent-2` agent requests and falls back to sealed TCP if the socket is unavailable or does not verify before a request starts; without both, and for the clipboard and shared folder, the app reaches the guest as before.
 
 ```sh
 GUESTHOUSE_VMM_HVSOCK=1 guesthouse-vm start NAME
@@ -128,6 +128,24 @@ A Windows program uses `AF_HYPERV` with the port as eight hexadecimal digits fol
 A machine accepts up to 32 simultaneous connections. Each Unix socket queues up to 32 more. Every service keeps at least four slots; host-initiated services allow at most four unopened or unreleased offers at once. Each service holds up to 32 live waiting peers before leaving further peers in the socket backlog, while closed waiting peers are dropped promptly. Waiting clients have no VMM timeout; the ten-second open timeout starts only once the VMM sends an offer to the guest, so host programs need a timeout on `connect` (such as `SO_SNDTIMEO` or a nonblocking connect). The VMM allows 60 seconds without progress for a blocked or half-closed stream. Paused time does not count. A guest restart disconnects existing and waiting clients. The [echo test](../shared/vmm/tests/hvsock/README.md) exercises both directions without a network card.
 
 **Check the full response before closing the write side.** Give each request and response a length or an explicit end marker. A Unix socket can report EOF even when Windows closed the channel without a FIN, a timeout expired or the guest restarted. Treat an early EOF as a failed transfer. The VMM logs the first missing guest FIN. For long commands, keep both directions open until the reply is complete.
+
+### Sealed agent requests on Linux
+
+Set `GUESTHOUSE_AGENT_V2=1` to use the `gh-agent-2` protocol on a Windows machine's agent port. It works with both QEMU and the native backend, independently of `GUESTHOUSE_VMM_HVSOCK`. Each end proves it holds the machine's token with fresh per-connection nonces before any script or answer is sent, and each request and answer frame is authenticated and encrypted under one-use keys for that connection.
+
+```sh
+GUESTHOUSE_AGENT_V2=1 guesthouse-vm start NAME
+```
+
+The default is off for machines without a note. Once a non-throwaway Windows machine's guest tools are up to date under `GUESTHOUSE_AGENT_V2=1` and answer a direct sealed check, Guesthouse writes an empty `agent-v2` file (mode `0600`) beside `guest.token`.
+
+| `GUESTHOUSE_AGENT_V2` | Without `agent-v2` | With `agent-v2` |
+| --- | --- | --- |
+| unset | older single-line format | sealed requests only |
+| `1` | try sealed first, fall back if an older agent closes without a reply | sealed requests only |
+| `0` | older single-line format | older single-line format |
+
+Snapshots, throwaway clean states, copies, exports and Windows on a drive of this PC carry `agent-v2` with the disk state it belongs to, and reinstalling Windows removes it. If Windows or its tools were put back or installed by an older Guesthouse or outside of it and are older than `agent-v2` says, starting the machine stops with a message naming that file. Moving `agent-v2` away returns the machine to the older single-line format until a start with `GUESTHOUSE_AGENT_V2=1` writes it again. On the native x86_64 VMM started with `GUESTHOUSE_VMM_HVSOCK=1`, a machine using sealed requests only (`agent-v2` present and `GUESTHOUSE_AGENT_V2` not `0`) tries `hv-agent.sock` before TCP; the older single-line format never uses Hyper-V sockets.
 
 ## Pausing a machine
 

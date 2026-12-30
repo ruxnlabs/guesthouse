@@ -710,3 +710,45 @@ fn an_import_never_takes_passed_through_pci_devices_and_says_so() {
     assert!(load(&context, &made.machine.id).unwrap().pci_devices.is_empty());
     assert!(made.notes.iter().any(|note| note.contains("PCI devices")), "{:?}", made.notes);
 }
+
+#[test]
+fn the_sealed_agent_note_comes_across_an_export_and_import_remade_empty() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+    let machine = exportable(&here, &from);
+    crate::agent_link::write_mark(&from, &machine).unwrap();
+    let snap_state = machine.folder(&from).join("snapshots/guesthouse-0a1b2c3d.state");
+    fs::create_dir_all(&snap_state).unwrap();
+    crate::agent_link::write_mark_in(&snap_state).unwrap();
+    let file = here.path("sealed.guesthouse");
+    exported(&from, &machine, &file).unwrap();
+
+    let made = imported(&to, &file, None).unwrap();
+    assert!(made.notes.is_empty(), "{:?}", made.notes);
+    for path in [
+        crate::agent_link::mark_file(&to, &made.machine),
+        made.machine.folder(&to).join("snapshots/guesthouse-0a1b2c3d.state/agent-v2"),
+    ] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{}", path.display());
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", path.display());
+    }
+
+    // Crafted non-empty `agent-v2` files in an export are remade empty and private on import.
+    let files = [
+        ("vars.fd", b"v".to_vec()),
+        ("agent-v2", b"unexpected text".to_vec()),
+        ("snapshots/guesthouse-0a1b2c3d.state/agent-v2", b"more text".to_vec()),
+        (DISK_FILE, qcow2(&there, "d", &[])),
+    ];
+    let crafted_file = crafted(&there, &plain_settings(), &files);
+    let made = imported(&to, &crafted_file, Some("Crafted")).unwrap();
+    for path in [
+        crate::agent_link::mark_file(&to, &made.machine),
+        made.machine.folder(&to).join("snapshots/guesthouse-0a1b2c3d.state/agent-v2"),
+    ] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{}", path.display());
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", path.display());
+    }
+}
