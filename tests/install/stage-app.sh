@@ -52,6 +52,7 @@ while [ \$# -gt 0 ]; do
             guesthouse-daemon) make_bin guesthouse-daemon ;;
             guesthouse-vmm) make_bin guesthouse-vmm ;;
             guesthouse-bus-host) make_bin guesthouse-bus-helper ;;
+            guesthouse-nvfwd-worker) make_bin guesthouse-nvfwd-worker ;;
             guesthouse-virgl-worker) make_bin guesthouse-virgl-worker ;;
             guesthouse-exec-agent) make_bin guesthouse-exec-agent ;;
             guesthouse-backend-intel) make_bin intel-probe ;;
@@ -98,7 +99,7 @@ check 'cargo builds guesthouse-exec-agent' 'grep -q -- "-p guesthouse-exec-agent
 
 for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task \
     guesthouse-vm guesthouse-partitions guesthouse-report guesthouse-remote-view guesthouse-plugin-host \
-    guesthouse-clock-helper guesthouse-vmm guesthouse-bus-helper guesthouse-virgl-worker guesthouse-fsd \
+    guesthouse-clock-helper guesthouse-vmm guesthouse-bus-helper guesthouse-nvfwd-worker guesthouse-virgl-worker guesthouse-fsd \
     guesthouse-agent-broker guesthouse-exec-agent; do
     check "the stage has $program" '[ -x "$T/out/stage/$program" ]'
 done
