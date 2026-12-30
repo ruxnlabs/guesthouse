@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn pvg_own_queue_new() -> *mut c_void;
     fn pvg_own_queue_device(queue: *mut c_void) -> *mut c_void;
     fn pvg_own_release(object: *mut c_void);
+    fn pvg_own_event_is_signaled(wait_event: *mut c_void, wait_value: u64) -> bool;
     fn pvg_metal_memory_stats(
         device: *mut c_void,
         current_allocated_out: *mut u64,
@@ -89,20 +90,20 @@ pub fn metal_memory_stats() -> Option<MetalMemoryStats> {
     })
 }
 
-/// Run right before a copy is committed, and when the GPU is done with it
-/// `(completed, gpu_ns, error_code)`.
-pub type Ready = Box<dyn FnOnce() + Send>;
-pub type Done = Box<dyn FnOnce(bool, u64, i32) + Send>;
-
-extern "C" fn ready(context: *mut c_void) {
-    // SAFETY: the context is the box `Queue::show` leaked for this one call.
-    let ready = unsafe { Box::from_raw(context.cast::<Ready>()) };
+extern "C" fn call_ready<R: FnOnce() + Send>(context: *mut c_void) {
+    // SAFETY: `context` is the box `Queue::show` / `Queue::show_direct` leaked for this call.
+    let ready = unsafe { Box::from_raw(context.cast::<R>()) };
     ready();
 }
 
-extern "C" fn done(context: *mut c_void, completed: bool, gpu_ns: u64, error_code: i32) {
-    // SAFETY: as in `ready`.
-    let done = unsafe { Box::from_raw(context.cast::<Done>()) };
+extern "C" fn call_done<D: FnOnce(bool, u64, i32) + Send>(
+    context: *mut c_void,
+    completed: bool,
+    gpu_ns: u64,
+    error_code: i32,
+) {
+    // SAFETY: as in `call_ready`.
+    let done = unsafe { Box::from_raw(context.cast::<D>()) };
     done(completed, gpu_ns, error_code);
 }
 
@@ -154,6 +155,12 @@ impl WaitEvent {
 
     pub fn as_ptr(&self) -> *mut c_void {
         self.0
+    }
+
+    /// Returns true if the producer GPU has already signaled `value` on this shared event.
+    pub fn is_signaled(&self, value: u64) -> bool {
+        // SAFETY: `self.0` is a live retained `MTLSharedEvent` owned by `self`.
+        unsafe { pvg_own_event_is_signaled(self.0, value) }
     }
 }
 
@@ -221,15 +228,19 @@ impl Queue {
     /// # Safety
     ///
     /// `texture` must be a live `MTLTexture`, `event` if given a live `MTLSharedEvent`, and both
-    /// must stay alive until `done` runs.
-    pub unsafe fn show(
+    /// must stay alive until `when_done` runs.
+    pub unsafe fn show<R, D>(
         &self,
         from: &Texture,
         texture: *mut c_void,
         wait: Option<(&WaitEvent, u64)>,
-        event: Option<(*mut c_void, u64, Ready)>,
-        when_done: Done,
-    ) -> Showing {
+        event: Option<(*mut c_void, u64, R)>,
+        when_done: D,
+    ) -> Showing
+    where
+        R: FnOnce() + Send,
+        D: FnOnce(bool, u64, i32) + Send + 'static,
+    {
         let raw_done = Box::into_raw(Box::new(when_done)).cast();
         let (wait_event, wait_value) = match wait {
             Some((wait_ev, val)) if val > 0 => (wait_ev.as_ptr(), val),
@@ -240,8 +251,8 @@ impl Queue {
             None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
         };
         // SAFETY: the queue and `from` are live and the caller vouches for the texture and the
-        // events; `ready` and `done` take their boxes back when the copy is committed, and both
-        // are reclaimed below when it is not.
+        // events; `call_ready` and `call_done` reclaim their boxes when committed, and both are
+        // reclaimed below when not committed.
         let outcome = unsafe {
             pvg_own_show_texture(
                 self.0,
@@ -251,9 +262,9 @@ impl Queue {
                 wait_value,
                 event,
                 signal_value,
-                (!raw_ready.is_null()).then_some(ready as extern "C" fn(*mut c_void)),
+                (!raw_ready.is_null()).then_some(call_ready::<R> as extern "C" fn(*mut c_void)),
                 raw_ready,
-                done,
+                call_done::<D>,
                 raw_done,
             )
         };
@@ -263,9 +274,9 @@ impl Queue {
         // SAFETY: nothing was committed, so neither box was handed on.
         unsafe {
             if !raw_ready.is_null() {
-                drop(Box::from_raw(raw_ready.cast::<Ready>()));
+                drop(Box::from_raw(raw_ready.cast::<R>()));
             }
-            drop(Box::from_raw(raw_done.cast::<Done>()));
+            drop(Box::from_raw(raw_done.cast::<D>()));
         }
         if outcome == 3 { Showing::Failed } else { Showing::Refused }
     }
@@ -276,12 +287,16 @@ impl Queue {
     /// # Safety
     ///
     /// `event` if given must be a live `MTLSharedEvent` staying alive until `when_done` runs.
-    pub unsafe fn show_direct(
+    pub unsafe fn show_direct<R, D>(
         &self,
         wait: Option<(&WaitEvent, u64)>,
-        event: Option<(*mut c_void, u64, Ready)>,
-        when_done: Done,
-    ) -> Showing {
+        event: Option<(*mut c_void, u64, R)>,
+        when_done: D,
+    ) -> Showing
+    where
+        R: FnOnce() + Send,
+        D: FnOnce(bool, u64, i32) + Send + 'static,
+    {
         let raw_done = Box::into_raw(Box::new(when_done)).cast();
         let (wait_event, wait_value) = match wait {
             Some((wait_ev, val)) if val > 0 => (wait_ev.as_ptr(), val),
@@ -299,9 +314,9 @@ impl Queue {
                 wait_value,
                 event,
                 signal_value,
-                (!raw_ready.is_null()).then_some(ready as extern "C" fn(*mut c_void)),
+                (!raw_ready.is_null()).then_some(call_ready::<R> as extern "C" fn(*mut c_void)),
                 raw_ready,
-                done,
+                call_done::<D>,
                 raw_done,
             )
         };
@@ -311,9 +326,9 @@ impl Queue {
         // SAFETY: nothing was committed, so neither box was handed on.
         unsafe {
             if !raw_ready.is_null() {
-                drop(Box::from_raw(raw_ready.cast::<Ready>()));
+                drop(Box::from_raw(raw_ready.cast::<R>()));
             }
-            drop(Box::from_raw(raw_done.cast::<Done>()));
+            drop(Box::from_raw(raw_done.cast::<D>()));
         }
         if outcome == 3 { Showing::Failed } else { Showing::Refused }
     }

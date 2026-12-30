@@ -113,10 +113,13 @@ impl DirectFenceQueue {
     }
 
     /// Marks the producer GPU wait for `seq` completed so its fence can release once readers finish.
-    pub(super) fn on_gpu_done(&mut self, seq: u64, completed: bool) {
+    /// Resets `armed_at` to `now` so `READER_FENCE_TIMEOUT` measures only reader release latency
+    /// after the producer GPU work finishes, never penalizing slow GPU frames as reader stalls.
+    pub(super) fn on_gpu_done(&mut self, seq: u64, completed: bool, now: Instant) {
         if let Some(fence) = self.pending.iter_mut().find(|f| f.seq == seq) {
             fence.gpu_done = true;
             fence.completed = completed;
+            fence.armed_at = now;
         }
     }
 
@@ -262,10 +265,53 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec![(1, true)]);
 
         // Frame 2 GPU completes -> both Frame 2 and Frame 3 drain in exact FIFO order.
-        q.on_gpu_done(2, true);
+        q.on_gpu_done(2, true, t0);
         let out = q.poll(t0, |_, _| false, |_| {});
         assert_eq!(out.answered_ok, 2);
         assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true), (3, true)]);
+    }
+
+    #[test]
+    fn slow_producer_gpu_frame_does_not_trigger_false_reader_fence_timeout() {
+        let mut q = DirectFenceQueue::default();
+        let (log, told) = recorder();
+        let t0 = Instant::now();
+
+        q.on_committed(
+            Some(ActiveDirect { generation: 1, slot: 0, mapping: 1 }),
+            Some((1, Arc::clone(&told))),
+            true,
+            t0,
+        );
+        q.poll(t0, |_, _| false, |_| {});
+
+        // Frame 2 committed at t0 with pending producer GPU wait.
+        q.on_committed(
+            Some(ActiveDirect { generation: 1, slot: 1, mapping: 2 }),
+            Some((2, Arc::clone(&told))),
+            false,
+            t0,
+        );
+
+        // Producer GPU takes longer than READER_FENCE_TIMEOUT (200 ms), then finishes.
+        let t_gpu_done = t0 + Duration::from_millis(200);
+        q.on_gpu_done(2, true, t_gpu_done);
+        let mut timed_out = Vec::new();
+        // Right after GPU completion, reader has NOT yet had time to swap and release slot 0 ->
+        // must NOT immediately time out or mark stalled!
+        let r1 =
+            q.poll(t_gpu_done + Duration::from_millis(5), |g, s| (g, s) == (1, 0), |f| timed_out.push(f));
+        assert_eq!(r1.answered_ok, 0);
+        assert_eq!(r1.fence_timeouts, 0);
+        assert!(timed_out.is_empty());
+        assert!(!q.is_stalled(|g, s| (g, s) == (1, 0)));
+        assert_eq!(r1.next_deadline, Some(t_gpu_done + READER_FENCE_TIMEOUT));
+
+        // Reader releases slot 0 cleanly 10 ms after GPU completion -> zero timeouts.
+        let r2 = q.poll(t_gpu_done + Duration::from_millis(10), |_, _| false, |f| timed_out.push(f));
+        assert_eq!(r2.answered_ok, 1);
+        assert_eq!(r2.fence_timeouts, 0);
+        assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true)]);
     }
 
     #[test]

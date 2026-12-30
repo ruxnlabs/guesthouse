@@ -155,6 +155,10 @@ pvg_stage_kosm() {
 		mkdir -p "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64"
 		cp "$PVG_KOSM_X86" "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
 	fi
+	if [ -f "${PVG_KOSM_SPLIT_X86:-}" ]; then
+		mkdir -p "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64"
+		cp "$PVG_KOSM_SPLIT_X86" "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64/libvulkan_kosm_split.so"
+	fi
 	cp -R "$2/kosm-pkg" "$1/tools/"
 	cp "$2/../../../linux/kosm-panel/assets/kosmodrom.png" "$1/tools/kosm-pkg/"
 	git -C "$4" archive "$5" docs/license.rst licenses | tar -x -C "$1/kosm-licences"
@@ -172,7 +176,29 @@ pvg_stage_panel() {
 # What vm-mesa.sh is told about the x86-64 build (PVG_KOSM_X86_BUILD): no
 # when PVG_KOSM_X86 hands one in, else what the caller's environment says.
 pvg_kosm_x86_build() {
-	if [ -f "${PVG_KOSM_X86:-}" ]; then echo no; else echo "${PVG_KOSM_X86_BUILD:-}"; fi
+	case "${PVG_KOSM_SPLIT:-0}" in
+		both)
+			if [ -f "${PVG_KOSM_X86:-}" ] && [ -f "${PVG_KOSM_SPLIT_X86:-}" ]; then
+				echo no
+			else
+				echo "${PVG_KOSM_X86_BUILD:-}"
+			fi
+			;;
+		1)
+			if [ -f "${PVG_KOSM_SPLIT_X86:-}" ]; then
+				echo no
+			else
+				echo "${PVG_KOSM_X86_BUILD:-}"
+			fi
+			;;
+		*)
+			if [ -f "${PVG_KOSM_X86:-}" ]; then
+				echo no
+			else
+				echo "${PVG_KOSM_X86_BUILD:-}"
+			fi
+			;;
+	esac
 }
 
 # Usage: pvg_write_manifest_files OUT VERSION FILE...

@@ -21,8 +21,23 @@
 # VK_DRIVER_FILES=...). FEX_HOSTENV names Kosmodrom's there too; FEX takes
 # it over the AppConfig's. Both have the x86-64 file as well where there is
 # one, for an x86-64 program with a Vulkan loader of its own.
-icd=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
-icd_x86=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json
+icd_dir=/opt/kosm-mesa/share/vulkan/icd.d
+icd_full=$icd_dir/kosmickrisp_mesa_icd.aarch64.json
+icd_full_x86=$icd_dir/kosmickrisp_mesa_icd.x86_64.json
+icd_split=$icd_dir/kosm_split_icd.aarch64.json
+icd_split_x86=$icd_dir/kosm_split_icd.x86_64.json
+want_split=no
+case ${GUESTHOUSE_VK_SPLIT:-0} in
+""|0) ;;
+*) want_split=yes ;;
+esac
+if { [ "$want_split" = yes ] || [ ! -f "$icd_full" ]; } && [ -f "$icd_split" ]; then
+	icd=$icd_split
+	icd_x86=$icd_split_x86
+else
+	icd=$icd_full
+	icd_x86=$icd_full_x86
+fi
 if [ $# = 0 ]; then
 	echo "usage: guesthouse-kosm PROGRAM [ARGUMENT...]" >&2
 	exit 2

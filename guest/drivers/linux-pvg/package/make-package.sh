@@ -38,8 +38,11 @@
 #   PVG_KOSM_TREE, PVG_KOSM_COMMIT, PVG_KOSM_STAGE  the same for kosm-mesa
 #                    (target/linux-pvg/kosm-src, mesa*/kosm-stage-COMMIT); on Fedora
 #                    the build has the driver for x86-64 in it (vm-mesa.sh)
+#   PVG_KOSM_SPLIT   0 (default, Full ICD kosmickrisp), 1 (Split-ICD kosm_split),
+#                    or both (ships both ICDs for runtime A/B via GUESTHOUSE_VK_SPLIT=1)
 #   PVG_KOSM_X86     that driver built elsewhere, a libvulkan_kosmickrisp.so of the
 #                    same commit: it goes into kosm-mesa and none is cross-built
+#   PVG_KOSM_SPLIT_X86  optional Split-ICD libvulkan_kosm_split.so for x86-64
 #   PVG_KOSM_PANEL   Kosmodrom's window, guesthouse-kosm-panel, built elsewhere for
 #                    the VM's system: it goes into kosm-mesa and the VM builds none
 #   PVG_VM_UP        yes: the build VM runs already
@@ -93,8 +96,14 @@ fedora\ *)
 	mesa_options=$PVG_FEDORA_MESA_OPTIONS
 	;;
 esac
+kosm_split=${PVG_KOSM_SPLIT:-0}
+case $kosm_split in
+0) kosm_stage_default=$mesa_out/kosm-stage-$kosm ;;
+1|both) kosm_stage_default=$mesa_out/kosm-stage-$kosm-split-$kosm_split ;;
+*) echo "make-package: PVG_KOSM_SPLIT is 0, 1 or both" >&2; exit 1 ;;
+esac
 stage=${PVG_MESA_STAGE:-$mesa_out/stage-$mesa}
-kosm_stage=${PVG_KOSM_STAGE:-$mesa_out/kosm-stage-$kosm}
+kosm_stage=${PVG_KOSM_STAGE:-$kosm_stage_default}
 protocols=$root/target/linux-pvg/wayland-protocols-1.50.tar.xz
 if [ ! -d "$stage/opt/pvg-mesa" ]; then
 	pvg_fetch_protocols "$protocols"
@@ -106,7 +115,7 @@ fi
 if [ ! -d "$kosm_stage/opt/kosm-mesa" ]; then
 	pvg_fetch_protocols "$protocols"
 	# shellcheck disable=SC2086
-	PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
+	PVG_MESA_KIND=kosm PVG_KOSM_SPLIT=$kosm_split PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
 		sh "$here/build-mesa.sh" "$root" "$kosm_tree" "$kosm" $mesa_options
 fi
 if [ "${PVG_VM_UP:-}" != yes ]; then

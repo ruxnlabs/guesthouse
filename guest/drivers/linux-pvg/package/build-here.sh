@@ -20,8 +20,10 @@
 #                    the commit mac/build-kosm-host.sh pins is fetched. On Fedora it
 #                    is built for x86-64 as well (vm-mesa.sh, after vm-packages.sh
 #                    made its sysroot)
+#   PVG_KOSM_SPLIT   0 (default, Full ICD), 1 (Split-ICD), or both (A/B)
 #   PVG_KOSM_X86     that x86-64 driver built elsewhere, of the same commit: it
 #                    goes into kosm-mesa and none is cross-built
+#   PVG_KOSM_SPLIT_X86  optional Split-ICD libvulkan_kosm_split.so for x86-64
 #   PVG_KOSM_PANEL   Kosmodrom's window, guesthouse-kosm-panel, built elsewhere
 #                    for this system: it goes into kosm-mesa and cargo builds
 #                    none (vm-panel.sh does otherwise, from this tree)
@@ -93,14 +95,20 @@ echo "$mesa_commit" > "$HOME/mesa-commit"
 # shellcheck disable=SC2086
 sh "$here/vm-mesa.sh" $mesa_options
 echo "build-here: Mesa after $(($(date +%s) - start)) s"
+kosm_split=${PVG_KOSM_SPLIT:-0}
+case $kosm_split in
+0) kosm_stamp=$kosm_commit ;;
+1|both) kosm_stamp="$kosm_commit-split-$kosm_split" ;;
+*) echo "build-here: PVG_KOSM_SPLIT is 0, 1 or both" >&2; exit 1 ;;
+esac
 rm -rf "$HOME/kosm-src"
 mkdir -p "$HOME/kosm-src"
 git -C "$kosm_tree" archive "$kosm_commit" | tar -x -C "$HOME/kosm-src"
-[ "$(cat "$HOME/kosm-mesa-commit" 2>/dev/null)" = "$kosm_commit" ] ||
+[ "$(cat "$HOME/kosm-mesa-commit" 2>/dev/null)" = "$kosm_stamp" ] ||
 	rm -rf "$HOME/build-kosm-mesa" "$HOME/build-kosm-clc" "$HOME/build-kosm-mesa-x86"
-echo "$kosm_commit" > "$HOME/kosm-mesa-commit"
+echo "$kosm_stamp" > "$HOME/kosm-mesa-commit"
 # shellcheck disable=SC2086
-PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) sh "$here/vm-mesa.sh" $mesa_options
+PVG_MESA_KIND=kosm PVG_KOSM_SPLIT=$kosm_split PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) sh "$here/vm-mesa.sh" $mesa_options
 echo "build-here: Kosmodrom's Mesa after $(($(date +%s) - start)) s"
 # Kosmodrom's window, from this tree as it is, unless one is handed in.
 panel=${PVG_KOSM_PANEL:-}

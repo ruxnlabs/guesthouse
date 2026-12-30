@@ -28,15 +28,34 @@
 # folder, is known as ours: "on" writes it anew and "off" takes it away.
 set -eu
 conf=/usr/share/fex-emu/Config.json
-x86=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json
-arm=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
-icd_files="$x86:$arm"
-rule="{\"Config\":{\"Env\":\"VK_DRIVER_FILES=$icd_files\"}}"
+icd_dir=/opt/kosm-mesa/share/vulkan/icd.d
+x86_full=$icd_dir/kosmickrisp_mesa_icd.x86_64.json
+arm_full=$icd_dir/kosmickrisp_mesa_icd.aarch64.json
+x86_split=$icd_dir/kosm_split_icd.x86_64.json
+arm_split=$icd_dir/kosm_split_icd.aarch64.json
+full_rule="{\"Config\":{\"Env\":\"VK_DRIVER_FILES=$x86_full:$arm_full\"}}"
+split_rule="{\"Config\":{\"Env\":\"VK_DRIVER_FILES=$x86_split:$arm_split\"}}"
 old_rule='{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}'
 
+want_split=no
+case ${GUESTHOUSE_VK_SPLIT:-0} in
+""|0) ;;
+*) want_split=yes ;;
+esac
+if { [ "$want_split" = yes ] || [ ! -f "$x86_full" ]; } && [ -f "$x86_split" ] && [ -f "$arm_split" ]; then
+	x86=$x86_split
+	arm=$arm_split
+	rule=$split_rule
+else
+	x86=$x86_full
+	arm=$arm_full
+	rule=$full_rule
+fi
+icd_files="$x86:$arm"
+
 # Sets state to what $conf is: missing, current, legacy (ours, naming the
-# folder) or other. A link, or anything else that is no plain file, is not
-# ours. Fails when the file is there and cannot be read.
+# folder or the other ICD mode) or other. A link, or anything else that is no
+# plain file, is not ours. Fails when the file is there and cannot be read.
 inspect_conf() {
 	if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
 		state=missing
@@ -52,7 +71,7 @@ inspect_conf() {
 	fi
 	if [ "$cur" = "$rule" ]; then
 		state=current
-	elif [ "$cur" = "$old_rule" ]; then
+	elif [ "$cur" = "$full_rule" ] || [ "$cur" = "$split_rule" ] || [ "$cur" = "$old_rule" ]; then
 		state=legacy
 	else
 		state=other

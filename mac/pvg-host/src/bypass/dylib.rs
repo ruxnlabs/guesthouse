@@ -17,6 +17,7 @@
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
 mod stats;
+mod vk_sibling;
 
 use super::memory;
 use super::transport::Setup;
@@ -41,6 +42,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use vk_sibling::preload_sibling_vk;
+#[cfg(test)]
+use vk_sibling::{SIBLING_VK, resolve_sibling_vk_path};
 
 /// The environment variable that names the dylib.
 pub const ENV: &str = "GUESTHOUSE_KOSM_HOST";
@@ -165,41 +169,42 @@ impl Gate {
         }
     }
 
-    /// The dylib's texture over a surface it keeps itself (protocol 1.9), if it keeps one under
-    /// this id with these words; the dylib has checked them against the surface.
-    fn texture(&self, surface: ShownSurface) -> Option<own::Texture> {
+    /// Fetches the dylib's texture (protocol 1.9) and optional zero-copy helper-owned
+    /// `IOSurfaceRef` for `surface` under a single gate lock acquisition.
+    fn own_handles(
+        &self,
+        surface: ShownSurface,
+        want_iosurface: bool,
+    ) -> (Option<own::Texture>, Option<own::IoSurface>) {
         let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let gate = open.as_ref()?;
-        let texture = gate.texture?;
-        // SAFETY: the host is live while the gate holds it, and the call hands back a hold of the
-        // caller's own or null.
-        unsafe {
-            own::Texture::from_retained(texture(
+        let Some(gate) = open.as_ref() else {
+            return (None, None);
+        };
+        // SAFETY: the host is live while the gate holds it, and each call hands back a retained
+        // handle (+1) or null.
+        let texture = gate.texture.and_then(|f| unsafe {
+            own::Texture::from_retained(f(
                 gate.host.0,
                 surface.mapping,
                 surface.width,
                 surface.height,
                 surface.pitch,
             ))
-        }
-    }
-
-    /// The dylib's helper-owned `IOSurfaceRef` backing a zero-copy scanout surface, if active.
-    fn iosurface(&self, surface: ShownSurface) -> Option<own::IoSurface> {
-        let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let gate = open.as_ref()?;
-        let iosurf = gate.iosurface?;
-        // SAFETY: the host is live while the gate holds it, and the call returns a retained
-        // `IOSurfaceRef` (+1) or null.
-        unsafe {
-            own::IoSurface::from_retained(iosurf(
-                gate.host.0,
-                surface.mapping,
-                surface.width,
-                surface.height,
-                surface.pitch,
-            ))
-        }
+        });
+        let iosurface = if want_iosurface {
+            gate.iosurface.and_then(|f| unsafe {
+                own::IoSurface::from_retained(f(
+                    gate.host.0,
+                    surface.mapping,
+                    surface.width,
+                    surface.height,
+                    surface.pitch,
+                ))
+            })
+        } else {
+            None
+        };
+        (texture, iosurface)
     }
 }
 
@@ -211,9 +216,18 @@ struct Shared {
     /// The frame export's thread, which shows a surface, and the way back for its answer.
     export: Option<Mutex<Sender<Shown>>>,
     gate: Arc<Gate>,
+    /// Cached flip acknowledgement closure pointing at `gate`, avoiding a per-frame `Arc` alloc.
+    told: ShowTold,
+    /// Cached `GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT` flag so `show_inner` never probes the env.
+    zero_copy_enabled: bool,
     /// Whether the guest has made Kosmodrom all of its display (protocol 1.8).
     taken: Arc<Taken>,
     lens: LensHandle,
+}
+
+fn gate_told(gate: &Arc<Gate>) -> ShowTold {
+    let gate = Arc::clone(gate);
+    Arc::new(move |seq, shown| gate.tell(seq, shown))
 }
 
 /// The dylib running; dropping it stops the dylib's threads first.
@@ -276,12 +290,15 @@ impl Running {
     #[cfg(test)]
     pub(super) fn for_clock_test(memory: GuestMemory, stop: StopFn, set_clock: Option<SetClockFn>) -> Self {
         let gate = Arc::new(Gate::default());
+        let told = gate_told(&gate);
         let shared = Box::new(Shared {
             memory,
             hostmem: None,
             raise: Arc::new(|| {}),
             export: None,
             gate: Arc::clone(&gate),
+            told,
+            zero_copy_enabled: false,
             taken: Arc::new(Taken::new()),
             lens: LensHandle::disabled(),
         });
@@ -409,36 +426,26 @@ fn show_inner(
     seq: u64,
     wait: Option<(own::WaitEvent, u64)>,
 ) {
-    let gate = Arc::clone(&shared.gate);
     let Some(format) = show_format(format) else {
-        gate.tell(seq, false);
+        shared.gate.tell(seq, false);
         return;
     };
     let surface = ShownSurface { mapping, width, height, pitch };
     // One the dylib keeps itself comes with the dylib's texture over it; without that texture
     // there is nothing to show it from. When zero-copy scanout is active, it may also carry a
     // retained `IOSurfaceRef` for direct blit-free publish.
-    let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
-    let iosurface = (mapping & own::OWN != 0 && crate::export::zero_copy_scanout_enabled())
-        .then(|| gate.iosurface(surface).map(Arc::new))
-        .flatten();
-    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
-    let sent = !matches!(texture, Some(None))
+    let is_own = mapping & own::OWN != 0;
+    let (texture, iosurface) =
+        if is_own { shared.gate.own_handles(surface, shared.zero_copy_enabled) } else { (None, None) };
+    let sent = (!is_own || texture.is_some())
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show {
-                surface,
-                format,
-                seq,
-                told: Arc::clone(&told),
-                texture: texture.flatten(),
-                iosurface,
-                wait,
-            };
+            let show =
+                Show { surface, format, seq, told: Arc::clone(&shared.told), texture, iosurface, wait };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {
-        told(seq, false);
+        shared.gate.tell(seq, false);
     }
 }
 
@@ -755,7 +762,8 @@ struct Symbols {
 }
 
 /// Loads the dylib at `path` (once per path; cached so post-sandbox `start` never calls `dlopen`)
-/// and checks its interface.
+/// and checks its interface. Also preloads optional sibling `libvulkan_kosmickrisp.dylib` before
+/// Seatbelt entry so Split-ICD `dlopen` hits the already-mapped image cleanly.
 fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
     static LOADED: OnceLock<Mutex<HashMap<OsString, Symbols>>> = OnceLock::new();
     let cache = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
@@ -777,8 +785,10 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
     if found != ABI {
         return Err(format!("{} speaks interface {found}, this helper {ABI}", cpath.to_string_lossy()));
     }
+    let start: StartFn = symbol(handle, c"kosm_host_start")?;
+    preload_sibling_vk(start as *const c_void, Path::new(path));
     let syms = Symbols {
-        start: symbol(handle, c"kosm_host_start")?,
+        start,
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
         gpu_busy: symbol(handle, c"kosm_host_gpu_busy_percent").ok(),
@@ -840,6 +850,8 @@ pub fn start(
     let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture, own_iosurface, set_clock, .. } =
         load(path)?;
     let gate = Arc::new(Gate::default());
+    let told = gate_told(&gate);
+    let zero_copy_enabled = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
     let shows = export.is_some();
@@ -851,7 +863,17 @@ pub fn start(
         lens.attach_kosm_kernel_block(memory, setup.kernel_block, setup.kernel_block_bytes);
     }
     let memory = memory.clone();
-    let shared = Box::new(Shared { memory, hostmem, raise, export, gate: Arc::clone(&gate), taken, lens });
+    let shared = Box::new(Shared {
+        memory,
+        hostmem,
+        raise,
+        export,
+        gate: Arc::clone(&gate),
+        told,
+        zero_copy_enabled,
+        taken,
+        lens,
+    });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
@@ -880,10 +902,9 @@ pub fn start(
         // The exporter owns its slots.
         owned_scanout_flags: if shows && own_texture.is_some() {
             let hdr10 = hdr10_flags(hdr_enabled);
-            let zero_copy = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
             KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
                 | hdr10
-                | if zero_copy { KOSM_HOST_OWNED_SCANOUT_ZERO_COPY } else { 0 }
+                | if zero_copy_enabled { KOSM_HOST_OWNED_SCANOUT_ZERO_COPY } else { 0 }
         } else {
             0
         },
