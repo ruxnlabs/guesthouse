@@ -319,6 +319,7 @@ AIRCONV_FLAGS="$BASE_FLAGS -fno-exceptions -fno-rtti -funwind-tables
 # Build libairconv.a (airconv + DXBCParser) into $1 with compiler $2, ar $3
 # and the include/target flags $4.
 build_libairconv() { # out cxx ar "flags"
+  cp "$HERE/pvg_dxr_pipeline.h" "$TOOLS/airconv-gen/"
   # shellcheck disable=SC2046
   compile_all "$2" "$1/obj" "$AIRCONV_FLAGS $4" $(airconv_sources)
   # shellcheck disable=SC2046

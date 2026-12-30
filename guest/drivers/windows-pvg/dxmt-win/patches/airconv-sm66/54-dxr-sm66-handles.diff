@@ -1,0 +1,68 @@
+diff --git a/src/airconv/dxil_rt.cpp b/src/airconv/dxil_rt.cpp
+index 4219026..103457e 100644
+--- a/src/airconv/dxil_rt.cpp
++++ b/src/airconv/dxil_rt.cpp
+@@ -2,6 +2,7 @@
+ // Link DXIL library entry points into a compute kernel before normal airconv
+ // reflection. Keep handles in DXIL until resource binding and AIR translation.
+ #include "dxil_rt.hpp"
++#include "dxil_lower_sm66.hpp"
+ #include "dxil_converter.hpp"
+ #include "dxil_metadata_reader.hpp"
+ #include "dxbc_converter.hpp"
+@@ -87,6 +88,7 @@ static Error handles(Pipeline &P, Module &M) {
+   if (!Table)
+     return Table.takeError();
+   DenseMap<Value *, Resource> Ranges;
++  DenseMap<std::pair<unsigned, unsigned>, unsigned> IDs;
+   auto *Group = Resources->getOperand(0);
+   for (auto R : *Table) {
+     unsigned Class = unsigned(R.resource_class);
+@@ -101,16 +103,32 @@ static Error handles(Pipeline &P, Module &M) {
+     auto *Global = dyn_cast_or_null<ValueAsMetadata>(Range->getOperand(1));
+     if (!Global)
+       return unsupported("DXR: unbound resource symbol");
++    IDs[{Class, R.id}] = P.entry.resources.size();
+     R.id = P.entry.resources.size();
+     P.entry.resources.push_back(R);
+-    Ranges[Global->getValue()->stripPointerCasts()] = R;
++    if (!isa<UndefValue>(Global->getValue()))
++      Ranges[Global->getValue()->stripPointerCasts()] = R;
+   }
+   SmallVector<CallInst *, 32> Calls;
+   for (auto &F : M)
+     for (auto &I : instructions(F))
+-      if (auto *C = dyn_cast<CallInst>(&I); C && C->getCalledFunction() &&
+-          C->getCalledFunction()->getName().startswith("dx.op.createHandleForLib"))
+-        Calls.push_back(C);
++      if (auto *C = dyn_cast<CallInst>(&I); C && C->getCalledFunction()) {
++        auto Name = C->getCalledFunction()->getName();
++        if (Name.startswith("dx.op.createHandleForLib")) {
++          Calls.push_back(C);
++        } else if (Name == "dx.op.createHandle") {
++          // Heap and binding handles lowered from SM 6.6 use a separate
++          // range index per class and library. The kernel uses one table.
++          auto *Class = C->arg_size() == 5 ? dyn_cast<ConstantInt>(C->getArgOperand(1)) : nullptr;
++          auto *ID = C->arg_size() == 5 ? dyn_cast<ConstantInt>(C->getArgOperand(2)) : nullptr;
++          if (!Class || !ID)
++            return unsupported("DXR: invalid library range");
++          auto It = IDs.find({unsigned(Class->getZExtValue()), unsigned(ID->getZExtValue())});
++          if (It == IDs.end())
++            return unsupported("DXR: unknown library range");
++          C->setArgOperand(2, ConstantInt::get(ID->getType(), It->second));
++        }
++      }
+   for (auto *C : Calls) {
+     auto *L = C->arg_size() == 2 ? dyn_cast<LoadInst>(C->getArgOperand(1)) : nullptr;
+     if (!L)
+@@ -208,6 +226,10 @@ static Expected<ParsedModule> compile(StringRef Bytes) {
+     auto Lib = std::move(*Parsed);
+     if (auto Err = exports(P, *Lib, Exports, i))
+       return std::move(Err);
++    // The heap lowering adds synthetic ranges to dx.resources. Run it
++    // before collecting and renumbering each library's resource table.
++    if (auto Err = lower_sm66_handles(*Lib))
++      return std::move(Err);
+     if (auto Err = handles(P, *Lib))
+       return std::move(Err);
+     if (!Result.module)

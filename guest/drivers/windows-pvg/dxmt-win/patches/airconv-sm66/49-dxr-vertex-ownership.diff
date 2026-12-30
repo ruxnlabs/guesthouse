@@ -1,0 +1,108 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 8a46ac2..5bf4fda 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -66,6 +66,34 @@ struct Kernel {
+   Value *element(Frame &R, unsigned Id, unsigned Axis) {
+     return op(Id, F32, {R.query, B.getInt8(Axis)});
+   }
++  // Only visit the captured vertices on an apparent duplicate. Equal
++  // distances, even in one geometry, do not imply a shared edge.
++  Value *sharedEdge(Frame &R, Value *Instance, Value *Geometry, Value *First, Value *Second) {
++    auto offset = [&](Value *Base, Value *Index, unsigned Stride) {
++      return B.CreateAdd(Base, B.CreateMul(B.CreateZExt(Index, I64), B.getInt64(Stride)));
++    };
++    auto *Scene = state(R, kOpPvgSceneAddress, I64);
++    auto *Instances = B.CreateAdd(Scene, load(Scene, 32, I64));
++    auto *Blas = load(offset(Instances, Instance, 64), 56, I64);
++    auto *Desc = offset(Blas, Geometry, 56);
++    auto *Vertices = B.CreateAdd(Blas, load(Desc, 64 + 40, I64));
++    auto *Stride = load(Desc, 64 + 48, I64);
++    auto point = [&](Value *Index) {
++      return B.CreateAdd(Vertices, B.CreateMul(B.CreateZExt(Index, I64), Stride));
++    };
++    auto end = [&](Value *Begin) {
++      return B.CreateSelect(B.CreateICmpEQ(B.CreateURem(Begin, u(3)), u(2)),
++                            B.CreateSub(Begin, u(2)), B.CreateAdd(Begin, u(1)));
++    };
++    auto same = [&](Value *A, Value *D) {
++      auto *X = point(A), *Y = point(D);
++      Value *Equal = B.getTrue();
++      for (unsigned i = 0; i != 12; i += 4)
++        Equal = B.CreateAnd(Equal, B.CreateICmpEQ(load(X, i, I32), load(Y, i, I32)));
++      return Equal;
++    };
++    return B.CreateAnd(same(First, end(Second)), same(end(First), Second));
++  }
+   Value *current(Frame &R) {
+     if (R.proceduralT)
+       return R.proceduralT;
+@@ -309,7 +337,10 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   // after IgnoreHit. Keep this state per TraceRay. An instance and geometry
+   // identify a mesh within the TLAS, even if several share one hit record.
+   Value *EdgeInstance = nullptr, *EdgeGeometry = nullptr, *EdgeT = nullptr, *EdgeFront = nullptr;
++  Value *EdgeStart = nullptr;
+   if (has(AnyHit)) {
++    EdgeStart = slot(I32);
++    B.CreateStore(u(0), EdgeStart);
+     EdgeInstance = slot(I32);
+     EdgeGeometry = slot(I32);
+     EdgeT = slot(I32);
+@@ -356,8 +387,17 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+                                   B.CreateICmpEQ(Front, B.CreateLoad(B.getInt1Ty(), EdgeFront)));
+     Duplicate = B.CreateAnd(Duplicate, B.CreateICmpEQ(Geometry, B.CreateLoad(I32, EdgeGeometry)));
+     Duplicate = B.CreateAnd(Duplicate, B.CreateICmpEQ(Instance, B.CreateLoad(I32, EdgeInstance)));
+-    B.CreateCondBr(Duplicate, Next, Remember);
++    // Barycentrics (1-u-v,u,v) identify the opposite edge. Two
++    // adjacent faces with the same facing traverse it in reverse.
++    auto *Local = B.CreateSelect(B.CreateFCmpOLE(U, Epsilon), u(2),
++                                B.CreateSelect(B.CreateFCmpOLE(V, Epsilon), u(0), u(1)));
++    auto *Start = B.CreateAdd(B.CreateMul(state(R, kOpRayQuery_CandidatePrimitiveIndex, I32), u(3)), Local);
++    auto *Compare = block();
++    B.CreateCondBr(Duplicate, Compare, Remember);
++    B.SetInsertPoint(Compare);
++    B.CreateCondBr(sharedEdge(R, Instance, Geometry, Start, B.CreateLoad(I32, EdgeStart)), Next, Remember);
+     B.SetInsertPoint(Remember);
++    B.CreateStore(Start, EdgeStart);
+     B.CreateStore(Instance, EdgeInstance);
+     B.CreateStore(Geometry, EdgeGeometry);
+     B.CreateStore(T, EdgeT);
+diff --git a/src/airconv/nt/dxil_constants.hpp b/src/airconv/nt/dxil_constants.hpp
+index ec490b6..d874207 100644
+--- a/src/airconv/nt/dxil_constants.hpp
++++ b/src/airconv/nt/dxil_constants.hpp
+@@ -217,6 +217,8 @@ constexpr uint32_t kOpRayQuery_CommittedPrimitiveIndex = 210;
+ constexpr uint32_t kOpRayQuery_CommittedObjectRayOrigin = 211;
+ constexpr uint32_t kOpRayQuery_CommittedObjectRayDirection = 212;
+ constexpr uint32_t kOpGeometryIndex = 213;
++// Only emitted inside the DXR pipeline lowerer.
++constexpr uint32_t kOpPvgSceneAddress = 0x80000001u;
+ constexpr uint32_t kOpRayQuery_CandidateInstanceContributionToHitGroupIndex = 214;
+ constexpr uint32_t kOpRayQuery_CommittedInstanceContributionToHitGroupIndex = 215;
+ constexpr uint32_t kOpAnnotateHandle = 216;
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index e4bdc16..92caa65 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -998,7 +998,7 @@ Converter::EmitDxilOp(CallInst &Call) {
+     return ir.CreatePtrToInt(Buffer->Pointer, ir.getInt64Ty());
+   }
+ 
+-  if ((*Op >= kOpAllocateRayQuery && *Op <= kOpRayQuery_CommittedObjectRayDirection) ||
++  if (*Op == kOpPvgSceneAddress || (*Op >= kOpAllocateRayQuery && *Op <= kOpRayQuery_CommittedObjectRayDirection) ||
+       *Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex ||
+       *Op == kOpRayQuery_CommittedInstanceContributionToHitGroupIndex)
+     return EmitRayQuery(Call, *Op);
+diff --git a/src/airconv/nt/dxil_ray_query.cpp b/src/airconv/nt/dxil_ray_query.cpp
+index c6de177..af48a1a 100644
+--- a/src/airconv/nt/dxil_ray_query.cpp
++++ b/src/airconv/nt/dxil_ray_query.cpp
+@@ -235,6 +235,8 @@ Converter::EmitRayQuery(CallInst &Call, uint32_t Op) {
+     return component(get("get_candidate_triangle_barycentric_coord", FixedVectorType::get(F32, 2)));
+   case kOpRayQuery_CommittedTriangleBarycentrics:
+     return component(get("get_committed_triangle_barycentric_coord", FixedVectorType::get(F32, 2)));
++  case kOpPvgSceneAddress:
++    return ir.CreatePtrToInt(header(), ir.getInt64Ty());
+   case kOpRayQuery_RayFlags: return ir.CreateLoad(I32, R.flags);
+   case kOpRayQuery_WorldRayOrigin: return component(ir.CreateLoad(V3, field(1)));
+   case kOpRayQuery_WorldRayDirection: return component(ir.CreateLoad(V3, field(2)));

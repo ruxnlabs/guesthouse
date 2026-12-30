@@ -1,0 +1,888 @@
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index 35ff8d8..0fd2c9b 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "air_signature.hpp"
+ #include "dxbc_converter.hpp"
++#include "pvg_dxr_pipeline.h"
+ #include "dxbc_root_signature.hpp"
+ #include "shader_common.hpp"
+ #include "transforms/order_rov.hpp"
+@@ -647,6 +648,16 @@ setup_binding_rootsig(
+         builder.DefineBuffer("sampler_heap", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++)
+     );
+ 
++  // The dispatch description is an extra device pointer after the heap
++  // arguments and before the optional lock table. No public root slot is used.
++  if (auto It = shader_info->srvMap.find(PVG_DXR_DISPATCH_SRV); It != shader_info->srvMap.end()) {
++    auto &Entry = binding_map->SRVs[PVG_DXR_DISPATCH_SRV];
++    Entry = {It->second, ~0u};
++    Entry.first.arg_index = builder.DefineBuffer(
++        "dxr_dispatch", AddressSpace::device, MemoryAccess::read, msl_uint, inc_attribute_index++
++    );
++  }
++
+   // then the lock table of emulated 64-bit atomics: the GPU address of kAtomic64LockCount zeroed
+   // uints, one qword after the heap qwords; declared only by shaders that use it
+   // The same qword is the anchor of a pixel shader's rasterizer ordered views. Metal's raster order
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 9e84661..8a13737 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -21,6 +21,7 @@
+ #include <vector>
+ 
+ #include "dxil_converter.hpp"
++#include "pvg_dxr_pipeline.h"
+ #include "metallib_writer.hpp"
+ #include "nt/air_builder.hpp"
+ #include "shader_common.hpp"
+@@ -1125,6 +1126,12 @@ AIRCONV_API int SM50Initialize(
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+ 
++  if (pBytecode && BytecodeSize >= 4) {
++    uint32_t magic;
++    memcpy(&magic, pBytecode, sizeof(magic));
++    if (magic == PVG_DXR_LIBRARY)
++      return dxmt::dxil::initialize_rt(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
++  }
+   CDXBCParser DXBCParser;
+   if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK) {
+     errorOut << "Invalid DXBC bytecode\0";
+diff --git a/src/airconv/dxil_converter.hpp b/src/airconv/dxil_converter.hpp
+index 726e0e8..913f1be 100644
+--- a/src/airconv/dxil_converter.hpp
++++ b/src/airconv/dxil_converter.hpp
+@@ -20,6 +20,8 @@ namespace dxmt::dxil {
+ 
+ struct EntryPoint;
+ 
++int initialize_rt(const void *, size_t, sm50_shader_t *, MTL_SHADER_REFLECTION *, sm50_error_t *);
++
+ int initialize(
+     const void *pDxilBlob, size_t DxilBlobSize, sm50_shader_t *ppShader, MTL_SHADER_REFLECTION *pRefl,
+     sm50_error_t *ppError
+diff --git a/src/airconv/dxil_rt.cpp b/src/airconv/dxil_rt.cpp
+new file mode 100644
+index 0000000..bec146e
+--- /dev/null
++++ b/src/airconv/dxil_rt.cpp
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Link DXIL library entry points into a compute kernel before normal airconv
++// reflection. Keep handles in DXIL until resource binding and AIR translation.
++#include "dxil_rt.hpp"
++#include "dxil_converter.hpp"
++#include "dxil_metadata_reader.hpp"
++#include "dxbc_converter.hpp"
++#include "airconv_error.hpp"
++#include "DXBCParser/BlobContainer.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IRReader/IRReader.h"
++#include "llvm/Linker/Linker.h"
++#include "llvm/Support/SourceMgr.h"
++#include "llvm/Transforms/Utils/Local.h"
++
++namespace dxmt::dxil {
++using namespace llvm;
++Expected<StringRef> extract_dxil_bitcode(StringRef);
++Expected<std::vector<Resource>> parse_resource_group(MetadataReader);
++Error unsupported(StringRef);
++
++namespace rt {
++static uint32_t number(const MDOperand &V) {
++  if (auto *N = mdconst::dyn_extract_or_null<ConstantInt>(V))
++    return uint32_t(N->getLimitedValue(UINT32_MAX));
++  return ~0u;
++}
++
++static uint32_t selector(StringRef Name) {
++  if (Name.consume_front("\1?") || Name.consume_front("?"))
++    Name = Name.split('@').first;
++  return pvg_dxr_selector(Name.data(), Name.size());
++}
++
++static Error exports(Pipeline &P, Module &M, ArrayRef<pvg_dxr_export> Exports, unsigned Library) {
++  auto *EPs = M.getNamedMetadata("dx.entryPoints");
++  if (!EPs)
++    return unsupported("DXR: no library exports");
++  unsigned Matched = 0, Requested = 0;
++  for (auto E : Exports)
++    Requested += E.library == Library;
++  for (auto *EP : EPs->operands()) {
++    if (EP->getNumOperands() != 5)
++      return unsupported("DXR: malformed library entry");
++    auto *Value = dyn_cast_or_null<ValueAsMetadata>(EP->getOperand(0));
++    if (!Value)
++      continue;
++    auto *F = dyn_cast<Function>(Value->getValue());
++    auto *Props = dyn_cast_or_null<MDNode>(EP->getOperand(4));
++    auto *Name = dyn_cast_or_null<MDString>(EP->getOperand(1));
++    if (!F || !Props || !Name)
++      return unsupported("DXR: missing shader metadata");
++    unsigned Stage = 0;
++    for (unsigned i = 0; i + 1 < Props->getNumOperands(); i += 2)
++      if (number(Props->getOperand(i)) == 8)
++        Stage = number(Props->getOperand(i + 1));
++    if (Stage < RayGen || Stage > Callable)
++      continue;
++    auto Key = selector(Name->getString());
++    F->setName("pvg.rt." + std::to_string(Library) + "." + std::to_string(Key));
++    if (!Requested)
++      P.shaders.push_back({F->getName().str(), Key, Stage});
++    for (auto E : Exports)
++      if (E.library == Library && E.source == Key) {
++        ++Matched;
++        P.shaders.push_back({F->getName().str(), E.selector, Stage});
++      }
++    if (P.shaders.size() > PVG_DXR_MAX_EXPORTS)
++      return unsupported("DXR: too many shader exports");
++  }
++  if (Matched != Requested)
++    return unsupported("DXR: unrecognized or ambiguous library export");
++  return Error::success();
++}
++
++static Error handles(Pipeline &P, Module &M) {
++  auto *Resources = M.getNamedMetadata("dx.resources");
++  if (!Resources || !Resources->getNumOperands())
++    return Error::success();
++  auto Table = parse_resource_group(MetadataReader::fromNamed(M, "dx.resources"));
++  if (!Table)
++    return Table.takeError();
++  DenseMap<Value *, Resource> Ranges;
++  auto *Group = Resources->getOperand(0);
++  for (auto R : *Table) {
++    unsigned Class = unsigned(R.resource_class);
++    if (Class >= Group->getNumOperands())
++      return unsupported("DXR: bad resource class");
++    auto *List = dyn_cast_or_null<MDNode>(Group->getOperand(Class));
++    if (!List || R.id >= List->getNumOperands())
++      return unsupported("DXR: bad resource ID");
++    auto *Range = dyn_cast_or_null<MDNode>(List->getOperand(R.id));
++    if (!Range || Range->getNumOperands() < 2)
++      return unsupported("DXR: malformed resource record");
++    auto *Global = dyn_cast_or_null<ValueAsMetadata>(Range->getOperand(1));
++    if (!Global)
++      return unsupported("DXR: unbound resource symbol");
++    R.id = P.entry.resources.size();
++    P.entry.resources.push_back(R);
++    Ranges[Global->getValue()->stripPointerCasts()] = R;
++  }
++  SmallVector<CallInst *, 32> Calls;
++  for (auto &F : M)
++    for (auto &I : instructions(F))
++      if (auto *C = dyn_cast<CallInst>(&I); C && C->getCalledFunction() &&
++          C->getCalledFunction()->getName().startswith("dx.op.createHandleForLib"))
++        Calls.push_back(C);
++  for (auto *C : Calls) {
++    auto *L = C->arg_size() == 2 ? dyn_cast<LoadInst>(C->getArgOperand(1)) : nullptr;
++    if (!L)
++      return unsupported("DXR: dynamic library resource");
++    Value *Base = L->getPointerOperand()->stripPointerCasts();
++    Value *Index = nullptr;
++    if (auto *GEP = dyn_cast<GEPOperator>(Base)) {
++      Base = GEP->getPointerOperand()->stripPointerCasts();
++      Index = GEP->getOperand(GEP->getNumOperands() - 1);
++    }
++    auto It = Ranges.find(Base);
++    if (It == Ranges.end())
++      return unsupported("DXR: missing library resource");
++    auto &R = It->second;
++    IRBuilder<> B(C);
++    auto Fn = M.getOrInsertFunction("dx.op.createHandle", C->getType(), B.getInt32Ty(), B.getInt8Ty(),
++                                    B.getInt32Ty(), B.getInt32Ty(), B.getInt1Ty());
++    auto *Offset = B.getInt32(R.lower_bound);
++    Value *Slot = Index ? B.CreateAdd(Offset, B.CreateZExtOrTrunc(Index, B.getInt32Ty())) : Offset;
++    auto *Handle = B.CreateCall(Fn, {B.getInt32(kOpCreateHandle), B.getInt8(unsigned(R.resource_class)),
++                                     B.getInt32(R.id), Slot, B.getFalse()});
++    C->replaceAllUsesWith(Handle);
++    C->eraseFromParent();
++    RecursivelyDeleteTriviallyDeadInstructions(L);
++  }
++  return Error::success();
++}
++
++static Expected<ParsedModule> compile(StringRef Bytes) {
++  Pipeline P;
++  auto read = [&](void *Out, size_t Size) {
++    if (Bytes.size() < Size)
++      return false;
++    if (Size)
++      memcpy(Out, Bytes.data(), Size);
++    Bytes = Bytes.drop_front(Size);
++    return true;
++  };
++  auto &H = P.header;
++  if (!read(&H, sizeof(H)) || H.magic != PVG_DXR_LIBRARY || H.version != PVG_DXR_VERSION ||
++      !H.libraries || H.libraries > 256 || H.depth > PVG_DXR_MAX_DEPTH ||
++      H.exports > PVG_DXR_MAX_EXPORTS || H.bindings > 65536)
++    return unsupported("DXR: invalid pipeline header");
++  std::vector<pvg_dxr_export> Exports(H.exports);
++  P.bindings.resize(H.bindings);
++  if (!read(Exports.data(), H.exports * sizeof(pvg_dxr_export)) ||
++      !read(P.bindings.data(), H.bindings * sizeof(pvg_dxr_binding)))
++    return unsupported("DXR: truncated pipeline input");
++  ParsedModule Result;
++  Result.context = std::make_unique<LLVMContext>();
++  for (uint32_t i = 0; i != H.libraries; ++i) {
++    uint32_t Size;
++    if (!read(&Size, 4) || (Size & 3) || Size > Bytes.size())
++      return unsupported("DXR: truncated library");
++    microsoft::CDXBCParser Parser;
++    if (Parser.ReadDXBC(Bytes.data(), Size) != S_OK)
++      return unsupported("DXR: invalid library container");
++    auto Index = Parser.FindNextMatchingBlob(microsoft::DXBC_DXIL, 0);
++    if (Index == DXBC_BLOB_NOT_FOUND)
++      return unsupported("DXR: missing DXIL library");
++    auto Code = extract_dxil_bitcode(StringRef((const char *)Parser.GetBlob(Index), Parser.GetBlobSize(Index)));
++    if (!Code)
++      return Code.takeError();
++    SMDiagnostic Diag;
++    auto Lib = parseIR(MemoryBufferRef(*Code, "DXR"), Diag, *Result.context);
++    if (!Lib)
++      return unsupported("DXR: invalid library bitcode");
++    if (auto Err = exports(P, *Lib, Exports, i))
++      return std::move(Err);
++    if (auto Err = handles(P, *Lib))
++      return std::move(Err);
++    if (!Result.module)
++      Result.module = std::move(Lib);
++    else if (Linker::linkModules(*Result.module, std::move(Lib)))
++      return unsupported("DXR: failed to link libraries");
++    Bytes = Bytes.drop_front(Size);
++  }
++  if (!Bytes.empty())
++    return unsupported("DXR: trailing pipeline data");
++  if (auto Err = lower(P, *Result.module))
++    return std::move(Err);
++  Result.info.shader_model = {"cs", 6, 5};
++  Result.info.entry_points.push_back(std::move(P.entry));
++  return Result;
++}
++} // namespace rt
++
++int initialize_rt(const void *Data, size_t Size, sm50_shader_t *Out, MTL_SHADER_REFLECTION *Refl, sm50_error_t *Error) {
++  auto Parsed = rt::compile(StringRef((const char *)Data, Size));
++  if (!Parsed) {
++    auto E = std::make_unique<dxmt::dxbc::SM50ErrorInternal>();
++    raw_svector_ostream Text(E->buf);
++    Text << toString(Parsed.takeError());
++    SM50_RETURN_ERROR(E, Error, 1);
++  }
++  return initialize_parsed(std::move(*Parsed), Out, Refl, Error);
++}
++} // namespace dxmt::dxil
+diff --git a/src/airconv/dxil_rt.hpp b/src/airconv/dxil_rt.hpp
+new file mode 100644
+index 0000000..fbb6583
+--- /dev/null
++++ b/src/airconv/dxil_rt.hpp
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++#include "dxil_metadata.hpp"
++#include "nt/dxil_constants.hpp"
++#include "pvg_dxr_pipeline.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Module.h"
++
++namespace dxmt::dxil::rt {
++
++using namespace llvm;
++enum Stage : uint32_t { RayGen = 7, Intersection, AnyHit, ClosestHit, Miss, Callable };
++struct Export {
++  std::string function;
++  uint32_t key, stage;
++};
++struct Pipeline {
++  pvg_dxr_pipeline header{};
++  SmallVector<Export, 16> shaders;
++  std::vector<pvg_dxr_binding> bindings;
++  EntryPoint entry;
++};
++
++Error lower(Pipeline &P, Module &M);
++} // namespace dxmt::dxil::rt
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+new file mode 100644
+index 0000000..12e6353
+--- /dev/null
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -0,0 +1,534 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Generate ordinary DXIL control flow for a state object's entry points. A
++// continuation is the split block after TraceRay or CallShader. Every call
++// site has a statically bounded set of callees and private payload storage.
++#include "dxil_rt.hpp"
++#include "nt/dxil_converter_base.hpp"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/Verifier.h"
++#include "llvm/Passes/PassBuilder.h"
++#include "llvm/Transforms/Scalar/SROA.h"
++#include "llvm/Transforms/Scalar/SimplifyCFG.h"
++#include "llvm/Transforms/Scalar/DCE.h"
++#include "llvm/Transforms/Utils/Cloning.h"
++#include "llvm/Transforms/Utils/Local.h"
++
++namespace dxmt::dxil::rt {
++namespace {
++struct Frame {
++  unsigned depth = 0, calls = 0;
++  bool candidate = false;
++  Value *query = nullptr, *record = nullptr, *payload = nullptr, *attributes = nullptr;
++  Value *contribution = nullptr, *multiplier = nullptr, *kind = nullptr, *tmax = nullptr;
++  Value *decision = nullptr, *reported = nullptr, *reportedKind = nullptr;
++  Value *proceduralT = nullptr;
++};
++
++struct Kernel {
++  Pipeline &P;
++  Module &M;
++  LLVMContext &C;
++  IRBuilder<> B;
++  Type *I32, *F32, *I64, *Void;
++  Function *Main;
++  Value *Dispatch;
++  Value *Thread[3], *Extent[3];
++  unsigned copies = 0;
++  std::string failure;
++
++  Kernel(Pipeline &Pipe, Module &Mod)
++      : P(Pipe), M(Mod), C(M.getContext()), B(C), I32(B.getInt32Ty()), F32(B.getFloatTy()),
++        I64(B.getInt64Ty()), Void(B.getVoidTy()),
++        Main(Function::Create(FunctionType::get(Void, false), Function::ExternalLinkage, "pvg.rt.main", M)) {}
++
++  BasicBlock *block() { return BasicBlock::Create(C, "", Main); }
++  ConstantInt *u(unsigned V) { return B.getInt32(V); }
++  Value *slot(Type *T) {
++    IRBuilder<> Entry(&Main->getEntryBlock(), Main->getEntryBlock().getFirstInsertionPt());
++    return Entry.CreateAlloca(T);
++  }
++  Value *load(Value *Address, unsigned Offset, Type *T) {
++    auto *A = B.CreateAdd(Address, B.getInt64(Offset));
++    return B.CreateAlignedLoad(T, B.CreateIntToPtr(A, T->getPointerTo(1)), Align(4));
++  }
++  Value *op(unsigned Id, Type *T, ArrayRef<Value *> Args) {
++    SmallVector<Value *, 16> A{u(Id)};
++    A.append(Args.begin(), Args.end());
++    SmallVector<Type *, 16> Types;
++    for (auto *V : A)
++      Types.push_back(V->getType());
++    auto Name = "dx.op.pvg." + std::to_string(Id) + "." + std::to_string(Args.size());
++    auto Fn = M.getOrInsertFunction(Name, FunctionType::get(T, Types, false));
++    return B.CreateCall(Fn, A);
++  }
++  Value *state(Frame &R, unsigned Id, Type *T) { return op(Id, T, {R.query}); }
++  Value *element(Frame &R, unsigned Id, unsigned Axis) {
++    return op(Id, F32, {R.query, B.getInt8(Axis)});
++  }
++  Value *current(Frame &R) {
++    if (R.proceduralT)
++      return R.proceduralT;
++    auto *T = state(R, kOpRayQuery_CommittedRayT, F32);
++    return B.CreateSelect(B.CreateICmpEQ(state(R, kOpRayQuery_CommittedStatus, I32), u(0)), R.tmax, T);
++  }
++  Value *record(unsigned Offset, Value *Index) {
++    auto *Base = load(Dispatch, Offset, I64);
++    auto *Size = load(Dispatch, Offset + 8, I64);
++    Value *Delta = B.getInt64(0);
++    if (Index)
++      Delta = B.CreateMul(B.CreateZExt(Index, I64), load(Dispatch, Offset + 16, I64));
++    auto *Valid = B.CreateAnd(B.CreateICmpUGE(Size, B.getInt64(32)),
++                              B.CreateICmpULE(Delta, B.CreateSub(Size, B.getInt64(32))));
++    return B.CreateSelect(Valid, B.CreateAdd(Base, Delta), B.getInt64(0));
++  }
++  Value *hitRecord(Frame &R) {
++    Value *Geometry = state(R, R.candidate ? kOpRayQuery_CandidateGeometryIndex : kOpRayQuery_CommittedGeometryIndex, I32);
++    auto *Base = state(R, R.candidate ? kOpRayQuery_CandidateInstanceContributionToHitGroupIndex :
++                                        kOpRayQuery_CommittedInstanceContributionToHitGroupIndex, I32);
++    auto *Index = B.CreateAdd(Base, B.CreateAdd(R.contribution, B.CreateMul(R.multiplier, Geometry)));
++    return record(40, Index);
++  }
++  Value *triangle(Frame &R) {
++    auto *V2 = FixedVectorType::get(F32, 2);
++    auto *Attr = slot(V2);
++    unsigned Id = R.candidate ? kOpRayQuery_CandidateTriangleBarycentrics : kOpRayQuery_CommittedTriangleBarycentrics;
++    Value *V = B.CreateInsertElement(PoisonValue::get(V2), element(R, Id, 0), uint64_t(0));
++    B.CreateStore(B.CreateInsertElement(V, element(R, Id, 1), 1), Attr);
++    return Attr;
++  }
++  bool has(unsigned Stage) {
++    for (auto &E : P.shaders)
++      if (E.stage == Stage)
++        return true;
++    return false;
++  }
++  void choose(unsigned Stage, Frame R) {
++    if (!has(Stage))
++      return;
++    auto *End = block();
++    auto *Start = block();
++    B.CreateCondBr(B.CreateICmpNE(R.record, B.getInt64(0)), Start, End);
++    B.SetInsertPoint(Start);
++    auto *Key = load(R.record, Stage == AnyHit ? 4 : Stage == Intersection ? 8 : 0, I32);
++    auto *Switch = B.CreateSwitch(Key, End);
++    for (auto &E : P.shaders) {
++      if (E.stage != Stage || !failure.empty())
++        continue;
++      auto *Next = block();
++      Switch->addCase(u(E.key), Next);
++      B.SetInsertPoint(Next);
++      invoke(E, R, End);
++    }
++    B.SetInsertPoint(End);
++  }
++  void invoke(const Export &E, Frame R, BasicBlock *End);
++  void trace(CallInst *Call, Frame Parent);
++  void report(CallInst *Call, Frame R);
++  Value *builtin(CallInst *Call, unsigned Id, Frame &R);
++  bool local(CallInst *Call, const Export &E, Frame R);
++  Error build();
++};
++
++static unsigned opcode(CallInst *Call) {
++  if (!Call || !Call->getCalledFunction() || Call->arg_empty() ||
++      !Call->getCalledFunction()->getName().startswith("dx.op."))
++    return ~0u;
++  auto *N = dyn_cast<ConstantInt>(Call->getArgOperand(0));
++  return N ? unsigned(N->getLimitedValue(UINT32_MAX)) : ~0u;
++}
++
++void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
++  auto *F = M.getFunction(E.function);
++  if (!F || F->isDeclaration() || F->arg_size() > 2 || ++copies > 4096 || R.calls > 31) {
++    failure = "DXR: invalid or excessively nested shader call";
++    return;
++  }
++  ++R.calls;
++  ValueToValueMapTy Map;
++  unsigned N = 0;
++  for (auto &Arg : F->args()) {
++    Value *V = N++ ? R.attributes : R.payload;
++    if (!Arg.getType()->isPointerTy() || !V) {
++      failure = "DXR: invalid payload or attribute type";
++      return;
++    }
++    Map[&Arg] = B.CreatePointerCast(V, Arg.getType());
++  }
++  SmallVector<BasicBlock *, 8> Blocks;
++  for (auto &BB : *F) {
++    auto *New = CloneBasicBlock(&BB, Map, "", Main);
++    Map[&BB] = New;
++    Blocks.push_back(New);
++  }
++  B.CreateBr(Blocks.front());
++  SmallVector<CallInst *, 32> Calls;
++  for (auto *BB : Blocks) {
++    for (auto &I : *BB) {
++      RemapInstruction(&I, Map, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
++      if (auto *Call = dyn_cast<CallInst>(&I))
++        Calls.push_back(Call);
++    }
++    if (auto *Ret = dyn_cast<ReturnInst>(BB->getTerminator())) {
++      BranchInst::Create(End, Ret);
++      Ret->eraseFromParent();
++    }
++  }
++  // Only source loops need an additional bound. Traversal loops are
++  // synthesized later and limited by RayQuery::Proceed in the converter.
++  DominatorTree DT(*F);
++  LoopInfo Loops(DT);
++  for (auto *L : Loops.getLoopsInPreorder()) {
++    auto *Header = cast<BasicBlock>(Map[L->getHeader()]);
++    auto *Tail = Header->splitBasicBlock(Header->getFirstNonPHI());
++    Header->getTerminator()->eraseFromParent();
++    auto *Counter = slot(I32);
++    IRBuilder<> Init(&*Main->getEntryBlock().getFirstInsertionPt());
++    Init.SetInsertPoint(cast<Instruction>(Counter)->getNextNode());
++    Init.CreateStore(u(0), Counter);
++    B.SetInsertPoint(Header);
++    auto *N = B.CreateLoad(I32, Counter);
++    B.CreateStore(B.CreateAdd(N, u(1)), Counter);
++    B.CreateCondBr(B.CreateICmpULT(N, u(4096)), Tail, End);
++  }
++  for (auto *Call : Calls) {
++    if (!failure.empty())
++      return;
++    unsigned Id = opcode(Call);
++    if (Id == kOpCBufferLoadLegacy && local(Call, E, R))
++      continue;
++    if ((Id < kOpInstanceID || Id > kOpPrimitiveIndex || Id == kOpCreateHandleForLib) && Id != kOpGeometryIndex)
++      continue;
++    B.SetInsertPoint(Call);
++    auto arg = [&](unsigned i) { return Call->getArgOperand(i); };
++    if (Id == kOpTraceRay || Id == kOpCallShader || Id == kOpReportHit) {
++      auto *Here = Call->getParent();
++      auto *Continue = Here->splitBasicBlock(Call);
++      Here->getTerminator()->eraseFromParent();
++      B.SetInsertPoint(Here);
++      if (Id == kOpTraceRay && Call->arg_size() == 16)
++        trace(Call, R);
++      else if (Id == kOpCallShader && Call->arg_size() == 3) {
++        Frame Child = R;
++        Child.record = record(64, arg(1));
++        Child.payload = arg(2);
++        choose(Callable, Child);
++      } else if (Id == kOpReportHit && Call->arg_size() == 4 && E.stage == Intersection)
++        report(Call, R);
++      else {
++        failure = "DXR: invalid ray instruction";
++        return;
++      }
++      B.CreateBr(Continue);
++    } else if (Id == kOpIgnoreHit || Id == kOpAcceptHitAndEndSearch) {
++      if (!R.decision || E.stage != AnyHit) {
++        failure = "DXR: hit decision outside any-hit";
++        return;
++      }
++      B.CreateStore(u(Id == kOpIgnoreHit ? 0 : 2), R.decision);
++      auto *Here = Call->getParent();
++      Here->splitBasicBlock(Call);
++      Here->getTerminator()->eraseFromParent();
++      BranchInst::Create(End, Here);
++    } else {
++      auto *V = builtin(Call, Id, R);
++      if (!V || V->getType() != Call->getType()) {
++        failure = "DXR: unsupported ray system value " + std::to_string(Id);
++        return;
++      }
++      Call->replaceAllUsesWith(V);
++    }
++    Call->eraseFromParent();
++  }
++}
++
++Value *Kernel::builtin(CallInst *Call, unsigned Id, Frame &R) {
++  if (Id == kOpDispatchRaysIndex || Id == kOpDispatchRaysDimensions) {
++    auto *Axis = Call->arg_size() == 2 ? dyn_cast<ConstantInt>(Call->getArgOperand(1)) : nullptr;
++    if (!Axis || Axis->getLimitedValue() >= 3)
++      return nullptr;
++    return (Id == kOpDispatchRaysIndex ? Thread : Extent)[Axis->getZExtValue()];
++  }
++  if (!R.query)
++    return nullptr;
++  auto pick = [&](unsigned Candidate, unsigned Committed) { return R.candidate ? Candidate : Committed; };
++  unsigned Query = 0;
++  switch (Id) {
++  case kOpRayTCurrent:
++    if (R.proceduralT)
++      return R.proceduralT;
++    return R.candidate && R.decision ? state(R, kOpRayQuery_CandidateTriangleRayT, F32) : current(R);
++  case kOpHitKind: {
++    if (R.kind)
++      return R.kind;
++    auto *Front = state(R, pick(kOpRayQuery_CandidateTriangleFrontFace, kOpRayQuery_CommittedTriangleFrontFace),
++                        B.getInt1Ty());
++    return B.CreateSelect(Front, u(0xfe), u(0xff));
++  }
++  case kOpRayFlags: Query = kOpRayQuery_RayFlags; break;
++  case kOpRayTMin: Query = kOpRayQuery_RayTMin; break;
++  case kOpInstanceID: Query = pick(kOpRayQuery_CandidateInstanceID, kOpRayQuery_CommittedInstanceID); break;
++  case kOpInstanceIndex: Query = pick(kOpRayQuery_CandidateInstanceIndex, kOpRayQuery_CommittedInstanceIndex); break;
++  case kOpGeometryIndex: Query = pick(kOpRayQuery_CandidateGeometryIndex, kOpRayQuery_CommittedGeometryIndex); break;
++  case kOpPrimitiveIndex: Query = pick(kOpRayQuery_CandidatePrimitiveIndex, kOpRayQuery_CommittedPrimitiveIndex); break;
++  case kOpWorldRayOrigin: Query = kOpRayQuery_WorldRayOrigin; break;
++  case kOpWorldRayDirection: Query = kOpRayQuery_WorldRayDirection; break;
++  case kOpObjectRayOrigin: Query = pick(kOpRayQuery_CandidateObjectRayOrigin, kOpRayQuery_CommittedObjectRayOrigin); break;
++  case kOpObjectRayDirection: Query = pick(kOpRayQuery_CandidateObjectRayDirection, kOpRayQuery_CommittedObjectRayDirection); break;
++  case kOpObjectToWorld: Query = pick(kOpRayQuery_CandidateObjectToWorld3x4, kOpRayQuery_CommittedObjectToWorld3x4); break;
++  case kOpWorldToObject: Query = pick(kOpRayQuery_CandidateWorldToObject3x4, kOpRayQuery_CommittedWorldToObject3x4); break;
++  default: return nullptr;
++  }
++  SmallVector<Value *, 3> Args{R.query};
++  for (unsigned i = 1; i < Call->arg_size(); ++i)
++    Args.push_back(Call->getArgOperand(i));
++  return op(Query, Call->getType(), Args);
++}
++
++void Kernel::trace(CallInst *Call, Frame Parent) {
++  // At the declared depth a further TraceRay would be undefined. Never let
++  // an invalid program turn into unbounded host or shader recursion.
++  if (Parent.depth >= P.header.depth)
++    return;
++  auto arg = [&](unsigned i) { return Call->getArgOperand(i); };
++  Frame R;
++  R.depth = Parent.depth + 1;
++  R.calls = Parent.calls;
++  R.payload = arg(15);
++  R.contribution = B.CreateAnd(arg(4), u(15));
++  R.multiplier = B.CreateAnd(arg(5), u(15));
++  R.tmax = arg(14);
++  R.query = op(kOpAllocateRayQuery, I32, {u(P.header.flags & 0x300)});
++  op(kOpRayQuery_TraceRayInline, Void, {R.query, arg(1), arg(2), arg(3), arg(7), arg(8), arg(9), arg(10),
++                                         arg(11), arg(12), arg(13), arg(14)});
++  bool Procedural = has(Intersection);
++  R.reported = slot(ArrayType::get(I32, 8));
++  R.reportedKind = slot(I32);
++  B.CreateStore(u(0), R.reportedKind);
++  auto *Next = block(), *Candidate = block(), *Done = block();
++  B.CreateBr(Next);
++  B.SetInsertPoint(Next);
++  B.CreateCondBr(state(R, kOpRayQuery_Proceed, B.getInt1Ty()), Candidate, Done);
++  B.SetInsertPoint(Candidate);
++  R.candidate = true;
++  auto *Tri = block(), *Box = block();
++  B.CreateCondBr(B.CreateICmpEQ(state(R, kOpRayQuery_CandidateType, I32), u(0)), Tri, Box);
++  B.SetInsertPoint(Box);
++  if (Procedural) {
++    auto I = R;
++    I.record = hitRecord(R);
++    choose(Intersection, I);
++  }
++  B.CreateBr(Next);
++  B.SetInsertPoint(Tri);
++  Value *Decision = u(1);
++  if (has(AnyHit)) {
++    auto A = R;
++    A.record = hitRecord(R);
++    A.attributes = triangle(R);
++    A.decision = slot(I32);
++    B.CreateStore(u(1), A.decision);
++    choose(AnyHit, A);
++    Decision = B.CreateLoad(I32, A.decision);
++  }
++  auto *Accept = block(), *Stop = block();
++  B.CreateCondBr(B.CreateICmpNE(Decision, u(0)), Accept, Next);
++  B.SetInsertPoint(Accept);
++  state(R, kOpRayQuery_CommitNonOpaqueTriangleHit, Void);
++  B.CreateCondBr(B.CreateICmpEQ(Decision, u(2)), Stop, Next);
++  B.SetInsertPoint(Stop);
++  state(R, kOpRayQuery_Abort, Void);
++  B.CreateBr(Done);
++  B.SetInsertPoint(Done);
++  R.candidate = false;
++  auto *Status = state(R, kOpRayQuery_CommittedStatus, I32);
++  auto *MissPath = block(), *HitPath = block(), *End = block();
++  B.CreateCondBr(B.CreateICmpEQ(Status, u(0)), MissPath, HitPath);
++  B.SetInsertPoint(MissPath);
++  R.record = record(16, B.CreateAnd(arg(6), u(0xffff)));
++  choose(Miss, R);
++  B.CreateBr(End);
++  B.SetInsertPoint(HitPath);
++  if (has(ClosestHit)) {
++    auto *Run = block();
++    B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(arg(2), u(8)), u(0)), Run, End);
++    B.SetInsertPoint(Run);
++    R.record = hitRecord(R);
++    if (Procedural) {
++      auto *Triangle = block(), *Shade = block();
++      B.CreateCondBr(B.CreateICmpEQ(Status, u(1)), Triangle, Shade);
++      B.SetInsertPoint(Triangle);
++      auto *V2 = FixedVectorType::get(F32, 2);
++      B.CreateStore(B.CreateLoad(V2, triangle(R)), B.CreatePointerCast(R.reported, V2->getPointerTo()));
++      auto *Front = state(R, kOpRayQuery_CommittedTriangleFrontFace, B.getInt1Ty());
++      B.CreateStore(B.CreateSelect(Front, u(0xfe), u(0xff)), R.reportedKind);
++      B.CreateBr(Shade);
++      B.SetInsertPoint(Shade);
++      R.attributes = R.reported;
++      R.kind = B.CreateLoad(I32, R.reportedKind);
++    } else {
++      R.attributes = triangle(R);
++    }
++    choose(ClosestHit, R);
++  }
++  B.CreateBr(End);
++  B.SetInsertPoint(End);
++}
++
++void Kernel::report(CallInst *Call, Frame R) {
++  auto *T = Call->getArgOperand(1);
++  auto *Kind = Call->getArgOperand(2);
++  auto *Attributes = Call->getArgOperand(3);
++  auto *Ty = Attributes->getType()->getNonOpaquePointerElementType();
++  if (M.getDataLayout().getTypeAllocSize(Ty) > 32) {
++    failure = "DXR: oversized intersection attributes";
++    return;
++  }
++  Value *Result = slot(B.getInt1Ty());
++  B.CreateStore(B.getFalse(), Result);
++  auto *Valid = B.CreateAnd(B.CreateFCmpOGE(T, state(R, kOpRayQuery_RayTMin, F32)), B.CreateFCmpOLE(T, current(R)));
++  auto *Test = block(), *Accept = block(), *End = block();
++  B.CreateCondBr(Valid, Test, End);
++  B.SetInsertPoint(Test);
++  auto *Decision = slot(I32);
++  B.CreateStore(u(1), Decision);
++  if (has(AnyHit)) {
++    auto *Any = block(), *After = block();
++    B.CreateCondBr(state(R, kOpRayQuery_CandidateProceduralPrimitiveNonOpaque, B.getInt1Ty()), Any, After);
++    B.SetInsertPoint(Any);
++    R.attributes = Attributes;
++    R.kind = Kind;
++    R.proceduralT = T;
++    R.decision = Decision;
++    choose(AnyHit, R);
++    B.CreateBr(After);
++    B.SetInsertPoint(After);
++  }
++  auto *D = B.CreateLoad(I32, Decision);
++  B.CreateCondBr(B.CreateICmpNE(D, u(0)), Accept, End);
++  B.SetInsertPoint(Accept);
++  op(kOpRayQuery_CommitProceduralPrimitiveHit, Void, {R.query, T});
++  B.CreateStore(B.CreateLoad(Ty, Attributes), B.CreatePointerCast(R.reported, Ty->getPointerTo()));
++  B.CreateStore(Kind, R.reportedKind);
++  B.CreateStore(B.getTrue(), Result);
++  auto *Stop = block();
++  B.CreateCondBr(B.CreateICmpEQ(D, u(2)), Stop, End);
++  B.SetInsertPoint(Stop);
++  state(R, kOpRayQuery_Abort, Void);
++  B.CreateBr(End);
++  B.SetInsertPoint(End);
++  Call->replaceAllUsesWith(B.CreateLoad(B.getInt1Ty(), Result));
++}
++
++// The first 32 bytes are the identifier. Constants are tightly packed at
++// their associated local-root offset. A root CBV is a GPU virtual address.
++bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
++  auto *Handle = dyn_cast<CallInst>(Call->getArgOperand(1));
++  if (opcode(Handle) != kOpCreateHandle)
++    return false;
++  auto *ID = dyn_cast<ConstantInt>(Handle->getArgOperand(2));
++  if (!ID || ID->getLimitedValue() >= P.entry.resources.size())
++    return false;
++  auto &Resource = P.entry.resources[ID->getZExtValue()];
++  for (auto &L : P.bindings) {
++    if ((L.selector && L.selector != E.key) || L.space != Resource.space || L.reg != Resource.lower_bound ||
++        (L.kind != 1 && L.kind != 2))
++      continue;
++    B.SetInsertPoint(Call);
++    auto *Base = B.CreateAdd(R.record, B.getInt64(32 + L.offset));
++    if (L.kind == 2)
++      Base = load(Base, 0, I64);
++    auto *Offset = B.CreateMul(Call->getArgOperand(2), u(16));
++    auto *Addr = B.CreateAdd(Base, B.CreateZExt(Offset, I64));
++    auto *T = cast<StructType>(Call->getType());
++    Value *V = PoisonValue::get(T);
++    for (unsigned i = 0; i < T->getNumElements(); ++i) {
++      Type *Element = T->getElementType(i);
++      if (Element->getPrimitiveSizeInBits() != 32) {
++        failure = "DXR: unsupported local constant width";
++        return false;
++      }
++      V = B.CreateInsertValue(V, load(Addr, 4*i, Element), i);
++    }
++    Call->replaceAllUsesWith(V);
++    Call->eraseFromParent();
++    return true;
++  }
++  return false;
++}
++
++Error Kernel::build() {
++  if (!has(RayGen))
++    return unsupported("DXR: no ray generation shader");
++  DenseSet<unsigned> IDs;
++  for (auto &E : P.shaders)
++    if (!E.key || !IDs.insert(E.key).second)
++      return unsupported("DXR: duplicate shader identifier");
++  B.SetInsertPoint(block());
++  auto Fn = M.getOrInsertFunction("dx.op.pvg.dispatch", I64, I32);
++  Dispatch = B.CreateCall(Fn, {u(PVG_DXR_DISPATCH_SRV)});
++  Value *Active = B.getTrue();
++  for (unsigned i = 0; i < 3; ++i) {
++    Thread[i] = op(kOpThreadId, I32, {u(i)});
++    Extent[i] = load(Dispatch, 88 + 4*i, I32);
++    Active = B.CreateAnd(Active, B.CreateICmpULT(Thread[i], Extent[i]));
++  }
++  auto *Start = block(), *End = block();
++  B.CreateCondBr(Active, Start, End);
++  B.SetInsertPoint(Start);
++  Frame R;
++  R.record = record(0, nullptr);
++  choose(RayGen, R);
++  if (!failure.empty())
++    return unsupported(failure);
++  B.CreateBr(End);
++  B.SetInsertPoint(End);
++  B.CreateRetVoid();
++  if (verifyFunction(*Main, &errs()))
++    return unsupported("DXR: invalid generated ray dispatch");
++  // Move fixed-size HLSL temporaries out of candidate loops.
++  for (auto &BB : *Main)
++    if (&BB != &Main->getEntryBlock())
++      for (auto &I : make_early_inc_range(BB))
++        if (auto *A = dyn_cast<AllocaInst>(&I)) {
++          if (!isa<ConstantInt>(A->getArraySize()))
++            return unsupported("DXR: dynamic allocation");
++          A->moveBefore(&*Main->getEntryBlock().getFirstInsertionPt());
++        }
++  LoopAnalysisManager LAM;
++  FunctionAnalysisManager FAM;
++  CGSCCAnalysisManager CGAM;
++  ModuleAnalysisManager MAM;
++  PassBuilder PB;
++  PB.registerModuleAnalyses(MAM);
++  PB.registerCGSCCAnalyses(CGAM);
++  PB.registerFunctionAnalyses(FAM);
++  PB.registerLoopAnalyses(LAM);
++  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
++  FunctionPassManager Passes;
++  Passes.addPass(SROAPass());
++  Passes.addPass(SimplifyCFGPass());
++  Passes.addPass(DCEPass());
++  Passes.run(*Main, FAM);
++  if (verifyFunction(*Main, &errs()))
++    return unsupported("DXR: invalid optimized dispatch");
++  P.entry.function = Main;
++  Property Threads{};
++  Threads.tag = EntryPropertyTag::NumThreads;
++  Threads.num_threads = {8, 8, 1};
++  P.entry.properties.push_back(Threads);
++  Resource Data{};
++  Data.id = PVG_DXR_DISPATCH_SRV;
++  Data.space = PVG_DXR_DISPATCH_SRV;
++  Data.range_size = 1;
++  Data.kind = ResourceKind::RawBuffer;
++  P.entry.resources.push_back(Data);
++  return Error::success();
++}
++} // namespace
++
++Error lower(Pipeline &P, Module &M) {
++  M.setDataLayout("e-p:64:64-p1:64:64-i64:64-n8:16:32:64");
++  return Kernel(P, M).build();
++}
++} // namespace dxmt::dxil::rt
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 3e58071..ad5dea4 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -19,6 +19,8 @@ airconv_src = files([
+  'dxbc_instructions.cpp',
+  'dxbc_signature.cpp',
+  'dxil_converter.cpp',
++ 'dxil_rt.cpp',
++ 'dxil_rt_dispatch.cpp',
+  'dxil_metadata.cpp',
+  'dxil_lower_sm66.cpp',
+  'dxil_lower_globals.cpp',
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index a2fcf1d..96d21c1 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -3,6 +3,7 @@
+ #include "../airconv_error.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "dxil_constants.hpp"
++#include "pvg_dxr_pipeline.h"
+ #include "typed_buffer.hpp"
+ 
+ #include "llvm/ADT/DenseMap.h"
+@@ -949,6 +950,13 @@ Converter::EmitDxilOp(CallInst &Call) {
+   if (!Op)
+     return unsupported("dxil: non-constant dxil op");
+ 
++  if (*Op == PVG_DXR_DISPATCH_SRV && Call.getCalledFunction()->getName() == "dx.op.pvg.dispatch") {
++    auto Buffer = GetBufferDescriptor({ResourceClass::SRV, PVG_DXR_DISPATCH_SRV, ir.getInt32(0)});
++    if (!Buffer)
++      return unsupported("dxil: missing DispatchRays data");
++    return ir.CreatePtrToInt(Buffer->Pointer, ir.getInt64Ty());
++  }
++
+   if ((*Op >= kOpAllocateRayQuery && *Op <= kOpRayQuery_CommittedObjectRayDirection) ||
+       *Op == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex ||
+       *Op == kOpRayQuery_CommittedInstanceContributionToHitGroupIndex)

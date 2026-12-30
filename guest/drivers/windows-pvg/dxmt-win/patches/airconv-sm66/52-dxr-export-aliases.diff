@@ -1,0 +1,98 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 74ebbac..301198f 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -13,6 +13,8 @@
+ #include "llvm/Transforms/Scalar/DCE.h"
+ #include "llvm/Transforms/Utils/Cloning.h"
+ #include "llvm/Transforms/Utils/Local.h"
++#include <array>
++#include <map>
+ 
+ namespace dxmt::dxil::rt {
+ namespace {
+@@ -34,6 +36,12 @@ struct Kernel {
+   Function *Main;
+   Value *Dispatch;
+   Value *Thread[3], *Extent[3];
++  struct Target {
++    const Export *shader;
++    SmallVector<unsigned, 1> keys;
++  };
++  SmallVector<Target, 16> targets;
++  std::map<unsigned, SmallVector<const pvg_dxr_binding *, 4>> roots;
+   unsigned copies = 0;
+   std::string failure;
+ 
+@@ -140,13 +148,14 @@ struct Kernel {
+     B.SetInsertPoint(Start);
+     auto *Key = load(R.record, Stage == AnyHit ? 4 : Stage == Intersection ? 8 : 0, I32);
+     auto *Switch = B.CreateSwitch(Key, End);
+-    for (auto &E : P.shaders) {
+-      if (E.stage != Stage || !failure.empty())
++    for (auto &T : targets) {
++      if (T.shader->stage != Stage || !failure.empty())
+         continue;
+       auto *Next = block();
+-      Switch->addCase(u(E.key), Next);
++      for (auto Key : T.keys)
++        Switch->addCase(u(Key), Next);
+       B.SetInsertPoint(Next);
+-      invoke(E, R, End);
++      invoke(*T.shader, R, End);
+     }
+     B.SetInsertPoint(End);
+   }
+@@ -520,14 +529,14 @@ bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
+   // A collection can supply a default before an explicit association
+   // appears in the final pipeline. Resolve the whole local signature by
+   // shader first so that registers cannot leak in from an earlier default.
+-  uint32_t Selector = 0;
+-  for (auto &L : P.bindings)
+-    if (L.selector == E.key) {
+-      Selector = E.key;
+-      break;
+-    }
+-  for (auto &L : P.bindings) {
+-    if (L.selector != Selector || L.space != Resource.space)
++  auto Layout = roots.find(E.key);
++  if (Layout == roots.end())
++    Layout = roots.find(0);
++  if (Layout == roots.end())
++    return false;
++  for (auto *Binding : Layout->second) {
++    auto &L = *Binding;
++    if (L.space != Resource.space)
+       continue;
+     if (L.kind == 5) {
+       if (Resource.resource_class != ResourceClass::Sampler || L.reg != Resource.lower_bound)
+@@ -612,6 +621,29 @@ Error Kernel::build() {
+   for (auto &E : P.shaders)
+     if (!E.key || !IDs.insert(E.key).second)
+       return unsupported("DXR: duplicate shader identifier");
++  // Collections may rename one shader many times. Aliases with the
++  // same local layout can branch to one body. The shader-record address,
++  // payload and attributes are per invocation, never part of this key.
++  using Layout = std::vector<std::array<unsigned, 5>>;
++  std::map<Layout, unsigned> Layouts;
++  std::map<unsigned, unsigned> RootIDs;
++  for (auto &L : P.bindings)
++    roots[L.selector].push_back(&L);
++  for (auto &[Selector, Bindings] : roots) {
++    Layout Shape;
++    for (auto *L : Bindings)
++      Shape.push_back({L->space, L->reg, L->kind, L->offset, L->count});
++    RootIDs[Selector] = Layouts.emplace(std::move(Shape), unsigned(Layouts.size() + 1)).first->second;
++  }
++  std::map<std::pair<std::string, unsigned>, unsigned> Aliases;
++  for (auto &E : P.shaders) {
++    auto Root = RootIDs.find(E.key);
++    unsigned ID = Root == RootIDs.end() ? RootIDs[0] : Root->second;
++    auto [It, Fresh] = Aliases.emplace(std::make_pair(E.function, ID), unsigned(targets.size()));
++    if (Fresh)
++      targets.push_back({&E, {}});
++    targets[It->second].keys.push_back(E.key);
++  }
+   B.SetInsertPoint(block());
+   auto Fn = M.getOrInsertFunction("dx.op.pvg.dispatch", I64, I32);
+   Dispatch = B.CreateCall(Fn, {u(PVG_DXR_DISPATCH_SRV)});

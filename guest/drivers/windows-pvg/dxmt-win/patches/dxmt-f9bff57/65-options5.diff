@@ -1,0 +1,21 @@
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index da166ee..29e3919 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -419,6 +419,16 @@ public:
+       out->DynamicDepthBiasSupported = FALSE; // TODO(d3d12): ID3D12GraphicsCommandList9::RSSetDepthBias
+       return S_OK;
+     }
++    case D3D12_FEATURE_D3D12_OPTIONS5: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5 *>(pFeatureData);
++      out->SRVOnlyTiledResourceTier3 = FALSE;
++      out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
++      out->RaytracingTier = DXREnabled() && RuxnKosmHasRaytracing() ? D3D12_RAYTRACING_TIER_1_1
++                                                                   : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
+     case D3D12_FEATURE_D3D12_OPTIONS2: {
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2))
+         return E_INVALIDARG;

@@ -47,12 +47,13 @@ static inline uint32_t umd12_select_mesh_tier(const char *env_val, uint32_t env_
 static inline uint32_t umd12_select_raytracing_tier(const char *env_val, uint32_t env_len,
 						    uint32_t kosm_version, uint32_t kosm_features)
 {
-	// RUXN_RAYTRACING enables the experimental inner DXMT interfaces only.
-	// An inline query or even RT v2 support alone cannot establish a DXR tier.
-	(void)env_val;
-	(void)env_len;
-	(void)kosm_version;
-	(void)kosm_features;
+	// This is the kernel caps filter. The adapter additionally checks
+	// RT v2 storage and render-stage queries through winemetal before
+	// exposing the experimental tier to the requesting process.
+	if (umd12_env_enabled(env_val, env_len) &&
+	    kosm_version >= RUXNWDDM_UMD_KOSM_RT_VERSION &&
+	    (kosm_features & RUXNWDDM_UMD_KOSM_RAY_QUERY))
+		return UMD12_RT_TIER_1_1;
 	return UMD12_RT_TIER_NONE;
 }
 

@@ -1,0 +1,23 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 7a9b02a..117acb6 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -475,8 +475,17 @@ bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
+   unsigned Class = unsigned(Resource.resource_class);
+   if (Constant != (Resource.resource_class == ResourceClass::CBV))
+     return false;
++  // A collection can supply a default before an explicit association
++  // appears in the final pipeline. Resolve the whole local signature by
++  // shader first so that registers cannot leak in from an earlier default.
++  uint32_t Selector = 0;
++  for (auto &L : P.bindings)
++    if (L.selector == E.key) {
++      Selector = E.key;
++      break;
++    }
+   for (auto &L : P.bindings) {
+-    if ((L.selector && L.selector != E.key) || L.space != Resource.space)
++    if (L.selector != Selector || L.space != Resource.space)
+       continue;
+     bool Table = (L.kind & 0xf0) == 0x10;
+     if (Table) {

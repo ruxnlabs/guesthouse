@@ -1,0 +1,13 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 85efaa9..940526e 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -146,7 +146,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+             first = range.OffsetInDescriptorsFromTableStart;
+           if (!range.NumDescriptors || first >= (1u << 20))
+             return E_INVALIDARG;
+-          if (range.RangeType > D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
++          if (range.RangeType > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+             return DXGI_ERROR_UNSUPPORTED;
+           b.space = range.RegisterSpace;
+           b.reg = range.BaseShaderRegister;

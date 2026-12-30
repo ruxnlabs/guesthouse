@@ -1,0 +1,38 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 5bf4fda..eb4acb8 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -17,7 +17,7 @@
+ namespace dxmt::dxil::rt {
+ namespace {
+ struct Frame {
+-  unsigned depth = 0, calls = 0;
++  unsigned depth = 0, callableDepth = 0;
+   bool candidate = false;
+   Value *query = nullptr, *record = nullptr, *payload = nullptr, *attributes = nullptr;
+   Value *contribution = nullptr, *multiplier = nullptr, *kind = nullptr, *tmax = nullptr;
+@@ -168,11 +168,13 @@ static unsigned opcode(CallInst *Call) {
+ 
+ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+   auto *F = M.getFunction(E.function);
+-  if (!F || F->isDeclaration() || F->arg_size() > 2 || ++copies > 4096 || R.calls > 31) {
++  // TraceRay's declared depth includes neither the entry point nor
++  // CallShader, intersection and any-hit. Bound callable cycles separately.
++  if (!F || F->isDeclaration() || F->arg_size() > 2 || ++copies > 4096 ||
++      (E.stage == Callable && ++R.callableDepth > 31)) {
+     failure = "DXR: invalid or excessively nested shader call";
+     return;
+   }
+-  ++R.calls;
+   ValueToValueMapTy Map;
+   unsigned N = 0;
+   for (auto &Arg : F->args()) {
+@@ -321,7 +323,7 @@ void Kernel::trace(CallInst *Call, Frame Parent) {
+   auto arg = [&](unsigned i) { return Call->getArgOperand(i); };
+   Frame R;
+   R.depth = Parent.depth + 1;
+-  R.calls = Parent.calls;
++  R.callableDepth = Parent.callableDepth;
+   R.payload = arg(15);
+   R.contribution = B.CreateAnd(arg(4), u(15));
+   R.multiplier = B.CreateAnd(arg(5), u(15));

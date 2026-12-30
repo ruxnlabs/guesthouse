@@ -1,0 +1,74 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 4215750..2d60e49 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -239,7 +239,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+   bool ray_pipeline_ = false;
+   ComputeEncoderData *refits_ = nullptr;
+-  bool refit_barrier_ = false;
++  bool refit_barrier_ = false, ray_sequence_ = false;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+   uint64_t rootarg_compute_staging_[64];
+   uint64_t compute_bound_mask_ = 0;
+@@ -417,6 +417,7 @@ public:
+ 
+     ray_pipeline_ = false;
+     refits_ = nullptr;
++    ray_sequence_ = false;
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+     compute_bound_mask_ = 0;
+@@ -574,7 +575,7 @@ public:
+   EncoderDataType *
+   StartCommandListPass() {
+     refits_ = nullptr;
+-    refit_barrier_ = false;
++    refit_barrier_ = ray_sequence_ = false;
+     if (list_current_encoder_type_ != EncoderType::Null)
+       EndCommandListPass();
+     auto encoder = allocator_->AllocatePass<EncoderDataType>();
+@@ -1140,6 +1141,8 @@ public:
+ 
+   bool
+   PreDispatch(bool SkipResourceBinding = false, uint64_t dispatch = 0) {
++    if (!dispatch)
++      ray_sequence_ = false;
+     if (list_current_encoder_type_ != EncoderType::Compute) {
+       StartCommandListPass<ComputeEncoderData>();
+       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+@@ -1618,6 +1621,7 @@ public:
+     // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+     // optimization hints later)
+     refit_barrier_ = true;
++    ray_sequence_ = false;
+     NotePassWrites(Count, barriers);
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_list_dxr.inc b/src/d3d12/d3d12_command_list_dxr.inc
+index b89f8b6..12d638e 100644
+--- a/src/d3d12/d3d12_command_list_dxr.inc
++++ b/src/d3d12/d3d12_command_list_dxr.inc
+@@ -150,12 +150,21 @@
+     // GPU addresses and can still be changed by earlier GPU commands.
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(*desc), 16);
+     memcpy(Ptr, desc, sizeof(*desc));
++    // A UAV barrier terminates the sequence, as does a new encoder.
++    // Only adjacent DispatchRays can omit the conservative dispatch barrier.
++    bool independent = false;
++    if (ray_sequence_ && list_current_encoder_type_ == EncoderType::Compute) {
++      auto *pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
++      auto previous = pass->cmd_tail->type;
++      independent = previous == WMTComputeCommandDispatch || previous == PVG_RT_PARALLEL;
++    }
+     if (!PreDispatch(false, allocator_->gpu_heap_buffer_address_ + Offset)) {
+       cmdlist_valid_ = false;
+       return;
+     }
+     auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+-    cmd.type = WMTComputeCommandDispatch;
++    cmd.type = independent ? static_cast<WMTComputeCommandType>(PVG_RT_PARALLEL) : WMTComputeCommandDispatch;
++    ray_sequence_ = true;
+     cmd.size = {(desc->Width + 15) / 16, (desc->Height + 3) / 4, desc->Depth};
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   }

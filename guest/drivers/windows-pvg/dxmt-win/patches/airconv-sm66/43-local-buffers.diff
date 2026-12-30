@@ -1,0 +1,155 @@
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 12e6353..4688b9a 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -195,7 +195,7 @@ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+     if (!failure.empty())
+       return;
+     unsigned Id = opcode(Call);
+-    if (Id == kOpCBufferLoadLegacy && local(Call, E, R))
++    if ((Id == kOpCBufferLoadLegacy || Id == kOpCreateHandle) && local(Call, E, R))
+       continue;
+     if ((Id < kOpInstanceID || Id > kOpPrimitiveIndex || Id == kOpCreateHandleForLib) && Id != kOpGeometryIndex)
+       continue;
+@@ -420,26 +420,56 @@ void Kernel::report(CallInst *Call, Frame R) {
+   Call->replaceAllUsesWith(B.CreateLoad(B.getInt1Ty(), Result));
+ }
+ 
+-// The first 32 bytes are the identifier. Constants are tightly packed at
+-// their associated local-root offset. A root CBV is a GPU virtual address.
++// Shader table records contain root constants directly and root descriptors
++// as 64-bit VAs. A descriptor table VA addresses DXMT's 32-byte descriptors.
+ bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
+-  auto *Handle = dyn_cast<CallInst>(Call->getArgOperand(1));
+-  if (opcode(Handle) != kOpCreateHandle)
++  bool Constant = opcode(Call) == kOpCBufferLoadLegacy;
++  auto *Handle = Constant ? dyn_cast<CallInst>(Call->getArgOperand(1)) : Call;
++  if (opcode(Handle) != kOpCreateHandle || Handle->arg_size() < 4)
+     return false;
+   auto *ID = dyn_cast<ConstantInt>(Handle->getArgOperand(2));
+   if (!ID || ID->getLimitedValue() >= P.entry.resources.size())
+     return false;
+   auto &Resource = P.entry.resources[ID->getZExtValue()];
++  unsigned Class = unsigned(Resource.resource_class);
++  if (Constant != (Resource.resource_class == ResourceClass::CBV))
++    return false;
+   for (auto &L : P.bindings) {
+-    if ((L.selector && L.selector != E.key) || L.space != Resource.space || L.reg != Resource.lower_bound ||
+-        (L.kind != 1 && L.kind != 2))
++    if ((L.selector && L.selector != E.key) || L.space != Resource.space)
++      continue;
++    bool Table = (L.kind & 0xf0) == 0x10;
++    if (Table) {
++      if ((L.kind & 15) != Class || Resource.lower_bound < L.reg || Resource.lower_bound - L.reg >= L.count)
++        continue;
++    } else if (L.reg != Resource.lower_bound ||
++               (Constant ? (L.kind != 1 && L.kind != 2) : (Class > 1 || L.kind != Class + 3))) {
+       continue;
++    }
+     B.SetInsertPoint(Call);
+     auto *Base = B.CreateAdd(R.record, B.getInt64(32 + L.offset));
+-    if (L.kind == 2)
++    Value *Metadata = B.getInt64(UINT32_MAX);
++    if (L.kind != 1)
+       Base = load(Base, 0, I64);
+-    auto *Offset = B.CreateMul(Call->getArgOperand(2), u(16));
+-    auto *Addr = B.CreateAdd(Base, B.CreateZExt(Offset, I64));
++    if (Table) {
++      auto *Idx = B.CreateSub(Handle->getArgOperand(3), u(L.reg));
++      auto *Slot = B.CreateAdd(B.CreateSelect(B.CreateICmpULT(Idx, u(L.count)), Idx, u(0)), u(L.kind >> 8));
++      auto *Descriptor = B.CreateAdd(Base, B.CreateShl(B.CreateZExt(Slot, I64), 5));
++      Base = load(Descriptor, 0, I64);
++      Metadata = load(Descriptor, 8, I64);
++    }
++    if (!Constant) {
++      if (Resource.has_counter || (Resource.kind != ResourceKind::RawBuffer &&
++          Resource.kind != ResourceKind::StructuredBuffer && Resource.kind != ResourceKind::RTAccelerationStructure)) {
++        failure = "DXR: unsupported local descriptor type";
++        return false;
++      }
++      auto *V = op(PVG_DXR_LOCAL_BUFFER, Handle->getType(),
++                   {u(Class), u(Resource.id), Base, Metadata, u(Resource.element_stride), u(Resource.globally_coherent)});
++      Handle->replaceAllUsesWith(V);
++      Handle->eraseFromParent();
++      return true;
++    }
++    auto *Row = B.CreateShl(B.CreateZExt(Call->getArgOperand(2), I64), 2);
+     auto *T = cast<StructType>(Call->getType());
+     Value *V = PoisonValue::get(T);
+     for (unsigned i = 0; i < T->getNumElements(); ++i) {
+@@ -448,7 +478,14 @@ bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
+         failure = "DXR: unsupported local constant width";
+         return false;
+       }
+-      V = B.CreateInsertValue(V, load(Addr, 4*i, Element), i);
++      auto *Word = B.CreateAdd(Row, B.getInt64(i));
++      // DXIL loads an entire row even if the shader declared one dword.
++      if (L.kind == 1) {
++        auto *Valid = B.CreateICmpULT(Word, B.getInt64(L.count));
++        Word = B.CreateSelect(Valid, Word, B.getInt64(0));
++      }
++      auto *Address = B.CreateAdd(Base, B.CreateShl(Word, 2));
++      V = B.CreateInsertValue(V, load(Address, 0, Element), i);
+     }
+     Call->replaceAllUsesWith(V);
+     Call->eraseFromParent();
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 3eaa7f5..c1e03ab 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -726,12 +726,16 @@ Converter::ResolveHandleOperand(llvm::Value *Operand) {
+ 
+ llvm::Optional<dxmt::dxbc::TextureDescirptor>
+ Converter::GetTextureDescriptor(const HandleInfo &Handle, bool Compare) {
++  if (Handle.local.Pointer)
++    return {};
+   return Handle.resource_class == ResourceClass::SRV ? ctx.binding.GetSRVTexture(air, Handle.range_id, Handle.index, Compare)
+                                                      : ctx.binding.GetUAVTexture(air, Handle.range_id, Handle.index);
+ }
+ 
+ llvm::Optional<dxmt::dxbc::BufferDescriptor>
+ Converter::GetBufferDescriptor(const HandleInfo &Handle) {
++  if (Handle.local.Pointer)
++    return Handle.local;
+   return Handle.resource_class == ResourceClass::SRV ? ctx.binding.GetSRVBuffer(air, Handle.range_id, Handle.index)
+                                                      : ctx.binding.GetUAVBuffer(air, Handle.range_id, Handle.index);
+ }
+@@ -949,6 +953,26 @@ Converter::EmitDxilOp(CallInst &Call) {
+   if (!Op)
+     return unsupported("dxil: non-constant dxil op");
+ 
++  if (*Op == PVG_DXR_LOCAL_BUFFER && Call.getCalledFunction()->getName().startswith("dx.op.pvg.") &&
++      Call.arg_size() == 7) {
++    auto Class = asU32(Call.getArgOperand(1));
++    auto Range = asU32(Call.getArgOperand(2));
++    auto Stride = asU32(Call.getArgOperand(5));
++    auto Coherent = asU32(Call.getArgOperand(6));
++    if (!Class || *Class > 1 || !Range || !Stride || !Coherent)
++      return unsupported("DXR: invalid local buffer");
++    auto Address = Get(Call.getArgOperand(3));
++    if (!Address)
++      return Address.takeError();
++    auto Metadata = Get(Call.getArgOperand(4));
++    if (!Metadata)
++      return Metadata.takeError();
++    auto *Pointer = ir.CreateIntToPtr(*Address, ir.getInt32Ty()->getPointerTo(1));
++    handles_[&Call] = HandleInfo{ResourceClass(*Class), *Range, ir.getInt32(0),
++                                 {Pointer, *Metadata, *Stride, bool(*Coherent)}};
++    return (Value *)nullptr;
++  }
++
+   if (*Op == PVG_DXR_DISPATCH_SRV && Call.getCalledFunction()->getName() == "dx.op.pvg.dispatch") {
+     auto Buffer = GetBufferDescriptor({ResourceClass::SRV, PVG_DXR_DISPATCH_SRV, ir.getInt32(0)});
+     if (!Buffer)
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index 1a5eb4c..f9a793d 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -23,6 +23,7 @@ struct HandleInfo {
+   ResourceClass resource_class;
+   uint32_t range_id = 0;
+   llvm::Value *index = nullptr;
++  dxmt::dxbc::BufferDescriptor local{};
+ };
+ 
+ enum class ThreadBuiltin : uint32_t {

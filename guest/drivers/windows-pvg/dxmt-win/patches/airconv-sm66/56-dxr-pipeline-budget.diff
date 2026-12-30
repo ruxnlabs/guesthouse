@@ -1,0 +1,47 @@
+diff --git a/src/airconv/dxil_rt.cpp b/src/airconv/dxil_rt.cpp
+index 103457e..0f1911e 100644
+--- a/src/airconv/dxil_rt.cpp
++++ b/src/airconv/dxil_rt.cpp
+@@ -206,7 +206,7 @@ static Expected<ParsedModule> compile(StringRef Bytes) {
+   };
+   auto &H = P.header;
+   if (!read(&H, sizeof(H)) || H.magic != PVG_DXR_LIBRARY || H.version != PVG_DXR_VERSION ||
+-      !H.libraries || H.libraries > 256 || H.depth > PVG_DXR_MAX_DEPTH ||
++      !H.libraries || H.libraries > PVG_DXR_MAX_LIBRARIES || H.depth > PVG_DXR_MAX_DEPTH ||
+       H.exports > PVG_DXR_MAX_EXPORTS || H.bindings > 65536)
+     return unsupported("DXR: invalid pipeline header");
+   std::vector<pvg_dxr_export> Exports(H.exports);
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index a4ea229..57846cc 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -52,6 +52,7 @@ struct Kernel {
+   SmallVector<Target, 16> targets;
+   std::map<unsigned, SmallVector<const pvg_dxr_binding *, 4>> roots;
+   unsigned copies = 0;
++  size_t instructions = 0;
+   bool sharedCalls = false;
+   std::string failure;
+ 
+@@ -224,8 +225,19 @@ void Kernel::invoke(const Export &E, Frame R, BasicBlock *End) {
+   // CallShader, intersection and any-hit. Bound callable cycles separately.
+   if (E.stage == Callable)
+     ++R.callableDepth;
+-  if (!F || F->isDeclaration() || F->arg_size() > 2 || ++copies > 4096) {
+-    failure = "DXR: invalid or excessively nested shader call";
++  if (!F || F->isDeclaration() || F->arg_size() > 2) {
++    failure = "DXR: invalid shader call";
++    return;
++  }
++  // Keep the expanded kernel bounded even for small, densely branching
++  // inputs. Check before cloning the next body, including in recursive calls.
++  if (++copies > 16384) {
++    failure = "DXR: pipeline expansion exceeds 16384 shader bodies";
++    return;
++  }
++  instructions += F->getInstructionCount();
++  if (instructions > 1048576) {
++    failure = "DXR: pipeline expansion exceeds 1048576 source instructions";
+     return;
+   }
+   ValueToValueMapTy Map;

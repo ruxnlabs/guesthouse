@@ -419,18 +419,28 @@ verifier looks at what comes out. Metal's own compiler has no part in it.
 It uses the shaders in `sm6/`. SHADERS is a folder of a program's instead, as
 `RUXNUMD_SHADER_DUMP` writes them, its root signatures too.
 
-## Check Direct3D ray tracing acceleration structures and inline ray queries
+## Check the experimental Direct3D ray tracing path
 
-Build `airconv`, `ruxnwddm` and DXMT from the same revision. After changing
-either set of patches, start with fresh source directories under the build root.
-On the Mac, run the geometry planning, command-stream wire, host capability,
-and inline `RayQuery` shader-compiler tests after building `airconv_mac`:
+Build `airconv`, `ruxnwddm` and DXMT from the same revision. The DXIL compiler
+and the Windows DLLs share a private pipeline format. After changing either set
+of patches, start with fresh source directories under the build root. On the
+Mac, run the geometry planning, command-stream wire, RDAT/association metadata,
+host capability, and shader-compiler tests after building `airconv_mac`:
 
     sh dxmt-win/tests/check-dxr.sh ROOT OUT
 
 On an Apple GPU with ray tracing support in compute and fragment stages,
 `RUN_GPU=1 sh dxmt-win/tests/check-dxr.sh ROOT OUT` also runs the bounded
-inline ray-query GPU test.
+rendering and indirect `DispatchRays` GPU tests.
 
-The Windows DDI and DXMT keep ray tracing tiers disabled until the follow-up
-ray-tracing pipeline and state-object support lands.
+The installed Windows driver offers experimental DXR 1.1 only when
+`RUXN_RAYTRACING=1` is set before device creation. Both the WDDM adapter and
+direct DXMT `OPTIONS5` queries require Kosmodrom 1.12 with ray queries, RT v2
+structures, and render-stage queries; any missing feature or opt-in leaves the
+tier at `D3D12_RAYTRACING_TIER_NOT_SUPPORTED`. The selection does not raise the
+Direct3D feature level.
+
+GPU builds, refits, clones and compaction retain their inputs on the GPU for
+tools visualization and serialization with BLAS address relocation. The
+compiler bounds query traversal and source shader loops at 4096 steps and
+limits expanded shader size inside a linked kernel.

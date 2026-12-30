@@ -1,0 +1,50 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index a1895d6..156d651 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -54,27 +54,31 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+     // A zero export count selects the ray shaders in this library. Enumerate
+     // them at creation so unknown names cannot fabricate an identifier.
+     if (!lib.NumExports) {
+-      pvg_dxr_names names;
+-      if (!pvg_dxr_names_init(&names, p, uint32_t(size)))
+-        return E_INVALIDARG;
+-      for (uint32_t i = 0; i < names.count; ++i) {
+-        const char *name;
+-        int valid = pvg_dxr_name(&names, i, &name);
+-        if (!valid)
+-          continue;
+-        if (valid < 0 || desc.shaders.size() >= PVG_DXR_MAX_EXPORTS)
+-          return E_INVALIDARG;
++      auto add = [](void *context, const char *name) {
++        auto &d = *static_cast<Description *>(context);
++        if (d.shaders.size() >= PVG_DXR_MAX_EXPORTS)
++          return false;
+         int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
+         if (len <= 1)
+-          return E_INVALIDARG;
++          return false;
+         std::wstring wide(len, 0);
+         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide.data(), len))
+-          return E_INVALIDARG;
++          return false;
+         wide.pop_back();
+         auto id = key(wide.c_str());
+-        if (!id || !desc.ids.emplace(wide, pvg_dxr_identifier{id}).second)
++        if (!id || !d.ids.emplace(wide, pvg_dxr_identifier{id}).second)
++          return false;
++        d.shaders.push_back({uint32_t(d.libraries.size() - 1), id, id});
++        return true;
++      };
++      pvg_dxr_names names;
++      if (!pvg_dxr_names_init(&names, p, uint32_t(size)))
++        return RuxnDXRLibraryExports(p, uint32_t(size), &desc, add) ? S_OK : E_INVALIDARG;
++      for (uint32_t i = 0; i < names.count; ++i) {
++        const char *name;
++        int valid = pvg_dxr_name(&names, i, &name);
++        if (valid < 0 || (valid && !add(&desc, name)))
+           return E_INVALIDARG;
+-        desc.shaders.push_back({index, id, id});
+       }
+     }
+     for (unsigned i = 0; i < lib.NumExports; ++i) {

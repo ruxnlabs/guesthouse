@@ -1,0 +1,163 @@
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index 0fd2c9b..3eb9ca9 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -160,6 +160,10 @@ public:
+ 
+   virtual llvm::Optional<SamplerDescriptor>
+   GetSampler(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
++    if (Index->getType()->isPointerTy()) {
++      auto [SamplerH, CubeSampler, Metadata] = GetSamplerDescriptor(Builder, Index, Builder.getInt(0), 0, 0);
++      return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
++    }
+     auto Iter = Samplers.find(Range);
+     if (Iter == Samplers.end()) {
+       return {};
+@@ -233,16 +237,20 @@ public:
+ 
+   virtual llvm::Optional<TextureDescirptor>
+   GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index, llvm::Optional<bool> Compare) {
+-    if (~RootSignatureArgumentIndex == 0)
++    bool Local = Index->getType()->isPointerTy();
++    if (!Local && ~RootSignatureArgumentIndex == 0)
+       return {};
+-    auto Iter = SRVs.find(Range);
+-    if (Iter == SRVs.end())
++    auto &Views = Local ? LocalSRVs : SRVs;
++    auto Iter = Views.find(Range);
++    if (Iter == Views.end())
+       return {};
+     auto &SRV = Iter->second.first;
+     if (SRV.resource_type == shader::common::ResourceType::NonApplicable)
+       return {};
+     auto DescriptorOffset = Iter->second.second;
+-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, SRV.arg_index);
++    auto HeapPointer = Local ? Index : GetArgument(Builder, RootSignatureArgumentIndex, SRV.arg_index);
++    if (Local)
++      Index = Builder.getInt(SRV.range.lower_bound);
+     if (DescriptorOffset == ~0u)
+       return {}; // root descriptor can only be a buffer
+     // A DXIL descriptor range can contain both colour and shadow maps.
+@@ -267,16 +275,20 @@ public:
+ 
+   virtual llvm::Optional<TextureDescirptor>
+   GetUAVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
+-    if (~RootSignatureArgumentIndex == 0)
++    bool Local = Index->getType()->isPointerTy();
++    if (!Local && ~RootSignatureArgumentIndex == 0)
+       return {};
+-    auto Iter = UAVs.find(Range);
+-    if (Iter == UAVs.end())
++    auto &Views = Local ? LocalUAVs : UAVs;
++    auto Iter = Views.find(Range);
++    if (Iter == Views.end())
+       return {};
+     auto &UAV = Iter->second.first;
+     if (UAV.resource_type == shader::common::ResourceType::NonApplicable)
+       return {};
+     auto DescriptorOffset = Iter->second.second;
+-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, UAV.arg_index);
++    auto HeapPointer = Local ? Index : GetArgument(Builder, RootSignatureArgumentIndex, UAV.arg_index);
++    if (Local)
++      Index = Builder.getInt(UAV.range.lower_bound);
+     if (DescriptorOffset == ~0u)
+       return {}; // root descriptor can only be a buffer
+     auto ResourceKindLogical = air::to_air_resource_type(UAV.resource_type);
+@@ -391,6 +403,8 @@ public:
+   std::map<RangeId, std::pair<SamplerInfo, uint64_t>> Samplers;
+   std::map<RangeId, std::pair<ShaderResourceViewInfo, uint64_t>> SRVs;
+   std::map<RangeId, std::pair<UnorderedAccessViewInfo, uint64_t>> UAVs;
++  decltype(SRVs) LocalSRVs;
++  decltype(UAVs) LocalUAVs;
+ };
+ 
+ std::unique_ptr<BindingMap>
+@@ -651,6 +665,12 @@ setup_binding_rootsig(
+   // The dispatch description is an extra device pointer after the heap
+   // arguments and before the optional lock table. No public root slot is used.
+   if (auto It = shader_info->srvMap.find(PVG_DXR_DISPATCH_SRV); It != shader_info->srvMap.end()) {
++    // Local signatures are independent of this global root. Save only
++    // the type information. The SBT provides each descriptor address.
++    for (auto &[id, srv] : shader_info->srvMap)
++      binding_map->LocalSRVs[id] = {srv, 0};
++    for (auto &[id, uav] : shader_info->uavMap)
++      binding_map->LocalUAVs[id] = {uav, 0};
+     auto &Entry = binding_map->SRVs[PVG_DXR_DISPATCH_SRV];
+     Entry = {It->second, ~0u};
+     Entry.first.arg_index = builder.DefineBuffer(
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index b8bef91..aa8daef 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -1,4 +1,5 @@
+ #include "dxil_converter.hpp"
++#include "pvg_dxr_pipeline.h"
+ #include "dxbc_converter.hpp"
+ #include "dxil_metadata.hpp"
+ 
+@@ -87,7 +88,8 @@ resolve_handle(const llvm::Value *handle) {
+   if (auto *ci = dyn_cast<CallInst>(handle)) {
+     if (auto *callee = ci->getCalledFunction()) {
+       StringRef name = callee->getName();
+-      if (name == "dx.op.createHandle") {
++      if (name == "dx.op.createHandle" || (name.startswith("dx.op.pvg.") && ci->arg_size() >= 4 &&
++                                            asU32(ci->getArgOperand(0)) == PVG_DXR_LOCAL_BUFFER)) {
+         auto res_class = asU32(ci->getArgOperand(1));
+         auto range = asU32(ci->getArgOperand(2));
+         if (!res_class || !range)
+diff --git a/src/airconv/dxil_rt_dispatch.cpp b/src/airconv/dxil_rt_dispatch.cpp
+index 117acb6..8a46ac2 100644
+--- a/src/airconv/dxil_rt_dispatch.cpp
++++ b/src/airconv/dxil_rt_dispatch.cpp
+@@ -504,6 +504,15 @@ bool Kernel::local(CallInst *Call, const Export &E, Frame R) {
+       auto *Idx = B.CreateSub(Handle->getArgOperand(3), u(L.reg));
+       auto *Slot = B.CreateAdd(B.CreateSelect(B.CreateICmpULT(Idx, u(L.count)), Idx, u(0)), u(L.kind >> 8));
+       auto *Descriptor = B.CreateAdd(Base, B.CreateShl(B.CreateZExt(Slot, I64), 5));
++      // Preserve the typed Metal handle in descriptor memory. The AIR
++      // converter loads the matching texture or sampler type at this VA.
++      if (!Constant && Resource.kind != ResourceKind::RawBuffer && Resource.kind != ResourceKind::StructuredBuffer &&
++          Resource.kind != ResourceKind::RTAccelerationStructure && !Resource.has_counter) {
++        auto *V = op(PVG_DXR_LOCAL_BUFFER, Handle->getType(), {u(Class), u(Resource.id), Descriptor});
++        Handle->replaceAllUsesWith(V);
++        Handle->eraseFromParent();
++        return true;
++      }
+       Base = load(Descriptor, 0, I64);
+       Metadata = load(Descriptor, 8, I64);
+     }
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index c1e03ab..e4bdc16 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -736,6 +736,8 @@ llvm::Optional<dxmt::dxbc::BufferDescriptor>
+ Converter::GetBufferDescriptor(const HandleInfo &Handle) {
+   if (Handle.local.Pointer)
+     return Handle.local;
++  if (Handle.index->getType()->isPointerTy())
++    return {};
+   return Handle.resource_class == ResourceClass::SRV ? ctx.binding.GetSRVBuffer(air, Handle.range_id, Handle.index)
+                                                      : ctx.binding.GetUAVBuffer(air, Handle.range_id, Handle.index);
+ }
+@@ -953,6 +955,22 @@ Converter::EmitDxilOp(CallInst &Call) {
+   if (!Op)
+     return unsupported("dxil: non-constant dxil op");
+ 
++  // Ordinary handles carry an i32 register index. The typed local-table
++  // form instead carries the address of the descriptor in constant memory.
++  if (*Op == PVG_DXR_LOCAL_BUFFER && Call.getCalledFunction()->getName().startswith("dx.op.pvg.") &&
++      Call.arg_size() == 4) {
++    auto Class = asU32(Call.getArgOperand(1));
++    auto Range = asU32(Call.getArgOperand(2));
++    if (!Class || (*Class > 1 && *Class != unsigned(ResourceClass::Sampler)) || !Range)
++      return unsupported("DXR: invalid local descriptor");
++    auto Address = Get(Call.getArgOperand(3));
++    if (!Address)
++      return Address.takeError();
++    auto *Descriptor = ir.CreateIntToPtr(*Address, ir.getInt64Ty()->getPointerTo(2));
++    handles_[&Call] = HandleInfo{ResourceClass(*Class), *Range, Descriptor};
++    return (Value *)nullptr;
++  }
++
+   if (*Op == PVG_DXR_LOCAL_BUFFER && Call.getCalledFunction()->getName().startswith("dx.op.pvg.") &&
+       Call.arg_size() == 7) {
+     auto Class = asU32(Call.getArgOperand(1));

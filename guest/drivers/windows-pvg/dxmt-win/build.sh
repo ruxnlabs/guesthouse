@@ -87,8 +87,8 @@ cp "$src/pvg_buffer_ranges.hpp" "$out/src/src/d3d12/"
 cp "$src/pvg_sample_positions.h" "$out/src/src/d3d12/"
 # The indirect dispatch bounds its 43-dispatch-guard.diff checks.
 cp "$src/pvg_dispatch_guard.hpp" "$out/src/src/d3d12/"
-# The DXR acceleration-structure command ABI shared with winemetal.
-cp "$src/pvg_dxr.h" "$out/src/src/d3d12/"
+# The DXR acceleration-structure and state-object headers shared with winemetal and airconv.
+cp "$src/pvg_dxr.h" "$src/pvg_dxr_pipeline.h" "$src/pvg_dxr_rdat.h" "$out/src/src/d3d12/"
 
 # The stand-in's two libraries, from the triangle's shaders (standin/):
 # glslang and our airc, nothing of the host vendor's.

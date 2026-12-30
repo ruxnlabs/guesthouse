@@ -1,0 +1,46 @@
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 2f01a605..74d1c6d1 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -9,6 +9,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <new>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -59,7 +60,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+   HRESULT library(const D3D12_DXIL_LIBRARY_DESC &lib) {
+     auto *p = static_cast<const uint8_t *>(lib.DXILLibrary.pShaderBytecode);
+     auto size = lib.DXILLibrary.BytecodeLength;
+-    if (!p || size < 32 || size > UINT32_MAX || (size & 3) || desc.libraries.size() == 256 ||
++    if (!p || size < 32 || size > UINT32_MAX || (size & 3) || desc.libraries.size() >= PVG_DXR_MAX_LIBRARIES ||
+         lib.NumExports > PVG_DXR_MAX_EXPORTS - desc.shaders.size() || (lib.NumExports && !lib.pExports))
+       return E_INVALIDARG;
+     auto index = uint32_t(desc.libraries.size());
+@@ -295,7 +296,7 @@ class StateObject final : public MTLD3D12Pageable<MTLD3D12StateObject, ID3D12Sta
+         uint32_t index = 0;
+         while (index < desc.libraries.size() && desc.libraries[index] != lib)
+           ++index;
+-        if (index == 256)
++        if (index >= PVG_DXR_MAX_LIBRARIES)
+           return E_INVALIDARG;
+         if (index == desc.libraries.size())
+           desc.libraries.push_back(lib);
+@@ -613,8 +614,12 @@ HRESULT CreateDXRStateObject(MTLD3D12Device *dev, const D3D12_STATE_OBJECT_DESC
+     return DXGI_ERROR_UNSUPPORTED;
+   if (!desc)
+     return E_INVALIDARG;
+-  auto state = Com(new StateObject(dev));
+-  auto hr = state->init(*desc, static_cast<StateObject *>(base));
+-  return FAILED(hr) ? hr : state->QueryInterface(iid, out);
++  try {
++    auto state = Com(new StateObject(dev));
++    auto hr = state->init(*desc, static_cast<StateObject *>(base));
++    return FAILED(hr) ? hr : state->QueryInterface(iid, out);
++  } catch (const std::bad_alloc &) {
++    return E_OUTOFMEMORY;
++  }
+ }
+ } // namespace dxmt

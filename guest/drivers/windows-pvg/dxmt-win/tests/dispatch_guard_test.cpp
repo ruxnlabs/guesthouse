@@ -90,8 +90,10 @@ main(int argc, char **argv) {
   // No rays at all is not too many, whatever the other sides say.
   assert(!RaysTooLarge(~0u, ~0u, 0) && !RaysTooLarge(~0u, 0, 1) && RaysTooLarge(~0u, ~0u, ~0u));
   guard();
-  for (uint32_t limit : {0u, 5u, kCount, 1000u})
+  for (uint32_t limit : {0u, 5u, kCount, 1000u}) {
+    expand(1, limit);
     expand(2, limit);
+  }
   // Draws keep their arguments as they are.
   const uint32_t args[4] = {3, 70000, 5, 6}, params[8] = {4, 1, 0, 0, 4, 0, 0, 0};
   uint32_t draws[5] = {0, 0, 0, 0, 9}, none = 0;
