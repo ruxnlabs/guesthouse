@@ -1,0 +1,295 @@
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index 2fc7e1c..35ff8d8 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -183,7 +183,13 @@ public:
+     return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
+   }
+
+-  std::pair<llvm::Value *, llvm::Value *>
++  struct TextureDescriptor {
++    llvm::Value *Handle;
++    llvm::Value *Metadata;
++    llvm::Value *RGB32;
++  };
++
++  TextureDescriptor
+   GetTextureDescriptor(
+       llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, Texture::ResourceKind Kind, RangeId RangeId,
+       uint32_t DescriptorOffset
+@@ -195,6 +201,16 @@ public:
+     );
+     auto &B = AIR.builder;
+     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
++    llvm::Value *RGB32 = nullptr;
++    if (Kind == Texture::texture_buffer) {
++      // Descriptor word 2 holds the RGB32 emulation flag. Keep the
++      // full 32-bit offset and count in word 1 for every format.
++      auto *Slot = B.CreateGEP(
++          TyTextureDescriptor, B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2)),
++          {IdxDescriptor, AIR.getInt(2)}
++      );
++      RGB32 = B.CreateICmpNE(B.CreateLoad(B.getInt64Ty(), Slot), B.getInt64(0));
++    }
+     return {
+         B.CreateLoad(
+             TyTextureHandle, //
+@@ -209,7 +225,8 @@ public:
+                 TyTextureDescriptor, B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2)),
+                 {IdxDescriptor, AIR.getInt(1) /* metadata */}
+             )
+-        )
++        ),
++        RGB32
+     };
+   }
+
+@@ -241,9 +258,10 @@ public:
+     auto SampleType = air::to_air_sample_type(SRV.scaler_type, Depth);
+     auto MemoryAccess = SRV.sampled ? Texture::MemoryAccess::access_sample : Texture::MemoryAccess::access_read;
+
+-    auto [Handle, Metadata] =
++    auto [Handle, Metadata, RGB32] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, SRV.range.lower_bound, DescriptorOffset);
+-    return TextureDescirptor{Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType};
++    return TextureDescirptor{Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType,
++                             false, RGB32};
+   }
+
+   virtual llvm::Optional<TextureDescirptor>
+@@ -266,11 +284,11 @@ public:
+     auto MemoryAccess = UAV.written
+                             ? (UAV.read ? Texture::MemoryAccess::acesss_readwrite : Texture::MemoryAccess::access_write)
+                             : Texture::MemoryAccess::access_read;
+-    auto [Handle, Metadata] =
++    auto [Handle, Metadata, RGB32] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
+     MarkOrdered(UAV, Handle);
+     return TextureDescirptor{Handle,       Metadata,   UAV.global_coherent, ResourceKind, ResourceKindLogical,
+-                             MemoryAccess, SampleType, UAV.rasterizer_order};
++                             MemoryAccess, SampleType, UAV.rasterizer_order, RGB32};
+   }
+
+   virtual llvm::Optional<BufferDescriptor>
+diff --git a/src/airconv/nt/dxbc_binding_map.hpp b/src/airconv/nt/dxbc_binding_map.hpp
+index 5895f8b..cf7dc90 100644
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -25,7 +25,7 @@ struct TextureDescirptor {
+   llvm::air::Texture::MemoryAccess MemoryAccess;
+   llvm::air::Texture::SampleType SampleType;
+   bool RasterOrdered = false;
+-
++  llvm::Value *RGB32 = nullptr;
+ };
+
+ struct BufferDescriptor {
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index feb0c65..2870289 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -19,6 +19,7 @@
+ #include "dxbc_converter_base.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "air_builder.hpp"
++#include "typed_buffer.hpp"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/Instructions.h"
+@@ -440,7 +441,7 @@ Converter::LoadTexture(const SrcOperandResource &SrcOp) {
+
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->RGB32}
+   );
+ }
+
+@@ -459,7 +460,7 @@ Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
+
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->RGB32}
+   );
+ }
+
+@@ -478,7 +479,7 @@ Converter::LoadTexture(const AtomicDstOperandUAV &DstOp) {
+
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, swizzle_identity,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->RGB32}
+   );
+ }
+
+@@ -1352,6 +1353,12 @@ Converter::operator()(const InstBitFiledInsert &bfi) {
+   StoreOperand(bfi.dst, Result);
+ }
+
++void
++Converter::LoadTypedBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *OOB, const DstOperand &Dst) {
++  auto Result = readTypedBuffer(air, Tex.Texture, Tex.Handle, Address, OOB, Tex.RGB32, Tex.GlobalCoherent);
++  StoreOperand(Dst, MaskSwizzle(Result.first, GetMask(Dst), Tex.Swizzle));
++}
++
+ void
+ Converter::operator()(const InstLoad &load) {
+   using namespace llvm::air;
+@@ -1419,7 +1426,7 @@ Converter::operator()(const InstLoad &load) {
+     Address = ir.CreateAdd(Address, Offset);
+
+   if (OOB)
+-    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
++    return LoadTypedBuffer(*Tex, Address, OOB, load.dst);
+
+   llvm::Value *LOD = LoadOperand(load.src_address, kMaskComponentW);
+
+@@ -1475,7 +1482,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
+     air.CreateTextureFence(Tex->Texture, Tex->Handle);
+   
+   if (OOB)
+-    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
++    return LoadTypedBuffer(*Tex, Address, OOB, load.dst);
+
+   auto [Value, Residency] =
+       air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, air.getInt(0), Tex->GlobalCoherent);
+@@ -1526,7 +1533,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
+   auto Value = LoadOperand(store.src, kMaskAll);
+
+   if (OOB)
+-    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
++    return writeTypedBuffer(air, Tex->Texture, Tex->Handle, Address, OOB, Tex->RGB32, Value, Tex->GlobalCoherent);
+
+   air.CreateWrite(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
+ }
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index 1979314..3b0ad7d 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -51,6 +51,7 @@ struct TextureResourceHandle {
+   llvm::Value *Metadata;
+   Swizzle Swizzle;
+   bool GlobalCoherent;
++  llvm::Value *RGB32 = nullptr;
+ };
+
+ struct BufferResourceHandle {
+@@ -139,6 +140,7 @@ public:
+
+   llvm::Value *ApplySrcModifier(SrcOperandCommon C, llvm::Value *Value, mask_t Mask);
+
++  void LoadTypedBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *OOB, const DstOperand &Dst);
+   llvm::Optional<TextureResourceHandle> LoadTexture(const SrcOperandResource &SrcOp);
+   llvm::Optional<TextureResourceHandle> LoadTexture(const SrcOperandUAV &SrcOp);
+   llvm::Optional<TextureResourceHandle> LoadTexture(const AtomicDstOperandUAV &DstOp);
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 6e808c1..407b478 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -3,6 +3,7 @@
+ #include "../airconv_error.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "dxil_constants.hpp"
++#include "typed_buffer.hpp"
+
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+@@ -1323,10 +1324,8 @@ Converter::EmitBufferStore(CallInst &Call) {
+     auto *OOB = ir.CreateICmpUGE(Address, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+     Address = ir.CreateAdd(Address, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     bool Coherent = Texture->GlobalCoherent && SupportsMemoryCoherency();
+-    air.CreateWrite(
+-        MakeTexture(*Texture), Texture->ResourceHandle,
+-        ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address), nullptr, nullptr,
+-        air.getInt(0), Value, Coherent
++    llvm::air::writeTypedBuffer(
++        air, MakeTexture(*Texture), Texture->ResourceHandle, Address, OOB, Texture->RGB32, Value, Coherent
+     );
+     return (llvm::Value *)nullptr;
+   }
+@@ -1381,10 +1380,8 @@ Converter::EmitBufferLoad(CallInst &Call) {
+     // an ordered view's read sees the invocation's own writes, as the DXBC front end's reads do
+     if (Texture->RasterOrdered && Texture->MemoryAccess == llvm::air::Texture::acesss_readwrite)
+       air.CreateTextureFence(MakeTexture(*Texture), Texture->ResourceHandle);
+-    auto [Value, Residency] = air.CreateRead(
+-        MakeTexture(*Texture), Texture->ResourceHandle,
+-        ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address), nullptr, nullptr,
+-        air.getInt(0), Coherent
++    auto [Value, Residency] = llvm::air::readTypedBuffer(
++        air, MakeTexture(*Texture), Texture->ResourceHandle, Address, OOB, Texture->RGB32, Coherent
+     );
+     Value = typedComponents(ir, Value, MapType(Call.getType())->getStructElementType(0), Texture->SampleType);
+     return BuildResRet(Call, Value, Residency);
+diff --git a/src/airconv/nt/typed_buffer.hpp b/src/airconv/nt/typed_buffer.hpp
+new file mode 100644
+index 0000000..578805f
+--- /dev/null
++++ b/src/airconv/nt/typed_buffer.hpp
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++#include "air_builder.hpp"
++
++namespace llvm::air {
++
++// The descriptor is dynamic, including for different entries in one range.
++// Keep the usual single fetch for native views. RGB32 uses three neighbouring
++// R32 texels, with the same logical bounds and default alpha as a native view.
++inline std::pair<Value *, Value *>
++readTypedBuffer(AIRBuilder &Air, const Texture &Tex, Value *Handle, Value *Address, Value *OOB, Value *RGB32,
++                bool Coherent) {
++  auto &B = Air.builder;
++  if (RGB32)
++    Address = B.CreateSelect(RGB32, B.CreateMul(Address, B.getInt32(3)), Address);
++  auto *Safe = B.CreateSelect(OOB, B.getInt32(-1), Address);
++  auto Result = Air.CreateRead(Tex, Handle, Safe, nullptr, nullptr, B.getInt32(0), Coherent);
++  if (!RGB32)
++    return Result;
++
++  auto *Single = B.GetInsertBlock();
++  auto *Triple = BasicBlock::Create(Air.getContext(), "rgb32", Single->getParent());
++  auto *End = BasicBlock::Create(Air.getContext(), "texel", Single->getParent());
++  B.CreateCondBr(B.CreateAnd(RGB32, B.CreateNot(OOB)), Triple, End);
++  B.SetInsertPoint(Triple);
++  auto *Colour = Result.first;
++  for (unsigned i = 1; i < 3; i++) {
++    auto *At = B.CreateAdd(Address, B.getInt32(i));
++    auto Next = Air.CreateRead(Tex, Handle, At, nullptr, nullptr, B.getInt32(0), Coherent);
++    Colour = B.CreateInsertElement(Colour, B.CreateExtractElement(Next.first, B.getInt32(0)), B.getInt32(i));
++  }
++  B.CreateBr(End);
++  B.SetInsertPoint(End);
++  auto *Merged = B.CreatePHI(Colour->getType(), 2);
++  Merged->addIncoming(Result.first, Single);
++  Merged->addIncoming(Colour, Triple);
++  return {Merged, Result.second};
++}
++
++inline void
++writeTypedBuffer(AIRBuilder &Air, const Texture &Tex, Value *Handle, Value *Address, Value *OOB, Value *RGB32,
++                 Value *Colour, bool Coherent) {
++  auto &B = Air.builder;
++  if (RGB32)
++    Address = B.CreateSelect(RGB32, B.CreateMul(Address, B.getInt32(3)), Address);
++  auto *Safe = B.CreateSelect(OOB, B.getInt32(-1), Address);
++  Air.CreateWrite(Tex, Handle, Safe, nullptr, nullptr, B.getInt32(0), Colour, Coherent);
++  if (!RGB32)
++    return;
++
++  auto *Function = B.GetInsertBlock()->getParent();
++  auto *Triple = BasicBlock::Create(Air.getContext(), "rgb32.store", Function);
++  auto *End = BasicBlock::Create(Air.getContext(), "texel.store", Function);
++  B.CreateCondBr(B.CreateAnd(RGB32, B.CreateNot(OOB)), Triple, End);
++  B.SetInsertPoint(Triple);
++  for (unsigned i = 1; i < 3; i++) {
++    auto *At = B.CreateAdd(Address, B.getInt32(i));
++    auto *Lane = B.CreateExtractElement(Colour, B.getInt32(i));
++    auto *Word = B.CreateInsertElement(Colour, Lane, B.getInt32(0));
++    Air.CreateWrite(Tex, Handle, At, nullptr, nullptr, B.getInt32(0), Word, Coherent);
++  }
++  B.CreateBr(End);
++  B.SetInsertPoint(End);
++}
++
++} // namespace llvm::air

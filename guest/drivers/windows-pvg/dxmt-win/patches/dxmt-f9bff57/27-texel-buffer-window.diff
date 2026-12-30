@@ -1,0 +1,150 @@
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index db78d60..58e3191 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -20,6 +20,7 @@
+ #include "d3d12_pageable.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
++#include "pvg_texel_window.hpp"
+ #include "pvg_texture_limits.hpp"
+
+ namespace dxmt {
+@@ -194,8 +195,16 @@ public:
+       ERR("D3D12Buffer::CreateShaderResourceView: not an ordinary or packed format: ", ViewDesc.Format);
+       return E_FAIL;
+     }
+-    BufferViewDescriptor view_descriptor{Format.PixelFormat};
+-    Slice.firstElement = ViewDesc.Buffer.FirstElement;
++    PvgTexelWindow window;
++    if (!pvgTexelWindow(desc_.Width, Format.BytesPerTexel, ViewDesc.Buffer.FirstElement,
++                        ViewDesc.Buffer.NumElements, window)) {
++      // A single oversized or invalid view must never reach the bridge.
++      // Invalidate a reused descriptor before reporting the error.
++      Heap->AddShaderResourceView(Index, &ViewDesc);
++      return E_INVALIDARG;
++    }
++    BufferViewDescriptor view_descriptor{Format.PixelFormat, window.offset, window.length};
++    Slice.firstElement = window.first;
+     Slice.elementCount = ViewDesc.Buffer.NumElements;
+     Slice.byteOffset = Format.BytesPerTexel * ViewDesc.Buffer.FirstElement;
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+@@ -246,8 +255,16 @@ public:
+       ERR("D3D12Buffer::CreateUnorderedAccessView: not an ordinary or packed format: ", ViewDesc.Format);
+       return E_FAIL;
+     }
+-    BufferViewDescriptor view_descriptor{Format.PixelFormat};
+-    Slice.firstElement = ViewDesc.Buffer.FirstElement;
++    PvgTexelWindow window;
++    if (!pvgTexelWindow(desc_.Width, Format.BytesPerTexel, ViewDesc.Buffer.FirstElement,
++                        ViewDesc.Buffer.NumElements, window)) {
++      // A single oversized or invalid view must never reach the bridge.
++      // Invalidate a reused descriptor before reporting the error.
++      Heap->AddUnorderedAccessView(Index, &ViewDesc);
++      return E_INVALIDARG;
++    }
++    BufferViewDescriptor view_descriptor{Format.PixelFormat, window.offset, window.length};
++    Slice.firstElement = window.first;
+     Slice.elementCount = ViewDesc.Buffer.NumElements;
+     Slice.byteOffset = Format.BytesPerTexel * ViewDesc.Buffer.FirstElement;
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 04f416c..c90635f 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -119,11 +119,13 @@ void
+ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+   std::unique_lock<dxmt::mutex> lock(mutex_);
+   for (unsigned version = allocation->version_; version < version_; version++) {
+-    auto format = viewDescriptors_[version].format;
++    const auto &descriptor = viewDescriptors_[version];
++    auto format = descriptor.format;
+     auto texel_size = MTLGetTexelSize(format);
+     assert(texel_size);
+     assert(!(allocation->suballocation_size_ & (texel_size - 1)));
+-    auto total_length = allocation->suballocation_size_ * allocation->suballocation_count_;
++    auto total_length = descriptor.byteLength ? descriptor.byteLength
++                                              : allocation->suballocation_size_ * allocation->suballocation_count_;
+     WMTTextureInfo info;
+     info.type = WMTTextureTypeTextureBuffer;
+     info.width = total_length / (uint64_t)texel_size;
+@@ -145,7 +147,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+     }
+     info.usage = usage;
+
+-    auto view = allocation->obj_.newTexture(info, 0, total_length);
++    auto view = allocation->obj_.newTexture(info, descriptor.byteOffset, total_length);
+
+     allocation->cached_view_.push_back(std::make_unique<BufferView>(
+         std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
+@@ -154,12 +156,20 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+   allocation->version_ = version_;
+ };
+
++BufferViewDescriptor
++Buffer::viewDescriptor(BufferViewKey view) {
++  std::unique_lock<dxmt::mutex> lock(mutex_);
++  return viewDescriptors_[view.index];
++}
++
+ BufferViewKey
+ Buffer::createView(BufferViewDescriptor const &descriptor) {
+   std::unique_lock<dxmt::mutex> lock(mutex_);
+   unsigned i = 0;
+   for (; i < version_; i++) {
+-    if (viewDescriptors_[i].format == descriptor.format) {
++    const auto &cached = viewDescriptors_[i];
++    if (cached.format == descriptor.format && cached.byteOffset == descriptor.byteOffset &&
++        cached.byteLength == descriptor.byteLength) {
+       return BufferViewKey(i, std::nullopt);
+     }
+   }
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 0e74c16..1f9f6a7 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -71,6 +71,8 @@ struct BufferViewKey {
+
+ struct BufferViewDescriptor {
+   WMTPixelFormat format;
++  uint32_t byteOffset = 0;
++  uint32_t byteLength = 0; // zero for the entire allocation
+ };
+
+ class Buffer;
+@@ -211,9 +213,7 @@ public:
+     return length_;
+   };
+
+-  WMTPixelFormat pixelFormat(BufferViewKey view) const {
+-    return viewDescriptors_[view.index].format;
+-  }
++  BufferViewDescriptor viewDescriptor(BufferViewKey view);
+
+ private:
+   void prepareAllocationViews(BufferAllocation *allocation);
+diff --git a/src/dxmt/dxmt_command_clear.hpp b/src/dxmt/dxmt_command_clear.hpp
+index 87e8174..1492c20 100644
+--- a/src/dxmt/dxmt_command_clear.hpp
++++ b/src/dxmt/dxmt_command_clear.hpp
+@@ -142,16 +142,16 @@ public:
+
+     ctx_.startComputePass();
+
+-    auto view_format = buffer->pixelFormat(view);
++    auto descriptor = buffer->viewDescriptor(view);
++    auto view_format = descriptor.format;
+     auto uint_format = MTLGetUnsignedIntegerFormat(view_format);
+     if (view_format == WMTPixelFormatRG11B10Float) {
+       uint_format = WMTPixelFormatR32Uint;
+     }
+
+     if (view_format != uint_format) {
+-      BufferViewDescriptor view;
+-      view.format = uint_format;
+-      clearing_view_ = buffer->createView(view);
++      descriptor.format = uint_format;
++      clearing_view_ = buffer->createView(descriptor);
+     }
+
+     setClearColor(color, view_format);

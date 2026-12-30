@@ -280,12 +280,21 @@ doesn't keep the order of ordered views everywhere.
 
 ## Checking typed resource access in shaders
 
-After building airconv for the Mac, this translates eight small shaders and looks
+After building airconv for the Mac, this translates twelve small shaders and looks
 at the result. Six read and write typed buffers whose elements are narrower or
 wider than the shader's own type. Two sample a colour texture and a shadow map
-from the same range of descriptors.
+from the same range of descriptors. The other four copy buffers with three
+numbers an element and run on the CPU, with stand-ins for Metal's reads and
+writes. None of it needs a GPU.
 
     python3 dxmt-win/tests/check-typed.py ROOT OUT
+
+`texel_window.c` is for Windows. It writes two views in a buffer too large for
+one Metal texture and compares what a shader and the CPU read. Run it with
+`warp` and with `system`.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 dxmt-win/tests/texel_window.c \
+        -o texel_window.exe -ld3d12 -ld3dcompiler -ldxgi -ldxguid
 
 ## Checking D3D12 logic operations
 
