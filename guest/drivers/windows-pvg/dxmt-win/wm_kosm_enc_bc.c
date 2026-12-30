@@ -36,6 +36,7 @@ static void emit_copy_buf_tex(struct wm_kosm_enc *e, uint32_t op, uint32_t opt,
 	cp->size[1] = sz[1];
 	cp->size[2] = sz[2];
 	e->sub_ops++;
+	e->has_stage_work = true;
 }
 
 // DXMT emits a separate copy for each word of WriteBufferImmediate.
@@ -89,7 +90,12 @@ static void blit_hazard_sync(struct wm_kosm_enc *e, uint32_t r0, uint32_t w0)
 	(void)w0;
 	// Placed D3D12 resources can alias the same heap under distinct handles,
 	// and consecutive blits can form WAR hazards; keep encoder-stage sync.
-	if (e->sub_ops > 0)
+	// In OPT mode gate on real prior GPU work (gpu_ops > 1 after before_op)
+	// so WaitForFence/UpdateFence alone does not emit a spurious barrier.
+	bool prior = (e->cb->barrier_mode == WM_BARRIER_MODE_OPT)
+		? (e->gpu_ops > 1)
+		: (e->sub_ops > 0);
+	if (prior)
 		wm_kosm_emit_barrier(e->cb, KOSM_BARRIER_ENCODER_STAGES,
 				     KOSM_MTL_STAGE_BLIT, KOSM_MTL_STAGE_BLIT);
 }
@@ -116,6 +122,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		if (!wm_kosm_buf_info(c->src, c->src_offset, &sref, NULL, NULL, NULL) ||
 		    !wm_kosm_buf_info(c->dst, c->dst_offset, &dref, NULL, NULL, NULL))
 			break;
+		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 		cp = wm_kosm_stream_emit_fixed(cb, sizeof(*cp));
 		if (!cp)
@@ -134,6 +141,8 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		}
 		wm_rt_track_copy(c->src, c->src_offset, c->dst, c->dst_offset, cp->size);
 		e->sub_ops++;
+		if (cp->size)
+			e->has_stage_work = true;
 		break;
 	}
 	case WMTBlitCommandFillBuffer: {
@@ -144,6 +153,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 			break;
 		if (c->value == 0 && was_fresh)
 			break;
+		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, 0, (uint32_t)c->buffer);
 		struct kosm_s_fill_buffer *fb = wm_kosm_stream_emit_fixed(cb, sizeof(*fb));
 		if (!fb)
@@ -152,6 +162,8 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		fb->dst = dref;
 		fb->length = (uint32_t)c->length;
 		e->sub_ops++;
+		if (fb->length)
+			e->has_stage_work = true;
 		break;
 	}
 	case WMTBlitCommandCopyFromBufferToTexture:
@@ -190,6 +202,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		    !wm_kosm_buf_info(buf_h, boff, &bref, NULL, NULL, NULL))
 			break;
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(tex_h), to_tex);
+		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, to_tex ? (uint32_t)buf_h : (uint32_t)tex_h,
 				 to_tex ? (uint32_t)tex_h : (uint32_t)buf_h);
 		uint32_t borg[3] = { (uint32_t)org.x, (uint32_t)org.y, (uint32_t)org.z };
@@ -207,7 +220,6 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 			break;
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->src), false);
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->dst), true);
-		blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 		uint32_t sw = (uint32_t)c->src_size.width, sh = (uint32_t)c->src_size.height;
 		uint32_t sd = c->src_size.depth ? (uint32_t)c->src_size.depth : 1u;
 		if (!sw || !sh || c->src_level >= s_levels || c->dst_level >= d_levels)
@@ -252,6 +264,8 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 			if (!img_bytes || total > 0xffffffffULL ||
 			    !wm_kosm_alloc_temp_ref(cb, (uint32_t)total, &tmp))
 				break;
+			wm_kosm_barrier_before_op(e);
+			blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 			uint32_t sorg[3] = { (uint32_t)c->src_origin.x, (uint32_t)c->src_origin.y, (uint32_t)c->src_origin.z };
 			uint32_t ssz[3] = { sw, sh, sd };
 			uint32_t dorg[3] = { (uint32_t)c->dst_origin.x, (uint32_t)c->dst_origin.y, (uint32_t)c->dst_origin.z };
@@ -263,6 +277,8 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 					  (uint32_t)img_bytes, did, d_slice, (uint32_t)c->dst_level, dorg, dsz);
 			break;
 		}
+		wm_kosm_barrier_before_op(e);
+		blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 		struct kosm_s_copy_texture *cp = wm_kosm_stream_emit_fixed(cb, sizeof(*cp));
 		if (!cp)
 			break;
@@ -283,6 +299,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		cp->dst_origin[1] = (uint32_t)c->dst_origin.y;
 		cp->dst_origin[2] = (uint32_t)c->dst_origin.z;
 		e->sub_ops++;
+		e->has_stage_work = true;
 		break;
 	}
 	case WMTBlitCommandCopyTexture: {
@@ -299,6 +316,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 			break;
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->src), false);
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->dst), true);
+		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 		uint32_t lvls = s_levels < d_levels ? s_levels : d_levels;
 		uint32_t s_slices = wm_kosm_tex_slices(&sinfo), d_slices = wm_kosm_tex_slices(&dinfo);
@@ -326,6 +344,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 				cp->size[1] = h ? h : 1;
 				cp->size[2] = sd < dd ? sd : dd;
 				e->sub_ops++;
+				e->has_stage_work = true;
 			}
 		}
 		break;
@@ -336,6 +355,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		if (!wm_kosm_lookup_tex_meta(c->texture, &tid, &lvls, NULL) || lvls <= 1)
 			break;
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->texture), true);
+		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, (uint32_t)c->texture, (uint32_t)c->texture);
 		struct kosm_s_object *o = wm_kosm_stream_emit(cb, sizeof(*o));
 		if (!o)
@@ -343,6 +363,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		o->hdr = KOSM_HDR(KOSM_OP_S_GENERATE_MIPMAPS, KOSM_WORDS(*o), 0);
 		o->id = tid;
 		e->sub_ops++;
+		e->has_stage_work = true;
 		break;
 	}
 	case WMTBlitCommandUpdateFence:
@@ -351,14 +372,20 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		uint32_t fid = 0;
 		if (!wm_kosm_lookup_id_size(c->fence, K_FENCE, WK_FENCE, &fid, NULL))
 			break;
+		bool is_update = (cmd->type == WMTBlitCommandUpdateFence);
+		if (is_update)
+			wm_kosm_barrier_before_update_fence(e, fid);
 		struct kosm_s_fence *r = wm_kosm_stream_emit(cb, sizeof(*r));
 		if (!r)
 			break;
-		r->hdr = KOSM_HDR(cmd->type == WMTBlitCommandUpdateFence ?
-				  KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
+		r->hdr = KOSM_HDR(is_update ? KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
 				  KOSM_WORDS(*r), 0);
 		r->fence = fid;
 		r->stages = KOSM_MTL_STAGE_BLIT;
+		if (is_update)
+			wm_kosm_barrier_note_update_fence(e, fid, KOSM_MTL_STAGE_BLIT);
+		else
+			wm_kosm_barrier_note_wait_fence(e, fid, KOSM_MTL_STAGE_BLIT);
 		e->sub_ops++;
 		break;
 	}
@@ -369,6 +396,8 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		if (!wm_kosm_lookup_id_size(c->heap, K_COUNTER_HEAP, WK_COUNTER_HEAP, &ch_id, &ch_size) ||
 		    c->index >= ch_size)
 			break;
+		bool had_sub_ops = e->sub_ops > 0;
+		wm_kosm_barrier_split_blit(e, false);
 		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_END_ENCODER, 0);
 		struct kosm_s_timestamp *ts = wm_kosm_stream_emit(cb, sizeof(*ts));
 		if (ts) {
@@ -377,16 +406,26 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 			ts->index = c->index;
 		}
 		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_COMPUTE_BEGIN, 0);
-		if (e->sub_ops > 0) {
-			cb->pending_for_render |= (KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
+		if (had_sub_ops && cb->barrier_mode == WM_BARRIER_MODE_LEGACY)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
 					     KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT,
 					     KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
-		}
 		e->cs_dirty = true;
 		e->has_pipeline = false;
+		e->bound_pso_id = 0;
 		e->sub_ops = 0;
 		e->as_barrier = false;
+		e->gpu_ops = 0;
+		e->has_stage_work = false;
+		e->waited_fence_id = 0;
+		e->waited_fence_stages = 0;
+		e->flushed_pending_stages = 0;
+		e->flushed_pending_after = 0;
+		e->flushed_fence_stages = 0;
+		e->flushed_fence_after = 0;
+		e->promoted_fence = false;
+		e->trailing_fence_id = 0;
+		e->trailing_fence_stages = 0;
 		break;
 	}
 	case WMTBlitCommandResolveCounters: {
@@ -400,6 +439,7 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		    !wm_kosm_buf_info(c->dst_buffer, c->dst_offset, NULL, &dst_gpu, &dst_avail, NULL) ||
 		    dst_avail < (uint64_t)c->len * sizeof(uint64_t))
 			break;
+		wm_kosm_barrier_split_blit(e, true);
 		if (fid) {
 			struct kosm_s_fence *fu = wm_kosm_stream_emit(cb, sizeof(*fu));
 			if (fu) {
@@ -429,11 +469,26 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 				fw->stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
 			}
 		}
-		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, KOSM_MTL_STAGE_BLIT, KOSM_MTL_STAGE_ALL);
+		if (cb->barrier_mode == WM_BARRIER_MODE_LEGACY)
+			wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, KOSM_MTL_STAGE_BLIT, KOSM_MTL_STAGE_ALL);
 		cb->pending_for_render |= (KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
+		cb->pending_for_dispatch |= (KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
+		cb->pending_for_blit |= (KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
 		e->cs_dirty = true;
 		e->has_pipeline = false;
-		e->sub_ops++;
+		e->bound_pso_id = 0;
+		e->sub_ops = 0;
+		e->gpu_ops = 0;
+		e->has_stage_work = false;
+		e->waited_fence_id = 0;
+		e->waited_fence_stages = 0;
+		e->flushed_pending_stages = 0;
+		e->flushed_pending_after = 0;
+		e->flushed_fence_stages = 0;
+		e->flushed_fence_after = 0;
+		e->promoted_fence = false;
+		e->trailing_fence_id = 0;
+		e->trailing_fence_stages = 0;
 		break;
 	}
 	default:
@@ -489,8 +544,11 @@ static void prepare_multi_draw(struct wm_kosm_enc *e, const struct wmtcmd_comput
 		said = true;
 		return;
 	}
-	if (!e->concurrent && e->sub_ops > e->multi_ops)
+	if (!e->concurrent &&
+	    (cb->barrier_mode == WM_BARRIER_MODE_OPT ? e->gpu_ops > e->multi_ops
+						     : e->sub_ops > e->multi_ops))
 		wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
+	wm_kosm_barrier_before_op(e);
 	struct kosm_s_multi_prepare *p = wm_kosm_stream_emit(cb, sizeof(*p));
 	if (!p)
 		return;
@@ -507,6 +565,7 @@ static void prepare_multi_draw(struct wm_kosm_enc *e, const struct wmtcmd_comput
 	cb->multi_waiting[c->slot] = max;
 	cb->multi_total += max;
 	e->has_pipeline = false;	// the Mac's encoder has none after
+	e->bound_pso_id = 0;
 	e->sub_ops++;
 	e->multi_ops++;
 }
@@ -536,12 +595,15 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		bool persistent = false;
 		if (!wm_kosm_lookup_compute_pso(c->pso, &pid, &persistent))
 			break;
-		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_COMPUTE_PIPELINE, pid);
-		e->has_pipeline = true;
 		e->persistent_compute = persistent;
 		e->local_threads[0] = (uint16_t)(c->threadgroup_size.width ? c->threadgroup_size.width : 1);
 		e->local_threads[1] = (uint16_t)(c->threadgroup_size.height ? c->threadgroup_size.height : 1);
 		e->local_threads[2] = (uint16_t)(c->threadgroup_size.depth ? c->threadgroup_size.depth : 1);
+		if (e->has_pipeline && e->bound_pso_id == pid)
+			break;
+		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_COMPUTE_PIPELINE, pid);
+		e->has_pipeline = true;
+		e->bound_pso_id = pid;
 		break;
 	}
 	case WMTComputeCommandSetBuffer: {
@@ -550,17 +612,17 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		if (c->index >= KOSM_ARG_MAX_BUFFERS ||
 		    (c->buffer && !wm_kosm_buf_info(c->buffer, c->offset, NULL, &gpu, NULL, NULL)))
 			break;
-		wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, gpu);
+		if (wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, gpu))
+			e->cs_dirty = true;
 		e->cs_base[c->index] = c->buffer ? gpu - c->offset : 0;
-		e->cs_dirty = true;
 		break;
 	}
 	case WMTComputeCommandSetBufferOffset: {
 		const struct wmtcmd_compute_setbufferoffset *c = (const void *)cmd;
 		if (c->index >= KOSM_ARG_MAX_BUFFERS || !e->cs_base[c->index])
 			break;
-		wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, e->cs_base[c->index] + c->offset);
-		e->cs_dirty = true;
+		if (wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, e->cs_base[c->index] + c->offset))
+			e->cs_dirty = true;
 		break;
 	}
 	case WMTComputeCommandSetBytes: {
@@ -568,9 +630,9 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		uint64_t gpu = 0;
 		if (c->index >= KOSM_ARG_MAX_BUFFERS || !wm_kosm_alloc_inline_bytes(cb, c->bytes.ptr, c->length, &gpu))
 			break;
-		wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, gpu);
+		if (wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, gpu))
+			e->cs_dirty = true;
 		e->cs_base[c->index] = gpu;
-		e->cs_dirty = true;
 		break;
 	}
 	case WMTComputeCommandSetTexture: {
@@ -585,9 +647,12 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		const struct wmtcmd_compute_dispatch *c = (const void *)cmd;
 		if (!e->has_pipeline || !c->size.width || !c->size.height || !c->size.depth)
 			break;
-		if (cmd->type != PVG_RT_PARALLEL && !e->concurrent && e->sub_ops > 0 && !e->compute_had_barrier)
+		if (cmd->type != PVG_RT_PARALLEL && !e->concurrent &&
+		    (cb->barrier_mode == WM_BARRIER_MODE_OPT ? e->gpu_ops > 0 : e->sub_ops > 0) &&
+		    !e->compute_had_barrier)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
 		e->compute_had_barrier = false;
+		wm_kosm_barrier_before_op(e);
 		flush_compute_table(e);
 		struct kosm_s_dispatch *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
@@ -610,6 +675,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		d->local[1] = e->local_threads[1];
 		d->local[2] = e->local_threads[2];
 		e->sub_ops++;
+		e->has_stage_work = true;
 		break;
 	}
 	case WMTComputeCommandDispatchIndirect: {
@@ -618,9 +684,12 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		if (!e->has_pipeline ||
 		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL))
 			break;
-		if (!e->concurrent && e->sub_ops > 0 && !e->compute_had_barrier)
+		if (!e->concurrent &&
+		    (cb->barrier_mode == WM_BARRIER_MODE_OPT ? e->gpu_ops > 0 : e->sub_ops > 0) &&
+		    !e->compute_had_barrier)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
 		e->compute_had_barrier = false;
+		wm_kosm_barrier_before_op(e);
 		flush_compute_table(e);
 		struct kosm_s_dispatch_indirect *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
@@ -631,6 +700,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		d->local[1] = e->local_threads[1];
 		d->local[2] = e->local_threads[2];
 		e->sub_ops++;
+		e->has_stage_work = true;
 		break;
 	}
 	case WMTComputeCommandPrepareMultiDraw:
@@ -646,14 +716,20 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		uint32_t fid = 0;
 		if (!wm_kosm_lookup_id_size(c->fence, K_FENCE, WK_FENCE, &fid, NULL))
 			break;
+		bool is_update = (cmd->type == WMTComputeCommandUpdateFence);
+		if (is_update)
+			wm_kosm_barrier_before_update_fence(e, fid);
 		struct kosm_s_fence *r = wm_kosm_stream_emit(cb, sizeof(*r));
 		if (!r)
 			break;
-		r->hdr = KOSM_HDR(cmd->type == WMTComputeCommandUpdateFence ?
-				  KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
+		r->hdr = KOSM_HDR(is_update ? KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
 				  KOSM_WORDS(*r), 0);
 		r->fence = fid;
 		r->stages = KOSM_MTL_STAGE_DISPATCH;
+		if (is_update)
+			wm_kosm_barrier_note_update_fence(e, fid, KOSM_MTL_STAGE_DISPATCH);
+		else
+			wm_kosm_barrier_note_wait_fence(e, fid, KOSM_MTL_STAGE_DISPATCH);
 		e->sub_ops++;
 		break;
 	}
@@ -664,6 +740,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		if (!wm_kosm_lookup_id_size(c->heap, K_COUNTER_HEAP, WK_COUNTER_HEAP, &ch_id, &ch_size) ||
 		    c->index >= ch_size)
 			break;
+		wm_kosm_barrier_before_op(e);
 		struct kosm_s_timestamp *ts = wm_kosm_stream_emit(cb, sizeof(*ts));
 		if (!ts)
 			break;
@@ -706,10 +783,16 @@ void wm_kosm_encode_compute(obj_handle_t encoder, const struct wmtcmd_base *cmd_
 	EnterCriticalSection(&e->cb->cb_lock);
 	if (!e->ended && e->kind == 2) {
 		for (; cmd_head && !e->cb->failed; cmd_head = (const struct wmtcmd_base *)cmd_head->next.ptr) {
-			if (cmd_head->type == PVG_RT_COMMAND)
+			if (cmd_head->type == PVG_RT_COMMAND) {
+				wm_kosm_barrier_before_op(e);
 				cmd_head = (const void *)wm_rt_encode(e, (const void *)cmd_head);
-			else
+				if (!e->cb->failed) {
+					e->has_stage_work = true;
+					e->bound_pso_id = 0;
+				}
+			} else {
 				handle_compute_cmd(e, cmd_head);
+			}
 		}
 	}
 	LeaveCriticalSection(&e->cb->cb_lock);

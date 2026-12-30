@@ -9,10 +9,17 @@
 #include "wm_kosm.h"
 #include "kosm_records.h"
 
-#define MAX_STREAM_CHUNKS_INIT   16u
-#define MAX_INLINE_RECS_INIT     32u
-#define MAX_SYNC_RECS_INIT       16u
-#define WM_KOSM_CB_MAX_SURFACES  16u
+#define MAX_STREAM_CHUNKS_INIT     16u
+#define MAX_INLINE_RECS_INIT       32u
+#define MAX_SYNC_RECS_INIT         16u
+#define WM_KOSM_CB_MAX_SURFACES    16u
+#define WM_KOSM_INLINE_CHUNK_BYTES (64u << 10)
+
+enum wm_kosm_barrier_mode {
+	WM_BARRIER_MODE_OFF = 0,
+	WM_BARRIER_MODE_LEGACY = 1,
+	WM_BARRIER_MODE_OPT = 2,
+};
 
 struct kosm_stream_chunk {
 	uint32_t region;
@@ -46,6 +53,12 @@ struct wm_kosm_cb {
 	struct kosm_inline_rec *inlines;
 	unsigned inline_count;
 	unsigned inline_cap;
+	uint32_t inline_cur_reg;
+	uint32_t inline_cur_off;
+	uint32_t inline_cur_cap;
+	uint32_t inline_cur_used;
+	uint64_t inline_cur_gpu;
+	uint8_t *inline_cur_va;
 
 	struct kosm_sync_rec *waits;
 	unsigned wait_count;
@@ -68,7 +81,13 @@ struct wm_kosm_cb {
 	obj_handle_t open_encoder;
 	uint64_t commit_no;
 	uint32_t pending_for_render;
-	uint32_t pending_for_compute;
+	uint32_t pending_for_dispatch;
+	uint32_t pending_for_blit;
+	uint32_t fence_after_render;
+	uint32_t fence_after_dispatch;
+	uint32_t fence_after_blit;
+	uint32_t last_fence_id;
+	uint8_t barrier_mode;
 	bool has_work;
 	bool has_non_empty_encoder;
 	bool in_mesh_range;
@@ -79,8 +98,9 @@ struct wm_kosm_cb {
 	bool failed;
 	char why[192];
 
-	// Most submissions need only one stream chunk and one event per direction.
+	// Most submissions need only one stream chunk, one inline chunk, and one event per direction.
 	struct kosm_stream_chunk first_chunk;
+	struct kosm_inline_rec first_inline;
 	struct kosm_sync_rec first_wait, first_signal;
 };
 
@@ -95,9 +115,26 @@ struct wm_kosm_enc {
 	uint32_t height;
 	uint32_t op_count;
 	uint32_t sub_ops;
+	uint32_t gpu_ops;	// draws, dispatches, prepares, copies, fills, mipmaps, timestamps
 	uint32_t multi_ops;	// prepares among them, which need no order
 	bool compute_had_barrier;
 	bool as_barrier;
+	bool has_stage_work;
+	bool has_clear_or_resolve;
+	bool has_load_or_store;
+	uint32_t waited_fence_id;
+	uint32_t waited_fence_stages;
+	uint32_t flushed_pending_stages;
+	uint32_t flushed_pending_after;
+	uint32_t flushed_fence_stages;
+	uint32_t flushed_fence_after;
+	bool promoted_fence;
+	bool has_exact_use;
+	bool has_write_vs;
+	bool has_write_om;
+	bool used_mesh_ops;
+	uint32_t trailing_fence_id;
+	uint32_t trailing_fence_stages;
 
 	uint32_t rt_formats[KOSM_MAX_COLOR];
 	uint64_t vs_base[KOSM_ARG_MAX_BUFFERS];
@@ -105,6 +142,17 @@ struct wm_kosm_enc {
 	uint64_t cs_base[KOSM_ARG_MAX_BUFFERS];
 	uint64_t os_base[KOSM_ARG_MAX_BUFFERS];
 	uint64_t ms_base[KOSM_ARG_MAX_BUFFERS];
+	uint64_t vs_bound_gpu[KOSM_ARG_MAX_BUFFERS];
+	uint64_t fs_bound_gpu[KOSM_ARG_MAX_BUFFERS];
+	uint64_t cs_bound_gpu[KOSM_ARG_MAX_BUFFERS];
+	uint64_t os_bound_gpu[KOSM_ARG_MAX_BUFFERS];
+	uint64_t ms_bound_gpu[KOSM_ARG_MAX_BUFFERS];
+	uint32_t vs_bound_valid;
+	uint32_t fs_bound_valid;
+	uint32_t cs_bound_valid;
+	uint32_t os_bound_valid;
+	uint32_t ms_bound_valid;
+	uint32_t cur_addr_table;
 	bool vs_dirty;
 	bool fs_dirty;
 	bool cs_dirty;
@@ -114,10 +162,28 @@ struct wm_kosm_enc {
 	bool multi_draw;	// the render pipeline takes S_MULTI_DRAW
 	bool blending;
 	bool persistent_compute;
+	uint32_t bound_pso_id;
+	uint32_t bound_ds_id;
+	bool ds_valid;
 	uint16_t local_threads[3];
+	uint32_t fill_mode;
+	bool fill_mode_valid;
 	uint32_t cull_mode;
 	uint32_t winding;
 	uint32_t depth_clip;
+	bool raster_valid;
+	float depth_bias;
+	float slope_scale;
+	float depth_bias_clamp;
+	bool depth_bias_valid;
+	uint32_t stencil_ref;
+	bool stencil_ref_valid;
+	float blend_color[4];
+	bool blend_color_valid;
+	struct kosm_viewport viewports[KOSM_MAX_VIEWPORTS];
+	uint32_t viewport_count;
+	struct kosm_scissor scissors[KOSM_MAX_VIEWPORTS];
+	uint32_t scissor_count;
 	struct kosm_ref vis_base;
 	bool has_vis;
 };
@@ -149,6 +215,12 @@ static inline __attribute__((always_inline)) void *wm_kosm_stream_emit_fixed(str
 void wm_kosm_stream_emit_hdr(struct wm_kosm_cb *cb, uint32_t op, uint32_t arg);
 void wm_kosm_stream_emit_obj(struct wm_kosm_cb *cb, uint32_t op, uint32_t id);
 void wm_kosm_emit_barrier(struct wm_kosm_cb *cb, uint32_t arg, uint32_t after, uint32_t before);
+enum wm_kosm_barrier_mode wm_kosm_pass_barriers_mode(void);
+void wm_kosm_barrier_note_wait_fence(struct wm_kosm_enc *e, uint32_t fence_id, uint32_t stages);
+void wm_kosm_barrier_before_update_fence(struct wm_kosm_enc *e, uint32_t fence_id);
+void wm_kosm_barrier_note_update_fence(struct wm_kosm_enc *e, uint32_t fence_id, uint32_t stages);
+void wm_kosm_barrier_before_op(struct wm_kosm_enc *e);
+void wm_kosm_barrier_split_blit(struct wm_kosm_enc *e, bool for_resolve);
 bool wm_kosm_buf_info(obj_handle_t buf_h, uint64_t offset, struct kosm_ref *ref_out,
 		      uint64_t *gpu_out, uint64_t *avail_out, bool *was_fresh_out);
 bool wm_kosm_pin_cb(obj_handle_t cb_h, struct wm_kosm_cb **cb_out);
@@ -164,7 +236,7 @@ bool wm_kosm_alloc_inline_bytes(struct wm_kosm_cb *cb, const void *bytes, uint64
 				uint64_t *gpu_out);
 void *wm_kosm_alloc_geometry(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref);
 bool wm_kosm_alloc_temp_ref(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref_out);
-void wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot, uint64_t addr);
+bool wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot, uint64_t addr);
 void wm_kosm_emit_set_table(struct wm_kosm_enc *e, uint32_t op, uint32_t stages, uint32_t table);
 void wm_kosm_emit_set_tex(struct wm_kosm_enc *e, uint32_t table, uint32_t idx, obj_handle_t tex_h);
 

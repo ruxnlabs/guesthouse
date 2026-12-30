@@ -180,65 +180,7 @@ void wm_kosm_emit_barrier(struct wm_kosm_cb *cb, uint32_t arg, uint32_t after, u
 	b->before = before;
 }
 
-static bool alloc_cb_slab(struct wm_kosm_cb *cb, uint32_t length, uint32_t *reg_out,
-			  uint32_t *off_out, uint64_t *gpu_out, void **va_out)
-{
-	uint32_t len = length ? length : 16;
-	struct wm_kosm_slab *slab = NULL;
-	uint32_t reg = 0, off = 0, alloc_sz = 0;
-	uint64_t gpu = 0;
-	void *va = NULL;
-	bool got;
-
-	EnterCriticalSection(&lock);
-	got = wm_kosm_shared_alloc(len, 256, false, &slab, &reg, &off, &alloc_sz, &gpu, &va);
-	LeaveCriticalSection(&lock);
-	if (!got) {
-		wm_kosm_fail_cb(cb, "out of shared inline bytes");
-		return false;
-	}
-	if (cb->inline_count == cb->inline_cap) {
-		unsigned ncap = cb->inline_cap ? cb->inline_cap * 2 : MAX_INLINE_RECS_INIT;
-		struct kosm_inline_rec *more = realloc(cb->inlines, ncap * sizeof(*more));
-
-		if (!more) {
-			EnterCriticalSection(&lock);
-			wm_kosm_shared_free_deferred(slab, off, alloc_sz, wm_kosm_last_commit());
-			LeaveCriticalSection(&lock);
-			wm_kosm_fail_cb(cb, "out of memory for inline list");
-			return false;
-		}
-		cb->inlines = more;
-		cb->inline_cap = ncap;
-	}
-	cb->inlines[cb->inline_count].slab = slab;
-	cb->inlines[cb->inline_count].offset = off;
-	cb->inlines[cb->inline_count].alloc_size = alloc_sz;
-	cb->inline_count++;
-	if (reg_out)
-		*reg_out = reg;
-	if (off_out)
-		*off_out = off;
-	if (gpu_out)
-		*gpu_out = gpu;
-	if (va_out)
-		*va_out = va;
-	return true;
-}
-
-bool wm_kosm_alloc_inline_bytes(struct wm_kosm_cb *cb, const void *bytes, uint64_t length,
-			       uint64_t *gpu_out)
-{
-	void *va = NULL;
-
-	if (!bytes && length)
-		return false;
-	if (!alloc_cb_slab(cb, (uint32_t)length, NULL, NULL, gpu_out, &va))
-		return false;
-	if (length)
-		memcpy(va, bytes, (size_t)length);
-	return true;
-}
+#include "wm_kosm_cb_inline.inc"
 
 void *wm_kosm_alloc_geometry(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref)
 {
@@ -253,16 +195,7 @@ bool wm_rt_alloc_slab(struct wm_kosm_cb *cb, uint64_t length, uint64_t *gpu)
 	return length && length <= UINT32_MAX && alloc_cb_slab(cb, (uint32_t)length, NULL, NULL, gpu, NULL);
 }
 
-bool wm_kosm_alloc_temp_ref(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref_out)
-{
-	uint32_t reg = 0, off = 0;
-
-	if (!alloc_cb_slab(cb, length, &reg, &off, NULL, NULL))
-		return false;
-	ref_out->region = reg;
-	ref_out->offset = off;
-	return true;
-}
+#include "wm_kosm_barrier.inc"
 
 static bool is_uint_format(uint32_t fmt)
 {
@@ -333,15 +266,73 @@ static obj_handle_t get_no_attach_target(uint32_t w, uint32_t h)
 	return t;
 }
 
-void wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot, uint64_t addr)
+static uint64_t *addr_table_cache(struct wm_kosm_enc *e, uint32_t table, uint32_t **valid_out)
 {
+	if (!table)
+		return NULL;
+	if (table == wm_kosm_vs_table()) {
+		*valid_out = &e->vs_bound_valid;
+		return e->vs_bound_gpu;
+	}
+	if (table == wm_kosm_fs_table()) {
+		*valid_out = &e->fs_bound_valid;
+		return e->fs_bound_gpu;
+	}
+	if (table == wm_kosm_cs_table()) {
+		*valid_out = &e->cs_bound_valid;
+		return e->cs_bound_gpu;
+	}
+	if (table == wm_kosm_os_table()) {
+		*valid_out = &e->os_bound_valid;
+		return e->os_bound_gpu;
+	}
+	if (table == wm_kosm_ms_table()) {
+		*valid_out = &e->ms_bound_valid;
+		return e->ms_bound_gpu;
+	}
+	return NULL;
+}
+
+bool wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot, uint64_t addr)
+{
+	uint32_t *valid = NULL;
+	uint64_t *bound = addr_table_cache(e, table, &valid);
+
+	if (!bound || slot >= KOSM_ARG_MAX_BUFFERS)
+		return false;
+	uint32_t bit = 1u << slot;
+	bool was_valid = (*valid & bit) != 0;
+
+	if (was_valid && bound[slot] == addr)
+		return false;
+	// KOSM_OP_S_ADDR_DELTA encodes binding 0..3 and an unsigned 14-bit step
+	// in 16-byte units from the previous address on the stream's current table.
+	if (was_valid && e->cur_addr_table == table && slot <= 3u &&
+	    bound[slot] != 0 && addr > bound[slot]) {
+		uint64_t diff = addr - bound[slot];
+
+		if ((diff & 15u) == 0 && (diff >> 4) <= KOSM_ADDR_DELTA_MAX_STEP) {
+			uint32_t *w = wm_kosm_stream_emit_fixed(e->cb, 4);
+
+			if (!w)
+				return false;
+			*w = KOSM_HDR(KOSM_OP_S_ADDR_DELTA, 1,
+				      KOSM_ADDR_DELTA_ARG(slot, (uint32_t)(diff >> 4)));
+			bound[slot] = addr;
+			return true;
+		}
+	}
 	struct kosm_s_addr *a = wm_kosm_stream_emit_fixed(e->cb, sizeof(*a));
 
 	if (!a)
-		return;
+		return false;
 	a->hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(*a), slot);
 	a->table = table;
 	a->address = kosm_u64_make(addr);
+	bound[slot] = addr;
+	*valid |= bit;
+	e->cur_addr_table = table;
+	return true;
 }
 
 void wm_kosm_emit_set_table(struct wm_kosm_enc *e, uint32_t op, uint32_t stages, uint32_t table)
@@ -396,11 +387,14 @@ obj_handle_t wm_kosm_new_command_buffer(obj_handle_t queue)
 		goto out;
 	InitializeCriticalSection(&cb->cb_lock);
 	cb->chunks = &cb->first_chunk;
+	cb->inlines = &cb->first_inline;
 	cb->waits = &cb->first_wait;
 	cb->signals = &cb->first_signal;
-	cb->chunk_cap = cb->wait_cap = cb->signal_cap = 1;
+	cb->chunk_cap = cb->inline_cap = cb->wait_cap = cb->signal_cap = 1;
 	cb->pending_for_render = KOSM_MTL_STAGE_ALL;
-	cb->pending_for_compute = KOSM_MTL_STAGE_ALL;
+	cb->pending_for_dispatch = KOSM_MTL_STAGE_ALL;
+	cb->pending_for_blit = KOSM_MTL_STAGE_ALL;
+	cb->barrier_mode = (uint8_t)wm_kosm_pass_barriers_mode();
 	h = new_object(K_COMMAND_BUFFER);
 	if (!h) {
 		DeleteCriticalSection(&cb->cb_lock);
@@ -425,6 +419,9 @@ static void retire_cb_allocations(struct wm_kosm_cb *cb, uint64_t after_commit)
 		wm_kosm_inline_retire(cb->inlines[i].slab, cb->inlines[i].offset,
 				      cb->inlines[i].alloc_size, after_commit);
 	wm_rt_retire(cb, after_commit);
+	cb->inline_cur_cap = 0;
+	cb->inline_cur_used = 0;
+	cb->inline_cur_va = NULL;
 	cb->retired = true;
 }
 
@@ -438,7 +435,8 @@ void wm_kosm_free_cb(struct wm_kosm_cb *cb)
 	DeleteCriticalSection(&cb->cb_lock);
 	if (cb->chunks != &cb->first_chunk)
 		free(cb->chunks);
-	free(cb->inlines);
+	if (cb->inlines != &cb->first_inline)
+		free(cb->inlines);
 	free(cb->multi_waiting);
 	if (cb->waits != &cb->first_wait)
 		free(cb->waits);
@@ -451,30 +449,6 @@ void wm_kosm_free_enc(struct wm_kosm_enc *enc)
 {
 	free(enc);
 }
-
-static uint32_t render_stage_mask(void)
-{
-	return (wm_kosm_has_mesh() && wm_kosm_any_mesh_used())
-		? (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT |
-		   KOSM_MTL_STAGE_OBJECT | KOSM_MTL_STAGE_MESH)
-		: (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT);
-}
-
-static bool pass_barriers_disabled(void)
-{
-	static int known = -1;
-	int off = __atomic_load_n(&known, __ATOMIC_RELAXED);
-
-	if (off < 0) {
-		char v[4];
-
-		off = (GetEnvironmentVariableA("RUXN_KOSM_PASS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '0');
-		__atomic_store_n(&known, off, __ATOMIC_RELAXED);
-	}
-	return off;
-}
-
-static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
 
 obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info)
 {
@@ -521,7 +495,11 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 		a->level = (uint8_t)ca->level;
 		a->actions = (uint8_t)((ca->load_action & 3u) << KOSM_ATT_LOAD_SHIFT) |
 			     (uint8_t)((ca->store_action & 7u) << KOSM_ATT_STORE_SHIFT);
+		if (ca->load_action == WMTLoadActionLoad ||
+		    ca->store_action != WMTStoreActionDontCare)
+			e->has_load_or_store = true;
 		if (ca->load_action == WMTLoadActionClear) {
+			e->has_clear_or_resolve = true;
 			a->actions |= KOSM_ATT_CLEAR;
 			clr_words[n_clr_words++] = encode_clear_channel(ca->clear_color.r, fmt);
 			clr_words[n_clr_words++] = encode_clear_channel(ca->clear_color.g, fmt);
@@ -532,6 +510,7 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 			uint32_t rid = 0;
 			if (wm_kosm_lookup_tex_meta(ca->resolve_texture, &rid, NULL, NULL)) {
 				wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(ca->resolve_texture), true);
+				e->has_clear_or_resolve = true;
 				a->actions |= KOSM_ATT_RESOLVE;
 				a->resolve_texture = rid;
 				a->resolve_slice = ca->resolve_slice;
@@ -558,10 +537,14 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 			a->level = (uint8_t)info->depth.level;
 			a->actions = (uint8_t)((info->depth.load_action & 3u) << KOSM_ATT_LOAD_SHIFT) |
 				     (uint8_t)((info->depth.store_action & 7u) << KOSM_ATT_STORE_SHIFT);
+			if (info->depth.load_action == WMTLoadActionLoad ||
+			    info->depth.store_action != WMTStoreActionDontCare)
+				e->has_load_or_store = true;
 			if (info->depth.load_action == WMTLoadActionClear) {
 				float fl = info->depth.clear_depth;
 				if (fl < 0.0f) fl = 0.0f;
 				if (fl > 1.0f) fl = 1.0f;
+				e->has_clear_or_resolve = true;
 				a->actions |= KOSM_ATT_CLEAR;
 				memcpy(&clr_words[n_clr_words++], &fl, 4);
 			}
@@ -584,7 +567,11 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 			a->level = (uint8_t)info->stencil.level;
 			a->actions = (uint8_t)((info->stencil.load_action & 3u) << KOSM_ATT_LOAD_SHIFT) |
 				     (uint8_t)((info->stencil.store_action & 7u) << KOSM_ATT_STORE_SHIFT);
+			if (info->stencil.load_action == WMTLoadActionLoad ||
+			    info->stencil.store_action != WMTStoreActionDontCare)
+				e->has_load_or_store = true;
 			if (info->stencil.load_action == WMTLoadActionClear) {
+				e->has_clear_or_resolve = true;
 				a->actions |= KOSM_ATT_CLEAR;
 				clr_words[n_clr_words++] = info->stencil.clear_stencil & 0xffu;
 			}
@@ -649,11 +636,7 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 		memcpy(tail, clr_words, n_clr_words * 4);
 	if (count)
 		pvg_encode_positions(tail + n_clr_words * 4, positions);
-	if (cb->pending_for_render) {
-		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
-				     cb->pending_for_render, render_stage_mask());
-		cb->pending_for_render = 0;
-	}
+	barrier_begin_render(cb, e);
 
 	// new_object() uses leaf obj_lock and autorelease() touches only this
 	// thread's _Thread_local pool, so no global lock is needed per pass.
@@ -698,11 +681,7 @@ static obj_handle_t begin_compute_or_blit(obj_handle_t cmdbuf, uint8_t kind, boo
 	e->local_threads[1] = 1;
 	e->local_threads[2] = 1;
 	wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_COMPUTE_BEGIN, 0);
-	if (cb->pending_for_compute) {
-		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
-				     cb->pending_for_compute, k_compute_stages);
-		cb->pending_for_compute = 0;
-	}
+	barrier_begin_compute_or_blit(cb, e);
 
 	eh = new_object(K_ENCODER);
 	if (!eh) {
@@ -736,20 +715,7 @@ static void end_encoding_cb_locked(struct wm_kosm_cb *cb, struct wm_kosm_enc *e,
 	e->ended = true;
 	if (cb->open_encoder == encoder)
 		cb->open_encoder = 0;
-	// Keep intra-CB inter-encoder barriers enabled by default: ruxnd3d12
-	// relies on Metal's tracked hazards across compute/blit/render encoders
-	// without emitting MTLFence on every D3D12 barrier. Allow opt-out via
-	// RUXN_KOSM_PASS_BARRIERS=0 for diagnostics.
-	if (!pass_barriers_disabled()) {
-		if (e->kind == 0) {
-			uint32_t rs = render_stage_mask();
-			cb->pending_for_render |= rs;
-			cb->pending_for_compute |= rs;
-		} else if (e->sub_ops > 0) {
-			cb->pending_for_render |= k_compute_stages;
-			cb->pending_for_compute |= k_compute_stages;
-		}
-	}
+	barrier_end_enc(cb, e);
 	wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_END_ENCODER, 0);
 }
 

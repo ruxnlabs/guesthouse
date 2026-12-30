@@ -11,13 +11,19 @@
 #include "kosm_records.h"
 
 // As much of winemetal as the blit encoder takes.
+enum wm_kosm_barrier_mode { WM_BARRIER_MODE_OFF = 0, WM_BARRIER_MODE_LEGACY = 1, WM_BARRIER_MODE_OPT = 2 };
 enum { KOSM_MTL_STAGE_BLIT = 1, KOSM_MTL_STAGE_DISPATCH = 2, KOSM_MTL_STAGE_ALL = 3 };
 enum { K_FENCE, WK_FENCE, K_COUNTER_HEAP, WK_COUNTER_HEAP };
-struct wm_kosm_cb { uint32_t pending_for_render, pending_for_compute; };
+struct wm_kosm_cb { uint32_t pending_for_render, pending_for_dispatch, pending_for_blit; uint8_t barrier_mode; };
 struct wm_kosm_enc {
 	struct wm_kosm_cb *cb;
-	uint32_t sub_ops, multi_ops;
-	bool compute_had_barrier, as_barrier, cs_dirty, has_pipeline, persistent_compute, concurrent, ended;
+	uint32_t sub_ops, gpu_ops, multi_ops, bound_pso_id;
+	bool compute_had_barrier, has_stage_work, as_barrier, cs_dirty, has_pipeline, persistent_compute, concurrent, ended;
+	uint32_t waited_fence_id, waited_fence_stages;
+	uint32_t flushed_pending_stages, flushed_pending_after;
+	uint32_t flushed_fence_stages, flushed_fence_after;
+	uint32_t trailing_fence_id, trailing_fence_stages;
+	bool promoted_fence;
 };
 
 #define SIDE 64
@@ -77,6 +83,12 @@ static bool wm_kosm_lookup_id_size(obj_handle_t h, int kind, int sub, uint32_t *
 static void wm_kosm_stream_emit_obj(struct wm_kosm_cb *cb, uint32_t op, uint32_t id) { abort(); }
 static void wm_kosm_stream_emit_hdr(struct wm_kosm_cb *cb, uint32_t op, uint32_t arg) { abort(); }
 static uint32_t wm_kosm_resolve_fence(void) { abort(); }
+static enum wm_kosm_barrier_mode wm_kosm_pass_barriers_mode(void) { return WM_BARRIER_MODE_OPT; }
+static void wm_kosm_barrier_before_op(struct wm_kosm_enc *e) { e->gpu_ops++; }
+static void wm_kosm_barrier_split_blit(struct wm_kosm_enc *e, bool for_resolve) { abort(); }
+static void wm_kosm_barrier_note_wait_fence(struct wm_kosm_enc *e, uint32_t f, uint32_t s) { abort(); }
+static void wm_kosm_barrier_before_update_fence(struct wm_kosm_enc *e, uint32_t f) { abort(); }
+static void wm_kosm_barrier_note_update_fence(struct wm_kosm_enc *e, uint32_t f, uint32_t s) { abort(); }
 static void wm_kosm_fail_cb(struct wm_kosm_cb *cb, const char *why) { abort(); }
 #include "slices.inc"
 #include "blit.inc"
@@ -138,7 +150,7 @@ static void result(const char *what, bool ok)
 
 static unsigned encode(const void *cmd)
 {
-	struct wm_kosm_cb cb = {0};
+	struct wm_kosm_cb cb = {.barrier_mode = WM_BARRIER_MODE_OPT};
 	struct wm_kosm_enc e = {.cb = &cb};
 	unsigned records = 0;
 

@@ -376,13 +376,17 @@ void wm_kosm_publish(void)
 	published = ring_head;
 	__atomic_store_n(&hdr->ring_head, ring_head, __ATOMIC_RELEASE);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (dp && __atomic_load_n(&dp->helper_sleeping, __ATOMIC_RELAXED) != 0) {
-		if (doorbell) {
-			*doorbell = 1;
-		} else {
-			memset(&db, 0, sizeof(db));
-			pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_DOORBELL, &db, sizeof(db), NULL);
-		}
+	// Dekker pair with kosm_host_ring.c: suppress BAR 4 MMIO doorbell writes
+	// only when the device page is live (magic == KOSM_MAGIC) and awake.
+	if (dp &&
+	    __atomic_load_n(&dp->magic, __ATOMIC_ACQUIRE) == KOSM_MAGIC &&
+	    __atomic_load_n(&dp->helper_sleeping, __ATOMIC_ACQUIRE) == 0)
+		return;
+	if (doorbell) {
+		*doorbell = 1;
+	} else {
+		memset(&db, 0, sizeof(db));
+		pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_DOORBELL, &db, sizeof(db), NULL);
 	}
 }
 
