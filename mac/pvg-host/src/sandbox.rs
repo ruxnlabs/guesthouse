@@ -11,12 +11,14 @@ use crate::process::Options;
 use guesthouse_helper_mac::environment;
 
 pub mod cache_key;
+pub mod leftovers;
 use std::ffi::{CStr, CString, c_void};
+use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const BUNDLE_ID: &str = "com.ruxn.guesthouse.pvg-host";
 const GPUARCHIVER_SUBDIR: &str = "com.apple.gpuarchiver";
@@ -26,6 +28,8 @@ pub const MAX_VM_ID_LEN: usize = 64;
 /// non-empty identity at all.
 pub const DEFAULT_VM_ID: &str = "default";
 
+/// Says to the next process that this one uses the machine's `metal-cache`, until it ends.
+static METAL_CACHE_CLAIM: OnceLock<File> = OnceLock::new();
 static ACTIVE_VM_ID: Mutex<Option<String>> = Mutex::new(None);
 
 /// Computes the first 8 bytes of FIPS 180-4 SHA-256 over `domain || data`, formatted as
@@ -294,6 +298,8 @@ pub(crate) struct Prepared {
     writable: Vec<PathBuf>,
     readonly: Vec<PathBuf>,
     extension_only: Vec<PathBuf>,
+    /// What Metal left in this machine's `metal-cache`; none if Metal's caches are not there.
+    leftovers: Option<leftovers::Leftovers>,
 }
 
 /// Derives the per-VM identifier, creates the per-VM pipeline archive directory, and redirects
@@ -310,17 +316,25 @@ pub(crate) fn prepare(taker: &Taker, options: &Options) -> Prepared {
         eprintln!("pvg-host: using hashed per-VM archive identifier {vm_id}");
     }
     set_active_vm_id(vm_id);
-    let (writable, redirected) = collect_writable_dirs(taker);
+    let (writable, redirected, leftovers) = collect_writable_dirs(taker);
     let readonly = collect_readonly_dirs();
     let extension_only = if redirected { Vec::new() } else { collect_extension_only_dirs() };
-    Prepared { writable, readonly, extension_only }
+    Prepared { writable, readonly, extension_only, leftovers }
 }
 
 /// Enters `guesthouse-pvg-host`'s Seatbelt sandbox using the paths prepared by [`prepare`].
 ///
 /// Honors `GUESTHOUSE_JAIL=off` in development builds only (via `guesthouse_jail::macos::wanted`).
-/// Fails closed if the sandbox is enabled and cannot be entered.
+/// Fails closed if the sandbox is enabled and cannot be entered. Metal's leftovers go after that.
 pub(crate) fn enter(prepared: Prepared) -> io::Result<()> {
+    confine(&prepared)?;
+    if let Some(leftovers) = prepared.leftovers {
+        leftovers.remove_in_background();
+    }
+    Ok(())
+}
+
+fn confine(prepared: &Prepared) -> io::Result<()> {
     match guesthouse_helper_mac::jail::pvg_host_with_extension_roots(
         &prepared.writable,
         &prepared.readonly,
@@ -335,9 +349,10 @@ pub(crate) fn enter(prepared: Prepared) -> io::Result<()> {
     }
 }
 
-fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
+fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool, Option<leftovers::Leftovers>) {
     let mut dirs = Vec::new();
     let mut redirected = false;
+    let mut leftovers = None;
     let mut add_dir = |dir: PathBuf| {
         if std::fs::create_dir_all(&dir).is_ok() {
             let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -353,6 +368,15 @@ fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
         // Redirect Metal's shader cache strictly BEFORE querying Metal device family for the
         // GPU/OS pipeline cache key so `MTLCreateSystemDefaultDevice()` binds to `metal-cache`.
         redirected = redirect_metal_shader_cache(&metal_cache_dir);
+        if redirected {
+            match leftovers::claim(&metal_cache_dir) {
+                Ok((claim, found)) => {
+                    let _ = METAL_CACHE_CLAIM.set(claim);
+                    leftovers = Some(found);
+                }
+                Err(why) => eprintln!("pvg-host: Metal's old archiver folders stay: {why}"),
+            }
+        }
         let gpu_key = cache_key::current_cache_key();
         let _ = bypass::finalize_archive(taker, &gpu_key);
         let archive_resolved = std::fs::canonicalize(&archive_root).unwrap_or_else(|_| archive_root.clone());
@@ -374,7 +398,7 @@ fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
     if let Some(pl_dump_dir) = dev_dir_env(ENV_KOSM_PIPELINE_DUMP, false) {
         add_dir(pl_dump_dir);
     }
-    (dirs, redirected)
+    (dirs, redirected, leftovers)
 }
 
 /// Returns the extension-only staging directory needed by `MTL4PipelineDataSetSerializer`
