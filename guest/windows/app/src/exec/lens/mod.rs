@@ -3,8 +3,16 @@
 
 mod ask;
 mod clock;
+mod correlate;
 mod crash;
+#[cfg(windows)]
+mod etw;
+#[cfg(windows)]
+mod etw_events;
 mod etw_parse;
+#[cfg(windows)]
+mod etw_session;
+mod etw_tdh;
 mod gpu_pids;
 mod hang;
 #[cfg(windows)]
