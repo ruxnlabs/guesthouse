@@ -658,9 +658,11 @@ fn a_change_that_waits_for_a_machine_to_go_does_not_bring_it_back() {
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!setting.is_finished());
-        fs::remove_dir_all(&folder).unwrap();
+        // Whole and in one step, as a removal takes it out of the library.
+        fs::rename(&folder, scratch.path("gone")).unwrap();
         drop(held);
-        assert!(setting.join().unwrap().unwrap_err().0.contains("Could not read"));
+        let refused = setting.join().unwrap().unwrap_err().0;
+        assert!(refused.contains("Could not read"), "{refused}");
     });
     assert!(!folder.exists());
 }

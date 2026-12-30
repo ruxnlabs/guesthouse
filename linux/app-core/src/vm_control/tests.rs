@@ -6,6 +6,7 @@ use crate::monitor::stand_in::RecordingMonitor;
 use crate::slots;
 use crate::testing::{Scratch, scratch_context};
 use crate::vmm_control::stand_in::MockVmmServer;
+use rustix::net::{Shutdown, shutdown};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +37,9 @@ impl Slots {
 
     /// A file nobody listens on, as a VMM that was killed leaves it.
     fn left_over(&self, slot: u8, name: &str) {
-        drop(UnixListener::bind(self.socket(slot, name)).unwrap());
+        let listener = UnixListener::bind(self.socket(slot, name)).unwrap();
+        // A child that another test starts has a copy of it until its program runs, and would listen on.
+        shutdown(&listener, Shutdown::Both).unwrap();
     }
 
     fn native(&self, slot: u8) -> MockVmmServer {

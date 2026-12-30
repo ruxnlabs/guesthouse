@@ -49,6 +49,8 @@ const DEFAULT_ROUNDS: u64 = 20_000;
 const DEFAULT_SEED: u64 = 0x4b4f_534d_4255_5339;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const LINUX_ENODEV: i32 = -19;
+/// No place a ring gets to.
+const FS_NOT_RESET: u64 = u64::MAX;
 
 fn setting(name: &str, default: u64) -> u64 {
     env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
@@ -791,6 +793,11 @@ fn guesthouse_bus_services_survive_concurrent_shm_corruption_and_reset() {
         "InputService accepted only {total_input_pushed} events during fuzzing (min {min_input})"
     );
 
+    // The FS worker resets by itself, and may do so after headers that were never corrupted are looked at.
+    // Only a machine's reset takes this back, in the last ring it empties.
+    let fs_not_hdr = fs_view.hdr(GH_FS_NOTIFY_RING_OFF as usize);
+    fs_not_hdr.tail.store(FS_NOT_RESET, Ordering::Release);
+
     // Final reset must heal all five services cleanly after stopping hostile guest writes.
     host.vm_state_change(true);
     host.reset();
@@ -890,14 +897,14 @@ fn guesthouse_bus_services_survive_concurrent_shm_corruption_and_reset() {
     let fs_ctrl = fs_view.fs_ctrl();
     let fs_req_hdr = fs_view.hdr(GH_FS_REQ_RING_OFF as usize);
     let fs_rep_hdr = fs_view.hdr(GH_FS_REP_RING_OFF as usize);
-    let fs_not_hdr = fs_view.hdr(GH_FS_NOTIFY_RING_OFF as usize);
     wait_until("fs reset heal", || {
-        fs_ctrl.magic.load(Ordering::Acquire) == GH_FS_CTRL_MAGIC
+        fs_not_hdr.tail.load(Ordering::Acquire) != FS_NOT_RESET
+            && fs_ctrl.magic.load(Ordering::Acquire) == GH_FS_CTRL_MAGIC
             && fs_req_hdr.magic.load(Ordering::Acquire) == GH_BUS_RING_MAGIC
             && fs_rep_hdr.magic.load(Ordering::Acquire) == GH_BUS_RING_MAGIC
             && fs_not_hdr.magic.load(Ordering::Acquire) == GH_BUS_RING_MAGIC
+            && fs_req_hdr.capacity.load(Ordering::Acquire) == GH_FS_RING_CAPACITY
     });
-    assert_eq!(fs_req_hdr.capacity.load(Ordering::Acquire), GH_FS_RING_CAPACITY);
     let req_tail = fs_req_hdr.tail.load(Ordering::Acquire);
     let rep_head_before = fs_rep_hdr.head.load(Ordering::Acquire);
     fs_req_hdr.head.store(req_tail, Ordering::Release);
