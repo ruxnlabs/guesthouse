@@ -23,9 +23,10 @@ apt-get -q -y install --no-install-recommends \
 	glslang-tools spirv-tools spirv-tools-dev llvm-21-dev clang-21 lld-21 \
 	libclang-21-dev libclang-cpp21-dev libclc-21-dev libllvmspirvlib-21-dev \
 	libvulkan-dev libdrm-dev libexpat1-dev libudev-dev libwayland-dev wayland-protocols \
-	libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev \
-	libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-randr0-dev \
-	libxcb-keysyms1-dev libxshmfence-dev libzstd-dev zlib1g-dev libdisplay-info-dev
+	libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxcb1-dev libxcb-dri3-dev \
+	libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-randr0-dev \
+	libxcb-keysyms1-dev libxshmfence-dev libxxf86vm-dev libxrandr-dev \
+	libwayland-egl-backend-dev libzstd-dev zlib1g-dev libdisplay-info-dev
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
