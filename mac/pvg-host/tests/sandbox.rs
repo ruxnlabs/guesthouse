@@ -882,7 +882,7 @@ fn t_jail_pvg_lens_preopened_fd_writes_under_seatbelt() {
 
     // Pre-open the Lens log FD in `root_real` strictly BEFORE Seatbelt, while keeping `root_real`
     // completely excluded from Seatbelt's `writable_dirs`.
-    let mut session = LensSession::open_with_limit(&root_real, "lens-sandbox-vm", DEFAULT_MAX_FILE_BYTES)
+    let mut session = LensSession::open_raw_with_limit(&root_real, "lens-sandbox-vm", DEFAULT_MAX_FILE_BYTES)
         .expect("open lens session pre-sandbox");
     let mut log_reader = File::open(root_real.join(LENS_EVENTS_FILE)).expect("open lens reader pre-sandbox");
     let handle = session.handle();

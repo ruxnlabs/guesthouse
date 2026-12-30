@@ -471,6 +471,34 @@ fn rotate_lens_log_fails_closed_when_enabled_and_removal_fails() {
 }
 
 #[test]
+fn rotate_lens_log_preserves_non_empty_previous_run_in_slot1_and_replaces_symlink() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let run_dir = dir.path().join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let log_path = run_dir.join(LENS_EVENTS_FILE);
+    let prev_path = run_dir.join(LENS_EVENTS_PREVIOUS_FILE);
+    let target = dir.path().join("untouched.jsonl");
+    fs::write(&target, "keep\n").unwrap();
+    symlink(&target, &prev_path).unwrap();
+    fs::write(&log_path, "{\"id\":\"h1-1\",\"kind\":\"vm.pause\"}\n").unwrap();
+    fs::set_permissions(&log_path, Permissions::from_mode(0o644)).unwrap();
+
+    rotate_lens_log("win-rot1", &run_dir, true).unwrap();
+    assert!(!log_path.exists());
+    let prev_meta = fs::symlink_metadata(&prev_path).unwrap();
+    assert!(prev_meta.file_type().is_file());
+    assert_eq!(prev_meta.permissions().mode() & 0o777, OWNER_ONLY);
+    assert_eq!(fs::read_to_string(&prev_path).unwrap(), "{\"id\":\"h1-1\",\"kind\":\"vm.pause\"}\n");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+
+    // Empty lens-events.jsonl is removed without clobbering .1.jsonl.
+    fs::write(&log_path, "").unwrap();
+    rotate_lens_log("win-rot1", &run_dir, true).unwrap();
+    assert!(!log_path.exists());
+    assert_eq!(fs::read_to_string(&prev_path).unwrap(), "{\"id\":\"h1-1\",\"kind\":\"vm.pause\"}\n");
+}
+
+#[test]
 fn apply_lens_env_sets_variables_only_when_enabled() {
     let mut off = Command::new("/usr/bin/true");
     apply_lens_env_for(&mut off, false, "win-id");

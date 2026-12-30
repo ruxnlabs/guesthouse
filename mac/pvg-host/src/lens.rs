@@ -389,6 +389,12 @@ impl LensSession {
         Ok(Self { inner: Arc::new(LensInner::new()), log: Arc::new(Mutex::new(Some(log))), flusher: None })
     }
 
+    /// Like [`Self::open_with_limit`], with raw per-frame `gpu.present` emission (no 1-second rollup).
+    pub fn open_raw_with_limit(run_dir: &Path, vm_name: &str, max_bytes: u64) -> io::Result<Self> {
+        let log = LensLog::open(run_dir, vm_name, max_bytes)?.with_present_rollup(false);
+        Ok(Self { inner: Arc::new(LensInner::new()), log: Arc::new(Mutex::new(Some(log))), flusher: None })
+    }
+
     pub fn handle(&self) -> LensHandle {
         LensHandle(Some(Arc::clone(&self.inner)))
     }
@@ -485,6 +491,7 @@ fn run_flusher(inner: Arc<LensInner>, mut log: LensLog, sample_interval: Duratio
 
         if now >= next_sample {
             next_sample = now + sample_interval;
+            log.flush_rollup_if_over(monotonic_raw_ns());
             inner.poll_kosm_faults();
             let was_active = inner.active.swap(false, Ordering::AcqRel);
             let hostmem_bytes = inner.hostmem_bytes.load(Ordering::Relaxed);

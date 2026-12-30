@@ -12,7 +12,8 @@ mod support;
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::protocol::Response;
 use guesthouse_helper_mac::lens_log::{
-    DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE, LensEvent, LensLog, MAX_EVENT_LINE_BYTES, StampedEvent,
+    DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensEvent, LensLog,
+    MAX_EVENT_LINE_BYTES, RotationMode, StampedEvent,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -245,7 +246,10 @@ fn event(n: u64) -> (LensEvent, &'static str, Value) {
 /// One of the processes that write at once: opens the log, says so, and starts when all have.
 fn write_at_once(root: &Path) {
     let max_bytes: u64 = env::var(MAX_BYTES).unwrap().parse().unwrap();
-    let mut log = LensLog::open(root, VM, max_bytes).unwrap();
+    let mut log = LensLog::open(root, VM, max_bytes)
+        .unwrap()
+        .with_rotation_mode(RotationMode::StopAtCap)
+        .with_present_rollup(false);
     fs::write(root.join(format!("ready-{}", std::process::id())), b"").unwrap();
     let go = root.join("go");
     let deadline = Instant::now() + WAIT;
@@ -292,11 +296,22 @@ fn run_writers(test: &str, root: &Path, max_bytes: u64) -> Vec<u32> {
     pids
 }
 
-fn assert_events_whole(rows: &[Value]) {
+fn assert_events_whole(rows: &[Value], expected_full_cap: Option<u64>) {
+    let mut full_count = 0usize;
     for row in rows {
+        if row["kind"] == "log.full" {
+            let cap = expected_full_cap.expect("unexpected log.full row in uncapped log");
+            assert_eq!(row["data"], json!({"max_bytes": cap}));
+            full_count += 1;
+            continue;
+        }
         let (_, kind, data) = event(id_of(row).1);
         assert_eq!((&row["kind"], &row["data"]), (&json!(kind), &data));
     }
+    assert!(
+        full_count <= usize::from(expected_full_cap.is_some()),
+        "unexpected number of log.full rows: {full_count}"
+    );
 }
 
 #[test]
@@ -312,7 +327,7 @@ fn multiprocess_concurrent_writers_produce_valid_v1_jsonl_with_zero_interleaving
     let (rows, counts) = rows_of(&root.0, VM);
     assert_eq!(rows.len() as u64, WRITERS as u64 * EVENTS);
     assert_eq!(counts, pids.iter().map(|&pid| (pid, EVENTS)).collect());
-    assert_events_whole(&rows);
+    assert_events_whole(&rows, None);
 
     const CAP: u64 = 8192;
     let root = Root::new("cap");
@@ -322,7 +337,7 @@ fn multiprocess_concurrent_writers_produce_valid_v1_jsonl_with_zero_interleaving
     assert!(bytes <= CAP, "{bytes} bytes are over the shared cap");
     assert!(bytes > CAP - 512, "{bytes} bytes: the writers stopped before the cap");
     assert!(counts.keys().all(|pid| pids.contains(pid)), "{counts:?} of {pids:?}");
-    assert_events_whole(&rows);
+    assert_events_whole(&rows, Some(CAP));
 }
 
 const LIFECYCLE: &str =
@@ -418,7 +433,9 @@ fn graphics_wrapper(root: &Path) -> PathBuf {
 /// The graphics process's own row, in the run folder it is started in and under the name it is given.
 fn write_graphics_row(root: &Path) {
     let name = env::var(LENS_VM_NAME).unwrap();
-    let mut log = LensLog::open(&env::current_dir().unwrap(), &name, DEFAULT_MAX_FILE_BYTES).unwrap();
+    let mut log = LensLog::open(&env::current_dir().unwrap(), &name, DEFAULT_MAX_FILE_BYTES)
+        .unwrap()
+        .with_present_rollup(false);
     assert!(log.write_event(StampedEvent::now(event(7).0)));
     fs::write(root.join("graphics/writer.pid"), std::process::id().to_string()).unwrap();
 }
@@ -466,13 +483,15 @@ fn live_with_lens(root: &Path) {
     assert!(pauses[1]["paused_ms"].as_u64().is_some_and(|ms| ms >= 10), "{}", pauses[1]);
 }
 
-/// The next fresh start, no longer asked for: the last run's log goes and none takes its place.
+/// The next fresh start, no longer asked for: the last run's log rotates to `.1.jsonl` and no active log takes its place.
 fn start_fresh_without_lens(root: &Path) {
     let machine = Machine::new(root);
     let log = machine.run_dir().join(LENS_EVENTS_FILE);
+    let prev = machine.run_dir().join(LENS_EVENTS_PREVIOUS_FILE);
     assert!(log.is_file(), "the last run's log must still be there");
     machine.go("start", "running");
-    assert!(!log.exists(), "a fresh start must remove the last run's log");
+    assert!(!log.exists(), "a fresh start must rotate the last run's log away");
+    assert!(prev.is_file(), "a fresh start must preserve the last run's non-empty log in .1.jsonl");
     assert_eq!(machine.graphics_saw(), "");
     machine.end();
     assert!(!log.exists());

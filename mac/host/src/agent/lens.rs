@@ -17,8 +17,8 @@ use super::{Agent, Slot, lock};
 use crate::environment;
 use crate::store;
 use guesthouse_helper_mac::lens_log::{
-    DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE, LensEvent, LensLog, StampedEvent, is_unsafe_path_error,
-    monotonic_raw_ms,
+    DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensEvent, LensLog, StampedEvent,
+    is_unsafe_path_error, monotonic_raw_ms,
 };
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions, Permissions};
@@ -501,21 +501,40 @@ pub(crate) fn remove_pause_stamp(run_dir: &Path) {
     }
 }
 
-/// Removes the previous run's pause stamp and `lens-events.jsonl` on a fresh start.
-/// Leaves non-regular paths untouched so `LensLog::open` rejects them fail-closed.
-/// When `lens_enabled` is true, a removal/inspect failure aborts the fresh start so two runs
+/// Rotates the previous run's non-empty regular `lens-events.jsonl` to `lens-events.1.jsonl`
+/// (mode `0600`, aligning with Linux `#1675`) and removes any stale pause stamp on a fresh start.
+/// Unlinks empty regular logs so the fresh run always gets a new inode without clobbering `.1.jsonl`.
+/// Leaves non-regular or multi-link paths untouched so `LensLog::open` rejects them fail-closed.
+/// When `lens_enabled` is true, a rotation/inspect failure aborts the fresh start so two runs
 /// never silently mix into one unrotated log.
 pub(super) fn rotate_lens_log(id: &str, run_dir: &Path, lens_enabled: bool) -> Result<(), String> {
     remove_pause_stamp(run_dir);
     let lens_path = run_dir.join(LENS_EVENTS_FILE);
+    let prev_path = run_dir.join(LENS_EVENTS_PREVIOUS_FILE);
     match fs::symlink_metadata(&lens_path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            if let Err(error) = fs::remove_file(&lens_path)
-                && error.kind() != ErrorKind::NotFound
-            {
-                eprintln!("guesthouse-agent: {id}: cannot remove old {}: {error}", lens_path.display());
-                if lens_enabled {
-                    return Err(format!("Cannot rotate old Lens event log: {error}"));
+        Ok(meta) if meta.file_type().is_file() && meta.nlink() == 1 => {
+            if meta.len() == 0 {
+                if let Err(error) = fs::remove_file(&lens_path)
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    eprintln!("guesthouse-agent: {id}: cannot remove old {}: {error}", lens_path.display());
+                    if lens_enabled {
+                        return Err(format!("Cannot rotate old Lens event log: {error}"));
+                    }
+                }
+            } else {
+                let _ = fs::set_permissions(&lens_path, Permissions::from_mode(OWNER_ONLY));
+                if let Err(error) = fs::rename(&lens_path, &prev_path)
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "guesthouse-agent: {id}: cannot rotate {} to {}: {error}",
+                        lens_path.display(),
+                        prev_path.display()
+                    );
+                    if lens_enabled {
+                        return Err(format!("Cannot rotate old Lens event log: {error}"));
+                    }
                 }
             }
         }

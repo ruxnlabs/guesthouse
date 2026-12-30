@@ -78,7 +78,7 @@ fn ring_buffer_caps_at_capacity_dropping_oldest_and_drains_on_drop() {
     let dir = temp_dir("ring-cap");
     let total = LENS_EVENT_BUFFER_CAP + 52;
     {
-        let session = LensSession::open_with_limit(&dir, "win11", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let session = LensSession::open_raw_with_limit(&dir, "win11", DEFAULT_MAX_FILE_BYTES).unwrap();
         let handle = session.handle();
         assert!(handle.is_enabled());
         for seq in 0..total as u64 {
@@ -102,7 +102,7 @@ fn present_now_uses_monotonic_raw_ns_and_nullable_gpu_ns() {
     let dir = temp_dir("present-now");
     let before = monotonic_raw_ns();
     {
-        let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let session = LensSession::open_raw_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
         let h = session.handle();
         let surf = ShownSurface { mapping: 1, width: 1920, height: 1080, pitch: 7680 };
         h.present_now(10, 1, surf, true, None);
@@ -133,7 +133,7 @@ fn present_now_uses_monotonic_raw_ns_and_nullable_gpu_ns() {
 fn flusher_thread_drains_concurrent_events_and_samples_vram() {
     let dir = temp_dir("flusher");
     {
-        let mut session = LensSession::open_with_limit(&dir, "win11", DEFAULT_MAX_FILE_BYTES).unwrap();
+        let mut session = LensSession::open_raw_with_limit(&dir, "win11", DEFAULT_MAX_FILE_BYTES).unwrap();
         let handle = session.handle();
         handle.set_hostmem_bytes(64 << 20);
         session.start_flusher_with_interval(Duration::from_millis(25));
@@ -167,6 +167,26 @@ fn flusher_thread_drains_concurrent_events_and_samples_vram() {
     assert!(text.contains(&format!("\"hostmem_bytes\":{}", 64u64 << 20)));
     assert!(text.contains("\"cap_bytes\":null"), "{text}");
     assert!(!text.contains("\"cap_exceeded\""), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn flusher_thread_writes_the_frames_before_a_silence_while_it_lasts() {
+    let dir = temp_dir("silence");
+    let mut session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+    session.start_flusher_with_interval(Duration::from_millis(25));
+    for seq in 0..5 {
+        session.handle().record_frame_done(seq, monotonic_raw_ns(), 0, 1, 1, true, None);
+    }
+    let log = dir.join(LENS_EVENTS_FILE);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(&log).unwrap().contains("\"layer\":\"rollup\"") {
+        assert!(Instant::now() < until, "the window is long over");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(session);
+    let text = fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("\"layer\":\"rollup\"").count(), 1, "{text}");
     fs::remove_dir_all(dir).unwrap();
 }
 
