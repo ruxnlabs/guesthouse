@@ -11,7 +11,8 @@
 
 use guesthouse_helper_mac::jail;
 use guesthouse_helper_mac::lens_log::{
-    LENS_EVENTS_FILE, LensEvent, LensLog, MAX_EVENT_LINE_BYTES, StampedEvent,
+    LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, LensEvent, LensLog, MAX_EVENT_LINE_BYTES, RotationMode,
+    StampedEvent,
 };
 use std::env;
 use std::ffi::{c_char, c_int};
@@ -503,7 +504,10 @@ fn seatbelt_child_and_unconfined_parent_concurrent_cap_enforcement() {
 
     let mut parent_rows = Vec::new();
     for (round, run) in runs.iter().enumerate() {
-        let mut log = LensLog::open(run, CAP_VM, CAP).unwrap();
+        let mut log = LensLog::open(run, CAP_VM, CAP)
+            .unwrap()
+            .with_rotation_mode(RotationMode::StopAtCap)
+            .with_present_rollup(false);
         parent_rows.push(fill_together(&mut log, &cache, round, "parent", "child"));
     }
     let status = child.wait_bounded(WAIT, said);
@@ -546,8 +550,14 @@ fn seatbelt_child_and_unconfined_parent_concurrent_cap_enforcement() {
 fn sandboxed_cap_writer(root: &Path) {
     let cache = root.join("cache");
     let run = |round: usize| root.join(format!("run-{round}"));
-    let mut logs: Vec<LensLog> =
-        (0..ROUNDS).map(|round| LensLog::open(&run(round), CAP_VM, CAP).unwrap()).collect();
+    let mut logs: Vec<LensLog> = (0..ROUNDS)
+        .map(|round| {
+            LensLog::open(&run(round), CAP_VM, CAP)
+                .unwrap()
+                .with_rotation_mode(RotationMode::StopAtCap)
+                .with_present_rollup(false)
+        })
+        .collect();
     let probe = File::open(run(0).join(LENS_EVENTS_FILE)).unwrap();
 
     jail::pvg_host(std::slice::from_ref(&cache), &[]).unwrap().expect("the sandbox must be on");
@@ -566,4 +576,83 @@ fn sandboxed_cap_writer(root: &Path) {
     for (round, log) in logs.iter_mut().enumerate() {
         fill_together(log, &cache, round, "child", "parent");
     }
+}
+
+#[test]
+fn seatbelt_child_ring2_rotation_and_one_second_rollup_preserve_late_fault() {
+    const NAME: &str = "seatbelt_child_ring2_rotation_and_one_second_rollup_preserve_late_fault";
+    /// With these there is one rotation, and no second one, which would take the frames' rows away.
+    const FILE_CAP: u64 = 1536;
+    const LATE_FAULTS: u64 = 4;
+    if env::var(CHILD_VAR).as_deref() == Ok(NAME) {
+        let root = PathBuf::from(env::var_os(ROOT_VAR).unwrap());
+        let cache = root.join("cache");
+        let run = root.join("run");
+        let mut log = LensLog::open(&run, "ring2-vm", FILE_CAP).unwrap();
+        jail::pvg_host(std::slice::from_ref(&cache), &[]).unwrap().expect("the sandbox must be on");
+        assert!(is_sandboxed(std::process::id()));
+        assert!(refused(fs::File::create(run.join("blocked.txt"))));
+
+        let mut mono = 1_000_000_000u64;
+        for i in 0..120u64 {
+            let delta = if i == 40 { 55_000_000 } else { 16_666_667 };
+            mono += delta;
+            assert!(log.write_event(StampedEvent {
+                ts_ns: 1_700_000_000_000_000_000 + mono,
+                event: LensEvent::GpuPresent {
+                    seq: i,
+                    present_time: mono,
+                    slot: Some(0),
+                    width: 1920,
+                    height: 1080,
+                    zero_copy: true,
+                    gpu_ns: None,
+                },
+            }));
+        }
+        for i in 0..LATE_FAULTS {
+            assert!(log.write_event(StampedEvent {
+                ts_ns: 1_700_000_005_000_000_000 + i,
+                event: LensEvent::GpuFault {
+                    space: Some(i),
+                    stopped: i + 1 == LATE_FAULTS,
+                    reason: "late_fault",
+                    code: Some(3),
+                },
+            }));
+        }
+        drop(log);
+        return;
+    }
+
+    let root = Root::new("ring2");
+    let cache = root.0.join("cache");
+    let run = root.0.join("run");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&run).unwrap();
+    let output = File::create(root.0.join("child.txt")).unwrap();
+    let mut child = ChildGuard::new(
+        Command::new(env::current_exe().unwrap())
+            .env(CHILD_VAR, NAME)
+            .env(ROOT_VAR, &root.0)
+            .env_remove("GUESTHOUSE_JAIL")
+            .args(["--exact", NAME, "--nocapture"])
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap(),
+    );
+    let said = || fs::read_to_string(root.0.join("child.txt")).unwrap_or_default();
+    let status = child.wait_bounded(WAIT, said);
+    assert!(status.success(), "ring2 child failed ({status:?}):\n{}", said());
+
+    let active = fs::read_to_string(run.join(LENS_EVENTS_FILE)).unwrap();
+    let prev = fs::read_to_string(run.join(LENS_EVENTS_PREVIOUS_FILE)).unwrap();
+    assert!(active.len() as u64 <= FILE_CAP && prev.len() as u64 <= FILE_CAP);
+    assert!(!prev.is_empty(), "expected post-Seatbelt Ring2 rotation into .1.jsonl");
+    let combined = format!("{prev}{active}");
+    assert!(combined.contains("\"layer\":\"rollup\""), "{combined}");
+    assert!(combined.contains("\"layer\":\"frame_done\""), "{combined}");
+    assert!(active.contains("\"reason\":\"late_fault\""), "{active}");
+    assert_eq!(combined.matches("\"reason\":\"late_fault\"").count() as u64, LATE_FAULTS, "{combined}");
 }

@@ -1,46 +1,48 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Optional, off-by-default JSONL event writer for L0 Lens telemetry on macOS.
 //!
-//! Opens `<run_folder>/lens-events.jsonl` (mode `0600`, `O_NOFOLLOW`, `O_CLOEXEC`, regular
-//! single-link file verified) once before `guesthouse-pvg-host` enters its Seatbelt sandbox so
-//! runtime writes never need `open` or `rename` under `<run_folder>`.
+//! Pre-opens BOTH `<run_folder>/lens-events.jsonl` (`slots[0]`) and
+//! `<run_folder>/lens-events.1.jsonl` (`slots[1]`) (mode `0600`, `O_NOFOLLOW`, `O_CLOEXEC`,
+//! `O_NONBLOCK`, regular single-link file verified) once before `guesthouse-pvg-host` enters its
+//! Seatbelt sandbox so runtime writes and rotation never need `open`, `rename`, `unlink`, or
+//! `fstat` under `<run_folder>`.
 //!
-//! Both `guesthouse-pvg-host` (GPU telemetry) and `guesthouse-host-mac` (`vm.pause` and host-side
-//! graphics-helper exit events) may append to the same file concurrently. Each record is capped at
-//! 4096 UTF-8 bytes (excluding the trailing newline), coordinated via a bounded exclusive `flock`
-//! on the open descriptor plus a single `O_APPEND` `write(2)` syscall, and total file growth stops
-//! cleanly at `max_bytes` (default 16 MiB) across all writers. For logs at or above 8 MiB,
-//! high-rate `gpu.present` rows stop at 75% of the cap (12 MiB of 16 MiB) with a single
-//! `log.reduced` notice so `gpu.vram`, faults, queue stalls, cap-exceedance events, and VM pause
-//! transitions retain dedicated headroom. Room for one closing `log.full` line is reserved from
-//! log open.
+//! By default (`RotationMode::Ring2` + 1-second `gpu.present` rollups):
+//! - Routine `gpu.present` frames aggregate into compact 1-second rollup rows
+//!   (`data.layer == "rollup"`).
+//! - Slow spikes (`> 40 ms`), `gpu.vram`, `gpu.fault`, `gpu.queue_stall`, and `vm.pause` pass
+//!   through immediately, and VM pause/resume resets the monotonic frame-delta anchor.
+//! - A `gpu.fault` or `gpu.queue_stall` comes after the rollup of the frames before it, and a window
+//!   that no frame came to end is written once it is over.
+//! - When `slots[0]` reaches `max_bytes`, it rotates in place into `slots[1]` using ONLY `flock`,
+//!   `lseek`, `pread`, `write`, and `ftruncate`.
+//!
+//! `RotationMode::StopAtCap` preserves bounded single-file growth stopping at `max_bytes` with
+//! `log.reduced` (75% cutoff for raw `gpu.present` when `max_bytes >= 8 MiB`) and `log.full`.
 
+mod event;
+
+use event::format_event;
+pub use event::{LensEvent, StampedEvent};
+pub use guesthouse_lens_l0::{
+    DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, MAX_EVENT_LINE_BYTES,
+    PRESENT_BUDGET_MIN_FILE_BYTES, RotationMode, escape_json, is_unsafe_path_error,
+};
+use guesthouse_lens_l0::{
+    FLOCK_WAIT_LIMIT, FlockGuard, LOG_FULL_KIND, LOG_REDUCED_KIND, PRESENT_KIND, PresentRollup,
+    TAIL_INSPECT_BYTES, file_marker_flags, format_host_line, full_line_data, max_full_line_bytes,
+    open_safe_slot, range_contains_needle, reduced_line_data, rotate_slots_in_place, seek_end_raw,
+    truncate_raw, verify_or_repair_tail_locked, write_all_raw,
+};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const LENS_EVENTS_FILE: &str = "lens-events.jsonl";
-pub const MAX_EVENT_LINE_BYTES: usize = 4096;
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 << 20;
-/// Logs at or above this size reserve the last 25% of their byte budget for rare diagnostic events.
-pub const PRESENT_BUDGET_MIN_FILE_BYTES: u64 = 8 << 20;
-const OWNER_ONLY: u32 = 0o600;
-const FLOCK_WAIT_LIMIT: Duration = Duration::from_millis(100);
-const FLOCK_INITIAL_BACKOFF: Duration = Duration::from_micros(250);
-const FLOCK_MAX_BACKOFF: Duration = Duration::from_millis(2);
-const TAIL_INSPECT_BYTES: u64 = 64 * 1024;
-const PRESENT_KIND: &str = "gpu.present";
-const LOG_REDUCED_KIND: &str = "log.reduced";
-const LOG_FULL_KIND: &str = "log.full";
-const REDUCED_MARKER_NEEDLE: &[u8] = b"\"kind\":\"log.reduced\"";
-const LEGACY_TRUNCATED_MARKER_NEEDLE: &[u8] = b"\"layer\":\"truncated\"";
-const FULL_MARKER_NEEDLE: &[u8] = b"\"kind\":\"log.full\"";
+const VM_PAUSE_NEEDLE: &[u8] = b"\"kind\":\"vm.pause\"";
 
 #[derive(Default)]
 struct InodeCoord {
@@ -77,84 +79,9 @@ pub fn monotonic_raw_ms() -> u64 {
     monotonic_raw_ns() / 1_000_000
 }
 
-/// Returns `true` when opening the Lens log failed because the target path was not a safe regular
-/// single-link file (for example a symlink `ELOOP`, FIFO `ENXIO`, directory `EISDIR`, or hardlink).
-pub fn is_unsafe_path_error(err: &io::Error) -> bool {
-    err.kind() == ErrorKind::InvalidInput
-        || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENXIO | libc::EISDIR))
-}
-
-/// Real, schema-conformant V1 host GPU and VM lifecycle events observed on macOS.
-///
-/// Every numeric payload is an integer or boolean, guaranteeing valid JSON without `NaN` or
-/// `Infinity` and without V1-prohibited `possible_causes` heuristics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LensEvent {
-    GpuPresent {
-        seq: u64,
-        /// Host monotonic clock in nanoseconds (`CLOCK_MONOTONIC_RAW`), captured at completion.
-        present_time: u64,
-        slot: Option<u32>,
-        width: u32,
-        height: u32,
-        zero_copy: bool,
-        /// Measured Metal GPU execution time in nanoseconds, or `None` when not GPU-measured.
-        gpu_ns: Option<u64>,
-    },
-    GpuVram {
-        /// Metal device `currentAllocatedSize`, or `None` when no Metal device is available.
-        used_bytes: Option<u64>,
-        /// Enforced VM VRAM cap in bytes, or `None` when no hard VM limit is enforced.
-        cap_bytes: Option<u64>,
-        /// Metal `recommendedMaxWorkingSetSize` advisory value, distinct from an enforced cap.
-        recommended_max_bytes: Option<u64>,
-        footprint_bytes: Option<u64>,
-        hostmem_bytes: u64,
-    },
-    /// Emitted only when an actual enforced VRAM cap is exceeded (`used + wanted > cap`).
-    VramCapExceeded {
-        wanted_bytes: u64,
-        used_bytes: u64,
-        cap_bytes: u64,
-    },
-    GpuFault {
-        space: Option<u64>,
-        stopped: bool,
-        reason: &'static str,
-        code: Option<i64>,
-    },
-    GpuQueueStall {
-        /// Guest context index when context-scoped, or `None` for host-wide export queues.
-        space: Option<u64>,
-        /// Queue index when known, or `None` when unavailable at the protocol boundary.
-        queue: Option<u32>,
-        /// Fence/sequence value when known, or `None` when unavailable.
-        fence_value: Option<u64>,
-        reason: &'static str,
-        slot: Option<u32>,
-        timeout_ms: Option<u64>,
-    },
-    VmPaused,
-    VmResumed {
-        /// Sleep-inclusive paused duration in milliseconds, or `None` when start time is unknown.
-        paused_ms: Option<u64>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StampedEvent {
-    pub ts_ns: u64,
-    pub event: LensEvent,
-}
-
-impl StampedEvent {
-    pub fn now(event: LensEvent) -> Self {
-        Self { ts_ns: now_ns(), event }
-    }
-}
-
 pub struct LensLog {
-    file: File,
+    /// Pre-opened `[active (lens-events.jsonl), archive (lens-events.1.jsonl)]` descriptors.
+    slots: [File; 2],
     inode: (u64, u64),
     vm_escaped: String,
     pid: u32,
@@ -165,54 +92,20 @@ pub struct LensLog {
     max_bytes: u64,
     event_limit: u64,
     high_rate_cap: u64,
+    rotation_mode: RotationMode,
+    rollup_presents: bool,
+    rollup: PresentRollup,
     high_rate_truncated: bool,
     full_emitted: bool,
     damaged: bool,
     warned_error: bool,
 }
 
-struct FlockGuard {
-    fd: libc::c_int,
-}
-
-impl FlockGuard {
-    fn acquire_bounded(fd: libc::c_int, limit: Duration) -> io::Result<Self> {
-        let start = Instant::now();
-        let mut backoff = FLOCK_INITIAL_BACKOFF;
-        loop {
-            // SAFETY: `fd` is an open file descriptor owned by `LensLog` for the duration of the call.
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(Self { fd });
-            }
-            let err = io::Error::last_os_error();
-            match err.kind() {
-                ErrorKind::Interrupted => continue,
-                ErrorKind::WouldBlock => {
-                    let elapsed = start.elapsed();
-                    if elapsed >= limit {
-                        return Err(err);
-                    }
-                    let remaining = limit.saturating_sub(elapsed);
-                    thread::sleep(backoff.min(remaining));
-                    backoff = (backoff * 2).min(FLOCK_MAX_BACKOFF);
-                }
-                _ => return Err(err),
-            }
-        }
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.fd` is still open while `FlockGuard` lives.
-        let _ = unsafe { libc::flock(self.fd, libc::LOCK_UN) };
-    }
-}
-
 impl LensLog {
-    /// Opens `<run_folder>/lens-events.jsonl` (mode `0600`, `O_NOFOLLOW`, `O_CLOEXEC`).
-    /// Call before Seatbelt locks down file opens in `guesthouse-pvg-host`.
+    /// Pre-opens `<run_folder>/lens-events.jsonl` and `<run_folder>/lens-events.1.jsonl` (mode
+    /// `0600`, `O_NOFOLLOW`, `O_CLOEXEC`, `O_NONBLOCK`). Defaults to `RotationMode::Ring2` and
+    /// 1-second `gpu.present` rollups. Call before Seatbelt locks down file opens in
+    /// `guesthouse-pvg-host`.
     pub fn open(run_folder: &Path, vm_name: &str, max_bytes: u64) -> io::Result<Self> {
         Self::open_from_seq(run_folder, vm_name, max_bytes, 1)
     }
@@ -224,29 +117,12 @@ impl LensLog {
         max_bytes: u64,
         start_seq: u64,
     ) -> io::Result<Self> {
-        let path = run_folder.join(LENS_EVENTS_FILE);
-        // `O_NONBLOCK` prevents blocking if a hostile FIFO was pre-placed at the path.
-        // Opening read+append (`O_RDWR | O_APPEND`) keeps pre-opened descriptor `pread(2)` tail
-        // validation working even inside macOS Seatbelt without requiring path reopens.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .create(true)
-            .append(true)
-            .mode(OWNER_ONLY)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&path)?;
-        let metadata = file.metadata()?;
-        if !metadata.file_type().is_file() || metadata.nlink() != 1 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "lens event log path must be a regular file with a single link",
-            ));
-        }
-        // Tighten permissions even when reopening an existing regular file with a looser mode.
-        file.set_permissions(Permissions::from_mode(OWNER_ONLY))?;
-        clear_nonblock(file.as_raw_fd());
-        let inode = (metadata.dev(), metadata.ino());
-        let mut written_bytes = metadata.len();
+        let active_path = run_folder.join(LENS_EVENTS_FILE);
+        let prev_path = run_folder.join(LENS_EVENTS_PREVIOUS_FILE);
+        let (mut active, inode, initial_len) = open_safe_slot(&active_path, true)?;
+        let (archive, _, _) = open_safe_slot(&prev_path, false)?;
+
+        let mut written_bytes = initial_len;
         let mut tail_verified = written_bytes == 0;
         let mut marker_scanned = written_bytes == 0;
         let mut repaired = false;
@@ -254,7 +130,7 @@ impl LensLog {
         let mut marker_seen = false;
         let mut full_seen = false;
         if written_bytes > 0 {
-            let outcome = inspect_and_repair_tail(&mut file, max_bytes);
+            let outcome = inspect_and_repair_tail(&mut active, max_bytes);
             written_bytes = outcome.len;
             tail_verified = outcome.verified;
             marker_scanned = outcome.marker_scanned;
@@ -287,7 +163,7 @@ impl LensLog {
             (entry.next_seq, entry.truncated_emitted, entry.full_emitted, entry.damaged)
         };
         Ok(Self {
-            file,
+            slots: [active, archive],
             inode,
             vm_escaped,
             pid,
@@ -298,6 +174,9 @@ impl LensLog {
             max_bytes,
             event_limit,
             high_rate_cap,
+            rotation_mode: RotationMode::Ring2,
+            rollup_presents: true,
+            rollup: PresentRollup::new(),
             high_rate_truncated,
             full_emitted,
             damaged,
@@ -305,15 +184,25 @@ impl LensLog {
         })
     }
 
-    /// Returns the OS `(st_dev, st_ino)` identity of this opened log file.
+    /// Returns the OS `(st_dev, st_ino)` identity of this opened active log file.
     pub fn file_identity(&self) -> (u64, u64) {
         self.inode
     }
 
-    /// Overrides the byte ceiling after which high-rate `gpu.present` events stop so `gpu.vram`
-    /// and higher-priority diagnostic events retain the remaining budget up to `max_bytes`.
+    /// Overrides the byte ceiling after which high-rate `gpu.present` events stop in `StopAtCap`
+    /// mode so `gpu.vram` and higher-priority diagnostic events retain headroom up to `max_bytes`.
     pub fn with_present_cap(mut self, present_cap: u64) -> Self {
         self.high_rate_cap = present_cap.min(self.max_bytes);
+        self
+    }
+
+    pub fn with_rotation_mode(mut self, mode: RotationMode) -> Self {
+        self.rotation_mode = mode;
+        self
+    }
+
+    pub fn with_present_rollup(mut self, enabled: bool) -> Self {
+        self.rollup_presents = enabled;
         self
     }
 
@@ -323,25 +212,193 @@ impl LensLog {
 
     /// Writes `item` while waiting at most `lock_budget` for the cross-process file lock.
     pub fn write_event_with_lock_budget(&mut self, item: StampedEvent, lock_budget: Duration) -> bool {
-        let is_high_rate = matches!(item.event, LensEvent::GpuPresent { .. });
-        if self.damaged
-            || self.full_emitted
-            || self.written_bytes >= self.max_bytes
-            || (is_high_rate && self.high_rate_truncated)
+        match item.event {
+            LensEvent::VmPaused => {
+                if self.rollup_presents
+                    && let Some(row) = self.rollup.on_pause()
+                {
+                    let _ = self.write_formatted(
+                        row.ts_ns,
+                        PRESENT_KIND,
+                        &row.to_data_json(),
+                        false,
+                        lock_budget,
+                    );
+                }
+                let (kind, data) = format_event(item.event);
+                self.write_formatted(item.ts_ns, kind, &data, false, lock_budget)
+            }
+            LensEvent::VmResumed { .. } => {
+                if self.rollup_presents {
+                    self.rollup.on_resume();
+                }
+                let (kind, data) = format_event(item.event);
+                self.write_formatted(item.ts_ns, kind, &data, false, lock_budget)
+            }
+            LensEvent::GpuPresent { present_time, .. } if self.rollup_presents => {
+                if self.is_stopped(false) {
+                    return false;
+                }
+                // Detect cross-process `vm.pause` rows written directly by `guesthouse-host-mac`
+                // (using only `lseek` + `flock` + `pread`) so `prev_frame_mono_ns` is reset BEFORE
+                // evaluating the new frame and no false post-resume `> 40 ms` spike is emitted.
+                self.sync_cross_process_pause(lock_budget);
+                let outcome = self.rollup.on_present(item.ts_ns, present_time);
+                let mut ok = true;
+                if let Some(row) = outcome.completed_rollup {
+                    ok &= self.write_formatted(
+                        row.ts_ns,
+                        PRESENT_KIND,
+                        &row.to_data_json(),
+                        false,
+                        lock_budget,
+                    );
+                }
+                if outcome.is_spike {
+                    let (kind, data) = format_event(item.event);
+                    ok &= self.write_formatted(item.ts_ns, kind, &data, false, lock_budget);
+                }
+                ok
+            }
+            _ => {
+                if matches!(item.event, LensEvent::GpuFault { .. } | LensEvent::GpuQueueStall { .. }) {
+                    self.flush_rollup_within(lock_budget);
+                }
+                let is_high_rate = matches!(item.event, LensEvent::GpuPresent { .. });
+                let (kind, data) = format_event(item.event);
+                self.write_formatted(item.ts_ns, kind, &data, is_high_rate, lock_budget)
+            }
+        }
+    }
+
+    /// Flushes any accumulated frames in the current partial 1-second rollup window.
+    pub fn flush_rollup(&mut self) {
+        self.flush_rollup_within(FLOCK_WAIT_LIMIT);
+    }
+
+    fn flush_rollup_within(&mut self, lock_budget: Duration) {
+        if self.rollup_presents
+            && let Some(row) = self.rollup.flush()
         {
+            let _ = self.write_formatted(row.ts_ns, PRESENT_KIND, &row.to_data_json(), false, lock_budget);
+        }
+    }
+
+    /// Writes the rollup window if it is over at `now_mono_ns` ([`monotonic_raw_ns`]) and no frame came
+    /// to end it, as when the guest stopped drawing.
+    pub fn flush_rollup_if_over(&mut self, now_mono_ns: u64) {
+        if self.rollup_presents
+            && let Some(row) = self.rollup.flush_if_over(now_mono_ns)
+        {
+            let _ =
+                self.write_formatted(row.ts_ns, PRESENT_KIND, &row.to_data_json(), false, FLOCK_WAIT_LIMIT);
+        }
+    }
+
+    /// Checks whether another process (such as `guesthouse-host-mac`) appended or rotated the
+    /// shared log with a `vm.pause` row since `self.written_bytes`, resetting `self.rollup` before
+    /// the next frame delta is computed. Uses only descriptor syscalls (`lseek`/`flock`/`pread`).
+    fn sync_cross_process_pause(&mut self, lock_budget: Duration) {
+        let fd0 = self.slots[0].as_raw_fd();
+        let Ok(probed_len) = seek_end_raw(fd0) else {
+            return;
+        };
+        if probed_len == self.written_bytes {
+            return;
+        }
+        let saw_pause = {
+            let Ok(_guard) = FlockGuard::acquire_bounded(fd0, lock_budget) else {
+                return;
+            };
+            let Ok(current_len) = seek_end_raw(fd0) else {
+                return;
+            };
+            if current_len == self.written_bytes {
+                false
+            } else {
+                let found = self.tail_saw_vm_pause_locked(self.written_bytes, current_len, lock_budget);
+                if current_len == 0 {
+                    self.written_bytes = 0;
+                    self.tail_verified = true;
+                } else if let Ok(clean_len) =
+                    verify_or_repair_tail_locked(fd0, current_len, &mut |len| truncate_raw(fd0, len))
+                {
+                    self.written_bytes = clean_len;
+                    self.tail_verified = true;
+                }
+                found
+            }
+        };
+        if saw_pause {
+            if let Some(row) = self.rollup.on_pause() {
+                let _ =
+                    self.write_formatted(row.ts_ns, PRESENT_KIND, &row.to_data_json(), false, lock_budget);
+            }
+            self.rollup.on_resume();
+        }
+    }
+
+    /// Scans cross-process bytes appended since `prev_len` (or the rotated archive tail when
+    /// `current_len < prev_len`) for `"kind":"vm.pause"`. Caller MUST hold `flock(slots[0])`.
+    fn tail_saw_vm_pause_locked(&self, prev_len: u64, current_len: u64, lock_budget: Duration) -> bool {
+        let fd0 = self.slots[0].as_raw_fd();
+        if current_len > prev_len {
+            let start = prev_len.max(current_len.saturating_sub(TAIL_INSPECT_BYTES));
+            return range_contains_needle(fd0, start, current_len, VM_PAUSE_NEEDLE);
+        }
+        if current_len < prev_len {
+            let start0 = current_len.saturating_sub(TAIL_INSPECT_BYTES);
+            if range_contains_needle(fd0, start0, current_len, VM_PAUSE_NEEDLE) {
+                return true;
+            }
+            let fd1 = self.slots[1].as_raw_fd();
+            if let Ok(_archive_guard) = FlockGuard::acquire_bounded(fd1, lock_budget)
+                && let Ok(len1) = seek_end_raw(fd1)
+                && len1 > 0
+            {
+                let start1 = len1.saturating_sub(TAIL_INSPECT_BYTES);
+                return range_contains_needle(fd1, start1, len1, VM_PAUSE_NEEDLE);
+            }
+        }
+        false
+    }
+
+    fn is_stopped(&self, is_high_rate: bool) -> bool {
+        if self.damaged {
+            return true;
+        }
+        match self.rotation_mode {
+            RotationMode::Ring2 => false,
+            RotationMode::StopAtCap => {
+                self.full_emitted
+                    || self.written_bytes >= self.max_bytes
+                    || (is_high_rate && self.high_rate_truncated)
+            }
+        }
+    }
+
+    fn write_formatted(
+        &mut self,
+        ts_ns: u64,
+        kind: &str,
+        data: &str,
+        is_high_rate: bool,
+        lock_budget: Duration,
+    ) -> bool {
+        if self.is_stopped(is_high_rate) {
             return false;
         }
-        let (kind, data) = format_event(item.event);
-        let fd = self.file.as_raw_fd();
+        let fd0 = self.slots[0].as_raw_fd();
         self.write_line_with(
-            item.ts_ns,
+            ts_ns,
             kind,
-            &data,
+            data,
             is_high_rate,
-            || FlockGuard::acquire_bounded(fd, lock_budget),
+            lock_budget,
+            || FlockGuard::acquire_bounded(fd0, lock_budget),
             |file| file.seek(SeekFrom::End(0)),
-            |bytes| write_all_raw(fd, bytes),
-            |len| truncate_raw(fd, len),
+            |bytes| write_all_raw(fd0, bytes),
+            |len| truncate_raw(fd0, len),
         )
     }
 
@@ -356,7 +413,7 @@ impl LensLog {
     pub fn write_events_until(&mut self, events: &[StampedEvent], deadline: Instant) -> usize {
         let mut written = 0usize;
         for &item in events {
-            if self.damaged || self.written_bytes >= self.max_bytes {
+            if self.is_stopped(false) {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -425,11 +482,7 @@ impl LensLog {
     }
 
     fn format_record(&self, id: u64, ts_ns: u64, kind: &str, data_json: &str) -> String {
-        format!(
-            "{{\"id\":\"h{}-{id}\",\"ts_ns\":{ts_ns},\"guest_ts_ns\":null,\"source\":\"host\",\
-             \"vm\":\"{}\",\"kind\":\"{kind}\",\"pid\":null,\"proc\":null,\"data\":{data_json}}}\n",
-            self.pid, self.vm_escaped
-        )
+        format_host_line(self.pid, &self.vm_escaped, id, ts_ns, kind, data_json)
     }
 
     fn warn_error_once(&mut self, detail: &str) {
@@ -446,6 +499,7 @@ impl LensLog {
         kind: &str,
         data_json: &str,
         is_high_rate: bool,
+        lock_budget: Duration,
         acquire_lock: FL,
         seek_end: FS,
         mut write_raw: FW,
@@ -467,32 +521,39 @@ impl LensLog {
                 return false;
             }
         };
-        let (id, damaged, truncated, full) = self.sync_shared_state();
-        if damaged || full || (is_high_rate && truncated) {
-            return false;
-        }
-        let line = self.format_record(id, ts_ns, kind, data_json);
-        if line.len() - 1 > MAX_EVENT_LINE_BYTES {
-            self.warn_error_once(&format!(
-                "dropping event {kind}: line of {} bytes exceeds {MAX_EVENT_LINE_BYTES}",
-                line.len() - 1
-            ));
+        let (_, damaged, truncated, full) = self.sync_shared_state();
+        if damaged || (self.rotation_mode == RotationMode::StopAtCap && (full || (is_high_rate && truncated)))
+        {
             return false;
         }
         // Measure the shared file end with `lseek`, not `fstat`: Seatbelt refuses `fstat` on this
         // pre-opened descriptor in `guesthouse-pvg-host`. On error, skip rather than guessing.
-        let mut current_len = match seek_end(&mut self.file) {
+        let mut current_len = match seek_end(&mut self.slots[0]) {
             Ok(len) => len,
             Err(error) => {
                 self.warn_error_once(&format!("skipping event {kind}: seek end failed ({error})"));
                 return false;
             }
         };
-        // If another process appended since our last verified write (or open-time inspection could
-        // not acquire the lock), verify the shared tail ends in '\n' before appending.
+        // If another process appended or rotated since our last verified write, check whether the
+        // new tail carried a `vm.pause` row (so intervening non-present writes like `gpu.vram`
+        // cannot hide a pause before the next frame) and verify the tail ends in '\n'.
+        let mut pause_rollup = None;
+        if current_len != self.written_bytes {
+            if self.rollup_presents
+                && self.tail_saw_vm_pause_locked(self.written_bytes, current_len, lock_budget)
+            {
+                pause_rollup = self.rollup.on_pause();
+                self.rollup.on_resume();
+            }
+            if current_len == 0 {
+                self.written_bytes = 0;
+                self.tail_verified = true;
+            }
+        }
         if current_len > 0 && (!self.tail_verified || current_len != self.written_bytes) {
-            let fd = self.file.as_raw_fd();
-            match verify_or_repair_tail_locked(fd, current_len, &mut truncate_to) {
+            let fd0 = self.slots[0].as_raw_fd();
+            match verify_or_repair_tail_locked(fd0, current_len, &mut truncate_to) {
                 Ok(clean_len) => {
                     current_len = clean_len;
                     self.written_bytes = clean_len;
@@ -504,47 +565,133 @@ impl LensLog {
                 }
             }
         }
-        if !self.marker_scanned && current_len > 0 {
-            let fd = self.file.as_raw_fd();
+        if let Some(row) = pause_rollup {
+            let rollup_data = row.to_data_json();
+            let _ = self.write_entry_locked(
+                row.ts_ns,
+                PRESENT_KIND,
+                &rollup_data,
+                false,
+                &mut current_len,
+                lock_budget,
+                &mut write_raw,
+                &mut truncate_to,
+            );
+        }
+        self.write_entry_locked(
+            ts_ns,
+            kind,
+            data_json,
+            is_high_rate,
+            &mut current_len,
+            lock_budget,
+            &mut write_raw,
+            &mut truncate_to,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_entry_locked<FW, FT>(
+        &mut self,
+        ts_ns: u64,
+        kind: &str,
+        data_json: &str,
+        is_high_rate: bool,
+        current_len: &mut u64,
+        lock_budget: Duration,
+        write_raw: &mut FW,
+        truncate_to: &mut FT,
+    ) -> bool
+    where
+        FW: FnMut(&[u8]) -> Result<(), (usize, io::Error)>,
+        FT: FnMut(u64) -> io::Result<()>,
+    {
+        let (id, damaged, truncated, full) = self.sync_shared_state();
+        if damaged || (self.rotation_mode == RotationMode::StopAtCap && (full || (is_high_rate && truncated)))
+        {
+            return false;
+        }
+        let line = self.format_record(id, ts_ns, kind, data_json);
+        if line.len() - 1 > MAX_EVENT_LINE_BYTES {
+            self.warn_error_once(&format!(
+                "dropping event {kind}: line of {} bytes exceeds {MAX_EVENT_LINE_BYTES}",
+                line.len() - 1
+            ));
+            return false;
+        }
+        if self.rotation_mode == RotationMode::Ring2 {
+            if (line.len() as u64) > self.max_bytes {
+                self.warn_error_once(&format!(
+                    "dropping event {kind}: line of {} bytes exceeds max_bytes {}",
+                    line.len(),
+                    self.max_bytes
+                ));
+                return false;
+            }
+            if current_len.saturating_add(line.len() as u64) > self.max_bytes {
+                let fd0 = self.slots[0].as_raw_fd();
+                let fd1 = self.slots[1].as_raw_fd();
+                if let Err(error) = rotate_slots_in_place(fd0, fd1, *current_len, lock_budget) {
+                    self.warn_error_once(&format!("rotating lens event log failed: {error}"));
+                    return false;
+                }
+                *current_len = 0;
+                self.written_bytes = 0;
+                self.tail_verified = true;
+            }
+            let ok = self.commit_line(id, *current_len, line.as_bytes(), write_raw, truncate_to);
+            if ok {
+                *current_len = self.written_bytes;
+            }
+            return ok;
+        }
+        if !self.marker_scanned && *current_len > 0 {
+            let fd0 = self.slots[0].as_raw_fd();
             self.marker_scanned = true;
-            let (reduced_seen, full_seen) = file_marker_flags(fd, current_len.min(self.max_bytes));
+            let (reduced_seen, full_seen) = file_marker_flags(fd0, (*current_len).min(self.max_bytes));
             if reduced_seen {
                 self.mark_shared_truncated();
             }
             if full_seen {
                 self.mark_shared_full();
-                self.written_bytes = current_len;
+                self.written_bytes = *current_len;
                 return false;
             }
         }
-        if current_len >= self.event_limit {
-            self.emit_full_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+        if *current_len >= self.event_limit {
+            self.emit_full_marker(id, ts_ns, *current_len, write_raw, truncate_to);
             self.mark_shared_full();
+            *current_len = self.written_bytes;
             return false;
         }
         if is_high_rate
             && self.high_rate_cap < self.max_bytes
-            && (current_len >= self.high_rate_cap
+            && (*current_len >= self.high_rate_cap
                 || current_len.saturating_add(line.len() as u64) > self.high_rate_cap)
         {
             if !self.high_rate_truncated {
-                let emitted =
-                    self.emit_reduced_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+                let emitted = self.emit_reduced_marker(id, ts_ns, *current_len, write_raw, truncate_to);
                 if emitted || self.damaged {
                     self.mark_shared_truncated();
-                } else if current_len >= self.event_limit {
-                    self.emit_full_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+                } else if *current_len >= self.event_limit {
+                    self.emit_full_marker(id, ts_ns, *current_len, write_raw, truncate_to);
                     self.mark_shared_full();
                 }
+                *current_len = self.written_bytes;
             }
             return false;
         }
         if current_len.saturating_add(line.len() as u64) > self.event_limit {
-            self.emit_full_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+            self.emit_full_marker(id, ts_ns, *current_len, write_raw, truncate_to);
             self.mark_shared_full();
+            *current_len = self.written_bytes;
             return false;
         }
-        self.commit_line(id, current_len, line.as_bytes(), &mut write_raw, &mut truncate_to)
+        let ok = self.commit_line(id, *current_len, line.as_bytes(), write_raw, truncate_to);
+        if ok {
+            *current_len = self.written_bytes;
+        }
+        ok
     }
 
     fn emit_reduced_marker<FW, FT>(
@@ -559,7 +706,12 @@ impl LensLog {
         FW: FnMut(&[u8]) -> Result<(), (usize, io::Error)>,
         FT: FnMut(u64) -> io::Result<()>,
     {
-        let data = format!("{{\"left_out\":[\"{PRESENT_KIND}\"],\"max_bytes\":{}}}", self.max_bytes);
+        if current_len > 0 && file_marker_flags(self.slots[0].as_raw_fd(), current_len.min(self.max_bytes)).0
+        {
+            self.written_bytes = current_len;
+            return true;
+        }
+        let data = reduced_line_data(self.max_bytes);
         let marker = self.format_record(id, ts_ns, LOG_REDUCED_KIND, &data);
         if marker.len() - 1 > MAX_EVENT_LINE_BYTES
             || current_len.saturating_add(marker.len() as u64) > self.event_limit
@@ -581,7 +733,12 @@ impl LensLog {
         FW: FnMut(&[u8]) -> Result<(), (usize, io::Error)>,
         FT: FnMut(u64) -> io::Result<()>,
     {
-        let data = format!("{{\"max_bytes\":{}}}", self.max_bytes);
+        if current_len > 0 && file_marker_flags(self.slots[0].as_raw_fd(), current_len.min(self.max_bytes)).1
+        {
+            self.written_bytes = current_len;
+            return false;
+        }
+        let data = full_line_data(self.max_bytes);
         let marker = self.format_record(id, ts_ns, LOG_FULL_KIND, &data);
         if marker.len() - 1 > MAX_EVENT_LINE_BYTES
             || current_len.saturating_add(marker.len() as u64) > self.max_bytes
@@ -616,8 +773,6 @@ impl LensLog {
                 if partial > 0
                     && let Err(trunc_err) = truncate_to(current_len)
                 {
-                    // Stop appending on this file rather than gluing or terminating an unknown
-                    // partial JSON/UTF-8 fragment.
                     self.mark_shared_damaged();
                     self.warn_error_once(&format!(
                         "writing event log ({error}); rollback truncate failed ({trunc_err}); halting further writes"
@@ -631,6 +786,12 @@ impl LensLog {
     }
 }
 
+impl Drop for LensLog {
+    fn drop(&mut self) {
+        self.flush_rollup();
+    }
+}
+
 struct TailInspect {
     len: u64,
     verified: bool,
@@ -641,111 +802,6 @@ struct TailInspect {
     full_seen: bool,
 }
 
-fn pread_exact(fd: libc::c_int, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        let off = libc::off_t::try_from(offset)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "offset exceeds off_t"))?;
-        // SAFETY: `buf` points to `buf.len()` writable bytes for the duration of `pread`.
-        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), off) };
-        if n > 0 {
-            let read = n as usize;
-            offset = offset.saturating_add(read as u64);
-            buf = &mut buf[read..];
-        } else if n == 0 {
-            return Err(io::Error::new(ErrorKind::UnexpectedEof, "unexpected EOF in pread"));
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() != ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Verifies under `flock` that byte `current_len - 1` is `'\n'`. If another process left an
-/// incomplete trailing fragment, trims back to the last complete newline or returns `Err` if
-/// repair fails so no writer concatenates onto a partial JSON row.
-fn verify_or_repair_tail_locked<FT>(
-    fd: libc::c_int,
-    current_len: u64,
-    truncate_to: &mut FT,
-) -> io::Result<u64>
-where
-    FT: FnMut(u64) -> io::Result<()>,
-{
-    let mut last = [0u8; 1];
-    pread_exact(fd, current_len - 1, &mut last)?;
-    if last[0] == b'\n' {
-        return Ok(current_len);
-    }
-    let read_len = current_len.min(TAIL_INSPECT_BYTES) as usize;
-    let start = current_len - read_len as u64;
-    let mut buf = vec![0u8; read_len];
-    pread_exact(fd, start, &mut buf)?;
-    let clean_len = if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
-        start + last_nl as u64 + 1
-    } else if start == 0 {
-        0
-    } else {
-        return Err(io::Error::new(ErrorKind::InvalidData, "incomplete tail exceeds inspect window"));
-    };
-    truncate_to(clean_len)?;
-    Ok(clean_len)
-}
-
-/// Scans `[0, scan_len)` in bounded chunks via `pread` for an existing high-rate truncation
-/// notice so helper restarts never emit duplicates even after > 64 KiB of later diagnostics.
-fn file_marker_flags(fd: libc::c_int, scan_len: u64) -> (bool, bool) {
-    let max_needle =
-        REDUCED_MARKER_NEEDLE.len().max(LEGACY_TRUNCATED_MARKER_NEEDLE.len()).max(FULL_MARKER_NEEDLE.len());
-    let overlap = max_needle.saturating_sub(1);
-    let mut reduced_seen = false;
-    let mut full_seen = false;
-    let mut offset = 0u64;
-    let mut buf = vec![0u8; TAIL_INSPECT_BYTES as usize];
-    while offset < scan_len {
-        let chunk = (scan_len - offset).min(TAIL_INSPECT_BYTES) as usize;
-        if pread_exact(fd, offset, &mut buf[..chunk]).is_err() {
-            return (reduced_seen, full_seen);
-        }
-        let slice = &buf[..chunk];
-        if !reduced_seen
-            && (slice.windows(REDUCED_MARKER_NEEDLE.len()).any(|w| w == REDUCED_MARKER_NEEDLE)
-                || slice
-                    .windows(LEGACY_TRUNCATED_MARKER_NEEDLE.len())
-                    .any(|w| w == LEGACY_TRUNCATED_MARKER_NEEDLE))
-        {
-            reduced_seen = true;
-        }
-        if !full_seen && slice.windows(FULL_MARKER_NEEDLE.len()).any(|w| w == FULL_MARKER_NEEDLE) {
-            full_seen = true;
-        }
-        if reduced_seen && full_seen {
-            break;
-        }
-        let next = offset.saturating_add(chunk as u64);
-        if next >= scan_len {
-            break;
-        }
-        offset = next.saturating_sub(overlap as u64);
-    }
-    (reduced_seen, full_seen)
-}
-
-fn max_full_line_bytes(pid: u32, vm_escaped: &str, max_bytes: u64) -> u64 {
-    format!(
-        "{{\"id\":\"h{pid}-{}\",\"ts_ns\":{},\"guest_ts_ns\":null,\"source\":\"host\",\
-         \"vm\":\"{vm_escaped}\",\"kind\":\"{LOG_FULL_KIND}\",\"pid\":null,\"proc\":null,\
-         \"data\":{{\"max_bytes\":{max_bytes}}}}}\n",
-        u64::MAX,
-        u64::MAX,
-    )
-    .len() as u64
-}
-
-/// Inspects the existing log under `flock` on open: repairs any incomplete trailing fragment and
-/// checks whether `log.reduced` (or legacy `layer:"truncated"`) or `log.full` already exists.
 fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
     let fallback_len = file.metadata().map_or(0, |m| m.len());
     let fd = file.as_raw_fd();
@@ -794,153 +850,6 @@ fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
 
 fn default_present_cap(max_bytes: u64) -> u64 {
     if max_bytes >= PRESENT_BUDGET_MIN_FILE_BYTES { max_bytes - (max_bytes / 4) } else { max_bytes }
-}
-
-fn clear_nonblock(fd: libc::c_int) {
-    // SAFETY: `fd` is a verified open regular file descriptor owned by this process.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-        // SAFETY: clears `O_NONBLOCK` on the verified regular file descriptor.
-        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
-    }
-}
-
-/// Writes `buf` to an `O_APPEND` descriptor, issuing a single `write(2)` syscall in the common
-/// case (`<= 4097` bytes) and retrying `EINTR` or rare short writes under the caller's `flock`.
-/// Returns `(bytes_written_before_failure, error)` on failure so the caller can roll back.
-fn write_all_raw(fd: libc::c_int, buf: &[u8]) -> Result<(), (usize, io::Error)> {
-    let mut written_total = 0usize;
-    while written_total < buf.len() {
-        let slice = &buf[written_total..];
-        // SAFETY: `slice` points to `slice.len()` readable bytes for the duration of the syscall.
-        let written = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
-        if written > 0 {
-            written_total += written as usize;
-        } else if written == 0 {
-            return Err((written_total, io::Error::new(ErrorKind::WriteZero, "write returned 0 bytes")));
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() != ErrorKind::Interrupted {
-                return Err((written_total, err));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn truncate_raw(fd: libc::c_int, len: u64) -> io::Result<()> {
-    let off = libc::off_t::try_from(len)
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "file length exceeds off_t"))?;
-    // SAFETY: `fd` is an open writable file descriptor owned by `LensLog` under exclusive `flock`.
-    if unsafe { libc::ftruncate(fd, off) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-}
-
-fn opt_u64(value: Option<u64>) -> String {
-    value.map_or_else(|| "null".to_owned(), |v| v.to_string())
-}
-
-fn format_event(event: LensEvent) -> (&'static str, String) {
-    match event {
-        LensEvent::GpuPresent { seq, present_time, slot, width, height, zero_copy, gpu_ns } => {
-            let slot_json = slot.map_or_else(|| "null".to_owned(), |s| s.to_string());
-            let gpu_ns_json = opt_u64(gpu_ns);
-            (
-                "gpu.present",
-                format!(
-                    "{{\"layer\":\"frame_done\",\"seq\":{seq},\"present_time\":{present_time},\
-                     \"slot\":{slot_json},\"width\":{width},\"height\":{height},\
-                     \"zero_copy\":{zero_copy},\"gpu_ns\":{gpu_ns_json}}}"
-                ),
-            )
-        }
-        LensEvent::GpuVram {
-            used_bytes,
-            cap_bytes,
-            recommended_max_bytes,
-            footprint_bytes,
-            hostmem_bytes,
-        } => {
-            let used_json = opt_u64(used_bytes);
-            let cap_json = opt_u64(cap_bytes);
-            let rec_json = opt_u64(recommended_max_bytes);
-            let fp_json = opt_u64(footprint_bytes);
-            (
-                "gpu.vram",
-                format!(
-                    "{{\"used_bytes\":{used_json},\"cap_bytes\":{cap_json},\
-                     \"recommended_max_bytes\":{rec_json},\"footprint_bytes\":{fp_json},\
-                     \"hostmem_bytes\":{hostmem_bytes}}}"
-                ),
-            )
-        }
-        LensEvent::VramCapExceeded { wanted_bytes, used_bytes, cap_bytes } => (
-            "gpu.vram",
-            format!(
-                "{{\"cap_exceeded\":true,\"wanted_bytes\":{wanted_bytes},\
-                 \"used_bytes\":{used_bytes},\"cap_bytes\":{cap_bytes}}}"
-            ),
-        ),
-        LensEvent::GpuFault { space, stopped, reason, code } => {
-            let space_json = opt_u64(space);
-            let reason_esc = escape_json(reason);
-            let data = match code {
-                Some(c) => {
-                    format!(
-                        "{{\"space\":{space_json},\"stopped\":{stopped},\"reason\":\"{reason_esc}\",\"code\":{c}}}"
-                    )
-                }
-                None => {
-                    format!("{{\"space\":{space_json},\"stopped\":{stopped},\"reason\":\"{reason_esc}\"}}")
-                }
-            };
-            ("gpu.fault", data)
-        }
-        LensEvent::GpuQueueStall { space, queue, fence_value, reason, slot, timeout_ms } => {
-            let queue_json = queue.map_or_else(|| "null".to_owned(), |q| q.to_string());
-            let fence_json = opt_u64(fence_value);
-            let reason_esc = escape_json(reason);
-            let mut data =
-                format!("{{\"queue\":{queue_json},\"fence_value\":{fence_json},\"reason\":\"{reason_esc}\"");
-            if let Some(id) = space {
-                use std::fmt::Write as _;
-                let _ = write!(&mut data, ",\"space\":{id}");
-            }
-            if let Some(s) = slot {
-                use std::fmt::Write as _;
-                let _ = write!(&mut data, ",\"slot\":{s}");
-            }
-            if let Some(ms) = timeout_ms {
-                use std::fmt::Write as _;
-                let _ = write!(&mut data, ",\"timeout_ms\":{ms}");
-            }
-            data.push('}');
-            ("gpu.queue_stall", data)
-        }
-        LensEvent::VmPaused => ("vm.pause", "{\"state\":\"paused\"}".to_owned()),
-        LensEvent::VmResumed { paused_ms } => {
-            let paused_json = opt_u64(paused_ms);
-            ("vm.pause", format!("{{\"state\":\"resumed\",\"paused_ms\":{paused_json}}}"))
-        }
-    }
-}
-
-pub fn escape_json(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(&mut out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

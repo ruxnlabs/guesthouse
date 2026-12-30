@@ -220,7 +220,7 @@ fn deferred_and_noslot_retried_surface_retains_original_seq() {
 
     let dst_pub = Arc::new(Publisher::open(&format!("guesthouse.test-seq-dst-{pid}")).unwrap());
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
-    let session = LensSession::open_with_limit(&dir, "seq-vm", DEFAULT_MAX_FILE_BYTES).unwrap();
+    let session = LensSession::open_raw_with_limit(&dir, "seq-vm", DEFAULT_MAX_FILE_BYTES).unwrap();
     let counts = Arc::new(Counts::default());
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut export = Export {
