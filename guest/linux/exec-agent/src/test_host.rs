@@ -234,5 +234,6 @@ pub fn exec_open(command: &str, args: &[&str]) -> ExecOpen {
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     }
 }

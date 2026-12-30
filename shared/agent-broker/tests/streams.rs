@@ -273,12 +273,13 @@ fn only_what_the_guest_never_heard_of_is_safe_to_try_again() {
 
 /// A command whose OPEN is nearly as long as one can be.
 fn long_command(number: usize) -> OpenRequest {
-    let OpenRequest::Exec { mut argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms } = exec()
+    let OpenRequest::Exec { mut argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms, lens } =
+        exec()
     else {
         unreachable!()
     };
     argv.extend([number.to_string(), "x".repeat(MAX_PAYLOAD - 256)]);
-    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms }
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms, lens }
 }
 
 #[test]

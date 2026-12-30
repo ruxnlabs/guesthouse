@@ -227,6 +227,7 @@ fn run_step_v2(
         desktop: false,
         stdin: false,
         timeout_ms: Some(timeout_ms),
+        lens: None,
     };
     let res = guest_exec::run_exec(
         &connector,

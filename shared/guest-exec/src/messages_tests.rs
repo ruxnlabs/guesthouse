@@ -13,6 +13,7 @@ fn exec() -> ExecOpen {
         desktop: false,
         stdin: false,
         timeout_ms: Some(5000),
+        lens: None,
     }
 }
 
@@ -102,7 +103,7 @@ fn debug_shows_no_text_of_an_open() {
     assert_eq!(
         format!("{exec:?}"),
         "ExecOpen { command: <redacted>, args: <2 redacted>, cwd: Some(<redacted>), env: <2 redacted>, \
-         admin: true, unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000) }"
+         admin: true, unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000), lens: None }"
     );
     let put = CpPutOpen { path: secret(), size_hint: Some(5), mode: Some(0o600), recursive: false };
     assert_eq!(

@@ -8,6 +8,7 @@ mod from_guest;
 mod mailbox;
 pub mod mock;
 mod patient;
+mod promises;
 pub mod scheduler;
 
 pub use broker::{Broker, BrokerConfig, BrokerHandle};

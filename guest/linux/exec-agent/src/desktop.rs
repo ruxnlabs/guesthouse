@@ -450,6 +450,7 @@ impl Asking<'_> {
             desktop: false,
             stdin: false,
             timeout_ms: None,
+            lens: None,
         };
         let control = self.control.clone();
         let started = Child::start(&open, self.account, environment, self.group, control, self.time_up);

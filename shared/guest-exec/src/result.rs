@@ -1,6 +1,7 @@
 //! How a command or a copy ended, the exit code of `guesthouse-vm` for it, and the bounded text of
 //! what a command said.
 
+use crate::lens::LensResult;
 use crate::messages::{CpResultPayload, ExecResultPayload};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -85,6 +86,9 @@ pub struct ExecResult {
     /// Whether some of the output was left out of `stdout` or `stderr`.
     pub truncated: bool,
     pub killed_children: bool,
+    /// On the heap, as few results have it, and a result is also what many a function fails with.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<Box<LensResult>>,
 }
 
 impl ExecResult {
@@ -98,6 +102,7 @@ impl ExecResult {
             stderr: String::new(),
             truncated: false,
             killed_children: false,
+            lens: None,
         }
     }
 
@@ -116,7 +121,16 @@ impl ExecResult {
             message: said.message,
             duration_ms: said.duration_ms,
             killed_children: said.killed_children,
+            lens: said.lens,
             ..Self::empty(exit_code, said.error)
+        }
+    }
+
+    /// Copies Lens telemetry fields from `other` into `self` (for example when a host-side timeout
+    /// or cancel replaces the top-level error while preserving a guest pre-timeout hang snapshot).
+    pub fn take_lens_from(&mut self, other: &mut Self) {
+        if other.lens.is_some() {
+            self.lens = other.lens.take();
         }
     }
 

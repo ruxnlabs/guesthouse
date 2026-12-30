@@ -139,6 +139,7 @@ fn plain_open(cmd: &str, desktop: bool) -> ExecOpen {
         desktop,
         stdin: false,
         timeout_ms: Some(10_000),
+        lens: None,
     }
 }
 

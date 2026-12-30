@@ -6,17 +6,17 @@ mod support;
 
 use guesthouse_agent_broker::{Broker, BrokerConfig, BrokerHandle};
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, Frame, FrameType, HEADER_LEN, Hello, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL,
-    write_frame,
+    CLIENT_STREAM_ID, FEATURE_LENS_CAPTURE, Frame, FrameType, HEADER_LEN, Hello, LensMode, OpenRequest,
+    PROTOCOL_VERSION, STREAM_CONTROL, write_frame,
 };
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{
-    End, NEW_FEATURES, NO_CP_DIR, NO_DESKTOP, NO_STDIN, OLD_FEATURES, QUIET, WINDOW, answer_hello, cp_in,
-    cp_in_dir, cp_out_dir, exec, exec_desktop, exec_stdin, exec_unprivileged, guest_hello, start, start_with,
-    start_with_guest, temp_socket,
+    End, LENS_FEATURES, NEW_FEATURES, NO_CP_DIR, NO_DESKTOP, NO_STDIN, OLD_FEATURES, QUIET, WINDOW,
+    answer_hello, cp_in, cp_in_dir, cp_out_dir, exec, exec_desktop, exec_lens, exec_stdin, exec_unprivileged,
+    guest_hello, start, start_with, start_with_guest, temp_socket,
 };
 
 fn known_new_features() -> &'static [&'static str] {
@@ -417,5 +417,43 @@ fn exec_stdin_cancel_while_backpressured() {
     assert_eq!((cancel.frame_type, cancel.stream_id), (FrameType::Cancel, sid));
     guest.finish(sid);
     sender.join().unwrap();
+    broker.shutdown();
+}
+
+#[test]
+fn lens_capture_promise_enforced_for_mode_on_and_advertised_when_guest_supports_it() {
+    // Guest without `lens_capture` (e.g. Linux guest): `mode: on` is refused, `mode: off` omits `lens`.
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("no-lens")), &NEW_FEATURES);
+    let mut client = End::client(&broker);
+    assert!(!asked(&mut client).contains(&FEATURE_LENS_CAPTURE.to_owned()));
+    client.open(&exec_lens(LensMode::On));
+    let result = client.result();
+    assert_eq!(result["error"], "start_failed", "{result}");
+    assert!(result["message"].as_str().unwrap().contains("update Guesthouse Tools"), "{result}");
+    assert!(client.is_over());
+    let open = run(&mut End::asking(&broker, &exec_lens(LensMode::Off)), &mut guest);
+    assert!(open.get("lens").is_none(), "{open}");
+    assert!(guest.until_quiet().is_empty());
+    broker.shutdown();
+
+    // Malformed `lens` field is rejected before reaching an old guest.
+    let (broker, mut guest) =
+        start_with_guest(BrokerConfig::new(temp_socket("malformed-lens")), &OLD_FEATURES);
+    let mut client = End::client(&broker);
+    let bad_open = br#"{"op":"exec","argv":["id"],"lens":{"mode":"on","slow_frame_ms":-1}}"#;
+    write_frame(&mut client.0, &Frame::new(FrameType::Open, CLIENT_STREAM_ID, bad_open.to_vec())).unwrap();
+    let result = client.result();
+    assert_eq!(result["error"], "start_failed", "{result}");
+    assert!(client.is_over());
+    assert!(guest.until_quiet().is_empty());
+    broker.shutdown();
+
+    // Windows guest advertising `lens_capture`: broker agrees on it and forwards `mode: on`.
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("with-lens")), &LENS_FEATURES);
+    let mut client = End::client(&broker);
+    assert!(asked(&mut client).contains(&FEATURE_LENS_CAPTURE.to_owned()));
+    client.open(&exec_lens(LensMode::On));
+    let open = run(&mut client, &mut guest);
+    assert_eq!(open["lens"]["mode"], "on");
     broker.shutdown();
 }

@@ -191,6 +191,7 @@ fn spawn_recording_cancel_server(
                         message: Some("cancelled".into()),
                         duration_ms: 5,
                         killed_children: true,
+                        lens: None,
                     })
                     .unwrap();
                     let _ = send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &payload);
@@ -377,6 +378,7 @@ fn default_stdin_none_sends_stdin_false_without_hello_and_works_on_older_guest()
             message: None,
             duration_ms: 2,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         let _ = send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &payload);
@@ -596,6 +598,7 @@ fn slow_guest_credit_backpressure_exceeding_write_timeout_does_not_fail() {
             message: None,
             duration_ms: 160,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &result).unwrap();

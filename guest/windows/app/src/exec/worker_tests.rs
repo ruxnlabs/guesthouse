@@ -101,6 +101,7 @@ fn play(part: &str) -> ExecOpen {
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     }
 }
 

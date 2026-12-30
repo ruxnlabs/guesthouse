@@ -71,6 +71,7 @@ impl ExecRequest {
             desktop: false,
             stdin: false,
             timeout_ms: self.timeout_ms,
+            lens: None,
         }
     }
 }

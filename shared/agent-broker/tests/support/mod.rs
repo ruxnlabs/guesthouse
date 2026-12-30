@@ -6,8 +6,8 @@
 use guesthouse_agent_broker::{Broker, BrokerConfig, BrokerHandle};
 use guesthouse_agent_proto::{
     CLIENT_STREAM_ID, ExecResult, FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN,
-    FEATURE_EXEC_UNPRIVILEGED, Frame, FrameType, Hello, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL,
-    WireError, read_frame, write_frame,
+    FEATURE_EXEC_UNPRIVILEGED, FEATURE_LENS_CAPTURE, Frame, FrameType, Hello, LensMode, LensOpen,
+    OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -50,6 +50,18 @@ pub const NEW_FEATURES: [&str; 8] = [
     FEATURE_EXEC_DESKTOP,
     FEATURE_EXEC_STDIN,
     FEATURE_CP_DIR,
+    "made_up",
+];
+/// What a Windows guest with Lens capture names, plus one unknown feature.
+pub const LENS_FEATURES: [&str; 9] = [
+    "exec",
+    "cp_in",
+    "cp_out",
+    FEATURE_EXEC_UNPRIVILEGED,
+    FEATURE_EXEC_DESKTOP,
+    FEATURE_EXEC_STDIN,
+    FEATURE_CP_DIR,
+    FEATURE_LENS_CAPTURE,
     "made_up",
 ];
 
@@ -224,31 +236,53 @@ pub fn exec() -> OpenRequest {
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     }
 }
 
 /// One that must not have admin rights.
 pub fn exec_unprivileged() -> OpenRequest {
-    let OpenRequest::Exec { argv, cwd, env, admin, desktop, stdin, timeout_ms, .. } = exec() else {
+    let OpenRequest::Exec { argv, cwd, env, admin, desktop, stdin, timeout_ms, lens, .. } = exec() else {
         unreachable!()
     };
-    OpenRequest::Exec { argv, cwd, env, admin, unprivileged: true, desktop, stdin, timeout_ms }
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged: true, desktop, stdin, timeout_ms, lens }
 }
 
 /// One for the desktop session.
 pub fn exec_desktop() -> OpenRequest {
-    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, stdin, timeout_ms, .. } = exec() else {
+    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, stdin, timeout_ms, lens, .. } = exec()
+    else {
         unreachable!()
     };
-    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop: true, stdin, timeout_ms }
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop: true, stdin, timeout_ms, lens }
 }
 
 /// One that streams standard input in DATA frames.
 pub fn exec_stdin() -> OpenRequest {
-    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, timeout_ms, .. } = exec() else {
+    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, timeout_ms, lens, .. } = exec()
+    else {
         unreachable!()
     };
-    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin: true, timeout_ms }
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin: true, timeout_ms, lens }
+}
+
+/// One requesting Lens capture with `mode`.
+pub fn exec_lens(mode: LensMode) -> OpenRequest {
+    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms, .. } = exec()
+    else {
+        unreachable!()
+    };
+    OpenRequest::Exec {
+        argv,
+        cwd,
+        env,
+        admin,
+        unprivileged,
+        desktop,
+        stdin,
+        timeout_ms,
+        lens: Some(LensOpen { mode, ..LensOpen::default() }),
+    }
 }
 
 pub fn cp_in() -> OpenRequest {

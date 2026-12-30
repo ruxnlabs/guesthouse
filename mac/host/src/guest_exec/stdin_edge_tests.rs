@@ -39,6 +39,7 @@ fn guest_disconnect_after_stdin_credit_without_output_reports_connection_lost() 
             message: Some("guest disconnected".into()),
             duration_ms: 0,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &result).unwrap();
@@ -131,6 +132,7 @@ fn blocked_live_output_writer_does_not_deadlock_stdin_delivery() {
             message: None,
             duration_ms: 5,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &result).unwrap();
@@ -276,6 +278,7 @@ fn two_output_frames_without_timeout_detect_disconnect_and_error_result_while_li
                     message: Some("guest dropped".into()),
                     duration_ms: 5,
                     killed_children: false,
+                    lens: None,
                 })
                 .unwrap();
                 send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &err_res).unwrap();
@@ -340,6 +343,7 @@ fn pre_open_broker_busy_result_is_preserved_as_busy() {
             message: Some("too many streams".into()),
             duration_ms: 0,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &busy).unwrap();
@@ -405,6 +409,7 @@ fn blocked_live_output_preserves_early_result_after_broken_pipe_past_after_cance
             message: None,
             duration_ms: 4,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &ok).unwrap();
@@ -566,6 +571,7 @@ fn three_output_frames_with_error_result_preserves_third_frame_when_writer_recov
             message: Some("guest dropped".into()),
             duration_ms: 5,
             killed_children: false,
+            lens: None,
         })
         .unwrap();
         send_v2(&mut stream, FrameType::Result, CLIENT_STREAM_ID, &err_res).unwrap();

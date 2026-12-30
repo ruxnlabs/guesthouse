@@ -541,7 +541,14 @@ impl Running {
                 let duration_ms = milliseconds(started.elapsed());
                 let (error, message) = (Some(error), Some(message));
                 (
-                    ExecResultPayload { exit_code: None, error, message, duration_ms, killed_children },
+                    ExecResultPayload {
+                        exit_code: None,
+                        error,
+                        message,
+                        duration_ms,
+                        killed_children,
+                        ..Default::default()
+                    },
                     all_ended,
                 )
             }

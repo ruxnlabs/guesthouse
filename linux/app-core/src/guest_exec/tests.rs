@@ -28,6 +28,7 @@ pub fn command(command: &str, args: &[&str]) -> ExecOpen {
         desktop: false,
         stdin: false,
         timeout_ms: None,
+        lens: None,
     }
 }
 

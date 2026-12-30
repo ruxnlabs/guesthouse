@@ -103,6 +103,7 @@ impl ExecRequest<'_> {
             desktop: self.desktop,
             stdin: self.stdin,
             timeout_ms: self.timeout_ms,
+            lens: None,
         })
     }
 }

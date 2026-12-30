@@ -18,6 +18,7 @@ fn exec() -> ExecOpen {
         desktop: false,
         stdin: false,
         timeout_ms: Some(10_000),
+        lens: None,
     }
 }
 
@@ -194,11 +195,12 @@ fn debug_shows_no_text_of_an_open() {
         desktop: false,
         stdin: false,
         timeout_ms: Some(5000),
+        lens: None,
     };
     assert_eq!(
         format!("{exec:?}"),
         "Exec { argv: <3 redacted>, cwd: Some(<redacted>), env: <2 redacted>, admin: true, \
-         unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000) }"
+         unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000), lens: None }"
     );
     let cp_in = OpenRequestV2::CpIn { path: secret(), mode: Some(8), size: Some(5), recursive: false };
     assert_eq!(
@@ -230,6 +232,7 @@ fn a_commands_result_is_the_json_the_host_reads() {
         message: Some("too slow".into()),
         duration_ms: 5,
         killed_children: true,
+        ..Default::default()
     };
     let payload = encode_exec_result_v2(&failed).unwrap();
     let without_code = ExecResultPayload { exit_code: None, ..failed };
@@ -340,6 +343,7 @@ fn a_host_that_knows_five_errors_reads_every_commands_result() {
             message: Some("why".into()),
             duration_ms: 5,
             killed_children: true,
+            ..Default::default()
         };
         let payload = encode_exec_result_v2(&result).unwrap();
         let expected = StrictExecResult {
