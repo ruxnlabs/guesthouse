@@ -57,7 +57,7 @@ mod handover;
 mod job;
 // Nothing uses it before the agent offers it to the host.
 #[allow(dead_code)]
-mod lens;
+pub mod lens;
 mod link;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod listen;
@@ -75,6 +75,8 @@ mod run;
 #[cfg(windows)]
 mod serial;
 mod settle;
+#[cfg(windows)]
+mod start;
 #[cfg(test)]
 pub(crate) mod test_host;
 #[cfg(test)]
