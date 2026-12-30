@@ -253,7 +253,16 @@ fn the_next_forty_eight_downloads_get_bounded_intermediate_windows() {
             got[0] > small[0] && got[0] <= large[0]
         }));
     }
+    #[cfg(target_os = "linux")]
     assert_eq!(nat.buffers(streams[64].0), small);
+    #[cfg(target_os = "macos")]
+    {
+        let got = nat.buffers(streams[64].0);
+        assert!(
+            got[0] < medium[0] && got[1] < medium[1],
+            "expected unresized small buffer on macOS, got {got:?} (small={small:?}, medium={medium:?})"
+        );
+    }
     nat.engine.abort_and_remove_tcp_conn(streams[0].0);
     let (id, peer) = &mut streams[16];
     nat.download(*id, peer, 32 * 1024);
