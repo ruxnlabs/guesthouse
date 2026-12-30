@@ -13,6 +13,7 @@ pub struct Arm64LinuxControlTarget {
     pub(super) mixer: Mutex<(u8, bool)>,
     pub(super) usb_helper: Option<Arc<UsbHelperClient>>,
     pub(super) sandbox_report: SandboxReport,
+    pub(super) huge_pages: Option<crate::mem::Parking>,
 }
 
 impl Arm64LinuxControlTarget {
@@ -32,6 +33,7 @@ impl Arm64LinuxControlTarget {
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             usb_helper,
             sandbox_report,
+            huge_pages: None,
         }
     }
 
@@ -45,6 +47,9 @@ impl Arm64LinuxControlTarget {
         }
         if let Some(fb) = &self.platform.ramfb {
             fb.set_paused(!running);
+        }
+        if let Some(huge_pages) = &self.huge_pages {
+            huge_pages.set_paused(!running);
         }
     }
 }

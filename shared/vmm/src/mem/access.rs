@@ -329,14 +329,32 @@ impl GuestMemory {
             if self.checked_offset(gpa + (at - off) as u64, next - at) != Some(at) {
                 break;
             }
-            // SAFETY: `at < next <= self.size`, and these are whole pages of this shared mapping, at offset `at`.
-            unsafe {
-                let host = self.ptr.as_ptr().add(at);
-                crate::os::discard_guest_ram(host, next - at, self.as_raw_object(), at as u64);
-            }
+            self.discard_pages(at, next);
             at = next;
         }
         Some(at - start)
+    }
+
+    /// Whole pages of the mapping, `[start, end)` from its beginning.
+    #[cfg(unix)]
+    fn discard_pages(&self, start: usize, end: usize) {
+        assert!(start <= end && end <= self.size);
+        #[cfg(target_os = "linux")]
+        if self.backing.is_none() {
+            return self.let_go(start, end);
+        }
+        let shared = self.as_raw_object();
+        let punch = |from: usize, to: usize| {
+            // SAFETY: whole pages of this shared mapping, at offset `from`, as the ends were checked above.
+            unsafe {
+                let host = self.ptr.as_ptr().add(from);
+                crate::os::discard_guest_ram(host, to - from, shared, from as u64);
+            }
+        };
+        #[cfg(target_os = "linux")]
+        self.gathered.give_back(start, end, punch);
+        #[cfg(not(target_os = "linux"))]
+        punch(start, end);
     }
 
     /// Overwrite all guest RAM with zeros and return how many bytes that took. Waits for the
@@ -344,13 +362,17 @@ impl GuestMemory {
     ///
     /// Writes in place rather than punching a hole: a GPU may have pages of this memory pinned
     /// and would go on using the old ones. Pages that were never touched or that the balloon gave
-    /// back read as zero already and stay unallocated.
+    /// back read as zero already and stay unallocated. RAM that no other process has goes back to the
+    /// host instead.
     #[cfg(target_os = "linux")]
     pub fn zero_all(&self) -> usize {
         self.drain_inflight_dma();
+        if self.backing.is_none() && self.drop_all() {
+            return self.size;
+        }
         let mut zeroed = 0;
         let mut pos = 0;
-        while let Some((start, end)) = crate::os::next_data_range(self.as_raw_fd(), pos, self.size) {
+        while let Some((start, end)) = self.next_data_range(pos) {
             // SAFETY: `start <= end <= self.size` inside the mapping, which only raw pointers access.
             unsafe { self.ptr.as_ptr().add(start).write_bytes(0, end - start) };
             zeroed += end - start;

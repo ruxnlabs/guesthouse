@@ -9,14 +9,19 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct ShortDisk {
+    raw: bool,
+    full_on_flush: bool,
     room: AtomicBool,
     writes: AtomicUsize,
     flushes: AtomicUsize,
-    full_on_flush: bool,
     data: Mutex<Vec<u8>>,
 }
 
 impl BlockBackend for ShortDisk {
+    fn raw_image(&self) -> Option<crate::storage::RawImage<'_>> {
+        self.raw.then(crate::storage::RawImage::file)
+    }
+
     fn capacity_bytes(&self) -> u64 {
         4 << 20
     }
@@ -77,19 +82,22 @@ impl BlockBackend for ShortDisk {
 
 #[test]
 fn a_local_flush_error_never_requests_an_image_pause() {
-    let errors = DiskErrors::for_machine(true);
-    let disk = errors.watch(0, Arc::new(ShortDisk { full_on_flush: true, ..Default::default() }));
-    let space = errors.space.unwrap();
-    let (sent, received) = std::sync::mpsc::channel();
-    let _hold = space
-        .watch(move || {
-            sent.send(()).unwrap();
-            false
-        })
-        .unwrap();
-    assert_eq!(disk.flush().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
-    assert!(received.try_recv().is_err());
-    assert!(space.reason().is_none());
+    for raw in [true, false] {
+        let errors = DiskErrors::for_machine(true);
+        let inner = ShortDisk { raw, full_on_flush: true, ..Default::default() };
+        let disk = errors.watch(0, Arc::new(inner));
+        let space = errors.space.unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let _hold = space
+            .watch(move || {
+                sent.send(()).unwrap();
+                false
+            })
+            .unwrap();
+        assert_eq!(disk.flush().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert!(received.try_recv().is_err());
+        assert!(space.reason().is_none());
+    }
 }
 
 impl ShortDisk {
@@ -348,4 +356,47 @@ fn disk_full_is_opt_in_and_requires_a_way_to_continue() {
     let disk = errors.watch(0, Arc::new(ShortDisk::default()));
     assert_eq!(write(disk.as_ref(), 9).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
     assert_eq!(errors.snapshot()[0].count, 1);
+}
+
+#[test]
+fn one_continue_covers_disjoint_writes_but_an_overlap_waits_for_the_original() {
+    let errors = DiskErrors::for_machine(true);
+    let inner = Arc::new(ShortDisk { raw: true, ..Default::default() });
+    let disk = errors.watch(0, inner.clone());
+    let space = errors.space.as_ref().unwrap();
+    let _hold = space.watch(|| true).unwrap();
+    let put = |at, byte| {
+        let disk = disk.clone();
+        thread::spawn(move || {
+            let bytes = [byte; 4096];
+            // SAFETY: this buffer lives until the request returns.
+            unsafe { disk.writev(at, &[(bytes.as_ptr(), bytes.len())]) }
+        })
+    };
+    let first = put(0, 1);
+    until("first ENOSPC", || space.parked());
+    let later = put(0, 2);
+    let disjoint = put(4096, 3);
+    until("independent write never reached the disk", || inner.writes.load(Ordering::Acquire) >= 2);
+    assert_eq!(inner.writes.load(Ordering::Acquire), 2);
+    assert_eq!(space.reason().unwrap()["disks"].as_array().unwrap().len(), 1);
+    inner.make_room();
+    space
+        .continue_with(
+            false,
+            || {
+                for worker in [first, later, disjoint] {
+                    worker.join().unwrap().unwrap();
+                }
+                Ok(())
+            },
+            || (),
+        )
+        .unwrap();
+    assert_eq!(inner.writes.load(Ordering::Acquire), 5);
+    let data = inner.data.lock().unwrap();
+    assert_eq!(data[..4096], [2; 4096]);
+    assert_eq!(data[4096..8192], [3; 4096]);
+    assert!(space.reason().is_none());
+    assert!(errors.snapshot().is_empty());
 }

@@ -449,7 +449,7 @@ fn gso_tcpv4_and_tcpv6_segmentation() {
     let mut segs: Vec<Vec<u8>> = Vec::new();
     let n4 = segment_gso_frame(
         &v4,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: 1000 },
+        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: 1000, ..Default::default() },
         &mut seg_buf,
         |s| segs.push(s.to_vec()),
     )
@@ -478,7 +478,7 @@ fn gso_tcpv4_and_tcpv6_segmentation() {
     let mut segs6: Vec<Vec<u8>> = Vec::new();
     let n6 = segment_gso_frame(
         &v6,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV6, gso_size: 1200 },
+        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV6, gso_size: 1200, ..Default::default() },
         &mut seg_buf,
         |s| segs6.push(s.to_vec()),
     )

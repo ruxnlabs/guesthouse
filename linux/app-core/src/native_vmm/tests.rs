@@ -80,7 +80,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
         Some(run.join(FS_HELPER_SOCKET).to_str().unwrap())
     );
     assert_eq!(flag_value(&native.args, "--fs-writable"), Some("0"));
-    assert_eq!(flag_value(&native.args, "--hostfwd"), Some("tcp:2222:22"));
+    assert_eq!(flag_value(&native.args, "--hostfwd"), None);
     assert_eq!(flag_value(&native.args, "--require-sandbox"), Some("1"));
     assert_eq!(flag_value(&native.args, "--hyperv"), None);
 

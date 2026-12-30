@@ -284,10 +284,16 @@ pub fn vmm_strict() -> Filter {
     rules.push(Rule::when(SYS_sched_setaffinity, Condition::Equals(0, 0), Action::Allow));
 
     push_wx_memory_rules(&mut rules);
+    // Whether a huge page's range of the guest's RAM is empty, and nothing longer.
+    rules.push(Rule::when(SYS_mincore, Condition::All(ONE_HUGE_PAGE), Action::Allow));
     push_thread_and_prctl_rules(&mut rules);
 
     Filter { rules, otherwise: Action::Fail(EPERM) }
 }
+
+/// What a huge page has on x86-64, and on ARM64 with small pages of 4 KiB.
+const HUGE_PAGE: u32 = 2 << 20;
+const ONE_HUGE_PAGE: &[Condition] = &[Condition::Equals(1, HUGE_PAGE), Condition::UpperEquals(1, 0)];
 
 /// `BLKDISCARD` of `linux/fs.h`, `_IO(0x12, 119)`. `libc` has no name for it.
 const BLOCK_DISCARD: u32 = 0x1277;

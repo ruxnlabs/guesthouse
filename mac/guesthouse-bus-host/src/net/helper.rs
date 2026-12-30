@@ -15,9 +15,10 @@ use super::bridged::{BridgedBackend, BridgedNetEngine, ExitKick};
 use super::dns_watch::DnsWatchReceiver;
 use super::fwd_ctl::{NetEngineCmd, bind_ctl_listener, serve_ctl_peer};
 use super::helper_proto::{
-    NET_HELLO_CLOCK, NET_HELLO_F_TCP_TX_CSUM, NET_REQ_CLOCK, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET,
-    NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES, NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds,
-    reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
+    NET_HELLO_CLOCK, NET_HELLO_F_OMIT_TCP_TX_CSUM, NET_HELLO_F_TCP_TX_CSUM, NET_HELLO_NO_TCP_TX_CSUM,
+    NET_REQ_CLOCK, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES,
+    NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path,
+    send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
 };
 use super::helper_server::{HelperSharedState, IrqPipeSender};
 pub use super::helper_server::{NetHelperConfig, NetHelperServer, NetHelperStopHandle};
@@ -623,11 +624,14 @@ impl HelperLoop {
         let mtu_valid = req.mtu == 0 || (GH_NET_MIN_MTU..=max_allowed_mtu).contains(&req.mtu);
         let queues_valid = (1..=(GH_NET_MAX_QUEUES as u16)).contains(&req.num_queues);
         let expected_fds = 2 + 2 * usize::from(req.num_queues);
+        let known_flags = NET_HELLO_F_TCP_TX_CSUM | NET_HELLO_F_OMIT_TCP_TX_CSUM;
+        let contradictory_csum_flags = (req.flags & known_flags) == known_flags;
         if sess.hello_done
             || !queues_valid
             || !mtu_valid
             || req.host_loopback > 1
-            || (req.flags & !NET_HELLO_F_TCP_TX_CSUM) != 0
+            || (req.flags & !known_flags) != 0
+            || contradictory_csum_flags
             || req.pad != [0, 0]
             || req.seq_or_shm_size != GH_BUS_BAR4_NET_SIZE
             || req_fds.len() != expected_fds
@@ -746,6 +750,7 @@ impl HelperLoop {
             NetConfig::default().mac
         };
 
+        let mut omitted_tcp_tx_csum = false;
         let mut engine_fwd_ctl = None;
         let (name, run): (_, Box<dyn FnOnce() -> EngineExit + Send>) =
             if let Some(backend) = self.prebound_bridged.take() {
@@ -788,6 +793,7 @@ impl HelperLoop {
                 };
 
                 let tcp_tx_csum = (req.flags & NET_HELLO_F_TCP_TX_CSUM) != 0;
+                omitted_tcp_tx_csum = !tcp_tx_csum;
                 let prepared = match NetEngine::prepare_with_prebound(
                     &effective_cfg,
                     mtu,
@@ -884,7 +890,9 @@ impl HelperLoop {
         sess.hello_done = true;
 
         let clock = if sess.paused.is_some() { NET_HELLO_CLOCK } else { 0 };
-        let ok_rep = NetHelperRep::ok(NET_REQ_HELLO, 0, clock | u64::from(req.num_queues)).to_bytes();
+        let no_tcp_csum = if omitted_tcp_tx_csum { NET_HELLO_NO_TCP_TX_CSUM } else { 0 };
+        let ok_rep =
+            NetHelperRep::ok(NET_REQ_HELLO, 0, clock | no_tcp_csum | u64::from(req.num_queues)).to_bytes();
         send_frame_timeout(sock_fd, &ok_rep, &[], REPLY_TIMEOUT).is_ok()
     }
 

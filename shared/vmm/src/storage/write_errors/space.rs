@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Keep one write per full disk on its own worker, with the controller's completion and
-//! flush ordering still in force. Only an explicit continue grants another attempt.
+//! One worker per full disk waits here on behalf of all the failed writes.
+//! Each keeps its own data and flush ticket until an explicit continue grants a retry.
 
 use super::*;
 use std::sync::Condvar;

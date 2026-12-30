@@ -71,9 +71,13 @@ pub(super) fn arguments(
 ) -> Vec<(&'static str, String)> {
     let (queues, mtu) = card.shape(is_bridged);
     let mut words = vec![("--mac", effective_mac(plan).to_owned())];
-    // Beside a bridge they're the private link's.
-    for fwd in forwards.iter().filter(|_| !is_bridged) {
-        words.push(("--hostfwd", format!("{}:{}:{}", fwd.protocol.word(), fwd.host_port, fwd.guest_port)));
+    // With an external net helper, the helper owns every forward; only in-process Guesthouse-Net
+    // takes `--hostfwd` on `guesthouse-vmm` itself.
+    if net_sock.is_none() {
+        for fwd in forwards.iter().filter(|_| !is_bridged) {
+            words
+                .push(("--hostfwd", format!("{}:{}:{}", fwd.protocol.word(), fwd.host_port, fwd.guest_port)));
+        }
     }
     words.push(("--mtu", mtu.to_string()));
     if let Some(sock) = net_sock {
@@ -281,5 +285,42 @@ mod tests {
         for kind in [Kind::Plain, Kind::Linux, Kind::Windows] {
             assert_eq!(Card::of(&machine(kind, true), false).unwrap(), Card::BusNet);
         }
+    }
+
+    #[test]
+    fn hostfwd_goes_to_the_vmm_only_without_an_external_net_helper() {
+        use crate::network::{Forward, Protocol};
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let bins = fake_binaries(&scratch);
+        for mode in [Mode::Nat, Mode::None, Mode::Bridged] {
+            let guest = Machine {
+                network_mode: mode,
+                forwards: vec![Forward::new(Protocol::Tcp, 2222, 22)],
+                ..machine(Kind::Windows, true)
+            };
+            let plan = VmPlan::new(&context, &guest, Boot::Gpu, slots::first(), 0);
+            let native = NativeVmmLaunchPlan::build(&plan, &guest, &bins).unwrap();
+            assert!(
+                flag_values(&native.args, "--hostfwd").is_empty(),
+                "{mode:?}: VMM must not receive --hostfwd alongside --net-helper-sock"
+            );
+            let net_helper = native.helpers.iter().find(|h| h.kind == NativeHelperKind::Net).unwrap();
+            assert!(flag_values(&net_helper.args, "--hostfwd").contains(&"tcp:2222:22"), "{mode:?}");
+        }
+
+        // Without an external net helper (unjailed in-process Guesthouse-Net), the VMM keeps --hostfwd.
+        let no_helper = crate::vmm_backend::NativeVmmBinaries { bus_helper: None, ..bins };
+        let guest = Machine {
+            start_without_jail: true,
+            forwards: vec![Forward::new(Protocol::Tcp, 2222, 22)],
+            ..machine(Kind::Plain, false)
+        };
+        let plan = VmPlan::new(&context, &guest, Boot::Plain { iso: String::new() }, slots::first(), 0);
+        let native = NativeVmmLaunchPlan::build(&plan, &guest, &no_helper).unwrap();
+        assert_eq!(flag_value(&native.args, "--net-helper-sock"), None);
+        assert!(flag_value(&native.args, "--guesthouse-bus").unwrap().split('+').any(|s| s == "net"));
+        assert_eq!(flag_values(&native.args, "--hostfwd"), ["tcp:2222:22"]);
     }
 }

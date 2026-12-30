@@ -25,7 +25,7 @@ mod sectors;
 #[cfg(windows)]
 mod share;
 #[cfg(target_os = "linux")]
-mod uring;
+pub(crate) mod uring;
 #[cfg(windows)]
 mod vhdx;
 #[cfg(target_os = "linux")]
@@ -62,6 +62,9 @@ pub use reflink::{ThrowawayImageMode, create_unlinked_delta, open_throwaway_back
 pub(crate) use share::open_claimed;
 #[cfg(target_os = "linux")]
 pub use uring::IoUringBlockBackend;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use uring::RawImage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawBackendKind {

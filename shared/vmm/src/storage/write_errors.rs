@@ -8,8 +8,8 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use super::BlockBackend;
-use super::sectors::{Bounce, SectorIo, write_bounced_in};
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::sectors::{Bounce, SectorIo, SectorLocks, write_bounced_in};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod space;
 #[cfg(target_arch = "x86_64")]
@@ -41,10 +41,13 @@ impl DiskErrors {
     pub(crate) fn watch(&self, disk: usize, inner: Arc<dyn BlockBackend>) -> Arc<dyn BlockBackend> {
         Arc::new(Watched {
             disk,
+            parallel: self.space.is_some() && inner.raw_image().is_some_and(|raw| raw.watched.is_none()),
             inner,
+            ranges: SectorLocks::default(),
+            retry: Mutex::new(()),
+            resumed: AtomicU64::new(0),
             errors: self.clone(),
             order: Mutex::default(),
-            retry: Mutex::default(),
             lost: AtomicBool::new(false),
         })
     }
@@ -93,27 +96,78 @@ impl DiskErrors {
 }
 
 /// Observe each request at the controller boundary, including the ones a backend splits.
-struct Watched {
+pub(super) struct Watched {
     disk: usize,
     inner: Arc<dyn BlockBackend>,
     errors: DiskErrors,
-    /// A partial write may be repeated only before another write can have overwritten it.
-    /// Reuse the one aligned copy across requests. A guest may change its own bytes before parking.
-    order: Mutex<Bounce>,
+    // A translated write can touch bytes outside its logical range, for
+    // example a cluster copied up from an overlay's base.
+    parallel: bool,
+    ranges: SectorLocks,
     retry: Mutex<()>,
+    resumed: AtomicU64,
+    order: Mutex<Bounce>,
     lost: AtomicBool,
 }
 
 impl Watched {
     fn change(&self, mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        let before = self.resumed.load(Ordering::Acquire);
         let result = write();
         if space::full(&result)
             && !self.read_only()
             && let Some(space) = &self.errors.space
         {
-            return space.hold(self, space::Operation::Write, write);
+            return self.retry_full(space, before, write);
         }
         result
+    }
+
+    // Only the first full request per disk talks to the control thread.
+    // Other requests may have hit ENOSPC before that same continue. Try
+    // their pending data once under its grant before asking for another.
+    fn retry_full(
+        &self,
+        space: &Space,
+        before: u64,
+        mut write: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _turn = self.retry.lock().unwrap();
+        if self.resumed.load(Ordering::Acquire) != before {
+            let result = write();
+            if !space::full(&result) {
+                return result;
+            }
+        }
+        let result = space.hold(self, space::Operation::Write, write);
+        if !space::full(&result) {
+            self.resumed.fetch_add(1, Ordering::Release);
+        }
+        result
+    }
+
+    pub(super) fn ranges(&self) -> Option<&SectorLocks> {
+        self.parallel.then_some(&self.ranges)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.resumed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn complete_write(
+        &self,
+        before: u64,
+        result: io::Result<()>,
+        retry: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let result = if space::full(&result)
+            && let Some(space) = &self.errors.space
+        {
+            self.retry_full(space, before, retry)
+        } else {
+            result
+        };
+        result.inspect_err(|e| self.report("write", e))
     }
 
     fn flush_image(&self, guest: bool) -> io::Result<()> {
@@ -166,6 +220,15 @@ impl SectorIo for Watched {
 }
 
 impl BlockBackend for Watched {
+    fn raw_image(&self) -> Option<super::RawImage<'_>> {
+        let mut raw = self.inner.raw_image()?;
+        if raw.watched.is_some() {
+            return None;
+        }
+        raw.watched = Some(self);
+        Some(raw)
+    }
+
     fn capacity_bytes(&self) -> u64 {
         self.inner.capacity_bytes()
     }
@@ -193,8 +256,20 @@ impl BlockBackend for Watched {
     }
     unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()> {
         if self.errors.space.is_some() && !self.read_only() {
-            let mut copy = self.order.lock().unwrap();
             let total = super::checked_len(self.capacity_bytes(), offset, slices)?;
+            if self.parallel {
+                // A disjoint write needn't wait for this one, even across a
+                // short transfer. Take the snapshot before the first attempt.
+                let _range = self.ranges.hold(offset, offset + total, true);
+                thread_local! { static COPY: std::cell::RefCell<Bounce> = std::cell::RefCell::default(); }
+                return COPY
+                    .with_borrow_mut(|copy| {
+                        // SAFETY: the caller keeps the spans readable through this synchronous transfer.
+                        unsafe { write_bounced_in(self, offset, slices, total, copy) }
+                    })
+                    .inspect_err(|e| self.report("write", e));
+            }
+            let mut copy = self.order.lock().unwrap();
             // SAFETY: the caller keeps the spans readable. Capture at most 1 MiB per disk
             // before each part, including the first attempt at a partial transfer.
             return unsafe { write_bounced_in(self, offset, slices, total, &mut copy) }
@@ -210,10 +285,12 @@ impl BlockBackend for Watched {
         self.flush_image(false)
     }
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _range = self.parallel.then(|| self.ranges.hold(offset, offset.saturating_add(len), true));
         let _order = self.errors.space.as_ref().map(|_| self.order.lock().unwrap());
         self.change(|| self.inner.discard(offset, len)).inspect_err(|e| self.report("discard", e))
     }
     fn write_zeroes(&self, offset: u64, len: u64, unmap: bool) -> io::Result<()> {
+        let _range = self.parallel.then(|| self.ranges.hold(offset, offset.saturating_add(len), true));
         let _order = self.errors.space.as_ref().map(|_| self.order.lock().unwrap());
         self.change(|| self.inner.write_zeroes(offset, len, unmap))
             .inspect_err(|e| self.report("write_zeroes", e))

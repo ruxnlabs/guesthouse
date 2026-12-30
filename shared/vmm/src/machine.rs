@@ -5,6 +5,8 @@
 
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
 mod arm_tpm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod camera_sock;
 mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
@@ -22,6 +24,8 @@ mod hvsock;
 mod input;
 #[cfg(target_os = "linux")]
 pub mod linux_aarch64;
+#[cfg(target_os = "linux")]
+mod linux_checks;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_control_target;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -492,6 +496,8 @@ pub struct MachineConfig {
     pub hyperv: HypervMode,
     /// Optional pre-opened sealed `memfd` for Guest RAM handover (`--ram-fd <fd>`).
     pub ram_fd: Option<i32>,
+    /// Whether guest RAM is laid out so that the kernel can give it huge pages (`--huge-pages <auto|off>`, Linux).
+    pub huge_pages: bool,
     /// Optional pre-opened sealed 64 GiB `memfd` for the GPU-PV VMBus IOMEM window (`--gpupv-iomem-fd <fd>`).
     pub gpupv_iomem_fd: Option<i32>,
     /// Optional pre-opened `/dev/iommu` descriptor for VFIO PCI passthrough (`--iommufd <fd>`, Linux x86_64).
@@ -654,6 +660,7 @@ impl Default for MachineConfig {
             smm: SmmMode::Auto,
             hyperv: HypervMode::Auto,
             ram_fd: None,
+            huge_pages: true,
             gpupv_iomem_fd: None,
             iommufd: None,
             vfio_fds: Vec::new(),
@@ -727,6 +734,14 @@ impl MachineConfig {
             || self.tpm_builtin
             || self.tpm_program.is_some()
             || self.tpm_handles.is_some()
+    }
+
+    /// Whether another process has to be given the guest's RAM, as the graphics workers and the daemon are.
+    pub fn shares_guest_ram(&self) -> bool {
+        self.ram_fd.is_some()
+            || self.nvfwd_sock.is_some()
+            || self.virgl_sock.is_some()
+            || self.has_any_gpupv_option()
     }
 
     /// Whether any `--gpupv-*` option has been configured.

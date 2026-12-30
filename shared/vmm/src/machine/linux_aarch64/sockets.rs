@@ -108,9 +108,15 @@ impl BoundArmSocket {
                             Err(e)
                                 if matches!(
                                     e.kind(),
-                                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                                    io::ErrorKind::Interrupted
+                                        | io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::ConnectionAborted
                                 ) =>
                             {
+                                continue;
+                            }
+                            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
                                 continue;
                             }
                             Err(e) => return Err(e),

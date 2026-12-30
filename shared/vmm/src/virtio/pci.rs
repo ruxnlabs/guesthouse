@@ -9,14 +9,18 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod ioevent;
+
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
+use crate::os::RawObject;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::storage::patience::{Aside, RESET_PATIENCE};
-use crate::traits::{IrqSink, Stage2Mapper};
+use crate::traits::{IoeventRegistry, IrqSink, Stage2Mapper};
 use crate::virtio::VIRTIO_F_VERSION_1;
 use crate::virtio::queue::Virtqueue;
+use ioevent::NotifyIoeventBinding;
 
 const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
@@ -220,6 +224,12 @@ pub trait VirtioDevice: Send + Sync {
     fn shm_region(&self) -> Option<VirtioShmRegion> {
         None
     }
+
+    /// Optional kernel `ioeventfd` handle signaled when the guest writes queue `q`'s doorbell.
+    /// Returning `None` keeps userspace MMIO traps via [`Self::notify_queue`].
+    fn queue_ioevent_fd(&self, _queue: u16) -> Option<RawObject> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -344,6 +354,8 @@ pub struct VirtioPciDevice {
     irq_sink: Arc<dyn IrqSink>,
     interrupt: Arc<VirtioInterrupt>,
     mem: Arc<GuestMemory>,
+    /// Dropped before `backend` so active ioeventfd descriptors stay open until deassignment.
+    ioevents: Arc<NotifyIoeventBinding>,
     backend: Arc<dyn VirtioDevice>,
     /// Serializes `activate` / `reset` / common-config write transitions; always acquired
     /// strictly outside `common` and never held across data-plane doorbell kicks.
@@ -464,6 +476,7 @@ impl VirtioPciDevice {
             irq_sink,
             interrupt,
             mem,
+            ioevents: Arc::new(NotifyIoeventBinding::new(None)),
             backend,
             lifecycle: Arc::default(),
             common: Arc::new(Mutex::new(CommonCfgState {
@@ -478,6 +491,15 @@ impl VirtioPciDevice {
             })),
             resetting: Aside::default(),
         }
+    }
+
+    /// Attach an [`IoeventRegistry`] (e.g. Linux KVM `KVM_IOEVENTFD`) so BAR 4 doorbell writes
+    /// for queues exposing [`VirtioDevice::queue_ioevent_fd`] wake workers directly in-kernel.
+    pub fn with_ioevent(mut self, ioevent: Arc<dyn IoeventRegistry>) -> Self {
+        Arc::get_mut(&mut self.ioevents)
+            .expect("ioevents uniquely owned during construction")
+            .set_registry(ioevent);
+        self
     }
 
     fn common_read(&self, offset: u64, size: usize) -> u64 {
@@ -578,7 +600,13 @@ impl VirtioPciDevice {
     // Called with lifecycle held. Status zero acknowledges completion of
     // reset (VirtIO 1.2 §2.4.1). Keep the old status and queue configuration
     // visible to concurrent readers until workers and interrupts are quiet.
-    fn reset_device(backend: &dyn VirtioDevice, interrupt: &VirtioInterrupt, common: &Mutex<CommonCfgState>) {
+    fn reset_device(
+        backend: &dyn VirtioDevice,
+        interrupt: &VirtioInterrupt,
+        common: &Mutex<CommonCfgState>,
+        ioevents: &NotifyIoeventBinding,
+    ) {
+        ioevents.deactivate();
         backend.reset();
         interrupt.reset();
         let mut st = common.lock().unwrap();
@@ -732,7 +760,7 @@ impl VirtioPciDevice {
         // Perform reset/activate outside `common` (but serialized by `lifecycle`) so
         // concurrent config reads cannot block and concurrent activate/reset cannot race.
         if do_reset {
-            Self::reset_device(self.backend.as_ref(), &self.interrupt, &self.common);
+            Self::reset_device(self.backend.as_ref(), &self.interrupt, &self.common, &self.ioevents);
         }
         if let Some(ctx) = activate_ctx {
             self.backend.activate(ctx);
@@ -743,6 +771,8 @@ impl VirtioPciDevice {
                     st.activated = false;
                 }
                 self.interrupt.notify_config();
+            } else {
+                self.ioevents.activate(self.backend.as_ref());
             }
         }
     }
@@ -774,6 +804,9 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
+        if bar == 4 {
+            return self.ioevents.on_bar4_mapped(ipa, self.backend.as_ref());
+        }
         let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return true };
         let slot = shm.slot.as_ref().unwrap();
         let mut state = slot.state.lock().unwrap();
@@ -796,6 +829,9 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) -> bool {
+        if bar == 4 {
+            return self.ioevents.on_bar4_unmapped(old_ipa);
+        }
         let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return true };
         let slot = shm.slot.as_ref().unwrap();
         let mut state = slot.state.lock().unwrap();
@@ -874,9 +910,10 @@ impl PciDevice for VirtioPciDevice {
     fn reset(&self) {
         let (backend, interrupt) = (Arc::clone(&self.backend), Arc::clone(&self.interrupt));
         let (lifecycle, common) = (Arc::clone(&self.lifecycle), Arc::clone(&self.common));
+        let ioevents = Arc::clone(&self.ioevents);
         self.resetting.run("virtio-reset", RESET_PATIENCE, move || {
             let _lifecycle = lifecycle.lock().unwrap();
-            Self::reset_device(backend.as_ref(), &interrupt, &common);
+            Self::reset_device(backend.as_ref(), &interrupt, &common, &ioevents);
             interrupt.sync_msix_transition(MsixState::reset);
         });
     }
@@ -894,6 +931,7 @@ impl PciDevice for VirtioPciDevice {
 
 impl Drop for VirtioPciDevice {
     fn drop(&mut self) {
+        self.ioevents.unbind_all();
         if let Some(shm) = self.shm.take()
             && let Some(slot) = &shm.slot
             && slot.unmap(&mut slot.state.lock().unwrap_or_else(|e| e.into_inner())).is_err()

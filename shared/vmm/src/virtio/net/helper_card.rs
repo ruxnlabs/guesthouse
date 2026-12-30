@@ -17,13 +17,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use guesthouse_bus_host::net::{FramePush, NetHelperFrameBridge};
+#[cfg(target_os = "linux")]
+use guesthouse_bus_host::net::{TxOffload, complete_partial_checksum, complete_tcp_checksum};
 
 use super::{PCI_CLASS_NET_ETHERNET, VIRTIO_ID_NET, VIRTIO_NET_F_MAC, VIRTIO_NET_F_MTU, VIRTIO_NET_F_STATUS};
-use super::{VIRTIO_NET_HDR_LEN, VIRTIO_NET_S_LINK_UP, read_tx_chain};
+#[cfg(target_os = "linux")]
+use super::{VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM};
+use super::{VIRTIO_NET_HDR_LEN, VIRTIO_NET_S_LINK_UP, read_tx_chain_into};
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
 use crate::virtio::queue::{Descriptor, Virtqueue};
+
+#[cfg(target_os = "linux")]
+#[path = "helper_card/offload.rs"]
+mod offload;
 
 #[cfg_attr(target_os = "linux", path = "helper_card/unix.rs")]
 #[cfg_attr(windows, path = "helper_card/windows.rs")]
@@ -51,6 +59,10 @@ struct Driver {
     interrupt: Arc<VirtioInterrupt>,
     /// The count of resets it came after.
     resets: u64,
+    #[cfg(target_os = "linux")]
+    guest_csum: bool,
+    #[cfg(target_os = "linux")]
+    host_csum: bool,
 }
 
 #[derive(Default)]
@@ -108,7 +120,7 @@ impl HelperNetCard {
         mtu: u16,
         host_loopback: bool,
     ) -> io::Result<Self> {
-        let bridge = NetHelperFrameBridge::connect_unwatched(
+        let bridge = NetHelperFrameBridge::connect_unwatched_offload(
             run_dir,
             helper_socket,
             mac,
@@ -162,7 +174,14 @@ impl VirtioDevice for HelperNetCard {
 
     fn device_features(&self) -> u64 {
         let mtu = if self.mtu == USUAL_MTU { 0 } else { VIRTIO_NET_F_MTU };
-        VIRTIO_COMMON_FEATURES | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | mtu
+        // There is no control queue, so the guest can't turn GUEST_CSUM off again. Linux needs that for an XDP
+        // program in the driver, and only takes a generic one (`xdpgeneric`) here.
+        #[cfg(target_os = "linux")]
+        let offload = VIRTIO_NET_F_CSUM
+            | if self.shared.bridge.rx_csum_valid_in_shm() { VIRTIO_NET_F_GUEST_CSUM } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let offload = 0;
+        VIRTIO_COMMON_FEATURES | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | mtu | offload
     }
 
     fn num_queues(&self) -> u16 {
@@ -191,7 +210,17 @@ impl VirtioDevice for HelperNetCard {
         let (Some(rx), Some(tx)) = (queues.next(), queues.next()) else { return };
         let mut state = self.shared.release();
         let resets = state.resets;
-        state.next = Some(Driver { rx, tx, mem: ctx.mem, interrupt: ctx.interrupt, resets });
+        state.next = Some(Driver {
+            rx,
+            tx,
+            mem: ctx.mem,
+            interrupt: ctx.interrupt,
+            resets,
+            #[cfg(target_os = "linux")]
+            guest_csum: (ctx.features & VIRTIO_NET_F_GUEST_CSUM) != 0,
+            #[cfg(target_os = "linux")]
+            host_csum: (ctx.features & VIRTIO_NET_F_CSUM) != 0,
+        });
         self.shared.stop.store(false, Ordering::Release);
         drop(state);
         self.shared.kick();
@@ -203,6 +232,11 @@ impl VirtioDevice for HelperNetCard {
 
     fn reset(&self) {
         drop(self.shared.release());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_ioevent_fd(&self, queue: u16) -> Option<crate::os::RawObject> {
+        matches!(queue, RX_QUEUE | TX_QUEUE).then(|| self.shared.wake.raw_fd())
     }
 }
 
@@ -300,29 +334,84 @@ impl Shared {
     /// Takes the guest's frames to the helper. With no room there, the next one is kept and the guest's
     /// queue is left to fill, which slows the guest down instead of losing its frames.
     fn send(&self, driver: &mut Driver, sending: &mut Outgoing, descs: &mut Vec<Descriptor>) -> usize {
+        #[cfg(target_os = "linux")]
+        let host_csum = driver.host_csum;
         let Driver { tx, mem, interrupt, .. } = driver;
         let old_used = tx.next_used;
         let mut taken = 0;
+        let helper_alive = !self.helper_gone.load(Ordering::Acquire);
+        #[cfg(target_os = "linux")]
+        let mut batch = None;
         while taken < BATCH && !self.stop.load(Ordering::Acquire) {
             let head = match sending.held.take() {
                 Some(head) => head,
                 None => {
                     let Some(head) = self.take_chain(tx, mem, descs, "send") else { break };
-                    if read_tx_chain(mem, descs, &mut sending.frame).is_none() {
-                        sending.frame.clear();
-                    }
+                    sending.len = read_tx_chain_into(mem, descs, &mut sending.frame).unwrap_or(0);
                     head
                 }
             };
-            let frame = sending.frame.get(VIRTIO_NET_HDR_LEN..).unwrap_or_default();
-            if !self.helper_gone.load(Ordering::Acquire) && self.bridge.push_frame(frame) == FramePush::Full {
+            let raw = &mut sending.frame[..sending.len];
+            #[cfg(target_os = "linux")]
+            let push = if !helper_alive {
+                FramePush::Sent
+            } else if let Some((hdr_bytes, frame)) = raw.split_at_mut_checked(VIRTIO_NET_HDR_LEN) {
+                let hdr: &[u8; VIRTIO_NET_HDR_LEN] = (&*hdr_bytes).try_into().unwrap();
+                match offload::parse_tx_header(hdr, frame.len(), host_csum) {
+                    Some(mut meta) => {
+                        let csum_ok = if meta.flags != 0
+                            && !offload::is_outer_tcp_or_udp_csum(frame, meta.csum_start, meta.csum_offset)
+                        {
+                            // Inner/non-outer partial checksum (VXLAN, GRE, IPIP, PPPoE, ICMPv6,
+                            // custom offset): complete at the exact guest-requested position before
+                            // handing to the helper, and clear NEEDS_CSUM in `hdr_bytes` so a
+                            // backpressure retry stays idempotent.
+                            if complete_partial_checksum(frame, meta.csum_start, meta.csum_offset).is_ok() {
+                                hdr_bytes[0] &= !VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                                meta = TxOffload::default();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        };
+                        if csum_ok {
+                            batch.get_or_insert_with(|| self.bridge.tx_batch()).push_with_offload(frame, meta)
+                        } else {
+                            FramePush::Invalid
+                        }
+                    }
+                    None => FramePush::Invalid,
+                }
+            } else {
+                FramePush::Invalid
+            };
+            #[cfg(not(target_os = "linux"))]
+            let push = if !helper_alive {
+                FramePush::Sent
+            } else {
+                let frame = raw.get(VIRTIO_NET_HDR_LEN..).unwrap_or_default();
+                self.bridge.push_frame(frame)
+            };
+            if push == FramePush::Full {
                 sending.held = Some(head);
                 break;
             }
             tx.push_used_no_notify(mem, head, 0);
             sending.retried = false;
             taken += 1;
+            #[cfg(target_os = "linux")]
+            if let Some(b) = batch.as_mut()
+                && taken & 15 == 0
+            {
+                // Publish mid-batch so the helper drains in parallel instead of idling until all 64
+                // frames are copied.
+                b.flush();
+            }
         }
+        #[cfg(target_os = "linux")]
+        drop(batch);
         if tx.should_notify_since(mem, old_used) {
             interrupt.notify_queue(TX_QUEUE);
         }
@@ -330,26 +419,79 @@ impl Shared {
     }
 
     fn receive(&self, driver: &mut Driver, incoming: &mut Incoming, descs: &mut Vec<Descriptor>) -> usize {
+        if !incoming.held && !self.bridge.has_rx_frames() {
+            return 0;
+        }
+        #[cfg(target_os = "linux")]
+        let guest_csum = driver.guest_csum;
         let Driver { rx, mem, interrupt, .. } = driver;
         let old_used = rx.next_used;
         let mut taken = 0;
+        #[cfg(target_os = "linux")]
+        let mut batch = None;
+        #[cfg(target_os = "linux")]
+        let shm_csum_omitted = self.bridge.rx_csum_valid_in_shm();
         while taken < BATCH && !self.stop.load(Ordering::Acquire) {
-            if !incoming.held && !self.bridge.recv_frame(&mut incoming.frame) {
-                break;
+            if !incoming.held {
+                #[cfg(target_os = "linux")]
+                let got = match batch
+                    .get_or_insert_with(|| self.bridge.rx_batch())
+                    .recv_into(&mut incoming.frame)
+                {
+                    Some(len) => {
+                        incoming.len = len;
+                        true
+                    }
+                    None => false,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let got = if self.bridge.recv_frame(&mut incoming.frame) {
+                    incoming.len = incoming.frame.len();
+                    true
+                } else {
+                    false
+                };
+                if !got {
+                    break;
+                }
             }
             incoming.held = true;
             let Some(head) = self.take_chain(rx, mem, descs, "receive") else { break };
             incoming.held = false;
             taken += 1;
             let room: u64 = descs.iter().filter(|desc| desc.write).map(|desc| u64::from(desc.len)).sum();
-            if room < (VIRTIO_NET_HDR_LEN + incoming.frame.len()) as u64 {
+            if room < (VIRTIO_NET_HDR_LEN + incoming.len) as u64 {
                 // A frame that doesn't fit is lost and not cut short, and the buffer is there for the next.
                 rx.next_avail = rx.next_avail.wrapping_sub(1);
                 continue;
             }
-            let written = write_frame(mem, descs, &incoming.frame).unwrap_or(0);
+            let frame = &mut incoming.frame[..incoming.len];
+            #[cfg(target_os = "linux")]
+            let rx_partial_csum = if shm_csum_omitted {
+                if guest_csum {
+                    offload::prepare_rx_tcp_partial_csum(frame)
+                } else {
+                    complete_tcp_checksum(frame);
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let rx_partial_csum: Option<(u16, u16)> = None;
+            let written = write_frame(mem, descs, frame, rx_partial_csum).unwrap_or(0);
             rx.push_used_no_notify(mem, head, written);
+            #[cfg(target_os = "linux")]
+            if let Some(b) = batch.as_mut()
+                && taken & 15 == 0
+            {
+                // Release freed RX ring/arena space mid-batch so the helper keeps filling in
+                // parallel without overflowing its deferred egress queue.
+                b.flush();
+            }
         }
+        #[cfg(target_os = "linux")]
+        drop(batch);
         if rx.should_notify_since(mem, old_used) {
             interrupt.notify_queue(RX_QUEUE);
         }
@@ -386,8 +528,10 @@ impl Shared {
 /// A frame on its way from the guest.
 #[derive(Default)]
 struct Outgoing {
-    /// With the virtio header before it.
+    /// Grow-only buffer with the virtio header before the Ethernet frame.
     frame: Vec<u8>,
+    /// Valid byte prefix of `frame`.
+    len: usize,
     /// The chain of a frame the helper has no room for yet.
     held: Option<u16>,
     /// The helper was asked again after it was told to say when it has room.
@@ -398,13 +542,27 @@ struct Outgoing {
 #[derive(Default)]
 struct Incoming {
     frame: Vec<u8>,
+    len: usize,
     /// The guest has no buffer for it yet.
     held: bool,
 }
 
 /// Writes a frame behind its virtio header into a chain with room for both, and says how much that was.
-fn write_frame(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> Option<u32> {
+fn write_frame(
+    mem: &GuestMemory,
+    descs: &[Descriptor],
+    frame: &[u8],
+    partial_csum: Option<(u16, u16)>,
+) -> Option<u32> {
     let mut header = [0u8; VIRTIO_NET_HDR_LEN];
+    #[cfg(target_os = "linux")]
+    if let Some((csum_start, csum_offset)) = partial_csum {
+        header[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        header[6..8].copy_from_slice(&csum_start.to_le_bytes());
+        header[8..10].copy_from_slice(&csum_offset.to_le_bytes());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = partial_csum;
     // `num_buffers`, which is 1 also for a driver that didn't ask for merged buffers.
     header[10..12].copy_from_slice(&1u16.to_le_bytes());
     let mut parts = [&header[..], frame];

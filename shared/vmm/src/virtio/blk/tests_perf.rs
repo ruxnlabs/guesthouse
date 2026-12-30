@@ -35,7 +35,7 @@ pub(super) struct BlkTestHarness {
     pub(super) blk: Arc<VirtioBlkDevice>,
     pub(super) bus: Arc<PciBus>,
     pub(super) mem: Arc<GuestMemory>,
-    irq: Arc<FakeIrqSink>,
+    pub(super) irq: Arc<FakeIrqSink>,
     pub(super) bar4_rel: u64,
     next_desc: u16,
     avail_idx: u16,
@@ -139,7 +139,7 @@ impl BlkTestHarness {
     }
 
     /// Begins with the first descriptor and the first place in the ring again, for a device that was reset.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn restart_rings(&mut self) {
         (self.next_desc, self.avail_idx, self.used_seen) = (0, 0, 0);
         self.offer();

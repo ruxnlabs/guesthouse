@@ -154,3 +154,18 @@ fn a_guest_is_kept_to_its_host_only_where_the_vmm_starts_the_network() {
         assert!(parsed.err().unwrap().contains("--net-restrict"));
     }
 }
+
+#[test]
+fn the_help_names_every_option_there_is() {
+    let arms = include_str!("../cli.rs").lines().map(str::trim_start).filter(|line| line.starts_with("\"--"));
+    let options: Vec<&str> =
+        arms.filter_map(|arm| arm.split_once(" =>")).flat_map(|(options, _)| options.split(" | ")).collect();
+    assert!(options.len() > 100, "{options:?}");
+    for option in
+        options.iter().map(|option| option.trim_matches('"')).filter(|option| option.starts_with("--"))
+    {
+        let named =
+            crate::machine::CLI_USAGE.split_whitespace().any(|word| word.trim_end_matches(',') == option);
+        assert!(named, "{option}");
+    }
+}

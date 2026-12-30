@@ -69,13 +69,18 @@ impl CoalescingConfig {
 
     /// Return `(cd, effective_thr, time_ns)` for `vector` without taking any lock.
     #[inline]
-    pub(super) fn effective_params(&self, vector: u16) -> (bool, u32, u64) {
+    fn effective_params(&self, vector: u16, completion: Completion) -> (bool, u32, u64) {
         let bit = 1u32 << (vector & 31);
         if (self.vector_cd_mask.load(Ordering::Relaxed) & bit) != 0 {
             return (true, 1, 0);
         }
         let raw = self.int_coalescing.load(Ordering::Relaxed);
         if (raw & COALESCING_CONFIGURED_BIT) == 0 {
+            // An unconfigured queue can use the end of the ready CQE
+            // group itself as its threshold. Explicit THR/TIME and CD win.
+            if completion == Completion::Batch {
+                return (false, u32::MAX, 0);
+            }
             return (false, DEFAULT_ADAPTIVE_THR, DEFAULT_ADAPTIVE_TIME_NS);
         }
         let thr = ((raw & 0xff) + 1).min(MAX_COALESCING_THR);
@@ -285,6 +290,13 @@ impl Drop for CqSlotReservation {
             self.cq.cv_space.notify_all();
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Completion {
+    Immediate,
+    Fast,
+    Batch,
 }
 
 pub(super) struct CompletionQueue {
@@ -521,6 +533,7 @@ impl CompletionQueue {
         self: &Arc<Self>,
         irq: &IrqCoordinator,
         wake: &SqWake,
+        wait: bool,
     ) -> Option<CqSlotReservation> {
         let max_cap = self.size.saturating_sub(1);
         let mut st = self.inner.lock().unwrap();
@@ -531,7 +544,7 @@ impl CompletionQueue {
                 st.reserved += 1;
                 return Some(CqSlotReservation { cq: Arc::clone(self), consumed: false });
             }
-            if self.closing.load(Ordering::Acquire) || wake.is_stopped() {
+            if !wait || self.closing.load(Ordering::Acquire) || wake.is_stopped() {
                 return None;
             }
             // Dekker step 1: publish blocked waiter BEFORE re-checking `head` so a concurrent
@@ -574,7 +587,7 @@ impl CompletionQueue {
         dw0: u32,
         status: u16,
         irq: &IrqCoordinator,
-        is_fast: bool,
+        completion: Completion,
     ) {
         slot.consumed = true;
         let nearly_full = {
@@ -586,7 +599,7 @@ impl CompletionQueue {
             {
                 self.cv_space.notify_all();
                 drop(st);
-                if is_fast {
+                if completion != Completion::Immediate {
                     self.cancel_fast_op(irq);
                 }
                 return;
@@ -599,7 +612,7 @@ impl CompletionQueue {
             let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
             usize::from(used) * 2 >= usize::from(self.size)
         };
-        self.record_cqe_and_maybe_notify(irq, nearly_full, is_fast);
+        self.record_cqe_and_maybe_notify(irq, nearly_full, completion);
     }
 
     /// Zero-hop synchronous CQE post for the QD=1 fast path (blocks on `cv_space` if CQ is full,
@@ -656,19 +669,20 @@ impl CompletionQueue {
         };
         irq.stats().record_unreaped(used);
         let nearly_full = usize::from(used) * 2 >= usize::from(self.size);
-        self.record_cqe_and_maybe_notify(irq, nearly_full, false);
+        self.record_cqe_and_maybe_notify(irq, nearly_full, Completion::Immediate);
         PostCqeOutcome::Posted { nearly_full }
     }
 
     #[inline]
-    fn record_cqe_and_maybe_notify(&self, irq: &IrqCoordinator, nearly_full: bool, is_fast: bool) {
+    fn record_cqe_and_maybe_notify(&self, irq: &IrqCoordinator, nearly_full: bool, completion: Completion) {
+        let is_fast = completion != Completion::Immediate;
         if !self.ien {
             if is_fast {
                 self.fast_in_flight.fetch_sub(1, Ordering::Release);
             }
             return;
         }
-        let (cd, thr, time_ns) = self.coalescing.effective_params(self.vector);
+        let (cd, thr, time_ns) = self.coalescing.effective_params(self.vector, completion);
         if cd {
             if is_fast {
                 self.fast_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -686,8 +700,13 @@ impl CompletionQueue {
             self.fast_in_flight.load(Ordering::SeqCst)
         };
 
-        let mut should_fire = !is_fast || rem == 0 || nearly_full || pending >= thr;
-        if !should_fire && time_ns > 0 {
+        // Ring groups always notify at the end of the ready snapshot.
+        // The half-full safety threshold is only needed for pool jobs.
+        let mut should_fire =
+            !is_fast || rem == 0 || (nearly_full && completion != Completion::Batch) || pending >= thr;
+        // A pool completion racing a ring batch uses the adaptive timer,
+        // even if the first entry itself only waits for the batch end.
+        if !should_fire && (time_ns > 0 || (pending == 1 && completion == Completion::Batch)) {
             let now = monotonic_now_ns();
             if pending == 1 {
                 self.first_pending_ns.store(now, Ordering::Relaxed);

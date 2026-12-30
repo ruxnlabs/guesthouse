@@ -67,9 +67,20 @@ const VIRTIO_ID_NET: u16 = 1;
 const PCI_CLASS_NET_ETHERNET: u32 = 0x02_00_00;
 
 // VirtIO-Net feature bits (VirtIO 1.0 spec 5.1.3).
+#[cfg(target_os = "linux")]
+const VIRTIO_NET_F_CSUM: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const VIRTIO_NET_F_GUEST_CSUM: u64 = 1 << 1;
 const VIRTIO_NET_F_MTU: u64 = 1 << 3;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
+
+#[cfg(target_os = "linux")]
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1 << 0;
+#[cfg(all(test, target_os = "linux"))]
+const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 1 << 1;
+#[cfg(target_os = "linux")]
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
 
 const VIRTIO_NET_S_LINK_UP: u16 = 1;
 /// Modern VirtIO 1.0 `struct virtio_net_hdr_v1` is always 12 bytes.
@@ -284,9 +295,13 @@ pub fn frame_targets_host_loopback(frame: &[u8]) -> bool {
     egress::is_frame_to_host_loopback(frame)
 }
 
-/// Reads a guest TX descriptor chain into `buf`, enforcing `total_len <= MAX_FRAME_LEN`
-/// strictly BEFORE resizing `buf` so oversized or overflowing chains perform zero allocation.
-pub(crate) fn read_tx_chain(mem: &GuestMemory, descs: &[Descriptor], buf: &mut Vec<u8>) -> Option<usize> {
+/// Reads a guest TX descriptor chain into the front of `buf` without zero-filling already-initialized
+/// storage, enforcing `total_len <= MAX_FRAME_LEN` strictly before growing `buf`.
+pub(crate) fn read_tx_chain_into(
+    mem: &GuestMemory,
+    descs: &[Descriptor],
+    buf: &mut Vec<u8>,
+) -> Option<usize> {
     let mut total_len = 0usize;
     for d in descs {
         if d.write || d.len == 0 {
@@ -298,25 +313,38 @@ pub(crate) fn read_tx_chain(mem: &GuestMemory, descs: &[Descriptor], buf: &mut V
         }
     }
     if total_len == 0 {
-        buf.clear();
         return Some(0);
     }
 
-    buf.clear();
-    buf.resize(total_len, 0);
+    if buf.len() < total_len {
+        buf.resize(total_len, 0);
+    }
     let mut offset = 0usize;
     for d in descs {
         if d.write || d.len == 0 {
             continue;
         }
         let len = d.len as usize;
-        if mem.read_bytes(d.addr, &mut buf[offset..offset + len]).is_none() {
-            buf.clear();
-            return None;
-        }
+        mem.read_bytes(d.addr, &mut buf[offset..offset + len])?;
         offset += len;
     }
     Some(total_len)
+}
+
+/// Reads a guest TX descriptor chain into `buf`, enforcing `total_len <= MAX_FRAME_LEN`
+/// strictly BEFORE resizing `buf` so oversized or overflowing chains perform zero allocation.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_tx_chain(mem: &GuestMemory, descs: &[Descriptor], buf: &mut Vec<u8>) -> Option<usize> {
+    match read_tx_chain_into(mem, descs, buf) {
+        Some(len) => {
+            buf.truncate(len);
+            Some(len)
+        }
+        None => {
+            buf.clear();
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

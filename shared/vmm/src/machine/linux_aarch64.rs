@@ -478,7 +478,7 @@ pub fn assemble_arm64_kvm_platform(
         None
     };
     let irq_of = |bdf| irqs.for_device(bdf);
-    let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of)?;
+    let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of, &deps.ioevent)?;
     let clock = deps.clock_offset.clone();
     let link_bus = net_cards::add_bus_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
     if cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some() {
@@ -630,6 +630,7 @@ impl Machine {
         use std::sync::OnceLock;
 
         cfg.validate()?;
+        super::linux_checks::check(&cfg)?;
         let helpers = HelperIsolation {
             has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
             has_audio_helper: cfg.audio_helper_sock.is_some(),
@@ -699,10 +700,13 @@ impl Machine {
         let mem = Arc::new(
             match ram_fd {
                 Some(fd) => GuestMemory::from_sealed_memfd_split(RAM_BASE, bytes, PCIE_ECAM_BASE, bytes, fd),
-                None => GuestMemory::new(bytes),
+                None if cfg.shares_guest_ram() || !cfg.huge_pages => GuestMemory::new(bytes),
+                None => GuestMemory::new_split_own(RAM_BASE, bytes, PCIE_ECAM_BASE, bytes),
             }
             .map_err(|e| format!("allocate ARM64 RAM: {e}"))?,
         );
+        let gathers = cfg.huge_pages && cfg.ram_fd.is_none();
+        let gatherer = gathers.then(|| crate::mem::Gatherer::prepare(&mem)).flatten();
         let stage2 = Arc::new(vm.stage2_mapper());
         stage2.map_guest_memory(&mem).map_err(|e| format!("register ARM64 RAM: {e}"))?;
 
@@ -816,6 +820,7 @@ impl Machine {
         coord.limit_the_end(Arc::clone(&last_saves));
         let watcher = signals.start(coord.clone()).map_err(|e| format!("start signal watcher: {e}"))?;
         platform.start_workers()?;
+        let huge_pages = gatherer.and_then(crate::mem::Prepared::start);
         let streams = sockets
             .into_iter()
             .map(BoundArmSocket::start)
@@ -827,8 +832,9 @@ impl Machine {
             .map(|fb| fb.try_start_publisher(30))
             .transpose()
             .map_err(|e| format!("start ramfb publisher: {e}"))?;
-        let target: Arc<dyn VmControlTarget> =
-            Arc::new(Arm64LinuxControlTarget::new(&cfg, coord, platform.clone(), usb, report));
+        let mut target = Arm64LinuxControlTarget::new(&cfg, coord, platform.clone(), usb, report);
+        target.huge_pages = huge_pages.as_ref().map(crate::mem::Gatherer::parking);
+        let target: Arc<dyn VmControlTarget> = Arc::new(target);
         let control = bound
             .map(|server| server.with_disk_errors(platform.disk_errors.clone()).start(Arc::clone(&target)))
             .transpose()

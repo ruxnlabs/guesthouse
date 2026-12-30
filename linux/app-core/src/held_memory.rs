@@ -4,11 +4,11 @@
 //! `/dev/shm` of the same name, from a version before the memfds, counts as well.
 //!
 //! A native VMM closes its descriptors and maps to every other process. The daemon beside a GPU machine
-//! still shows the memory; for a machine with no daemon, what the VMM shares is read from its status.
+//! still shows the memory; for a machine with no daemon, what the VMM has in RAM is read from its status.
 
 use crate::context::Context;
 use crate::machine::sorted_names;
-use crate::processes::running_vms;
+use crate::processes::{Qemu, running_vms};
 use crate::slots;
 use guesthouse_daemon::handover::{Part, shown_file_name};
 use guesthouse_daemon::slot::Slot;
@@ -23,8 +23,15 @@ const DELETED: &str = " (deleted)";
 /// The fields of a `maps` line before its path: addresses, permissions, offset, device and inode.
 const MAPS_FIELDS: usize = 5;
 const INODE_FIELD: usize = 4;
-/// The line of `/proc/PID/status` with the shared memory a process has in RAM, in KiB.
+/// The line of `/proc/PID/status` with the memory in RAM that only the process has, in KiB.
+const OWN_IN_RAM: &str = "RssAnon:";
+/// The line with the memory in RAM that it shares.
 const SHARED_IN_RAM: &str = "RssShmem:";
+/// A native VMM with one of these has its guest's RAM as shared memory, for the process it names.
+const SHARES_ITS_RAM: [&[u8]; 3] = [b"--ram-fd", b"--nvfwd-sock", b"--virgl-sock"];
+const SHARES_WITH_DAEMON: &[u8] = b"--gpupv-";
+/// The size of the swap disk that a native VMM keeps in its own memory, in MiB.
+const SWAP_IN_RAM: &[u8] = b"--ram-swap-mb";
 const KIB: u64 = 1 << 10;
 
 fn pids(context: &Context) -> Vec<u32> {
@@ -72,12 +79,37 @@ fn slot_of_memfd(file_name: &str) -> Option<Slot> {
     slots::all().find(is_named)
 }
 
-/// The shared memory a process has in RAM, in bytes. The kernel lets anyone read this, also of a process
-/// whose descriptors and maps it shows nobody.
-fn shared_in_ram(context: &Context, pid: u32) -> Option<u64> {
-    let status = fs::read_to_string(context.processes.join(pid.to_string()).join("status")).ok()?;
-    let line = status.lines().find_map(|line| line.strip_prefix(SHARED_IN_RAM))?;
-    line.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(KIB)
+/// The word after `option`, the last one if it's there more than once, as the VMM reads it.
+fn value_of<'a>(vm: &'a Qemu, option: &[u8]) -> Option<&'a [u8]> {
+    vm.words.windows(2).rfind(|pair| pair[0] == option).map(|pair| pair[1].as_slice())
+}
+
+/// How much of its guest's RAM a native VMM has in RAM, in bytes. The kernel lets anyone read the status, also
+/// of a process whose descriptors and maps it shows nobody.
+///
+/// What isn't sure to be the guest's RAM is left out: the rest of that RAM is kept free for the guest, so to
+/// count too much would give the same memory away twice.
+fn guest_ram_in_ram(context: &Context, vm: &Qemu) -> Option<u64> {
+    let status = fs::read_to_string(context.processes.join(vm.seen.pid.to_string()).join("status")).ok()?;
+    let bytes = |name| {
+        let size = status.lines().find_map(|line| line.strip_prefix(name))?;
+        size.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(KIB)
+    };
+    let shared = bytes(SHARED_IN_RAM);
+    let shares = value_of(vm, b"--huge-pages") == Some(b"off")
+        || vm
+            .words
+            .iter()
+            .any(|w| SHARES_ITS_RAM.contains(&w.as_slice()) || w.starts_with(SHARES_WITH_DAEMON));
+    if shares {
+        return shared;
+    }
+    // The swap disk is on the same line, and only the VMM knows how full it is.
+    let swap = value_of(vm, SWAP_IN_RAM)
+        .map_or(Some(0), |mib| std::str::from_utf8(mib).ok()?.parse::<u64>().ok()?.checked_mul(KIB * KIB));
+    let own = bytes(OWN_IN_RAM).map(|own| own.saturating_sub(swap.unwrap_or(u64::MAX)));
+    // A VMM from before it had RAM of its own shares it always.
+    own.max(shared)
 }
 
 /// How much RAM each slot's memory takes now, in bytes, by slot number: what has been written to it
@@ -109,10 +141,9 @@ pub fn memory_used(context: &Context) -> BTreeMap<u8, u64> {
         }
     }
     for (slot, vm) in running_vms(context) {
-        // Next to nothing of what a native VMM shares is anything but its guest's RAM.
         if vm.is_native_vmm()
             && !used.contains_key(&slot)
-            && let Some(bytes) = shared_in_ram(context, vm.seen.pid)
+            && let Some(bytes) = guest_ram_in_ram(context, &vm)
         {
             used.insert(slot, bytes);
         }
@@ -199,19 +230,23 @@ mod tests {
 
     /// A native VMM in slot 1, whose descriptors and maps can't be read, with this much shared memory in RAM.
     fn native_vmm(context: &Context, scratch: &Scratch, pid: u32, mib: u64) {
+        native_vmm_with(context, scratch, pid, &[], [9000, mib << 10]);
+    }
+
+    /// The same with these options as well, and with so much memory of its own and shared, in KiB.
+    fn native_vmm_with(
+        context: &Context,
+        scratch: &Scratch,
+        pid: u32,
+        options: &[&str],
+        [own, shared]: [u64; 2],
+    ) {
         let run = context.paths.run_folder(slots::number(1)).display().to_string();
-        fake_process(
-            context,
-            pid,
-            &["/opt/guesthouse-vmm", "--run-dir", &run, "--memory-mb", "4096"],
-            &[],
-            "",
-        );
+        let words = ["/opt/guesthouse-vmm", "--run-dir", &run, "--memory-mb", "4096"];
+        fake_process(context, pid, &[&words[..], options].concat(), &[], "");
         fs::remove_file(context.processes.join(format!("{pid}/maps"))).unwrap();
-        let status = format!(
-            "Name:\tguesthouse-vmm\nRssAnon:\t  9000 kB\nRssShmem:\t{:>8} kB\nThreads:\t9\n",
-            mib << 10
-        );
+        let status =
+            format!("Name:\tguesthouse-vmm\nRssAnon:\t{own:>8} kB\nRssShmem:\t{shared:>8} kB\nThreads:\t9\n");
         scratch.write(&format!("proc/{pid}/status"), status);
     }
 
@@ -223,6 +258,40 @@ mod tests {
         assert_eq!(memory_used(&context), BTreeMap::from([(1, 3 << 30)]));
         assert_eq!(used_by_others(&context, slots::first()), 3 << 30);
         assert_eq!(used_by_others(&context, slots::number(1)), 0, "its own memory");
+    }
+
+    #[test]
+    fn a_native_vmms_ram_counts_as_well_when_it_shares_it_with_nobody() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        native_vmm_with(&context, &scratch, 200, &[], [3 << 20, 64]);
+        assert_eq!(memory_used(&context), BTreeMap::from([(1, 3 << 30)]));
+    }
+
+    #[test]
+    fn what_may_not_be_the_guests_ram_is_not_taken_for_it() {
+        let swap = ["--ram-swap-mb", "2048"];
+        let cases: [(&[&str], [u64; 2], u64); 10] = [
+            // Shared for certain, and the swap disk is on the other line.
+            (&["--huge-pages", "off", "--ram-swap-mb", "2048"], [2 << 20, 1 << 20], 1 << 30),
+            (&["--ram-fd", "13"], [3 << 20, 1 << 20], 1 << 30),
+            (&["--virgl-sock", "/run/v"], [3 << 20, 1 << 20], 1 << 30),
+            (&["--gpupv-vgpu-sock", "/run/g"], [3 << 20, 1 << 20], 1 << 30),
+            // Its own, of which the swap disk can have as much as it is large.
+            (&swap, [3 << 20, 64], 1 << 30),
+            (&swap, [1 << 20, 64], 64 << 10),
+            (&["--ram-swap-mb", "much"], [3 << 20, 64], 64 << 10),
+            // The last one of the same option counts.
+            (&["--ram-swap-mb", "0", "--ram-swap-mb", "2048"], [3 << 20, 64], 1 << 30),
+            (&["--huge-pages", "auto", "--huge-pages", "off"], [3 << 20, 1 << 20], 1 << 30),
+            (&["--huge-pages", "off", "--huge-pages", "auto"], [3 << 20, 64], 3 << 30),
+        ];
+        for (options, sizes, used) in cases {
+            let scratch = Scratch::new();
+            let context = scratch_context(&scratch);
+            native_vmm_with(&context, &scratch, 200, options, sizes);
+            assert_eq!(memory_used(&context), BTreeMap::from([(1, used)]), "{options:?}");
+        }
     }
 
     #[test]

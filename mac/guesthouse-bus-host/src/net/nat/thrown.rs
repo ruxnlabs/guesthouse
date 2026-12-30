@@ -20,8 +20,10 @@
 //! same segment goes out only once from then on, as each one that it throws away has it answer too.
 
 use super::NetEngine;
-use crate::net::dhcp_dns::ETH_HLEN;
+use super::tcp::TcpFourTuple;
+use crate::net::dhcp_dns::{ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP};
 use smoltcp::socket::tcp::Socket;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -49,6 +51,10 @@ pub(super) struct GuestWindow {
     /// The last ACK and window, and how often they came again as smoltcp counts it.
     last: Option<(u32, u16)>,
     times: u8,
+    /// Most advanced valid `(ack, window)` seen from the guest on this connection.
+    /// Used to prevent smoltcp 0.14's `ack_number < ack_min` check from dropping in-order
+    /// payload/FIN segments whose ACK was stamped on another vCPU before a newer RX-DPC ACK.
+    max_ack: Option<(u32, u16)>,
 }
 
 /// Whether `a` comes after `b`. The numbers begin again at 0 behind the last one.
@@ -98,6 +104,52 @@ impl GuestWindow {
         self.again_from = ack;
         self.again_to = self.again_to.filter(|to| after(*to, ack));
         self.again_to.is_some()
+    }
+
+    /// Tracks the highest valid guest ACK+window bounded by `sent_end` (`smoltcp`'s emitted
+    /// sequence end). Returns `Some((ack, win))` when a concurrent multi-vCPU data/FIN segment
+    /// carries a stale ACK (`< max_ack`) that smoltcp 0.14 would otherwise drop instead of
+    /// processing its payload per RFC 9293 §3.10.7.4.
+    fn clamp_stale_ack(&mut self, tcp: &[u8], sent_end: Option<u32>, max_flight: u32) -> Option<(u32, u16)> {
+        let &[_, _, _, _, _, _, _, _, a, b, c, d, _, flags, high, low] = tcp.first_chunk()?;
+        if (flags & (SYN | RST | ACK)) != ACK {
+            return None;
+        }
+        let ack = u32::from_be_bytes([a, b, c, d]);
+        let win = u16::from_be_bytes([high, low]);
+        let end = sent_end?;
+        let within_flight = end.wrapping_sub(ack) <= max_flight;
+        match self.max_ack {
+            None => {
+                if within_flight {
+                    self.max_ack = Some((ack, win));
+                }
+                None
+            }
+            Some((ma, mw)) => {
+                if after(ack, ma) {
+                    if within_flight {
+                        self.max_ack = Some((ack, win));
+                    }
+                    None
+                } else if ack == ma {
+                    if within_flight {
+                        self.max_ack = Some((ma, win));
+                    }
+                    None
+                } else {
+                    let has_data_or_fin = (flags & FIN) != 0 || tcp.len() > header_len(tcp);
+                    if has_data_or_fin
+                        && ma.wrapping_sub(ack) <= max_flight
+                        && end.wrapping_sub(ma) <= max_flight
+                    {
+                        Some((ma, mw))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
     }
 
     /// Whether what is sent again now is something else than the last time.
@@ -276,7 +328,67 @@ fn ip_end(frame: &[u8]) -> Option<usize> {
     Some(ETH_HLEN + if first >> 4 == 6 { 40 } else { usize::from(first & 0x0f) * 4 })
 }
 
-/// A TCP frame of the guest with another window. smoltcp doesn't look at the sums of what the guest sends.
+/// Parses an outgoing Ethernet + IPv4/IPv6 + TCP frame from smoltcp, returning its guest-keyed
+/// 4-tuple, the sequence end (`seq + payload_len + SYN + FIN`), and whether `SYN` is set.
+pub(super) fn outgoing_tcp_end(frame: &[u8]) -> Option<(TcpFourTuple, u32, bool)> {
+    let eth = u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]);
+    let ip = frame.get(ETH_HLEN..)?;
+    let (remote_ip, guest_ip, tcp_off, ip_end) = match eth {
+        ETH_P_IP if ip.len() >= 20 && (ip[0] >> 4) == 4 && ip[9] == IPPROTO_TCP => {
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+            if ihl < 20 || total < ihl || total > ip.len() {
+                return None;
+            }
+            (
+                IpAddr::V4(Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15])),
+                IpAddr::V4(Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19])),
+                ihl,
+                total,
+            )
+        }
+        ETH_P_IPV6 if ip.len() >= 40 && (ip[0] >> 4) == 6 && ip[6] == IPPROTO_TCP => {
+            let total = 40 + usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+            if total > ip.len() {
+                return None;
+            }
+            let src: [u8; 16] = ip[8..24].try_into().ok()?;
+            let dst: [u8; 16] = ip[24..40].try_into().ok()?;
+            (IpAddr::V6(Ipv6Addr::from(src)), IpAddr::V6(Ipv6Addr::from(dst)), 40, total)
+        }
+        _ => return None,
+    };
+    let tcp = ip.get(tcp_off..ip_end)?;
+    if tcp.len() < 20 {
+        return None;
+    }
+    let remote_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let guest_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let doff = header_len(tcp);
+    if doff < 20 || doff > tcp.len() {
+        return None;
+    }
+    let flags = tcp[13];
+    if (flags & RST) != 0 {
+        return None;
+    }
+    let is_syn = (flags & SYN) != 0;
+    let seg_len = (tcp.len() - doff) as u32 + u32::from(is_syn) + u32::from((flags & FIN) != 0);
+    let tuple = TcpFourTuple { guest_ip, guest_port, remote_ip, remote_port };
+    Some((tuple, seq.wrapping_add(seg_len), is_syn))
+}
+
+/// A TCP frame of the guest with another ACK and window. smoltcp doesn't look at the sums of what the guest sends.
+fn with_ack_and_window(frame: &[u8], ack: u32, window: u16) -> Option<Vec<u8>> {
+    let at = ip_end(frame)?;
+    let mut frame = frame.to_vec();
+    frame.get_mut(at + 8..at + 12)?.copy_from_slice(&ack.to_be_bytes());
+    frame.get_mut(at + 14..at + 16)?.copy_from_slice(&window.to_be_bytes());
+    Some(frame)
+}
+
+/// The same with another window only.
 fn with_window(frame: &[u8], window: u16) -> Option<Vec<u8>> {
     let at = ip_end(frame)? + 14;
     let mut frame = frame.to_vec();
@@ -316,14 +428,32 @@ impl NetEngine {
 
     /// Gives smoltcp a segment of a connection that there is.
     pub(super) fn pass_on_segment(&mut self, id: usize, frame: &[u8], tcp: &[u8]) {
+        if self.needs_original(id, frame, tcp) {
+            self.enqueue_tcp_ingress(frame);
+        }
+    }
+
+    /// Returns `true` if the caller should enqueue the original frame as-is (allowing zero-copy
+    /// ownership transfer of a private pooled buffer), or `false` if repeats/narrowed copies were
+    /// already queued.
+    pub(super) fn needs_original(&mut self, id: usize, frame: &[u8], tcp: &[u8]) -> bool {
         self.mark_tcp_ready(id);
         let Some(conn) = self.tcp_conns.get_mut(&id) else {
-            self.enqueue_tcp_ingress(frame);
-            return;
+            return true;
         };
         let socket = self.sockets.get::<Socket>(conn.smol_handle);
         self.dev.tx_sink.repeats.hear(id, tcp);
-        let again = conn.guest_window.look_at(tcp, || socket.send_queue());
+        let sent_end = self.dev.tx_sink.sent_end.get(&conn.tuple).copied();
+        let max_flight = u32::try_from(socket.send_capacity()).unwrap_or(u32::MAX - 2).saturating_add(2);
+        let caught_up = conn
+            .guest_window
+            .clamp_stale_ack(tcp, sent_end, max_flight)
+            .and_then(|(ack, window)| with_ack_and_window(frame, ack, window));
+        // From here on it counts as smoltcp sees it, or a narrower window would be reckoned from the old ACK.
+        let caught_up_tcp =
+            caught_up.as_deref().and_then(|frame| frame.get(ip_end(frame)?..)?.get(..tcp.len()));
+        let (frame, tcp) = (caught_up.as_deref().unwrap_or(frame), caught_up_tcp.unwrap_or(tcp));
+        let again = caught_up.is_none() && conn.guest_window.look_at(tcp, || socket.send_queue());
         let is_unanswered = socket.send_queue() > 0;
         let narrower = conn.guest_window.narrower(tcp);
         let is_repeated = conn.guest_window.is_repeated(tcp, narrower, is_unanswered);
@@ -332,10 +462,14 @@ impl NetEngine {
             self.dev.tx_sink.repeats.expect(id, frame, tcp, goes_twice);
         }
         let times = if again { 1 + COPIES } else { 1 };
-        let narrower = narrower.and_then(|window| with_window(frame, window));
-        for _ in 0..times {
-            self.enqueue_tcp_ingress(narrower.as_deref().unwrap_or(frame));
+        let narrowed = narrower.and_then(|window| with_window(frame, window));
+        if times == 1 && narrowed.is_none() && caught_up.is_none() {
+            return true;
         }
+        for _ in 0..times {
+            self.enqueue_tcp_ingress(narrowed.as_deref().unwrap_or(frame));
+        }
+        false
     }
 }
 

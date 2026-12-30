@@ -49,10 +49,11 @@ mod vmnet;
 pub mod vmnet_fd;
 #[cfg(unix)]
 pub use bridged::BridgedBackend;
+pub use bridged::{complete_partial_checksum, complete_tcp_checksum};
 #[cfg(target_os = "linux")]
 pub use tap::TapBridgedBackend;
 
-pub use bridge::{FramePush, NetHelperFrameBridge};
+pub use bridge::{FramePush, NetHelperFrameBridge, RxBatch, TxBatch, TxOffload};
 #[cfg(windows)]
 pub use datagrams::{GuestDatagrams, GuestFlow};
 #[cfg(target_os = "macos")]

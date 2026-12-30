@@ -19,6 +19,8 @@ pub(super) fn parse_poll_us(val: Option<&str>) -> u64 {
 pub(super) struct SqWake {
     pub(super) tail: AtomicU16,
     pub(super) direct_writes: DirectWrites,
+    #[cfg(target_os = "linux")]
+    pub(super) ring_kick: crate::storage::uring::RingKick,
     sleeping: AtomicBool,
     poll_ns: u64,
     /// Only the SQ worker updates this countdown, once per attempt to sleep.
@@ -48,6 +50,8 @@ impl SqWake {
             direct_writes: DirectWrites::default(),
             poll_ns,
             poll_skip: AtomicU32::new(0),
+            #[cfg(target_os = "linux")]
+            ring_kick: Default::default(),
             sleeping: AtomicBool::new(false),
             slept_at: AtomicU16::new(0),
             starved: AtomicBool::new(false),
@@ -65,6 +69,8 @@ impl SqWake {
             self.tail.store(new_tail, Ordering::Release);
         }
         fence(Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.ring_kick.signal();
         if self.sleeping.load(Ordering::Acquire) {
             let _g = self.mu.lock().unwrap();
             self.cv.notify_one();
@@ -73,6 +79,11 @@ impl SqWake {
 
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        {
+            fence(Ordering::SeqCst);
+            self.ring_kick.signal();
+        }
         let _g = self.mu.lock().unwrap();
         self.cv.notify_all();
     }
@@ -142,6 +153,17 @@ impl SqWake {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn arm_for_ring(&self, head: u16) -> bool {
+        // Pair the armed flag with the doorbell and stop fences, even
+        // when there is no shadow doorbell to publish an event index to.
+        fence(Ordering::SeqCst);
+        if let Some(shadow) = self.shadow.get() {
+            shadow.wake_past(head);
+        }
+        self.is_stopped() || self.tail() != head
+    }
+
     pub(super) fn wait_for_work(&self, head: u16, look: &mut Look) -> Option<u16> {
         if self.is_stopped() {
             return None;
@@ -151,8 +173,7 @@ impl SqWake {
             return Some(t);
         }
         // Until `wake_past` the guest doesn't tell us of what it adds.
-        let there = |tail| self.is_stopped() || tail != head && self.tail() != head;
-        if self.shadow.get().is_some_and(|shadow| shadow.look(look, head, there)) {
+        if self.shadow.get().is_some_and(|shadow| shadow.look(look, head, || self.is_stopped())) {
             return (!self.is_stopped()).then(|| self.tail());
         }
         // Poll before advertising sleep. On a miss the existing fenced recheck
@@ -180,4 +201,15 @@ impl SqWake {
             self.sleeping.store(false, Ordering::Relaxed);
         }
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_new_doorbell_wakes_the_ring_waiter_without_a_completion() {
+    let wake = SqWake::new();
+    wake.ring_kick.check_signal(|| {
+        assert!(!wake.arm_for_ring(0));
+        wake.kick(1);
+    });
+    assert_eq!(wake.tail(), 1);
 }

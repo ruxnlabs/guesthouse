@@ -64,8 +64,8 @@ use net_audio::{
 };
 use nvfwd::{nvfwd_sensord_confinement, nvfwd_worker_confinement};
 use probes::{
-    run_negative_probes, run_positive_disk_probe, run_positive_ipc_probe, run_positive_memfd_probe,
-    run_positive_poller_probe, run_positive_thread_inheritance_probe,
+    run_mincore_probe, run_negative_probes, run_positive_disk_probe, run_positive_ipc_probe,
+    run_positive_memfd_probe, run_positive_poller_probe, run_positive_thread_inheritance_probe,
 };
 use std::ffi::c_char;
 use std::fs::{self, File, OpenOptions};
@@ -496,6 +496,7 @@ fn run_child(mode: &str) {
     }
     run_positive_ramfb_frame_socket_probe(&frame_sink, &frame_viewer);
     run_positive_memfd_probe(&memfd, mem_size);
+    run_mincore_probe();
     run_positive_ipc_probe(&unix_listener, &mut unix_client, &pair_a, &pair_b);
     run_positive_thread_inheritance_probe(disk_fd);
 
