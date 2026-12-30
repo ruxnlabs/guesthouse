@@ -75,12 +75,15 @@ fn config_is_kosm_host_config() {
 fn map_callback_handles_region_window_and_region_guest_hostmem_fallback() {
     let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 2 * HOST_PAGE);
     let hostmem = HostMem::for_test(4 * HOST_PAGE);
+    let gate = Arc::new(Gate::default());
     let shared = Box::new(Shared {
         memory: memory.clone(),
         hostmem: Some(hostmem.clone()),
         raise: Arc::new(|| {}),
         export: None,
-        gate: Arc::new(Gate::default()),
+        told: gate_told(&gate),
+        gate,
+        zero_copy_enabled: false,
         taken: Arc::new(Taken::new()),
         lens: LensHandle::disabled(),
     });
@@ -121,12 +124,15 @@ fn map_callback_handles_region_window_and_region_guest_hostmem_fallback() {
     }
 
     // Without hostmem, REGION_WINDOW returns null.
+    let gate_without = Arc::new(Gate::default());
     let without = Box::new(Shared {
         memory,
         hostmem: None,
         raise: Arc::new(|| {}),
         export: None,
-        gate: Arc::new(Gate::default()),
+        told: gate_told(&gate_without),
+        gate: gate_without,
+        zero_copy_enabled: false,
         taken: Arc::new(Taken::new()),
         lens: LensHandle::disabled(),
     });
@@ -157,7 +163,9 @@ fn running_set_clock_calls_optional_symbol_and_handles_absence() {
             hostmem: None,
             raise: Arc::new(|| {}),
             export: None,
+            told: gate_told(&gate),
             gate: Arc::clone(&gate),
+            zero_copy_enabled: false,
             taken: Arc::new(Taken::new()),
             lens: LensHandle::disabled(),
         });
@@ -293,12 +301,15 @@ fn log_callback_forwards_actionable_lines_to_lens_and_ignores_null_user() {
     {
         let session = LensSession::open_with_limit(&dir, "vm", DEFAULT_MAX_FILE_BYTES).unwrap();
         let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, HOST_PAGE);
+        let gate = Arc::new(Gate::default());
         let shared = Box::new(Shared {
             memory,
             hostmem: None,
             raise: Arc::new(|| {}),
             export: None,
-            gate: Arc::new(Gate::default()),
+            told: gate_told(&gate),
+            gate,
+            zero_copy_enabled: false,
             taken: Arc::new(Taken::new()),
             lens: session.handle(),
         });
@@ -358,6 +369,7 @@ fn map_and_raise_irq_callbacks_monitor_guest_metal_faults_via_lens() {
         lens.attach_kosm_kernel_block(&memory, KBLOCK_GPA, KBLOCK_BYTES);
 
         let irqs_c = Arc::clone(&irqs);
+        let gate = Arc::new(Gate::default());
         let shared = Box::new(Shared {
             memory: memory.clone(),
             hostmem: None,
@@ -365,7 +377,9 @@ fn map_and_raise_irq_callbacks_monitor_guest_metal_faults_via_lens() {
                 irqs_c.fetch_add(1, Ordering::Relaxed);
             }),
             export: None,
-            gate: Arc::new(Gate::default()),
+            told: gate_told(&gate),
+            gate,
+            zero_copy_enabled: false,
             taken: Arc::new(Taken::new()),
             lens,
         });
@@ -464,7 +478,9 @@ fn running_drop_polls_final_kosm_fault_and_detaches_monitor() {
             hostmem: None,
             raise: Arc::new(|| {}),
             export: None,
+            told: gate_told(&gate),
             gate: Arc::clone(&gate),
+            zero_copy_enabled: false,
             taken: Arc::new(Taken::new()),
             lens: lens.clone(),
         });
@@ -493,4 +509,36 @@ fn running_drop_polls_final_kosm_fault_and_detaches_monitor() {
     assert_eq!(lines.len(), 1, "{text}");
     assert!(lines[0].contains("\"space\":7,\"stopped\":false,\"reason\":\"guest_context_lost\""));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sibling_vk_dylib_path_matches_host_loader_resolution() {
+    use std::ffi::OsStr;
+
+    let req = Path::new("/tmp/helpers/libkosm_host.dylib");
+    let loaded = Path::new("/private/tmp/helpers/libkosm_host.dylib");
+    // Explicit override wins over loaded and requested paths.
+    assert_eq!(
+        resolve_sibling_vk_path(Some(OsStr::new("/opt/custom/vk.dylib")), Some(loaded), req),
+        Some(PathBuf::from("/opt/custom/vk.dylib"))
+    );
+    // Empty override falls back to sibling beside dladdr's loaded host dylib.
+    assert_eq!(
+        resolve_sibling_vk_path(Some(OsStr::new("")), Some(loaded), req),
+        Some(PathBuf::from("/private/tmp/helpers/libvulkan_kosmickrisp.dylib"))
+    );
+    assert_eq!(
+        resolve_sibling_vk_path(None, Some(loaded), req),
+        Some(PathBuf::from("/private/tmp/helpers/libvulkan_kosmickrisp.dylib"))
+    );
+    // Without dladdr path, falls back to sibling beside requested host path.
+    assert_eq!(
+        resolve_sibling_vk_path(None, None, req),
+        Some(PathBuf::from("/tmp/helpers/libvulkan_kosmickrisp.dylib"))
+    );
+    // Bare filename resolves to bare sibling filename.
+    assert_eq!(
+        resolve_sibling_vk_path(None, None, Path::new("libkosm_host.dylib")),
+        Some(PathBuf::from(SIBLING_VK))
+    );
 }

@@ -25,6 +25,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         format: u32,
+        mapping_id: u32,
     ) -> i32;
     fn pvg_export_register_direct(export: *mut c_void, surface: *mut c_void, mapping_id: u32) -> i32;
     fn pvg_export_forget_direct(export: *mut c_void, mapping_id: u32);
@@ -37,6 +38,7 @@ unsafe extern "C" {
         ctx: *mut c_void,
     );
     fn pvg_export_publish(export: *mut c_void, slot: i32, generation: u32);
+    fn pvg_export_gpu_sync_ready(export: *mut c_void) -> bool;
     fn pvg_export_shared_event(export: *mut c_void, signal_value: *mut u64) -> *mut c_void;
     fn pvg_export_publish_gpu(
         export: *mut c_void,
@@ -155,9 +157,12 @@ impl Publisher {
         width: u32,
         height: u32,
         format: u32,
+        mapping_id: u32,
     ) -> DirectCheck {
         // SAFETY: both publisher and `surface` are live.
-        let rc = unsafe { pvg_export_check_direct(self.0, surface.as_ptr(), width, height, format) };
+        let rc = unsafe {
+            pvg_export_check_direct(self.0, surface.as_ptr(), width, height, format, mapping_id)
+        };
         if rc >= 0 {
             DirectCheck::Ready(rc)
         } else if rc == -2 {
@@ -217,6 +222,11 @@ impl Publisher {
     pub(super) fn publish_slot(&self, index: i32, generation: u32) {
         // SAFETY: the publisher is live, and the slot was handed out by it.
         unsafe { pvg_export_publish(self.0, index, generation) };
+    }
+
+    pub(super) fn gpu_sync_ready(&self) -> bool {
+        // SAFETY: publisher is live; performs only an atomic read and nil check.
+        unsafe { pvg_export_gpu_sync_ready(self.0) }
     }
 
     pub(super) fn next_gpu_event(&self) -> Option<(*mut c_void, u64)> {

@@ -1,3 +1,5 @@
+use super::counts::note_zero_copy;
+use super::fence::ActiveDirect;
 use super::*;
 
 #[test]
@@ -214,10 +216,6 @@ fn deferred_and_noslot_retried_surface_retains_original_seq() {
     let src_made = unsafe { src_pub.resize(queue.metal_device(), own::SLOT_USAGE, 64, 64, FORMAT_BGRA) };
     assert!(src_made > 0);
     let src_slot = src_pub.acquire().unwrap();
-    // SAFETY: `src_slot.texture` is a live `MTLTexture`; `CFRetain` yields a +1 handle for `Texture`.
-    let texture =
-        Arc::new(unsafe { own::Texture::from_retained(CFRetain(src_slot.texture).cast_mut()) }.unwrap());
-
     let dst_pub = Arc::new(Publisher::open(&format!("guesthouse.test-seq-dst-{pid}")).unwrap());
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let session = LensSession::open_with_limit(&dir, "seq-vm", DEFAULT_MAX_FILE_BYTES).unwrap();
@@ -255,12 +253,15 @@ fn deferred_and_noslot_retried_surface_retains_original_seq() {
     };
 
     let make_show = |seq: u64, told: ShowTold| {
+        // SAFETY: `src_slot.texture` stays alive until `src_pub.cancel(src_slot)` below;
+        // `CFRetain` hands `own::Texture` its own +1 retain count.
+        let tex = unsafe { own::Texture::from_retained(CFRetain(src_slot.texture).cast_mut()) };
         Shown::Surface(Show {
             surface: ShownSurface { mapping: own::OWN | 1, width: 64, height: 64, pitch: 256 },
             format: FORMAT_BGRA,
             seq,
             told,
-            texture: Some(Arc::clone(&texture)),
+            texture: tex,
             iosurface: None,
             wait: None,
         })

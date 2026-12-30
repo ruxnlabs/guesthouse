@@ -341,7 +341,7 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
 // or DIRECT_INCOMPATIBLE (-1) if it must use the GPU-blit fallback.
 int32_t
 pvg_export_check_direct(void *opaque, void *opaque_surface, uint32_t width, uint32_t height,
-                        uint32_t format)
+                        uint32_t format, uint32_t mapping_id)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
    IOSurfaceRef surface = (IOSurfaceRef)opaque_surface;
@@ -363,8 +363,11 @@ pvg_export_check_direct(void *opaque, void *opaque_surface, uint32_t width, uint
    if (!sid)
       return DIRECT_INCOMPATIBLE;
    for (uint32_t i = 0; i < export->direct_count; ++i) {
-      if (export->direct_ids[i] == sid)
+      if (export->direct_ids[i] == sid) {
+         export->direct_mappings[i] = mapping_id;
+         export->direct_forgotten[i] = false;
          return (int32_t)i;
+      }
    }
    return DIRECT_NEEDS_REGISTER;
 }
@@ -391,10 +394,10 @@ pvg_export_register_direct(void *opaque, void *opaque_surface, uint32_t mapping_
    if (export->cur_color_space)
       IOSurfaceSetValue(surface, kIOSurfaceColorSpace, export->cur_color_space);
    uint32_t idx = 0;
-   if (export->direct_count < MAX_DIRECT_SLOTS) {
-      idx = export->direct_count++;
-   } else {
-      bool found = false;
+   bool found = false;
+   // Prefer reclaiming an already-forgotten, unheld slot once multi-buffered (>= 2)
+   // so swapchain churn frees stale IOSurfaces promptly and preserves fallback blit slots.
+   if (export->direct_count >= 2) {
       for (uint32_t i = 0; i < export->direct_count; ++i) {
          if (export->direct_forgotten[i] && !rmf_pub_slot_in_use(export->publisher, (int)i)) {
             idx = i;
@@ -402,15 +405,20 @@ pvg_export_register_direct(void *opaque, void *opaque_surface, uint32_t mapping_
             break;
          }
       }
-      if (!found) {
-         for (uint32_t i = 0; i < export->direct_count; ++i) {
-            uint32_t cand = (export->direct_evict_cursor + i) % MAX_DIRECT_SLOTS;
-            if (!rmf_pub_slot_in_use(export->publisher, (int)cand)) {
-               idx = cand;
-               export->direct_evict_cursor = cand + 1;
-               found = true;
-               break;
-            }
+   }
+   if (found) {
+      if (export->direct_surfaces[idx])
+         CFRelease(export->direct_surfaces[idx]);
+   } else if (export->direct_count < MAX_DIRECT_SLOTS) {
+      idx = export->direct_count++;
+   } else {
+      for (uint32_t i = 0; i < export->direct_count; ++i) {
+         uint32_t cand = (export->direct_evict_cursor + i) % MAX_DIRECT_SLOTS;
+         if (!rmf_pub_slot_in_use(export->publisher, (int)cand)) {
+            idx = cand;
+            export->direct_evict_cursor = cand + 1;
+            found = true;
+            break;
          }
       }
       if (!found)
@@ -460,7 +468,14 @@ uint32_t
 pvg_export_direct_count(void *opaque)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
-   return export ? export->direct_count : 0;
+   if (!export)
+      return 0;
+   uint32_t live = 0;
+   for (uint32_t i = 0; i < export->direct_count; ++i) {
+      if (!export->direct_forgotten[i])
+         ++live;
+   }
+   return live;
 }
 
 bool
@@ -513,6 +528,13 @@ uint64_t
 pvg_mach_time_now(void)
 {
    return mach_absolute_time();
+}
+
+bool
+pvg_export_gpu_sync_ready(void *opaque)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   return export && atomic_load(&export->gpu_sync_ready) && export->shared_event != nil;
 }
 
 void *
@@ -670,6 +692,22 @@ pvg_own_release(void *object)
       CFRelease(object);
 }
 
+// Non-blocking check whether a producer `MTLSharedEvent` has already reached `wait_value`.
+bool
+pvg_own_event_is_signaled(void *opaque_wait_event, uint64_t wait_value)
+{
+   if (!opaque_wait_event || wait_value == 0)
+      return true;
+   id<MTLSharedEvent> wait_event = (__bridge id<MTLSharedEvent>)opaque_wait_event;
+   @try {
+      if (![wait_event conformsToProtocol:@protocol(MTLSharedEvent)])
+         return false;
+      return wait_event.signaledValue >= wait_value;
+   } @catch (id thrown) {
+      return false;
+   }
+}
+
 // Read normalized channel values and let the destination pack them in its own order.
 static bool
 draw_packed(id<MTLCommandQueue> queue, id<MTLCommandBuffer> commands,
@@ -745,7 +783,7 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
          id<MTLCommandBuffer> commands = [queue commandBuffer];
          if (!commands)
             return OWN_FAILED;
-         if (wait_event && wait_value > 0)
+         if (wait_event && wait_value > 0 && wait_event.signaledValue < wait_value)
             [commands encodeWaitForEvent:wait_event value:wait_value];
          if (from.pixelFormat != texture.pixelFormat) {
             if (!draw_packed(queue, commands, from, texture))
@@ -799,7 +837,7 @@ pvg_own_show_direct(void *opaque_queue, void *opaque_wait_event, uint64_t wait_v
          id<MTLCommandBuffer> commands = [queue commandBuffer];
          if (!commands)
             return OWN_FAILED;
-         if (wait_event && wait_value > 0)
+         if (wait_event && wait_value > 0 && wait_event.signaledValue < wait_value)
             [commands encodeWaitForEvent:wait_event value:wait_value];
          if (event && signal_value > 0)
             [commands encodeSignalEvent:event value:signal_value];
