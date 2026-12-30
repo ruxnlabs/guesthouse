@@ -7,7 +7,7 @@ use crate::card_wake::CardWake;
 use crate::control::{ControlPort, MOST_CLIENTS};
 use crate::display_note::{self, ScreenNote};
 use crate::gpu_note::write_note;
-use crate::lens_log::{DEFAULT_MAX_FILE_BYTES, LensLog};
+use crate::lens_log::{DEFAULT_MAX_FILE_BYTES, LensLog, LensWriter};
 use crate::park::{self, Op, State};
 use crate::ports::{Connection, Connections, Port, readable, wait};
 use crate::router::{Channel, Router};
@@ -94,7 +94,7 @@ pub struct Server<B, M> {
     /// Video memory currently moved off the card while paused, so changes tell the app.
     said_released: u64,
     /// Optional off-by-default JSONL event writer for L0 Lens telemetry.
-    lens_log: Option<LensLog>,
+    lens_log: Option<LensWriter>,
 }
 
 impl<B: Backend, M: GuestMemory> Server<B, M> {
@@ -154,9 +154,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     }
 
     /// Enables optional off-by-default JSONL event logging to `lens-events.jsonl` in the run
-    /// folder. Call before the seccomp jail locks down file opens.
+    /// folder. Call between the jail's two steps: the thread that writes it has the files of the first,
+    /// and the second covers the threads there are.
     pub fn enable_lens_log(&mut self, vm_name: &str) -> io::Result<()> {
-        self.lens_log = Some(LensLog::open(&self.run_folder, vm_name, DEFAULT_MAX_FILE_BYTES)?);
+        let log = LensLog::open(&self.run_folder, vm_name, DEFAULT_MAX_FILE_BYTES)?;
+        self.lens_log = Some(LensWriter::start(log)?);
         self.router.session_mut().set_lens_events_enabled(true);
         log::info!("lens event log enabled for VM {vm_name}");
         Ok(())
@@ -380,14 +382,8 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             self.use_note.guest_spoke();
         }
         let published_video = self.use_note.tell(Instant::now(), || session.video_use());
-        if let Some(lens_log) = &mut self.lens_log {
-            let events = self.router.session_mut().drain_lens_events();
-            if !events.is_empty() {
-                lens_log.write_events(&events);
-            }
-            if let Some(video) = published_video {
-                lens_log.write_video_use(video);
-            }
+        if let Some(lens_log) = &self.lens_log {
+            lens_log.send(self.router.session_mut().drain_lens_events(), published_video);
         }
         Ok(())
     }

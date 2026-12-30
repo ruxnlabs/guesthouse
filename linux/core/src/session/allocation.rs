@@ -243,11 +243,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Warn only when refusing a guest request. Optional moves can stay in system memory.
     pub(super) fn refuse_over_video_cap(&mut self, wanted: u64) -> bool {
         let Some((cap, used)) = self.exceeded_video_cap(wanted) else { return false };
-        self.lens_events.record(|| crate::SessionEvent::VramCapExceeded {
-            wanted_bytes: wanted,
-            on_card_bytes: used,
-            cap_bytes: cap,
-        });
+        self.lens_events.record_over_cap(wanted, used, cap);
         log::warn!("{}", cap_warning(cap, used, wanted));
         true
     }

@@ -13,6 +13,7 @@ guesthouse-backend.workspace = true
 guesthouse-messages.workspace = true
 # The facade alone. When logging is off a call costs one load, so it can stay on the message path.
 log = "0.4"
+libc = "0.2"
 
 [dev-dependencies]
 guesthouse-backend-standin.workspace = true

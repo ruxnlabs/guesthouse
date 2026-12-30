@@ -39,7 +39,7 @@ pub use frames::{
 pub use gpu_addresses::{ALLOCATION_ALIGN, AddressUse, GPU_RANGES, GpuAddresses, LARGE_ALIGN, Window};
 pub use guest_ranges::{GUEST_RANGE_GRAIN, GuestRanges};
 pub use handles::HandleCounter;
-pub use lens_events::{LENS_EVENT_BUFFER_CAP, LensEvents, SessionEvent, StampedEvent};
+pub use lens_events::{LENS_EVENT_BUFFER_CAP, LensEvents, SessionEvent, StampedEvent, monotonic_ns};
 pub use pending::Waiting;
 pub use session::{
     Answer, HeldReply, OPEN_FLAG_WINDOW_MAPS, ReplyTicket, Session, TableSizes, VideoUse,
