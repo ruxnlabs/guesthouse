@@ -241,6 +241,8 @@ void ruxnwddm_record_ulong64(PCWSTR name, ULONG64 value);
 ULONG ruxnwddm_record_count(PCWSTR name);
 ULONG ruxnwddm_record_read(PCWSTR name);
 ULONG ruxnwddm_record_read_default(PCWSTR name, ULONG fallback);
+void ruxnwddm_volatile_set(PCWSTR name, ULONG value);
+ULONG ruxnwddm_volatile_read(PCWSTR name);
 NTSTATUS ruxnwddm_note(PCWSTR name, NTSTATUS status);
 NTSTATUS ruxnwddm_record_init(PUNICODE_STRING registry_path);
 void ruxnwddm_record_free(void);
