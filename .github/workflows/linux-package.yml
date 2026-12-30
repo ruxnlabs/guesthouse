@@ -130,7 +130,7 @@ jobs:
               . guest/drivers/linux-pvg/package/lib.sh
               out=/out/3.25/aarch64
               version=$(tr -d "[:space:]" < guest/drivers/linux-pvg/package/version.txt)
-              files=$(cd "$out" && ls -1 guesthouse-kosm-lts-*.apk guesthouse-kosm-mesa-*.apk guesthouse-kosm-mesa-openrc-*.apk ./*.rsa.pub APKINDEX.tar.gz SHA256SUMS | sed "s|^\./||")
+              files=$(cd "$out" && ls -1 guesthouse-kosm-lts-*.apk guesthouse-kosm-mesa-*.apk guesthouse-kosm-mesa-openrc-*.apk ./*.rsa.pub APKINDEX.tar.gz SHA256SUMS | sed "s|^\./||" | sort -u)
               # shellcheck disable=SC2086 # APK filenames have no spaces
               pvg_write_manifest_files "$out" "$version" $files
               chmod -R a+rX /out
