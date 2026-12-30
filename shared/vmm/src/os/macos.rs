@@ -254,71 +254,11 @@ pub(super) fn create_guest_ram_fd(size: usize) -> io::Result<OwnedFd> {
 
 pub(super) unsafe fn advise_guest_ram(_ptr: *mut u8, _len: usize) {}
 
-// ---------------------------------------------------------------------------
-// macOS Mach page residency query + MADV_FREE_REUSABLE discard
-// ---------------------------------------------------------------------------
+#[path = "macos_pages.rs"]
+mod pages;
 
-const VM_PAGE_QUERY_PAGE_PRESENT: i32 = 0x0001;
-
-unsafe extern "C" {
-    static mach_task_self_: libc::mach_port_t;
-    fn mach_vm_page_range_query(
-        target_map: libc::mach_port_t,
-        address: u64,
-        size: u64,
-        dispositions: u64,
-        dispositions_count: *mut u64,
-    ) -> libc::kern_return_t;
-}
-
-pub(super) unsafe fn discard_guest_ram(ptr: *mut u8, len: usize, _fd: RawFd, _file_offset: u64) {
-    if len == 0 {
-        return;
-    }
-    const QUERY_PAGES: usize = 1024;
-    let page = super::host_page_size();
-    let mut disposition = [0i32; QUERY_PAGES];
-    let mut done = 0usize;
-
-    // SAFETY: `mach_task_self_` holds the current task's Mach send right (initialized by libSystem).
-    let task = unsafe { mach_task_self_ };
-
-    while done < len {
-        let span = (len - done).min(QUERY_PAGES * page);
-        let mut count = (span / page) as u64;
-        // SAFETY: `done + span <= len`.
-        let chunk_ptr = unsafe { ptr.add(done) };
-
-        // SAFETY: `disposition` holds at least `count` `i32` entries; `count` is valid writable.
-        let kr = unsafe {
-            mach_vm_page_range_query(
-                task,
-                chunk_ptr as usize as u64,
-                span as u64,
-                disposition.as_mut_ptr() as usize as u64,
-                &mut count,
-            )
-        };
-        if kr == libc::KERN_SUCCESS {
-            let n = (count as usize).min(QUERY_PAGES);
-            for (i, &disp) in disposition[..n].iter().enumerate() {
-                if (disp & VM_PAGE_QUERY_PAGE_PRESENT) != 0 {
-                    // SAFETY: `i * page < span`, pulling the Stage-2 dirty page into this
-                    // process's page table so `MADV_FREE_REUSABLE` cleans it.
-                    let _ = unsafe { core::ptr::read_volatile(chunk_ptr.add(i * page)) };
-                }
-            }
-        }
-        done += span;
-    }
-
-    // SAFETY: `ptr..ptr+len` is a valid shared mmap range owned by the caller.
-    unsafe {
-        if libc::madvise(ptr.cast(), len, libc::MADV_FREE_REUSABLE) != 0 {
-            libc::madvise(ptr.cast(), len, libc::MADV_FREE);
-        }
-    }
-}
+pub(super) use pages::discard_guest_ram;
+pub(crate) use pages::zero_resident_guest_ram;
 
 pub(super) unsafe fn advise_anon_reclaim(ptr: *mut u8, len: usize) {
     if len == 0 {

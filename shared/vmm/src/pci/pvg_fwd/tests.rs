@@ -975,4 +975,6 @@ fn hostmem_on_a_bus_keeps_its_place_or_gets_another_try_when_stage2_fails() {
 
 #[path = "tests_clock.rs"]
 mod tests_clock;
+#[path = "tests_hostmem.rs"]
+mod tests_hostmem;
 use tests_clock::{assert_no_ipc, set_up_kosm};

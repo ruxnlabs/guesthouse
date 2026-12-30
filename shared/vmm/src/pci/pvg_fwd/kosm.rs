@@ -13,21 +13,25 @@ impl PvgFwdPci {
         len != 0 && usize::try_from(len).is_ok_and(|len| self.shared.mem.checked_offset(gpa, len).is_some())
     }
 
-    fn hostmem_discard(&self, off: u64, len: u64) {
-        let Some(ref hm) = self.hostmem else {
-            return;
-        };
+    /// Advises the host OS to reclaim `[off, off + len)` inside BAR 2 hostmem.
+    ///
+    /// On macOS this uses `MADV_FREE_REUSABLE`, which does not guarantee zeroed
+    /// pages on reuse; guest drivers must retain per-chunk dirty/owner tracking
+    /// and zero explicitly on cross-owner reuse. Returns `Some(discarded_bytes)`
+    /// when bounds and alignment checks pass, or `None` otherwise.
+    pub(super) fn hostmem_discard(&self, off: u64, len: u64) -> Option<usize> {
+        let hm = self.hostmem.as_ref()?;
         let align = host_page_size() as u64;
         if len == 0 || len > PVG_FWD_HOSTMEM_DISCARD_MAX {
-            return;
+            return None;
         }
         if (off & (align - 1)) != 0 || (len & (align - 1)) != 0 {
-            return;
+            return None;
         }
         if off > self.hostmem_size || len > self.hostmem_size - off {
-            return;
+            return None;
         }
-        let _ = hm.discard_range(off, len as usize);
+        hm.discard_range(off, len as usize)
     }
 
     fn kosm_fb_read(&self, reg_off: u64) -> u32 {
