@@ -14,7 +14,7 @@ obj_handle_t MTLDevice_newSamplerState(obj_handle_t dev, struct WMTSamplerInfo *
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_sampler(info);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -26,7 +26,7 @@ obj_handle_t MTLDevice_newDepthStencilState(obj_handle_t dev, const struct WMTDe
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_depth_stencil(info);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -90,7 +90,7 @@ obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handl
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_library(data, err_out);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -101,7 +101,7 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	obj_handle_t h;
 
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_function(library, name);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -114,7 +114,7 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_compute_pipeline(info, err_out);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -127,7 +127,7 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_render_pipeline(info, err_out);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -142,7 +142,7 @@ obj_handle_t MTLDevice_newSharedEvent(obj_handle_t dev)
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_shared_event();
 	LeaveCriticalSection(&lock);
 	return h;
@@ -150,19 +150,14 @@ obj_handle_t MTLDevice_newSharedEvent(obj_handle_t dev)
 
 uint64_t MTLSharedEvent_signaledValue(obj_handle_t event)
 {
-	uint64_t v;
-
 	CALLED();
-	wm_gaps_lock(0);
-	v = wm_kosm_shared_event_value(event);
-	LeaveCriticalSection(&lock);
-	return v;
+	return wm_kosm_shared_event_value(event);
 }
 
 void MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value)
 {
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	wm_kosm_shared_event_signal(event, value);
 	LeaveCriticalSection(&lock);
 }
@@ -171,13 +166,9 @@ bool MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, u
 {
 	uint32_t slot = 0;
 	uint64_t cur = 0;
-	bool valid;
 
 	CALLED();
-	EnterCriticalSection(&lock);
-	valid = wm_kosm_shared_event_lookup(event, &slot, &cur);
-	LeaveCriticalSection(&lock);
-	if (!valid)
+	if (!wm_kosm_shared_event_lookup(event, &slot, &cur))
 		return false;
 	if (cur >= value)
 		return true;
@@ -191,9 +182,7 @@ void MTLSharedEvent_setWin32EventAtValue(obj_handle_t event, obj_handle_t listen
 {
 	CALLED();
 	(void)listener;
-	wm_gaps_lock(1);
 	wm_kosm_shared_event_bind_win32(event, nt_event_handle, at_value);
-	LeaveCriticalSection(&lock);
 }
 
 obj_handle_t SharedEventListener_create(void)
@@ -231,7 +220,7 @@ obj_handle_t MTLDevice_newFence(obj_handle_t dev)
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_fence();
 	LeaveCriticalSection(&lock);
 	return h;
@@ -244,7 +233,7 @@ obj_handle_t MTLDevice_newMeshRenderPipelineState(obj_handle_t dev, const struct
 
 	CALLED();
 	(void)dev;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_mesh_render_pipeline(info, err_out);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -286,7 +275,7 @@ obj_handle_t RuxnNewCounterHeap(uint32_t count)
 
 	if (!wm_kosm_device_page())
 		return 0;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_counter_heap(count);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -301,6 +290,11 @@ WINEMETAL_API bool RuxnKosmGetContextIdentity(uint32_t *ctx_index, uint32_t *ope
 WINEMETAL_API uint64_t RuxnKosmLastCommit(void)
 {
 	return wm_kosm_last_commit();
+}
+
+WINEMETAL_API bool RuxnKosmGpuLost(void)
+{
+	return wm_kosm_gpu_lost();
 }
 
 WINEMETAL_API bool RuxnKosmQueueWaitCtx(uint32_t producer_ctx, uint32_t producer_queue,

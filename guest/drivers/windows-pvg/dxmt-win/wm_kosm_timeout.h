@@ -11,16 +11,17 @@
 #define WM_KOSM_TIMEOUT_MIN_MS		1000u
 #define WM_KOSM_TIMEOUT_MAX_MS		600000u
 
-static inline uint32_t wm_kosm_parse_timeout_ms(const char *text)
+// Milliseconds in the limits above, or fallback for anything but a number.
+static inline uint32_t wm_kosm_parse_ms(const char *text, uint32_t fallback)
 {
 	uint64_t v = 0;
 
 	if (!text || !*text)
-		return WM_KOSM_TIMEOUT_DEFAULT_MS;
+		return fallback;
 	while (*text == ' ' || *text == '\t')
 		text++;
 	if (*text < '0' || *text > '9')
-		return WM_KOSM_TIMEOUT_DEFAULT_MS;
+		return fallback;
 	while (*text >= '0' && *text <= '9') {
 		v = v * 10u + (uint64_t)(*text - '0');
 		if (v > WM_KOSM_TIMEOUT_MAX_MS)
@@ -30,6 +31,11 @@ static inline uint32_t wm_kosm_parse_timeout_ms(const char *text)
 	if (v < WM_KOSM_TIMEOUT_MIN_MS)
 		return WM_KOSM_TIMEOUT_MIN_MS;
 	return (uint32_t)v;
+}
+
+static inline uint32_t wm_kosm_parse_timeout_ms(const char *text)
+{
+	return wm_kosm_parse_ms(text, WM_KOSM_TIMEOUT_DEFAULT_MS);
 }
 
 #endif

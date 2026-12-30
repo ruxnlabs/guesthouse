@@ -92,6 +92,7 @@ struct object {
 };
 
 extern CRITICAL_SECTION lock;
+bool wm_process_ending(void);	// winemetal_pvg.c
 extern SRWLOCK obj_lock;
 #ifdef WM_LOCK_TIMES
 // A diagnostic build: who held the lock for 2 ms or more (wm_gaps.c).

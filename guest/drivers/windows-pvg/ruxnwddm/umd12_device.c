@@ -60,7 +60,7 @@ void APIENTRY umd12_destroy_device(D3D12DDI_HDEVICE h)
 {
 	UMD12_DEVICE *dev = dev_of(h);
 
-	if (!dev)
+	if (!dev || umd_process_ending())
 		return;
 	umd_log("umd12 DestroyDevice", 0);
 	umd12_blt_trim(dev, NULL);
@@ -307,9 +307,8 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 
 	if (!q)
 		return;
-	umd12_queue_drain(q);
-	umd12_q_write_release_all(q);
-	umd12_async_queue_stop(q);
+	if (!umd12_queue_end(q))
+		return;
 	umd_frame_cap_end(&q->frame_cap);
 	for (UINT i = 0; i < UMD12_OWN_SLOTS; i++)
 		if (q->overlay[i].upload)

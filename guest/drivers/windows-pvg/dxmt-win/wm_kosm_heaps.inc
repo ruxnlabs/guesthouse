@@ -182,7 +182,7 @@ static void reap_priv_retires(void)
 			r->pending_work = wm_kosm_has_uncommitted_work();
 			priv_pending_work |= r->pending_work;
 		}
-		if (r->pending_work || r->after_commit > done) {
+		if (r->pending_work || r->after_commit > done || (r->buf_id && !wm_kosm_ring_spare())) {
 			if (r->after_commit < priv_earliest)
 				priv_earliest = r->after_commit;
 			i++;
@@ -228,21 +228,25 @@ void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
 	pvg_log("FAILED: unknown private slab %u", heap_id);
 }
 
-static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_out,
-				  uint64_t *offset_out, uint64_t *alloc_len_out)
+// Whether this thread is the one that makes a slab (wm_kosm_make_begin).
+enum making { NOBODY, MINE, FAILED };
+
+static bool take_private(uint64_t size, uint64_t align, uint32_t *heap_out, uint64_t *offset_out,
+			 uint64_t *alloc_len_out, enum making *making)
 {
 	// Bound both alignments and all additions before rounding or scanning.
 	if (size > PRIV_SLAB_BYTES / 2 || (align != 256 && align != 65536))
 		return false;
 	uint64_t need = align_up(size ? size : 256, 256);
 
+again:
 	reap_priv_retires();
 	if (!priv_reserve_retire()) {
 		// The object lock also serializes submission. Only wait briefly
 		// for submitted work, then fall back to a dedicated buffer on OOM.
 		if (priv_retire_count && !wm_kosm_has_uncommitted_work() &&
 		    priv_earliest <= wm_kosm_last_commit())
-			wm_kosm_wait_queue(priv_earliest, 10000000ULL);
+			wm_kosm_wait_queue(priv_earliest, 10);
 		reap_priv_retires();
 		if (!priv_reserve_retire())
 			return false;
@@ -255,9 +259,23 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 			uint64_t total = 0, shift = 0, gpu = 0;
 			uint32_t hid = 0;
 
-			if (!priv_reserve_free(s) ||
-			    !probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
+			if (*making == NOBODY) {
+				*making = wm_kosm_make_begin(MAKE_PRIVATE_SLAB) ? MINE : FAILED;
+				goto again;
+			}
+			if (*making == FAILED)
 				return false;
+			if (!probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
+				return false;
+			// The lock was let go. Others may have taken what was
+			// reserved: put the slab in the first free place and
+			// begin again.
+			for (s = priv_slabs; s < priv_slabs + MOST_PRIV_SLABS && s->used; s++)
+				;
+			if (s == priv_slabs + MOST_PRIV_SLABS || !priv_reserve_free(s)) {
+				wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+				return false;
+			}
 			s->used = true;
 			s->heap_id = hid;
 			s->size = total - shift;
@@ -265,6 +283,7 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 			s->base_gpu = gpu;
 			s->free_count = 1;
 			s->free[0] = (struct priv_block){ 0, s->size };
+			goto again;
 		}
 		for (unsigned bi = 0; bi < s->free_count; bi++) {
 			uint64_t bo = s->free[bi].offset;
@@ -306,6 +325,17 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 		reported = true;
 	}
 	return false;
+}
+
+static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_out,
+				  uint64_t *offset_out, uint64_t *alloc_len_out)
+{
+	enum making making = NOBODY;
+	bool ok = take_private(size, align, heap_out, offset_out, alloc_len_out, &making);
+
+	if (making)
+		wm_kosm_make_end(MAKE_PRIVATE_SLAB, ok || making == FAILED);
+	return ok;
 }
 
 struct WMTSizeAndAlign wm_kosm_heap_buf_size_align(uint64_t length, enum WMTResourceOptions options)
@@ -481,12 +511,14 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 
 		struct placed_slot *slot = placed_lookup(hk->id, offset, info->length,
 							info->options, &bid, &gpu);
+		bool kept = bid;	// else the slot may be another thread's by now
+
 		if (!bid && !create_host_buffer(hk->id, hk->heap_shift + offset,
 						info->length ? info->length : 256, 0, &bid, &gpu))
 			return 0;
 		h = new_object(K_BUFFER);
 		if (!h) {
-			if (slot && slot->active)
+			if (kept)
 				placed_forget(slot);
 			wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
 			return 0;

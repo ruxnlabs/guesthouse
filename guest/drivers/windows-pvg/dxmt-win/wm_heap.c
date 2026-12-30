@@ -29,7 +29,7 @@ obj_handle_t MTLDevice_newHeap(obj_handle_t dev, const struct WMTHeapInfo *info)
 	(void)dev;
 	if (!info)
 		return 0;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_new_heap(info);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -42,7 +42,7 @@ obj_handle_t MTLHeap_newBuffer(obj_handle_t heap_h, struct WMTBufferInfo *info, 
 	CALLED();
 	if (!info)
 		return 0;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_heap_new_buffer(heap_h, info, offset);
 	LeaveCriticalSection(&lock);
 	return h;
@@ -55,7 +55,7 @@ obj_handle_t MTLHeap_newTexture(obj_handle_t heap_h, struct WMTTextureInfo *info
 	CALLED();
 	if (!info)
 		return 0;
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	h = wm_kosm_heap_new_texture(heap_h, info, offset);
 	LeaveCriticalSection(&lock);
 	return h;

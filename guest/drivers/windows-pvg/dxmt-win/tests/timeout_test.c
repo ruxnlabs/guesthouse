@@ -20,6 +20,9 @@ int main(void)
 	assert(wm_kosm_parse_timeout_ms("  10000") == 10000u);
 	assert(wm_kosm_parse_timeout_ms("600000") == WM_KOSM_TIMEOUT_MAX_MS);
 	assert(wm_kosm_parse_timeout_ms("999999999") == WM_KOSM_TIMEOUT_MAX_MS);
+	// Another limit has its own default.
+	assert(wm_kosm_parse_ms(NULL, 10000) == 10000 && wm_kosm_parse_ms("", 10000) == 10000);
+	assert(wm_kosm_parse_ms("soon", 10000) == 10000 && wm_kosm_parse_ms("30000", 10000) == 30000);
 	printf("timeout_test: PASS\n");
 	return 0;
 }

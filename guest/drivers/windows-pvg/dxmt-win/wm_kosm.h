@@ -107,12 +107,23 @@ struct wm_kosm_cb;
 struct wm_kosm_enc;
 
 // Initialization and context helpers (under winemetal's global lock where noted).
+void wm_kosm_lock(void);	// that lock, with room in the ring
+unsigned wm_kosm_let_go(void);	// around a wait for the Mac: how often it was held
+void wm_kosm_take_again(unsigned held);
+// Around the making of something others may need at the same moment.
+enum wm_kosm_shared { MAKE_SLAB, MAKE_STREAM_SLAB, MAKE_HEAP_SLAB, MAKE_PRIVATE_SLAB, MAKE_HELPER,
+		      MAKE_TARGET, MAKE_KINDS };
+bool wm_kosm_make_begin(enum wm_kosm_shared what);
+void wm_kosm_make_end(enum wm_kosm_shared what, bool made);
+bool wm_kosm_ring_spare(void);
 bool wm_kosm_try_open(void);
 uint64_t wm_kosm_working_set(void);
 uint64_t wm_kosm_allocated_bytes(void);
 uint64_t wm_kosm_completed(void);
 uint64_t wm_kosm_last_commit(void);
 uint64_t wm_kosm_next_commit_no(void);
+void wm_kosm_note_commit(uint64_t commit_no);
+bool wm_kosm_gpu_lost(void);
 uint64_t wm_kosm_destroy_commit_no(void);
 bool wm_kosm_has_uncommitted_work(void);
 void wm_kosm_uncommitted_inc(void);
@@ -169,7 +180,8 @@ uint32_t wm_kosm_alloc_event_slot(void);
 bool wm_kosm_ring_write(const void *rec, uint32_t bytes);
 void wm_kosm_publish(void);
 bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_t *status_out);
-bool wm_kosm_wait_queue(uint64_t commit_no, uint64_t timeout_ns);
+bool wm_kosm_wait_queue(uint64_t commit_no, uint32_t timeout_ms);
+bool wm_kosm_wait_commit(uint64_t commit_no);
 bool wm_kosm_wait_event(uint32_t slot, uint64_t value, uint64_t timeout_ms);
 bool wm_kosm_bind_event(uint32_t slot, uint64_t value, HANDLE win32_event);
 uint64_t wm_kosm_read_event(uint32_t slot);
@@ -188,6 +200,7 @@ bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
 				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out);
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit);
 
+uint32_t wm_kosm_slab_bytes(void);
 bool wm_kosm_shared_alloc(uint64_t size, uint64_t align, bool gpu64k,
 			  struct wm_kosm_slab **slab_out, uint32_t *region_out,
 			  uint32_t *offset_out, uint32_t *alloc_size_out,
@@ -207,6 +220,9 @@ void wm_kosm_inline_retire(struct wm_kosm_slab *slab, uint32_t offset, uint32_t 
 			   uint64_t after_commit);
 
 bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, uint32_t *offset_out);
+void wm_kosm_stage_written(bool written);
+void wm_kosm_lent_reap(void);
+#define WM_MOST_LIBRARY (256u << 20)	// what the Mac takes in one piece
 void wm_kosm_destroy_id_now(uint32_t id);
 void wm_kosm_defer_id_destroy(uint32_t id, uint64_t after_commit);
 void wm_kosm_reap(void);

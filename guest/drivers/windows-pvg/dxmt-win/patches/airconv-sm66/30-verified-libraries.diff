@@ -1,0 +1,211 @@
+diff --git a/src/airconv/airconv_cli.cpp b/src/airconv/airconv_cli.cpp
+index e9e6573..6a8f234 100644
+--- a/src/airconv/airconv_cli.cpp
++++ b/src/airconv/airconv_cli.cpp
+@@ -395,7 +395,10 @@ int main(int argc, char **argv) {
+     M.print(Out->os(), nullptr, PreserveAssemblyUseListOrder);
+   } else if (EmitMetallib) {
+     dxmt::metallib::MetallibWriter writer;
+-    writer.Write(M, Out->os());
++    if (!writer.Write(M, Out->os())) {
++      errs() << writer.error << '\n';
++      return 1;
++    }
+   } else {
+     WriteBitcodeToFile(
+       M, Out->os(), PreserveBitcodeUseListOrder, nullptr, true
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 9913a42..9e84661 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1502,6 +1502,13 @@ AIRCONV_API int SM50Compile(
+   if (shader_info.use_samplepos)
+     linkSamplePos(*pModule);
+
++  // Before the passes too: they can make a sound library that computes
++  // something else out of a broken module.
++  metallib::MetallibWriter writer;
++  if (((dxmt::dxbc::SM50ShaderInternal *)pShader)->dxil && !writer.Check(*pModule)) {
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+   runOptimizationPasses(*pModule);
+
+   // Serialize AIR
+@@ -1509,9 +1516,11 @@ AIRCONV_API int SM50Compile(
+
+   raw_svector_ostream OS(compiled->vec);
+
+-  metallib::MetallibWriter writer;
+-
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+
+   pModule.reset();
+
+@@ -1571,7 +1580,11 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
+
+   metallib::MetallibWriter writer;
+
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+
+   pModule.reset();
+
+@@ -1632,7 +1645,11 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
+
+   metallib::MetallibWriter writer;
+
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+
+   pModule.reset();
+
+@@ -1681,7 +1698,11 @@ compile_conservative_part(
+   auto compiled = new SM50CompiledBitcodeInternal();
+   raw_svector_ostream OS(compiled->vec);
+   dxmt::metallib::MetallibWriter writer;
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+   pModule.reset();
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+@@ -1759,7 +1780,11 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
+
+   metallib::MetallibWriter writer;
+
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+
+   pModule.reset();
+
+@@ -1819,7 +1844,11 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
+
+   metallib::MetallibWriter writer;
+
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+
+   pModule.reset();
+
+@@ -1933,7 +1962,11 @@ compile_gs_compute_part(
+   auto compiled = new SM50CompiledBitcodeInternal();
+   raw_svector_ostream OS(compiled->vec);
+   dxmt::metallib::MetallibWriter writer;
+-  writer.Write(*pModule, OS);
++  if (!writer.Write(*pModule, OS)) {
++    delete compiled;
++    errorOut << writer.error;
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+   pModule.reset();
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+diff --git a/src/airconv/metallib_writer.cpp b/src/airconv/metallib_writer.cpp
+index 3424b51..780916b 100644
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -1,6 +1,7 @@
+ #include "metallib_writer.hpp"
+ #include "llvm/Bitcode/BitcodeWriter.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/Verifier.h"
+
+ using namespace llvm;
+
+@@ -17,7 +18,19 @@ struct InputAttribute {
+   // TODO: extend patch/control point here
+ };
+
+-void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
++bool MetallibWriter::Check(const llvm::Module &module) {
++  raw_string_ostream reason(error);
++  if (!verifyModule(module, &reason))
++    return true;
++  reason.flush();
++  error = "the converted library is broken: " + error.substr(0, 400);
++  return false;
++}
++
++bool MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
++
++  if (!Check(module))
++    return false;
+
+   SmallVector<char, 0> bitcode;
+   SmallVector<char, 0> public_metadata;
+@@ -407,6 +420,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+   OS << public_metadata;
+   OS << private_metadata;
+   OS << bitcode;
++  return true;
+ }
+
+ } // namespace dxmt::metallib
+\ No newline at end of file
+diff --git a/src/airconv/metallib_writer.hpp b/src/airconv/metallib_writer.hpp
+index e51a29d..a1d234b 100644
+--- a/src/airconv/metallib_writer.hpp
++++ b/src/airconv/metallib_writer.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <string>
+ #include "llvm/IR/Module.h"
+ #include <cstdint>
+ #include "sha256.hpp"
+@@ -117,7 +118,12 @@ static_assert(sizeof(MTLB_VATY) == 2, "");
+ class MetallibWriter {
+
+ public:
+-  void Write(const llvm::Module &module, llvm::raw_ostream &OS);
++  // False when the module is broken: then nothing is written and error says
++  // why. The device would refuse the library later, without a word.
++  bool Write(const llvm::Module &module, llvm::raw_ostream &OS);
++  bool Check(const llvm::Module &module);
++
++  std::string error;
+ };
+
+ } // namespace dxmt::metallib
+\ No newline at end of file
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 407b478..646cb5b 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -418,10 +418,10 @@ Converter::TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *Return
+   }
+
+   auto *NewBB = ir.GetInsertBlock();
+-  SmallPtrSet<BasicBlock *, 4> Seen;
++  // One entry for each edge: a switch can reach a block by several cases.
+   for (auto *Succ : successors(Inst->getParent())) {
+     auto Found = block_map_.find(Succ);
+-    if (Found == block_map_.end() || !Seen.insert(Succ).second)
++    if (Found == block_map_.end())
+       continue;
+     for (auto &InstInSucc : *Succ) {
+       auto *PHI = dyn_cast<PHINode>(&InstInSucc);

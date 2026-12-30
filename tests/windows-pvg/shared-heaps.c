@@ -17,6 +17,7 @@ struct WMTTextureInfo {
 	int unused;
 };
 #include "pool-types.inc"
+#include "wm_kosm_stall.h"
 enum kind { K_FREE, K_HEAP, K_BUFFER, K_COMMAND_BUFFER, K_ENCODER };
 struct object {
 	enum kind kind;
@@ -95,18 +96,18 @@ static bool wm_kosm_ring_write(const uint32_t *rec, size_t size)
 #define wm_kosm_free_cb(...) abort()
 #define wm_kosm_free_enc(...) abort()
 #define wm_kosm_priv_free_deferred(...) abort()
+#define wm_kosm_lent_reap() ((void)0)
 #define wm_surface_release(...) abort()
 #define KOSM_HDR(...) 0u
 #define wm_kosm_free_id(id) assert(destroyed[id])
 #define wm_umd_line(s) assert(strstr((s), "placed_v2 ") == (s))
 static uint64_t next_commit_no, completed, ticks = 1000, avail = 4096ull * M;
-static unsigned uncommitted_work_cbs, waits;
-static void wm_kosm_wait_queue(uint64_t commit, uint64_t timeout)
-{
-	assert(commit == next_commit_no && timeout);
-	waits++;
-	completed = commit;
-}
+static unsigned uncommitted_work_cbs;
+static bool ring_full;	// too little room to tell of what is freed
+static bool wm_kosm_ring_spare(void) { return !ring_full; }
+#define NOT_TOLD UINT64_MAX
+static bool destroys_read(uint64_t *told) { return *told = 0, true; }
+void wm_kosm_destroy_id_now(uint32_t id);
 
 static uint64_t wm_kosm_completed(void) { return completed; }
 void wm_kosm_reap(void);
@@ -181,6 +182,8 @@ static bool pvg_kmt_kosm_escape(int op, struct ruxnwddm_escape_kosm_region_free 
 	return true;
 }
 
+#define wm_kosm_make_begin(what) ((void)(what), true)
+#define wm_kosm_make_end(what, made) ((void)(what), (void)(made))
 struct kosm_ref {
 	uint32_t region, offset;
 };
@@ -481,15 +484,16 @@ static void check_stress(void)
 	empty();
 	puts("PASS 4096 mixed-size allocations with three pending submissions");
 }
-// Fill the retirement queue with real inline allocations. Enqueuing
-// the last heap must drain the queue first and preserve its slice.
-static void check_full_queue(void)
+// Far more is freed than the table of retirements first has places for, while
+// nothing completes. Nobody waits and nothing is forgotten.
+static void check_long_queue(void)
 {
+	enum { MANY = 20000 };
 	unsigned h = heap(8 * M);
 	void *base = K(h).cpu_va;
 	uint64_t commit = wm_kosm_next_commit_no();
 
-	for (unsigned i = 0; i < MOST_RETIRE; i++) {
+	for (unsigned i = 0; i < MANY; i++) {
 		uint32_t region, off, len;
 		void *va;
 		struct wm_kosm_slab *plain;
@@ -497,16 +501,49 @@ static void check_full_queue(void)
 		assert(wm_kosm_inline_alloc(256, &region, &off, &va, 0, &plain, &len));
 		wm_kosm_inline_retire(plain, off, len, commit);
 	}
-	assert(retire_count == MOST_RETIRE && !waits);
 	release(h);
-	assert(waits == 1 && retire_count == 1 && completed == commit);
+	assert(retire_count == MANY + 1 && completed < commit);
+	completed = commit;
 	step(250);
 	h = heap(8 * M);
 	assert(!retire_count && K(h).cpu_va == base);
 	release(h);
 	step(3000);
 	assert(!heap_slabs && live == 1);
-	puts("PASS full retirement queue drains before heap retirement");
+	puts("PASS 20000 retirements in flight, none waits, all return");
+}
+
+// What goes while the ring is nearly full is told once there is room.
+static void check_full_ring(void)
+{
+	const struct WMTHeapInfo desc = {.options = WMTResourceStorageModePrivate, .size = 8 * M};
+	unsigned h = wm_kosm_new_heap(&desc), id = K(h).id;
+
+	ring_full = true;
+	release(h);
+	step(1);
+	assert(retire_count == 1 && !destroyed[id]);
+	ring_full = false;
+	step(1);
+	assert(!retire_count && destroyed[id]);
+	// Memory waits for the objects that went before it: one may lie on it.
+	opt = NULL;
+	unsigned under = heap(8 * M), before = live;
+	h = wm_kosm_new_heap(&desc);
+	id = K(h).id;
+	uint64_t commit = wm_kosm_next_commit_no();
+	release(h);
+	release(under);
+	ring_full = true;
+	completed = commit;
+	step(1);
+	assert(retire_count == 2 && live == before && !destroyed[id]);
+	ring_full = false;
+	step(1);
+	assert(!retire_count && live == before - 1 && destroyed[id]);
+	opt = "1";
+	assert(!heap(1ull << 41) && !heap(UINT64_MAX));
+	puts("PASS a full ring keeps what goes, impossible sizes are refused");
 }
 
 static unsigned placed_buffer(unsigned h, unsigned off, unsigned bytes)
@@ -624,7 +661,8 @@ int main(void)
 	check_fallback();
 	check_pending();
 	check_stress();
-	check_full_queue();
+	check_long_queue();
+	check_full_ring();
 	check_classes();
 	check_placed_buffers();
 }

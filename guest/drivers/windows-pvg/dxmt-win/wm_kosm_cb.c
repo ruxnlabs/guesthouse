@@ -69,7 +69,7 @@ static bool append_chunk(struct wm_kosm_cb *cb)
 	void *va = NULL;
 	bool got;
 
-	EnterCriticalSection(&lock);
+	EnterCriticalSection(&lock);	// writes nothing to the ring
 	got = wm_kosm_stream_chunk_alloc(&reg, &off, &cap, &va);
 	LeaveCriticalSection(&lock);
 	if (!got) {
@@ -291,32 +291,31 @@ static uint32_t encode_clear_channel(double v, uint32_t fmt)
 	return out;
 }
 
-static obj_handle_t get_no_attach_target(uint32_t w, uint32_t h)
+static obj_handle_t find_no_attach_target(uint32_t w, uint32_t h)
 {
-	struct WMTTextureInfo info;
-	obj_handle_t t;
-
 	for (unsigned i = 0; i < no_attach_count; i++)
 		if (no_attach[i].width == w && no_attach[i].height == h)
 			return no_attach[i].tex;
-	memset(&info, 0, sizeof(info));
-	info.type = WMTTextureType2D;
-	info.pixel_format = WMTPixelFormatR8Unorm;
-	info.width = w;
-	info.height = h;
-	info.depth = 1;
-	info.mipmap_level_count = 1;
-	info.sample_count = 1;
-	info.array_length = 1;
-	info.usage = WMTTextureUsageRenderTarget;
-	info.options = WMTResourceStorageModePrivate;
-	t = wm_kosm_new_texture(&info);
-	if (t && no_attach_count < MAX_NO_ATTACH_TARGETS) {
-		no_attach[no_attach_count].width = w;
-		no_attach[no_attach_count].height = h;
-		no_attach[no_attach_count].tex = t;
-		no_attach_count++;
-	}
+	return 0;
+}
+
+static obj_handle_t get_no_attach_target(uint32_t w, uint32_t h)
+{
+	struct WMTTextureInfo info = {
+		.type = WMTTextureType2D, .pixel_format = WMTPixelFormatR8Unorm, .width = w, .height = h, .depth = 1,
+		.mipmap_level_count = 1, .sample_count = 1, .array_length = 1,
+		.usage = WMTTextureUsageRenderTarget, .options = WMTResourceStorageModePrivate,
+	};
+	obj_handle_t t = find_no_attach_target(w, h);
+
+	if (t)
+		return t;
+	bool mine = wm_kosm_make_begin(MAKE_TARGET);
+
+	t = find_no_attach_target(w, h);
+	if (!t && mine && (t = wm_kosm_new_texture(&info)) && no_attach_count < MAX_NO_ATTACH_TARGETS)
+		no_attach[no_attach_count++] = (struct no_attach_cache){ .width = w, .height = h, .tex = t };
+	wm_kosm_make_end(MAKE_TARGET, t || !mine);
 	return t;
 }
 
@@ -448,14 +447,16 @@ static uint32_t render_stage_mask(void)
 
 static bool pass_barriers_disabled(void)
 {
-	static int off = -1;
+	static int known = -1;
+	int off = __atomic_load_n(&known, __ATOMIC_RELAXED);
 
 	if (off < 0) {
 		char v[4];
 
 		off = (GetEnvironmentVariableA("RUXN_KOSM_PASS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '0');
+		__atomic_store_n(&known, off, __ATOMIC_RELAXED);
 	}
-	return off != 0;
+	return off;
 }
 
 static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
@@ -579,7 +580,7 @@ WINEMETAL_API obj_handle_t RuxnKosmBeginRenderAtSamples(obj_handle_t cmdbuf, str
 		uint32_t nh = info->render_target_height ? info->render_target_height : 1;
 		uint32_t ntid = 0;
 
-		EnterCriticalSection(&lock);
+		wm_kosm_lock();
 		{
 			obj_handle_t nt = get_no_attach_target(nw, nh);
 			if (nt)
@@ -823,7 +824,7 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 	if (cb->has_work && !cb->failed)
 		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_END, 0);
 
-	EnterCriticalSection(&lock);
+	wm_kosm_lock();
 	{
 		struct wm_kosm_wait_ctx_entry ctx_waits[WM_KOSM_MAX_PENDING_CTX_WAITS];
 		unsigned nw = wm_kosm_drain_wait_ctx(ctx_waits, WM_KOSM_MAX_PENDING_CTX_WAITS);
@@ -855,6 +856,7 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 		cm.ref.region = cb->chunks[0].region;
 		cm.ref.offset = cb->chunks[0].offset;
 		if (wm_kosm_ring_write(&cm, sizeof(cm))) {
+			wm_kosm_note_commit(cno);
 			cb->commit_no = cno;
 			committed_cno = cno;
 		} else {
@@ -915,9 +917,8 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 	LeaveCriticalSection(&cb->cb_lock);
 	NSObject_release(cmdbuf);
 
-	if (need) {
-		wm_kosm_wait_queue(cno, (uint64_t)wm_kosm_timeout_ms() * 1000000ULL);
-		wm_gaps_lock(2);
+	if (need && wm_kosm_wait_commit(cno)) {
+		wm_gaps_lock();
 		wm_kosm_reap();
 		LeaveCriticalSection(&lock);
 	}

@@ -207,6 +207,7 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		// next frame's first non-present submit (umd_framecap.c).
 		umd_frame_cap_owe(q ? &q->frame_cap : NULL, args->FlipInterval);
 	}
+	umd12_tell_removed(q ? q->dev : NULL);
 }
 
 static UMD12_DEVICE *dxgi_dev12(DXGI_DDI_HDEVICE h)
@@ -229,6 +230,7 @@ static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12
 		umd12_q_write_release(q, src->surface_token, q->internal_value);
 	if (!dst && src && src->surface_token)
 		umd12_blt_copy_queue(dev, q, src);
+	umd12_tell_removed(dev);
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;

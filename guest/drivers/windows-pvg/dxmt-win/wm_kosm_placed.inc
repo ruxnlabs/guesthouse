@@ -184,6 +184,10 @@ static void placed_tag(struct placed_slot *s, uint32_t heap, uint32_t offset, ui
 		       uint64_t options, uint32_t id, uint64_t gpu)
 {
 	if (!s->active) {
+		// The lock was let go while the Mac made this view: the slot may
+		// hold another place by now.
+		if (s->recent.id && (s->heap != heap || s->offset != offset || s->recent.options != options))
+			placed_forget(s);
 		if (placed_slots == PLACED_COUNT) {
 			placed_discard(s->recent.id, s->after);
 		} else {
