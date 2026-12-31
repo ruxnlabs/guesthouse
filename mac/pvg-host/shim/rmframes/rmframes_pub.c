@@ -138,6 +138,9 @@ void rmf_drop_reader(rmf_pub *pub, int index)
     }
     disarm_dead_name(pub, r);
     mach_port_deallocate(mach_task_self(), r->port);
+    if (!r->rgb10) {
+        atomic_fetch_sub(&pub->without_rgb10, 1);
+    }
     memset(r, 0, sizeof(*r));
     for (int slot = 0; slot < RMF_MAX_SLOTS; slot++) {
         uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~bit);
@@ -155,7 +158,7 @@ void rmf_send_slots(rmf_pub *pub, int index)
     rmf_slots_msg msg;
     kern_return_t kr;
 
-    if (r->port == MACH_PORT_NULL || pub->count == 0) {
+    if (!rmf_can_read(pub, index) || pub->count == 0) {
         return;
     }
     memset(&msg, 0, sizeof(msg));
@@ -340,7 +343,7 @@ void rmf_send_newest(rmf_pub *pub, int index)
     uint32_t bit = rmf_reader_bit(index);
     uint32_t old;
 
-    if (slot < 0 || stale(pub, slot)) {
+    if (slot < 0 || stale(pub, slot) || !rmf_can_read(pub, index)) {
         return;
     }
     if (reader_held_count(pub, index) >= RMF_READER_MAX_HELD) {
@@ -401,7 +404,7 @@ static void do_publish(void *opaque)
         return;
     }
     for (int i = 0; i < RMF_MAX_READERS; i++) {
-        if (pub->readers[i].port != MACH_PORT_NULL) {
+        if (rmf_can_read(pub, i)) {
             if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
                 atomic_fetch_add(&pub->dropped, 1);
                 continue;
@@ -432,7 +435,7 @@ static void do_publish_gpu(void *opaque)
     if (job->generation == pub->queued_generation && slot >= 0 &&
         (uint32_t)slot < pub->count && !stale(pub, slot)) {
         for (int i = 0; i < RMF_MAX_READERS; i++) {
-            if (pub->readers[i].port != MACH_PORT_NULL && pub->readers[i].gpu_sync) {
+            if (rmf_can_read(pub, i) && pub->readers[i].gpu_sync) {
                 /* Count a full reader only once, even if it releases before completion. */
                 pub->readers[i].gpu_offered = job->sequence;
                 if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
@@ -470,7 +473,7 @@ static void do_complete_gpu(void *opaque)
             /* A sync reader may have joined after the announcement. Never
              * resend after RELEASE or follow a newer announcement with this one. */
             rmf_reader *r = &pub->readers[i];
-            if (r->port != MACH_PORT_NULL && (!r->gpu_sync || r->gpu_offered < job->sequence)) {
+            if (rmf_can_read(pub, i) && (!r->gpu_sync || r->gpu_offered < job->sequence)) {
                 if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
                     atomic_fetch_add(&pub->dropped, 1);
                     continue;
@@ -788,6 +791,11 @@ void rmf_pub_defer(rmf_pub *pub)
 {
     /* DRAWING and reader holds stay put. Acquire clears just its own bit. */
     atomic_store(&pub->stale_slots, (1u << RMF_MAX_SLOTS) - 1);
+}
+
+bool rmf_pub_all_read_rgb10(rmf_pub *pub)
+{
+    return atomic_load(&pub->without_rgb10) == 0;
 }
 
 uint64_t rmf_pub_ignored(rmf_pub *pub)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Export telemetry counters and per-frame completion accounting for the control socket.
 
-use super::{FORMAT_L10R, FORMAT_RGHA};
+use super::{FORMAT_L10B, FORMAT_L10R, FORMAT_RGHA};
 use crate::display::ShownSurface;
 use crate::own;
 use std::sync::Mutex;
@@ -98,7 +98,7 @@ pub(super) fn note_copied(
     if format == FORMAT_RGHA && surface.mapping & own::OWN != 0 {
         counts.owned_fp16_copies.fetch_add(1, Ordering::Relaxed);
     }
-    if format == FORMAT_L10R && surface.mapping & own::OWN != 0 {
+    if matches!(format, FORMAT_L10R | FORMAT_L10B) && surface.mapping & own::OWN != 0 {
         counts.owned_pq_copies.fetch_add(1, Ordering::Relaxed);
     }
     let counter = if surface.mapping & own::OWN != 0 { &counts.owned_copies } else { &counts.mapped_copies };

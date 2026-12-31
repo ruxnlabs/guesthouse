@@ -38,6 +38,7 @@ typedef struct rmf_reader {
     bool armed;         /* a dead-name request on port, to notify, is set */
     bool gpu_sync;      /* reader waits on shared GPU event instead of CPU completion */
     bool cursor_cap;    /* reader advertised RMF_HELLO_CURSOR */
+    bool rgb10;         /* reader advertised RMF_HELLO_RGB10 */
     uint64_t gpu_offered; /* last sequence offered early to this subscription */
 } rmf_reader;
 
@@ -87,6 +88,7 @@ struct rmf_pub {
     _Atomic uint64_t sequence;
     _Atomic uint32_t stale_slots; /* one bit per slot acquired before a deferred picture */
     _Atomic uint32_t reader_count;
+    _Atomic uint32_t without_rgb10; /* readers that can't take RMF_FORMAT_RGB10A2 */
     _Atomic uint64_t sent, dropped;
     _Atomic uint64_t ignored;   /* messages taken and not acted on */
 };
@@ -94,6 +96,14 @@ struct rmf_pub {
 static inline uint32_t rmf_reader_bit(int index)
 {
     return 1u << index;
+}
+
+/* On queue. Whether there is a reader in this place that can take the slots as they are. One
+ * that can't is sent nothing until the publisher has made slots in an order it reads. */
+static inline bool rmf_can_read(const rmf_pub *pub, int index)
+{
+    const rmf_reader *r = &pub->readers[index];
+    return r->port != MACH_PORT_NULL && (r->rgb10 || pub->format != RMF_FORMAT_RGB10A2);
 }
 
 /* In rmframes_pub.c, on queue. */

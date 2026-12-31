@@ -25,6 +25,7 @@ pub struct GHGamepadState {
 }
 
 pub const RMF_HELLO_GPU_SYNC: u32 = 1 << 0;
+pub const RMF_HELLO_RGB10: u32 = 1 << 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

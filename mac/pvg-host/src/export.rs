@@ -40,7 +40,7 @@ mod publisher;
 pub use counts::Counts;
 use counts::note_copied;
 use fence::DirectFenceQueue;
-use plan::{Outcome, Plan, ReplyAction, idle_export_enabled, needs_new_slots, reply_action};
+use plan::{Outcome, Plan, ReplyAction, idle_export_enabled, needs_new_slots, reply_action, slot_format};
 pub use publisher::Publisher;
 use publisher::{pvg_export_defer, pvg_export_fill_slot, pvg_export_readers};
 
@@ -60,9 +60,10 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(20);
 /// starving readers of the 8-slot pool.
 const MAX_IN_FLIGHT: usize = 2;
 /// The format of a surface shown through Kosmodrom's display:
-/// BGRA8 SDR, packed BGR10A2 PQ (`l10r`), or half-float linear scRGB (`RGhA`).
+/// BGRA8 SDR, packed PQ as BGR10A2 (`l10r`) or RGB10A2 (`l10b`), or half-float linear scRGB (`RGhA`).
 pub(crate) const FORMAT_BGRA: u32 = 0x4247_5241;
 pub(crate) const FORMAT_L10R: u32 = u32::from_be_bytes(*b"l10r");
+pub(crate) const FORMAT_L10B: u32 = u32::from_be_bytes(*b"l10b");
 pub(crate) const FORMAT_RGHA: u32 = 0x5247_6841;
 
 /// The answer to a guest's word that a surface is shown: its `seq`, and whether its picture went
@@ -248,9 +249,26 @@ impl Export {
         }
     }
 
+    fn slot_format(&self) -> u32 {
+        slot_format(self.surface_format, self.publisher.all_read_rgb10())
+    }
+
+    /// A reader came or went that decides the slots' format. The guest may show nothing new for
+    /// a while, so the picture on show is handed out again. Returns whether it is to be.
+    fn follow_readers(&mut self) -> bool {
+        let other = self.surface.is_some()
+            && self.surface_format == FORMAT_L10B
+            && self.size.is_some_and(|(_, _, format)| format != self.slot_format());
+        if other {
+            self.plan.again();
+        }
+        other
+    }
+
     /// Encodes the newest picture into a free slot on the export GPU queue without blocking;
     /// Metal's completion handler publishes the slot and wakes this thread.
     fn hand_out(&mut self) -> Outcome {
+        let format = self.slot_format();
         if self.idle_export {
             let Some(surface) = self.surface else { return Outcome::NotDrawn };
             if self.texture.is_none() {
@@ -266,7 +284,7 @@ impl Export {
             if self.snapshot_busy() {
                 return Outcome::NoSlot;
             }
-            let resize = needs_new_slots(self.size, surface.width, surface.height, self.surface_format);
+            let resize = needs_new_slots(self.size, surface.width, surface.height, format);
             // Never defer a GPU-fence-pipelined frame (`self.wait.is_some()`): answering
             // `told(seq, true)` before the producer GPU completes would advance VRR pacing and
             // allow premature buffer reuse while the producer is still rendering.
@@ -281,14 +299,14 @@ impl Export {
             return Outcome::NoSlot;
         }
         if let Some(surface) = self.surface
-            && needs_new_slots(self.size, surface.width, surface.height, self.surface_format)
+            && needs_new_slots(self.size, surface.width, surface.height, format)
         {
             // A surface of another size or format than the slots. The slots are made anew once no
             // copy is on its way into the old ones; until then the picture is owed.
             if self.in_flight.load(Ordering::Acquire) > 0 {
                 return Outcome::NoSlot;
             }
-            self.new_slots(surface.width, surface.height, self.surface_format);
+            self.new_slots(surface.width, surface.height, format);
         }
         // A plain copy gets its sequence at completion, a GPU announcement before commit.
         // On a broker transition retry the newest picture after the old callbacks have
@@ -315,7 +333,6 @@ impl Export {
         in_flight.fetch_add(1, Ordering::AcqRel);
 
         let surface = self.surface;
-        let format = self.surface_format;
         if self.idle_export {
             self.clear_copy();
         }
@@ -749,13 +766,15 @@ impl Export {
                 }
                 Ok(Shown::Completed) | Err(RecvTimeoutError::Timeout) => {
                     self.poll_fences();
+                    self.follow_readers();
                     if self.plan.try_again() {
                         self.try_now(false);
                     }
                 }
                 Ok(ev @ (Shown::CursorGlyph(_) | Shown::Cursor { .. })) => {
                     self.note_cursor(ev);
-                    if self.idle_export && self.plan.try_again() {
+                    // A moving pointer may leave no time for the look at the readers below.
+                    if self.follow_readers() || self.idle_export && self.plan.try_again() {
                         self.try_now(false);
                     }
                 }

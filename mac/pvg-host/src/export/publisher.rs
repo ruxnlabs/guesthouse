@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
     pub(super) fn pvg_export_readers(export: *mut c_void) -> u32;
     pub(super) fn pvg_export_defer(export: *mut c_void);
+    fn pvg_export_all_read_rgb10(export: *mut c_void) -> bool;
     fn pvg_export_copy_slot(
         export: *mut c_void,
         slot: i32,
@@ -313,6 +314,12 @@ impl Publisher {
     pub(super) fn readers(&self) -> u32 {
         // SAFETY: the publisher is live.
         unsafe { pvg_export_readers(self.0) }
+    }
+
+    /// Whether every reader takes `l10b` slots.
+    pub(super) fn all_read_rgb10(&self) -> bool {
+        // SAFETY: the publisher is live.
+        unsafe { pvg_export_all_read_rgb10(self.0) }
     }
 
     /// Frame messages sent to readers, those a reader's queue had no room for, and how many
