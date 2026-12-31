@@ -22,14 +22,15 @@
 //!
 //! What the host hears, and in which words, is [`wire`](super::wire)'s.
 
-use super::control::{Control, Stop, lock};
+use super::control::{Control, Stop, lock, try_lock_until};
 use super::wire::{Event, Protocol, Wire};
 use guesthouse_guest_exec::{
     CpResultPayload, CreditPayload, ExecError, ExecResultPayload, Frame, FrameType, MAX_PAYLOAD_LEN,
     OpenKind, ResultPayload, SessionError, encode_frame,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
@@ -158,6 +159,10 @@ struct State {
 }
 
 impl State {
+    fn is_idle(&self) -> bool {
+        self.work.is_empty() && self.queue.is_empty() && !self.writing
+    }
+
     fn answer(&mut self, bytes: Vec<u8>) {
         self.answers += 1;
         self.queue.push_back(Queued { bytes, sort: Sort::Answer });
@@ -283,6 +288,18 @@ pub struct Link {
     state: Mutex<State>,
     changed: Condvar,
     protocol: Protocol,
+    /// Wait-free refusal latch raised before acquiring `state` when refusing new `OPEN`s so a
+    /// timed-out `refuse_new_until` still blocks command acceptance.
+    refuses: AtomicBool,
+    /// Monotonic shutdown latch raised before acquiring `state` in `end_now_until` so a timed-out
+    /// forced end still blocks command acceptance and cannot be cleared by `refuse_new(false)`.
+    leaves: AtomicBool,
+    /// Shared atomic shutdown flags from `Served` (`leaves`, `is_over`), attached when serving on
+    /// a managed listener so new `OPEN`s are refused even if `Served.state` is contended.
+    served_leaves: OnceLock<Arc<AtomicBool>>,
+    served_is_over: OnceLock<Arc<AtomicBool>>,
+    /// Shared listener `stop` flag so new `OPEN`s are refused immediately once `stop` is raised.
+    stop: OnceLock<Arc<AtomicBool>>,
 }
 
 impl Link {
@@ -303,11 +320,42 @@ impl Link {
             closed: false,
         };
         state.greet();
-        Arc::new(Self { state: Mutex::new(state), changed: Condvar::new(), protocol })
+        Arc::new(Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            protocol,
+            refuses: AtomicBool::new(false),
+            leaves: AtomicBool::new(false),
+            served_leaves: OnceLock::new(),
+            served_is_over: OnceLock::new(),
+            stop: OnceLock::new(),
+        })
     }
 
     pub fn protocol(&self) -> Protocol {
         self.protocol
+    }
+
+    /// Attaches shared `Served` shutdown signals (`leaves`, `is_over`) without acquiring `state`.
+    pub fn attach_served(&self, leaves: Arc<AtomicBool>, is_over: Arc<AtomicBool>) {
+        let _ = self.served_leaves.set(leaves);
+        let _ = self.served_is_over.set(is_over);
+    }
+
+    /// Attaches the listener's shared `stop` signal without acquiring `state`.
+    pub fn attach_stop(&self, stop: Arc<AtomicBool>) {
+        let _ = self.stop.set(stop);
+    }
+
+    fn is_shutdown_refusing(&self) -> bool {
+        self.leaves.load(Ordering::SeqCst)
+            || self.served_leaves.get().is_some_and(|flag| flag.load(Ordering::SeqCst))
+            || self.served_is_over.get().is_some_and(|flag| flag.load(Ordering::SeqCst))
+            || self.stop.get().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn is_refusing(&self, state: &State) -> bool {
+        state.refuses || state.leaves || self.refuses.load(Ordering::SeqCst) || self.is_shutdown_refusing()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -337,7 +385,7 @@ impl Link {
                     state.answer(answer);
                 }
             }
-            Event::Open { stream_id, open } if state.refuses => {
+            Event::Open { stream_id, open } if self.is_refusing(&state) => {
                 state.session.finish(stream_id);
                 let result = Job::of(&open).failed(ExecError::AgentUnreachable, GIVES_WAY);
                 state.refuse(stream_id, self.protocol.result_frame(stream_id, &result))?;
@@ -440,7 +488,29 @@ impl Link {
     /// Has the host hear of each OPEN from now on that nothing was started for it, for as long as this is so.
     /// What runs goes on.
     pub fn refuse_new(&self, is_so: bool) {
-        self.state().refuses = is_so;
+        if is_so {
+            self.refuses.store(true, Ordering::SeqCst);
+        }
+        let mut state = self.state();
+        let refuses = is_so || state.leaves || self.is_shutdown_refusing();
+        state.refuses = refuses;
+        self.refuses.store(refuses, Ordering::SeqCst);
+    }
+
+    /// Like [`refuse_new`](Self::refuse_new), but returns `false` if `state` stays contended past
+    /// `deadline`. When `is_so` is `true`, the atomic refusal latch is raised before acquiring
+    /// `state` so new `OPEN`s are still refused if the lock wait times out.
+    pub fn refuse_new_until(&self, is_so: bool, deadline: Option<Instant>) -> bool {
+        if is_so {
+            self.refuses.store(true, Ordering::SeqCst);
+        }
+        let Some(mut state) = try_lock_until(&self.state, deadline) else {
+            return false;
+        };
+        let refuses = is_so || state.leaves || self.is_shutdown_refusing();
+        state.refuses = refuses;
+        self.refuses.store(refuses, Ordering::SeqCst);
+        true
     }
 
     /// The RESULTs that say of the next OPENs that nothing was started for them, as many as fit in `room`
@@ -465,28 +535,60 @@ impl Link {
         refusals
     }
 
-    /// Ends the connection if nothing runs for the host and all that it is to hear is written. Whatever it
-    /// asks for after that isn't begun.
-    pub fn end_if_idle(&self) -> bool {
-        let mut state = self.state();
-        let is_idle = state.work.is_empty() && state.queue.is_empty() && !state.writing;
+    /// Ends the connection if nothing runs for the host and all that it is to hear is written,
+    /// invoking `before_end` while `state` is locked strictly before marking the link ended and
+    /// waking waiters. Whatever the host asks for after that isn't begun.
+    pub fn end_if_idle_with(&self, before_end: impl FnOnce()) -> bool {
+        self.end_if_idle_locked(self.state(), before_end)
+    }
+
+    /// Non-blocking variant of [`end_if_idle_with`](Self::end_if_idle_with): returns `None`
+    /// immediately if `state` is currently contended.
+    pub fn try_end_if_idle_with(&self, before_end: impl FnOnce()) -> Option<bool> {
+        let state = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(self.end_if_idle_locked(state, before_end))
+    }
+
+    /// Returns whether the link is currently idle without ending it, or `None` if `state` stays
+    /// contended past `deadline`.
+    pub fn is_idle_until(&self, deadline: Option<Instant>) -> Option<bool> {
+        let state = try_lock_until(&self.state, deadline)?;
+        Some(state.is_idle())
+    }
+
+    fn end_if_idle_locked(&self, mut state: MutexGuard<'_, State>, before_end: impl FnOnce()) -> bool {
+        let is_idle = state.is_idle();
         if is_idle {
+            before_end();
             state.closed = true;
             state.over.get_or_insert_with(|| Err(io::Error::other("the agent gives way to another")));
         }
         drop(state);
-        self.changed.notify_all();
+        if is_idle {
+            self.changed.notify_all();
+        }
         is_idle
     }
 
-    /// Ends the connection whatever runs for the host. It still hears all that waits to be written, so that
-    /// nothing which was refused is left in doubt.
-    pub fn end_now(&self) {
-        let mut state = self.state();
+    /// Ends the connection whatever runs for the host, bounding `state` lock acquisition by
+    /// `deadline`. It still hears all that waits to be written, so that nothing which was refused
+    /// is left in doubt. Returns `false` if `state` stays contended past `deadline`.
+    pub fn end_now_until(&self, deadline: Option<Instant>) -> bool {
+        self.leaves.store(true, Ordering::SeqCst);
+        self.refuses.store(true, Ordering::SeqCst);
+        let Some(mut state) = try_lock_until(&self.state, deadline) else {
+            return false;
+        };
+        state.refuses = true;
         state.leaves = true;
         state.over.get_or_insert_with(|| Err(io::Error::other("the agent ends")));
         drop(state);
         self.changed.notify_all();
+        true
     }
 
     pub fn wait_for_end(&self) {
@@ -711,6 +813,32 @@ impl Drop for Ticket {
             self.failed(ExecError::StartFailed, "the guest's agent has no room to run this")
         };
         self.end(&result);
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestStateGuard<'a> {
+    _guard: MutexGuard<'a, State>,
+}
+
+#[cfg(test)]
+impl Link {
+    pub(super) fn lock_state_for_test(&self) -> TestStateGuard<'_> {
+        TestStateGuard { _guard: self.state() }
+    }
+
+    pub(super) fn is_refusing_for_test(&self) -> bool {
+        let state = self.state();
+        self.is_refusing(&state)
+    }
+
+    pub(super) fn is_ended_for_test(&self) -> bool {
+        self.state().over.is_some()
+    }
+
+    pub(super) fn take_queued_frames_for_test(&self) -> Vec<Vec<u8>> {
+        let mut state = self.state();
+        std::iter::from_fn(|| state.take_next()).collect()
     }
 }
 

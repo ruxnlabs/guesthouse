@@ -120,20 +120,21 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
     assert!(!has_placeholder(&script));
     let said =
-        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "12")]);
-    assert_eq!(said.len(), 11, "{said:?}");
-    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xoldpolicy-v12".to_owned()));
-    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed-v12".to_owned()));
+        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "14")]);
+    assert_eq!(said.len(), 12, "{said:?}");
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xagentv2".to_owned()));
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xoldpolicy-v14".to_owned()));
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed-v14".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
     }
     assert_eq!(
-        parse("guesthouse: clipboard-helper ok ready-v11").helper,
-        Some(Said::HelperIn { sign_in: false, version: 11 })
+        parse("guesthouse: clipboard-helper ok ready-v13").helper,
+        Some(Said::HelperIn { sign_in: false, version: 13 })
     );
     assert_eq!(
-        parse("guesthouse: clipboard-helper ok sign-in-v11").helper,
-        Some(Said::HelperIn { sign_in: true, version: 11 })
+        parse("guesthouse: clipboard-helper ok sign-in-v13").helper,
+        Some(Said::HelperIn { sign_in: true, version: 13 })
     );
 }
 
@@ -206,12 +207,12 @@ fn a_failed_reset_is_told_apart_from_a_closed_port_and_tried_again() {
     assert!(helper_script().contains(&format!("$code -eq {OLD_POLICY_EXIT}")));
 
     let dir = scratch("old-policy", "windows");
-    let heard = parse("guesthouse: clipboard-helper failed 0xoldpolicy-v12");
-    assert_eq!(heard.helper, Some(Said::OldPolicy { version: 12 }));
+    let heard = parse("guesthouse: clipboard-helper failed 0xoldpolicy-v14");
+    assert_eq!(heard.helper, Some(Said::OldPolicy { version: 14 }));
     keep_heard(&dir, &heard);
     keep_port_open(&dir);
     let kept = record(&dir);
-    assert_eq!((kept.helper, kept.helper_version), (true, 12));
+    assert_eq!((kept.helper, kept.helper_version), (true, 14));
     assert_eq!(kept.helper_failed.as_deref(), Some("0xoldpolicy"), "an open port says nothing of it");
     assert!(wanted(&dir, Some(Guest::Windows)).contains(&Part::ClipboardHelper));
     let told = words::failed(Part::ClipboardHelper, "0xoldpolicy");
@@ -255,6 +256,8 @@ fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v6"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v12"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v14"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
     keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
     assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
@@ -312,6 +315,8 @@ fn old_install_records_offer_only_the_new_helper_until_its_own_confirmation() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v6"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v12"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v14"));
     assert!(record(&dir).sign_in && wanted(&dir, Some(Guest::Windows)).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -375,12 +380,162 @@ fn osmose_is_replaced_and_runs_only_as_a_signed_in_user() {
 }
 
 #[test]
+fn agent_v2_is_copied_atomically_verified_with_rollback_and_locale_safe_system_sid() {
+    let install = clipboard_helper_files()[1].1;
+    let copy_new = install.find("Copy-Item -LiteralPath $sourceExe -Destination $agentNew").unwrap();
+    let stop_call = install.find("& $stopAgent").unwrap();
+    let replace = install.find("[IO.File]::Replace($agentNew, $agentExe, $agentPrev)").unwrap();
+    let reg = install.find("Register-ScheduledTask -TaskName $agentTask").unwrap();
+    let start = install.find("Start-ScheduledTask -TaskName $agentTask").unwrap();
+    let wait_ready = install.find("& $agentExe wait-agent-v2 --timeout 12").unwrap();
+    let check_proc = install.find("$runningAgent = @(Get-Process -Name 'guesthouse-agent-v2'").unwrap();
+    let rollback = install.find("[IO.File]::Replace($agentPrev, $agentExe, $agentNew)").unwrap();
+    let drop_prev = install.rfind("[IO.File]::Delete($agentPrev)").unwrap();
+    assert!(
+        copy_new < stop_call
+            && stop_call < replace
+            && replace < reg
+            && reg < start
+            && start < wait_ready
+            && wait_ready < check_proc
+            && check_proc < rollback
+            && rollback < drop_prev
+    );
+    // Orderly stop runs stop-agent-v2 before Stop-ScheduledTask and Kill() fallback.
+    let stop_fn = install
+        .split_once("$stopAgent = {")
+        .unwrap()
+        .1
+        .split_once("if (Test-Path -LiteralPath $agentNew")
+        .unwrap()
+        .0;
+    assert!(stop_fn.find("& $agentExe stop-agent-v2").unwrap() < stop_fn.find("Stop-ScheduledTask").unwrap());
+    assert!(stop_fn.find("Stop-ScheduledTask").unwrap() < stop_fn.find("$process.Kill()").unwrap());
+    assert!(stop_fn.contains("if (!$process.WaitForExit(5000)) { throw 'Agent v2 is still in use' }"));
+
+    // Existing task export must NOT swallow errors, and stale .prev must NOT be blindly deleted
+    // when $agentExe is missing.
+    assert!(
+        !install.contains("try { $oldAgentXml = Export-ScheduledTask"),
+        "Export-ScheduledTask failure must abort before modifying binary or task"
+    );
+    assert!(
+        !install.contains("foreach ($stale in $agentNew, $agentPrev)"),
+        "existing .prev backup must not be blindly deleted before verifying $agentExe exists"
+    );
+
+    // Mid-ReplaceFileW failure (e.g. Win32 1177 ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) leaves
+    // $agentPrev present while $agentPlaced is still $false; rollback must still restore $agentPrev
+    // without gating on $agentPlaced.
+    let replace_started = install.find("$agentReplaceStarted = $true").unwrap();
+    let rollback_restore = install
+        .find("if ($hadAgentExe -and $agentReplaceStarted -and (Test-Path -LiteralPath $agentPrev -PathType Leaf))")
+        .unwrap();
+    assert!(replace_started < replace, "$agentReplaceStarted must be set immediately before Replace");
+    assert!(rollback_restore < rollback, "rollback restore condition must precede Replace rollback");
+    let catch_block = install.split_once("} catch {\n            $installErr").unwrap().1;
+    assert!(
+        !catch_block.contains("if ($agentPlaced) {"),
+        "rollback must not gate $agentPrev restoration on $agentPlaced"
+    );
+    assert!(catch_block.contains("[IO.File]::Move($agentPrev, $agentExe)"));
+    assert!(
+        catch_block.contains("elseif ($agentPlaced -and !$hadAgentExe -and [IO.File]::Exists($agentExe))")
+    );
+
+    for text in [
+        "$agentExe = Join-Path $folder 'guesthouse-agent-v2.exe'",
+        "$agentNew = \"$agentExe.new\"",
+        "$agentPrev = \"$agentExe.prev\"",
+        "$agentTask = 'GuesthouseAgentV2'",
+        "$oldAgentXml = Export-ScheduledTask -TaskName $agentTask",
+        "Get-FileHash -LiteralPath $agentNew -Algorithm SHA256",
+        "New-ScheduledTaskAction -Execute $agentExe -Argument 'agent-v2'",
+        "New-ScheduledTaskTrigger -AtStartup",
+        "-UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest",
+        "-RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)",
+        "& $agentExe wait-agent-v2 --timeout 12",
+        "Get-ScheduledTaskInfo -TaskName $agentTask",
+        "$runningAgent.HasExited",
+        "$rollbackErrors = New-Object Collections.Generic.List[string]",
+        "Unregister-ScheduledTask -TaskName $agentTask -Confirm:$false -ErrorAction Stop",
+        "Register-ScheduledTask -TaskName $agentTask -Xml $oldAgentXml -Force -ErrorAction Stop",
+        "rollback errors:",
+        "[Console]::Error.WriteLine($_.Exception.Message)",
+    ] {
+        assert!(install.contains(text), "install missing: {text}");
+    }
+    assert!(
+        !install.contains("-UserId 'SYSTEM'"),
+        "installer must register with locale-independent SID S-1-5-18, not localized account name"
+    );
+
+    let verify = helper_script();
+    for text in [
+        r"Guesthouse\guesthouse-agent-v2.exe",
+        "Get-ScheduledTask -TaskName 'GuesthouseAgentV2'",
+        "Get-FileHash -LiteralPath $agentV2 -Algorithm SHA256",
+        "Get-FileHash -LiteralPath $sourceOsmose -Algorithm SHA256",
+        "$agentTask.Settings.Enabled -eq $false",
+        "if ($agentTask) { $agentActions = @($agentTask.Actions) }",
+        "$agentActions.Count -ne 1",
+        "$agentActions[0].Execute -ne $agentV2",
+        "$agentActions[0].Arguments -ne 'agent-v2'",
+        "$_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled -ne $false",
+        "$agentTask.Principal.LogonType -ne 'ServiceAccount'",
+        "$agentTask.Principal.RunLevel -ne 'Highest'",
+        "[Security.Principal.NTAccount]$agentTask.Principal.UserId",
+        ".Translate([Security.Principal.SecurityIdentifier]).Value",
+        "$agentSid -ne 'S-1-5-18'",
+        "Get-Process -Name 'guesthouse-agent-v2'",
+        "& $agentV2 wait-agent-v2 --timeout 2",
+        "$agentReady = ($LASTEXITCODE -eq 0)",
+        "!$agentRunning",
+        "!$agentReady",
+        "0xagentv2",
+    ] {
+        assert!(verify.contains(text), "verify missing: {text}");
+    }
+    assert!(verify.find("0xagentv2").unwrap() < verify.find("0xportclosed").unwrap());
+}
+
+#[test]
+fn agent_v2_verification_guards_reject_stale_binary_bad_task_and_stopped_process() {
+    let verify = helper_script();
+    let guard = verify.split_once("$agentV2 =").unwrap().1.split_once("0xagentv2").unwrap().0;
+    // Negative rejection conditions: stale binary hash mismatch, disabled task, wrong action count,
+    // missing/disabled boot trigger, non-ServiceAccount logon, non-Highest run level, non-SYSTEM
+    // SID, dead/missing process, or unready agent must all lead to the 0xagentv2 failure branch.
+    for negative_condition in [
+        "!$agentHashOk",
+        "!$agentTask",
+        "$agentTask.Settings.Enabled -eq $false",
+        "if ($agentTask) { $agentActions = @($agentTask.Actions) }",
+        "$agentActions.Count -ne 1",
+        "$agentActions[0].Execute -ne $agentV2",
+        "$agentActions[0].Arguments -ne 'agent-v2'",
+        "$_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled -ne $false",
+        "!$agentBootTrigger",
+        "$agentTask.Principal.LogonType -ne 'ServiceAccount'",
+        "$agentTask.Principal.RunLevel -ne 'Highest'",
+        "$agentSid -ne 'S-1-5-18'",
+        "& $agentV2 wait-agent-v2 --timeout 2",
+        "!$agentRunning",
+        "!$agentReady",
+    ] {
+        assert!(guard.contains(negative_condition), "missing negative guard: {negative_condition}");
+    }
+    // Must not rely on English-only hardcoded 'NT AUTHORITY\SYSTEM' string matching.
+    assert!(!guard.contains("NT AUTHORITY\\SYSTEM"));
+}
+
+#[test]
 fn a_closed_port_is_kept_with_the_version_the_guest_said_or_none() {
     let dir = scratch("port-version", "windows");
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v12"));
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v12"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v14"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v14"));
     let kept = record(&dir);
-    assert_eq!((kept.helper_version, kept.helper_failed.as_deref()), (12, Some("0xportclosed")));
+    assert_eq!((kept.helper_version, kept.helper_failed.as_deref()), (14, Some("0xportclosed")));
     // An entry from before versions went with it: which one it put in is not known.
     let heard = parse("guesthouse: clipboard-helper failed 0xportclosed");
     assert_eq!(heard.helper, Some(Said::PortClosed { version: None }));
@@ -430,10 +585,10 @@ fn a_port_that_opens_later_keeps_the_version_the_guest_said_and_never_this_apps(
     assert!(clipboard(&dir));
 
     // One that says it is the newest is not sent again.
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v12"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v14"));
     assert!(clipboard(&dir), "not while the port is shut");
     keep_port_open(&dir);
-    assert_eq!(record(&dir).helper_version, 12);
+    assert_eq!(record(&dir).helper_version, 14);
     assert!(!clipboard(&dir));
     let _ = fs::remove_dir_all(&dir);
 }

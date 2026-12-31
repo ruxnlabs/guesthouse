@@ -444,6 +444,8 @@ fn the_mac_remover_delegates_graphics_and_only_removes_driver_trust_on_request()
         "GuesthouseStart",
         "GuesthouseAgentRestart",
         "GuesthouseAgent",
+        "GuesthouseAgentV2",
+        "guesthouse-agent-v2",
         "Guesthouse Osmose",
         "Guesthouse Clipboard Resume",
         "guesthouse-osmose-logon.ps1",
@@ -472,6 +474,12 @@ fn the_mac_remover_delegates_graphics_and_only_removes_driver_trust_on_request()
             < remove.find("Cert:\\LocalMachine").unwrap()
     );
     assert!(remove.find("if ($DisableTestSigning)").unwrap() < remove.find("bcdedit.exe").unwrap());
+    assert!(
+        remove.find("& $agentV2Path stop-agent-v2").unwrap() < remove.find("Stop-ScheduledTask").unwrap(),
+        "guesthouse-remove.ps1 must try orderly stop-agent-v2 before stopping the task or killing"
+    );
+    assert!(remove.contains("if (!$process.WaitForExit(5000))"));
+    assert!(!remove.contains("[void]$process.WaitForExit"));
     assert!(!remove.contains("-Recurse"));
     assert!(!remove.contains("Subject -like"));
     assert!(!remove.contains("AutoAdminLogon"));

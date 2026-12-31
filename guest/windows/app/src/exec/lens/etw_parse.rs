@@ -5,9 +5,13 @@
 //! `#[cfg(windows)]`.
 
 use super::clock::qpc_to_unix_ns;
+use super::correlate::RawCapture;
+use super::gpu_pids::choose;
+use crate::exec::control::lock;
 use guesthouse_guest_exec::ClockSync;
 use guesthouse_lens_capture::{FrameName, VramSummary, VramTracker};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 /// Upper exclusive bound for canonical x64/ARM64 Windows user-mode virtual addresses.
 /// Kernel addresses (`>= 0x0000_8000_0000_0000`) are stripped from ETW stacks so kernel frames
@@ -426,6 +430,278 @@ pub fn find_nearest_stack(sorted: &[(u64, Vec<u64>)], ts_ns: u64, max_diff_ns: u
         }
     }
     best.map(|(_, addrs)| addrs)
+}
+
+/// Windows `ERROR_SUCCESS` (0).
+pub const WIN_ERROR_SUCCESS: u32 = 0;
+
+/// Windows `ERROR_NOT_SUPPORTED` (50): returned by `StartTraceW` when `EVENT_TRACE_FLAG_PROFILE`
+/// is requested on a guest without virtual PMU hardware (such as Apple Silicon Hypervisor.framework).
+pub const WIN_ERROR_NOT_SUPPORTED: i32 = 50;
+
+/// Windows `ERROR_CANCELLED` (1223): returned by `ProcessTrace` when closed during expected shutdown.
+pub const WIN_ERROR_CANCELLED: u32 = 1223;
+
+/// Real Windows kernel ETW enable-flag bitmasks (asserted against `windows-sys` in `etw_session.rs`).
+pub const WIN_EVENT_TRACE_FLAG_THREAD: u32 = 0x0000_0002;
+pub const WIN_EVENT_TRACE_FLAG_IMAGE_LOAD: u32 = 0x0000_0004;
+pub const WIN_EVENT_TRACE_FLAG_CSWITCH: u32 = 0x0000_0010;
+pub const WIN_EVENT_TRACE_FLAG_PROFILE: u32 = 0x0100_0000;
+
+/// Status note recorded when the kernel ETW session falls back to running without CPU sample profiling.
+pub const NO_CPU_PROFILING: &str =
+    "CPU sample profiling is not supported on this guest, so CPU hotspots are unavailable";
+
+/// Returns the standard `Interrupted` I/O error used when ETW startup aborts due to agent shutdown.
+pub fn shutting_down_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "agent is shutting down")
+}
+
+/// Starts a kernel ETW session with `with_profile`, retrying once with `without_profile` when the
+/// first call fails with `ERROR_NOT_SUPPORTED` (50). Checks `is_shutting_down` before the initial
+/// attempt and again before the fallback retry so forced shutdown never triggers a restart.
+/// Returns `(handle, cpu_profiling_enabled)`.
+pub fn start_kernel_with_profile_fallback<H, F, A>(
+    with_profile: u32,
+    without_profile: u32,
+    mut is_shutting_down: A,
+    mut start: F,
+) -> std::io::Result<(H, bool)>
+where
+    F: FnMut(u32) -> std::io::Result<H>,
+    A: FnMut() -> bool,
+{
+    if is_shutting_down() {
+        return Err(shutting_down_error());
+    }
+    match start(with_profile) {
+        Ok(handle) => Ok((handle, true)),
+        Err(err)
+            if with_profile != without_profile && err.raw_os_error() == Some(WIN_ERROR_NOT_SUPPORTED) =>
+        {
+            if is_shutting_down() {
+                return Err(shutting_down_error());
+            }
+            start(without_profile).map(|handle| (handle, false))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Synchronously runs `stop_by_name` while holding `lifecycle` only when shutdown has not begun
+/// and `hub_slot` has no live hub owned by this agent.
+///
+/// Executed synchronously under the caller's single-instance guard so no detached cleanup thread
+/// can outlive guard release and stop a successor agent's ETW sessions by name.
+pub fn stop_leftovers_if_idle<H>(
+    lifecycle: &Mutex<()>,
+    hub_slot: &Mutex<Option<H>>,
+    is_shutting_down: impl Fn() -> bool,
+    stop_by_name: impl FnOnce(),
+) -> bool {
+    let _lifecycle = lock(lifecycle);
+    if is_shutting_down() {
+        return false;
+    }
+    let is_idle = lock(hub_slot).is_none();
+    if is_idle {
+        stop_by_name();
+        true
+    } else {
+        false
+    }
+}
+
+/// Ensures `hub_slot` holds a live ETW hub while `is_shutting_down()` remains `false`, without
+/// holding `hub_slot` across `start_hub` or `stop_hub`.
+///
+/// Caller must hold `SESSION_LIFECYCLE`. If shutdown begins while `start_hub` is in flight, the
+/// newly started hub is not published into `hub_slot`; instead `stop_hub` stops its sessions
+/// immediately under `SESSION_LIFECYCLE` and returns any consumer handles so the caller can join
+/// them with a bounded wait outside `SESSION_LIFECYCLE`.
+pub fn ensure_hub_unless_shutting_down<H, C, R>(
+    hub_slot: &Mutex<Option<H>>,
+    is_shutting_down: impl Fn() -> bool,
+    start_hub: impl FnOnce() -> Result<H, (std::io::Error, Option<C>)>,
+    stop_hub: impl FnOnce(H) -> Vec<C>,
+    on_ready: impl FnOnce(&mut H) -> R,
+) -> Result<R, (std::io::Error, Vec<C>, bool)> {
+    if is_shutting_down() {
+        return Err((shutting_down_error(), Vec::new(), true));
+    }
+    let mut hub_guard = lock(hub_slot);
+    if hub_guard.is_none() {
+        drop(hub_guard);
+        let started = match start_hub() {
+            Ok(started) => started,
+            Err((err, consumer)) => {
+                return Err((err, consumer.into_iter().collect(), is_shutting_down()));
+            }
+        };
+        hub_guard = lock(hub_slot);
+        if is_shutting_down() {
+            drop(hub_guard);
+            let consumers = stop_hub(started);
+            return Err((shutting_down_error(), consumers, true));
+        }
+        *hub_guard = Some(started);
+    } else if is_shutting_down() {
+        return Err((shutting_down_error(), Vec::new(), true));
+    }
+    let hub = hub_guard.as_mut().expect("hub initialized under SESSION_LIFECYCLE");
+    Ok(on_ready(hub))
+}
+
+/// Evaluates the return code of `TraceSetInformation(..., TraceStackTracingInfo, ...)`.
+/// Returns `None` on `ERROR_SUCCESS` and a status note on any failure.
+pub fn trace_stack_tracing_note(err: u32) -> Option<String> {
+    (err != WIN_ERROR_SUCCESS)
+        .then(|| format!("ETW kernel stack tracing could not be configured (error {err})"))
+}
+
+/// Applies shared kernel ETW session startup diagnostics to a capture's notes and blindness flag.
+/// Missing CPU sample profiling (`ERROR_NOT_SUPPORTED` fallback) degrades hotspots without making
+/// the capture blind, whereas a `TraceSetInformation(TraceStackTracingInfo)` failure leaves both
+/// initial and later-joining captures blind (`is_blind = true`).
+pub fn apply_kernel_startup_status(
+    cpu_profiling: bool,
+    stack_tracing_note: Option<&str>,
+    notes: &mut Vec<String>,
+    is_blind: &mut bool,
+) {
+    if !cpu_profiling && !notes.iter().any(|note| note == NO_CPU_PROFILING) {
+        notes.push(NO_CPU_PROFILING.to_owned());
+    }
+    if let Some(note) = stack_tracing_note {
+        *is_blind = true;
+        if !notes.iter().any(|existing| existing == note) {
+            notes.push(note.to_owned());
+        }
+    }
+}
+
+/// Aggregated result of querying or stopping both ETW sessions (`ControlTraceW`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionLostQuery {
+    pub events_lost: u32,
+    pub buffers_lost: u32,
+    pub errors: Vec<String>,
+}
+
+/// Formats a `ControlTraceW` query/stop failure into a clear status note.
+pub fn control_trace_error_note(session_name: &str, operation: &str, err: u32) -> String {
+    format!("Windows' {session_name} session {operation} failed (error {err})")
+}
+
+/// Combines `(events_lost, buffers_lost)` results from querying or stopping the kernel and GPU
+/// ETW sessions. Successful counts are summed while any `ControlTraceW` failure is preserved in
+/// `errors` so callers mark affected captures blind rather than assuming zero drops.
+pub fn combine_session_lost(
+    kernel_name: &str,
+    kernel: Result<(u32, u32), u32>,
+    gpu_name: &str,
+    gpu: Result<(u32, u32), u32>,
+    operation: &str,
+) -> SessionLostQuery {
+    let mut out = SessionLostQuery::default();
+    for (name, res) in [(kernel_name, kernel), (gpu_name, gpu)] {
+        match res {
+            Ok((events, buffers)) => {
+                out.events_lost = out.events_lost.saturating_add(events);
+                out.buffers_lost = out.buffers_lost.saturating_add(buffers);
+            }
+            Err(err) => out.errors.push(control_trace_error_note(name, operation, err)),
+        }
+    }
+    out
+}
+
+/// Applies a GPU PID filter update (`EnableTraceEx2`) only when `chosen` is non-empty and differs
+/// from the last fully applied `current` filter. On any error (including a partial failure where
+/// DXGI succeeded and DxgKrnl failed), `current` is invalidated to `None` so the next refresh
+/// forces both providers to be re-applied even if `chosen` reverts to the previously cached PIDs.
+pub fn apply_gpu_filter_update<E, F>(
+    current: &mut Option<Vec<u32>>,
+    chosen: &[u32],
+    mut apply: F,
+) -> Result<bool, E>
+where
+    F: FnMut(&[u32]) -> Result<(), E>,
+{
+    if chosen.is_empty() || current.as_deref() == Some(chosen) {
+        return Ok(false);
+    }
+    if let Err(err) = apply(chosen) {
+        *current = None;
+        return Err(err);
+    }
+    *current = Some(chosen.to_vec());
+    Ok(true)
+}
+
+/// Atomically snapshots the chosen GPU PIDs and the exact active capture handles participating in
+/// that filter update from `runs`, updating `has_unwatched` on any capture with excluded alive PIDs.
+///
+/// Must be called while holding the `subscribers` mutex so `chosen` and `targets` reflect one
+/// consistent snapshot before `subscribers` is dropped for `EnableTraceEx2`.
+pub fn snapshot_gpu_filter_targets<'a, I>(runs: I, max_pids: usize) -> (Vec<u32>, Vec<Arc<Mutex<RawCapture>>>)
+where
+    I: IntoIterator<Item = (&'a [u32], &'a Arc<Mutex<RawCapture>>)>,
+{
+    let items: Vec<(&[u32], &Arc<Mutex<RawCapture>>)> = runs.into_iter().collect();
+    let alive: Vec<&[u32]> = items.iter().map(|&(pids, _)| pids).collect();
+    let chosen = choose(&alive, max_pids);
+    let mut targets = Vec::new();
+    for (pids, raw) in items {
+        if pids.iter().any(|pid| !chosen.contains(pid)) {
+            lock(raw).has_unwatched = true;
+        }
+        if pids.iter().any(|pid| chosen.contains(pid)) {
+            targets.push(Arc::clone(raw));
+        }
+    }
+    (chosen, targets)
+}
+
+/// Serializes GPU PID filter updates under `gpu_filter`: atomically snapshots `chosen` PIDs and
+/// their participating capture handles, runs `apply` without holding `subscribers`, and records
+/// any `EnableTraceEx2` error directly onto those exact snapshotted capture handles without
+/// re-scanning `subscribers`.
+pub fn refresh_gpu_filter_serialized<S, A>(gpu_filter: &Mutex<()>, snapshot: S, apply: A)
+where
+    S: FnOnce() -> (Vec<u32>, Vec<Arc<Mutex<RawCapture>>>),
+    A: FnOnce(&[u32]) -> Result<(), String>,
+{
+    let _filter = lock(gpu_filter);
+    let (chosen, targets) = snapshot();
+    if chosen.is_empty() {
+        return;
+    }
+    if let Err(why) = apply(&chosen) {
+        let note = format!("Windows' graphics events can't be enabled: {why}");
+        for raw in targets {
+            lock(&raw).record_etw_fault(&note);
+        }
+    }
+}
+
+/// Classifies the return code of `ProcessTrace` for a real-time ETW consumer thread.
+///
+/// Expected shutdown (`stopping == true`) accepts `ERROR_SUCCESS` and `ERROR_CANCELLED`; any other
+/// return code or any exit while `stopping == false` produces a clear fault note so affected runs
+/// are marked blind rather than falsely quiet.
+pub fn classify_process_trace_exit(session_name: &str, err: u32, stopping: bool) -> Option<String> {
+    if stopping {
+        if matches!(err, WIN_ERROR_SUCCESS | WIN_ERROR_CANCELLED) {
+            None
+        } else {
+            Some(format!("Windows' {session_name} event stream ended with error {err}"))
+        }
+    } else if err == WIN_ERROR_SUCCESS {
+        Some(format!("Windows' {session_name} event stream stopped unexpectedly"))
+    } else {
+        Some(format!("Windows' {session_name} event stream failed with error {err}"))
+    }
 }
 
 #[cfg(test)]

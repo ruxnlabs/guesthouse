@@ -105,11 +105,52 @@ if (-not (Test-Path $program)) { "$Result @FAILED@ 0xnoprogram"; exit 0 }
 $named = (Get-ItemProperty -Path '@RUN_KEY@' -Name '@RUN_NAME@' -ErrorAction SilentlyContinue).'@RUN_NAME@'
 if ($named -ne ('"{0}"' -f $program)) { "$Result @FAILED@ 0xnorunkey"; exit 0 }
 $version = @WITHOUT_OSMOSE@
-if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GuesthouseOsmose.exe')) {
+$sourceOsmose = Join-Path $PSScriptRoot 'GuesthouseOsmose.exe'
+if (Test-Path -LiteralPath $sourceOsmose) {
     $osmose = Join-Path $env:ProgramFiles 'Guesthouse\GuesthouseOsmose.exe'
     $task = Get-ScheduledTask -TaskName 'Guesthouse Osmose' -ErrorAction SilentlyContinue
     if (!(Test-Path -LiteralPath $osmose) -or !$task -or $task.Actions[-1].Execute -ne $osmose -or
         $task.Principal.RunLevel -ne 'Limited') { "$Result @FAILED@ 0xosmose"; exit 0 }
+    $agentV2 = Join-Path $env:ProgramFiles 'Guesthouse\guesthouse-agent-v2.exe'
+    $agentTask = Get-ScheduledTask -TaskName 'GuesthouseAgentV2' -ErrorAction SilentlyContinue
+    $agentHashOk = (Test-Path -LiteralPath $agentV2 -PathType Leaf) -and
+        ((Get-FileHash -LiteralPath $agentV2 -Algorithm SHA256).Hash -eq
+         (Get-FileHash -LiteralPath $sourceOsmose -Algorithm SHA256).Hash)
+    $agentActions = @()
+    if ($agentTask) { $agentActions = @($agentTask.Actions) }
+    $agentBootTrigger = $agentTask -and
+        @($agentTask.Triggers | Where-Object {
+            $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled -ne $false
+        }).Count -ge 1
+    $agentSid = $null
+    if ($agentTask -and $agentTask.Principal.UserId) {
+        if ($agentTask.Principal.UserId -eq 'S-1-5-18') {
+            $agentSid = 'S-1-5-18'
+        } else {
+            try {
+                $agentSid = ([Security.Principal.NTAccount]$agentTask.Principal.UserId).Translate([Security.Principal.SecurityIdentifier]).Value
+            } catch {}
+        }
+    }
+    $agentRunning = @(Get-Process -Name 'guesthouse-agent-v2' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $agentV2 -and !$_.HasExited }).Count -gt 0
+    $agentReady = $false
+    if ($agentHashOk -and $agentRunning) {
+        try {
+            & $agentV2 wait-agent-v2 --timeout 2 2>$null | Out-Null
+            $agentReady = ($LASTEXITCODE -eq 0)
+        } catch {
+            $agentReady = $false
+        }
+    }
+    if (!$agentHashOk -or !$agentTask -or $agentTask.Settings.Enabled -eq $false -or
+        $agentActions.Count -ne 1 -or $agentActions[0].Execute -ne $agentV2 -or
+        $agentActions[0].Arguments -ne 'agent-v2' -or !$agentBootTrigger -or
+        $agentTask.Principal.LogonType -ne 'ServiceAccount' -or
+        $agentTask.Principal.RunLevel -ne 'Highest' -or $agentSid -ne 'S-1-5-18' -or
+        !$agentRunning -or !$agentReady) {
+        "$Result @FAILED@ 0xagentv2"; exit 0
+    }
     $version = @WITH_OSMOSE@
 }
 # In, but a person's helper could not open the port: not in, as far as the Mac is concerned. The

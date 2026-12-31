@@ -7,7 +7,7 @@
 
 use super::door::Latch;
 use crate::broker::windows::sys::Event;
-use crate::exec::Served;
+use crate::exec::{Served, lens};
 use std::io;
 use std::sync::Arc;
 use std::thread;
@@ -21,6 +21,7 @@ pub const LEAVES_WITHIN: Duration = Duration::from_secs(3);
 const QUIET_WITHIN: Duration = Duration::from_secs(1);
 /// How long the end of all that and the last word may take then.
 const LAST_WORD: Duration = Duration::from_millis(1500);
+const _: () = assert!(QUIET_WITHIN.as_millis() + LAST_WORD.as_millis() < LEAVES_WITHIN.as_millis());
 
 fn event_name(process: u32) -> String {
     format!(r"Global\GuesthouseAgentLeaves-{process}")
@@ -31,6 +32,7 @@ pub fn end_when_asked(served: Arc<Served>, door: Latch) -> io::Result<()> {
     let asked = Event::with_name(&event_name(std::process::id()))?;
     thread::Builder::new().name("agent leaves".to_owned()).spawn(move || {
         if asked.wait() {
+            lens::set_disabled(true);
             // The host comes this way while it has no broker.
             door.close();
             served.leave(QUIET_WITHIN, LAST_WORD);

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -52,18 +53,34 @@ struct Callers {
     is_closed: bool,
 }
 
+#[derive(Default)]
+struct SharedInner {
+    callers: Mutex<Callers>,
+    /// Monotonic latch set immediately by [`Latch::close`] and [`Door::close_if_idle`] so
+    /// shutdown and connection checks never block on `callers`.
+    closed: AtomicBool,
+}
+
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Callers>>);
+struct Shared(Arc<SharedInner>);
 
 impl Shared {
     fn callers(&self) -> MutexGuard<'_, Callers> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.callers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::SeqCst)
+    }
+
+    fn close(&self) {
+        self.0.closed.store(true, Ordering::SeqCst);
     }
 
     /// A place among the waiting, if need be that of the one who waits longest.
     fn place(&self, stream: &Arc<TcpStream>) -> Option<Place> {
         let mut callers = self.callers();
-        if callers.is_closed || callers.is_held {
+        if self.is_closed() || callers.is_closed || callers.is_held {
             return None;
         }
         if callers.waiting.len() >= MOST_WAITING
@@ -91,7 +108,7 @@ impl Place {
     /// comes too late.
     pub(super) fn into_counted(self) -> Option<Counted> {
         let mut callers = self.shared.callers();
-        if callers.is_closed {
+        if self.shared.is_closed() || callers.is_closed {
             return None;
         }
         let at = callers.waiting.iter().position(|(number, _)| *number == self.number)?;
@@ -113,7 +130,7 @@ pub struct Latch(Shared);
 impl Latch {
     /// Nobody is let in from now on, and whoever is in with a connection of frames begins nothing new there.
     pub fn close(&self) {
-        self.0.callers().is_closed = true;
+        self.0.close();
     }
 }
 
@@ -436,7 +453,7 @@ impl SealedEntry {
 
     /// Whether the door has closed for shutdown.
     pub(super) fn is_closed(&self) -> bool {
-        self.shared.callers().is_closed
+        self.shared.is_closed()
     }
 }
 
@@ -545,7 +562,10 @@ impl Door {
     fn close_if_idle(&self, ends_the_rest: &mut impl FnMut() -> bool) -> bool {
         let mut callers = self.shared.callers();
         let is_idle = callers.waiting.is_empty() && callers.requests == 0 && ends_the_rest();
-        callers.is_closed |= is_idle;
+        if is_idle {
+            callers.is_closed = true;
+            self.shared.close();
+        }
         is_idle
     }
 
@@ -597,7 +617,7 @@ fn go_on_with_frames(stream: TcpStream, line: &Line, token: &Token, counted: Cou
         close(&stream);
         return;
     }
-    crate::exec::serve_stream(stream, move || door.callers().is_closed);
+    crate::exec::serve_stream(stream, move || door.is_closed());
 }
 
 /// Reads a caller's request on a thread of its own and hands it on, or serves it there if it is one
@@ -684,5 +704,24 @@ mod tests {
         drop(TcpEndGuard(give));
         assert_eq!(door.serve(|_| None, || Way::Stay, || true), End::NoListener);
         drop(entry);
+    }
+
+    #[test]
+    fn latch_close_does_not_block_while_callers_mutex_is_held() {
+        let shared = Shared::default();
+        let latch = Latch(shared.clone());
+        let (give, _events) = channel();
+        let entry = SealedEntry {
+            shared: shared.clone(),
+            token: Arc::new(Token { file: PathBuf::new(), last: Mutex::new("token".into()) }),
+            give,
+            line_time: LINE_TIME,
+            nonce: || None,
+        };
+        let _guard = shared.callers();
+        let started = Instant::now();
+        latch.close();
+        assert!(entry.is_closed());
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

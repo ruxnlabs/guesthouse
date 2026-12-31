@@ -5,6 +5,7 @@ use super::clock::{ClockBracket, guest_now_ns, unix_ms};
 use super::crash::{crash_report, is_windows_crash_exit_code, program_of};
 use super::dump_setting::{self, DumpLease};
 use super::etw::{self, EtwLease};
+use super::etw_parse::apply_kernel_startup_status;
 use super::hang::{CapturedThread, Snapshots, StallDetector, Trigger, effective_hang_lead_ms};
 use super::helper::ask;
 use super::names::Names;
@@ -34,10 +35,21 @@ const PATHS_LEFT_OUT: &str = "a PDB path that is none on a local drive was left 
 const NOT_ALL_WATCHED: &str = "the command had more processes than graphics' events can be captured of";
 const NO_PDB_FOLDER: &str = "no PDB path is a folder on a local drive that the user can read";
 
-/// Stops and takes away what an agent left that was ended by force. Only the one agent that serves may call this.
+/// Synchronously removes leftover volatile `LocalDumps` settings and stops leftover ETW sessions
+/// left by a forcefully ended prior agent. Caller must hold the single-instance agent guard for
+/// the entire call so no cleanup can run after guard release.
 pub fn stop_leftovers() {
     dump_setting::clear_leftover();
     etw::stop_leftovers();
+}
+
+/// Synchronous last-resort cleanup when detached captures did not finish draining before agent
+/// shutdown: attempts bounded removal of this agent's own volatile `LocalDumps` keys/marker
+/// (within `dump_wait`) and unconditionally stops both ETW sessions before the single-instance
+/// guard is released, bounding ETW lock acquisition and consumer thread joins to `etw_join_budget`.
+pub fn force_cleanup_on_shutdown(dump_wait: Duration, etw_join_budget: Duration) {
+    dump_setting::clear_own_on_shutdown_within(dump_wait);
+    etw::force_stop_sessions_sync(etw_join_budget);
 }
 
 /// The capture of this command, which the user's worker runs.
@@ -115,7 +127,15 @@ impl LensSession {
         let etw = EtwLease::acquire(&run_id, track_vram, &[]);
         let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
         let mut notes: Vec<String> = why_blind.into_iter().collect();
-        let is_blind = !notes.is_empty();
+        let mut is_blind = !notes.is_empty();
+        if let Ok(lease) = &etw {
+            apply_kernel_startup_status(
+                lease.cpu_profiling(),
+                lease.stack_tracing_note(),
+                &mut notes,
+                &mut is_blind,
+            );
+        }
         if !are_all_good {
             notes.push(PATHS_LEFT_OUT.to_owned());
         }
@@ -284,6 +304,12 @@ impl LensSession {
         let hang = std::mem::take(&mut self.snapshots).of_the_end(error);
         if raw.has_unwatched {
             self.note(NOT_ALL_WATCHED);
+        }
+        if raw.etw_blind {
+            self.is_blind = true;
+        }
+        for err in &raw.etw_errors {
+            self.note(err);
         }
         let drops = raw.drops;
         let (frames, vram) = raw.reports(&names, &clock_sync, self.slow_frame_ms, self.track_vram);

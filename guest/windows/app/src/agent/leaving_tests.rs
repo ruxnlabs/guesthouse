@@ -136,3 +136,28 @@ fn an_agent_that_ends_begins_nothing_new_for_whoever_comes_over_the_network() {
     let (_, result) = host.finish(stream);
     assert_eq!(result.error(), Some(ExecError::AgentUnreachable), "it was begun");
 }
+
+#[test]
+fn instance_guard_releases_only_when_drain_succeeds() {
+    struct Guard<'a>(&'a AtomicBool);
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dropped_after_clean_drain = AtomicBool::new(false);
+    release_instance_guard_if_drained(Guard(&dropped_after_clean_drain), true);
+    assert!(
+        dropped_after_clean_drain.load(Ordering::SeqCst),
+        "instance guard must be released when Lens drain succeeds"
+    );
+
+    let dropped_after_failed_drain = AtomicBool::new(false);
+    release_instance_guard_if_drained(Guard(&dropped_after_failed_drain), false);
+    assert!(
+        !dropped_after_failed_drain.load(Ordering::SeqCst),
+        "instance guard must stay retained until process exit when Lens drain fails"
+    );
+}

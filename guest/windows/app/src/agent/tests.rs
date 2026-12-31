@@ -36,6 +36,10 @@ fn parse(words: &[&str]) -> Result<Options, String> {
     Options::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>())
 }
 
+fn parse_serial(words: &[&str]) -> Result<SerialOptions, String> {
+    SerialOptions::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>())
+}
+
 /// A folder of the test's own, gone with it.
 pub(super) struct Folder(PathBuf);
 
@@ -106,6 +110,17 @@ fn each_option_is_taken_and_nothing_else() {
         &[""],
     ] {
         assert!(parse(wrong).is_err(), "{wrong:?}");
+    }
+}
+
+#[test]
+fn serial_only_mode_takes_only_any_machine() {
+    assert_eq!(parse_serial(&[]).unwrap(), SerialOptions { any_machine: false });
+    assert_eq!(parse_serial(&["--any-machine"]).unwrap(), SerialOptions { any_machine: true });
+    for wrong in
+        [&["--port", "8765"][..], &["--token-file", "t"], &["--restart-on-change"], &["agent-v2"], &[""]]
+    {
+        assert!(parse_serial(wrong).is_err(), "{wrong:?}");
     }
 }
 
@@ -299,6 +314,19 @@ pub(super) fn rest(mut stream: TcpStream) -> String {
     let mut said = String::new();
     stream.read_to_string(&mut said).unwrap();
     said
+}
+
+/// Asserts that the peer closed the connection without sending any bytes. On macOS/BSD, closing a
+/// socket while unread rejected input remains in the receive buffer can surface as `ConnectionReset`.
+fn assert_closed_empty(mut stream: TcpStream, context: &str) {
+    let mut said = Vec::new();
+    match stream.read_to_end(&mut said) {
+        Ok(_) => assert!(said.is_empty(), "{context}: got {said:?}"),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+            assert!(said.is_empty(), "{context}: got {said:?} before reset");
+        }
+        Err(err) => panic!("{context}: unexpected read error: {err}"),
+    }
 }
 
 #[test]
@@ -669,10 +697,10 @@ fn sealed_requests_answer_truncate_and_refuse_wrong_tokens() {
     // Trailing bytes after line 1 or CRLF close silently without line 2.
     let mut stream = agent.connect();
     stream.write_all(format!("gh-agent-2 {TOKEN}\nmore").as_bytes()).unwrap();
-    assert_eq!(rest(stream), "");
+    assert_closed_empty(stream, "trailing bytes after line 1 must close silently");
     let mut stream = agent.connect();
     stream.write_all(format!("gh-agent-2 {TOKEN}\r\n").as_bytes()).unwrap();
-    assert_eq!(rest(stream), "");
+    assert_closed_empty(stream, "CRLF line 1 must close silently");
 
     // Short token (< 32 bytes) or missing nonce closes sealed connections.
     let short_agent = Agent::start_with(HERE, LINE_TIME, "short", next_nonce);
@@ -882,7 +910,7 @@ fn sealed_entry_serves_sealed_requests_and_refuses_legacy() {
     let mut legacy = TcpStream::connect(second_addr).unwrap();
     legacy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     writeln!(legacy, "{TOKEN} {}", base64_encode(b"'up'")).unwrap();
-    assert_eq!(rest(legacy), "", "second entry must never accept legacy lines");
+    assert_closed_empty(legacy, "second entry must never accept legacy lines");
 
     is_other.store(true, Ordering::Relaxed);
     assert_eq!(serving.join().unwrap(), End::Changed);
@@ -925,4 +953,19 @@ fn hvsock_service_guid_and_parent_peer_filter_match_spec() {
     };
     let loopback_peer = SockaddrHv { vm_id: loopback_guid, ..parent };
     assert!(!is_parent_peer(&loopback_peer, full), "local loopback peer must be rejected");
+}
+
+#[test]
+fn wait_agent_v2_timeout_bounds_reject_overflow_and_excessive_values() {
+    let parse_wait =
+        |words: &[&str]| WaitOptions::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>());
+    assert_eq!(parse_wait(&[]).unwrap().timeout, Duration::from_secs(DEFAULT_WAIT_AGENT_V2_SECS));
+    assert_eq!(parse_wait(&["--timeout", "0"]).unwrap().timeout, Duration::ZERO);
+    assert_eq!(
+        parse_wait(&["--timeout", &MAX_WAIT_AGENT_V2_SECS.to_string()]).unwrap().timeout,
+        Duration::from_secs(MAX_WAIT_AGENT_V2_SECS)
+    );
+    for bad in ["18446744073709551615", &(MAX_WAIT_AGENT_V2_SECS + 1).to_string(), "-1", "not-a-number"] {
+        assert!(parse_wait(&["--timeout", bad]).is_err(), "must reject --timeout {bad}");
+    }
 }

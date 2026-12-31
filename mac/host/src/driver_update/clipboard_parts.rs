@@ -62,8 +62,9 @@ const OLD_POLICY: &str = "0xoldpolicy";
 /// v7/v8 bypass .NET FileStream's ERROR_BROKEN_PIPE swallowing via raw overlapped Win32 I/O.
 /// v9/v10 bring the Osmose helper with full screen, one queue for the focus and text input.
 /// v11/v12 bring its turns of the wheel smaller than a notch.
-const HELPER_WITHOUT_OSMOSE: u8 = 11;
-const HELPER_WITH_OSMOSE: u8 = 12;
+/// v13/v14 install and verify the serial-only v2 agent task (GuesthouseAgentV2) alongside Osmose.
+const HELPER_WITHOUT_OSMOSE: u8 = 13;
+const HELPER_WITH_OSMOSE: u8 = 14;
 
 /// What the guest last said of each part, in the machine's folder.
 const RECORD_FILE: &str = "clipboard-parts.json";

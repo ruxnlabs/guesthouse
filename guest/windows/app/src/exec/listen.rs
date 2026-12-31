@@ -19,7 +19,7 @@
 //! word the host would go on sending commands until the next agent is there, and could tell of none of them
 //! whether it was started. What ran is lost to it either way.
 
-use super::control::lock;
+use super::control::{lock, try_lock_until};
 use super::link::{Link, Ticket};
 use super::wire::Protocol;
 use super::{Transport, start_threads};
@@ -59,7 +59,19 @@ pub trait Port: Transport + Sized {
 
 /// What is served on the port now, for whoever wants to end the agent.
 #[derive(Default)]
-pub struct Served(Mutex<ServedNow>);
+pub struct Served {
+    state: Mutex<ServedNow>,
+    /// Set immediately when [`leave`](Self::leave) begins so concurrent and late callers—and any
+    /// attached [`Link`]—observe shutdown immediately even while `state` is contended.
+    leaves: Arc<AtomicBool>,
+    /// Monotonic latch mirroring `ServedNow::is_over` so shutdown and listener loops never block
+    /// on `state` to check whether serving has ended.
+    is_over: Arc<AtomicBool>,
+    /// Monotonic latch set once `listen` has finished its last word and released the port.
+    is_done: AtomicBool,
+    #[cfg(test)]
+    delay_after_idle_end_ms: std::sync::atomic::AtomicU64,
+}
 
 #[derive(Default)]
 struct ServedNow {
@@ -68,23 +80,41 @@ struct ServedNow {
     /// The agent ends in any case, so it refuses from now on.
     leaves: bool,
     is_over: bool,
-    /// The last word is said, and the port let go.
-    is_done: bool,
 }
 
 impl Served {
+    fn leaves_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.leaves)
+    }
+
+    fn is_over_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.is_over)
+    }
+
     /// Has the port served no more if nothing runs for the host now. True is for good, and false changes
     /// nothing.
     pub fn end_if_idle(&self) -> bool {
-        let mut now = lock(&self.0);
-        now.is_over |= now.link.as_ref().is_none_or(|link| link.end_if_idle());
-        now.is_over
+        let mut now = lock(&self.state);
+        if self.is_over.load(Ordering::SeqCst) {
+            now.is_over = true;
+            return true;
+        }
+        let Some(link) = now.link.as_ref().cloned() else {
+            now.is_over = true;
+            self.is_over.store(true, Ordering::SeqCst);
+            return true;
+        };
+        link.end_if_idle_with(|| {
+            now.is_over = true;
+            self.is_over.store(true, Ordering::SeqCst);
+        })
     }
 
     /// Has each new command and copy refused for as long as this is so, by this host and the next. What runs
     /// goes on to its end.
     pub fn refuse_new(&self, is_so: bool) {
-        let mut now = lock(&self.0);
+        let mut now = lock(&self.state);
+        now.leaves |= self.leaves.load(Ordering::SeqCst);
         now.refuses = is_so || now.leaves;
         if let Some(link) = &now.link {
             link.refuse_new(now.refuses);
@@ -93,37 +123,152 @@ impl Served {
 
     /// For an agent that has to end, whatever runs. What is new is refused, and what runs has `quiet_within` to
     /// come to its own end and is ended then. Comes back once the host was told, or after `last_word` more.
+    ///
+    /// All lock acquisitions and polling share a single `total_deadline` (`quiet_within + last_word`)
+    /// so contended `Served` or `Link` locks—even across multiple links—never block past the
+    /// shutdown budget.
     pub fn leave(&self, quiet_within: Duration, last_word: Duration) {
-        lock(&self.0).leaves = true;
-        self.refuse_new(true);
-        let wait = |within: Duration, is_so: &dyn Fn() -> bool| {
-            let until = Instant::now() + within;
-            while !is_so() && Instant::now() < until {
-                thread::sleep(LOOK);
-            }
-        };
-        wait(quiet_within, &|| self.end_if_idle());
-        let link = {
-            let mut now = lock(&self.0);
-            now.is_over = true;
+        let started = Instant::now();
+        let quiet_deadline = started.checked_add(quiet_within);
+        let total_deadline = started.checked_add(quiet_within.saturating_add(last_word));
+        self.leaves.store(true, Ordering::SeqCst);
+
+        // Latch `leaves`/`refuses` under `self.state`, then notify the current link without
+        // holding `self.state` across `link.state`.
+        let initial_link = {
+            let Some(mut now) = try_lock_until(&self.state, total_deadline) else {
+                self.is_over.store(true, Ordering::SeqCst);
+                return;
+            };
+            now.leaves = true;
+            now.refuses = true;
             now.link.clone()
+        };
+        if let Some(link) = initial_link {
+            link.attach_served(self.leaves_signal(), self.is_over_signal());
+            let _ = link.refuse_new_until(true, quiet_deadline);
+        }
+
+        while !self.end_if_idle_until(quiet_deadline) {
+            let Some(until) = quiet_deadline else {
+                thread::sleep(LOOK);
+                continue;
+            };
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(LOOK));
+        }
+
+        let link = match try_lock_until(&self.state, total_deadline) {
+            Some(mut now) => {
+                now.is_over = true;
+                self.is_over.store(true, Ordering::SeqCst);
+                now.link.clone()
+            }
+            None => {
+                self.is_over.store(true, Ordering::SeqCst);
+                return;
+            }
         };
         // One that ended by itself has nothing left to end.
         if let Some(link) = link {
-            link.end_now();
+            link.attach_served(self.leaves_signal(), self.is_over_signal());
+            if !link.end_now_until(total_deadline) {
+                return;
+            }
         }
-        wait(last_word, &|| lock(&self.0).is_done);
+
+        let last_word_deadline = match (Instant::now().checked_add(last_word), total_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        while !self.is_done.load(Ordering::SeqCst) {
+            let Some(until) = last_word_deadline else {
+                thread::sleep(LOOK);
+                continue;
+            };
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(LOOK));
+        }
+    }
+
+    fn end_if_idle_until(&self, quiet_deadline: Option<Instant>) -> bool {
+        let link = {
+            let Some(mut now) = try_lock_until(&self.state, quiet_deadline) else {
+                return false;
+            };
+            if now.is_over || self.is_over.load(Ordering::SeqCst) {
+                now.is_over = true;
+                self.is_over.store(true, Ordering::SeqCst);
+                return true;
+            }
+            let Some(link) = now.link.clone() else {
+                now.is_over = true;
+                self.is_over.store(true, Ordering::SeqCst);
+                return true;
+            };
+            link
+        };
+        link.attach_served(self.leaves_signal(), self.is_over_signal());
+        if link.is_idle_until(quiet_deadline) != Some(true) {
+            return false;
+        }
+        // Re-acquire `self.state` and publish `is_over = true` strictly before ending the current
+        // link via non-blocking `try_end_if_idle_with`, so the listener thread cannot observe the
+        // ended link before `is_over` is visible while `self.state` is never held across a
+        // contended `Link.state`.
+        let Some(mut now) = try_lock_until(&self.state, quiet_deadline) else {
+            return false;
+        };
+        if now.is_over || self.is_over.load(Ordering::SeqCst) {
+            now.is_over = true;
+            self.is_over.store(true, Ordering::SeqCst);
+            return true;
+        }
+        let Some(current) = now.link.as_ref().cloned() else {
+            now.is_over = true;
+            self.is_over.store(true, Ordering::SeqCst);
+            return true;
+        };
+        current.attach_served(self.leaves_signal(), self.is_over_signal());
+        let ended = current.try_end_if_idle_with(|| {
+            now.is_over = true;
+            self.is_over.store(true, Ordering::SeqCst);
+        }) == Some(true);
+        drop(now);
+        #[cfg(test)]
+        if ended {
+            let delay_ms = self.delay_after_idle_end_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+        }
+        ended
     }
 
     /// Whether it is served no more.
     pub fn is_over(&self) -> bool {
-        lock(&self.0).is_over
+        self.is_over.load(Ordering::SeqCst)
     }
 
     /// Whether this one may be served.
     fn begin(&self, link: &Arc<Link>) -> bool {
-        let mut now = lock(&self.0);
+        link.attach_served(self.leaves_signal(), self.is_over_signal());
+        if self.is_over.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut now = lock(&self.state);
+        if self.is_over.load(Ordering::SeqCst) {
+            now.is_over = true;
+        }
         if !now.is_over {
+            now.leaves |= self.leaves.load(Ordering::SeqCst);
+            now.refuses |= now.leaves;
             link.refuse_new(now.refuses);
             now.link = Some(link.clone());
         }
@@ -131,14 +276,14 @@ impl Served {
     }
 
     fn end(&self) {
-        lock(&self.0).link = None;
+        lock(&self.state).link = None;
     }
 }
 
 /// Goes on until `stop` is set and nothing runs for the host any more, or until `served` is over. The calls of a port have to end then
 /// too, by [`STOP_WITHIN`], and no new one may begin, however much there is to read or write.
 pub fn listen<P: Port>(
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     served: &Served,
     open: impl Fn() -> io::Result<P>,
     max_streams: u32,
@@ -155,7 +300,7 @@ pub fn listen<P: Port>(
             pause(stop, pause_for);
         }
     }
-    lock(&served.0).is_done = true;
+    served.is_done.store(true, Ordering::SeqCst);
 }
 
 fn pause(stop: &AtomicBool, time: Duration) {
@@ -169,7 +314,7 @@ fn pause(stop: &AtomicBool, time: Duration) {
 
 /// What is the same for every host.
 struct Server<'a, F> {
-    stop: &'a AtomicBool,
+    stop: &'a Arc<AtomicBool>,
     served: &'a Served,
     max_streams: u32,
     run: Arc<F>,
@@ -195,6 +340,8 @@ where
             };
             looks = 0;
             let link = Link::new(Protocol::V2, self.max_streams);
+            link.attach_stop(Arc::clone(self.stop));
+            link.attach_served(self.served.leaves_signal(), self.served.is_over_signal());
             let ended = self.serve_host(&link, &connection, hello);
             let was_connected = link.was_connected();
             let Err(why) = ended else { return };
@@ -252,7 +399,11 @@ where
     /// Serves one host, and says why that is over. Nothing of the connection is under way any more then, and
     /// nothing that ran for the host is left. If Windows can't end some of that, the next host has to wait.
     fn serve_host(&self, link: &Arc<Link>, connection: &Arc<impl Port>, begun: Vec<u8>) -> io::Result<()> {
-        if !self.served.begin(link) {
+        if !self.goes_on() || !self.served.begin(link) {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        if !self.goes_on() {
+            self.served.end();
             return Err(ErrorKind::ConnectionAborted.into());
         }
         // A thread that wasn't started ended the connection.
@@ -269,3 +420,7 @@ where
         ended
     }
 }
+
+#[cfg(test)]
+#[path = "listen_tests.rs"]
+mod tests;
