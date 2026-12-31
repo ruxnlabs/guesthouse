@@ -90,7 +90,24 @@ if (Test-Path -LiteralPath $uninstall -PathType Leaf) {
     $script:failed = $true
 } else { 'Guesthouse Graphics uninstaller absent. Check Installed apps for older drivers.' }
 
-foreach ($taskName in 'GuesthouseStart','GuesthouseAgentRestart','GuesthouseAgent','Guesthouse Clipboard Resume','Guesthouse Osmose','Guesthouse Display Resize','gpupv-share') {
+$agentV2Path = "$root\guesthouse-agent-v2.exe"
+if ((Test-Path -LiteralPath $agentV2Path -PathType Leaf) -and
+    !((Get-Item -LiteralPath $agentV2Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & $agentV2Path stop-agent-v2 2>$null | Out-Null
+    } catch {} finally {
+        $ErrorActionPreference = $prevEap
+    }
+    foreach ($process in @(Get-Process -Name 'guesthouse-agent-v2' -ErrorAction SilentlyContinue)) {
+        if ($process.Path -eq $agentV2Path -and !$process.HasExited -and !$process.WaitForExit(5000)) {
+            Write-Warning 'guesthouse-agent-v2 did not stop cleanly before task removal'
+        }
+    }
+}
+
+foreach ($taskName in 'GuesthouseStart','GuesthouseAgentRestart','GuesthouseAgent','GuesthouseAgentV2','Guesthouse Clipboard Resume','Guesthouse Osmose','Guesthouse Display Resize','gpupv-share') {
     $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
     if ($task) {
         Remove-Part "task $taskName" {
@@ -111,10 +128,18 @@ foreach ($hive in Get-ChildItem 'Registry::HKEY_USERS') {
 }
 Remove-File "$root\guesthouse-osmose-logon.ps1"
 Remove-File "$env:LOCALAPPDATA\guesthouse-first-start.ps1"
-foreach ($helper in 'GuesthouseOsmose','guesthouse-clipboard','GuesthouseResize') {
+foreach ($helper in 'GuesthouseOsmose','guesthouse-agent-v2','guesthouse-clipboard','GuesthouseResize') {
     $path = "$root\$helper.exe"
     foreach ($process in @(Get-Process -Name $helper -ErrorAction SilentlyContinue)) {
-        if ($process.Path -eq $path) { $process.Kill(); [void]$process.WaitForExit(5000) }
+        if ($process.Path -eq $path) {
+            Remove-Part "process $helper" {
+                if (!$process.HasExited) {
+                    if ($helper -eq 'guesthouse-agent-v2' -and $process.WaitForExit(3000)) { return }
+                    try { $process.Kill() } catch { if (!$process.HasExited) { throw } }
+                    if (!$process.WaitForExit(5000)) { throw "Process $helper did not exit in time" }
+                }
+            }
+        }
     }
     Remove-File $path
 }
