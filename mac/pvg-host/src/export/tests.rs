@@ -64,6 +64,15 @@ fn slot_reallocation_tracks_format_as_well_as_size() {
 }
 
 #[test]
+fn hdr_slots_follow_what_the_readers_take() {
+    assert_eq!(slot_format(FORMAT_L10B, true), FORMAT_L10B);
+    assert_eq!(slot_format(FORMAT_L10B, false), FORMAT_L10R);
+    for format in [FORMAT_BGRA, FORMAT_L10R, FORMAT_RGHA] {
+        assert_eq!(slot_format(format, false), format);
+    }
+}
+
+#[test]
 fn zero_copy_env_default_on_and_opt_out() {
     assert!(zero_copy_scanout_from_env(None));
     assert!(zero_copy_scanout_from_env(Some("")));
@@ -86,6 +95,7 @@ fn the_status_line_has_every_count() {
         (1, FORMAT_RGHA),
         (own::OWN | 2, FORMAT_RGHA),
         (own::OWN | 3, FORMAT_L10R),
+        (own::OWN | 5, FORMAT_L10B),
     ] {
         note_copied(
             &counts,
@@ -106,11 +116,11 @@ fn the_status_line_has_every_count() {
     counts.zero_copy_fence_timeouts.fetch_add(2, Ordering::Relaxed);
     assert_eq!(
         counts.line(),
-        " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 3 mapped_copies 1 owned_fp16_copies 1 owned_pq_copies 1 zero_copy_frames 1 blit_frames 4 zero_copy_fallbacks 1 zero_copy_fence_timeouts 2"
+        " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 4 mapped_copies 1 owned_fp16_copies 1 owned_pq_copies 2 zero_copy_frames 1 blit_frames 5 zero_copy_fallbacks 1 zero_copy_fence_timeouts 2"
     );
     assert_eq!(
         counts.copy_stats_line(),
-        "ok blits 4 blit_ns 500000 zero_copy_frames 1 blit_frames 4 zero_copy_fallbacks 1 zero_copy_fence_timeouts 2"
+        "ok blits 5 blit_ns 625000 zero_copy_frames 1 blit_frames 5 zero_copy_fallbacks 1 zero_copy_fence_timeouts 2"
     );
 }
 

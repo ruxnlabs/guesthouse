@@ -81,6 +81,7 @@
 /* Pixel formats supported in SLOTS and IOSurfaces. */
 #define RMF_FORMAT_BGRA    0x42475241u   /* 'BGRA': 8-bit sRGB */
 #define RMF_FORMAT_BGR10A2 0x6c313072u   /* 'l10r': 10-bit PQ HDR */
+#define RMF_FORMAT_RGB10A2 0x6c313062u   /* 'l10b': the same, red in the low bits */
 #define RMF_FORMAT_RGBA16F 0x52476841u   /* 'RGhA': 16-bit float extended linear HDR */
 
 /* No reader number yet: SLOTS has not come, or came from a publisher built
@@ -92,6 +93,10 @@
  * send no `flags` word and receive only CPU-completed frames. */
 #define RMF_HELLO_GPU_SYNC (1u << 0)
 #define RMF_HELLO_CURSOR   (1u << 1)
+/* Reads RMF_FORMAT_RGB10A2. While a reader without it is there, such pictures
+ * go to everyone as RMF_FORMAT_BGR10A2: CoreVideo and VideoToolbox, which an
+ * encoder needs, know only that order. */
+#define RMF_HELLO_RGB10    (1u << 2)
 
 typedef struct rmf_hello_msg {
     mach_msg_header_t header;

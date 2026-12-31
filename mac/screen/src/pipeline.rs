@@ -28,9 +28,9 @@ impl SurfaceFormat {
     #[allow(dead_code)]
     pub fn from_fourcc(fourcc: u32) -> Self {
         match fourcc {
-            0x5247_6841 => Self::HdrExtendedLinear16F, // 'RGhA'
-            0x6c31_3072 => Self::HdrPq10,              // 'l10r'
-            _ => Self::SdrBgra8,                       // 'BGRA' and default
+            0x5247_6841 => Self::HdrExtendedLinear16F,  // 'RGhA'
+            0x6c31_3072 | 0x6c31_3062 => Self::HdrPq10, // 'l10r', 'l10b'
+            _ => Self::SdrBgra8,                        // 'BGRA' and default
         }
     }
 }

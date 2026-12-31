@@ -408,7 +408,8 @@ fn show_format(mtl_format: u32) -> Option<u32> {
     const RGB10_PQ: u32 = 90 | (1 << 31);
     const BGR10_PQ: u32 = 94 | (1 << 31);
     match mtl_format {
-        RGB10_PQ | BGR10_PQ => Some(crate::export::FORMAT_L10R),
+        RGB10_PQ => Some(crate::export::FORMAT_L10B),
+        BGR10_PQ => Some(crate::export::FORMAT_L10R),
         MTL_PIXEL_FORMAT_BGRA8_UNORM | 90 | 94 => Some(crate::export::FORMAT_BGRA),
         MTL_PIXEL_FORMAT_RGBA16_FLOAT => Some(crate::export::FORMAT_RGHA),
         _ => None,

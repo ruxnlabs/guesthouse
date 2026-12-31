@@ -135,6 +135,11 @@ static MTLPixelFormat mtl_format_for(GHPixelFormat fmt) {
     return MTLPixelFormatBGRA8Unorm;
 }
 
+// How a slot's surface is read: PQ pixels come in either order ('l10r', 'l10b').
+static MTLPixelFormat mtl_format_of(IOSurfaceRef surface, GHPixelFormat fmt) {
+    return IOSurfaceGetPixelFormat(surface) == 0x6c313062u ? MTLPixelFormatRGB10A2Unorm : mtl_format_for(fmt);
+}
+
 static id<MTLRenderPipelineState> make_pipeline(
     id<MTLDevice> device,
     id<MTLFunction> vert,
@@ -300,6 +305,7 @@ static id<MTLRenderPipelineState> make_pipeline(
         desc.usage = MTLTextureUsageShaderRead;
         desc.storageMode = MTLStorageModeShared;
         for (uint32_t i = 0; i < cnt; i++) {
+            if (surfaces[i]) desc.pixelFormat = mtl_format_of(surfaces[i], fmt);
             id<MTLTexture> tex = surfaces[i] ? [_device newTextureWithDescriptor:desc iosurface:surfaces[i] plane:0] : nil;
             [next addObject:(id)tex ?: [NSNull null]];
         }
@@ -729,7 +735,7 @@ GHPixelFormat gh_screen_detect_surface_format(IOSurfaceRef surface) {
     if (!surface) return GH_FMT_BGRA8;
     uint32_t fmt = IOSurfaceGetPixelFormat(surface);
     if (fmt == 0x52476841u) return GH_FMT_RGHA16F;
-    if (fmt == 0x6c313072u) return GH_FMT_PQ10;
+    if (fmt == 0x6c313072u || fmt == 0x6c313062u) return GH_FMT_PQ10;
     return GH_FMT_BGRA8;
 }
 
@@ -831,10 +837,22 @@ int gh_screen_test_rgha_edr_and_metal(void) {
             CFRelease(rgha);
             return -7;
         }
-        if (gh_screen_detect_surface_format(pq10) != GH_FMT_PQ10) {
+        if (gh_screen_detect_surface_format(pq10) != GH_FMT_PQ10 ||
+            mtl_format_of(pq10, GH_FMT_PQ10) != MTLPixelFormatBGR10A2Unorm) {
             CFRelease(pq10);
             CFRelease(rgha);
             return -8;
+        }
+        NSMutableDictionary *redLow = [pqProps mutableCopy];
+        redLow[(__bridge NSString *)kIOSurfacePixelFormat] = @((uint32_t)0x6c313062u);
+        IOSurfaceRef rgb10 = IOSurfaceCreate((__bridge CFDictionaryRef)redLow);
+        BOOL redLowOk = rgb10 && gh_screen_detect_surface_format(rgb10) == GH_FMT_PQ10 &&
+                        mtl_format_of(rgb10, GH_FMT_PQ10) == MTLPixelFormatRGB10A2Unorm;
+        if (rgb10) CFRelease(rgb10);
+        if (!redLowOk) {
+            CFRelease(pq10);
+            CFRelease(rgha);
+            return -23;
         }
         [GHMetalPresenter applyColorFormat:GH_FMT_PQ10 toMetalLayer:p.metalLayer];
         BOOL pqOk = (p.metalLayer.pixelFormat == MTLPixelFormatRGBA16Float &&

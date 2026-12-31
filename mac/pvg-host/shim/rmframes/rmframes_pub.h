@@ -109,6 +109,10 @@ void rmf_pub_counts(rmf_pub *pub, uint64_t *sent, uint64_t *dropped);
 /* How many readers there are now. */
 uint32_t rmf_pub_readers(rmf_pub *pub);
 
+/* Whether every reader takes RMF_FORMAT_RGB10A2 (RMF_HELLO_RGB10). One that
+ * doesn't gets no slots of that format, and none of its frames. */
+bool rmf_pub_all_read_rgb10(rmf_pub *pub);
+
 /* Drawing thread. Hide cached and outstanding older pictures from new
  * readers until a new draw is published. */
 void rmf_pub_defer(rmf_pub *pub);

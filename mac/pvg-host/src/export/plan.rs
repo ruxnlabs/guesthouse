@@ -41,6 +41,11 @@ impl Plan {
         self.picture && self.owed
     }
 
+    /// The picture on show is to be handed out once more, though the guest shows nothing new.
+    pub(super) fn again(&mut self) {
+        self.owed = true;
+    }
+
     pub(super) fn submitted(&mut self, now: Instant) {
         self.last_submit = Some(now);
     }
@@ -95,6 +100,12 @@ pub(super) fn reply_action(outcome: &Outcome, has_wait: bool) -> ReplyAction {
             ReplyAction::AnswerNow
         }
     }
+}
+
+/// The slots' format for a picture of `format`. An encoder or an older viewer can't take `l10b`:
+/// while there is one, the picture is drawn into `l10r` slots.
+pub(super) fn slot_format(format: u32, all_read_rgb10: bool) -> u32 {
+    if format == super::FORMAT_L10B && !all_read_rgb10 { super::FORMAT_L10R } else { format }
 }
 
 /// Returns whether slots need to be recreated for `(width, height, format)`.

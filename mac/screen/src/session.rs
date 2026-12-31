@@ -6,18 +6,19 @@ use crate::chord::send_keys_for_kind;
 use crate::cursor::GuestCursorGlyph;
 use crate::ffi::{
     CFRelease, CFRetain, DispatchQueueT, GHDirectDisplayState, GHScreenCallbacks, GHScreenUIPtr,
-    IOSurfaceRef, RMF_HELLO_GPU_SYNC, RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks, RmfSubPtr, cstr,
-    dispatch_queue_create, dispatch_release, gh_screen_apply_identity, gh_screen_detect_surface_format,
-    gh_screen_dispatch_after_secs, gh_screen_dispatch_main_async, gh_screen_prefs_bool, gh_screen_prefs_int,
-    gh_screen_prefs_set_bool, gh_screen_prefs_string, gh_screen_presenter_clear,
-    gh_screen_presenter_clear_slots, gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
-    gh_screen_presenter_set_cursor_glyph, gh_screen_presenter_set_cursor_state,
-    gh_screen_presenter_set_metal_cursor, gh_screen_presenter_set_shared_event, gh_screen_ui_alert,
-    gh_screen_ui_create, gh_screen_ui_destroy, gh_screen_ui_direct_display_state,
-    gh_screen_ui_enter_fullscreen, gh_screen_ui_query_view_metrics, gh_screen_ui_set_empty,
-    gh_screen_ui_set_machine_id, gh_screen_ui_set_pointer_note, gh_screen_ui_set_send_keys,
-    gh_screen_ui_set_stats, gh_screen_ui_set_title_subtitle, gh_screen_ui_set_viewer_pill,
-    mach_absolute_time, rmf_sub_close, rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
+    IOSurfaceRef, RMF_HELLO_GPU_SYNC, RMF_HELLO_RGB10, RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks,
+    RmfSubPtr, cstr, dispatch_queue_create, dispatch_release, gh_screen_apply_identity,
+    gh_screen_detect_surface_format, gh_screen_dispatch_after_secs, gh_screen_dispatch_main_async,
+    gh_screen_prefs_bool, gh_screen_prefs_int, gh_screen_prefs_set_bool, gh_screen_prefs_string,
+    gh_screen_presenter_clear, gh_screen_presenter_clear_slots, gh_screen_presenter_present_layer,
+    gh_screen_presenter_present_metal, gh_screen_presenter_set_cursor_glyph,
+    gh_screen_presenter_set_cursor_state, gh_screen_presenter_set_metal_cursor,
+    gh_screen_presenter_set_shared_event, gh_screen_ui_alert, gh_screen_ui_create, gh_screen_ui_destroy,
+    gh_screen_ui_direct_display_state, gh_screen_ui_enter_fullscreen, gh_screen_ui_query_view_metrics,
+    gh_screen_ui_set_empty, gh_screen_ui_set_machine_id, gh_screen_ui_set_pointer_note,
+    gh_screen_ui_set_send_keys, gh_screen_ui_set_stats, gh_screen_ui_set_title_subtitle,
+    gh_screen_ui_set_viewer_pill, mach_absolute_time, rmf_sub_close, rmf_sub_open_cursor, rmf_sub_release,
+    take_libc_string,
 };
 use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
@@ -446,7 +447,7 @@ impl ScreenSession {
                 self.frames_queue,
                 sub_cb,
                 cur_cb,
-                if sync { RMF_HELLO_GPU_SYNC } else { 0 },
+                RMF_HELLO_RGB10 | if sync { RMF_HELLO_GPU_SYNC } else { 0 },
                 err.as_mut_ptr(),
                 err.len(),
             )

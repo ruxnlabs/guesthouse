@@ -45,9 +45,9 @@ fn k_show_routes_storage_and_transfer_to_matching_slots() {
     assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
     assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));
     assert_eq!(show_format(0), None);
-    for fmt in [90, 94] {
+    for (fmt, pq) in [(90, crate::export::FORMAT_L10B), (94, crate::export::FORMAT_L10R)] {
         assert_eq!(show_format(fmt), Some(crate::export::FORMAT_BGRA));
-        assert_eq!(show_format(fmt | (1 << 31)), Some(crate::export::FORMAT_L10R));
+        assert_eq!(show_format(fmt | (1 << 31)), Some(pq));
     }
     assert_eq!(show_format(80 | (1 << 31)), None);
 }

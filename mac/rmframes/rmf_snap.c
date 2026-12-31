@@ -113,7 +113,8 @@ static int dump_surface(const char *path, IOSurfaceRef surf, uint32_t width, uin
     write_u32_le(f, out_stride);
     write_u32_le(f, out_fmt);
 
-    if (fmt == RMF_FORMAT_BGR10A2) {
+    if (fmt == RMF_FORMAT_BGR10A2 || fmt == RMF_FORMAT_RGB10A2) {
+        const uint32_t red = fmt == RMF_FORMAT_RGB10A2 ? 0u : 20u;
         float pq_lut[1024];
         build_pq10_lut(pq_lut);
         uint8_t *row_buf = malloc(out_stride);
@@ -126,9 +127,9 @@ static int dump_surface(const char *path, IOSurfaceRef surf, uint32_t width, uin
             const uint32_t *src = (const uint32_t *)(base + (size_t)y * row_bytes);
             for (uint32_t x = 0; x < width; x++) {
                 uint32_t p = src[x];
-                float b2020 = pq_lut[p & 0x3ffu];
+                float b2020 = pq_lut[(p >> (20u - red)) & 0x3ffu];
                 float g2020 = pq_lut[(p >> 10) & 0x3ffu];
-                float r2020 = pq_lut[(p >> 20) & 0x3ffu];
+                float r2020 = pq_lut[(p >> red) & 0x3ffu];
                 /* ITU-R BT.2087 linear BT.2020 to linear BT.709/sRGB primaries. */
                 float r709 = 1.6604910f * r2020 - 0.5876411f * g2020 - 0.0728499f * b2020;
                 float g709 = -0.1245505f * r2020 + 1.1328999f * g2020 - 0.0083494f * b2020;
@@ -218,7 +219,7 @@ int main(int argc, char **argv) {
     dispatch_queue_t queue = dispatch_queue_create("com.ruxn.guesthouse.frame-snap", DISPATCH_QUEUE_SERIAL);
     rmf_sub_callbacks cb = { &st, on_slots, on_frame, on_gone, on_refused };
     char err[256] = { 0 };
-    st.sub = rmf_sub_open_flags(service, queue, cb, 0, err, sizeof(err));
+    st.sub = rmf_sub_open_flags(service, queue, cb, RMF_HELLO_RGB10, err, sizeof(err));
     if (!st.sub) {
         fprintf(stderr, "rmf_sub_open(%s): %s\n", service, err);
         return 1;

@@ -210,6 +210,12 @@ surface_spec_for_format(uint32_t format, uint32_t *rmf_format, MTLPixelFormat *m
       *bpp = 4;
       *color_space = kCGColorSpaceITUR_2100_PQ;
       break;
+   case RMF_FORMAT_RGB10A2:
+      *rmf_format = RMF_FORMAT_RGB10A2;
+      *mtl_format = MTLPixelFormatRGB10A2Unorm;
+      *bpp = 4;
+      *color_space = kCGColorSpaceITUR_2100_PQ;
+      break;
    default:
       *rmf_format = RMF_FORMAT_BGRA;
       *mtl_format = MTLPixelFormatBGRA8Unorm;
@@ -605,6 +611,14 @@ pvg_export_readers(void *opaque)
    return rmf_pub_readers(export->publisher);
 }
 
+// Whether every reader takes slots with red in the low bits (RMF_FORMAT_RGB10A2).
+bool
+pvg_export_all_read_rgb10(void *opaque)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   return rmf_pub_all_read_rgb10(export->publisher);
+}
+
 void
 pvg_export_defer(void *opaque)
 {
@@ -769,7 +783,8 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
          bool packed = from.pixelFormat == MTLPixelFormatRGB10A2Unorm ||
                        from.pixelFormat == MTLPixelFormatBGR10A2Unorm;
          bool compatible = packed ? (texture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
-                                     texture.pixelFormat == MTLPixelFormatBGR10A2Unorm) :
+                                     texture.pixelFormat == MTLPixelFormatBGR10A2Unorm ||
+                                     texture.pixelFormat == from.pixelFormat) :
                                     (from.pixelFormat == texture.pixelFormat &&
                                      (from.pixelFormat == MTLPixelFormatBGRA8Unorm ||
                                       from.pixelFormat == MTLPixelFormatRGBA16Float));

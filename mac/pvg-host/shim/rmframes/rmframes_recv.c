@@ -100,7 +100,7 @@ static void refuse(rmf_pub *pub, mach_port_t port)
  * taken (it is a reader's already, or one of our own): the caller lets go of
  * it then. */
 static bool welcome(rmf_pub *pub, mach_port_t port, pid_t pid,
-                    bool gpu_sync, bool cursor_cap)
+                    uint32_t flags)
 {
     if (port == pub->service || port == pub->notify) {
         return false;
@@ -123,8 +123,12 @@ static bool welcome(rmf_pub *pub, mach_port_t port, pid_t pid,
         r->port = port;
         r->pid = pid;
         r->number = pub->last_number;
-        r->gpu_sync = gpu_sync;
-        r->cursor_cap = cursor_cap;
+        r->gpu_sync = (flags & RMF_HELLO_GPU_SYNC) != 0;
+        r->cursor_cap = (flags & RMF_HELLO_CURSOR) != 0;
+        r->rgb10 = (flags & RMF_HELLO_RGB10) != 0;
+        if (!r->rgb10) {
+            atomic_fetch_add(&pub->without_rgb10, 1);
+        }
         rmf_arm_dead_name(pub, i);
         atomic_fetch_add(&pub->reader_count, 1);
         rmf_send_slots(pub, i);
@@ -165,9 +169,7 @@ static void take_message(rmf_pub *pub, received *buf,
             int peer = rmf_peer_check(&trailer->msgh_audit);
             if (peer == 1) {
                 uint32_t flags = size >= sizeof(rmf_hello_msg) ? buf->hello.flags : 0;
-                if (welcome(pub, h->msgh_remote_port, pid,
-                            (flags & RMF_HELLO_GPU_SYNC) != 0,
-                            (flags & RMF_HELLO_CURSOR) != 0)) {
+                if (welcome(pub, h->msgh_remote_port, pid, flags)) {
                     h->msgh_remote_port = MACH_PORT_NULL;   /* ours now */
                     return;
                 }
