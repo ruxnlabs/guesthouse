@@ -10,6 +10,10 @@
 //! If a reader stalls or stays occluded past [`READER_FENCE_TIMEOUT`], the fence completes so the
 //! guest flip never hangs, and zero-copy automatically backs off to the GPU-blit slot pool until
 //! that stalled slot is released.
+//!
+//! A reader that works, but on a display slower than the guest, gives `A` back only when it shows
+//! `B`, and the guest would run at that display's rate. After a wait past [`READER_HOLD_LIMIT`]
+//! frames are copied for a while ([`CopyPause`]), which holds no flip.
 
 use super::ShowTold;
 use std::collections::VecDeque;
@@ -22,6 +26,40 @@ pub(super) const MIN_DIRECT_SURFACES: u32 = 2;
 /// Maximum time a flip acknowledgement waits on a stalled or occluded reader before backing off
 /// zero-copy to the fallback blit pool so the guest never hits a flip timeout or TDR.
 pub(super) const READER_FENCE_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// The longest a reader may keep a flip waiting before frames are copied for a while: more than a
+/// 240 Hz display takes to show the next frame.
+pub(super) const READER_HOLD_LIMIT: Duration = Duration::from_millis(5);
+/// How long frames are copied before zero-copy is tried again. It doubles, to the most, each time
+/// the try ends in another long wait: a try costs the guest a frame of the slow display.
+pub(super) const FIRST_COPY_PAUSE: Duration = Duration::from_secs(1);
+pub(super) const MOST_COPY_PAUSE: Duration = Duration::from_secs(32);
+
+/// The time in which frames are copied because a reader held the guest back.
+#[derive(Default)]
+struct CopyPause {
+    until: Option<Instant>,
+    length: Duration,
+    /// When the first frame without a copy was shown since the last pause.
+    tried: Option<Instant>,
+}
+
+impl CopyPause {
+    fn is_on(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    fn held_back(&mut self, now: Instant) {
+        if self.is_on(now) {
+            return;
+        }
+        let soon = self.tried.is_some_and(|tried| now.duration_since(tried) < FIRST_COPY_PAUSE);
+        let again = soon && !self.length.is_zero();
+        self.length = if again { (self.length * 2).min(MOST_COPY_PAUSE) } else { FIRST_COPY_PAUSE };
+        self.until = Some(now + self.length);
+        self.tried = None;
+    }
+}
 
 /// Currently presented helper-owned zero-copy scanout slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +99,8 @@ pub(super) struct DirectFenceQueue {
     active: Option<ActiveDirect>,
     stalled: Option<(u32, i32)>,
     pending: VecDeque<PendingFence>,
+    pause: CopyPause,
+    readers: u32,
 }
 
 impl DirectFenceQueue {
@@ -73,6 +113,19 @@ impl DirectFenceQueue {
             self.stalled = None;
         }
         self.stalled.is_some()
+    }
+
+    /// Whether frames are to be copied for now, because a reader held the guest back.
+    pub(super) fn copies_for_now(&self, now: Instant) -> bool {
+        self.pause.is_on(now)
+    }
+
+    /// How many readers there are now. The reader that held the guest back may have left.
+    pub(super) fn on_readers(&mut self, readers: u32) {
+        if self.readers != readers {
+            self.readers = readers;
+            self.pause = CopyPause::default();
+        }
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -99,6 +152,9 @@ impl DirectFenceQueue {
         gpu_done: bool,
         now: Instant,
     ) {
+        if next_direct.is_some() {
+            self.pause.tried.get_or_insert(now);
+        }
         let prev = std::mem::replace(&mut self.active, next_direct);
         if let Some((seq, told)) = seq_told {
             self.pending.push_back(PendingFence {
@@ -152,6 +208,14 @@ impl DirectFenceQueue {
                 (fence.told)(fence.seq, fence.completed);
                 continue;
             }
+            // Only a slot that is still held here counts. If this thread comes late to one that
+            // was given back, no reader held the guest.
+            let limit = front.armed_at + READER_HOLD_LIMIT;
+            if now < limit {
+                out.next_deadline = Some(limit);
+                break;
+            }
+            self.pause.held_back(now);
             let deadline = front.armed_at + READER_FENCE_TIMEOUT;
             if now >= deadline {
                 let fence = self.pending.pop_front().expect("checked front");
@@ -225,7 +289,7 @@ mod tests {
         );
         let r2 = q.poll(t1, |g, s| (g, s) == (1, 0), |_| {});
         assert_eq!(r2.answered_ok, 0);
-        assert_eq!(r2.next_deadline, Some(t1 + READER_FENCE_TIMEOUT));
+        assert_eq!(r2.next_deadline, Some(t1 + READER_HOLD_LIMIT));
         assert_eq!(*log.lock().unwrap(), vec![(1, true)]);
 
         // Reader sends RELEASE for slot 0 -> flip 2 ack fires immediately!
@@ -361,5 +425,93 @@ mod tests {
 
         // Reader unminimizes and releases slot 0 -> backoff clears automatically.
         assert!(!q.is_stalled(|_, _| false));
+    }
+
+    /// Shows frame `seq` directly at `at` and lets a reader give the frame before back `wait` later.
+    fn direct_frame(q: &mut DirectFenceQueue, told: &ShowTold, seq: u64, at: Instant, wait: Duration) {
+        let slot = i32::from(seq.is_multiple_of(2));
+        let active = ActiveDirect { generation: 1, slot, mapping: 1 + slot as u32 };
+        q.on_committed(Some(active), Some((seq, Arc::clone(told))), true, at);
+        // The export thread looks again when it is told to.
+        let mut now = at;
+        while now < at + wait {
+            let Some(next) = q.poll(now, |_, s| s != slot, |_| {}).next_deadline else { break };
+            now = next;
+        }
+        q.poll(at + wait, |_, _| false, |_| {});
+    }
+
+    #[test]
+    fn a_reader_as_fast_as_the_guest_keeps_zero_copy() {
+        let mut q = DirectFenceQueue::default();
+        let (log, told) = recorder();
+        let t0 = Instant::now();
+        for seq in 0..240 {
+            let at = t0 + Duration::from_micros(4167) * seq as u32;
+            direct_frame(&mut q, &told, seq, at, Duration::from_micros(4100));
+            assert!(!q.copies_for_now(at + Duration::from_micros(4100)));
+        }
+        assert_eq!(log.lock().unwrap().len(), 240);
+    }
+
+    #[test]
+    fn a_reader_that_holds_the_guest_back_gets_copies_for_a_while() {
+        let mut q = DirectFenceQueue::default();
+        let (_, told) = recorder();
+        let wait = Duration::from_millis(16);
+        let mut at = Instant::now();
+        direct_frame(&mut q, &told, 0, at, Duration::ZERO);
+
+        // Each try that ends in a long wait makes the pause after it twice as long, to the most.
+        // The guest shows nothing for a while before each try: that is no success of zero-copy.
+        for seconds in [1, 2, 4, 8, 16, 32, 32] {
+            direct_frame(&mut q, &told, 1, at, wait);
+            let end = at + READER_HOLD_LIMIT + Duration::from_secs(seconds);
+            assert!(q.copies_for_now(end - Duration::from_millis(1)), "{seconds} s");
+            assert!(!q.copies_for_now(end), "{seconds} s");
+            // The copy that follows guards the direct frame too. Its wait adds nothing.
+            q.on_committed(None, Some((2, Arc::clone(&told))), true, at + wait);
+            q.poll(at + wait * 2, |_, _| true, |_| {});
+            q.poll(at + wait * 3, |_, _| false, |_| {});
+            assert!(!q.copies_for_now(end), "{seconds} s");
+            at = end + Duration::from_secs(3);
+            direct_frame(&mut q, &told, 0, at, Duration::ZERO);
+        }
+
+        // Zero-copy went well for longer than the first pause: the next one is short again.
+        at += Duration::from_secs(5);
+        direct_frame(&mut q, &told, 1, at, wait);
+        assert!(q.copies_for_now(at + wait));
+        assert!(!q.copies_for_now(at + READER_HOLD_LIMIT + FIRST_COPY_PAUSE));
+    }
+
+    #[test]
+    fn a_pause_ends_when_a_reader_comes_or_goes() {
+        let mut q = DirectFenceQueue::default();
+        let (_, told) = recorder();
+        let t0 = Instant::now();
+        q.on_readers(1);
+        direct_frame(&mut q, &told, 0, t0, Duration::ZERO);
+        direct_frame(&mut q, &told, 1, t0, Duration::from_millis(16));
+        q.on_readers(1);
+        assert!(q.copies_for_now(t0 + Duration::from_millis(20)));
+        q.on_readers(0);
+        assert!(!q.copies_for_now(t0 + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn a_late_look_at_a_slot_given_back_is_no_wait_for_a_reader() {
+        let mut q = DirectFenceQueue::default();
+        let (log, told) = recorder();
+        let t0 = Instant::now();
+        direct_frame(&mut q, &told, 0, t0, Duration::ZERO);
+        let active = ActiveDirect { generation: 1, slot: 0, mapping: 1 };
+        q.on_committed(Some(active), Some((1, Arc::clone(&told))), true, t0);
+        // Held at the first look, given back soon after, and the thread comes back late.
+        q.poll(t0, |_, _| true, |_| {});
+        let late = t0 + Duration::from_millis(30);
+        q.poll(late, |_, _| false, |_| {});
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert!(!q.copies_for_now(late));
     }
 }

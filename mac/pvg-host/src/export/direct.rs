@@ -16,13 +16,15 @@ use std::time::Instant;
 impl Export {
     /// Attempts zero-copy direct IOSurface publish when the shown surface is backed by a
     /// compatible, uncontended helper-owned IOSurface, at least two distinct scanout surfaces
-    /// are registered (so single-buffered guests never tear), and no reader is stalled.
+    /// are registered (so single-buffered guests never tear), and no reader is stalled or has just
+    /// held the guest back.
     ///
     /// Returns `Some(Outcome)` if direct publish succeeded or must wait (`Outcome::NoSlot`), or
     /// `None` to fall back to the GPU-blit slot pool.
     pub(super) fn try_direct(&mut self, gpu_sync_want: bool, show_seq: u64) -> Option<Outcome> {
+        self.fences.on_readers(self.publisher.readers());
         let direct_stalled = self.fences.is_stalled(|g, s| self.publisher.slot_in_use_gen(g, s));
-        if !self.zero_copy_enabled || direct_stalled {
+        if !self.zero_copy_enabled || direct_stalled || self.fences.copies_for_now(Instant::now()) {
             return None;
         }
         let (Some(surface), Some(iosurface)) = (self.surface, self.iosurface.as_ref()) else {
