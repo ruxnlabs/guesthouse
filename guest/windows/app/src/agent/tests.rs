@@ -301,6 +301,19 @@ pub(super) fn rest(mut stream: TcpStream) -> String {
     said
 }
 
+/// Asserts that the peer closed the connection without sending any bytes. On macOS/BSD, closing a
+/// socket while unread rejected input remains in the receive buffer can surface as `ConnectionReset`.
+fn assert_closed_empty(mut stream: TcpStream, context: &str) {
+    let mut said = Vec::new();
+    match stream.read_to_end(&mut said) {
+        Ok(_) => assert!(said.is_empty(), "{context}: got {said:?}"),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+            assert!(said.is_empty(), "{context}: got {said:?} before reset");
+        }
+        Err(err) => panic!("{context}: unexpected read error: {err}"),
+    }
+}
+
 #[test]
 fn a_request_with_the_token_is_answered_and_no_other() {
     let agent = Agent::start(HERE, LINE_TIME);
@@ -669,10 +682,10 @@ fn sealed_requests_answer_truncate_and_refuse_wrong_tokens() {
     // Trailing bytes after line 1 or CRLF close silently without line 2.
     let mut stream = agent.connect();
     stream.write_all(format!("gh-agent-2 {TOKEN}\nmore").as_bytes()).unwrap();
-    assert_eq!(rest(stream), "");
+    assert_closed_empty(stream, "trailing bytes after line 1 must close silently");
     let mut stream = agent.connect();
     stream.write_all(format!("gh-agent-2 {TOKEN}\r\n").as_bytes()).unwrap();
-    assert_eq!(rest(stream), "");
+    assert_closed_empty(stream, "CRLF line 1 must close silently");
 
     // Short token (< 32 bytes) or missing nonce closes sealed connections.
     let short_agent = Agent::start_with(HERE, LINE_TIME, "short", next_nonce);
@@ -882,7 +895,7 @@ fn sealed_entry_serves_sealed_requests_and_refuses_legacy() {
     let mut legacy = TcpStream::connect(second_addr).unwrap();
     legacy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     writeln!(legacy, "{TOKEN} {}", base64_encode(b"'up'")).unwrap();
-    assert_eq!(rest(legacy), "", "second entry must never accept legacy lines");
+    assert_closed_empty(legacy, "second entry must never accept legacy lines");
 
     is_other.store(true, Ordering::Relaxed);
     assert_eq!(serving.join().unwrap(), End::Changed);
