@@ -48,5 +48,7 @@ pub mod worker;
 pub use arrivals::Arrivals;
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub use run::{LensRun, drain, set_disabled, start_for_request};
+#[cfg(test)]
+pub(crate) use run::{is_disabled, lock_test_state};
 #[cfg(windows)]
 pub use session::{capture, force_cleanup_on_shutdown, stop_leftovers};

@@ -88,6 +88,68 @@ impl Options {
     }
 }
 
+/// What the command line asks for in serial-only v2 mode (`agent-v2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SerialOptions {
+    /// Serve on a machine that isn't one of Guesthouse's VMs too, for the tests.
+    pub any_machine: bool,
+}
+
+impl SerialOptions {
+    /// Reads the words after `agent-v2`.
+    pub fn parse(words: &[String]) -> Result<Self, String> {
+        let mut options = Self::default();
+        for word in words {
+            match word.as_str() {
+                "--any-machine" => options.any_machine = true,
+                _ => return Err(format!("the agent has no option {word}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Default timeout for `wait-agent-v2` (exceeds the 8 s controller discovery budget in `agent-v2`).
+pub const DEFAULT_WAIT_AGENT_V2_SECS: u64 = 12;
+/// Maximum allowed timeout for `wait-agent-v2` in seconds (1 hour) to avoid `Instant` overflow.
+pub const MAX_WAIT_AGENT_V2_SECS: u64 = 3600;
+
+/// What the command line asks for in `wait-agent-v2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitOptions {
+    pub timeout: Duration,
+}
+
+impl Default for WaitOptions {
+    fn default() -> Self {
+        Self { timeout: Duration::from_secs(DEFAULT_WAIT_AGENT_V2_SECS) }
+    }
+}
+
+impl WaitOptions {
+    /// Reads the words after `wait-agent-v2`.
+    pub fn parse(words: &[String]) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--timeout" => {
+                    let value = words.next().ok_or_else(|| format!("{word} needs a value"))?;
+                    let secs: u64 = value
+                        .parse()
+                        .map_err(|_| format!("{word} needs a non-negative number of seconds"))?;
+                    if secs > MAX_WAIT_AGENT_V2_SECS {
+                        return Err(format!("{word} must be at most {MAX_WAIT_AGENT_V2_SECS} seconds"));
+                    }
+                    options.timeout = Duration::from_secs(secs);
+                }
+                _ => return Err(format!("wait-agent-v2 has no option {word}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
 fn address(word: &str, value: &str) -> Result<IpAddr, String> {
     value.parse().map_err(|_| format!("{word} needs an IP address"))
 }
@@ -174,4 +236,39 @@ pub fn is_serial_controller(id: &str) -> bool {
     [r"PCI\VEN_1AF4&DEV_1003&", r"PCI\VEN_1AF4&DEV_1043&"]
         .iter()
         .any(|form| id.get(..form.len()).is_some_and(|start| start.eq_ignore_ascii_case(form)))
+}
+
+/// First phase of orderly `agent-v2` shutdown: disables new Lens captures immediately (before any
+/// potentially contended [`Served::leave`](crate::exec::Served::leave) call), performs the bounded
+/// parting-word handover when requested, and raises `stop` so the serial listener exits.
+pub(crate) fn stop_serial_serving(
+    served: &crate::exec::Served,
+    stop: &std::sync::atomic::AtomicBool,
+    leave_first: bool,
+    quiet_within: Duration,
+    last_word: Duration,
+) {
+    crate::exec::lens::set_disabled(true);
+    if leave_first {
+        served.leave(quiet_within, last_word);
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Releases the single-instance ownership guard (`Global\GuesthouseAgentV2`) only when every
+/// Lens capture has finished draining (`drained == true`).
+///
+/// When draining timed out (`drained == false`), a detached capture thread may still be paused
+/// inside ETW session setup or teardown (for example after passing the shutdown check and right
+/// before `ControlTraceW(STOP)` by session name). Dropping the guard early would let a successor
+/// agent acquire it and start new ETW sessions while that thread is still alive. Retaining the
+/// guard handle via [`std::mem::forget`] keeps it open until process exit, where Windows
+/// `ExitProcess` terminates all remaining threads first and only then atomically closes the
+/// process's kernel handles.
+pub(crate) fn release_instance_guard_if_drained<G>(guard: G, drained: bool) {
+    if drained {
+        drop(guard);
+    } else {
+        std::mem::forget(guard);
+    }
 }

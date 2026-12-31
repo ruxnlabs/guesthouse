@@ -259,3 +259,61 @@ fn only_a_command_that_was_asked_for_with_an_input_gets_one() {
         without.finish(&done());
     }
 }
+
+#[test]
+fn timed_out_refuse_new_until_and_end_now_until_still_refuse_opens() {
+    use guesthouse_guest_exec::v2::{V2FrameDecoder, decode_exec_result_v2};
+    use std::sync::mpsc::channel;
+
+    // A timed-out `refuse_new_until(true, ...)` raises the atomic refusal latch before waiting on
+    // `state`, so subsequent `OPEN`s are still refused once `state` is released.
+    let link = link_of(Protocol::V2);
+    written(&link);
+    let (locked_tx, locked_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let holder_link = Arc::clone(&link);
+    let holder = std::thread::spawn(move || {
+        let _guard = holder_link.lock_state_for_test();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!link.refuse_new_until(true, Some(Instant::now() + Duration::from_millis(20))));
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    assert!(open(&link, 1).unwrap().is_none(), "OPEN must be refused after timed-out refuse_new_until");
+    let queued = link.take_queued_frames_for_test();
+    assert_eq!(queued.len(), 1);
+    let mut decoder = V2FrameDecoder::new();
+    let mut left = queued[0].as_slice();
+    let frame = decoder.next_frame(&mut left).unwrap().unwrap();
+    assert_eq!((frame.kind, frame.stream_id), (FrameType::Result, 1));
+    assert_eq!(
+        decode_exec_result_v2(&frame.payload).unwrap().payload.error,
+        Some(ExecError::AgentUnreachable)
+    );
+
+    // Reversible `refuse_new(false)` still re-enables OPEN acceptance when no shutdown occurred.
+    link.refuse_new(false);
+    let accepted = open(&link, 2).unwrap().expect("non-shutdown refuse_new(false) must allow OPEN");
+    accepted.finish(&done());
+    written(&link);
+
+    // A timed-out `end_now_until` monotonically latches shutdown so `refuse_new(false)` cannot undo it.
+    let (locked_tx, locked_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let holder_link = Arc::clone(&link);
+    let holder = std::thread::spawn(move || {
+        let _guard = holder_link.lock_state_for_test();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!link.end_now_until(Some(Instant::now() + Duration::from_millis(20))));
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    link.refuse_new(false);
+    assert!(open(&link, 3).unwrap().is_none(), "OPEN must remain refused after timed-out end_now_until");
+}

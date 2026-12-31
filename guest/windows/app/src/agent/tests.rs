@@ -36,6 +36,10 @@ fn parse(words: &[&str]) -> Result<Options, String> {
     Options::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>())
 }
 
+fn parse_serial(words: &[&str]) -> Result<SerialOptions, String> {
+    SerialOptions::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>())
+}
+
 /// A folder of the test's own, gone with it.
 pub(super) struct Folder(PathBuf);
 
@@ -106,6 +110,17 @@ fn each_option_is_taken_and_nothing_else() {
         &[""],
     ] {
         assert!(parse(wrong).is_err(), "{wrong:?}");
+    }
+}
+
+#[test]
+fn serial_only_mode_takes_only_any_machine() {
+    assert_eq!(parse_serial(&[]).unwrap(), SerialOptions { any_machine: false });
+    assert_eq!(parse_serial(&["--any-machine"]).unwrap(), SerialOptions { any_machine: true });
+    for wrong in
+        [&["--port", "8765"][..], &["--token-file", "t"], &["--restart-on-change"], &["agent-v2"], &[""]]
+    {
+        assert!(parse_serial(wrong).is_err(), "{wrong:?}");
     }
 }
 
@@ -938,4 +953,19 @@ fn hvsock_service_guid_and_parent_peer_filter_match_spec() {
     };
     let loopback_peer = SockaddrHv { vm_id: loopback_guid, ..parent };
     assert!(!is_parent_peer(&loopback_peer, full), "local loopback peer must be rejected");
+}
+
+#[test]
+fn wait_agent_v2_timeout_bounds_reject_overflow_and_excessive_values() {
+    let parse_wait =
+        |words: &[&str]| WaitOptions::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>());
+    assert_eq!(parse_wait(&[]).unwrap().timeout, Duration::from_secs(DEFAULT_WAIT_AGENT_V2_SECS));
+    assert_eq!(parse_wait(&["--timeout", "0"]).unwrap().timeout, Duration::ZERO);
+    assert_eq!(
+        parse_wait(&["--timeout", &MAX_WAIT_AGENT_V2_SECS.to_string()]).unwrap().timeout,
+        Duration::from_secs(MAX_WAIT_AGENT_V2_SECS)
+    );
+    for bad in ["18446744073709551615", &(MAX_WAIT_AGENT_V2_SECS + 1).to_string(), "-1", "not-a-number"] {
+        assert!(parse_wait(&["--timeout", bad]).is_err(), "must reject --timeout {bad}");
+    }
 }

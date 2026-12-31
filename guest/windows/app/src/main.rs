@@ -1,5 +1,6 @@
 //! Guesthouse's own program in a Windows guest, one program in three parts:
 //! - `guesthouse-guest agent`: the agent the service runs (see [`agent`]);
+//! - `guesthouse-guest agent-v2`: the serial-only v2 agent without TCP, Hyper-V sockets or a token file;
 //! - the service itself ([`service`]), run as a copy named `guesthouse-agent-<hash>.exe "DATA"`;
 //! - the helper in each user's session ([`helper`]), run as a copy named `guesthouse-session-<hash>.exe`.
 //!
@@ -44,7 +45,8 @@ const PROGRAM: &str = "guesthouse-guest.exe";
 /// The parts any copy does when it is asked by word: the viewer's helpers run as whichever copy the
 /// session's helper is, and the agent as the service's when the program itself doesn't run. A command's
 /// worker is whatever the agent is.
-const BY_WORD: [&str; 4] = ["viewer", "agent", "exec-worker", "lens-worker"];
+const BY_WORD: [&str; 7] =
+    ["viewer", "agent", "agent-v2", "stop-agent-v2", "wait-agent-v2", "exec-worker", "lens-worker"];
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -67,13 +69,16 @@ fn main() {
                 64
             }
         },
+        Some("agent-v2") => run_agent_v2(&words[1..]),
+        Some("stop-agent-v2") => run_stop_agent_v2(&words[1..]),
+        Some("wait-agent-v2") => run_wait_agent_v2(&words[1..]),
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             0
         }
         _ => {
             eprintln!(
-                "usage: guesthouse-guest agent [--token-file FILE] [--port N] [--restart-on-change] [--any-machine]\n       guesthouse-guest service DATA | session"
+                "usage: guesthouse-guest agent [--token-file FILE] [--port N] [--restart-on-change] [--any-machine]\n       guesthouse-guest agent-v2 [--any-machine]\n       guesthouse-guest stop-agent-v2\n       guesthouse-guest wait-agent-v2 [--timeout SECS]\n       guesthouse-guest service DATA | session"
             );
             64
         }
@@ -92,6 +97,67 @@ fn run_agent(_options: agent::Options) -> i32 {
     1
 }
 
+fn run_agent_v2(args: &[String]) -> i32 {
+    match agent::SerialOptions::parse(args) {
+        Ok(options) => run_serial_only(options.any_machine),
+        Err(why) => {
+            eprintln!("{why}");
+            64
+        }
+    }
+}
+
+fn run_stop_agent_v2(args: &[String]) -> i32 {
+    if let Some(word) = args.first() {
+        eprintln!("stop-agent-v2 has no option {word}");
+        return 64;
+    }
+    stop_serial_only()
+}
+
+fn run_wait_agent_v2(args: &[String]) -> i32 {
+    match agent::WaitOptions::parse(args) {
+        Ok(options) => wait_serial_only(options.timeout),
+        Err(why) => {
+            eprintln!("{why}");
+            64
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_serial_only(timeout: std::time::Duration) -> i32 {
+    agent::windows::wait_serial_only(timeout)
+}
+
+#[cfg(not(windows))]
+fn wait_serial_only(_timeout: std::time::Duration) -> i32 {
+    eprintln!("the agent runs in a Windows guest");
+    1
+}
+
+#[cfg(windows)]
+fn stop_serial_only() -> i32 {
+    agent::windows::stop_serial_only()
+}
+
+#[cfg(not(windows))]
+fn stop_serial_only() -> i32 {
+    eprintln!("the agent runs in a Windows guest");
+    1
+}
+
+#[cfg(windows)]
+fn run_serial_only(any_machine: bool) -> i32 {
+    agent::windows::run_serial_only(any_machine)
+}
+
+#[cfg(not(windows))]
+fn run_serial_only(_any_machine: bool) -> i32 {
+    eprintln!("the agent runs in a Windows guest");
+    1
+}
+
 /// The part a copy of this program is, by the name guest-tools.ps1 gave it, or None for its own name.
 fn mode_by_name(first_word: Option<&str>) -> Option<&'static str> {
     let exe = std::env::current_exe().ok()?;
@@ -105,6 +171,8 @@ fn mode_of(stem: &str, first_word: Option<&str>) -> Option<&'static str> {
     let stem = stem.to_ascii_lowercase();
     if matches!(stem.as_str(), "guesthouseosmose" | "guesthouseappwindows") {
         Some("app-windows-serial")
+    } else if stem == "guesthouse-agent-v2" {
+        None
     } else if stem.starts_with("guesthouse-agent-") {
         Some("service")
     } else if stem.starts_with("guesthouse-session-") {
@@ -201,6 +269,8 @@ mod tests {
         assert_eq!(super::mode_of("GuesthouseAppWindows", None), Some("app-windows-serial"));
         assert_eq!(super::mode_of("guesthouse-guest", None), None);
         assert_eq!(super::mode_of("guesthouse-agent", None), None);
+        assert_eq!(super::mode_of("guesthouse-agent-v2", None), None);
+        assert_eq!(super::mode_of("Guesthouse-Agent-V2", Some("--version")), None);
     }
 
     /// The service is given the folder of its log, which is no word of ours, and starts its own copy as
@@ -210,8 +280,32 @@ mod tests {
         let service = "guesthouse-agent-c809b77f4319";
         assert_eq!(super::mode_of(service, Some(r"C:\ProgramData\Guesthouse")), Some("service"));
         assert_eq!(super::mode_of(service, Some("agent")), None);
+        assert_eq!(super::mode_of(service, Some("agent-v2")), None);
+        assert_eq!(super::mode_of(service, Some("stop-agent-v2")), None);
+        assert_eq!(super::mode_of(service, Some("wait-agent-v2")), None);
+        assert_eq!(super::mode_of("guesthouse-agent-v2", Some("agent-v2")), None);
+        assert_eq!(super::mode_of("guesthouse-agent-v2", Some("stop-agent-v2")), None);
+        assert_eq!(super::mode_of("guesthouse-agent-v2", Some("wait-agent-v2")), None);
+        assert_eq!(super::mode_of("GuesthouseOsmose", Some("stop-agent-v2")), None);
+        assert_eq!(super::mode_of("GuesthouseOsmose", Some("wait-agent-v2")), None);
+        assert_eq!(super::mode_of("guesthouse-agent-v2", Some("exec-worker")), None);
+        assert_eq!(super::mode_of("guesthouse-agent-v2", Some("lens-worker")), None);
         assert_eq!(super::mode_of(service, Some("exec-worker")), None);
         assert_eq!(super::mode_of(service, Some("lens-worker")), None);
         assert_eq!(super::mode_of("guesthouse-session-d95ee88f3c82", Some("viewer")), None);
+        assert_eq!(super::run_stop_agent_v2(&["--bad".to_owned()]), 64);
+        assert_eq!(super::run_wait_agent_v2(&["--bad".to_owned()]), 64);
+        assert_eq!(super::run_wait_agent_v2(&["--timeout".to_owned()]), 64);
+        assert_eq!(super::run_wait_agent_v2(&["--timeout".to_owned(), "abc".to_owned()]), 64);
+        assert_eq!(super::run_wait_agent_v2(&["--timeout".to_owned(), "-1".to_owned()]), 64);
+        assert_eq!(super::run_wait_agent_v2(&["--timeout".to_owned(), u64::MAX.to_string()]), 64);
+        assert_eq!(
+            super::agent::WaitOptions::parse(&[]).unwrap().timeout,
+            std::time::Duration::from_secs(super::agent::DEFAULT_WAIT_AGENT_V2_SECS)
+        );
+        assert_eq!(
+            super::agent::WaitOptions::parse(&["--timeout".to_owned(), "2".to_owned()]).unwrap().timeout,
+            std::time::Duration::from_secs(2)
+        );
     }
 }

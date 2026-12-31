@@ -6,14 +6,16 @@ use std::os::windows::io::AsRawHandle;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject,
 };
 
 /// A handle, closed once with this. What uses one on several threads shares it, so it stays open, and
@@ -66,11 +68,51 @@ impl Event {
         if why.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) { Err(why) } else { Ok(Self(event)) }
     }
 
+    /// Like [`with_name`](Self::with_name), but with explicit SDDL security rules so unprivileged
+    /// accounts cannot open or signal the named event.
+    pub fn with_name_and_rules(name: &str, rules: &str) -> Result<Self> {
+        let name = wide(name);
+        let rules = Rules::new(rules)?;
+        let attributes = rules.attributes();
+        // SAFETY: the name ends with a nul, and `rules` outlives `CreateEventW`.
+        let event = Owned::new(unsafe { CreateEventW(&attributes, 1, 0, name.as_ptr()) });
+        let why = Error::last_os_error();
+        let event = event?;
+        if why.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) { Err(why) } else { Ok(Self(event)) }
+    }
+
     /// Another process's, only to be set.
     pub fn open(name: &str) -> Result<Self> {
         let name = wide(name);
         // SAFETY: the name ends with a nul.
         Owned::new(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).map(Self)
+    }
+
+    /// Whether a named event currently exists (`false` on `ERROR_FILE_NOT_FOUND`), closing any probe
+    /// handle immediately so this check never extends the event's lifetime.
+    pub fn exists(name: &str) -> Result<bool> {
+        let name = wide(name);
+        // SAFETY: the name ends with a nul.
+        match Owned::new(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) }) {
+            Ok(_handle) => Ok(true),
+            Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether a named event exists and is currently signaled, closing the probe handle immediately
+    /// so checking readiness never keeps a named event alive past its owner's exit.
+    pub fn is_signaled(name: &str) -> Result<bool> {
+        let name = wide(name);
+        // SAFETY: the name ends with a nul.
+        match Owned::new(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) }) {
+            Ok(handle) => {
+                // SAFETY: `handle` is open with `SYNCHRONIZE` access.
+                Ok(unsafe { WaitForSingleObject(handle.raw(), 0) == WAIT_OBJECT_0 })
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn raw(&self) -> HANDLE {
@@ -79,6 +121,11 @@ impl Event {
 
     pub fn set(&self) {
         let _ = self.try_set();
+    }
+
+    pub fn reset(&self) {
+        // SAFETY: the event is open as long as `self`.
+        unsafe { ResetEvent(self.raw()) };
     }
 
     /// The same for one that Windows may refuse, as another process's.
