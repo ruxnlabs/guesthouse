@@ -1,0 +1,138 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 4ee3bc2..d885f79 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1023,7 +1023,7 @@ public:
+             dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
+             dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
+             dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
+-            format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
++            format = AttachmentFormat(format_desc.PixelFormat)](ArgumentEncodingContext &enc) mutable {
+       TextureViewDescriptor src_desc;
+       src_desc.format = format;
+       src_desc.type = src->textureType();
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index edad80c..e39e75f 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -331,9 +331,11 @@ public:
+         attachment_desc.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
+         attachment_desc.blending_enabled = renderTarget.BlendEnable;
+         attachment_desc.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
+-        attachment_desc.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
++        attachment_desc.src_rgb_blend_factor =
++            AttachmentBlendFactor(attachment_desc.pixel_format, kBlendFactorMap[renderTarget.SrcBlend]);
+         attachment_desc.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
+-        attachment_desc.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
++        attachment_desc.dst_rgb_blend_factor =
++            AttachmentBlendFactor(attachment_desc.pixel_format, kBlendFactorMap[renderTarget.DestBlend]);
+       }
+     }
+     /*
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 5217101..75d876a 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -198,7 +198,9 @@ public:
+     if (!ppView) {
+       return S_FALSE;
+     }
+-    *ppView = ref(new TextureRTV(descriptor, descriptor.format, &finalDesc, this, this->m_parent, attachment_desc));
++    auto view_format = descriptor.format;
++    descriptor.format = AttachmentFormat(view_format);
++    *ppView = ref(new TextureRTV(descriptor, view_format, &finalDesc, this, this->m_parent, attachment_desc));
+     return S_OK;
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 665301e..a8ea010 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1574,7 +1574,7 @@ public:
+       return;
+     }
+     {
+-      auto format = format_desc.PixelFormat;
++      auto format = AttachmentFormat(format_desc.PixelFormat);
+       TextureViewDescriptor src_desc;
+       auto &src = pSrc->texture;
+       auto &dst = pDst->texture;
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 3e40257..7d5bde6 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -441,9 +441,9 @@ public:
+         rt.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
+         rt.blending_enabled = renderTarget.BlendEnable;
+         rt.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
+-        rt.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
++        rt.src_rgb_blend_factor = AttachmentBlendFactor(rt.pixel_format, kBlendFactorMap[renderTarget.SrcBlend]);
+         rt.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
+-        rt.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
++        rt.dst_rgb_blend_factor = AttachmentBlendFactor(rt.pixel_format, kBlendFactorMap[renderTarget.DestBlend]);
+       }
+       if (i < 2)
+         effective_dual_source_rtvs++;
+diff --git a/src/d3d12/d3d12_region.inc b/src/d3d12/d3d12_region.inc
+index ff39492..6394bd4 100644
+--- a/src/d3d12/d3d12_region.inc
++++ b/src/d3d12/d3d12_region.inc
+@@ -142,7 +142,7 @@ void STDMETHODCALLTYPE ResolveSubresourceRegion(
+   a.format = stencil ? WMTPixelFormatX32_Stencil8 : src_ds ? src->pixelFormat() : desc.PixelFormat;
+   a.type = WMTTextureType2DMultisample;
+   a.firstArraySlice = src_sub / sm % src->arrayLength();
+-  b.format = dst_ds ? dst->pixelFormat() : desc.PixelFormat;
++  b.format = AttachmentFormat(dst_ds ? dst->pixelFormat() : desc.PixelFormat);
+   b.type = copy ? WMTTextureType2DMultisample : WMTTextureType2D;
+   b.firstArraySlice = dst_sub / dm % dst->arrayLength();
+   b.firstMiplevel = dst_sub % dm;
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index d339036..157ecb7 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -651,7 +651,7 @@ public:
+     if (FAILED(hr))
+       return hr;
+ 
+-    view_descriptor.format = metal_format.PixelFormat;
++    view_descriptor.format = AttachmentFormat(metal_format.PixelFormat);
+ 
+     MTL_RENDER_TARGET_DESC RenderTargetDesc;
+     RenderTargetDesc.DepthPlane = 0;
+diff --git a/src/dxmt/dxmt_format.hpp b/src/dxmt/dxmt_format.hpp
+index 21a4819..b772bab 100644
+--- a/src/dxmt/dxmt_format.hpp
++++ b/src/dxmt/dxmt_format.hpp
+@@ -69,6 +69,31 @@ bool IsUnorm8RenderTargetFormat(WMTPixelFormat format);
+ 
+ bool IsIntegerFormat(WMTPixelFormat format);
+ 
++// The format a view needs to be drawn into or resolved into. Metal makes no
++// attachment of a view that swizzles, and B8G8R8X8's does (alpha reads 1).
++inline WMTPixelFormat
++AttachmentFormat(WMTPixelFormat format) {
++  return (format & WMTPixelFormatCustomSwizzle) == WMTPixelFormatAlphaIsOne ? WMTPixelFormat(ORIGINAL_FORMAT(format))
++                                                                             : format;
++}
++
++// The attachment of such a target has an alpha channel all the same, with
++// whatever was cleared or drawn into it. Blending has to take it as 1.
++inline WMTBlendFactor
++AttachmentBlendFactor(WMTPixelFormat format, WMTBlendFactor factor) {
++  if ((format & WMTPixelFormatCustomSwizzle) != WMTPixelFormatAlphaIsOne)
++    return factor;
++  switch (factor) {
++  case WMTBlendFactorDestinationAlpha:
++    return WMTBlendFactorOne;
++  case WMTBlendFactorOneMinusDestinationAlpha:
++  case WMTBlendFactorSourceAlphaSaturated: // min(source alpha, 1 - destination alpha)
++    return WMTBlendFactorZero;
++  default:
++    return factor;
++  }
++}
++
+ void SanitizeRTVClearColor(WMTPixelFormat format, WMTClearColor &color);
+ 
+ } // namespace dxmt
+\ No newline at end of file

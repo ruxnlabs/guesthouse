@@ -157,15 +157,6 @@ static const float quad_vertices[6][4] = {
 // The vertex shader's cb0[0]: texture coordinates scaled by xy, moved by zw.
 static const float quad_constants[4] = { 1, 1, 0, 0 };
 
-#define CHECK(what, call)                                                   \
-	do {                                                                \
-		HRESULT hr_ = (call);                                       \
-		if (FAILED(hr_)) {                                          \
-			printf("d3d11tri: %s: 0x%08lx\n", what, hr_);       \
-			return 1;                                           \
-		}                                                           \
-	} while (0)
-
 static ID3D11Texture2D *quad_target;
 
 // The second draw: the triangle's target, sampled into quad_target.
@@ -790,10 +781,10 @@ static int run_compute(ID3D11Device *device, ID3D11DeviceContext *context)
 
 int main(int argc, char **argv)
 {
-	static const float clear[4] = { 0.25f, 0.25f, 0.25f, 1.0f };
+	float clear[4] = { 0.25f, 0.25f, 0.25f, 1.0f };
 	ID3D11Device *device;
 	ID3D11DeviceContext *context;
-	ID3D11Texture2D *target, *staging;
+	ID3D11Texture2D *target, *staging, *single = NULL;
 	ID3D11RenderTargetView *view;
 	ID3D11VertexShader *vs;
 	ID3D11PixelShader *ps;
@@ -807,13 +798,13 @@ int main(int argc, char **argv)
 	D3D11_MAPPED_SUBRESOURCE mapped;
 	ULONG lit, clear_count;
 	WCHAR *slash;
-	BOOL system, quad, clearview, compute;
+	BOOL system, quad, clearview, compute, x8, x8ms, x8blend;
 	BOOL visibility = argc == 2 && !strcmp(argv[1], "visibility");
 	const char *out;
 
 	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12") ||
 			  !strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy") || !strcmp(argv[1], "arch") ||
-			  !strcmp(argv[1], "counter"))) {
+			  !strcmp(argv[1], "counter") || !strcmp(argv[1], "x8mips"))) {
 		int failed;
 
 		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
@@ -824,6 +815,8 @@ int main(int argc, char **argv)
 			printf("d3d11tri: counter %s\n", failed ? "FAIL" : "PASS");
 		} else if (!strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))
 			failed = run_copies(device, context, !strcmp(argv[1], "nv12copy"));
+		else if (!strcmp(argv[1], "x8mips"))
+			failed = d3d11_x8mips(device, context);
 		else if (!strcmp(argv[1], "nv12"))
 			failed = run_nv12(device, context);
 		else if (!strcmp(argv[1], "uploads"))
@@ -840,9 +833,15 @@ int main(int argc, char **argv)
 	// DXMT draws that with its helper functions (helpers/).
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
-	if (!visibility && ((argc != 3 && !quad && !clearview && !compute) ||
+	// x8: the target is B8G8R8X8, as Direct3D 9's back buffers are. x8ms:
+	// with four samples, resolved before it is read. x8blend: its alpha, 0 in
+	// memory, has to count as 1 when blending.
+	x8ms = argc == 4 && !strcmp(argv[2], "x8ms");
+	x8blend = argc == 4 && !strcmp(argv[2], "x8blend");
+	x8 = x8ms || x8blend || (argc == 4 && !strcmp(argv[2], "x8"));
+	if (!visibility && ((argc != 3 && !quad && !clearview && !compute && !x8) ||
 			    (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system")))) {
-		printf("usage: d3d11tri arch | visibility | timestamps | uploads | nv12 | copies | nv12copy | counter | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri arch | visibility | timestamps | uploads | nv12 | copies | nv12copy | counter | x8mips | dxmt|system [quad|clearview|compute|x8|x8ms|x8blend] OUT.ppm\n");
 		return 2;
 	}
 	out = visibility ? NULL : argv[argc - 1];
@@ -868,11 +867,14 @@ int main(int argc, char **argv)
 	desc.Height = H;
 	desc.MipLevels = 1;
 	desc.ArraySize = 1;
-	desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-	desc.SampleDesc.Count = 1;
+	desc.Format = x8 ? DXGI_FORMAT_B8G8R8X8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+	desc.SampleDesc.Count = x8ms ? 4 : 1;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_RENDER_TARGET | (quad ? D3D11_BIND_SHADER_RESOURCE : 0);
 	CHECK("the render target", ID3D11Device_CreateTexture2D(device, &desc, NULL, &target));
+	desc.SampleDesc.Count = 1;
+	if (x8ms)
+		CHECK("the resolved target", ID3D11Device_CreateTexture2D(device, &desc, NULL, &single));
 	desc.Usage = D3D11_USAGE_STAGING;
 	desc.BindFlags = 0;
 	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -902,6 +904,15 @@ int main(int argc, char **argv)
 	ID3D11DeviceContext_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ID3D11DeviceContext_VSSetShader(context, vs, NULL, 0);
 	ID3D11DeviceContext_PSSetShader(context, ps, NULL, 0);
+	if (x8blend) {
+		D3D11_BLEND_DESC bd = { FALSE, FALSE, { { TRUE, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_INV_DEST_ALPHA,
+			D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, 15 } } };
+		ID3D11BlendState *blend;
+
+		CHECK("the blend state", ID3D11Device_CreateBlendState(device, &bd, &blend));
+		ID3D11DeviceContext_OMSetBlendState(context, blend, NULL, ~0u);
+		clear[3] = 0.0f;
+	}
 	ID3D11DeviceContext_ClearRenderTargetView(context, view, clear);
 	ID3D11DeviceContext_Draw(context, 3, 0);
 	if (clearview) {
@@ -916,8 +927,11 @@ int main(int argc, char **argv)
 	}
 	if (quad && draw_quad(device, context, target, &desc) != 0)
 		return 1;
+	if (x8ms)
+		ID3D11DeviceContext_ResolveSubresource(context, (ID3D11Resource *)single, 0, (ID3D11Resource *)target,
+						       0, desc.Format);
 	ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging,
-					 (ID3D11Resource *)(quad ? quad_target : target));
+					 (ID3D11Resource *)(quad ? quad_target : x8ms ? single : target));
 	CHECK("the map", ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped));
 	if (!visibility)
 		printf("d3d11tri: mapped, %u bytes a row\n", mapped.RowPitch);
@@ -950,7 +964,7 @@ int main(int argc, char **argv)
 		return 1;
 	d3d11_uav_formats(device);
 	// Occlusion queries over the same draw, the triangle's pixel count known.
-	if (!quad && !clearview &&
+	if (!quad && !clearview && !x8 &&
 	    d3d11_occlusion(device, context, (ID3D11Resource *)target, (ID3D11Resource *)staging, lit))
 		return 1;
 	return 0;
