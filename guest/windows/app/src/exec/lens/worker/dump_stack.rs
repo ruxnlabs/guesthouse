@@ -1,9 +1,11 @@
 //! The stack of the thread that crashed, from a dump. The dump is read in pieces as the stack is unwound, and
 //! what it left out of an image comes from the image's own file.
 
-use super::super::minidump::{DumpMemRange, ParsedMinidump, parse_minidump, read_virtual_memory};
+use super::super::minidump::{
+    DumpArch, DumpMemRange, ParsedMinidump, detect_dump_arch, parse_minidump, read_virtual_memory,
+};
 use super::super::pe_debug::{
-    PeSection, function_entry, parse_pe_sections, read_function_table, read_pe_virtual_memory,
+    PeSection, function_entry_for_machine, parse_pe_image_info, read_function_table, read_pe_virtual_memory,
 };
 use super::super::symbols::ModuleMap;
 use super::dbghelp::{DbgHelp, Symbols};
@@ -17,15 +19,12 @@ use windows_sys::core::BOOL;
 /// Stands for the process that is over. It is no handle, and nothing asks Windows for it.
 const PROCESS_OF_DUMP: usize = 0x1337;
 
-/// How long an entry of an image's table of functions is.
-#[cfg(target_arch = "x86_64")]
-const FUNCTION_ENTRY: usize = 12;
-#[cfg(target_arch = "aarch64")]
-const FUNCTION_ENTRY: usize = 8;
+/// Maximum `.pdata` function entry width (12 bytes for AMD64, 8 bytes for ARM64).
+const MAX_FUNCTION_ENTRY: usize = 12;
 
 /// One entry, as Windows wants to be pointed to it.
 #[repr(align(8))]
-struct FunctionEntry([u8; FUNCTION_ENTRY]);
+struct FunctionEntry([u8; MAX_FUNCTION_ENTRY]);
 
 pub struct DumpStack {
     pub exception_code: Option<u32>,
@@ -36,6 +35,7 @@ pub struct DumpStack {
 struct MappedPeImage {
     base: u64,
     size: u64,
+    machine: u16,
     size_of_headers: u32,
     sections: Vec<PeSection>,
     file: File,
@@ -44,6 +44,7 @@ struct MappedPeImage {
 }
 
 struct DumpReadContext {
+    arch: DumpArch,
     file: File,
     ranges: Vec<DumpMemRange>,
     modules: ModuleMap,
@@ -77,12 +78,13 @@ pub fn stack_in(api: &DbgHelp, mut file: File, search_path: &str) -> Option<Dump
     for module in &parsed.modules {
         let size = u64::from(module.size);
         let Some(mut file) = symbols.load(module.base, size, &module.image_name) else { continue };
-        if let Some((size_of_headers, sections)) = parse_pe_sections(&mut file) {
+        if let Some(info) = parse_pe_image_info(&mut file) {
             mapped_pes.push(MappedPeImage {
                 base: module.base,
                 size,
-                size_of_headers,
-                sections,
+                machine: info.machine,
+                size_of_headers: info.size_of_headers,
+                sections: info.sections,
                 file,
                 functions: None,
             });
@@ -102,11 +104,24 @@ fn unwound(
     modules: &ModuleMap,
     mapped_pes: Vec<MappedPeImage>,
 ) -> Vec<u64> {
+    let faulting_machine = mapped_pes
+        .iter()
+        .find(|img| {
+            parsed.exception_address >= img.base
+                && parsed.exception_address < img.base.saturating_add(img.size)
+        })
+        .map(|img| img.machine);
     let mut addrs = Vec::new();
-    if let Some(registers) = Registers::from_bytes(&parsed.context_bytes) {
+    if let Some(arch) = detect_dump_arch(
+        &parsed.context_bytes,
+        parsed.exception_address,
+        faulting_machine,
+        parsed.system_arch,
+    ) && let Some(registers) = Registers::from_dump(arch, &parsed.context_bytes)
+    {
         let (ranges, modules) = (parsed.mem_ranges.clone(), modules.clone());
-        let entry = FunctionEntry([0; FUNCTION_ENTRY]);
-        ACTIVE_DUMP.set(Some(DumpReadContext { file, ranges, modules, mapped_pes, entry }));
+        let entry = FunctionEntry([0; MAX_FUNCTION_ENTRY]);
+        ACTIVE_DUMP.set(Some(DumpReadContext { arch, file, ranges, modules, mapped_pes, entry }));
         let _clear = ClearActiveDump;
         let no_thread = std::ptr::null_mut();
         let over = ProcessOver {
@@ -174,11 +189,31 @@ unsafe extern "system" fn dump_function_cb(_process: HANDLE, address: u64) -> *m
         let Some(ctx) = guard.as_mut() else { return std::ptr::null_mut() };
         let holds = |img: &&mut MappedPeImage| address.checked_sub(img.base).is_some_and(|at| at < img.size);
         let Some(img) = ctx.mapped_pes.iter_mut().find(holds) else { return std::ptr::null_mut() };
-        let table = img.functions.get_or_insert_with(|| read_function_table(&mut img.file));
-        let entry = u32::try_from(address - img.base).ok().and_then(|rva| function_entry(table, rva));
-        let Some(entry) = entry else { return std::ptr::null_mut() };
+        // Never feed an 8-byte ARM64 .pdata table to the AMD64 unwinder (or vice versa), e.g. when an
+        // x64-emulated process calls into an ARM64X system DLL whose primary COFF machine is ARM64.
+        if img.machine != ctx.arch.machine() {
+            return std::ptr::null_mut();
+        }
+        if img.functions.is_none() {
+            img.functions = Some(read_function_table(&mut img.file));
+        }
+        let table = img.functions.as_deref().unwrap_or(&[]);
+        let entry = u32::try_from(address - img.base).ok().and_then(|rva| {
+            function_entry_for_machine(ctx.arch.machine(), table, rva, |xdata_rva| {
+                let mut word = [0u8; 4];
+                let got = read_pe_virtual_memory(
+                    &mut img.file,
+                    img.size_of_headers,
+                    &img.sections,
+                    u64::from(xdata_rva),
+                    &mut word,
+                );
+                (got == 4).then(|| u32::from_le_bytes(word))
+            })
+        });
+        let Some((bytes, _len)) = entry else { return std::ptr::null_mut() };
         // It stays there until the next question, as the dump does until the whole stack is unwound.
-        ctx.entry = FunctionEntry(entry);
+        ctx.entry = FunctionEntry(bytes);
         ctx.entry.0.as_mut_ptr().cast()
     })
 }

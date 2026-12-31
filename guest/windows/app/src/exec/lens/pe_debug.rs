@@ -9,6 +9,8 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 const IMAGE_DOS_SIGNATURE: &[u8; 2] = b"MZ";
 const IMAGE_NT_SIGNATURE: &[u8; 4] = b"PE\0\0";
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
 const PE32_MAGIC: u16 = 0x010B;
 const PE32_PLUS_MAGIC: u16 = 0x020B;
 const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
@@ -46,7 +48,16 @@ pub struct PdbOfImage {
     pub name: Option<String>,
 }
 
+/// COFF machine type, header size, and section table parsed from a PE32 or PE32+ image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeImageInfo {
+    pub machine: u16,
+    pub size_of_headers: u32,
+    pub sections: Vec<PeSection>,
+}
+
 struct ParsedPeHeaders {
+    machine: u16,
     size_of_headers: u32,
     function_table: Option<(u32, u32)>,
     debug_dir: Option<(u32, u32)>,
@@ -154,6 +165,7 @@ fn parse_pe_headers<R: Read + Seek>(reader: &mut R) -> Option<ParsedPeHeaders> {
     if &pe_hdr[0..4] != IMAGE_NT_SIGNATURE {
         return None;
     }
+    let machine = le_u16(&pe_hdr[4..6]);
     let num_sections = usize::from(le_u16(&pe_hdr[6..8]));
     let opt_size = usize::from(le_u16(&pe_hdr[20..22]));
     if num_sections > MAX_SECTIONS || !(MIN_OPT_HEADER_BYTES..=MAX_OPT_HEADER_BYTES).contains(&opt_size) {
@@ -190,23 +202,27 @@ fn parse_pe_headers<R: Read + Seek>(reader: &mut R) -> Option<ParsedPeHeaders> {
             pointer_to_raw_data: le_u32(&sec_buf[20..24]),
         });
     }
-    Some(ParsedPeHeaders { size_of_headers, function_table, debug_dir, sections })
+    Some(ParsedPeHeaders { machine, size_of_headers, function_table, debug_dir, sections })
 }
 
-/// Parses a PE32 or PE32+ image's `SizeOfHeaders` and section table from `reader`.
-pub fn parse_pe_sections<R: Read + Seek>(reader: &mut R) -> Option<(u32, Vec<PeSection>)> {
+/// Parses a PE32 or PE32+ image's COFF machine, `SizeOfHeaders`, and section table from `reader`.
+pub fn parse_pe_image_info<R: Read + Seek>(reader: &mut R) -> Option<PeImageInfo> {
     let hdrs = parse_pe_headers(reader)?;
-    Some((hdrs.size_of_headers, hdrs.sections))
+    Some(PeImageInfo {
+        machine: hdrs.machine,
+        size_of_headers: hdrs.size_of_headers,
+        sections: hdrs.sections,
+    })
 }
 
-/// The image's table of its functions, which a stack is unwound with. Empty if it has none.
+/// The image's table of its functions, which a stack is unwound with. Empty if it has none or if the
+/// exception directory extends past its containing PE section or raw file data.
 pub fn read_function_table<R: Read + Seek>(reader: &mut R) -> Vec<u8> {
     let read = |reader: &mut R| {
         let headers = parse_pe_headers(reader)?;
         let (rva, size) = headers.function_table.filter(|&(_, size)| size <= MAX_FUNCTION_TABLE_BYTES)?;
-        reader
-            .seek(SeekFrom::Start(rva_to_file_offset(rva, &headers.sections, headers.size_of_headers)?))
-            .ok()?;
+        let offset = rva_range_to_file_offset(rva, size, &headers.sections, headers.size_of_headers)?;
+        reader.seek(SeekFrom::Start(offset)).ok()?;
         let mut table = vec![0u8; size as usize];
         reader.read_exact(&mut table).ok()?;
         Some(table)
@@ -216,12 +232,70 @@ pub fn read_function_table<R: Read + Seek>(reader: &mut R) -> Vec<u8> {
 
 /// The entry of the function that `rva` is in. The table is in the order of its functions, and an entry of `N`
 /// bytes starts with where its function does. One of 12 bytes (x64) says where it ends too, and one of 8
-/// (ARM64) doesn't, so that is for the unwinder to find.
+/// (ARM64) encodes its length in packed bits or an `.xdata` record (validated by [`arm64_function_entry`]).
 pub fn function_entry<const N: usize>(table: &[u8], rva: u32) -> Option<[u8; N]> {
     let entries = table.as_chunks::<N>().0;
     let after = entries.partition_point(|entry| le_u32(&entry[..4]) <= rva);
     let entry = entries[after.checked_sub(1)?];
     (N < 12 || rva < le_u32(&entry[4..8])).then_some(entry)
+}
+
+/// Computes an ARM64 `.pdata` entry's function length in bytes:
+/// - Unpacked (`flag == 0`): `unwind_data` is the `.xdata` RVA whose leading 32-bit header word
+///   holds the 18-bit length (`header & 0x3_FFFF`) in 4-byte words.
+/// - Packed (`flag == 1` or `2`): bits `2..=12` hold the 11-bit length in 4-byte words.
+/// - Linked `.pdata` entry (`flag == 3`): references a parent `.pdata` entry per the ARM64
+///   exception handling specification rather than encoding a packed function length; conservatively
+///   returns `None`.
+pub fn arm64_function_length(
+    unwind_data: u32,
+    mut read_xdata: impl FnMut(u32) -> Option<u32>,
+) -> Option<u32> {
+    let words = match unwind_data & 0x3 {
+        0 => {
+            if unwind_data == 0 {
+                return None;
+            }
+            read_xdata(unwind_data)? & 0x3_FFFF
+        }
+        1 | 2 => (unwind_data >> 2) & 0x7FF,
+        _ => return None,
+    };
+    words.checked_mul(4)
+}
+
+/// Looks up an ARM64 8-byte `.pdata` entry covering `rva`, returning `None` when `rva` falls in a
+/// gap after the function's packed or `.xdata` length, or when `.xdata` cannot be read.
+pub fn arm64_function_entry(
+    table: &[u8],
+    rva: u32,
+    read_xdata: impl FnMut(u32) -> Option<u32>,
+) -> Option<[u8; 8]> {
+    let entry = function_entry::<8>(table, rva)?;
+    let begin = le_u32(&entry[..4]);
+    let unwind_data = le_u32(&entry[4..8]);
+    let length = arm64_function_length(unwind_data, read_xdata)?;
+    (u64::from(rva) < u64::from(begin) + u64::from(length)).then_some(entry)
+}
+
+/// Looks up the `.pdata` entry for `rva` using the entry width of `machine` (`12` bytes for AMD64,
+/// `8` bytes for ARM64 with full packed/`.xdata` length verification), returning the entry bytes
+/// left-aligned in a 12-byte buffer and their length.
+pub fn function_entry_for_machine(
+    machine: u16,
+    table: &[u8],
+    rva: u32,
+    read_xdata: impl FnMut(u32) -> Option<u32>,
+) -> Option<([u8; 12], usize)> {
+    match machine {
+        IMAGE_FILE_MACHINE_AMD64 => function_entry::<12>(table, rva).map(|entry| (entry, 12)),
+        IMAGE_FILE_MACHINE_ARM64 => arm64_function_entry(table, rva, read_xdata).map(|entry| {
+            let mut buf = [0u8; 12];
+            buf[..8].copy_from_slice(&entry);
+            (buf, 8)
+        }),
+        _ => None,
+    }
 }
 
 /// Reads virtual-memory bytes at `rva` from an on-disk PE image backed by `reader`.
@@ -351,6 +425,39 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> usize {
         }
     }
     done
+}
+
+fn rva_range_to_file_offset(
+    rva: u32,
+    size: u32,
+    sections: &[PeSection],
+    size_of_headers: u32,
+) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    let end_rva = u64::from(rva).checked_add(u64::from(size))?;
+    for sec in sections {
+        let sec_va = u64::from(sec.virtual_address);
+        if u64::from(rva) >= sec_va {
+            let rel = u64::from(rva) - sec_va;
+            let span = if sec.virtual_size > 0 {
+                u64::from(sec.virtual_size)
+            } else {
+                u64::from(sec.size_of_raw_data)
+            };
+            let rel_end = rel.checked_add(u64::from(size))?;
+            if sec.pointer_to_raw_data > 0 && rel_end <= span && rel_end <= u64::from(sec.size_of_raw_data) {
+                let file_start = u64::from(sec.pointer_to_raw_data).checked_add(rel)?;
+                file_start.checked_add(u64::from(size))?;
+                return Some(file_start);
+            }
+        }
+    }
+    if size_of_headers > 0 && end_rva <= u64::from(size_of_headers) {
+        return Some(u64::from(rva));
+    }
+    None
 }
 
 fn rva_to_file_offset(rva: u32, sections: &[PeSection], size_of_headers: u32) -> Option<u64> {

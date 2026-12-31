@@ -8,6 +8,7 @@ fn build_synthetic_pe64_with_sections() -> Vec<u8> {
 
     let pe = 0x80usize;
     img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    img[pe + 4..pe + 6].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
     img[pe + 6..pe + 8].copy_from_slice(&3u16.to_le_bytes()); // 3 sections
     let opt_size: u16 = 240;
     img[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
@@ -100,6 +101,75 @@ fn a_function_is_found_by_any_address_in_it_and_only_there() {
     let short = [0x1000u32, 1, 0x2000, 2].map(u32::to_le_bytes).concat();
     assert_eq!(function_entry::<8>(&short, 0x1FFF).map(|entry| le_u32(&entry[4..])), Some(1));
     assert_eq!(function_entry::<8>(&short, 0xFFF), None);
+
+    // Dynamic dispatch by PE machine type selects 12-byte AMD64 vs 8-byte ARM64 entries.
+    let (amd64_bytes, amd64_len) =
+        function_entry_for_machine(IMAGE_FILE_MACHINE_AMD64, &table, 0x1015, |_| None).unwrap();
+    assert_eq!(amd64_len, 12);
+    assert_eq!(le_u32(&amd64_bytes[..4]), 0x1010);
+    assert_eq!(le_u32(&amd64_bytes[4..8]), 0x1080);
+    assert_eq!(function_entry_for_machine(IMAGE_FILE_MACHINE_AMD64, &table, 0x1080, |_| None), None);
+
+    // ARM64 packed entry (flag=1, length = 4 words = 0x10 bytes at 0x1000..0x1010) and unpacked
+    // .xdata entry (flag=0, xdata RVA = 0x5000, header length = 8 words = 0x20 bytes at 0x2000..0x2020).
+    let packed_unwind: u32 = (4 << 2) | 1; // 4 * 4 = 0x10 bytes
+    let xdata_rva: u32 = 0x5000;
+    let arm64_table = [0x1000u32, packed_unwind, 0x2000, xdata_rva].map(u32::to_le_bytes).concat();
+    let read_xdata = |rva: u32| (rva == xdata_rva).then_some(8u32 | (1 << 20)); // 8 * 4 = 0x20 bytes
+
+    // Hit inside packed function [0x1000, 0x1010).
+    let (arm64_bytes, arm64_len) =
+        function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, 0x1000, read_xdata).unwrap();
+    assert_eq!(arm64_len, 8);
+    assert_eq!(le_u32(&arm64_bytes[..4]), 0x1000);
+    assert_eq!(le_u32(&arm64_bytes[4..8]), packed_unwind);
+    assert_eq!(&arm64_bytes[8..12], &[0; 4]);
+    assert!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, 0x100F, read_xdata).is_some());
+
+    // Gap after packed function (0x1010, 0x1020, 0x1FFF) must return None.
+    for gap in [0x0FFF, 0x1010, 0x1020, 0x1FFF] {
+        assert_eq!(
+            function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, gap, read_xdata),
+            None,
+            "packed gap rva={gap:#x}"
+        );
+    }
+
+    // Hit inside unpacked .xdata function [0x2000, 0x2020).
+    let (unpacked_bytes, unpacked_len) =
+        function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, 0x2000, read_xdata).unwrap();
+    assert_eq!(unpacked_len, 8);
+    assert_eq!(le_u32(&unpacked_bytes[..4]), 0x2000);
+    assert_eq!(le_u32(&unpacked_bytes[4..8]), xdata_rva);
+    assert!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, 0x201F, read_xdata).is_some());
+
+    // Gap after unpacked function & past the last function (0x2020, 0x3000) must return None.
+    for after in [0x2020, 0x2100, 0x3000, u32::MAX] {
+        assert_eq!(
+            function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, after, read_xdata),
+            None,
+            "unpacked gap/tail rva={after:#x}"
+        );
+    }
+
+    // Unreadable .xdata RVA or zero unwind_data must return None.
+    assert_eq!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &arm64_table, 0x2004, |_| None), None);
+    let zero_xdata = [0x1000u32, 0].map(u32::to_le_bytes).concat();
+    assert_eq!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &zero_xdata, 0x1000, |_| Some(16)), None);
+
+    // Flag == 2 packed fragment uses the 11-bit packed length; flag == 3 links to a parent `.pdata`
+    // entry rather than encoding a packed length and conservatively returns None.
+    let fragment_unwind: u32 = (6 << 2) | 2; // 6 * 4 = 0x18 bytes
+    let linked_flag3_unwind: u32 = (8 << 2) | 3;
+    assert_eq!(arm64_function_length(fragment_unwind, |_| None), Some(0x18));
+    assert_eq!(arm64_function_length(linked_flag3_unwind, |_| Some(16)), None);
+    let flag_table = [0x1000u32, fragment_unwind, 0x2000, linked_flag3_unwind].map(u32::to_le_bytes).concat();
+    assert!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &flag_table, 0x1017, |_| None).is_some());
+    assert_eq!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &flag_table, 0x1018, |_| None), None);
+    assert_eq!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &flag_table, 0x2000, |_| Some(16)), None);
+    assert_eq!(function_entry_for_machine(IMAGE_FILE_MACHINE_ARM64, &flag_table, 0x2004, |_| Some(16)), None);
+
+    assert_eq!(function_entry_for_machine(0x014C, &table, 0x1010, |_| None), None);
 }
 
 #[test]
@@ -112,6 +182,19 @@ fn the_function_table_is_read_from_where_the_image_has_it() {
     img[opt + 140..opt + 144].copy_from_slice(&12u32.to_le_bytes());
     let table = read_function_table(&mut Cursor::new(&img));
     assert_eq!(table, img[0x400..0x40C]);
+
+    // Size exceeding the containing section (.rdata has VirtualSize/RawSize = 0x100) must be rejected
+    // even though the backing file extends further (0x900 bytes).
+    img[opt + 140..opt + 144].copy_from_slice(&0x104u32.to_le_bytes());
+    assert!(read_function_table(&mut Cursor::new(&img)).is_empty());
+
+    // Table starting near the end of .rdata and crossing the section boundary must be rejected.
+    img[opt + 136..opt + 140].copy_from_slice(&0x20F8u32.to_le_bytes());
+    img[opt + 140..opt + 144].copy_from_slice(&12u32.to_le_bytes());
+    assert!(read_function_table(&mut Cursor::new(&img)).is_empty());
+
+    // Overflowing size must be rejected.
+    img[opt + 136..opt + 140].copy_from_slice(&0x2000u32.to_le_bytes());
     img[opt + 140..opt + 144].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(read_function_table(&mut Cursor::new(&img)).is_empty());
 }
@@ -120,7 +203,9 @@ fn the_function_table_is_read_from_where_the_image_has_it() {
 fn pe_sections_and_virtual_memory_read_headers_sections_bss_and_bounds() {
     let img = build_synthetic_pe64_with_sections();
     let mut cur = Cursor::new(img);
-    let (size_of_headers, sections) = parse_pe_sections(&mut cur).expect("valid PE32+");
+    let info = parse_pe_image_info(&mut cur).expect("valid PE32+");
+    assert_eq!(info.machine, IMAGE_FILE_MACHINE_AMD64);
+    let (size_of_headers, sections) = (info.size_of_headers, info.sections);
     assert_eq!(size_of_headers, 0x200);
     assert_eq!(sections.len(), 3);
 
