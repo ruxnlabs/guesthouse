@@ -18,7 +18,6 @@ mod ask;
 mod clock;
 mod correlate;
 mod crash;
-#[cfg(windows)]
 mod dump_setting;
 #[cfg(windows)]
 mod etw;
@@ -47,7 +46,7 @@ pub mod worker;
 
 #[cfg(windows)]
 pub use arrivals::Arrivals;
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use run::{LensRun, drain, set_disabled, start_for_request};
 #[cfg(windows)]
-pub use run::LensRun;
-#[cfg(windows)]
-pub use session::{capture, stop_leftovers};
+pub use session::{capture, force_cleanup_on_shutdown, stop_leftovers};

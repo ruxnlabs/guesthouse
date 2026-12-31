@@ -2,8 +2,9 @@
 
 use guesthouse_guest_exec::ExecError;
 use guesthouse_guest_exec::messages::is_eof_data;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Why a command has to end before it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,9 +201,32 @@ impl Control {
     }
 }
 
+const TRY_LOCK_POLL: Duration = Duration::from_millis(10);
+
 /// Nothing guarded so is left half done by a panic, so the lock stays good after one.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Acquires `mutex` via non-blocking retries until `deadline`, recovering poisoned locks like [`lock`].
+/// Returns `None` if the lock remains contended past `deadline`.
+pub fn try_lock_until<T>(mutex: &Mutex<T>, deadline: Option<Instant>) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(err)) => return Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = match deadline {
+                    Some(until) => until.saturating_duration_since(Instant::now()),
+                    None => TRY_LOCK_POLL,
+                };
+                if remaining.is_zero() {
+                    return None;
+                }
+                thread::sleep(remaining.min(TRY_LOCK_POLL));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -286,5 +310,56 @@ mod tests {
         control.granted(3);
         control.granted(4);
         assert_eq!((control.take_credit(), control.take_credit()), (7, 0));
+    }
+
+    #[test]
+    fn try_lock_until_bounds_contention_and_recovers_poisoned_locks() {
+        use std::sync::Arc;
+
+        // Free lock succeeds immediately even if deadline is already reached.
+        let free = Mutex::new(42u32);
+        assert_eq!(*try_lock_until(&free, Some(Instant::now())).unwrap(), 42);
+
+        // Held lock returns None within budget instead of blocking indefinitely.
+        let held = Arc::new(Mutex::new(()));
+        let _guard = held.lock().unwrap();
+        let held_for_thread = Arc::clone(&held);
+        let started = Instant::now();
+        let timed_out = thread::spawn(move || {
+            try_lock_until(&held_for_thread, Some(Instant::now() + Duration::from_millis(60))).is_none()
+        })
+        .join()
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(timed_out, "contended mutex must time out at deadline");
+        assert!(elapsed >= Duration::from_millis(45), "timed out too early: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(600), "exceeded bounded wait budget: {elapsed:?}");
+        drop(_guard);
+
+        // Contended lock released before deadline is acquired cleanly.
+        let releasing = Arc::new(Mutex::new(1u32));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let releasing_for_thread = Arc::clone(&releasing);
+        let holder = thread::spawn(move || {
+            let mut guard = releasing_for_thread.lock().unwrap();
+            let _ = locked_tx.send(());
+            thread::sleep(Duration::from_millis(35));
+            *guard = 99;
+        });
+        locked_rx.recv().unwrap();
+        let acquired = try_lock_until(&releasing, Some(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(*acquired.expect("lock released before deadline must succeed"), 99);
+        holder.join().unwrap();
+
+        // Poisoned mutex is recovered instead of panicking.
+        let poisoned = Arc::new(Mutex::new(0u32));
+        let poisoned_for_thread = Arc::clone(&poisoned);
+        let _ = thread::spawn(move || {
+            let mut guard = poisoned_for_thread.lock().unwrap();
+            *guard = 7;
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(*try_lock_until(&poisoned, Some(Instant::now() + Duration::from_secs(1))).unwrap(), 7);
     }
 }

@@ -2,7 +2,9 @@
 //! makes.
 
 use std::io::{Error, Result};
-use std::time::Instant;
+use std::os::windows::io::AsRawHandle;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
@@ -107,6 +109,29 @@ pub fn milliseconds(until: Option<Instant>) -> u32 {
     let Some(until) = until else { return INFINITE };
     let left = until.saturating_duration_since(Instant::now());
     u32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(INFINITE).min(INFINITE - 1)
+}
+
+/// Outcome of waiting for a Windows thread handle to finish within a bounded timeout.
+pub enum JoinResult {
+    Joined(bool),
+    TimedOut(JoinHandle<()>),
+}
+
+/// Waits at most `within` for `handle` to finish, joining it cleanly on completion or returning
+/// the handle untouched on timeout so callers never block past their shutdown budget.
+pub fn join_within(handle: JoinHandle<()>, within: Duration) -> JoinResult {
+    let wait_ms = if within.is_zero() {
+        0
+    } else {
+        u32::try_from(within.as_nanos().div_ceil(1_000_000)).unwrap_or(INFINITE).min(INFINITE - 1)
+    };
+    // SAFETY: `handle` remains alive across `WaitForSingleObject`.
+    let woke = unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_ms) };
+    if woke == WAIT_OBJECT_0 {
+        JoinResult::Joined(handle.join().is_ok())
+    } else {
+        JoinResult::TimedOut(handle)
+    }
 }
 
 /// The rules of a pipe or a key, from their text.

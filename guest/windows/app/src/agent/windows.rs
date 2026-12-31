@@ -6,6 +6,7 @@ use super::shell::Shell;
 use super::turn::{Leaving, Turn, Way, turn_away};
 use super::{Options, Token, Watched};
 use crate::broker::append_log;
+use crate::broker::windows::sys::{JoinResult, join_within};
 use crate::controller;
 use crate::exec::{Served, lens, spawn_serial_listener};
 use crate::stamp::now;
@@ -86,23 +87,53 @@ pub fn run(options: &Options) -> i32 {
         },
         || served.end_if_idle(),
     );
+    // Disable new Lens captures immediately at shutdown entry, before waiting for the last word.
+    lens::set_disabled(true);
     // With nothing running for the broker the listener ends by itself, after a last word.
-    let until = Instant::now() + LAST_WORD;
-    while served.is_over() && listener.as_ref().is_some_and(|it| !it.is_finished()) && Instant::now() < until
-    {
-        thread::sleep(BETWEEN_WORDS);
+    let until = Instant::now().checked_add(LAST_WORD);
+    while served.is_over() && listener.as_ref().is_some_and(|it| !it.is_finished()) {
+        let Some(remaining) = until.map(|until| until.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(BETWEEN_WORDS));
     }
     // The next agent can only have the port once this one lets go of it. Nothing runs for the broker any more
     // unless the listener on the network is gone, and then it is ended first, which has a limit of its own.
     stop.store(true, Ordering::SeqCst);
-    if let Some(listener) = listener {
-        let _ = listener.join();
+    let pending_listener = listener.and_then(|handle| match join_within(handle, SERIAL_LISTENER_JOIN_WAIT) {
+        JoinResult::Joined(ok) => {
+            if !ok {
+                eprintln!("serial listener ended unexpectedly during shutdown");
+            }
+            None
+        }
+        JoinResult::TimedOut(handle) => Some(handle),
+    });
+    let _ = drain_lens_on_shutdown();
+    if let Some(handle) = pending_listener {
+        let _ = join_within(handle, Duration::ZERO);
     }
     shell.end();
     match end {
         End::Changed => GAVE_WAY,
         End::NoListener => CANT_LISTEN,
     }
+}
+
+const SERIAL_LISTENER_JOIN_WAIT: Duration = Duration::from_secs(2);
+const SERIAL_DRAIN_WITHIN: Duration = Duration::from_secs(12);
+const SERIAL_DUMP_CLEANUP_WAIT: Duration = Duration::from_millis(500);
+const SERIAL_ETW_JOIN_WAIT: Duration = Duration::from_secs(1);
+
+fn drain_lens_on_shutdown() -> bool {
+    let drained = lens::drain(SERIAL_DRAIN_WITHIN);
+    if !drained {
+        lens::force_cleanup_on_shutdown(SERIAL_DUMP_CLEANUP_WAIT, SERIAL_ETW_JOIN_WAIT);
+    }
+    drained
 }
 
 fn has_controller() -> bool {

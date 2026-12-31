@@ -1,9 +1,16 @@
 //! Windows' two sessions of events, one of the kernel's and one of the graphics': starting and stopping them,
 //! and what they are to say.
 
+use super::etw_parse::{
+    WIN_ERROR_CANCELLED, WIN_ERROR_NOT_SUPPORTED, WIN_ERROR_SUCCESS, WIN_EVENT_TRACE_FLAG_CSWITCH,
+    WIN_EVENT_TRACE_FLAG_IMAGE_LOAD, WIN_EVENT_TRACE_FLAG_PROFILE, WIN_EVENT_TRACE_FLAG_THREAD,
+    shutting_down_error, start_kernel_with_profile_fallback, trace_stack_tracing_note,
+};
 use crate::broker::windows::sys::{Owned, wide};
 use std::io;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, HANDLE, LUID};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE, HANDLE, LUID,
+};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -36,42 +43,73 @@ pub const GUID_DXGKRNL: GUID = GUID::from_u128(0x802EC45A_1E99_4B83_9920_87C9827
 pub const GUID_PERFINFO: GUID = GUID::from_u128(0xCE1DBFB4_137E_4DA6_87B0_3F59AA102CBC);
 // Kernel Thread {3D6FA8D1-FE05-11D0-9DDA-00C04FD7BA7C}
 pub const GUID_THREAD: GUID = GUID::from_u128(0x3D6FA8D1_FE05_11D0_9DDA_00C04FD7BA7C);
-/// Starts the kernel's session, with the stack of each sample and each switch of threads.
-pub fn start_kernel_session() -> io::Result<CONTROLTRACE_HANDLE> {
+const _: () = {
+    assert!(WIN_ERROR_SUCCESS == ERROR_SUCCESS);
+    assert!(WIN_ERROR_NOT_SUPPORTED == ERROR_NOT_SUPPORTED as i32);
+    assert!(WIN_ERROR_CANCELLED == ERROR_CANCELLED);
+    assert!(WIN_EVENT_TRACE_FLAG_THREAD == EVENT_TRACE_FLAG_THREAD);
+    assert!(WIN_EVENT_TRACE_FLAG_IMAGE_LOAD == EVENT_TRACE_FLAG_IMAGE_LOAD);
+    assert!(WIN_EVENT_TRACE_FLAG_CSWITCH == EVENT_TRACE_FLAG_CSWITCH);
+    assert!(WIN_EVENT_TRACE_FLAG_PROFILE == EVENT_TRACE_FLAG_PROFILE);
+};
+
+/// A started kernel ETW session and whether CPU sample profiling (`EVENT_TRACE_FLAG_PROFILE`) is active.
+pub struct KernelSession {
+    pub handle: CONTROLTRACE_HANDLE,
+    pub cpu_profiling: bool,
+    pub stack_tracing_note: Option<String>,
+}
+
+/// Starts the kernel's session, with the stack of each sample and each switch of threads. Falls back to
+/// running without `EVENT_TRACE_FLAG_PROFILE` when Windows reports `ERROR_NOT_SUPPORTED` (missing vPMU),
+/// unless `is_shutting_down()` reports that agent shutdown has begun.
+pub fn start_kernel_session(is_shutting_down: impl Fn() -> bool) -> io::Result<KernelSession> {
+    if is_shutting_down() {
+        return Err(shutting_down_error());
+    }
     enable_system_profile_privilege();
-    let flags = EVENT_TRACE_FLAG_PROFILE
-        | EVENT_TRACE_FLAG_CSWITCH
-        | EVENT_TRACE_FLAG_IMAGE_LOAD
-        | EVENT_TRACE_FLAG_THREAD;
+    let base_flags = EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_IMAGE_LOAD | EVENT_TRACE_FLAG_THREAD;
+    let full_flags = EVENT_TRACE_FLAG_PROFILE | base_flags;
     let mode = EVENT_TRACE_SYSTEM_LOGGER_MODE | EVENT_TRACE_REAL_TIME_MODE;
-    let session = start_session(KERNEL_SESSION_NAME, mode, flags)?;
+    let (handle, cpu_profiling) =
+        start_kernel_with_profile_fallback(full_flags, base_flags, &is_shutting_down, |flags| {
+            start_session(KERNEL_SESSION_NAME, mode, flags, &is_shutting_down)
+        })?;
+    if is_shutting_down() {
+        let _ = stop_session(KERNEL_SESSION_NAME, handle);
+        return Err(shutting_down_error());
+    }
     // SampleProfile is opcode 46 and CSwitch opcode 36.
-    let stack_ids = [
-        CLASSIC_EVENT_ID { EventGuid: GUID_PERFINFO, Type: 46, Reserved: [0; 7] },
-        CLASSIC_EVENT_ID { EventGuid: GUID_THREAD, Type: 36, Reserved: [0; 7] },
-    ];
-    // SAFETY: the array is as long as is said and outlives the call.
-    unsafe {
-        let _ = TraceSetInformation(
-            session,
+    let stack_ids: &[CLASSIC_EVENT_ID] = if cpu_profiling {
+        &[
+            CLASSIC_EVENT_ID { EventGuid: GUID_PERFINFO, Type: 46, Reserved: [0; 7] },
+            CLASSIC_EVENT_ID { EventGuid: GUID_THREAD, Type: 36, Reserved: [0; 7] },
+        ]
+    } else {
+        &[CLASSIC_EVENT_ID { EventGuid: GUID_THREAD, Type: 36, Reserved: [0; 7] }]
+    };
+    // SAFETY: the slice is as long as is said and outlives the call.
+    let stack_err = unsafe {
+        TraceSetInformation(
+            handle,
             TraceStackTracingInfo,
             stack_ids.as_ptr().cast(),
-            size_of_val(&stack_ids) as u32,
-        );
-    }
-    Ok(session)
+            size_of_val(stack_ids) as u32,
+        )
+    };
+    Ok(KernelSession { handle, cpu_profiling, stack_tracing_note: trace_stack_tracing_note(stack_err) })
 }
 
 /// Starts the graphics' session, which says nothing before it has a process to say it of.
-pub fn start_gpu_session() -> io::Result<CONTROLTRACE_HANDLE> {
-    start_session(GPU_SESSION_NAME, EVENT_TRACE_REAL_TIME_MODE, 0)
+pub fn start_gpu_session(is_shutting_down: impl Fn() -> bool) -> io::Result<CONTROLTRACE_HANDLE> {
+    start_session(GPU_SESSION_NAME, EVENT_TRACE_REAL_TIME_MODE, 0, &is_shutting_down)
 }
 
 /// Defers `EnableTraceEx2` on the GPU session until at least one target PID is present, and
 /// enables only DXGI/DxgKrnl Present & Allocation keyword bitmasks (never `u64::MAX`).
-pub fn refresh_gpu_pid_filter(gpu_handle: CONTROLTRACE_HANDLE, pids: &[u32]) {
+pub fn refresh_gpu_pid_filter(gpu_handle: CONTROLTRACE_HANDLE, pids: &[u32]) -> Result<(), String> {
     if pids.is_empty() {
-        return;
+        return Ok(());
     }
     let mut filter_desc = EVENT_FILTER_DESCRIPTOR {
         Ptr: pids.as_ptr() as u64,
@@ -86,12 +124,14 @@ pub fn refresh_gpu_pid_filter(gpu_handle: CONTROLTRACE_HANDLE, pids: &[u32]) {
         EnableFilterDesc: &mut filter_desc,
         FilterDescCount: 1,
     };
-    for (provider, keywords) in
-        [(&GUID_DXGI, DXGI_KEYWORDS_PRESENT), (&GUID_DXGKRNL, DXGKRNL_KEYWORDS_PRESENT_ALLOC)]
-    {
+    let mut errors = Vec::new();
+    for (name, provider, keywords) in [
+        ("DXGI", &GUID_DXGI, DXGI_KEYWORDS_PRESENT),
+        ("DxgKrnl", &GUID_DXGKRNL, DXGKRNL_KEYWORDS_PRESENT_ALLOC),
+    ] {
         // SAFETY: `params` and `filter_desc` (and `pids`) remain valid across `EnableTraceEx2`.
-        unsafe {
-            let _ = EnableTraceEx2(
+        let err = unsafe {
+            EnableTraceEx2(
                 gpu_handle,
                 provider,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -100,12 +140,24 @@ pub fn refresh_gpu_pid_filter(gpu_handle: CONTROLTRACE_HANDLE, pids: &[u32]) {
                 0,
                 0,
                 &params,
-            );
+            )
+        };
+        if err != ERROR_SUCCESS {
+            errors.push(format!("{name}: {}", io::Error::from_raw_os_error(err as i32)));
         }
     }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
-fn start_session(name: &str, log_mode: u32, enable_flags: u32) -> io::Result<CONTROLTRACE_HANDLE> {
+fn start_session(
+    name: &str,
+    log_mode: u32,
+    enable_flags: u32,
+    is_shutting_down: &impl Fn() -> bool,
+) -> io::Result<CONTROLTRACE_HANDLE> {
+    if is_shutting_down() {
+        return Err(shutting_down_error());
+    }
     let name_w = wide(name);
     let mut buf = props_buffer(&name_w, log_mode, enable_flags);
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
@@ -114,7 +166,13 @@ fn start_session(name: &str, log_mode: u32, enable_flags: u32) -> io::Result<CON
         StartTraceW(&mut handle, name_w.as_ptr(), buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>())
     };
     if err == ERROR_ALREADY_EXISTS {
+        if is_shutting_down() {
+            return Err(shutting_down_error());
+        }
         stop_leftover(name);
+        if is_shutting_down() {
+            return Err(shutting_down_error());
+        }
         buf = props_buffer(&name_w, log_mode, enable_flags);
         // SAFETY: as above.
         err = unsafe {
@@ -190,26 +248,26 @@ fn enable_system_profile_privilege() {
 
 /// Goes by the session's handle alone. With a name Windows would take whichever session has that now, and
 /// that can be another agent's.
-fn control_session_lost(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> (u32, u32) {
+fn control_session_lost(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> Result<(u32, u32), u32> {
     let mut buf = props_buffer(&wide(name), 0, 0);
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
     // SAFETY: `buf` is 8-byte aligned and sized for `EVENT_TRACE_PROPERTIES` + trailing name.
     let err = unsafe { ControlTraceW(handle, std::ptr::null(), props, code) };
     if err != ERROR_SUCCESS {
-        return (0, 0);
+        return Err(err);
     }
     // SAFETY: `ControlTraceW` populated `EVENT_TRACE_PROPERTIES`.
     let props = unsafe { &*buf.as_ptr().cast::<EVENT_TRACE_PROPERTIES>() };
-    (props.EventsLost, props.LogBuffersLost.saturating_add(props.RealTimeBuffersLost))
+    Ok((props.EventsLost, props.LogBuffersLost.saturating_add(props.RealTimeBuffersLost)))
 }
 
-/// How many events and buffers the session lost so far.
-pub fn lost_by(name: &str, session: CONTROLTRACE_HANDLE) -> (u32, u32) {
+/// How many events and buffers the session lost so far, or the raw Win32 error from `ControlTraceW`.
+pub fn lost_by(name: &str, session: CONTROLTRACE_HANDLE) -> Result<(u32, u32), u32> {
     control_session_lost(name, session, EVENT_TRACE_CONTROL_QUERY)
 }
 
-/// Stops the session, and says what it lost in all.
-pub fn stop_session(name: &str, session: CONTROLTRACE_HANDLE) -> (u32, u32) {
+/// Stops the session, and says what it lost in all, or the raw Win32 error from `ControlTraceW`.
+pub fn stop_session(name: &str, session: CONTROLTRACE_HANDLE) -> Result<(u32, u32), u32> {
     control_session_lost(name, session, EVENT_TRACE_CONTROL_STOP)
 }
 

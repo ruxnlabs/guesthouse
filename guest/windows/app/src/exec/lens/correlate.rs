@@ -69,9 +69,21 @@ pub struct RawCapture {
     pub drops: EtwDropStats,
     /// At some time there were more processes than graphics' events can be captured of.
     pub has_unwatched: bool,
+    /// Runtime ETW failures observed during this capture (e.g. provider enable or consumer exit).
+    pub etw_errors: Vec<String>,
+    /// True when a runtime ETW failure left this capture blind to kernel or graphics events.
+    pub etw_blind: bool,
 }
 
 impl RawCapture {
+    /// Marks this capture blind due to a runtime ETW failure, keeping each distinct reason once.
+    pub fn record_etw_fault(&mut self, note: &str) {
+        self.etw_blind = true;
+        if !self.etw_errors.iter().any(|existing| existing == note) {
+            self.etw_errors.push(note.to_owned());
+        }
+    }
+
     pub fn module_map(&self) -> ModuleMap {
         let mut map = ModuleMap::default();
         for module in &self.modules {

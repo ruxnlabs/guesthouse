@@ -291,3 +291,106 @@ fn much_video_memory_is_in_the_digest_after_all_of_it_is_gone() {
     assert_eq!(digest.alloc_hotspots[0].mb, 320);
     assert_eq!(digest.alloc_hotspots[0].count, 5);
 }
+
+#[test]
+fn unsupported_cpu_profiling_notes_degradation_without_making_runs_unknown() {
+    use super::super::etw_parse::NO_CPU_PROFILING;
+
+    let degraded = Missing { notes: &[NO_CPU_PROFILING], is_blind: false };
+    let quiet = finalized(None, None, degraded);
+    let quiet_digest = quiet.lens_digest.unwrap();
+    assert_eq!(quiet_digest.signal, LensSignal::Quiet);
+    assert_eq!(quiet_digest.next.as_deref(), Some("inspect lens.status"));
+    let status = quiet.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
+    assert_eq!(status["data"]["complete"], false);
+    assert_eq!(status["data"]["notes"], json!([NO_CPU_PROFILING]));
+
+    // Slow DXGI frames without CPU samples still report frame_stall and point to frame.profile.
+    let mut corr = FrameCorrelator::new(33.3);
+    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 16_000_000 });
+    corr.add_frame(FrameWindow { frame_id: 2, start_ns: 16_000_000, end_ns: 60_000_000 });
+    let frame_report = corr.analyze();
+    let mut res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+    finalize_result(
+        "r-degraded-frames",
+        "win11",
+        33.3,
+        ClockSync::default(),
+        &frame_report,
+        None,
+        None,
+        None,
+        EtwDropStats::default(),
+        degraded,
+        &mut res,
+    );
+    let lens = res.lens.unwrap();
+    let digest = lens.lens_digest.unwrap();
+    assert_eq!(digest.signal, LensSignal::FrameStall);
+    assert_eq!(digest.next.as_deref(), Some("inspect frame.profile"));
+    assert_eq!(digest.frames.unwrap().spikes, 1);
+    assert!(lens.lens_events.iter().any(|e| e["kind"] == "frame.profile"));
+    assert!(lens.lens_events.iter().any(|e| e["kind"] == STATUS_KIND));
+
+    // A full ETW start failure remains blind and reports unknown.
+    let failed = Missing { notes: &["Windows' events can't be captured: access denied"], is_blind: true };
+    assert_eq!(finalized(None, None, failed).lens_digest.unwrap().signal, LensSignal::Unknown);
+
+    // An ETW provider or consumer failure AFTER a successful PROFILE fallback must mark the run
+    // blind (`unknown`, never `quiet`) and preserve both status notes.
+    let mut raw = super::super::correlate::RawCapture::default();
+    raw.record_etw_fault("Windows' graphics events can't be enabled: DXGI: access denied");
+    raw.record_etw_fault("Windows' graphics events can't be enabled: DXGI: access denied");
+    raw.record_etw_fault("Windows' GuesthouseLensGpu event stream failed with error 4201");
+    assert!(raw.etw_blind);
+    assert_eq!(raw.etw_errors.len(), 2, "duplicate fault notes must be deduplicated");
+
+    let mut notes = vec![NO_CPU_PROFILING];
+    notes.extend(raw.etw_errors.iter().map(String::as_str));
+    let after_fallback = finalized(None, None, Missing { notes: &notes, is_blind: raw.etw_blind });
+    let after_digest = after_fallback.lens_digest.unwrap();
+    assert_eq!(after_digest.signal, LensSignal::Unknown);
+    assert_eq!(after_digest.next.as_deref(), Some("inspect lens.status"));
+    let after_status = after_fallback.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
+    assert_eq!(after_status["data"]["complete"], false);
+    assert_eq!(after_status["data"]["notes"], json!(notes));
+}
+
+#[test]
+fn stack_tracing_and_control_trace_failures_report_unknown_not_quiet() {
+    use super::super::etw_parse::{
+        apply_kernel_startup_status, combine_session_lost, trace_stack_tracing_note,
+    };
+
+    // 1. TraceSetInformation failure marks capture blind -> LensSignal::Unknown (never Quiet).
+    let stack_note = trace_stack_tracing_note(5).unwrap();
+    let mut startup_notes = Vec::new();
+    let mut startup_blind = false;
+    apply_kernel_startup_status(false, Some(&stack_note), &mut startup_notes, &mut startup_blind);
+    assert!(startup_blind);
+    let startup_refs: Vec<&str> = startup_notes.iter().map(String::as_str).collect();
+    let stack_res = finalized(None, None, Missing { notes: &startup_refs, is_blind: startup_blind });
+    let stack_digest = stack_res.lens_digest.unwrap();
+    assert_eq!(stack_digest.signal, LensSignal::Unknown);
+    assert_eq!(stack_digest.next.as_deref(), Some("inspect lens.status"));
+    let stack_status = stack_res.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
+    assert_eq!(stack_status["data"]["complete"], false);
+    assert_eq!(stack_status["data"]["notes"], json!(startup_notes));
+
+    // 2. ControlTraceW query/stop failure marks capture blind -> LensSignal::Unknown (never Quiet).
+    let lost =
+        combine_session_lost("GuesthouseLensKernel", Err(4201), "GuesthouseLensGpu", Ok((0, 0)), "query");
+    let mut raw = super::super::correlate::RawCapture::default();
+    for err in &lost.errors {
+        raw.record_etw_fault(err);
+    }
+    assert!(raw.etw_blind);
+    let err_refs: Vec<&str> = raw.etw_errors.iter().map(String::as_str).collect();
+    let ct_res = finalized(None, None, Missing { notes: &err_refs, is_blind: raw.etw_blind });
+    let ct_digest = ct_res.lens_digest.unwrap();
+    assert_eq!(ct_digest.signal, LensSignal::Unknown);
+    assert_eq!(ct_digest.next.as_deref(), Some("inspect lens.status"));
+    let ct_status = ct_res.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
+    assert_eq!(ct_status["data"]["complete"], false);
+    assert_eq!(ct_status["data"]["notes"], json!(raw.etw_errors));
+}

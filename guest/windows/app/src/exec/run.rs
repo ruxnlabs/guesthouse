@@ -19,8 +19,8 @@ use super::token::{Refusal, User, command_user};
 use super::{Handed, control::lock};
 use crate::broker::windows::sys::Owned;
 use guesthouse_guest_exec::{
-    CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, LensMode,
-    MAX_PAYLOAD_LEN, OpenKind, ResultPayload, encode_open,
+    CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN,
+    OpenKind, ResultPayload, encode_open,
 };
 use std::collections::VecDeque;
 use std::io::Error;
@@ -87,16 +87,15 @@ fn serve_command(ticket: Ticket, open: ExecOpen) {
             return ticket.finish(&result);
         }
     };
-    let lens_cfg = open.lens.clone().filter(|cfg| cfg.mode != LensMode::Off);
-    let mut lens = lens_cfg.map(|cfg| {
-        let result_by = time_up(&open, started).and_then(|time_up| time_up.checked_add(LENS_AFTER_TIME));
-        LensRun::start(
-            result_by,
-            lens::capture(cfg, open.command.clone(), running.user.clone(), running.id, open.timeout_ms),
-        )
+    let result_by = time_up(&open, started).and_then(|time_up| time_up.checked_add(LENS_AFTER_TIME));
+    let mut lens = lens::start_for_request(open.lens.as_ref(), result_by, |cfg| {
+        lens::capture(cfg, open.command.clone(), running.user.clone(), running.id, open.timeout_ms)
     });
     // Without it, Lens still sees the processes that are there for a moment.
-    let arrivals = lens.as_ref().map(|lens| Arrivals::of(&running.job, lens.hears_of_new()));
+    let arrivals = lens
+        .as_ref()
+        .filter(|lens| lens.is_active())
+        .map(|lens| Arrivals::of(&running.job, lens.hears_of_new()));
     let outcome = running.talk(&ticket, open, started, lens.as_mut());
     drop(arrivals);
     if let Some(lens) = &mut lens {
