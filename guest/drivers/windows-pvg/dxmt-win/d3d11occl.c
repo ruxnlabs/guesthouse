@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// d3d11tri's occlusion queries, with the state of its triangle draw (no
-// depth test, so every covered pixel passes; the triangle covers `lit`
-// pixels, counted from the picture):
+// d3d11tri's checks beside its triangle. Its occlusion queries, with the
+// state of its triangle draw (no depth test, so every covered pixel passes;
+// the triangle covers `lit` pixels, counted from the picture):
 //   one query, one draw                    lit, exactly
 //   one query, a draw, a copy (which ends the render pass), a draw
 //                                          2 * lit, exactly (DXMT gives each
@@ -247,4 +247,32 @@ void d3d11_uav_formats(ID3D11Device *device)
 			ID3D11Texture2D_Release(tex);
 	}
 	printf("\n");
+}
+
+// The last level of a B8G8R8X8 texture, made by GenerateMips from one colour.
+int d3d11_x8mips(ID3D11Device *device, ID3D11DeviceContext *context)
+{
+	D3D11_TEXTURE2D_DESC desc = { 4, 4, 3, 1, DXGI_FORMAT_B8G8R8X8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+				      D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0,
+				      D3D11_RESOURCE_MISC_GENERATE_MIPS };
+	UINT pixels[16], i, got;
+	ID3D11Texture2D *texture, *staging;
+	ID3D11ShaderResourceView *view;
+	D3D11_MAPPED_SUBRESOURCE mapped;
+
+	for (i = 0; i < 16; i++)
+		pixels[i] = 0x00204060;
+	CHECK("the texture", ID3D11Device_CreateTexture2D(device, &desc, NULL, &texture));
+	CHECK("its view", ID3D11Device_CreateShaderResourceView(device, (ID3D11Resource *)texture, NULL, &view));
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.BindFlags = desc.MiscFlags = 0;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	CHECK("the staging texture", ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging));
+	ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)texture, 0, NULL, pixels, 16, 0);
+	ID3D11DeviceContext_GenerateMips(context, view);
+	ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)texture);
+	CHECK("the map", ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 2, D3D11_MAP_READ, 0, &mapped));
+	got = *(UINT *)mapped.pData & 0xffffff;
+	printf("d3d11tri: x8mips %s, the last level is %06x\n", got == 0x204060 ? "PASS" : "FAIL", got);
+	return got != 0x204060;
 }
