@@ -310,6 +310,11 @@ impl Publisher {
         (copied && (wide, high) == (width, height)).then_some((wide, high, pixels))
     }
 
+    pub(super) fn readers(&self) -> u32 {
+        // SAFETY: the publisher is live.
+        unsafe { pvg_export_readers(self.0) }
+    }
+
     /// Frame messages sent to readers, those a reader's queue had no room for, and how many
     /// readers there are.
     pub(super) fn counts(&self) -> (u64, u64, u32) {
