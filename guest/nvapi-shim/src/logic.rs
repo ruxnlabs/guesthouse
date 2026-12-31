@@ -62,14 +62,19 @@ impl Adapter {
         self.has(ADAPTER_TYPE_PARAVIRTUALIZED) && self.vendor == Some(NVIDIA)
     }
 
-    /// The card as the adapter that shows the guest's screen, which the guest's kernel lists beside
-    /// the paravirtualized one when the card says it can drive a display. An indirect display
-    /// driver's adapter isn't it, though it carries the card's ids when it renders on the card.
+    /// The card as an adapter that can drive a screen, which the guest's kernel lists beside the
+    /// paravirtualized one when the card says it can.
     fn is_nvidia_display(&self) -> bool {
         self.has(ADAPTER_TYPE_DISPLAY)
             && !self.has(ADAPTER_TYPE_PARAVIRTUALIZED)
             && !self.has(ADAPTER_TYPE_INDIRECT_DISPLAY)
             && self.vendor == Some(NVIDIA)
+    }
+
+    /// An indirect display driver's adapter that renders on the card, whose ids it then carries.
+    /// Guesthouse's own display driver in the guest is one.
+    fn is_indirect_display_on_nvidia(&self) -> bool {
+        self.has(ADAPTER_TYPE_INDIRECT_DISPLAY) && self.vendor == Some(NVIDIA)
     }
 }
 
@@ -82,11 +87,15 @@ fn only<'a>(mut found: impl Iterator<Item = &'a Adapter>) -> Option<&'a Adapter>
 /// into its GPU-PV mode on a paravirtualized NVIDIA adapter; with none there is nothing to fix, and
 /// with several the wrapper can't tell which card a handle is, so it fixes nothing.
 ///
-/// The card can be two adapters: the paravirtualized one, and one that drives the guest's screen.
-/// DXGI lists the second first, by any preference, so it is the one a game makes its device on, and
-/// NGX matches the device's LUID against this one.
+/// The card can be two adapters: the paravirtualized one, and one that can drive a screen. NGX matches
+/// the LUID of a game's device against this one, so it has to be the one DXGI lists first, by any
+/// preference. That's the one with the guest's screen: the paravirtualized one when an indirect
+/// display driver shows the screen and renders on the card, and otherwise the second.
 pub fn guest_adapter(adapters: &[Adapter]) -> Option<Luid> {
     let card = only(adapters.iter().filter(|adapter| adapter.is_paravirtualized_nvidia()))?;
+    if adapters.iter().any(Adapter::is_indirect_display_on_nvidia) {
+        return Some(card.luid);
+    }
     let display = only(adapters.iter().filter(|adapter| adapter.is_nvidia_display()));
     Some(display.unwrap_or(card).luid)
 }
@@ -246,13 +255,15 @@ mod tests {
     }
 
     #[test]
-    fn an_indirect_display_on_the_card_is_not_the_cards_display_adapter() {
+    fn with_an_indirect_display_on_the_card_a_game_gets_the_paravirtualized_adapter() {
         let indirect = adapter(Luid { low: 0xf1a5, high: 0 }, 0x342, NVIDIA);
         let display = adapter(OTHER, 0x10a, NVIDIA);
         let card = adapter(GUEST, 0x181, NVIDIA);
         let basic = adapter(Luid { low: 0x6885, high: 0 }, 0x105, 0x1414);
-        assert_eq!(guest_adapter(&[indirect, display, card, basic]), Some(OTHER));
+        assert_eq!(guest_adapter(&[indirect, display, card, basic]), Some(GUEST));
         assert_eq!(guest_adapter(&[indirect, card, basic]), Some(GUEST));
+        let on_another_card = Adapter { vendor: Some(0x1414), ..indirect };
+        assert_eq!(guest_adapter(&[on_another_card, display, card, basic]), Some(OTHER));
     }
 
     #[test]
