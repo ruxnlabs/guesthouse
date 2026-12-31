@@ -22,6 +22,8 @@ pub const NVIDIA: u32 = 0x10DE;
 pub const ADAPTER_TYPE_PARAVIRTUALIZED: u32 = 1 << 7;
 /// D3DKMT_ADAPTERTYPE's DisplaySupported bit.
 pub const ADAPTER_TYPE_DISPLAY: u32 = 1 << 1;
+/// D3DKMT_ADAPTERTYPE's IndirectDisplayDevice bit, which an indirect display driver's adapter has.
+pub const ADAPTER_TYPE_INDIRECT_DISPLAY: u32 = 1 << 6;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,10 +63,12 @@ impl Adapter {
     }
 
     /// The card as the adapter that shows the guest's screen, which the guest's kernel lists beside
-    /// the paravirtualized one when the card says it can drive a display.
+    /// the paravirtualized one when the card says it can drive a display. An indirect display
+    /// driver's adapter isn't it, though it carries the card's ids when it renders on the card.
     fn is_nvidia_display(&self) -> bool {
         self.has(ADAPTER_TYPE_DISPLAY)
             && !self.has(ADAPTER_TYPE_PARAVIRTUALIZED)
+            && !self.has(ADAPTER_TYPE_INDIRECT_DISPLAY)
             && self.vendor == Some(NVIDIA)
     }
 }
@@ -239,6 +243,16 @@ mod tests {
         let card = adapter(GUEST, 0x181, NVIDIA);
         let basic = adapter(Luid { low: 0x687c, high: 0 }, 0x105, 0x1414);
         assert_eq!(guest_adapter(&[display, card, basic]), Some(OTHER));
+    }
+
+    #[test]
+    fn an_indirect_display_on_the_card_is_not_the_cards_display_adapter() {
+        let indirect = adapter(Luid { low: 0xf1a5, high: 0 }, 0x342, NVIDIA);
+        let display = adapter(OTHER, 0x10a, NVIDIA);
+        let card = adapter(GUEST, 0x181, NVIDIA);
+        let basic = adapter(Luid { low: 0x6885, high: 0 }, 0x105, 0x1414);
+        assert_eq!(guest_adapter(&[indirect, display, card, basic]), Some(OTHER));
+        assert_eq!(guest_adapter(&[indirect, card, basic]), Some(GUEST));
     }
 
     #[test]
