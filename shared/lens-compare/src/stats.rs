@@ -2,18 +2,26 @@
 //! Distribution-free small-sample statistics for comparing two sets of runs.
 //!
 //! - Exact two-sided Mann-Whitney U permutation test with full midrank tie handling via dynamic
-//!   programming (no Monte Carlo jitter, no normality assumption).
-//! - Exact bootstrap-free Hodges-Lehmann shift/ratio estimator and exact confidence interval.
-//! - Holm step-down family-wise error control across metrics (excluding strictly constant pooled
-//!   metrics, whose minimum attainable permutation p-value is identically 1).
+//!   programming up to 60 total runs (no Monte Carlo jitter, no normality assumption).
+//! - Exact bootstrap-free Hodges-Lehmann shift/ratio estimator and tie-consistent confidence
+//!   interval obtained by inverting the exact midrank Mann-Whitney test so interval and p-value
+//!   never contradict each other.
+//! - Holm step-down family-wise error control across eligible metrics (excluding strictly constant
+//!   pooled metrics and metrics that cannot reject individually for their own sample size).
 //! - Cold-start and monotonic time-drift checks on run sequences.
+
+pub use crate::stats_drift::{DriftFinding, detect_drift, estimate_runs_needed};
 
 /// Family-wise significance level for declaring `slower` or `faster`.
 pub const ALPHA: f64 = 0.05;
+/// Minimum runs per side required to judge the primary metric alone (`2 / C(8, 4) = 0.02857 <= 0.05`).
+pub const MIN_PRIMARY_RUNS: usize = 4;
+/// Minimum runs per side required to judge all metrics together with Holm (`2 / C(12, 6) = 0.00216`).
+pub const MIN_HOLM_ALL_RUNS: usize = 6;
 /// Minimum exact confidence level required to declare `same` (TOST equivalence at alpha = 0.05 uses 90%).
 pub const MIN_EQUIVALENCE_CI_LEVEL: f64 = 0.90;
 /// Largest pooled sample size `m + n` for which we run the exact `u128` DP (`C(60, 30) < 2^57 << 2^128`).
-const MAX_EXACT_DP_N: usize = 60;
+pub const MAX_EXACT_DP_N: usize = 60;
 
 /// Robust summary of one side's samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,13 +42,43 @@ pub struct HodgesLehmann {
     /// Additive CI `[low, high]`.
     pub diff_ci_low: f64,
     pub diff_ci_high: f64,
+    /// Whether the low / high additive CI endpoint is open (excluded).
+    pub diff_ci_open: [bool; 2],
     /// Relative change in percent `(ratio - 1) * 100`, if baseline scale is strictly positive.
     pub pct: Option<f64>,
     /// Relative CI in percent, if baseline scale is strictly positive.
     pub pct_ci_low: Option<f64>,
     pub pct_ci_high: Option<f64>,
-    /// Exact achieved confidence level of the interval (e.g. `0.968` for 5 vs 5, `0.90` for 3 vs 3).
+    /// Whether the low / high relative CI endpoint is open (excluded).
+    pub pct_ci_open: Option<[bool; 2]>,
+    /// Achieved confidence level of the interval (e.g. `0.971` for 4 vs 4, `0.95`+ with ties).
     pub ci_level: f64,
+    /// `true` when `m + n > 60` and normal approximation was used.
+    pub approximate: bool,
+}
+
+impl HodgesLehmann {
+    /// Returns `true` when `0.0` lies strictly outside the additive CI.
+    pub fn excludes_zero(&self) -> bool {
+        let above = self.diff_ci_low > 0.0 || (self.diff_ci_low == 0.0 && self.diff_ci_open[0]);
+        let below = self.diff_ci_high < 0.0 || (self.diff_ci_high == 0.0 && self.diff_ci_open[1]);
+        above || below
+    }
+
+    /// Returns `true` when the relative CI is strictly contained inside `(-bound_pct, +bound_pct)`.
+    pub fn strictly_within_pct(&self, bound_pct: f64) -> bool {
+        if !bound_pct.is_finite() || bound_pct <= 0.0 {
+            return false;
+        }
+        let (Some(lo), Some(hi)) = (self.pct_ci_low, self.pct_ci_high) else {
+            return false;
+        };
+        let [lo_open, hi_open] = self.pct_ci_open.unwrap_or([false, false]);
+        let eps = 1e-9 * bound_pct.max(1.0);
+        let lo_ok = if lo_open { lo >= -bound_pct - eps } else { lo > -bound_pct + eps };
+        let hi_ok = if hi_open { hi <= bound_pct + eps } else { hi < bound_pct - eps };
+        lo_ok && hi_ok
+    }
 }
 
 /// Result of the exact Mann-Whitney U test.
@@ -50,13 +88,8 @@ pub struct MannWhitneyResult {
     pub p_value: f64,
     /// `true` when all pooled observations are identical (`p_value == 1.0` under every permutation).
     pub pooled_constant: bool,
-}
-
-/// Detected time drift or cold start within one side's ordered runs.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DriftFinding {
-    ColdStart { first_value: f64, rest_median: f64, excess_pct: f64 },
-    MonotonicDrift { spearman_rho: f64, getting_slower: bool, change_pct: f64 },
+    /// `true` when `m + n > 60` and normal approximation was used.
+    pub approximate: bool,
 }
 
 /// Median of a non-empty slice (sorts a local copy).
@@ -66,13 +99,20 @@ pub fn median(values: &[f64]) -> f64 {
     median_sorted(&sorted)
 }
 
+/// Overflow-safe median of a non-empty sorted slice.
 pub fn median_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
     debug_assert!(n > 0);
-    if n % 2 == 1 { sorted[n / 2] } else { 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]) }
+    if n % 2 == 1 { sorted[n / 2] } else { midpoint(sorted[n / 2 - 1], sorted[n / 2]) }
 }
 
-/// Linear-interpolation quantile (`p` in `[0.0, 1.0]`, R type 7) on a non-empty sorted slice.
+#[inline]
+fn midpoint(a: f64, b: f64) -> f64 {
+    let diff = b - a;
+    if diff.is_finite() { a + 0.5 * diff } else { 0.5 * a + 0.5 * b }
+}
+
+/// Overflow-safe linear-interpolation quantile (`p` in `[0.0, 1.0]`, R type 7) on a sorted slice.
 pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     debug_assert!(n > 0);
@@ -83,7 +123,8 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     let lo = idx.floor() as usize;
     let hi = idx.ceil() as usize;
     let frac = idx - lo as f64;
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    let diff = sorted[hi] - sorted[lo];
+    if diff.is_finite() { sorted[lo] + frac * diff } else { sorted[lo] * (1.0 - frac) + sorted[hi] * frac }
 }
 
 /// Computes median, IQR, MAD, min, and max of a non-empty sample.
@@ -100,21 +141,47 @@ pub fn summarize_spread(values: &[f64]) -> SpreadSummary {
     SpreadSummary { n, median: med, iqr: q75 - q25, mad, min: sorted[0], max: sorted[n - 1] }
 }
 
+/// Returns whether sample sizes `(m, n)` can combinatorially reach `p <= alpha` in a two-sided
+/// Mann-Whitney test (`2 / C(m + n, m) <= alpha`).
+pub fn can_reject_individually(m: usize, n: usize, alpha: f64) -> bool {
+    if m == 0 || n == 0 {
+        return false;
+    }
+    let total_n = m + n;
+    if total_n <= MAX_EXACT_DP_N {
+        let p_min = 2.0 / binomial_f64(total_n, m.min(n));
+        p_min <= alpha + 1e-15
+    } else {
+        // For m + n > 60, C(m + n, 1) = m + n >= 61 so 2 / (m + n) <= 0.0328 <= 0.05 whenever m, n >= 1.
+        let p_min = 2.0 / binomial_f64(total_n.min(62), m.min(n).min(3));
+        p_min <= alpha + 1e-15
+    }
+}
+
 /// Exact two-sided Mann-Whitney U permutation p-value (handles ties via exact midrank DP).
 pub fn mann_whitney_exact(before: &[f64], after: &[f64]) -> MannWhitneyResult {
+    mann_whitney_with_snap(before, after, 0.0)
+}
+
+fn mann_whitney_with_snap(before: &[f64], after: &[f64], snap_tol: f64) -> MannWhitneyResult {
     let m = before.len();
     let n = after.len();
     if m == 0 || n == 0 {
-        return MannWhitneyResult { p_value: 1.0, pooled_constant: true };
+        return MannWhitneyResult { p_value: 1.0, pooled_constant: true, approximate: false };
     }
     let total_n = m + n;
+    let approximate = total_n > MAX_EXACT_DP_N;
+
     let mut pooled: Vec<(f64, bool)> = Vec::with_capacity(total_n);
     pooled.extend(before.iter().map(|&v| (v, false)));
     pooled.extend(after.iter().map(|&v| (v, true)));
     pooled.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    if pooled[0].0 == pooled[total_n - 1].0 {
-        return MannWhitneyResult { p_value: 1.0, pooled_constant: true };
+    let same_tie =
+        |a: f64, b: f64| -> bool { if snap_tol > 0.0 { (b - a).abs() <= snap_tol } else { a == b } };
+
+    if same_tie(pooled[0].0, pooled[total_n - 1].0) {
+        return MannWhitneyResult { p_value: 1.0, pooled_constant: true, approximate };
     }
 
     // Assign doubled 1-based midranks `2 * r_i` in `[2, 2*N]` (always exact integers).
@@ -124,14 +191,13 @@ pub fn mann_whitney_exact(before: &[f64], after: &[f64]) -> MannWhitneyResult {
     let mut i = 0;
     while i < total_n {
         let mut j = i + 1;
-        while j < total_n && pooled[j].0 == pooled[i].0 {
+        while j < total_n && same_tie(pooled[i].0, pooled[j].0) {
             j += 1;
         }
         let t = (j - i) as f64;
         if t > 1.0 {
             tie_cube_sum += t * t * t - t;
         }
-        // Ranks are (i + 1)..=j, so 2 * midrank = (i + 1) + j. Subtract 2 so values start at 0.
         let r2 = i + 1 + j;
         let shifted = r2 - 2;
         for idx in i..j {
@@ -143,9 +209,8 @@ pub fn mann_whitney_exact(before: &[f64], after: &[f64]) -> MannWhitneyResult {
         i = j;
     }
 
-    if total_n <= MAX_EXACT_DP_N {
+    if !approximate {
         if tie_cube_sum == 0.0 {
-            // Fast exact no-tie path: compute Mann-Whitney U in [0, m * n] and DP only up to min(U, mn - U).
             let sum_after_ranks = (obs_after_2r + 2 * n) / 2;
             let u_obs = sum_after_ranks - n * (n + 1) / 2;
             let mn = m * n;
@@ -154,9 +219,8 @@ pub fn mann_whitney_exact(before: &[f64], after: &[f64]) -> MannWhitneyResult {
             let tail_ways: u128 =
                 if u_tail == 0 { 1 } else { exact_u_counts(m, n, u_tail).into_iter().sum() };
             let p_value = ((2.0 * tail_ways as f64) / total as f64).min(1.0);
-            return MannWhitneyResult { p_value, pooled_constant: false };
+            return MannWhitneyResult { p_value, pooled_constant: false, approximate: false };
         }
-        // Choose the smaller group for tie-exact midrank DP; the distribution of the complement sum is exact.
         let (k, obs_sum) = if n <= m {
             (n, obs_after_2r)
         } else {
@@ -164,42 +228,65 @@ pub fn mann_whitney_exact(before: &[f64], after: &[f64]) -> MannWhitneyResult {
             (m, all_sum - obs_after_2r)
         };
         let p_value = exact_rank_sum_p_two_sided(&shifted_ranks, k, obs_sum);
-        MannWhitneyResult { p_value, pooled_constant: false }
+        MannWhitneyResult { p_value, pooled_constant: false, approximate: false }
     } else {
-        // Tie- and continuity-corrected normal approximation for large samples (`m + n > 60`).
         let obs_w = (obs_after_2r + 2 * n) as f64 / 2.0;
         let mean_w = (n * (total_n + 1)) as f64 / 2.0;
         let nf = total_n as f64;
         let var_w = (m as f64 * n as f64 / 12.0) * ((nf + 1.0) - tie_cube_sum / (nf * (nf - 1.0)));
         if var_w <= 0.0 {
-            return MannWhitneyResult { p_value: 1.0, pooled_constant: true };
+            return MannWhitneyResult { p_value: 1.0, pooled_constant: true, approximate: true };
         }
         let diff = (obs_w - mean_w).abs();
         let z = ((diff - 0.5).max(0.0)) / var_w.sqrt();
         let p_value = (2.0 * normal_upper_tail(z)).clamp(0.0, 1.0);
-        MannWhitneyResult { p_value, pooled_constant: false }
+        MannWhitneyResult { p_value, pooled_constant: false, approximate: true }
     }
 }
 
 /// Exact DP counting how many `k`-subsets of `vals` (sorted non-decreasing) achieve each sum.
+///
+/// For `total_n <= 60`, `C(60, 30) = 1.18e17 < u64::MAX`, so `u64` arithmetic is exact and fast.
 fn exact_rank_sum_p_two_sided(vals: &[usize], k: usize, obs_sum: usize) -> f64 {
     let total_n = vals.len();
-    let max_sum: usize = vals[total_n - k..].iter().sum();
+    // When every tie group has odd size, all shifted doubled midranks are even; halving cuts DP
+    // state space in half with exact equivalence.
+    let all_even = vals.iter().all(|&v| (v & 1) == 0);
+    let (scaled_vals, obs) = if all_even {
+        (vals.iter().map(|&v| v >> 1).collect::<Vec<_>>(), obs_sum >> 1)
+    } else {
+        (vals.to_vec(), obs_sum)
+    };
+
+    let max_sum: usize = scaled_vals[total_n - k..].iter().sum();
     let stride = max_sum + 1;
-    let mut dp = vec![0u128; (k + 1) * stride];
+    let mut dp = vec![0u64; (k + 1) * stride];
+    let mut cur_min = vec![usize::MAX; k + 1];
     let mut cur_max = vec![0usize; k + 1];
     dp[0] = 1;
+    cur_min[0] = 0;
+    cur_max[0] = 0;
 
-    for &v in vals {
-        for c in (1..=k).rev() {
+    for (idx, &v) in scaled_vals.iter().enumerate() {
+        let remaining_after = total_n - 1 - idx;
+        let c_hi = (idx + 1).min(k);
+        let c_lo = k.saturating_sub(remaining_after).max(1);
+        for c in (c_lo..=c_hi).rev() {
+            let prev_min = cur_min[c - 1];
+            if prev_min == usize::MAX {
+                continue;
+            }
             let prev_max = cur_max[c - 1];
             let prev_off = (c - 1) * stride;
             let cur_off = c * stride;
-            for s in (0..=prev_max).rev() {
+            for s in (prev_min..=prev_max).rev() {
                 let cnt = dp[prev_off + s];
                 if cnt != 0 {
                     dp[cur_off + s + v] += cnt;
                 }
+            }
+            if prev_min + v < cur_min[c] {
+                cur_min[c] = prev_min + v;
             }
             if prev_max + v > cur_max[c] {
                 cur_max[c] = prev_max + v;
@@ -208,21 +295,19 @@ fn exact_rank_sum_p_two_sided(vals: &[usize], k: usize, obs_sum: usize) -> f64 {
     }
 
     let final_row = &dp[k * stride..(k + 1) * stride];
-    let total: u128 = final_row.iter().sum();
+    let total: u64 = final_row[cur_min[k]..=cur_max[k]].iter().sum();
     if total == 0 {
         return 1.0;
     }
-    let le: u128 = final_row[..=obs_sum.min(max_sum)].iter().sum();
-    let ge: u128 = final_row[obs_sum.min(max_sum)..].iter().sum();
+    let clamped = obs.min(max_sum);
+    let le: u64 = final_row[cur_min[k]..=clamped.max(cur_min[k])].iter().sum();
+    let ge: u64 = final_row[clamped.min(cur_max[k])..=cur_max[k]].iter().sum();
     let tail = le.min(ge);
     ((2.0 * tail as f64) / total as f64).min(1.0)
 }
 
 /// Exact no-tie Mann-Whitney U CDF counts `P(U <= u)` for sample sizes `(m, n)`,
 /// returning `(order_index_1based, achieved_ci_level)` for a symmetric interval at nominal `1 - alpha`.
-///
-/// When `2 / C(m + n, m) > alpha`, falls back to `k = 1` (full `[min, max]` pairwise interval) and
-/// returns its exact coverage `1 - 2 / C(m + n, m)`.
 fn exact_hl_order_index(m: usize, n: usize, alpha: f64) -> (usize, f64) {
     let mn = m * n;
     if m == 0 || n == 0 || mn == 0 {
@@ -258,7 +343,6 @@ fn exact_hl_order_index(m: usize, n: usize, alpha: f64) -> (usize, f64) {
             (k, (1.0 - best_two_tail).clamp(0.0, 1.0))
         }
     } else {
-        // Normal approximation for large m + n > 60.
         let mean_u = mn as f64 / 2.0;
         let sd_u = (mn as f64 * (m + n + 1) as f64 / 12.0).sqrt();
         let z = normal_quantile(1.0 - alpha / 2.0);
@@ -269,9 +353,6 @@ fn exact_hl_order_index(m: usize, n: usize, alpha: f64) -> (usize, f64) {
 }
 
 /// Exact number of ways to achieve Mann-Whitney `U = u` (for `0 <= u <= max_u`) with no ties.
-///
-/// Uses the standard recurrence `f(a, b, u) = f(a - 1, b, u) + f(a, b - 1, u - a)` with
-/// `f(a, 0, 0) = f(0, b, 0) = 1`.
 fn exact_u_counts(m: usize, n: usize, max_u: usize) -> Vec<u128> {
     let stride = max_u + 1;
     let mut prev_b = vec![0u128; (m + 1) * stride];
@@ -281,14 +362,14 @@ fn exact_u_counts(m: usize, n: usize, max_u: usize) -> Vec<u128> {
     let mut cur_b = vec![0u128; (m + 1) * stride];
     for _b in 1..=n {
         cur_b.fill(0);
-        cur_b[0] = 1; // f(0, b, 0) = 1
+        cur_b[0] = 1;
         for a in 1..=m {
             let row = a * stride;
             let above = (a - 1) * stride;
             for u in 0..=max_u {
-                let mut ways = cur_b[above + u]; // f(a - 1, b, u)
+                let mut ways = cur_b[above + u];
                 if u >= a {
-                    ways += prev_b[row + (u - a)]; // f(a, b - 1, u - a)
+                    ways += prev_b[row + (u - a)];
                 }
                 cur_b[row + u] = ways;
             }
@@ -298,11 +379,211 @@ fn exact_u_counts(m: usize, n: usize, max_u: usize) -> Vec<u128> {
     prev_b[m * stride..(m + 1) * stride].to_vec()
 }
 
+fn has_pooled_ties(before: &[f64], after: &[f64]) -> bool {
+    let mut pooled = Vec::with_capacity(before.len() + after.len());
+    pooled.extend_from_slice(before);
+    pooled.extend_from_slice(after);
+    pooled.sort_by(f64::total_cmp);
+    pooled.windows(2).any(|w| w[0] == w[1])
+}
+
+/// Exact tie-consistent CI obtained by inverting `mann_whitney_exact` over the distinct sorted
+/// candidate shifts (or ratios) and their open midpoints.
+///
+/// Guarantees that for `m + n <= 60` and `2 / C(m + n, m) <= alpha`, the null value (`0` for
+/// additive shifts, `1` for multiplicative ratios) lies outside the CI iff `p_value <= alpha`.
+fn invert_exact_mw_ci(
+    before: &[f64],
+    after: &[f64],
+    sorted_vals: &[f64],
+    multiplicative: bool,
+    alpha: f64,
+) -> (f64, f64, [bool; 2], f64) {
+    let m = before.len();
+    let n = after.len();
+    let scale = before.iter().chain(after.iter()).map(|v| v.abs()).fold(1.0_f64, f64::max);
+    let dedup_tol = if multiplicative { 1e-12 } else { 1e-12 * scale };
+
+    let mut knots: Vec<f64> = Vec::with_capacity(sorted_vals.len());
+    for &v in sorted_vals {
+        let same_as_last = knots.last().is_some_and(|&prev| {
+            if multiplicative {
+                (v - prev).abs() <= dedup_tol * prev.abs().max(1.0)
+            } else {
+                (v - prev).abs() <= dedup_tol
+            }
+        });
+        if !same_as_last {
+            knots.push(v);
+        }
+    }
+
+    let p_extreme = 2.0 / binomial_f64(m + n, m.min(n));
+    if knots.len() == 1 {
+        let v = knots[0];
+        return (v, v, [false, false], (1.0 - p_extreme).clamp(0.0, 1.0));
+    }
+
+    let l = knots.len();
+    let total_pts = 2 * l - 1;
+    let mut scratch = vec![0.0_f64; n];
+
+    let mut eval_pt = |k: usize| -> f64 {
+        let (param, snap_tol) = if k.is_multiple_of(2) {
+            let idx = k / 2;
+            let v = knots[idx];
+            let gap_left = if idx > 0 { v - knots[idx - 1] } else { f64::INFINITY };
+            let gap_right = if idx + 1 < l { knots[idx + 1] - v } else { f64::INFINITY };
+            let min_gap = gap_left.min(gap_right);
+            let snap = if multiplicative {
+                // Transforming `after / r` changes values by up to `max(after) / r * ULP`.
+                let after_scale = after.iter().map(|a| a.abs()).fold(1.0_f64, f64::max);
+                let safe_gap = (min_gap / v.abs().max(1e-300)) * scale * 0.25;
+                (1e-11 * (scale.max(after_scale / v.abs().max(1e-300)))).min(safe_gap)
+            } else {
+                (1e-11 * scale).min(0.25 * min_gap)
+            };
+            (v, snap)
+        } else {
+            let idx = k / 2;
+            let mid = if multiplicative {
+                geometric_midpoint(knots[idx], knots[idx + 1])
+            } else {
+                midpoint(knots[idx], knots[idx + 1])
+            };
+            (mid, 0.0)
+        };
+        if multiplicative {
+            for (dst, &y) in scratch.iter_mut().zip(after.iter()) {
+                *dst = y / param;
+            }
+        } else {
+            for (dst, &y) in scratch.iter_mut().zip(after.iter()) {
+                *dst = y - param;
+            }
+        }
+        mann_whitney_with_snap(before, &scratch, snap_tol).p_value
+    };
+
+    // For very small knot counts (`L <= 12`), scan directly from both ends. For larger tied sets,
+    // binary-search the open intervals first and refine boundary knots/neighbors around both ends.
+    let (k_lo, k_hi, max_rej_p) = if l <= 12 {
+        let mut lo = total_pts;
+        let mut rej_left = p_extreme;
+        for k in 0..total_pts {
+            let p = eval_pt(k);
+            if p > alpha + 1e-15 {
+                lo = k;
+                break;
+            }
+            rej_left = rej_left.max(p);
+        }
+        let mut hi = 0usize;
+        let mut rej_right = p_extreme;
+        for k in (0..total_pts).rev() {
+            let p = eval_pt(k);
+            if p > alpha + 1e-15 {
+                hi = k;
+                break;
+            }
+            rej_right = rej_right.max(p);
+        }
+        if lo > hi {
+            let mid_k = total_pts / 2;
+            (mid_k, mid_k, p_extreme)
+        } else {
+            (lo, hi, rej_left.max(rej_right))
+        }
+    } else {
+        // Binary search on open intervals `r in 0..l-1` (point index `2*r + 1`).
+        let med = median_sorted(sorted_vals);
+        let peak_r = knots.partition_point(|&v| v < med).min(l - 2);
+        if eval_pt(2 * peak_r + 1) <= alpha + 1e-15 {
+            let mut lo = total_pts;
+            let mut hi = 0usize;
+            for k in 0..total_pts {
+                if eval_pt(k) > alpha + 1e-15 {
+                    lo = lo.min(k);
+                    hi = hi.max(k);
+                }
+            }
+            if lo > hi {
+                let mid_k = total_pts / 2;
+                (mid_k, mid_k, p_extreme)
+            } else {
+                (lo, hi, alpha)
+            }
+        } else {
+            let mut a = 0usize;
+            let mut b = peak_r;
+            while a < b {
+                let mid = a + (b - a) / 2;
+                if eval_pt(2 * mid + 1) > alpha + 1e-15 {
+                    b = mid;
+                } else {
+                    a = mid + 1;
+                }
+            }
+            let r_lo = a;
+            let mut lo = 2 * r_lo + 1;
+            let mut rej_left = p_extreme;
+            let p_knot = eval_pt(2 * r_lo);
+            if p_knot > alpha + 1e-15 {
+                lo = 2 * r_lo;
+                if r_lo > 0 {
+                    rej_left = rej_left.max(eval_pt(2 * r_lo - 1));
+                }
+            } else {
+                rej_left = rej_left.max(p_knot);
+            }
+
+            let mut a = peak_r;
+            let mut b = l - 2;
+            while a < b {
+                let mid = a + (b - a).div_ceil(2);
+                if eval_pt(2 * mid + 1) > alpha + 1e-15 {
+                    a = mid;
+                } else {
+                    b = mid - 1;
+                }
+            }
+            let r_hi = a;
+            let mut hi = 2 * r_hi + 1;
+            let mut rej_right = p_extreme;
+            let p_knot_hi = eval_pt(2 * r_hi + 2);
+            if p_knot_hi > alpha + 1e-15 {
+                hi = 2 * r_hi + 2;
+                if r_hi + 1 < l - 1 {
+                    rej_right = rej_right.max(eval_pt(2 * r_hi + 3));
+                }
+            } else {
+                rej_right = rej_right.max(p_knot_hi);
+            }
+            (lo, hi, rej_left.max(rej_right))
+        }
+    };
+
+    let (ci_lo, lo_open) =
+        if k_lo.is_multiple_of(2) { (knots[k_lo / 2], false) } else { (knots[k_lo / 2], true) };
+    let (ci_hi, hi_open) =
+        if k_hi.is_multiple_of(2) { (knots[k_hi / 2], false) } else { (knots[k_hi / 2 + 1], true) };
+    let ci_level = (1.0 - max_rej_p.min(alpha)).clamp(1.0 - alpha, 1.0);
+    (ci_lo, ci_hi, [lo_open, hi_open], ci_level)
+}
+
+#[inline]
+fn geometric_midpoint(a: f64, b: f64) -> f64 {
+    let prod = a * b;
+    if prod.is_finite() && prod > 0.0 { prod.sqrt() } else { (0.5 * (a.ln() + b.ln())).exp() }
+}
+
 /// Computes the exact bootstrap-free Hodges-Lehmann shift and (when strictly positive) ratio interval.
 pub fn hodges_lehmann(before: &[f64], after: &[f64]) -> HodgesLehmann {
     let m = before.len();
     let n = after.len();
     let mn = m * n;
+    let approximate = m + n > MAX_EXACT_DP_N;
+
     let mut diffs = Vec::with_capacity(mn);
     for &x in before {
         for &y in after {
@@ -312,11 +593,15 @@ pub fn hodges_lehmann(before: &[f64], after: &[f64]) -> HodgesLehmann {
     diffs.sort_by(f64::total_cmp);
     let diff = median_sorted(&diffs);
 
-    let (k, ci_level) = exact_hl_order_index(m, n, ALPHA);
-    let lo_idx = k - 1;
-    let hi_idx = mn - k;
-    let diff_ci_low = diffs[lo_idx];
-    let diff_ci_high = diffs[hi_idx];
+    let pooled_ties = has_pooled_ties(before, after);
+    let use_tie_inversion = !approximate && can_reject_individually(m, n, ALPHA) && pooled_ties;
+
+    let (diff_ci_low, diff_ci_high, diff_ci_open, ci_level) = if use_tie_inversion {
+        invert_exact_mw_ci(before, after, &diffs, false, ALPHA)
+    } else {
+        let (k, level) = exact_hl_order_index(m, n, ALPHA);
+        (diffs[k - 1], diffs[mn - k], [false, false], level)
+    };
 
     let all_positive = before.iter().all(|&v| v > 0.0) && after.iter().all(|&v| v > 0.0);
     if all_positive {
@@ -327,15 +612,25 @@ pub fn hodges_lehmann(before: &[f64], after: &[f64]) -> HodgesLehmann {
             }
         }
         ratios.sort_by(f64::total_cmp);
-        let ratio = if mn % 2 == 1 { ratios[mn / 2] } else { (ratios[mn / 2 - 1] * ratios[mn / 2]).sqrt() };
+        let ratio =
+            if mn % 2 == 1 { ratios[mn / 2] } else { geometric_midpoint(ratios[mn / 2 - 1], ratios[mn / 2]) };
+        let (r_lo, r_hi, r_open, r_level) = if use_tie_inversion {
+            invert_exact_mw_ci(before, after, &ratios, true, ALPHA)
+        } else {
+            let (k, level) = exact_hl_order_index(m, n, ALPHA);
+            (ratios[k - 1], ratios[mn - k], [false, false], level)
+        };
         HodgesLehmann {
             diff,
             diff_ci_low,
             diff_ci_high,
+            diff_ci_open,
             pct: Some((ratio - 1.0) * 100.0),
-            pct_ci_low: Some((ratios[lo_idx] - 1.0) * 100.0),
-            pct_ci_high: Some((ratios[hi_idx] - 1.0) * 100.0),
-            ci_level,
+            pct_ci_low: Some((r_lo - 1.0) * 100.0),
+            pct_ci_high: Some((r_hi - 1.0) * 100.0),
+            pct_ci_open: Some(r_open),
+            ci_level: ci_level.min(r_level),
+            approximate,
         }
     } else {
         let before_med = median(before);
@@ -344,40 +639,49 @@ pub fn hodges_lehmann(before: &[f64], after: &[f64]) -> HodgesLehmann {
                 diff,
                 diff_ci_low,
                 diff_ci_high,
+                diff_ci_open,
                 pct: Some((diff / before_med) * 100.0),
                 pct_ci_low: Some((diff_ci_low / before_med) * 100.0),
                 pct_ci_high: Some((diff_ci_high / before_med) * 100.0),
+                pct_ci_open: Some(diff_ci_open),
                 ci_level,
+                approximate,
             }
-        } else if diff_ci_low == 0.0 && diff_ci_high == 0.0 {
+        } else if diff_ci_low == 0.0 && diff_ci_high == 0.0 && !diff_ci_open[0] && !diff_ci_open[1] {
             HodgesLehmann {
                 diff: 0.0,
                 diff_ci_low: 0.0,
                 diff_ci_high: 0.0,
+                diff_ci_open: [false, false],
                 pct: Some(0.0),
                 pct_ci_low: Some(0.0),
                 pct_ci_high: Some(0.0),
+                pct_ci_open: Some([false, false]),
                 ci_level,
+                approximate,
             }
         } else {
             HodgesLehmann {
                 diff,
                 diff_ci_low,
                 diff_ci_high,
+                diff_ci_open,
                 pct: None,
                 pct_ci_low: None,
                 pct_ci_high: None,
+                pct_ci_open: None,
                 ci_level,
+                approximate,
             }
         }
     }
 }
 
-/// Holm step-down adjusted p-values across metrics.
+/// Holm step-down adjusted p-values across eligible metrics.
 ///
-/// Metrics with `active[i] == false` (strictly constant across the pooled sample, so their minimum
-/// attainable permutation p-value is identically `1.0`) receive adjusted p-value `1.0` and do not
-/// inflate the correction factor for varying metrics (Tarone's exact discrete theorem).
+/// Metrics with `active[i] == false` (strictly constant across the pooled sample or unable to
+/// reject individually for their own sample size) receive adjusted p-value `1.0` and do not
+/// inflate the correction divisor for eligible metrics.
 pub fn holm_adjust(p_values: &[f64], active: &[bool]) -> Vec<f64> {
     let k_total = p_values.len();
     let mut adj = vec![1.0; k_total];
@@ -408,203 +712,6 @@ pub fn min_runs_for_holm(active_metrics: usize) -> usize {
     30
 }
 
-/// Estimates how many runs per side would be needed to resolve this metric at the observed spread.
-pub fn estimate_runs_needed(
-    before: &[f64],
-    after: &[f64],
-    hl: &HodgesLehmann,
-    min_change_frac: f64,
-    min_abs: f64,
-    active_metrics: usize,
-) -> usize {
-    let comb_floor = min_runs_for_holm(active_metrics);
-    if before.len() < 2 || after.len() < 2 {
-        return comb_floor.max(5);
-    }
-
-    let all_positive = before.iter().all(|&v| v > 0.0) && after.iter().all(|&v| v > 0.0);
-    let (sigma, target_effect) = if all_positive {
-        let log_b: Vec<f64> = before.iter().map(|&v| v.ln()).collect();
-        let log_a: Vec<f64> = after.iter().map(|&v| v.ln()).collect();
-        let sb = robust_scale(&log_b);
-        let sa = robust_scale(&log_a);
-        let pooled = ((sb * sb + sa * sa) / 2.0).sqrt();
-        let obs = hl.pct.map_or(0.0, |p| (1.0 + p / 100.0).max(1e-6).ln().abs());
-        let min_log = (1.0 + min_change_frac.max(1e-4)).ln();
-        (pooled, obs.max(min_log))
-    } else {
-        let sb = robust_scale(before);
-        let sa = robust_scale(after);
-        let pooled = ((sb * sb + sa * sa) / 2.0).sqrt();
-        let before_med = median(before);
-        let min_eff = if before_med > 0.0 { (before_med * min_change_frac).max(min_abs) } else { min_abs };
-        (pooled, hl.diff.abs().max(min_eff))
-    };
-
-    if sigma <= 0.0 || target_effect <= 0.0 {
-        return comb_floor;
-    }
-
-    let k = active_metrics.max(1) as f64;
-    let alpha_adj = (ALPHA / k).clamp(1e-9, ALPHA);
-    let z_alpha = normal_quantile(1.0 - alpha_adj / 2.0);
-    let z_power = 0.841_621_23; // 80% power
-    let are = 0.955; // Pitman ARE of Mann-Whitney vs t-test under Gaussian
-    let ratio = sigma / target_effect;
-    let n_est = (2.0 * (z_alpha + z_power).powi(2) * ratio * ratio / are).ceil();
-    let n_usize = if n_est.is_finite() && n_est > 0.0 { n_est.min(10_000.0) as usize } else { comb_floor };
-    n_usize.max(comb_floor)
-}
-
-/// Robust scale estimate from a slice of `n >= 2` samples without assuming normality.
-fn robust_scale(values: &[f64]) -> f64 {
-    let s = summarize_spread(values);
-    let from_mad = 1.4826 * s.mad;
-    let from_iqr = s.iqr / 1.34898;
-    let primary = from_mad.max(from_iqr);
-    if primary > 0.0 {
-        return primary;
-    }
-    let range = s.max - s.min;
-    if range <= 0.0 {
-        return 0.0;
-    }
-    // Tippett's range divisor d_n for small samples.
-    let d_n = match values.len() {
-        2 => 1.128,
-        3 => 1.693,
-        4 => 2.059,
-        5 => 2.326,
-        6 => 2.534,
-        7 => 2.704,
-        8 => 2.847,
-        n => 2.0 * (n as f64).ln().sqrt().max(1.5),
-    };
-    range / d_n
-}
-
-/// Checks an ordered sequence of runs on one side for a cold start (first run much slower than the
-/// rest) or sustained monotonic drift in time.
-///
-/// `lower_is_better` indicates whether larger values mean slower performance (true for frame times,
-/// duration, pipeline wait/build; false for FPS).
-pub fn detect_drift(
-    values: &[f64],
-    lower_is_better: bool,
-    min_change_frac: f64,
-    is_pipeline_cache: bool,
-) -> Option<DriftFinding> {
-    let n = values.len();
-    if n < 3 {
-        return None;
-    }
-
-    // 1. Cold-start check: first run markedly worse than every subsequent run.
-    let first = values[0];
-    let rest = &values[1..];
-    let rest_summary = summarize_spread(rest);
-    if lower_is_better {
-        if is_pipeline_cache {
-            // Cold shader/pipeline cache: first run has large wait/build ms while later runs hit cache.
-            if first > rest_summary.max && first >= 50.0 && first >= 3.0 * rest_summary.median.max(1.0) {
-                let excess_pct = if rest_summary.median > 0.0 {
-                    ((first - rest_summary.median) / rest_summary.median) * 100.0
-                } else {
-                    100.0
-                };
-                return Some(DriftFinding::ColdStart {
-                    first_value: first,
-                    rest_median: rest_summary.median,
-                    excess_pct,
-                });
-            }
-            return None;
-        }
-        if rest_summary.median > 0.0 && first > rest_summary.max {
-            let excess = (first - rest_summary.median) / rest_summary.median;
-            let rest_scale = robust_scale(rest).max((rest_summary.max - rest_summary.min) / 2.0);
-            let min_rel = (1.5 * min_change_frac).max(0.05);
-            if excess >= min_rel && (first - rest_summary.median) > 3.0 * rest_scale {
-                return Some(DriftFinding::ColdStart {
-                    first_value: first,
-                    rest_median: rest_summary.median,
-                    excess_pct: excess * 100.0,
-                });
-            }
-        }
-    } else if rest_summary.median > 0.0 && first < rest_summary.min {
-        // Higher-is-better (e.g. FPS): cold start means first run has markedly lower FPS.
-        let deficit = (rest_summary.median - first) / rest_summary.median;
-        let rest_scale = robust_scale(rest).max((rest_summary.max - rest_summary.min) / 2.0);
-        let min_rel = (1.5 * min_change_frac).max(0.05);
-        if deficit >= min_rel && (rest_summary.median - first) > 3.0 * rest_scale {
-            return Some(DriftFinding::ColdStart {
-                first_value: first,
-                rest_median: rest_summary.median,
-                excess_pct: deficit * 100.0,
-            });
-        }
-    }
-
-    // 2. Monotonic drift across `n >= 4` runs via Spearman rank correlation.
-    if n >= 4 && !is_pipeline_cache {
-        let rho = spearman_rank_correlation(values)?;
-        let threshold = match n {
-            4 => 0.999,
-            5 => 0.899,
-            _ => 0.82,
-        };
-        let med = median(values);
-        let change_frac = if med > 0.0 { (values[n - 1] - values[0]).abs() / med } else { 0.0 };
-        if rho.abs() >= threshold && change_frac >= 0.05 {
-            let getting_slower = if lower_is_better { rho > 0.0 } else { rho < 0.0 };
-            return Some(DriftFinding::MonotonicDrift {
-                spearman_rho: rho,
-                getting_slower,
-                change_pct: change_frac * 100.0,
-            });
-        }
-    }
-    None
-}
-
-fn spearman_rank_correlation(values: &[f64]) -> Option<f64> {
-    let n = values.len();
-    if n < 3 {
-        return None;
-    }
-    let mut indexed: Vec<(usize, f64)> = values.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| a.1.total_cmp(&b.1));
-    if indexed[0].1 == indexed[n - 1].1 {
-        return None;
-    }
-    let mut ranks = vec![0.0f64; n];
-    let mut i = 0;
-    while i < n {
-        let mut j = i + 1;
-        while j < n && indexed[j].1 == indexed[i].1 {
-            j += 1;
-        }
-        let avg_rank = (i + 1 + j) as f64 / 2.0;
-        for item in &indexed[i..j] {
-            ranks[item.0] = avg_rank;
-        }
-        i = j;
-    }
-    let mean = (n + 1) as f64 / 2.0;
-    let mut cov = 0.0;
-    let mut var_x = 0.0;
-    let mut var_y = 0.0;
-    for (idx, &ry) in ranks.iter().enumerate() {
-        let dx = (idx + 1) as f64 - mean;
-        let dy = ry - mean;
-        cov += dx * dy;
-        var_x += dx * dx;
-        var_y += dy * dy;
-    }
-    if var_x <= 0.0 || var_y <= 0.0 { None } else { Some(cov / (var_x * var_y).sqrt()) }
-}
-
 pub fn binomial_u128(n: usize, k: usize) -> u128 {
     let k = k.min(n.saturating_sub(k));
     let mut res = 1u128;
@@ -623,7 +730,6 @@ fn binomial_f64(n: usize, k: usize) -> f64 {
     res
 }
 
-/// Complementary standard normal CDF `P(Z >= z)` for `z >= 0` (Abramowitz & Stegun 7.1.26, error < 1.5e-7).
 fn normal_upper_tail(z: f64) -> f64 {
     let x = z.abs() / std::f64::consts::SQRT_2;
     let t = 1.0 / (1.0 + 0.327_591_1 * x);
@@ -634,8 +740,7 @@ fn normal_upper_tail(z: f64) -> f64 {
     0.5 * erfc_x
 }
 
-/// Inverse standard normal CDF (Acklam's rational approximation, relative error < 1.15e-9).
-fn normal_quantile(p: f64) -> f64 {
+pub(crate) fn normal_quantile(p: f64) -> f64 {
     let p = p.clamp(1e-15, 1.0 - 1e-15);
     const A: [f64; 6] = [
         -3.969_683_028_665_376e1,

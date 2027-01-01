@@ -3,8 +3,9 @@
 //! rendering for [`crate::image_diff`].
 
 use crate::image_diff::{
-    DecodedImage, DiffRegion, ImageDiffError, ImageDiffReason, oklab100_dist, srgb_to_oklab,
+    DiffRegion, ImageDiffError, ImageDiffReason, oklab100_dist, rgb_to_oklab_with_profile,
 };
+use crate::png_decode::DecodedImage;
 use png::{BitDepth, ColorType, Encoder};
 use std::collections::VecDeque;
 
@@ -122,7 +123,7 @@ pub(crate) fn diagnose_difference(
                 [ap[2], ap[0], ap[1]], // BRG
             ];
             for (p_idx, [pr, pg, pb]) in perms.iter().enumerate() {
-                let plab = srgb_to_oklab(*pr, *pg, *pb);
+                let plab = rgb_to_oklab_with_profile(*pr, *pg, *pb, &act_img.colour);
                 swap_sums[p_idx] += f64::from(oklab100_dist(rlab, plab));
             }
         }

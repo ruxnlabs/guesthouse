@@ -9,14 +9,18 @@ pub mod facts;
 pub mod format;
 mod image_diag;
 pub mod image_diff;
+mod png_decode;
 pub mod run;
+mod run_frames;
 pub mod stats;
+mod stats_drift;
 
 pub use compare::{
-    ComparabilityWarning, CompareOptions, CompareReport, CompareVerdict, MetricComparison, MetricId,
-    MetricVerdict, SideSummary, WarningKind, compare_runs,
+    ComparabilityWarning, CompareError, CompareOptions, CompareReport, CompareVerdict, FamilyPolicy,
+    MetricComparison, MetricId, MetricVerdict, MissingMetric, SideSummary, WarningKind, WorseBy,
+    compare_runs, try_compare_runs,
 };
-pub use facts::{FactChanges, HotspotGrowth, SideFacts};
+pub use facts::{FactChanges, FactRegression, HotspotGrowth, SideFacts};
 pub use format::format_compare_text;
 pub use image_diff::{
     AlphaDiffStats, COLOR_SPACE_NAME, DiffRegion, ImageDiffError, ImageDiffOptions, ImageDiffReason,

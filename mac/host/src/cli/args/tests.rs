@@ -283,11 +283,22 @@ fn parses_pause_continue_ssh_shell_screen_app_and_forward_list_auto() {
         Command::Lens(crate::cli::lens_tool::LensCommand::Compare(_))
     ));
     assert!(matches!(
-        parse(&s(&["lens", "image-diff", "ref.png", "act.png", "--tolerance", "4"])).unwrap(),
+        parse(&s(&[
+            "lens",
+            "image-diff",
+            "ref.png",
+            "act.png",
+            "--tolerance",
+            "4",
+            "--out",
+            "d.png",
+            "--force"
+        ]))
+        .unwrap(),
         Command::Lens(crate::cli::lens_tool::LensCommand::ImageDiff(_))
     ));
     assert!(matches!(
-        parse(&s(&["lens", "picture", "vm", "shot.png"])).unwrap(),
+        parse(&s(&["lens", "picture", "vm", "shot.png", "--force"])).unwrap(),
         Command::Lens(crate::cli::lens_tool::LensCommand::Picture(_))
     ));
 }

@@ -2,17 +2,18 @@
 //! Perceptual PNG comparison for rendered frames (8-bit and 16-bit, alpha reported separately).
 //!
 //! Colour differences are measured in OKLab multiplied by 100 (`oklab_100`, where 0 is identical
-//! and 100 is black-to-white). With `tolerance > 0`, 1-pixel edge shifts (symmetric 3x3 Hausdorff
-//! distance) and low-amplitude zero-mean dithering (3x3 local average) are tolerated so benign
+//! and 100 is black-to-white). With `tolerance > 0`, a 1-pixel coherent structural edge shift
+//! (one uniform displacement over the unmasked 3x3 block where both images have an edge) and
+//! low-amplitude zero-mean dithering (unmasked 3x3 local average) are tolerated so benign
 //! rasterization differences do not cry wolf, while black/solid outputs, missing objects, garbled
 //! blocks, swapped channels, wrong colours, upside-down frames, old frames, and alpha errors are
-//! caught and diagnosed.
+//! caught and diagnosed. Strict mode (`tolerance == 0`) compares exact canonical 16-bit integers
+//! (8-bit widened by `* 257`) across all four channels including fully transparent pixels.
 
 use crate::image_diag::{diagnose_difference, find_diff_regions, render_diff_png};
-use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
+use crate::png_decode::{ColourProfile, DecodedImage, decode_png, srgb_to_linear};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
-use std::io::Cursor;
 
 /// Colour space identifier reported in text and JSON output.
 pub const COLOR_SPACE_NAME: &str = "oklab_100";
@@ -24,8 +25,6 @@ pub const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 /// Maximum total pixels accepted (16.7 MP, covers 4K and 5K while bounding guest-input memory).
 pub const MAX_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
-/// Maximum memory `png::Decoder` may allocate while decoding a frame (160 MiB).
-const MAX_DECODED_BYTES: usize = 160 * 1024 * 1024;
 /// Maximum number of `--ignore` rectangles accepted.
 pub const MAX_IGNORE_RECTS: usize = 256;
 
@@ -51,7 +50,7 @@ impl Rect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageDiffOptions {
     /// Perceptual tolerance in `oklab_100` units (`0.0..=100.0`, default `3.0`).
-    /// Setting `0.0` disables 1-pixel edge-shift and dithering slack.
+    /// Setting `0.0` switches to strict canonical 16-bit integer comparison.
     pub tolerance: f64,
     /// Pixel rectangles excluded from comparison.
     pub ignore: Vec<Rect>,
@@ -163,6 +162,7 @@ pub enum ImageDiffError {
     DecodeFailed { which: &'static str, message: String },
     InvalidDimensions { which: &'static str, width: u32, height: u32 },
     SizeMismatch { ref_width: u32, ref_height: u32, actual_width: u32, actual_height: u32 },
+    ColourProfileMismatch { reference: String, actual: String },
     InvalidOptions(String),
     EncodeFailed(String),
 }
@@ -181,6 +181,10 @@ impl fmt::Display for ImageDiffError {
                 f,
                 "same size needed: reference is {ref_width}x{ref_height}, actual is {actual_width}x{actual_height}"
             ),
+            Self::ColourProfileMismatch { reference, actual } => write!(
+                f,
+                "colour metadata differs (reference is {reference}, actual is {actual}); the two images are marked differently and cannot be compared as they are"
+            ),
             Self::InvalidOptions(msg) => f.write_str(msg),
             Self::EncodeFailed(msg) => write!(f, "could not encode diff PNG: {msg}"),
         }
@@ -188,15 +192,6 @@ impl fmt::Display for ImageDiffError {
 }
 
 impl std::error::Error for ImageDiffError {}
-
-/// Decoded normalized RGBA image (sRGB `0.0..=1.0` for R, G, B and linear `0.0..=1.0` for alpha).
-pub(crate) struct DecodedImage {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) bit_depth: u8,
-    pub(crate) has_alpha: bool,
-    pub(crate) pixels: Vec<[f32; 4]>,
-}
 
 /// Compares two PNG byte slices and optionally renders an annotated 8-bit RGBA diff PNG.
 pub fn diff_png_bytes(
@@ -228,138 +223,14 @@ pub fn diff_png_bytes(
         });
     }
 
+    if ref_img.colour != act_img.colour {
+        return Err(ImageDiffError::ColourProfileMismatch {
+            reference: ref_img.colour.describe(),
+            actual: act_img.colour.describe(),
+        });
+    }
+
     compare_decoded(&ref_img, &act_img, opts)
-}
-
-fn decode_png(which: &'static str, bytes: &[u8]) -> Result<DecodedImage, ImageDiffError> {
-    if bytes.len() > MAX_PNG_BYTES {
-        return Err(ImageDiffError::InputTooLarge { which, bytes: bytes.len(), limit: MAX_PNG_BYTES });
-    }
-    let mut decoder = Decoder::new_with_limits(Cursor::new(bytes), Limits { bytes: MAX_DECODED_BYTES });
-    // Expand 1/2/4-bit grayscale, indexed palette, and tRNS transparency, while keeping 16-bit precision.
-    decoder.set_transformations(Transformations::EXPAND);
-    let mut reader =
-        decoder.read_info().map_err(|e| ImageDiffError::DecodeFailed { which, message: e.to_string() })?;
-    let info = reader.info();
-    let width = info.width;
-    let height = info.height;
-    let pixel_count = (width as usize).saturating_mul(height as usize);
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_DIM
-        || height > MAX_IMAGE_DIM
-        || pixel_count > MAX_IMAGE_PIXELS
-    {
-        return Err(ImageDiffError::InvalidDimensions { which, width, height });
-    }
-    let buf_size = reader.output_buffer_size().filter(|&sz| sz <= MAX_DECODED_BYTES).ok_or_else(|| {
-        ImageDiffError::DecodeFailed { which, message: "decoded image exceeds memory bound".into() }
-    })?;
-    let mut raw = vec![0u8; buf_size];
-    let frame = reader
-        .next_frame(&mut raw)
-        .map_err(|e| ImageDiffError::DecodeFailed { which, message: e.to_string() })?;
-    let data = &raw[..frame.buffer_size()];
-    let bit_depth = match frame.bit_depth {
-        BitDepth::Eight => 8,
-        BitDepth::Sixteen => 16,
-        other => {
-            return Err(ImageDiffError::DecodeFailed {
-                which,
-                message: format!("unsupported decoded bit depth {other:?}"),
-            });
-        }
-    };
-    let has_alpha = matches!(frame.color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
-    let pixels = unpack_pixels(which, data, pixel_count, frame.color_type, bit_depth)?;
-    Ok(DecodedImage { width, height, bit_depth, has_alpha, pixels })
-}
-
-fn unpack_pixels(
-    which: &'static str,
-    data: &[u8],
-    pixel_count: usize,
-    color_type: ColorType,
-    bit_depth: u8,
-) -> Result<Vec<[f32; 4]>, ImageDiffError> {
-    let channels: usize = match color_type {
-        ColorType::Grayscale => 1,
-        ColorType::GrayscaleAlpha => 2,
-        ColorType::Rgb => 3,
-        ColorType::Rgba => 4,
-        other => {
-            return Err(ImageDiffError::DecodeFailed {
-                which,
-                message: format!("unsupported decoded color type {other:?}"),
-            });
-        }
-    };
-    let sample_bytes = if bit_depth == 16 { 2 } else { 1 };
-    let expected = pixel_count
-        .checked_mul(channels)
-        .and_then(|n| n.checked_mul(sample_bytes))
-        .ok_or_else(|| ImageDiffError::DecodeFailed { which, message: "buffer length overflow".into() })?;
-    if data.len() < expected {
-        return Err(ImageDiffError::DecodeFailed { which, message: "truncated pixel data".into() });
-    }
-
-    let mut out = Vec::with_capacity(pixel_count);
-    if bit_depth == 8 {
-        const INV255: f32 = 1.0 / 255.0;
-        let step = channels;
-        for chunk in data[..expected].chunks_exact(step) {
-            let px = match channels {
-                1 => {
-                    let g = chunk[0] as f32 * INV255;
-                    [g, g, g, 1.0]
-                }
-                2 => {
-                    let g = chunk[0] as f32 * INV255;
-                    [g, g, g, chunk[1] as f32 * INV255]
-                }
-                3 => [chunk[0] as f32 * INV255, chunk[1] as f32 * INV255, chunk[2] as f32 * INV255, 1.0],
-                4 => [
-                    chunk[0] as f32 * INV255,
-                    chunk[1] as f32 * INV255,
-                    chunk[2] as f32 * INV255,
-                    chunk[3] as f32 * INV255,
-                ],
-                _ => unreachable!(),
-            };
-            out.push(px);
-        }
-    } else {
-        const INV65535: f32 = 1.0 / 65535.0;
-        let step = channels * 2;
-        let u16_norm = |b0: u8, b1: u8| u16::from_be_bytes([b0, b1]) as f32 * INV65535;
-        for chunk in data[..expected].chunks_exact(step) {
-            let px = match channels {
-                1 => {
-                    let g = u16_norm(chunk[0], chunk[1]);
-                    [g, g, g, 1.0]
-                }
-                2 => {
-                    let g = u16_norm(chunk[0], chunk[1]);
-                    [g, g, g, u16_norm(chunk[2], chunk[3])]
-                }
-                3 => [
-                    u16_norm(chunk[0], chunk[1]),
-                    u16_norm(chunk[2], chunk[3]),
-                    u16_norm(chunk[4], chunk[5]),
-                    1.0,
-                ],
-                4 => [
-                    u16_norm(chunk[0], chunk[1]),
-                    u16_norm(chunk[2], chunk[3]),
-                    u16_norm(chunk[4], chunk[5]),
-                    u16_norm(chunk[6], chunk[7]),
-                ],
-                _ => unreachable!(),
-            };
-            out.push(px);
-        }
-    }
-    Ok(out)
 }
 
 fn compare_decoded(
@@ -373,7 +244,6 @@ fn compare_decoded(
     let tol = opts.tolerance as f32;
     let strict = tol == 0.0;
 
-    // Build ignore mask.
     let mut ignored = vec![false; total_px];
     let mut ignored_pixels = 0u64;
     if !opts.ignore.is_empty() {
@@ -424,10 +294,10 @@ fn compare_decoded(
         return Ok((report, diff_png));
     }
 
-    // Precompute OKLab only when needed: fast exact-equality pass first to see if images are identical.
+    // Fast exact-equality check on canonical 16-bit integer samples.
     let mut all_exact = true;
     for i in 0..total_px {
-        if !ignored[i] && ref_img.pixels[i] != act_img.pixels[i] {
+        if !ignored[i] && ref_img.raw16[i] != act_img.raw16[i] {
             all_exact = false;
             break;
         }
@@ -469,9 +339,11 @@ fn compare_decoded(
         return Ok((report, diff_png));
     }
 
-    // Precompute OKLab coordinates for both images (fast linear pass).
-    let ref_lab: Vec<[f32; 3]> = ref_img.pixels.iter().map(|p| srgb_to_oklab(p[0], p[1], p[2])).collect();
-    let act_lab: Vec<[f32; 3]> = act_img.pixels.iter().map(|p| srgb_to_oklab(p[0], p[1], p[2])).collect();
+    let profile = &ref_img.colour;
+    let ref_lab: Vec<[f32; 3]> =
+        ref_img.pixels.iter().map(|p| rgb_to_oklab_with_profile(p[0], p[1], p[2], profile)).collect();
+    let act_lab: Vec<[f32; 3]> =
+        act_img.pixels.iter().map(|p| rgb_to_oklab_with_profile(p[0], p[1], p[2], profile)).collect();
 
     let mut eff_diff = vec![0.0f32; total_px];
     let mut is_rgb_diff = vec![false; total_px];
@@ -485,9 +357,9 @@ fn compare_decoded(
     let mut alpha_diff_sum = 0.0f64;
     let mut alpha_diff_max = 0.0f32;
 
-    // Dither amplitude cap: high-contrast garbled blocks must never be hidden by the 3x3 mean check.
     let dither_amp_cap = (tol * 2.5).max(tol + 3.0);
     let dither_mean_cap = tol * 0.5;
+    const ALPHA_TO_PCT: f32 = 100.0 / 65535.0;
 
     for y in 0..h {
         for x in 0..w {
@@ -495,45 +367,62 @@ fn compare_decoded(
             if ignored[idx] {
                 continue;
             }
-            let rp = ref_img.pixels[idx];
-            let ap = act_img.pixels[idx];
+            let r16 = ref_img.raw16[idx];
+            let a16 = act_img.raw16[idx];
 
-            // Alpha is measured separately on a 0..=100% scale.
-            let a_delta = (rp[3] - ap[3]).abs() * 100.0;
+            // Alpha is measured separately on a 0..=100% scale (exact canonical 16-bit delta).
+            let a_abs = r16[3].abs_diff(a16[3]);
+            let a_delta = a_abs as f32 * ALPHA_TO_PCT;
             alpha_diff_sum += f64::from(a_delta);
             if a_delta > alpha_diff_max {
                 alpha_diff_max = a_delta;
             }
-            if (strict && a_delta > 0.0) || (!strict && a_delta > tol) {
+            if (strict && a_abs > 0) || (!strict && a_delta > tol) {
                 is_alpha_diff[idx] = true;
                 alpha_diff_count += 1;
             }
 
-            // If both pixels are completely transparent, RGB values are invisible.
-            if rp[3] == 0.0 && ap[3] == 0.0 {
+            if strict {
+                // Strict mode compares exact canonical 16-bit integers across all pixels,
+                // including fully transparent pixels.
+                if r16[0] == a16[0] && r16[1] == a16[1] && r16[2] == a16[2] {
+                    continue;
+                }
+                let d_eff = oklab100_dist(ref_lab[idx], act_lab[idx]).max(1e-5);
+                eff_diff[idx] = d_eff;
+                rgb_diff_sum += f64::from(d_eff);
+                if d_eff > rgb_diff_max {
+                    rgb_diff_max = d_eff;
+                }
+                is_rgb_diff[idx] = true;
+                rgb_diff_count += 1;
                 continue;
             }
-            if rp[0] == ap[0] && rp[1] == ap[1] && rp[2] == ap[2] {
+
+            // In perceptual mode, completely transparent pixels have no visible RGB colour.
+            if r16[3] == 0 && a16[3] == 0 {
+                continue;
+            }
+            if r16[0] == a16[0] && r16[1] == a16[1] && r16[2] == a16[2] {
                 continue;
             }
 
             let d_raw = oklab100_dist(ref_lab[idx], act_lab[idx]);
-            let d_eff = if strict || d_raw <= tol {
+            let d_eff = if d_raw <= tol {
                 d_raw
+            } else if let Some(d_shift) =
+                coherent_edge_shift_dist(&ref_lab, &act_lab, &ignored, w, h, x, y, tol)
+            {
+                // 1. Coherent structural 1-pixel edge shift (one shift for the unmasked 3x3 block,
+                //    only where both pictures have an edge).
+                d_shift
+            } else if d_raw <= dither_amp_cap {
+                // 2. Low-amplitude zero-mean dithering tolerance over unmasked 3x3 neighbors.
+                let (m_ref, m_act) = mean_3x3_lab_unmasked(&ref_lab, &act_lab, &ignored, w, h, x, y);
+                let d_mean = oklab100_dist(m_ref, m_act);
+                if d_mean <= dither_mean_cap { d_mean } else { d_raw }
             } else {
-                // 1. Symmetric 1-pixel edge-shift tolerance (3x3 Hausdorff distance).
-                let d_shift = symmetric_3x3_dist(&ref_lab, &act_lab, w, h, x, y);
-                if d_shift <= tol {
-                    d_shift
-                } else if d_raw <= dither_amp_cap {
-                    // 2. Low-amplitude zero-mean dithering tolerance (3x3 local average).
-                    let m_ref = mean_3x3_lab(&ref_lab, w, h, x, y);
-                    let m_act = mean_3x3_lab(&act_lab, w, h, x, y);
-                    let d_mean = oklab100_dist(m_ref, m_act);
-                    if d_mean <= dither_mean_cap { d_mean } else { d_raw.min(d_shift) }
-                } else {
-                    d_raw.min(d_shift)
-                }
+                d_raw
             };
 
             eff_diff[idx] = d_eff;
@@ -541,7 +430,7 @@ fn compare_decoded(
             if d_eff > rgb_diff_max {
                 rgb_diff_max = d_eff;
             }
-            if (strict && d_eff > 0.0) || (!strict && d_eff > tol) {
+            if d_eff > tol {
                 is_rgb_diff[idx] = true;
                 rgb_diff_count += 1;
             }
@@ -569,7 +458,7 @@ fn compare_decoded(
         let a_diffs: Vec<f32> = (0..total_px)
             .map(|i| {
                 if is_alpha_diff[i] {
-                    (ref_img.pixels[i][3] - act_img.pixels[i][3]).abs() * 100.0
+                    ref_img.raw16[i][3].abs_diff(act_img.raw16[i][3]) as f32 * ALPHA_TO_PCT
                 } else {
                     0.0
                 }
@@ -581,7 +470,6 @@ fn compare_decoded(
     };
     let largest_alpha_region_px = alpha_regions.first().map_or(0, |r| r.differing_pixels);
 
-    // Decide whether RGB or alpha differences are meaningful (catching tiny >= 4x4 missing objects even on 4K).
     let small_image = compared_pixels < 1_600;
     let rgb_triggers = if strict {
         rgb_diff_count > 0
@@ -625,8 +513,7 @@ fn compare_decoded(
         (ImageVerdict::Different, reason, text)
     };
 
-    let report_regions =
-        if regions.is_empty() && verdict == ImageVerdict::Different { alpha_regions } else { regions };
+    let report_regions = if reason == ImageDiffReason::AlphaDiffers { alpha_regions } else { regions };
 
     let diff_png = if opts.render_diff_png {
         Some(render_diff_png(ref_img, &ignored, &eff_diff, &is_alpha_diff, &report_regions, tol)?)
@@ -659,76 +546,183 @@ fn compare_decoded(
     Ok((report, diff_png))
 }
 
+/// Checks whether `(x, y)` lies on a real edge in BOTH images and matches under a single uniform
+/// 1-pixel displacement `(dx, dy)` across the entire unmasked 3x3 block around `(x, y)`.
+///
+/// Masked (`ignored`) pixels are never consulted as neighbors in either edge detection or block
+/// matching. High-contrast structural mismatches (such as checkerboard vs dots or stripes) fail
+/// because no single displacement aligns the 3x3 block.
 #[inline]
-fn symmetric_3x3_dist(
+#[allow(clippy::too_many_arguments)]
+fn coherent_edge_shift_dist(
     ref_lab: &[[f32; 3]],
     act_lab: &[[f32; 3]],
+    ignored: &[bool],
     w: usize,
     h: usize,
     x: usize,
     y: usize,
-) -> f32 {
+    tol: f32,
+) -> Option<f32> {
+    if w < 2 && h < 2 {
+        return None;
+    }
     let x0 = x.saturating_sub(1);
     let x1 = (x + 1).min(w - 1);
     let y0 = y.saturating_sub(1);
     let y1 = (y + 1).min(h - 1);
-    let r_center = ref_lab[y * w + x];
-    let a_center = act_lab[y * w + x];
 
-    let mut min_r_to_a = f32::MAX;
-    let mut min_a_to_r = f32::MAX;
+    let center_idx = y * w + x;
+    let r_center = ref_lab[center_idx];
+    let a_center = act_lab[center_idx];
+
+    // Both pictures must exhibit a real local edge among unmasked 3x3 neighbors.
+    let mut ref_contrast = 0.0f32;
+    let mut act_contrast = 0.0f32;
     for ny in y0..=y1 {
         let row = ny * w;
         for nx in x0..=x1 {
             let nidx = row + nx;
-            let d1 = oklab100_dist(r_center, act_lab[nidx]);
-            if d1 < min_r_to_a {
-                min_r_to_a = d1;
+            if ignored[nidx] {
+                continue;
             }
-            let d2 = oklab100_dist(a_center, ref_lab[nidx]);
-            if d2 < min_a_to_r {
-                min_a_to_r = d2;
-            }
+            ref_contrast = ref_contrast.max(oklab100_dist(r_center, ref_lab[nidx]));
+            act_contrast = act_contrast.max(oklab100_dist(a_center, act_lab[nidx]));
         }
     }
-    min_r_to_a.max(min_a_to_r)
+    if ref_contrast <= tol || act_contrast <= tol {
+        return None;
+    }
+
+    const SHIFTS: [(isize, isize); 8] =
+        [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+    let is_border = x == 0 || x + 1 == w || y == 0 || y + 1 == h;
+    let min_pairs: usize = if !is_border && w >= 3 && h >= 3 { 4 } else { 2 };
+
+    let wi = w as isize;
+    let hi = h as isize;
+    let xi = x as isize;
+    let yi = y as isize;
+    let mut best: Option<f32> = None;
+
+    'shift: for &(dx, dy) in &SHIFTS {
+        // Center check: require forward target `(x + dx, y + dy)` to match when in image bounds
+        // (and unmasked). Only at the literal image border where forward is out of bounds, allow
+        // checking reverse `(x - dx, y - dy)`.
+        let fx = xi + dx;
+        let fy = yi + dy;
+        let d_center = if fx >= 0 && fx < wi && fy >= 0 && fy < hi {
+            let fidx = (fy as usize) * w + (fx as usize);
+            if ignored[fidx] {
+                continue 'shift;
+            }
+            let d = oklab100_dist(r_center, act_lab[fidx]);
+            if d > tol {
+                continue 'shift;
+            }
+            d
+        } else {
+            let rx = xi - dx;
+            let ry = yi - dy;
+            if rx < 0 || rx >= wi || ry < 0 || ry >= hi {
+                continue 'shift;
+            }
+            let ridx = (ry as usize) * w + (rx as usize);
+            if ignored[ridx] {
+                continue 'shift;
+            }
+            let d = oklab100_dist(ref_lab[ridx], a_center);
+            if d > tol {
+                continue 'shift;
+            }
+            d
+        };
+
+        // Require the entire unmasked 3x3 block to agree with this single displacement `(dx, dy)`.
+        let mut pairs = 0usize;
+        for py in y0..=y1 {
+            let qy = py as isize + dy;
+            if qy < 0 || qy >= hi {
+                continue;
+            }
+            let p_row = py * w;
+            let q_row = (qy as usize) * w;
+            for px in x0..=x1 {
+                let qx = px as isize + dx;
+                if qx < 0 || qx >= wi {
+                    continue;
+                }
+                let pidx = p_row + px;
+                let qidx = q_row + (qx as usize);
+                if ignored[pidx] || ignored[qidx] {
+                    continue;
+                }
+                if oklab100_dist(ref_lab[pidx], act_lab[qidx]) > tol {
+                    continue 'shift;
+                }
+                pairs += 1;
+            }
+        }
+        if pairs >= min_pairs {
+            best = Some(best.map_or(d_center, |b| b.min(d_center)));
+        }
+    }
+
+    best
 }
 
 #[inline]
-fn mean_3x3_lab(lab: &[[f32; 3]], w: usize, h: usize, x: usize, y: usize) -> [f32; 3] {
+fn mean_3x3_lab_unmasked(
+    ref_lab: &[[f32; 3]],
+    act_lab: &[[f32; 3]],
+    ignored: &[bool],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+) -> ([f32; 3], [f32; 3]) {
     let x0 = x.saturating_sub(1);
     let x1 = (x + 1).min(w - 1);
     let y0 = y.saturating_sub(1);
     let y1 = (y + 1).min(h - 1);
-    let mut s = [0.0f32; 3];
+    let mut sr = [0.0f32; 3];
+    let mut sa = [0.0f32; 3];
     let mut n = 0.0f32;
     for ny in y0..=y1 {
         let row = ny * w;
         for nx in x0..=x1 {
-            let p = lab[row + nx];
-            s[0] += p[0];
-            s[1] += p[1];
-            s[2] += p[2];
+            let idx = row + nx;
+            if ignored[idx] {
+                continue;
+            }
+            let rp = ref_lab[idx];
+            let ap = act_lab[idx];
+            sr[0] += rp[0];
+            sr[1] += rp[1];
+            sr[2] += rp[2];
+            sa[0] += ap[0];
+            sa[1] += ap[1];
+            sa[2] += ap[2];
             n += 1.0;
         }
     }
-    let inv = 1.0 / n;
-    [s[0] * inv, s[1] * inv, s[2] * inv]
+    let inv = 1.0 / n.max(1.0);
+    ([sr[0] * inv, sr[1] * inv, sr[2] * inv], [sa[0] * inv, sa[1] * inv, sa[2] * inv])
 }
 
 #[inline]
-fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+pub(crate) fn rgb_to_oklab_with_profile(r: f32, g: f32, b: f32, profile: &ColourProfile) -> [f32; 3] {
+    linear_to_oklab(profile.to_linear(r), profile.to_linear(g), profile.to_linear(b))
 }
 
 /// Converts sRGB `(r, g, b)` in `[0.0, 1.0]` to perceptual OKLab `(L, a, b)`.
 #[inline]
 pub fn srgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
-    let lr = srgb_to_linear(r);
-    let lg = srgb_to_linear(g);
-    let lb = srgb_to_linear(b);
+    linear_to_oklab(srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b))
+}
 
+#[inline]
+fn linear_to_oklab(lr: f32, lg: f32, lb: f32) -> [f32; 3] {
     let l = (0.412_221_47 * lr + 0.536_332_55 * lg + 0.051_445_993 * lb).cbrt();
     let m = (0.211_903_5 * lr + 0.680_699_5 * lg + 0.107_396_96 * lb).cbrt();
     let s = (0.088_302_46 * lr + 0.281_718_84 * lg + 0.629_978_7 * lb).cbrt();

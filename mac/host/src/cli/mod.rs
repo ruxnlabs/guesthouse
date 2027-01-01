@@ -50,9 +50,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              the .pdb files that --lens-pdb-path names
   lens compare BEFORE.json... --with AFTER.json... [--min-change PCT] [--json]
                              compare two sets of exec --lens --json runs statistically
-  lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--json]
+  lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--force] [--json]
                              compare two PNGs perceptually (8/16-bit, alpha reported separately)
-  lens picture MACHINE OUT.png [--json]
+  lens picture MACHINE OUT.png [--force] [--json]
                              save the current screen of a running machine as a PNG
   cp [-r|--recursive] SRC DST [--json]  copy a file or folder to or from a running guest (MACHINE:PATH <-> local)
   screen MACHINE             open or focus the screen viewer for a running machine
@@ -175,16 +175,23 @@ pub fn report_missing_machines_folder(argv: &[String], out: &mut dyn Write, err:
     if matches!(parse(argv), Ok(Command::McpAgent(_))) {
         return mcp_agent::report_context_error(out);
     }
-    if let Ok(Command::Lens(req)) = parse(argv)
-        && !req.needs_machines_folder()
-    {
-        return match lens_tool::run(None, &req, out, err) {
-            Ok(code) => code,
-            Err(problem) => {
-                let _ = writeln!(err, "{problem}");
-                guesthouse_guest_exec::result::CLI_FAILED
+    if matches!(argv.first().map(String::as_str), Some("lens")) {
+        match parse(argv) {
+            Ok(Command::Lens(req)) if !req.needs_machines_folder() => {
+                return match lens_tool::run(None, &req, out, err) {
+                    Ok(code) => code,
+                    Err(problem) => {
+                        let _ = writeln!(err, "{problem}");
+                        guesthouse_guest_exec::result::CLI_FAILED
+                    }
+                };
             }
-        };
+            Err(problem @ Problem::Usage(_)) => {
+                let _ = writeln!(err, "{problem}");
+                return 2;
+            }
+            _ => {}
+        }
     }
     if wants_json_generic(argv) {
         let _ = writeln!(
@@ -207,6 +214,8 @@ pub fn run_cli_with_io(
     live_stdio: bool,
 ) -> u8 {
     let is_agent_cmd = exec::is_exec(argv) || cp::is_cp(argv);
+    let is_lens_offline =
+        matches!(argv, [a, b, ..] if a == "lens" && matches!(b.as_str(), "compare" | "image-diff"));
     if is_agent_cmd || matches!(argv.first().map(String::as_str), Some("mcp-agent")) {
         let _ = guesthouse_relay::signal::watch_for_end();
     }
@@ -228,6 +237,9 @@ pub fn run_cli_with_io(
                     let _ = writeln!(err, "{problem}");
                 }
                 guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code()
+            } else if is_lens_offline {
+                let _ = writeln!(err, "{problem}");
+                guesthouse_guest_exec::result::CLI_FAILED
             } else {
                 let _ = writeln!(err, "{problem}");
                 1

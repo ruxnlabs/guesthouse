@@ -603,64 +603,62 @@ On macOS, `exec` and `cp` use only the owner-only (`0600`) `<run_dir>/agent-v2.s
 
 ```sh
 guesthouse-vm lens compare BEFORE.json... --with AFTER.json... [--min-change PCT] [--json]
-guesthouse-vm lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--json]
-guesthouse-vm lens picture MACHINE OUT.png [--json]
+guesthouse-vm lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--force] [--json]
+guesthouse-vm lens picture MACHINE OUT.png [--force] [--json]
 ```
 
 #### Comparing runs (`lens compare`)
 
-Pass the JSON files printed by `guesthouse-vm exec ... --lens --json` before and after a change:
+**How to take valid runs (read first):** discard 1–2 warm-up runs before measuring (cold shader caches, JIT, and disk caches skew the first run), and run BEFORE and AFTER **in interleaved order (`A B B A A B B A ...`)** rather than all of one side before all of the other. If all BEFORE runs ran before all AFTER runs, machine drift (heat, caches, background load) looks identical to a real change and causes 50–100 % false alarms even at 1 % drift per run. `lens compare` checks `clock_sync.guest_start_ns` and warns in the first lines whenever run order is blocked (omitting the warning when timestamps are mixed). Passing the same file twice (including symlinks/hardlinks) or two copies sharing `run_id` and `guest_start_ns` is rejected as an error (`125`).
 
 ```sh
 guesthouse-vm lens compare before-1.json before-2.json before-3.json before-4.json before-5.json before-6.json \
   --with after-1.json after-2.json after-3.json after-4.json after-5.json after-6.json
 ```
 
-It extracts each metric that is present in a run: frame p50, frame p95, slowest frame, frames a second (from `frame.times` or `frame.way` timestamps when they cover at least half of the run's frames, so load and shutdown time are left out; otherwise `frames.count / duration_ms`), slow frames a minute, GPU ms per frame (`lens_digest.gpu.frame_ms`), busiest thread ms per frame (`frame.profile.busiest_thread_ms`), pipeline wait ms, pipeline build ms, peak video memory, and `duration_ms`. Beside those numbers, it tracks facts that are not on a scale: `signal`, exit code and exec error, count and kinds of faults (`render.fault`, `gpu.fault`, `gpu.queue_stall`), refused pipelines, `bound` (`gpu`, `cpu`, `wait`), and functions whose time per slow frame grew most.
+It extracts each metric present in a run: frame p50, frame p95, slowest frame, frames a second, slow frames a minute, GPU ms per frame (`lens_digest.gpu.frame_ms`), busiest thread ms per frame (`frame.profile.busiest_thread_ms`), pipeline wait ms, pipeline build ms, peak video memory, and `duration_ms`. FPS and slow frames a minute use active-frame spans from `frame.times` or `frame.way` only when every rendering run on both sides has valid full-coverage (`>= 95 %`) timing; otherwise both sides fall back to `duration_ms` on a common basis and emit a warning. Non-numeric facts tracked alongside numbers: `signal`, exit code and exec error, hard faults (`render.fault`, hard `gpu.fault`, hard `gpu.queue_stall` excluding benign `kosm_close_timeout`/`reader_fence_timeout`), refused pipelines, frame presence, `bound`, and hotspots (compared only within the same per-slow-frame or whole-run scope).
 
-The statistics make no assumption about the shape of the noise:
+The statistics assume no noise distribution:
 
-- Each side is summarized by its median and interquartile range (plus MAD, min and max in `--json`).
-- Each metric uses an exact two-sided Mann-Whitney U permutation test (with exact midrank tie handling via dynamic programming up to 60 total runs) and an exact bootstrap-free Hodges-Lehmann interval for the change (pairwise ratios for positive scales, pairwise differences when a side has zeros).
-- Multiple varying metrics tested together are adjusted with Holm step-down at family-wise `alpha = 0.05`. Metrics that are identical across every run on both sides cannot reject under any permutation and are excluded from the Holm divisor.
-- **Frames inside one run are not independent runs.** A run with 3,000 frames still counts as `n = 1`. One run on either side never produces `slower`, `faster` or `same`; it prints the numbers and returns `unclear`.
-- Verdicts per metric:
-  - `slower` / `faster`: Holm-adjusted `p <= 0.05`, the Hodges-Lehmann interval excludes zero, and the change reaches `--min-change` (default `3` %). Lower is better for every metric except frames a second.
-  - `same`: the exact Hodges-Lehmann interval (at >= 90 % coverage, matching TOST equivalence at `alpha = 0.05`, which requires at least 3 runs a side) lies entirely within `+/-min-change`.
-  - `unclear`: too few runs or too much spread to tell; the output estimates how many runs a side would be needed at the observed spread.
+- **Frames inside one run are not independent runs.** A run with 3,000 frames still counts as `n = 1`.
+- Each side reports median and IQR (plus MAD, min, max in `--json`). Each metric uses an exact two-sided midrank Mann-Whitney U test (exact DP up to `m + n <= 60`; normal approximation above 60, marked `approximate` / `[approx]`) and an exact bootstrap-free Hodges-Lehmann interval inverted from the same midrank test when ties exist so p-value and interval never contradict each other.
+- **Family rule (decided beforehand by the smaller side's run count):**
+  - **Fewer than 4 runs a side:** every numeric metric stays `unclear` (never `slower`, `faster`, or `same`).
+  - **4 or 5 runs a side:** only the primary metric (`frame p50`, or `duration_ms` for a program without frames) is judged alone at `alpha = 0.05`. Other metrics are shown with their change and interval as `not judged` (`needs 6 runs a side`).
+  - **6 or more runs a side:** Holm step-down at `alpha = 0.05` across all eligible metrics (excluding pooled constants and metrics that cannot reject individually for their own run count).
+- **Verdicts:**
+  - `slower` / `faster` on a judged metric: adjusted `p <= 0.05`, the interval excludes 0, and the shift reaches `--min-change` (default `3` %). Lower is better except frames a second.
+  - `same` on a judged metric: `--min-change > 0`, at least 4 runs on both sides, CI coverage `>= 90 %`, and the interval lies strictly inside `(-min-change, +min-change)`. Overall `same` (exit `0`) requires every judged metric to be `same` and no metric missing on one side; otherwise `unclear` (exit `2`) names what is still open (with a runs-needed estimate strictly above the current run count).
+  - **Hard failure facts (`worse_by: "facts"`):** facts alone give exit `1` only for hard failures a good run never has: `crash`, `hang`, `gpu_stall`, `render_fault`, `refused_pipeline`, `program_failed` or a non-zero/different exit code or exec error, and `frames_lost` (frames gone). Both the summary sentence and JSON (`worse_by`: `"metrics"` | `"facts"`) state which caused exit `1`, with `in N of M runs`, and note that chance can do that too when fewer than half of AFTER runs were affected.
 
-`lens compare` warns without silently dropping runs when the sides may not be comparable: different programs, different Lens depths (`none`, `light`, `deep`), host Lens (`lens-events on`) enabled on only one side, lost or dropped Lens events, a cold start on the first run of a side (naming the file), or a monotonic drift in time across a side's runs.
+`lens compare` warns without dropping runs for blocked run order, different programs, different Lens depths, one-sided host Lens, mixed or partial `frame.times`, lost events, `lens.status` `complete: false`, cold starts (naming the file), monotonic time drift, and one-sided or partial metrics.
 
-In a 2,000-pair Monte Carlo simulation using the spreads measured on real Windows VM runs (`frame p50` CV 1.0 %, `p95` 2.5 %, `slowest` 25 %, `fps` 2.0 %, `peak VRAM` 2.0 %, `duration` 1.3 %; and in the 9-metric profile also `GPU ms/frame` 1.5 %, `busiest thread` 2.0 %, `pipeline build` 15 %):
+In a 2,000-pair Monte Carlo simulation with 9 correlated metrics (`0.8` shared + `0.6` independent log-normal factor per run, real-run CVs: `p50` 1.0 %, `p95` 2.5 %, `slowest` 25 %, `fps` 2.0 % inverted, `VRAM` 2.0 %, `duration` 1.3 %, `GPU` 1.5 %, `busiest thread` 2.0 %, `pipeline build` 15 %, frame summaries rounded to 0.1 ms):
 
-| Profile | Runs/side | False `slower`/`faster` (all metrics, true 0 %) | Detect +5 % (`any` / `p50` / `p95` / `fps`) | Detect +10 % (`any` / `p50` / `p95` / `fps`) | Detect +20 % (`any` / `p50` / `p95` / `fps`) |
-|---|---:|---:|---:|---:|---:|
-| 6 metrics (guest Lens) | 3 | 0.00 % | 0.0 / 0.0 / 0.0 / 0.0 % | 0.0 / 0.0 / 0.0 / 0.0 % | 0.0 / 0.0 / 0.0 / 0.0 % |
-| 6 metrics (guest Lens) | 5 | 1.80 % | 100.0 / 99.5 / 45.4 / 65.1 % | 100.0 / 100.0 / 98.4 / 100.0 % | 100.0 / 100.0 / 100.0 / 100.0 % |
-| 6 metrics (guest Lens) | 6 | 0.90 % | 100.0 / 99.9 / 61.7 / 81.5 % | 100.0 / 100.0 / 99.7 / 100.0 % | 100.0 / 100.0 / 100.0 / 100.0 % |
-| 6 metrics (guest Lens) | 8 | 1.40 % | 100.0 / 100.0 / 84.0 / 94.7 % | 100.0 / 100.0 / 100.0 / 100.0 % | 100.0 / 100.0 / 100.0 / 100.0 % |
-| 9 metrics (host + guest) | 3 | 0.00 % | 0.0 / 0.0 / 0.0 / 0.0 % | 0.0 / 0.0 / 0.0 / 0.0 % | 0.0 / 0.0 / 0.0 / 0.0 % |
-| 9 metrics (host + guest) | 5 | 0.00 % | 0.0 / 0.0 / 0.0 / 0.0 % | 0.0 / 0.0 / 0.0 / 0.0 % | 0.0 / 0.0 / 0.0 / 0.0 % |
-| 9 metrics (host + guest) | 6 | 1.60 % | 100.0 / 99.9 / 58.2 / 74.7 % | 100.0 / 100.0 / 99.9 / 100.0 % | 100.0 / 100.0 / 100.0 / 100.0 % |
-| 9 metrics (host + guest) | 8 | 1.70 % | 100.0 / 100.0 / 81.6 / 93.4 % | 100.0 / 100.0 / 100.0 / 100.0 % | 100.0 / 100.0 / 100.0 / 100.0 % |
+| Runs/side | Policy | Correlated null (0 %) | 1 % drift/run, blocked (warned 100 %) | 1 % drift/run, `A B B A` | +5 % `p50` (all / solo) | +5 % `p95` (all / solo) | +10 % `p50` / `p95` (solo) | +20 % `p50` / `p95` (solo) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 | Primary only | 0.00 % | 49.85 % | 0.00 % | 98.3 / 98.2 % | not judged | 100.0 % / not judged | 100.0 % / not judged |
+| 5 | Primary only | 0.00 % | 97.85 % | 0.00 % | 100.0 / 100.0 % | not judged | 100.0 % / not judged | 100.0 % / not judged |
+| 6 | Holm (all) | 0.90 % | 93.40 % | 0.45 % | 99.3 / 99.2 % | 54.0 / 30.2 % | 100.0 / 99.5 % (95.7 %) | 100.0 / 100.0 % (100.0 %) |
+| 8 | Holm (all) | 1.10 % | 100.00 % | 0.70 % | 100.0 / 100.0 % | 80.3 / 66.0 % | 100.0 / 100.0 % (100.0 %) | 100.0 / 100.0 % (100.0 %) |
 
-At 3 runs a side, the smallest possible two-sided permutation p-value is `2 / C(6, 3) = 0.10`, so no distribution-free test can declare `slower` or `faster` at `alpha = 0.05` (though `same` is still possible when the 90 % Hodges-Lehmann interval fits inside `+/-min-change`). At 5 runs a side (`2 / C(10, 5) = 0.00794`), Holm supports up to 6 varying metrics at once; when 7 to 11 metrics vary together (full host + guest capture), take at least 6 runs a side (`2 / C(12, 6) = 0.00216`).
-
-With `--json`, `lens compare` prints a single-line object (`schema_version: 1`):
-`{schema_version, verdict, exit_code, summary, min_change_pct, alpha, before_runs, after_runs, before_files, after_files, active_metrics_tested, metrics: [{metric, label, unit, lower_is_better, before: {n, median, iqr, mad, min, max}, after: {...}, hl_diff, hl_diff_ci, pct_change, pct_ci, ci_level, p_value, p_adjusted, verdict, runs_needed_per_side}], facts: {before, after, signal_changed, signal_worse, exit_changed, exit_worse, faults_changed, faults_worse, refused_pipelines_changed, refused_pipelines_worse, bound_changed, new_hotspots: [{frame, before_ms, after_ms, growth_ms, after_on_ms, after_off_ms, per_slow_frame, is_new}], notes}, warnings: [{kind, side, files, message}]}`.
+With `--json`, `lens compare` prints one line (`schema_version: 1`):
+`{schema_version, verdict, worse_by, exit_code, summary, family_policy, min_change_pct, alpha, before_runs, after_runs, before_files, after_files, active_metrics_tested, metrics: [{metric, label, unit, lower_is_better, before, after, hl_diff, hl_diff_ci, pct_change, pct_ci, ci_level, p_value, p_adjusted, verdict, not_judged_reason, runs_needed_per_side, approximate}], missing_metrics: [{metric, label, present_on, present_runs, total_runs}], facts: {before, after, signal_changed, signal_worse, exit_changed, exit_worse, faults_changed, faults_worse, refused_pipelines_changed, refused_pipelines_worse, frames_lost, bound_changed, regressions: [{kind, before_affected, before_runs, after_affected, after_runs, less_than_half_after, summary}], new_hotspots, notes}, warnings: [{kind, side, files, message}]}`.
 
 #### Comparing rendered pictures (`lens image-diff` and `lens picture`)
 
-A shader or driver bug can draw the wrong image while exiting 0 and raising no Lens fault. `lens image-diff` checks an actual 8-bit or 16-bit PNG against a reference PNG of the same dimensions (mismatched sizes fail cleanly and report both dimensions):
+A shader or driver bug can draw the wrong picture while exiting 0 and raising no Lens fault. `lens image-diff` compares an actual 8-bit or 16-bit PNG against a same-size reference PNG:
 
-- RGB differences are measured in perceptual OKLab scaled by 100 (`oklab_100`: `0` is identical, `100` is black to white). Default `--tolerance` is `3.0`.
-- When `--tolerance > 0`, a 1-pixel edge shift (symmetric 3x3 Hausdorff distance) and low-amplitude zero-mean dithering (3x3 local mean within half the tolerance, capped in amplitude so high-contrast speckle is never hidden) are treated as matching. Pass `--tolerance 0` for strict pixel-for-pixel comparison.
-- Alpha is measured separately on a `0..100` % opacity scale (`alpha` in `--json` and a dedicated `Alpha:` line in text) so an alpha-only regression is still caught while keeping RGB numbers separate.
-- Input sizes and decoded buffers are bounded (64 MiB compressed, 16 MP max, 160 MiB decoded limit) so untrusted PNGs from a guest cannot exhaust memory or panic.
-- When the verdict is `different`, `reason` classifies what went wrong: `black_image`, `single_colour`, `upside_down`, `swapped_channels` (e.g. BGR instead of RGB), `garbled_blocks`, `wrong_colours`, `missing_object`, `old_frame`, or `alpha_differs`, alongside the share of differing pixels, mean and max difference, and bounding boxes of up to 5 largest differing areas.
-- `--ignore X,Y,W,H` (repeatable) masks dynamic areas such as a taskbar, clock, or FPS counter. `--out DIFF.png` writes an 8-bit RGBA visual diff over a dimmed reference with red-to-yellow heat for differing RGB pixels, magenta for alpha-only differences, and cyan rectangles around the largest differing areas.
+- RGB differences are measured in `oklab_100` (`0` identical, `100` black to white; default `--tolerance` `3.0`).
+- When `--tolerance > 0`, a coherent 1-pixel edge shift (one uniform 1-pixel displacement across the unmasked 3×3 block, only where both images have an edge) and low-amplitude zero-mean dithering (unmasked 3×3 local mean within half the tolerance, amplitude-capped) are forgiven. Masked `--ignore` pixels never act as neighbors.
+- Small-object limit at default tolerance (`> 0`): on images with at least 1,600 compared pixels, isolated differing clusters smaller than 16 pixels (4×4) whose total differing share stays at or below 0.1 % are ignored — so a missing 3×3 object at 1080p is not flagged at default tolerance. Pass `--tolerance 0` to catch single pixels or 3×3 objects.
+- **Strict mode (`--tolerance 0`):** compares exact canonical 16-bit integer samples (8-bit widened by `v * 257`) across all four channels including fully transparent pixels, with no edge-shift, dithering, or cluster-size slack.
+- Alpha is reported separately on a `0..100` % scale (`alpha` in `--json`) and has **no** 1-pixel edge-shift tolerance (shifting a sharp opacity edge by 1 px returns `different` with `alpha_differs`).
+- **Colour metadata and stream validation:** PNGs with incompatible `gAMA`, `sRGB`, `iCCP`, `cHRM`, or `cICP` metadata fail cleanly (`colour_mismatch`, exit `125`) because they are marked differently and cannot be compared as-is. Truncated `IEND` chunks or `IDAT` streams with fewer or extra scanline rows beyond `IHDR` fail with exit `125`. Inputs are bounded (64 MiB compressed, 16 MP, 160 MiB decoded).
+- When `different`, `reason` names `black_image`, `single_colour`, `upside_down`, `swapped_channels`, `garbled_blocks`, `wrong_colours`, `missing_object`, `old_frame`, or `alpha_differs`, with differing share, mean/max diff, and up to 5 largest bounding boxes.
+- **Output file safety (`--out` and `lens picture`):** never follows a symlink, never overwrites an existing file unless `--force` is passed for a regular file, and never overwrites either input (even via another path or hardlink); writes via a sibling temporary file and atomic link/rename.
 
-To take a picture of a running guest on macOS, `guesthouse-vm lens picture MACHINE OUT.png [--json]` grabs the guest's current full screen directly via `guesthouse-frame-snap` over `rmframes` and writes a lossless PNG (it does not require `allow-mcp on`). When automating through `ruxn-mcp` (or on Linux), `guesthouse-vm mcp-screen MACHINE` takes screenshots on stdin with `{"id":1,"op":"screenshot","format":"png","out_path":"OUT.png"}` (requiring `allow-mcp on`). Both capture the whole guest display rather than a single guest window; to compare one application window, mask out the taskbar or chrome with `--ignore X,Y,W,H`, or save a PNG from inside the guest program and copy it out with `guesthouse-vm cp`:
+To capture a running guest's screen on macOS, `guesthouse-vm lens picture MACHINE OUT.png [--force] [--json]` grabs the full display via `guesthouse-frame-snap` over `rmframes` (without needing `allow-mcp on`). Through `ruxn-mcp` (or on Linux), `guesthouse-vm mcp-screen MACHINE` handles `{"id":1,"op":"screenshot","format":"png","out_path":"OUT.png"}`. Both use the screenshot encoder, which converts frames (including HDR half-float) to 8-bit sRGB RGB PNG — it does not preserve HDR precision or source alpha. Both capture the whole guest screen; mask taskbars or HUDs with `--ignore X,Y,W,H`, or save a PNG inside the guest and fetch it with `guesthouse-vm cp`:
 
 ```sh
 guesthouse-vm lens picture win11 actual.png
@@ -668,18 +666,18 @@ guesthouse-vm lens image-diff ref.png actual.png --ignore 0,1040,1920,40 --out d
 ```
 
 With `--json`, `lens image-diff` prints (`schema_version: 1`):
-`{schema_version, verdict, exit_code, reason, reason_text, color_space, tolerance, width, height, reference_bit_depth, actual_bit_depth, compared_pixels, ignored_pixels, differing_pixels, differing_share, mean_diff, max_diff, alpha: {present_in_reference, present_in_actual, differing_pixels, differing_share, mean_diff_pct, max_diff_pct}, regions: [{x, y, width, height, differing_pixels, share, max_diff}], diff_out}` (`diff_out` only when `--out` is passed).
+`{schema_version, verdict, exit_code, reason, reason_text, color_space, tolerance, width, height, reference_bit_depth, actual_bit_depth, compared_pixels, ignored_pixels, differing_pixels, differing_share, mean_diff, max_diff, alpha: {present_in_reference, present_in_actual, differing_pixels, differing_share, mean_diff_pct, max_diff_pct}, regions: [{x, y, width, height, differing_pixels, share, max_diff}], diff_out}`.
 
 #### Exit codes for `lens compare` and `lens image-diff`
 
 | Code | Meaning |
 |---|---|
 | `0` | Nothing got worse (`same` or `faster` for `compare`; `same` for `image-diff`) |
-| `1` | Something got worse (`slower` or a regressed fact for `compare`; `different` for `image-diff`) |
+| `1` | Something got worse (`slower` or a hard regressed fact for `compare`; `different` for `image-diff`) |
 | `2` | Cannot be told (`unclear`), or CLI usage error (usage errors print to stderr with empty stdout) |
-| `125` | Operational error (unreadable file, invalid JSON or PNG, mismatched PNG dimensions, write error) |
+| `125` | Operational error (unreadable/duplicate file, invalid JSON or PNG, mismatched size or colour metadata, output-file refusal, closed stdout pipe) |
 
-`lens picture` uses the regular machine command exit codes (`0` saved, `1` failure, `2` usage error).
+`lens picture` uses regular machine exit codes (`0` saved, `1` failure, `2` usage error).
 
 ## Commands and files for ruxn-mcp
 

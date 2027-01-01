@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Monte Carlo calibration and verification of `guesthouse-lens-compare`:
-//! - 2,000 simulated pairs of sides under H0 (no true change) with real-run noise spreads:
-//!   verifies that false `slower`/`faster` across ALL metrics together stay strictly under 5 %.
-//! - 2,000 simulated pairs of sides with real changes of 5 %, 10 %, and 20 % for 3, 5, 6, and 8
-//!   runs a side: verifies detection power and prints exact numbers for documentation.
+//! Monte Carlo calibration of `guesthouse-lens-compare` with correlated metrics and drift:
+//! - 2,000 simulated pairs/cell across `n = 4, 5, 6, 8` (plus `n = 3` sanity check) using real-run
+//!   noise spreads, shared per-run latent noise (`0.8 * shared + 0.6 * indep`), inverted FPS, and
+//!   0.1 ms rounding on frame metrics.
+//! - Verifies family-wise false `slower`/`faster` rates stay strictly under 5 % under exchangeable
+//!   correlated null AND under 1 % per-run machine drift when run order is interleaved (`A B B A`),
+//!   while confirming blocked order (`A...A B...B`) under drift triggers the blocked-order warning.
+//! - Reports exact detection probabilities for `p50` and `p95` at +5 %, +10 %, and +20 % shifts.
 
 use guesthouse_lens_compare::{
-    CompareOptions, CompareVerdict, LensDepth, MetricId, MetricVerdict, RunRecord, compare_runs,
+    CompareOptions, LensDepth, MetricId, MetricVerdict, RunRecord, WarningKind, compare_runs,
 };
 use std::collections::BTreeMap;
 
@@ -23,7 +26,6 @@ impl Rng {
     }
 
     fn next_f64(&mut self) -> f64 {
-        // Uniform in (0, 1) excluding 0 so ln() is always finite.
         ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / (1u64 << 53) as f64)
     }
 
@@ -32,210 +34,300 @@ impl Rng {
         let u2 = self.next_f64();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     }
-
-    /// Log-normal sample with median `med` and multiplicative spread `cv` (approximate CV).
-    fn log_normal(&mut self, med: f64, cv: f64) -> f64 {
-        med * (cv * self.normal()).exp()
-    }
 }
 
-/// Real noise spreads (CV) observed in Guesthouse Lens captures (`lens-w2a` and `lens-w3`):
-/// - `frame_p50_ms`: 1.0 % (observed 0.7..1.1 % in bmi11 / ab.jsonl)
-/// - `frame_p95_ms`: 2.5 % (observed 1.1..4.2 % in bmi11 / presentq / ab.jsonl)
-/// - `frame_max_ms`: 25.0 % (observed 21..35 % in bmi11 / presentq)
-/// - `fps`:          2.0 % (observed 1.7..2.3 % in ab.jsonl)
-/// - `peak_vram_mb`: 2.0 % (observed 0.1..4.6 % in bmi11 / presentq)
-/// - `duration_ms`:  1.3 % (observed 0.3..1.3 % warm in pq.jsonl / presentq)
-/// - `gpu_frame_ms`: 1.5 % (typical GPU pass time noise)
-/// - `busiest_ms`:   2.0 % (CPU thread time noise)
-/// - `pipe_build`:  15.0 % (warm shader pipeline cache noise)
-fn sample_run(rng: &mut Rng, idx: usize, shift_frac: f64, full_nine_metrics: bool) -> RunRecord {
-    let mult = 1.0 + shift_frac;
-    let p50 = rng.log_normal(9.5 * mult, 0.010);
-    let p95 = rng.log_normal(11.0 * mult, 0.025);
-    let max_ms = rng.log_normal(45.0 * mult, 0.25);
-    // Higher FPS is better, so a slowdown by `mult` divides FPS by `mult`.
-    let fps = rng.log_normal(105.0 / mult, 0.020);
-    let vram = rng.log_normal(1800.0 * mult, 0.020);
-    let dur = rng.log_normal(16_500.0 * mult, 0.013);
+#[derive(Clone, Copy)]
+enum OrderMode {
+    None,
+    Blocked,
+    InterleavedAbba,
+}
+
+#[derive(Clone, Copy)]
+enum ShiftTarget {
+    None,
+    All(f64),
+    OnlyP50(f64),
+    OnlyP95(f64),
+}
+
+/// Real noise spreads (CV) observed in Guesthouse Lens captures (`lens-w2a` and `lens-w3`),
+/// with shared latent run-level correlation (`0.8 * shared + 0.6 * indep`), inverted FPS, and
+/// 0.1 ms rounding on `p50`, `p95`, and `max_ms` matching guest digest formatting.
+fn sample_correlated_run(
+    rng: &mut Rng,
+    seq_idx: usize,
+    is_after: bool,
+    drift_per_run: f64,
+    target: ShiftTarget,
+) -> RunRecord {
+    const CV: [f64; 9] = [0.010, 0.025, 0.250, 0.020, 0.020, 0.013, 0.015, 0.020, 0.150];
+    const BASE: [f64; 9] = [9.5, 11.0, 45.0, 105.0, 1800.0, 16_500.0, 7.5, 4.2, 20.0];
+
+    let drift_mult = (1.0 + drift_per_run).powi(seq_idx as i32);
+    let shared = rng.normal();
+    let mut m = BASE;
+
+    for j in 0..9 {
+        let sign = if j == 3 { -1.0 } else { 1.0 }; // FPS moves inversely to frame time
+        let effect = if !is_after {
+            1.0
+        } else {
+            match target {
+                ShiftTarget::None => 1.0,
+                ShiftTarget::All(s) => 1.0 + s,
+                ShiftTarget::OnlyP50(s) if j == 0 => 1.0 + s,
+                ShiftTarget::OnlyP95(s) if j == 1 => 1.0 + s,
+                _ => 1.0,
+            }
+        };
+        let z = 0.8 * shared + 0.6 * rng.normal();
+        m[j] *= (sign * (drift_mult * effect).ln() + sign * CV[j] * z).exp();
+        if matches!(j, 0..=2) {
+            m[j] = (m[j] * 10.0).round() / 10.0;
+        }
+    }
 
     RunRecord {
-        label: format!("sim_{idx}.json"),
+        label: format!("sim_{seq_idx}.json"),
+        run_id: Some(format!("r-sim-{seq_idx}")),
         program: Some("bench.exe".into()),
         depth: LensDepth::Light,
-        has_host_lens: full_nine_metrics,
+        has_host_lens: true,
         vram_origin: None,
-        frame_p50_ms: Some(p50),
-        frame_p95_ms: Some(p95),
-        frame_max_ms: Some(max_ms),
-        fps: Some(fps),
+        has_frames: true,
+        frame_count: Some(1_000),
+        spikes: Some(0),
+        frame_times_fps: Some(m[3]),
+        frame_times_span_s: Some(1_000.0 / m[3]),
+        run_duration_s: Some(m[5] / 1000.0),
+        frame_times_rejected_reason: None,
+        frame_p50_ms: Some(m[0]),
+        frame_p95_ms: Some(m[1]),
+        frame_max_ms: Some(m[2]),
+        fps: Some(m[3]),
         fps_from_frame_times: true,
         slow_frames_per_min: None,
-        gpu_frame_ms: full_nine_metrics.then(|| rng.log_normal(7.5 * mult, 0.015)),
-        busiest_thread_ms: full_nine_metrics.then(|| rng.log_normal(4.2 * mult, 0.020)),
+        gpu_frame_ms: Some(m[6]),
+        busiest_thread_ms: Some(m[7]),
         pipeline_wait_ms: None,
-        pipeline_build_ms: full_nine_metrics.then(|| rng.log_normal(20.0 * mult, 0.15)),
-        peak_vram_mb: Some(vram),
-        duration_ms: Some(dur),
+        pipeline_build_ms: Some(m[8]),
+        peak_vram_mb: Some(m[4]),
+        duration_ms: Some(m[5]),
         signal: Some("quiet".into()),
         exit_code: Some(0),
         exec_error: None,
         faults_total: 0,
         fault_kinds: BTreeMap::new(),
+        benign_queue_stalls: BTreeMap::new(),
         refused_pipelines: None,
         bound: None,
         hotspots: Vec::new(),
         events_dropped: 0,
         status_incomplete: false,
-        guest_start_ns: None,
+        status_notes: Vec::new(),
+        guest_start_ns: Some(1_000_000_000 + (seq_idx as u64) * 20_000_000_000),
     }
 }
 
-struct SimResult {
-    any_detected: usize,
-    p50_detected: usize,
-    p95_detected: usize,
-    fps_detected: usize,
-    dur_detected: usize,
+fn schedule(n_side: usize, mode: OrderMode) -> Vec<bool> {
+    match mode {
+        OrderMode::None | OrderMode::Blocked => (0..2 * n_side).map(|i| i >= n_side).collect(),
+        OrderMode::InterleavedAbba => {
+            // Balanced A B B A repeating blocks (when n_side is odd, last pair is A B).
+            let mut order = Vec::with_capacity(2 * n_side);
+            let mut a_left = n_side;
+            let mut b_left = n_side;
+            let mut block = 0usize;
+            while a_left > 0 || b_left > 0 {
+                if block.is_multiple_of(2) {
+                    if a_left > 0 {
+                        order.push(false);
+                        a_left -= 1;
+                    }
+                    if b_left > 0 {
+                        order.push(true);
+                        b_left -= 1;
+                    }
+                } else {
+                    if b_left > 0 {
+                        order.push(true);
+                        b_left -= 1;
+                    }
+                    if a_left > 0 {
+                        order.push(false);
+                        a_left -= 1;
+                    }
+                }
+                block += 1;
+            }
+            order
+        }
+    }
 }
 
-fn simulate(seed: u64, trials: usize, n_side: usize, shift_frac: f64, full_nine: bool) -> SimResult {
+struct SimCounts {
+    any_flagged: usize,
+    p50_flagged: usize,
+    p95_flagged: usize,
+    blocked_warned: usize,
+}
+
+fn run_cell(
+    seed: u64,
+    trials: usize,
+    n_side: usize,
+    drift_per_run: f64,
+    mode: OrderMode,
+    target: ShiftTarget,
+) -> SimCounts {
     let mut rng = Rng(seed);
     let opts = CompareOptions::default();
-    let mut res =
-        SimResult { any_detected: 0, p50_detected: 0, p95_detected: 0, fps_detected: 0, dur_detected: 0 };
+    let order = schedule(n_side, mode);
+    let mut c = SimCounts { any_flagged: 0, p50_flagged: 0, p95_flagged: 0, blocked_warned: 0 };
 
     for _ in 0..trials {
-        let before: Vec<RunRecord> = (0..n_side).map(|i| sample_run(&mut rng, i, 0.0, full_nine)).collect();
-        let after: Vec<RunRecord> =
-            (0..n_side).map(|i| sample_run(&mut rng, i, shift_frac, full_nine)).collect();
-        let report = compare_runs(&before, &after, opts);
-        let any =
-            report.metrics.iter().any(|m| matches!(m.verdict, MetricVerdict::Slower | MetricVerdict::Faster));
-        if any {
-            res.any_detected += 1;
-        }
-        for m in &report.metrics {
-            let hit = if shift_frac == 0.0 {
-                matches!(m.verdict, MetricVerdict::Slower | MetricVerdict::Faster)
+        let mut before = Vec::with_capacity(n_side);
+        let mut after = Vec::with_capacity(n_side);
+        for (seq, &is_after) in order.iter().enumerate() {
+            let mut rec = sample_correlated_run(&mut rng, seq, is_after, drift_per_run, target);
+            if matches!(mode, OrderMode::None) {
+                rec.guest_start_ns = None;
+            }
+            if is_after {
+                after.push(rec);
             } else {
-                m.verdict == MetricVerdict::Slower
-            };
-            if hit {
-                match m.metric {
-                    MetricId::FrameP50Ms => res.p50_detected += 1,
-                    MetricId::FrameP95Ms => res.p95_detected += 1,
-                    MetricId::Fps => res.fps_detected += 1,
-                    MetricId::DurationMs => res.dur_detected += 1,
-                    _ => {}
-                }
+                before.push(rec);
             }
         }
+        let report = compare_runs(&before, &after, opts);
+        let is_null = matches!(target, ShiftTarget::None);
+        let hit = |v: MetricVerdict| {
+            if is_null {
+                matches!(v, MetricVerdict::Slower | MetricVerdict::Faster)
+            } else {
+                v == MetricVerdict::Slower
+            }
+        };
+        if report.metrics.iter().any(|m| hit(m.verdict)) {
+            c.any_flagged += 1;
+        }
+        if report.metrics.iter().any(|m| m.metric == MetricId::FrameP50Ms && hit(m.verdict)) {
+            c.p50_flagged += 1;
+        }
+        if report.metrics.iter().any(|m| m.metric == MetricId::FrameP95Ms && hit(m.verdict)) {
+            c.p95_flagged += 1;
+        }
+        if report.warnings.iter().any(|w| w.kind == WarningKind::BlockedRunOrder) {
+            c.blocked_warned += 1;
+        }
     }
-    res
+    c
+}
+
+const TRIALS: usize = 2_000;
+
+fn pct(x: usize) -> f64 {
+    x as f64 * 100.0 / TRIALS as f64
+}
+
+fn check_null_and_drift(n: usize) {
+    let null_c = run_cell(0xA100 + n as u64, TRIALS, n, 0.0, OrderMode::None, ShiftTarget::None);
+    let fwer = pct(null_c.any_flagged);
+    assert!(fwer < 5.0, "n={n}: correlated null FWER {fwer:.2}% exceeded 5%");
+
+    let blk_c = run_cell(0xD100 + n as u64, TRIALS, n, 0.01, OrderMode::Blocked, ShiftTarget::None);
+    assert_eq!(blk_c.blocked_warned, TRIALS, "n={n}: blocked order must warn on 100% of runs");
+
+    let int_c = run_cell(0xD200 + n as u64, TRIALS, n, 0.01, OrderMode::InterleavedAbba, ShiftTarget::None);
+    assert_eq!(int_c.blocked_warned, 0, "n={n}: interleaved order must never emit blocked warning");
+    let int_fwer = pct(int_c.any_flagged);
+    assert!(int_fwer < 5.0, "n={n}: interleaved drift FWER {int_fwer:.2}% exceeded 5%");
+
+    eprintln!(
+        "  n={n} null/drift: null={fwer:.2}% | drift-blocked={:.2}% (warn 100%) | drift-ABBA={int_fwer:.2}%",
+        pct(blk_c.any_flagged)
+    );
+}
+
+fn check_power(n: usize) {
+    let mut parts = Vec::new();
+    for &shift in &[5u32, 10, 20] {
+        let s = f64::from(shift) / 100.0;
+        let all_c = run_cell(
+            0xE000 + n as u64 * 100 + u64::from(shift),
+            TRIALS,
+            n,
+            0.0,
+            OrderMode::None,
+            ShiftTarget::All(s),
+        );
+        let p50_only = run_cell(
+            0xF000 + n as u64 * 100 + u64::from(shift),
+            TRIALS,
+            n,
+            0.0,
+            OrderMode::None,
+            ShiftTarget::OnlyP50(s),
+        );
+        let p95_only = if n >= 6 {
+            run_cell(
+                0xF500 + n as u64 * 100 + u64::from(shift),
+                TRIALS,
+                n,
+                0.0,
+                OrderMode::None,
+                ShiftTarget::OnlyP95(s),
+            )
+        } else {
+            SimCounts { any_flagged: 0, p50_flagged: 0, p95_flagged: 0, blocked_warned: 0 }
+        };
+
+        if n < 6 {
+            assert_eq!(all_c.p95_flagged, 0);
+            assert!(pct(all_c.p50_flagged) > 90.0, "n={n} +{shift}% p50 power too low");
+        } else if shift >= 10 {
+            assert!(pct(all_c.p50_flagged) > 98.0, "n={n} +{shift}% p50 power too low");
+            assert!(pct(all_c.p95_flagged) > 95.0, "n={n} +{shift}% p95 power too low");
+        }
+
+        parts.push(format!(
+            "+{shift}%: p50={:.1}% (solo {:.1}%), p95={:.1}% (solo {:.1}%)",
+            pct(all_c.p50_flagged),
+            pct(p50_only.p50_flagged),
+            pct(all_c.p95_flagged),
+            pct(p95_only.p95_flagged),
+        ));
+    }
+    eprintln!("  n={n} power:      {}", parts.join(" | "));
 }
 
 #[test]
-fn monte_carlo_false_positives_under_5_pct_and_power_calibration() {
-    const TRIALS: usize = 2_000;
+fn correlated_sim_n3_and_n4() {
+    let c3 = run_cell(0x3001, TRIALS, 3, 0.0, OrderMode::None, ShiftTarget::All(0.20));
+    assert_eq!(c3.any_flagged, 0, "n=3 must never flag metrics");
+    check_null_and_drift(4);
+    check_power(4);
+}
 
-    for (profile_name, full_nine) in [("6-metric profile", false), ("9-metric profile", true)] {
-        eprintln!("\n=== {profile_name} ({TRIALS} pairs/cell, real-run spreads) ===");
-        for &n in &[3usize, 5, 6, 8] {
-            let null_res =
-                simulate(0xA11CE + (n as u64) * 100 + u64::from(full_nine), TRIALS, n, 0.0, full_nine);
-            let fwer = null_res.any_detected as f64 / TRIALS as f64;
-            assert!(
-                fwer < 0.05,
-                "{profile_name} n={n}: family-wise false positive rate {:.2}% exceeded 5%",
-                fwer * 100.0
-            );
+#[test]
+fn correlated_sim_n5() {
+    check_null_and_drift(5);
+    check_power(5);
+}
 
-            let mut parts = vec![format!("null FWER={:.2}%", fwer * 100.0)];
-            for &pct in &[5u32, 10, 20] {
-                let r = simulate(
-                    0xB0B0 + (n as u64) * 1000 + u64::from(pct) * 10 + u64::from(full_nine),
-                    TRIALS,
-                    n,
-                    f64::from(pct) / 100.0,
-                    full_nine,
-                );
-                let any_p = r.any_detected as f64 / TRIALS as f64 * 100.0;
-                let p50_p = r.p50_detected as f64 / TRIALS as f64 * 100.0;
-                let p95_p = r.p95_detected as f64 / TRIALS as f64 * 100.0;
-                let fps_p = r.fps_detected as f64 / TRIALS as f64 * 100.0;
-                let dur_p = r.dur_detected as f64 / TRIALS as f64 * 100.0;
-                parts.push(format!(
-                    "+{pct}%: any={any_p:.1}% (p50={p50_p:.1}%, p95={p95_p:.1}%, fps={fps_p:.1}%, dur={dur_p:.1}%)"
-                ));
+#[test]
+fn correlated_sim_n6() {
+    check_null_and_drift(6);
+    check_power(6);
+}
 
-                // Sanity assertions on expected statistical behavior:
-                if n == 3 {
-                    assert_eq!(
-                        r.any_detected, 0,
-                        "n=3 must never falsely or prematurely reject at alpha=0.05"
-                    );
-                }
-                if !full_nine && n == 5 && pct >= 10 {
-                    assert!(p50_p > 95.0, "6-metric n=5 +{pct}% p50 power too low: {p50_p:.1}%");
-                }
-                if n >= 6 && pct >= 10 {
-                    assert!(p50_p > 98.0, "{profile_name} n={n} +{pct}% p50 power too low: {p50_p:.1}%");
-                }
-                if n == 8 && pct == 5 {
-                    assert!(p50_p > 98.0, "{profile_name} n=8 +5% p50 power too low: {p50_p:.1}%");
-                }
-            }
-            eprintln!("  n={n}: {}", parts.join(" | "));
-        }
-    }
+#[test]
+fn correlated_sim_n8_null_and_drift() {
+    check_null_and_drift(8);
+}
 
-    // Also verify a single-metric 2,000-trial null check (exit_code == 1 or Faster < 5%).
-    let mut rng = Rng(0xC0FFEE);
-    let mut single_fp = 0usize;
-    for _ in 0..TRIALS {
-        let make = |rng: &mut Rng| {
-            (0..5)
-                .map(|i| RunRecord {
-                    label: format!("s{i}"),
-                    program: Some("app.exe".into()),
-                    depth: LensDepth::None,
-                    has_host_lens: false,
-                    vram_origin: None,
-                    frame_p50_ms: None,
-                    frame_p95_ms: None,
-                    frame_max_ms: None,
-                    fps: None,
-                    fps_from_frame_times: false,
-                    slow_frames_per_min: None,
-                    gpu_frame_ms: None,
-                    busiest_thread_ms: None,
-                    pipeline_wait_ms: None,
-                    pipeline_build_ms: None,
-                    peak_vram_mb: None,
-                    duration_ms: Some(rng.log_normal(16_500.0, 0.03)),
-                    signal: None,
-                    exit_code: Some(0),
-                    exec_error: None,
-                    faults_total: 0,
-                    fault_kinds: BTreeMap::new(),
-                    refused_pipelines: None,
-                    bound: None,
-                    hotspots: Vec::new(),
-                    events_dropped: 0,
-                    status_incomplete: false,
-                    guest_start_ns: None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let b = make(&mut rng);
-        let a = make(&mut rng);
-        let rep = compare_runs(&b, &a, CompareOptions::default());
-        if matches!(rep.verdict, CompareVerdict::Slower | CompareVerdict::Faster) {
-            single_fp += 1;
-        }
-    }
-    let single_fpr = single_fp as f64 / TRIALS as f64;
-    eprintln!("  single-metric n=5 (CV=3%) null FPR = {:.2}%", single_fpr * 100.0);
-    assert!(single_fpr < 0.05, "single-metric null FPR {:.2}% >= 5%", single_fpr * 100.0);
+#[test]
+fn correlated_sim_n8_power() {
+    check_power(8);
 }

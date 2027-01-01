@@ -2916,6 +2916,7 @@ name = "guesthouse-lens-compare"
 version = "0.28.0"
 dependencies = [
  "base64",
+ "flate2",
  "png 0.18.1",
  "serde",
  "serde_json",

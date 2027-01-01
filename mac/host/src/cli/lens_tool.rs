@@ -10,13 +10,15 @@ use guesthouse_guest_exec::result::CLI_FAILED;
 use guesthouse_lens_compare::image_diff::{DEFAULT_TOLERANCE, MAX_IGNORE_RECTS, MAX_PNG_BYTES};
 use guesthouse_lens_compare::run::MAX_RUN_JSON_BYTES;
 use guesthouse_lens_compare::{
-    CompareOptions, ImageDiffError, ImageDiffOptions, Rect, compare_runs, diff_png_bytes,
-    format_compare_text, format_image_diff_text, parse_run_json,
+    CompareOptions, ImageDiffError, ImageDiffOptions, Rect, diff_png_bytes, format_compare_text,
+    format_image_diff_text, parse_run_json, try_compare_runs,
 };
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -60,6 +62,7 @@ pub struct ImageDiffRequest {
     pub tolerance: f64,
     pub ignore: Vec<Rect>,
     pub out_png: Option<String>,
+    pub force: bool,
     pub json: bool,
 }
 
@@ -70,6 +73,7 @@ impl PartialEq for ImageDiffRequest {
             && self.tolerance.to_bits() == other.tolerance.to_bits()
             && self.ignore == other.ignore
             && self.out_png == other.out_png
+            && self.force == other.force
             && self.json == other.json
     }
 }
@@ -80,6 +84,7 @@ impl Eq for ImageDiffRequest {}
 pub struct PictureRequest {
     pub machine: String,
     pub out_png: String,
+    pub force: bool,
     pub json: bool,
 }
 
@@ -192,6 +197,7 @@ fn parse_image_diff(args: &[String]) -> Result<ImageDiffRequest, Problem> {
     let mut seen_tol = false;
     let mut ignore = Vec::new();
     let mut out_png = None;
+    let mut force = false;
     let mut json = false;
 
     let mut i = 0;
@@ -200,6 +206,10 @@ fn parse_image_diff(args: &[String]) -> Result<ImageDiffRequest, Problem> {
         match word {
             "--json" => {
                 json = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
                 i += 1;
             }
             "--tolerance" => {
@@ -232,6 +242,7 @@ fn parse_image_diff(args: &[String]) -> Result<ImageDiffRequest, Problem> {
                 out_png = Some(raw.to_owned());
             }
             other if other.starts_with("--json=") => return Err(usage("--json takes no value.")),
+            other if other.starts_with("--force=") => return Err(usage("--force takes no value.")),
             other if other.starts_with("--tolerance=") => {
                 return Err(usage("lens image-diff takes --tolerance N, not --tolerance=..."));
             }
@@ -254,23 +265,30 @@ fn parse_image_diff(args: &[String]) -> Result<ImageDiffRequest, Problem> {
     if positional.len() != 2 {
         return Err(usage("lens image-diff needs REFERENCE.png and ACTUAL.png."));
     }
+    if force && out_png.is_none() {
+        return Err(usage("--force requires --out DIFF.png."));
+    }
     Ok(ImageDiffRequest {
         reference: positional.remove(0),
         actual: positional.remove(0),
         tolerance,
         ignore,
         out_png,
+        force,
         json,
     })
 }
 
 fn parse_picture(args: &[String]) -> Result<PictureRequest, Problem> {
     let mut positional = Vec::new();
+    let mut force = false;
     let mut json = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--force" => force = true,
             other if other.starts_with("--json=") => return Err(usage("--json takes no value.")),
+            other if other.starts_with("--force=") => return Err(usage("--force takes no value.")),
             other if other.starts_with('-') => {
                 return Err(usage(format!("Unknown option `{other}` for lens picture.")));
             }
@@ -280,7 +298,7 @@ fn parse_picture(args: &[String]) -> Result<PictureRequest, Problem> {
     if positional.len() != 2 {
         return Err(usage("lens picture needs MACHINE and OUT.png."));
     }
-    Ok(PictureRequest { machine: positional.remove(0), out_png: positional.remove(0), json })
+    Ok(PictureRequest { machine: positional.remove(0), out_png: positional.remove(0), force, json })
 }
 
 fn take_flag_value<'a>(
@@ -341,43 +359,47 @@ pub(crate) fn run(
 }
 
 fn run_compare(req: &CompareRequest, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, Problem> {
-    let mut before = Vec::with_capacity(req.before.len());
-    for path in &req.before {
-        let text = match read_bounded_utf8(Path::new(path), MAX_RUN_JSON_BYTES) {
-            Ok(t) => t,
-            Err(msg) => {
-                emit_error(req.json, "failed", &msg, None, out, err);
-                return Ok(CLI_FAILED);
+    let mut seen_files: HashMap<(u64, u64), String> = HashMap::new();
+    let mut load_side = |paths: &[String]| -> Result<Vec<guesthouse_lens_compare::RunRecord>, String> {
+        let mut records = Vec::with_capacity(paths.len());
+        for path in paths {
+            let p = Path::new(path);
+            let meta = fs::metadata(p).map_err(|e| format!("Could not open {path}: {e}"))?;
+            let id = (meta.dev(), meta.ino());
+            if let Some(prev) = seen_files.insert(id, path.clone()) {
+                return Err(format!("Duplicate input file: `{path}` is the same file as `{prev}`."));
             }
-        };
-        match parse_run_json(path, &text) {
-            Ok(run) => before.push(run),
+            let text = read_bounded_utf8(p, MAX_RUN_JSON_BYTES)?;
+            let run = parse_run_json(path, &text).map_err(|e| e.to_string())?;
+            records.push(run);
+        }
+        Ok(records)
+    };
+
+    let before = match load_side(&req.before) {
+        Ok(v) => v,
+        Err(msg) => {
+            emit_error(req.json, "failed", &msg, None, out, err);
+            return Ok(CLI_FAILED);
+        }
+    };
+    let after = match load_side(&req.after) {
+        Ok(v) => v,
+        Err(msg) => {
+            emit_error(req.json, "failed", &msg, None, out, err);
+            return Ok(CLI_FAILED);
+        }
+    };
+
+    let report =
+        match try_compare_runs(&before, &after, CompareOptions { min_change_pct: req.min_change_pct }) {
+            Ok(r) => r,
             Err(e) => {
                 emit_error(req.json, "failed", &e.to_string(), None, out, err);
                 return Ok(CLI_FAILED);
             }
-        }
-    }
-
-    let mut after = Vec::with_capacity(req.after.len());
-    for path in &req.after {
-        let text = match read_bounded_utf8(Path::new(path), MAX_RUN_JSON_BYTES) {
-            Ok(t) => t,
-            Err(msg) => {
-                emit_error(req.json, "failed", &msg, None, out, err);
-                return Ok(CLI_FAILED);
-            }
         };
-        match parse_run_json(path, &text) {
-            Ok(run) => after.push(run),
-            Err(e) => {
-                emit_error(req.json, "failed", &e.to_string(), None, out, err);
-                return Ok(CLI_FAILED);
-            }
-        }
-    }
 
-    let report = compare_runs(&before, &after, CompareOptions { min_change_pct: req.min_change_pct });
     if req.json {
         let val = serde_json::to_value(&report)
             .map_err(|e| Problem::Failed(format!("Could not serialize report: {e}")))?;
@@ -392,14 +414,24 @@ fn run_compare(req: &CompareRequest, out: &mut dyn Write, err: &mut dyn Write) -
 }
 
 fn run_image_diff(req: &ImageDiffRequest, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, Problem> {
-    let ref_bytes = match read_bounded_bytes(Path::new(&req.reference), MAX_PNG_BYTES) {
+    let ref_path = Path::new(&req.reference);
+    let act_path = Path::new(&req.actual);
+
+    if let Some(out_png) = &req.out_png
+        && let Err(msg) = check_output_target(Path::new(out_png), req.force, &[ref_path, act_path])
+    {
+        emit_error(req.json, "failed", &msg, None, out, err);
+        return Ok(CLI_FAILED);
+    }
+
+    let ref_bytes = match read_bounded_bytes(ref_path, MAX_PNG_BYTES) {
         Ok(b) => b,
         Err(msg) => {
             emit_error(req.json, "failed", &msg, None, out, err);
             return Ok(CLI_FAILED);
         }
     };
-    let act_bytes = match read_bounded_bytes(Path::new(&req.actual), MAX_PNG_BYTES) {
+    let act_bytes = match read_bounded_bytes(act_path, MAX_PNG_BYTES) {
         Ok(b) => b,
         Err(msg) => {
             emit_error(req.json, "failed", &msg, None, out, err);
@@ -424,6 +456,10 @@ fn run_image_diff(req: &ImageDiffRequest, out: &mut dyn Write, err: &mut dyn Wri
             emit_error(req.json, "size_mismatch", &e.to_string(), Some(extra), out, err);
             return Ok(CLI_FAILED);
         }
+        Err(e @ ImageDiffError::ColourProfileMismatch { .. }) => {
+            emit_error(req.json, "colour_mismatch", &e.to_string(), None, out, err);
+            return Ok(CLI_FAILED);
+        }
         Err(e) => {
             emit_error(req.json, "failed", &e.to_string(), None, out, err);
             return Ok(CLI_FAILED);
@@ -431,9 +467,9 @@ fn run_image_diff(req: &ImageDiffRequest, out: &mut dyn Write, err: &mut dyn Wri
     };
 
     if let (Some(out_path), Some(bytes)) = (&req.out_png, &diff_png)
-        && let Err(e) = fs::write(out_path, bytes)
+        && let Err(msg) = write_output_safely(Path::new(out_path), bytes, req.force, &[ref_path, act_path])
     {
-        emit_error(req.json, "failed", &format!("Could not write {out_path}: {e}"), None, out, err);
+        emit_error(req.json, "failed", &msg, None, out, err);
         return Ok(CLI_FAILED);
     }
 
@@ -462,6 +498,11 @@ fn run_picture(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, Problem> {
+    if let Err(msg) = check_output_target(Path::new(&req.out_png), req.force, &[]) {
+        emit_error(req.json, "failed", &msg, None, out, err);
+        return Ok(1);
+    }
+
     let machine = match find_machine(machines, &req.machine) {
         Ok(m) => m,
         Err(e) => {
@@ -503,7 +544,7 @@ fn run_picture(
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let tmp_path =
         run_dir.join(format!("lens-pic-{}-{}.raw", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    let _cleanup = TempFileGuard(tmp_path.clone());
+    let _cleanup = TempFileGuard::new(tmp_path.clone());
 
     let status = match crate::environment::Child::Tool
         .command(&helper)
@@ -543,8 +584,8 @@ fn run_picture(
             return Ok(1);
         }
     };
-    if let Err(e) = fs::write(&req.out_png, &image.bytes) {
-        emit_error(req.json, "failed", &format!("Could not write {}: {e}", req.out_png), None, out, err);
+    if let Err(msg) = write_output_safely(Path::new(&req.out_png), &image.bytes, req.force, &[]) {
+        emit_error(req.json, "failed", &msg, None, out, err);
         return Ok(1);
     }
 
@@ -570,6 +611,114 @@ fn run_picture(
         out.flush()?;
     }
     Ok(0)
+}
+
+/// Validates that `out_path` is not a symlink, not a non-regular file, not an alias of any input
+/// file, and does not already exist unless `force` is set.
+fn check_output_target(out_path: &Path, force: bool, input_paths: &[&Path]) -> Result<(), String> {
+    if out_path.file_name().is_none() {
+        return Err(format!("Invalid output path: {}", out_path.display()));
+    }
+    match fs::symlink_metadata(out_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refusing to write through symlink: {}", out_path.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("Refusing to overwrite non-regular file: {}", out_path.display()));
+            }
+            let target_id = (meta.dev(), meta.ino());
+            for inp in input_paths {
+                if let Ok(in_meta) = fs::metadata(inp)
+                    && (in_meta.dev(), in_meta.ino()) == target_id
+                {
+                    return Err(format!(
+                        "Refusing to overwrite input file {} via {}",
+                        inp.display(),
+                        out_path.display()
+                    ));
+                }
+            }
+            if !force {
+                return Err(format!(
+                    "Output file already exists: {} (pass --force to replace)",
+                    out_path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not inspect {}: {e}", out_path.display())),
+    }
+}
+
+/// Writes `bytes` to a brand-new temporary file beside `out_path` and atomically moves it into
+/// place without ever following symlinks, overwriting inputs, or clobbering existing files unless
+/// `force` is true.
+fn write_output_safely(
+    out_path: &Path,
+    bytes: &[u8],
+    force: bool,
+    input_paths: &[&Path],
+) -> Result<(), String> {
+    check_output_target(out_path, force, input_paths)?;
+
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = {
+        let mut created = None;
+        for _ in 0..32 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".lens-out-{pid}-{seq}.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Could not write {}: {e}", out_path.display())),
+            }
+        }
+        created.ok_or_else(|| format!("Could not create temporary file beside {}", out_path.display()))?
+    };
+
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("Could not write {}: {e}", out_path.display()))?;
+    drop(file);
+
+    if !force {
+        // `hard_link` is atomic, never overwrites an existing entry, and never follows symlinks.
+        match fs::hard_link(&tmp_path, out_path) {
+            Ok(()) => {
+                // Keep `guard` armed so the temporary link is unlinked on drop.
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "Output file already exists: {} (pass --force to replace)",
+                    out_path.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                check_output_target(out_path, false, input_paths)?;
+                fs::rename(&tmp_path, out_path)
+                    .map_err(|re| format!("Could not write {}: {re}", out_path.display()))?;
+                guard.disarm();
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Could not write {}: {e}", out_path.display())),
+        }
+    }
+
+    // Re-check target right before atomic rename so a symlink or input alias is never replaced.
+    check_output_target(out_path, true, input_paths)?;
+    fs::rename(&tmp_path, out_path).map_err(|e| format!("Could not write {}: {e}", out_path.display()))?;
+    guard.disarm();
+    Ok(())
 }
 
 fn emit_error(
@@ -613,11 +762,25 @@ fn read_bounded_utf8(path: &Path, limit: usize) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{}: file is not valid UTF-8", path.display()))
 }
 
-struct TempFileGuard(PathBuf);
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -660,268 +823,5 @@ fn encode_rmfs_to_png(raw: &[u8]) -> Result<guesthouse_mcp_core::encode::Encoded
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cli::run_cli_with_io;
-
-    fn s(words: &[&str]) -> Vec<String> {
-        words.iter().map(|w| (*w).to_owned()).collect()
-    }
-
-    fn make_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-        encode_screenshot(
-            FrameView {
-                pixels: rgba,
-                width: w,
-                height: h,
-                stride: w as usize * 4,
-                format: PixelFormat::Rgba8,
-            },
-            EncodeOptions { format: "png", quality: 100, max_width: None },
-        )
-        .unwrap()
-        .bytes
-    }
-
-    #[test]
-    fn parses_lens_compare_image_diff_and_picture_arguments() {
-        assert_eq!(
-            parse(&s(&["compare", "a1.json", "a2.json", "--with", "b1.json", "--min-change", "5", "--json"]))
-                .unwrap(),
-            LensCommand::Compare(CompareRequest {
-                before: s(&["a1.json", "a2.json"]),
-                after: s(&["b1.json"]),
-                min_change_pct: 5.0,
-                json: true,
-            })
-        );
-        assert!(parse(&s(&["compare", "a1.json"])).is_err());
-        assert!(parse(&s(&["compare", "--with", "b1.json"])).is_err());
-        assert!(parse(&s(&["compare", "a.json", "--with", "b.json", "--min-change", "100"])).is_err());
-
-        assert_eq!(
-            parse(&s(&[
-                "image-diff",
-                "ref.png",
-                "act.png",
-                "--tolerance",
-                "4.5",
-                "--ignore",
-                "10,20,30,40",
-                "--ignore",
-                "0,0,5,5",
-                "--out",
-                "diff.png",
-                "--json"
-            ]))
-            .unwrap(),
-            LensCommand::ImageDiff(ImageDiffRequest {
-                reference: "ref.png".into(),
-                actual: "act.png".into(),
-                tolerance: 4.5,
-                ignore: vec![
-                    Rect { x: 10, y: 20, width: 30, height: 40 },
-                    Rect { x: 0, y: 0, width: 5, height: 5 },
-                ],
-                out_png: Some("diff.png".into()),
-                json: true,
-            })
-        );
-        assert!(parse(&s(&["image-diff", "only_one.png"])).is_err());
-        assert!(parse(&s(&["image-diff", "a.png", "b.png", "--ignore", "1,2,0,4"])).is_err());
-
-        assert_eq!(
-            parse(&s(&["picture", "win11", "shot.png", "--json"])).unwrap(),
-            LensCommand::Picture(PictureRequest {
-                machine: "win11".into(),
-                out_png: "shot.png".into(),
-                json: true
-            })
-        );
-        assert!(parse(&s(&["picture", "win11"])).is_err());
-        assert!(parse(&s(&["bogus"])).is_err());
-    }
-
-    #[test]
-    fn cli_end_to_end_exit_codes_for_compare_image_diff_and_rmfs_encode() {
-        let dir = tempfile::tempdir().unwrap();
-        let make_run = |p: &Path, p50: f64| {
-            let obj = json!({
-                "exit_code": 0,
-                "error": null,
-                "duration_ms": (p50 * 1000.0) as u64,
-                "stdout": "",
-                "stderr": "",
-                "truncated": false,
-                "killed_children": false,
-                "lens_digest": {
-                    "signal": "quiet",
-                    "run_id": "r1",
-                    "own_frame": "bench.exe+0x1",
-                    "frames": {"count": 1000, "p50_ms": p50, "p95_ms": p50 * 1.05, "max_ms": p50 * 1.3, "spikes": 0}
-                },
-                "lens_events": []
-            });
-            fs::write(p, obj.to_string()).unwrap();
-        };
-
-        let mut b_paths = Vec::new();
-        let mut a_paths = Vec::new();
-        for i in 0..5 {
-            let bp = dir.path().join(format!("b{i}.json"));
-            let ap = dir.path().join(format!("a{i}.json"));
-            make_run(&bp, 10.0 + i as f64 * 0.02);
-            make_run(&ap, 12.0 + i as f64 * 0.02);
-            b_paths.push(bp.display().to_string());
-            a_paths.push(ap.display().to_string());
-        }
-
-        // Slower -> exit 1 + valid JSON.
-        let mut argv = vec!["lens".into(), "compare".into()];
-        argv.extend(b_paths.clone());
-        argv.push("--with".into());
-        argv.extend(a_paths.clone());
-        argv.push("--json".into());
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_cli_with_io(dir.path(), &argv, &mut out, &mut err, false);
-        assert_eq!(code, 1, "stderr: {}", String::from_utf8_lossy(&err));
-        let parsed: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(parsed["verdict"], "slower");
-
-        // 1 vs 1 -> unclear -> exit 2.
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_cli_with_io(
-            dir.path(),
-            &["lens".into(), "compare".into(), b_paths[0].clone(), "--with".into(), a_paths[0].clone()],
-            &mut out,
-            &mut err,
-            false,
-        );
-        assert_eq!(code, 2);
-
-        // Missing file -> CLI_FAILED (125).
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_cli_with_io(
-            dir.path(),
-            &[
-                "lens".into(),
-                "compare".into(),
-                "/nonexistent/x.json".into(),
-                "--with".into(),
-                a_paths[0].clone(),
-                "--json".into(),
-            ],
-            &mut out,
-            &mut err,
-            false,
-        );
-        assert_eq!(code, CLI_FAILED);
-        let err_json: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(err_json["error"], "failed");
-
-        // image-diff: same (0), different (1) + --out, size mismatch (125).
-        let p_ref = dir.path().join("ref.png");
-        let p_same = dir.path().join("same.png");
-        let p_blk = dir.path().join("blk.png");
-        let p_small = dir.path().join("small.png");
-        let p_diff = dir.path().join("diff.png");
-        let bright: Vec<u8> = (0..(16 * 16)).flat_map(|_| [200u8, 120, 60, 255]).collect();
-        let black: Vec<u8> = (0..(16 * 16)).flat_map(|_| [0u8, 0, 0, 255]).collect();
-        fs::write(&p_ref, make_png(16, 16, &bright)).unwrap();
-        fs::write(&p_same, make_png(16, 16, &bright)).unwrap();
-        fs::write(&p_blk, make_png(16, 16, &black)).unwrap();
-        fs::write(&p_small, make_png(8, 8, &black[..8 * 8 * 4])).unwrap();
-
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run_cli_with_io(
-                dir.path(),
-                &[
-                    "lens".into(),
-                    "image-diff".into(),
-                    p_ref.display().to_string(),
-                    p_same.display().to_string()
-                ],
-                &mut out,
-                &mut err,
-                false,
-            ),
-            0
-        );
-
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run_cli_with_io(
-                dir.path(),
-                &[
-                    "lens".into(),
-                    "image-diff".into(),
-                    p_ref.display().to_string(),
-                    p_blk.display().to_string(),
-                    "--out".into(),
-                    p_diff.display().to_string(),
-                    "--json".into(),
-                ],
-                &mut out,
-                &mut err,
-                false,
-            ),
-            1
-        );
-        assert!(p_diff.is_file());
-        let diff_json: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(diff_json["verdict"], "different");
-        assert_eq!(diff_json["reason"], "black_image");
-
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run_cli_with_io(
-                dir.path(),
-                &[
-                    "lens".into(),
-                    "image-diff".into(),
-                    p_ref.display().to_string(),
-                    p_small.display().to_string(),
-                    "--json".into(),
-                ],
-                &mut out,
-                &mut err,
-                false,
-            ),
-            CLI_FAILED
-        );
-        let mm_json: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(mm_json["error"], "size_mismatch");
-
-        // RMFS decode helper round-trips BGRA8 into PNG bytes.
-        let mut rmfs = Vec::new();
-        rmfs.extend_from_slice(&RMFS_MAGIC.to_le_bytes());
-        rmfs.extend_from_slice(&2u32.to_le_bytes());
-        rmfs.extend_from_slice(&1u32.to_le_bytes());
-        rmfs.extend_from_slice(&8u32.to_le_bytes());
-        rmfs.extend_from_slice(&0u32.to_le_bytes());
-        rmfs.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
-        let enc = encode_rmfs_to_png(&rmfs).unwrap();
-        assert_eq!((enc.width, enc.height), (2, 1));
-        assert!(enc.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-
-        // lens picture with unknown machine fails cleanly with exit 1.
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run_cli_with_io(
-                dir.path(),
-                &[
-                    "lens".into(),
-                    "picture".into(),
-                    "no-such-vm".into(),
-                    p_diff.display().to_string(),
-                    "--json".into()
-                ],
-                &mut out,
-                &mut err,
-                false,
-            ),
-            1
-        );
-    }
-}
+#[path = "lens_tool_tests.rs"]
+mod tests;
