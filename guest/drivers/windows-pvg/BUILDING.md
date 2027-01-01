@@ -100,6 +100,25 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
   Each packed row lists PID, frame, start and end QPC, context, queue, open serial
   and commit number. A zero commit means no writer was identified. Such frames
   and unmatched events have no row. Long runs retain a sample.
+* `FrameRead` (opcode 12, keyword 2) has `version:u8`, then two groups of
+  `ctx:u16`, `open_serial:u32`, `queue:u16`, `commit_no:u64`, producer first and
+  reader second. The ETW header gives the reader's PID. Include `dwm.exe` when
+  viewing the trace. Winemetal has committed a buffer which lists the surface
+  for reading. At that point the driver takes the latest writer published for
+  the same surface token and helper epoch in the shared GPU synchronization
+  table, before releasing the read hold. This works even when no queue wait
+  was sent. The picture may have changed since encoding or change again before
+  the GPU samples it. A binding alone cannot tell which pixels were used or
+  whether the compositor's result reached the display.
+
+Lens enables the provider across processes. A deep capture keeps a read only
+when its producer matches all four fields of a `FrameCommit` already seen for
+a different PID in the command. Missing shared GPU synchronization, a missing
+or late producer event, or an unstable entry can leave a frame without a read.
+Each `frame.read` row has the eight numbers above in that order. Repeated
+composition keeps the first three distinct reader commits and the latest one.
+Lens samples `frame.way` and its matching reads together, allowing up to 16 KiB
+of JSON for both, including the event envelopes.
 
 A fault says what the driver saw. A warning can be recoverable. A program can
 also get wrong pixels with every call succeeding. Check its exit code

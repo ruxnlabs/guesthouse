@@ -608,7 +608,7 @@ fn the_way_to_a_frame_and_its_timing_survive_packing() {
     use guesthouse_lens_capture::frame_times::FrameTimes;
     let frames = frames_report(&[0, 16, 33], None);
     let row = [42, 2, 16_000_000, 17_000_000, 17, 0, 3, 92];
-    let graphics = Graphics { ways: vec![row; 31], ..Graphics::default() };
+    let graphics = Graphics { ways: vec![FrameWay { row, reads: vec![] }; 31], ..Graphics::default() };
     let lens = with_graphics(0, None, graphics, &frames);
     let event = lens.lens_events.iter().find(|e| e["kind"] == "frame.times").unwrap();
     let times: FrameTimes = serde_json::from_value(event["data"].clone()).unwrap();
@@ -619,4 +619,53 @@ fn the_way_to_a_frame_and_its_timing_survive_packing() {
     assert_eq!(rows[0], json!(row));
     assert_eq!(events.next().unwrap()["data"]["rows"], json!([row]));
     assert!(events.next().is_none());
+    assert!(lens.lens_events.iter().all(|e| e["kind"] != "frame.read"));
+}
+
+#[test]
+fn frame_reads_follow_the_same_sample_even_under_the_wire_limit() {
+    use super::super::etw_render::FrameRead;
+    use guesthouse_lens_capture::MAX_EVENT_LINE_BYTES;
+    let ways: Vec<_> = (1..=301u64)
+        .map(|n| {
+            let qpc = i64::MAX as u64 - 1000 + n;
+            let serial = u64::from(u32::MAX);
+            let commit = u64::MAX - n;
+            let row = [serial, n, qpc, qpc + 1, 65535, 65534, serial, commit];
+            let reads = (1..=4)
+                .map(|k| FrameRead {
+                    qpc: qpc + k,
+                    row: [65535, serial, 65534, commit, 65533, serial - 1, 0, commit - k],
+                })
+                .collect();
+            FrameWay { row, reads }
+        })
+        .collect();
+    for filled in [0, MAX_LENS_EVENTS_BYTES - 5000] {
+        let mut events = vec![json!("x".repeat(filled))];
+        let drops = add_frame_events(&mut events, &ways, &ClockSync::default(), VM_LABEL);
+        assert_eq!(drops, 0);
+        assert!(serde_json::to_vec(&events).unwrap().len() <= MAX_LENS_EVENTS_BYTES);
+        let sample = &events[1..];
+        assert!(serde_json::to_vec(sample).unwrap().len() <= 16 * 1024);
+        assert!(sample.iter().all(|e| serde_json::to_vec(e).unwrap().len() <= MAX_EVENT_LINE_BYTES));
+        let rows = |kind: &str| {
+            sample
+                .iter()
+                .filter(|e| e["kind"] == kind)
+                .flat_map(|e| e["data"]["rows"].as_array().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let frames = rows("frame.way");
+        let reads = rows("frame.read");
+        assert!((2..ways.len()).contains(&frames.len()));
+        assert_eq!(frames.first().unwrap()[1], 1);
+        assert_eq!(frames.last().unwrap()[1], 301);
+        assert_eq!(reads.len(), 4 * frames.len());
+        for f in frames {
+            let matching =
+                reads.iter().filter(|r| [&r[0], &r[1], &r[2], &r[3]] == [&f[4], &f[6], &f[5], &f[7]]);
+            assert_eq!(matching.count(), 4);
+        }
+    }
 }

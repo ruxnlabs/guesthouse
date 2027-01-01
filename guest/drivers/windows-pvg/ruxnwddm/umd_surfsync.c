@@ -625,6 +625,19 @@ static void WINAPI surfsync_on_kosm_commit(unsigned long long token, int is_writ
 	if (!s)
 		return;
 	idx = (UINT)(s - t->slots);
+	// Winemetal has committed a buffer which names this surface for reading.
+	// Take the writer before releasing any pending read hold. It may have
+	// changed since encoding. write_pid names the last write_begin, so only
+	// the tuple protected by gpu_seq can identify the published write.
+	if (!is_write && lens_enabled(LENS_DEEP)) {
+		ULONG wctx, wqueue, wserial, wepoch;
+		ULONG64 wcno;
+
+		if (surfsync_load64(&s->token) == token &&
+		    slot_read_tuple(s, TRUE, &wctx, &wqueue, &wserial, &wepoch, &wcno) &&
+		    wepoch == epoch && surfsync_load64(&s->token) == token)
+			lens_read(wctx, wserial, wqueue, wcno, ctx, serial, commit_no);
+	}
 	slot_unchanged = publish_tuple(t, s, is_write != 0, ctx, 0, serial, epoch, commit_no);
 	if (is_write && (features & KOSM_FEATURE_SHOW_WAIT) &&
 	    mark_surface_commit_dedup(idx, token, serial, epoch, commit_no, slot_unchanged))

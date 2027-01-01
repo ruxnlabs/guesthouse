@@ -146,6 +146,7 @@ pub fn enable_kosm_provider(gpu_handle: CONTROLTRACE_HANDLE) -> Result<(), Strin
 
 /// Enable before the command starts. Even a process over before the first
 /// poll can have failed to create a device. Filter by owner in the consumer.
+/// In deep mode FrameRead also comes from other processes, including dwm.exe.
 pub fn enable_render_provider(gpu_handle: CONTROLTRACE_HANDLE, deep: bool) -> bool {
     let keywords = if deep { 3 } else { 1 };
     // SAFETY: the provider GUID is constant, and no filters or stack are requested.

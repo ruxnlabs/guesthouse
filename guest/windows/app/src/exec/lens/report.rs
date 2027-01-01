@@ -5,6 +5,7 @@ use super::crash::{
 };
 use super::etw_kosm::{KOSM_REGIONS_EVENT_KIND, KosmRegionsReport};
 use super::etw_parse::EtwDropStats;
+use super::etw_render::FrameWay;
 use guesthouse_guest_exec::{ClockSync, ExecError, ExecResultPayload, LensResult};
 use guesthouse_lens_capture::{
     DigestInput, FrameProfileReport, VramSummary, build_digest, is_system_frame, make_v1_event, pack_events,
@@ -100,8 +101,65 @@ pub fn finalize_result(
 pub struct Graphics<'a> {
     pub kosm_regions: Option<&'a KosmRegionsReport>,
     pub faults: super::etw_render::Faults,
-    pub ways: Vec<[u64; 8]>,
+    pub ways: Vec<FrameWay>,
     pub counter_error_ns: Option<[u64; 2]>,
+}
+
+// Keep a frame and its readers together, including on the last thinning
+// for the wire. Packing them independently could leave a reader with no
+// matching frame. The other events have first claim on the guest's budget.
+fn add_frame_events(events: &mut Vec<Value>, ways: &[FrameWay], clock: &ClockSync, vm: &str) -> u32 {
+    use guesthouse_lens_capture::{MAX_EVENT_LINE_BYTES, MAX_LENS_EVENTS_BYTES};
+
+    if ways.is_empty() {
+        return 0;
+    }
+    let used = serde_json::to_vec(events).map_or(MAX_LENS_EVENTS_BYTES, |b| b.len());
+    let limit = MAX_LENS_EVENTS_BYTES.saturating_sub(used).min(16 * 1024);
+    let mut stride = 1;
+    'fit: loop {
+        let mut frames = Vec::new();
+        let mut reads = Vec::new();
+        for (i, way) in ways.iter().enumerate() {
+            if i.is_multiple_of(stride) || i + 1 == ways.len() {
+                frames.push((way.row[2], way.row));
+                reads.extend(way.reads.iter().map(|r| (r.qpc, r.row)));
+            }
+        }
+        reads.sort_unstable_by_key(|r| r.0);
+        let mut sample = Vec::new();
+        // Include both array brackets and the separators between events.
+        let mut bytes = 1;
+        for (kind, group) in [("frame.way", &frames), ("frame.read", &reads)] {
+            for chunk in group.chunks(30) {
+                let ts = super::clock::qpc_to_unix_ns(chunk[0].0, clock);
+                let rows: Vec<_> = chunk.iter().map(|r| &r.1).collect();
+                let event = make_v1_event(
+                    make_event_id(),
+                    ts,
+                    Some(ts),
+                    "guest",
+                    vm,
+                    kind,
+                    None,
+                    None,
+                    json!({"rows":rows}),
+                );
+                let len = serde_json::to_vec(&event).map_or(MAX_EVENT_LINE_BYTES + 1, |b| b.len());
+                bytes += len + 1;
+                if len > MAX_EVENT_LINE_BYTES || bytes > limit {
+                    if frames.len() <= 2 {
+                        return (frames.len().div_ceil(30) + reads.len().div_ceil(30)) as u32;
+                    }
+                    stride *= 2;
+                    continue 'fit;
+                }
+                sample.push(event);
+            }
+        }
+        events.extend(sample);
+        return 0;
+    }
 }
 
 /// Like [`finalize_result`], additionally emitting a separate `vram.kosm_regions` event when
@@ -259,22 +317,6 @@ pub fn finalize_capture(
             json!(window),
         ));
     }
-    // Packed in interface order. Thirty rows fit even at the largest PID,
-    // frame, QPC and commit values Windows and the driver can report.
-    for rows in graphics.ways.chunks(30) {
-        let ts = super::clock::qpc_to_unix_ns(rows[0][2], &clock_sync);
-        events.push(make_v1_event(
-            make_event_id(),
-            ts,
-            Some(ts),
-            "guest",
-            vm_label,
-            "frame.way",
-            None,
-            None,
-            json!({"rows":rows}),
-        ));
-    }
     let mut vram_notable = false;
     if let Some(vram) = vram_summary
         && (vram.peak_bytes > 0 || vram.total_allocs > 0 || vram.live_bytes > 0)
@@ -347,8 +389,10 @@ pub fn finalize_capture(
             json!({ "complete": false, "notes": missing.notes }),
         ));
     }
-    let (packed, packed_dropped) = pack_events(events);
-    let total_dropped = packed_dropped.unwrap_or(0).saturating_add(etw_drops.total());
+    let (mut packed, packed_dropped) = pack_events(events);
+    let frame_drops = add_frame_events(&mut packed, &graphics.ways, &clock_sync, vm_label);
+    let total_dropped =
+        packed_dropped.unwrap_or(0).saturating_add(etw_drops.total()).saturating_add(frame_drops);
 
     let program_failed =
         !crash_detected && result.error.is_none() && result.exit_code.is_some_and(|code| code != 0);

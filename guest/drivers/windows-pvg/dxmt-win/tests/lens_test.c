@@ -55,12 +55,16 @@ static void EventWriteTransfer(REGHANDLE h, const EVENT_DESCRIPTOR *e, LPCGUID a
 	static const char fault[] = "\0Fault\0version\0\004kind\0\004count\0\010detail\0\202\043";
 	static const char frame[] = "\0FrameCommit\0version\0\004frame\0\012ctx\0\006queue\0\006open_serial\0\010"
 		"commit_no\0\012present_tid\0\010present_qpc\0\012";
+	static const char read[] = "\0FrameRead\0version\0\004producer_ctx\0\006producer_open_serial\0\010"
+		"producer_queue\0\006producer_commit_no\0\012reader_ctx\0\006reader_open_serial\0\010"
+		"reader_queue\0\006reader_commit_no\0\012";
+	const char *schema = e->opcode == 10 ? fault : e->opcode == 11 ? frame : read;
 	assert(h == registered && h && !a && !b && n == 3 && e->channel == 11 && e->level == 4);
 	assert(d[0].Reserved == 2 && d[1].Reserved == 1 && !d[2].Reserved);
 	assert(d[1].size == *(const USHORT *)d[1].ptr);
-	assert((e->opcode == 10 && e->keyword == 1) || (e->opcode == 11 && e->keyword == 2));
-	assert(d[1].size == (e->opcode == 10 ? sizeof(fault) : sizeof(frame)) + 1);
-	assert(!memcmp((const char *)d[1].ptr + 2, e->opcode == 10 ? fault : frame, d[1].size - 2));
+	assert(e->opcode >= 10 && e->opcode <= 12 && e->keyword == (e->opcode == 10 ? 1u : 2u));
+	assert(d[1].size == (e->opcode == 10 ? sizeof(fault) : e->opcode == 11 ? sizeof(frame) : sizeof(read)) + 1);
+	assert(!memcmp((const char *)d[1].ptr + 2, schema, d[1].size - 2));
 	assert(d[2].size <= sizeof(payload));
 	memcpy(payload, d[2].ptr, bytes = d[2].size);
 	events++;
@@ -114,7 +118,17 @@ int main(void)
 	assert(events == 7 && payload[2] == 1);
 	lens_present(&present);
 	assert(events == 8 && payload[17] == 0);
+	lens_read(5, 6, 0, 7, 5, 6, 8);
+	lens_read(5, 0, 0, 7, 4, 6, 8);
+	lens_read(5, 6, 0, 0, 4, 6, 8);
+	lens_read(5, 6, 65536, 7, 4, 6, 8);
+	assert(events == 8);
+	lens_read(0x0201, 0x06050403, 0x0807, 0x100f0e0d0c0b0a09ULL,
+		  0x1211, 0x16151413, 0x201f1e1d1c1b1a19ULL);
+	assert(events == 9 && bytes == 33 && payload[0] == 1);
+	for (unsigned i = 1; i < bytes; ++i)
+		assert(payload[i] == ((i == 23 || i == 24) ? 0 : i));
 	lens_unregister();
 	assert(!registered && !lens_keywords);
-	puts("Lens: schemas, keywords, fault rates, UTF-8 and per-surface commits passed");
+	puts("Lens: schemas, keywords, fault rates, UTF-8, per-surface commits and reads passed");
 }

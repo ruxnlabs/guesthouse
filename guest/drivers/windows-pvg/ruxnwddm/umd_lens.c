@@ -24,8 +24,12 @@ static const TRAITS(PROVIDER) traits = {sizeof(traits), PROVIDER};
 #define FAULT_SCHEMA "\0Fault\0version\0\004kind\0\004count\0\010detail\0\202\043"
 #define FRAME_SCHEMA "\0FrameCommit\0version\0\004frame\0\012ctx\0\006queue\0\006open_serial\0\010" \
 	"commit_no\0\012present_tid\0\010present_qpc\0\012"
+#define READ_SCHEMA "\0FrameRead\0version\0\004producer_ctx\0\006producer_open_serial\0\010" \
+	"producer_queue\0\006producer_commit_no\0\012reader_ctx\0\006reader_open_serial\0\010" \
+	"reader_queue\0\006reader_commit_no\0\012"
 static const EVENT(FAULT_SCHEMA) fault_meta = {sizeof(fault_meta) - 1, FAULT_SCHEMA};
 static const EVENT(FRAME_SCHEMA) frame_meta = {sizeof(frame_meta) - 1, FRAME_SCHEMA};
+static const EVENT(READ_SCHEMA) read_meta = {sizeof(read_meta) - 1, READ_SCHEMA};
 
 struct fault_data {
 	UCHAR version, kind;
@@ -42,7 +46,18 @@ struct frame_data {
 	ULONG present_tid;
 	ULONG64 present_qpc;
 };
+
+struct read_data {
+	UCHAR version;
+	struct {
+		USHORT ctx;
+		ULONG serial;
+		USHORT queue;
+		ULONG64 commit;
+	} producer, reader;
+};
 #pragma pack(pop)
+_Static_assert(sizeof(struct read_data) == 33, "Lens FrameRead layout");
 _Static_assert(sizeof(struct frame_data) == 37, "Lens FrameCommit layout");
 _Static_assert(FIELD_OFFSET(struct fault_data, detail) == 6, "Lens Fault layout");
 
@@ -212,4 +227,20 @@ void lens_present(const struct lens_present *p)
 	}
 	ReleaseSRWLockShared(&writer_lock);
 	write_event(11, LENS_DEEP, &frame_meta, sizeof(frame_meta) - 1, &data, sizeof(data));
+}
+
+// The reader's PID is in the ETW header. DXMT has one context per process
+// and submits to queue zero. A context index can be reused after a close.
+void lens_read(ULONG writer_ctx, ULONG writer_serial, ULONG writer_queue, ULONG64 writer_commit,
+	       ULONG reader_ctx, ULONG reader_serial, ULONG64 reader_commit)
+{
+	if (writer_ctx > 0xffffu || reader_ctx > 0xffffu || writer_queue > 0xffffu ||
+	    !writer_serial || !reader_serial || !writer_commit || !reader_commit ||
+	    (writer_ctx == reader_ctx && writer_serial == reader_serial))
+		return;
+	const struct read_data data = {
+		1, {(USHORT)writer_ctx, writer_serial, (USHORT)writer_queue, writer_commit},
+		{(USHORT)reader_ctx, reader_serial, 0, reader_commit},
+	};
+	write_event(12, LENS_DEEP, &read_meta, sizeof(read_meta) - 1, &data, sizeof(data));
 }

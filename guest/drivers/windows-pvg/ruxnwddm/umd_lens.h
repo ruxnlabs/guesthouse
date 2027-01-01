@@ -41,5 +41,7 @@ struct lens_present {
 void lens_begin(struct lens_present *p, ULONG64 token);
 void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit);
 void lens_present(const struct lens_present *p);
+void lens_read(ULONG writer_ctx, ULONG writer_serial, ULONG writer_queue, ULONG64 writer_commit,
+	       ULONG reader_ctx, ULONG reader_serial, ULONG64 reader_commit);
 void umd_lens_error(const char *what, HRESULT hr);
 #endif

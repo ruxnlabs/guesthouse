@@ -74,10 +74,10 @@ impl Faults {
 }
 
 pub const FRAME_COMMIT: u8 = 11;
+pub const FRAME_READ: u8 = 12;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Commit {
-    frame: u64,
     ctx: u16,
     queue: u16,
     serial: u32,
@@ -85,14 +85,14 @@ struct Commit {
 }
 
 fn parse_commit(bytes: &[u8], tid: u32, at: u64) -> Option<(u32, u64, Commit)> {
+    let frame = u64::from_le_bytes(bytes.get(1..9)?.try_into().ok()?);
     let c = Commit {
-        frame: u64::from_le_bytes(bytes.get(1..9)?.try_into().ok()?),
         ctx: u16::from_le_bytes(bytes.get(9..11)?.try_into().ok()?),
         queue: u16::from_le_bytes(bytes.get(11..13)?.try_into().ok()?),
         serial: u32::from_le_bytes(bytes.get(13..17)?.try_into().ok()?),
         number: u64::from_le_bytes(bytes.get(17..25)?.try_into().ok()?),
     };
-    if c.frame == 0 || c.number == 0 || c.serial == 0 {
+    if frame == 0 || c.number == 0 || c.serial == 0 {
         return None;
     }
     if bytes[0] == 0 {
@@ -104,6 +104,35 @@ fn parse_commit(bytes: &[u8], tid: u32, at: u64) -> Option<(u32, u64, Commit)> {
     (origin != 0 && stamp <= at).then_some((origin, stamp, c))
 }
 
+// FrameRead has a version byte and two packed commit identities. These are
+// in frame.read order, which differs from FrameCommit. Ignore appended fields.
+fn parse_read(bytes: &[u8]) -> Option<(Commit, Commit)> {
+    fn side(b: &[u8]) -> Option<Commit> {
+        let c = Commit {
+            ctx: u16::from_le_bytes(b[0..2].try_into().ok()?),
+            serial: u32::from_le_bytes(b[2..6].try_into().ok()?),
+            queue: u16::from_le_bytes(b[6..8].try_into().ok()?),
+            number: u64::from_le_bytes(b[8..16].try_into().ok()?),
+        };
+        (c.serial != 0 && c.number != 0).then_some(c)
+    }
+    let writer = side(bytes.get(1..17)?)?;
+    let reader = side(bytes.get(17..33)?)?;
+    ((writer.ctx, writer.serial) != (reader.ctx, reader.serial)).then_some((writer, reader))
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameRead {
+    pub qpc: u64,
+    pub row: [u64; 8],
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameWay {
+    pub row: [u64; 8],
+    pub reads: Vec<FrameRead>,
+}
+
 #[derive(Debug)]
 struct Present {
     pid: u32,
@@ -111,6 +140,7 @@ struct Present {
     start: u64,
     end: Option<u64>,
     commit: Option<Commit>,
+    reads: Vec<FrameRead>,
 }
 
 /// Bound both incomplete calls and the rows sent to the host. When the run
@@ -129,7 +159,7 @@ impl Ways {
         if self.pending.len() >= 128 {
             self.pending.pop_front();
         }
-        self.pending.push_back(Present { pid, tid, start, end: None, commit: None });
+        self.pending.push_back(Present { pid, tid, start, end: None, commit: None, reads: Vec::new() });
     }
 
     pub fn stop(&mut self, pid: u32, tid: u32, at: u64) {
@@ -148,8 +178,40 @@ impl Ways {
         if let Some(i) = self.pending.iter().rposition(|p| {
             p.pid == pid && p.tid == tid && p.start <= stamp && p.end.is_none_or(|end| stamp <= end)
         }) {
-            self.pending[i].commit = Some(commit);
+            let p = &mut self.pending[i];
+            if p.commit != Some(commit) {
+                p.reads.clear();
+                p.commit = Some(commit);
+            }
             self.take_ready(i);
+        }
+    }
+
+    /// DWM lies outside the command. Keep a read only against an exact
+    /// FrameCommit from the command, even when Present_Stop hasn't arrived.
+    /// Both DDIs report the commit before letting the kernel show the surface.
+    pub fn read(&mut self, reader_pid: u32, qpc: u64, bytes: &[u8]) {
+        let Some((w, r)) = parse_read(bytes) else { return };
+        let mut frames =
+            self.pending.iter_mut().rev().chain(&mut self.last).chain(self.rows.iter_mut().rev());
+        let Some(p) = frames.find(|p| p.pid != reader_pid && p.commit == Some(w)) else { return };
+        let row = [
+            u64::from(w.ctx),
+            u64::from(w.serial),
+            u64::from(w.queue),
+            w.number,
+            u64::from(r.ctx),
+            u64::from(r.serial),
+            u64::from(r.queue),
+            r.number,
+        ];
+        // A paused window can be composed indefinitely. Preserve its first
+        // few distinct readers, then the latest one.
+        if !p.reads.iter().any(|read| read.row == row) {
+            if p.reads.len() == 4 {
+                p.reads.pop();
+            }
+            p.reads.push(FrameRead { qpc, row });
         }
     }
 
@@ -172,7 +234,7 @@ impl Ways {
         self.seen = self.seen.saturating_add(1);
     }
 
-    pub fn rows(self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<[u64; 8]> {
+    pub fn rows(self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<FrameWay> {
         let mut rows: Vec<_> = self
             .rows
             .into_iter()
@@ -182,7 +244,7 @@ impl Ways {
                 // Present_Start also sees calls which never entered the driver. Number
                 // these exactly as frame.times did, even when the DDI count differs.
                 let frame = folder.present_number(p.pid, p.start)?;
-                Some([
+                let row = [
                     u64::from(p.pid),
                     frame,
                     p.start,
@@ -191,10 +253,11 @@ impl Ways {
                     u64::from(c.queue),
                     u64::from(c.serial),
                     c.number,
-                ])
+                ];
+                Some(FrameWay { row, reads: p.reads })
             })
             .collect();
-        rows.sort_unstable_by_key(|r| r[2]);
+        rows.sort_unstable_by_key(|r| r.row[2]);
         rows
     }
 }
@@ -242,6 +305,76 @@ mod tests {
     }
 
     #[test]
+    fn frame_read_uses_the_two_full_commit_identities() {
+        // The same bytes as the driver's host test, including queue zero on the reader.
+        let mut bytes: Vec<u8> = (0..=32).collect();
+        bytes[0] = 1;
+        bytes[23..25].fill(0);
+        for n in 0..bytes.len() {
+            assert!(parse_read(&bytes[..n]).is_none());
+        }
+        let (w, r) = parse_read(&bytes).unwrap();
+        assert_eq!(
+            (w.ctx, w.serial, w.queue, w.number),
+            (0x0201, 0x0605_0403, 0x0807, 0x100f_0e0d_0c0b_0a09)
+        );
+        assert_eq!((r.ctx, r.serial, r.queue, r.number), (0x1211, 0x1615_1413, 0, 0x201f_1e1d_1c1b_1a19));
+        bytes[0] = 2;
+        bytes.push(222);
+        assert_eq!(parse_read(&bytes), Some((w, r)));
+        for range in [3..7, 9..17, 19..23, 25..33] {
+            let mut bad = bytes.clone();
+            bad[range].fill(0);
+            assert!(parse_read(&bad).is_none());
+        }
+        bytes.copy_within(1..7, 17);
+        assert!(parse_read(&bytes).is_none());
+    }
+
+    fn read_event(commit: u64) -> [u8; 33] {
+        let mut bytes = [0; 33];
+        bytes[0] = 1;
+        bytes[3] = 7;
+        bytes[9..17].copy_from_slice(&commit.to_le_bytes());
+        bytes[17] = 3;
+        bytes[19] = 9;
+        bytes[25] = 1;
+        bytes
+    }
+
+    #[test]
+    fn only_a_different_process_reading_a_present_of_this_run_is_kept() {
+        let mut ways = Ways::default();
+        ways.start(42, 4, 10);
+        let mut commit = [0; 25];
+        commit[1] = 1;
+        commit[13] = 7;
+        commit[17] = 2;
+        ways.commit(42, 4, 11, &commit);
+        let mut read = read_event(2);
+        ways.read(42, 12, &read);
+        for i in [1, 3, 7, 9] {
+            read[i] += 1;
+            ways.read(44, 13, &read);
+            read[i] -= 1;
+        }
+        assert!(ways.pending[0].reads.is_empty());
+        ways.read(44, 14, &read);
+        ways.stop(42, 4, 15);
+        ways.read(44, 16, &read);
+        let first = &ways.rows[0].reads;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].qpc, 14);
+        assert_eq!(first[0].row, [0, 7, 0, 2, 3, 9, 0, 1]);
+        for number in 2u64..=1000 {
+            read[25..33].copy_from_slice(&number.to_le_bytes());
+            ways.read(44, number + 16, &read);
+        }
+        let kept: Vec<_> = ways.rows[0].reads.iter().map(|r| r.row[7]).collect();
+        assert_eq!(kept, [1, 2, 3, 1000]);
+    }
+
+    #[test]
     fn long_runs_and_unmatched_presents_stay_bounded() {
         let mut ways = Ways::default();
         for start in 1..=5000 {
@@ -256,14 +389,19 @@ mod tests {
             bytes[1] = 1;
             bytes[13] = 7;
             ways.commit(42, 4, start, &bytes);
-            bytes[17] = 2;
+            bytes[17..25].copy_from_slice(&start.to_le_bytes());
             ways.commit(42, 4, start, &bytes);
             ways.stop(42, 4, start);
+            ways.read(44, start + 1, &read_event(start));
         }
         assert_eq!(ways.seen, 20_000);
         assert!(ways.rows.len() <= 300);
         assert_eq!(ways.rows.first().unwrap().start, 5001);
         assert_eq!(ways.last.as_ref().or_else(|| ways.rows.last()).unwrap().start, 25000);
+        for p in ways.rows.iter().chain(&ways.last) {
+            assert_eq!(p.reads.len(), 1);
+            assert_eq!(p.reads[0].row[3], p.start);
+        }
     }
 
     #[test]
@@ -297,6 +435,7 @@ mod tests {
         }
         bytes.push(222);
         ways.commit(42, 9, 40, &bytes);
-        assert_eq!(ways.rows(&folder), [[42, 2, 20, 26, 7, 0, 77, 31], [42, 3, 30, 35, 7, 0, 77, 31]]);
+        let rows: Vec<_> = ways.rows(&folder).into_iter().map(|w| w.row).collect();
+        assert_eq!(rows, [[42, 2, 20, 26, 7, 0, 77, 31], [42, 3, 30, 35, 7, 0, 77, 31]]);
     }
 }
