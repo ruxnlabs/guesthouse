@@ -64,10 +64,11 @@ pub(crate) struct CommandTime {
 impl CommandTime {
     /// The guest works on its report after the command, and that time is not the command's.
     fn until_the_commands_end(self, sync: Option<&ClockSync>, ahead: Option<i128>) -> Self {
+        let hi = self.to_ns.max(self.from_ns);
         let end = sync.zip(ahead).and_then(|(sync, ahead)| {
             u64::try_from(i128::from(sync.guest_end_ns).saturating_sub(ahead)).ok()
         });
-        Self { to_ns: end.unwrap_or(self.to_ns).clamp(self.from_ns, self.to_ns), ..self }
+        Self { to_ns: end.unwrap_or(hi).clamp(self.from_ns, hi), ..self }
     }
 }
 

@@ -10,7 +10,7 @@ use crate::passes::build_gpu_passes_events;
 use crate::{CommitKey, is_valid_gpu_interval, make_host_event};
 use guesthouse_lens_l0::{
     KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_SHOW,
-    KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_WAIT, KosmLensRow,
+    KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_START_ESTIMATED, KOSM_HOST_LENS_WAIT, KosmLensRow,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -722,10 +722,11 @@ fn build_frame_trace(
             if let Some(fg) = frame_gpu_ns {
                 obj.insert("frame_gpu_ms".into(), json!(round_hundredths_ms(fg)));
             }
-            if commit.what > 0 {
+            let expected_parts = (commit.what & !KOSM_HOST_LENS_START_ESTIMATED) as usize;
+            if expected_parts > 0 {
                 obj.insert("parts".into(), json!(part_count));
-                if commit.what as usize > part_count {
-                    obj.insert("parts_lost".into(), json!(commit.what as usize - part_count));
+                if expected_parts > part_count {
+                    obj.insert("parts_lost".into(), json!(expected_parts - part_count));
                 }
             }
             Value::Object(obj)

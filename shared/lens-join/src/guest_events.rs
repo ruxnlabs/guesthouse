@@ -33,16 +33,28 @@ pub struct GuestFrame {
 pub struct GuestProfileInfo {
     /// Per-PID `busiest_thread_ms` when `frame.profile` carries a `pid`.
     pub busiest_by_pid: BTreeMap<u32, f64>,
-    /// Fallback `busiest_thread_ms` when a single `frame.profile` has no `pid` or applies globally.
+    /// Unscoped `busiest_thread_ms` when `frame.profile` has NO `pid` (used ONLY if a single
+    /// process presented frames; never promoted from a PID-specific profile).
     pub busiest_global: Option<f64>,
     /// Primary guest PID seen in `frame.profile` (for zero-frame runs without `frame.times`).
     pub primary_pid: Option<u32>,
 }
 
 impl GuestProfileInfo {
-    pub fn busiest_for(&self, pid: u32) -> Option<f64> {
-        self.busiest_by_pid.get(&pid).copied().or(self.busiest_global)
+    pub fn busiest_for(&self, pid: u32, single_presenter: bool) -> Option<f64> {
+        self.busiest_by_pid
+            .get(&pid)
+            .copied()
+            .or_else(|| single_presenter.then_some(self.busiest_global).flatten())
     }
+}
+
+/// Decoded guest `frame.times` intervals plus counts of frames excluded for crossing a VM pause or
+/// offset transition.
+#[derive(Debug, Default, Clone)]
+pub struct DecodedFrameTimes {
+    pub by_pid: BTreeMap<u32, Vec<GuestFrame>>,
+    pub excluded_pause_by_pid: BTreeMap<u32, u64>,
 }
 
 /// Extracts all distinct non-zero PIDs declared in guest `frame.times` events, even when clock
@@ -90,9 +102,18 @@ pub fn extract_fallback_guest_pids(events: &[Value]) -> Vec<u32> {
     pids
 }
 
-/// Decodes all guest `frame.times` events into per-PID sorted, deduplicated [`GuestFrame`] lists.
+/// Decodes all guest `frame.times` events into per-PID sorted, deduplicated [`GuestFrame`] lists,
+/// mapping both endpoints of every frame individually and excluding any frame that crosses a VM
+/// pause or uncertain `counter_offset` transition.
 pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32, Vec<GuestFrame>> {
+    decode_frame_times_detailed(events, clock).by_pid
+}
+
+/// Like [`decode_frame_times`], also returning how many frames per PID were excluded because they
+/// crossed a VM pause or uncertain offset jump.
+pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> DecodedFrameTimes {
     let mut by_pid: BTreeMap<u32, Vec<GuestFrame>> = BTreeMap::new();
+    let mut excluded_pause_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
     let mut seen_keys: HashSet<(u32, u64)> = HashSet::new();
     let mut total_frames = 0usize;
 
@@ -122,9 +143,9 @@ pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32,
         if count == 0 || deltas_b64.len() > MAX_DELTAS_B64_BYTES {
             continue;
         }
-        let Some(mut cur_mach) = clock.qpc_to_mach_ns(from_qpc) else {
+        if clock.alignment() == crate::clock::ClockAlignment::None {
             continue;
-        };
+        }
         let Some(raw_bytes) = decode_base64(deltas_b64) else {
             continue;
         };
@@ -134,6 +155,7 @@ pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32,
             continue;
         }
         let entry = by_pid.entry(pid).or_default();
+        let mut cum_ns = 0u64;
         for (idx, delta_units) in deltas.into_iter().enumerate() {
             let Some(dur_ns) = delta_units.checked_mul(unit_ns) else {
                 break;
@@ -141,7 +163,7 @@ pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32,
             if dur_ns > MAX_FRAME_DUR_NS {
                 break;
             }
-            let Some(end_mach) = cur_mach.checked_add(dur_ns) else {
+            let Some(next_cum_ns) = cum_ns.checked_add(dur_ns) else {
                 break;
             };
             // `from_qpc` is Present `first`; `deltas[idx]` spans Present `first + idx` to
@@ -149,17 +171,36 @@ pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32,
             let Some(frame_no) = first.checked_add(idx as u64).and_then(|n| n.checked_add(1)) else {
                 break;
             };
-            if dur_ns > 0 && seen_keys.insert((pid, frame_no)) {
-                entry.push(GuestFrame {
-                    pid,
-                    frame: frame_no,
-                    start_mach_ns: cur_mach,
-                    end_mach_ns: end_mach,
-                    dur_ns,
-                });
-                total_frames += 1;
+            let start = clock.qpc_plus_ns_to_mach_ns(from_qpc, cum_ns);
+            let end = clock.qpc_plus_ns_to_mach_ns(from_qpc, next_cum_ns);
+            cum_ns = next_cum_ns;
+
+            if dur_ns == 0 {
+                continue;
             }
-            cur_mach = end_mach;
+            match (start, end) {
+                (Some(s), Some(e))
+                    if !s.uncertain
+                        && !e.uncertain
+                        && s.segment == e.segment
+                        && e.mach_ns >= s.mach_ns
+                        && e.mach_ns.saturating_sub(s.mach_ns).abs_diff(dur_ns) <= 1_000 =>
+                {
+                    if seen_keys.insert((pid, frame_no)) {
+                        entry.push(GuestFrame {
+                            pid,
+                            frame: frame_no,
+                            start_mach_ns: s.mach_ns,
+                            end_mach_ns: e.mach_ns,
+                            dur_ns,
+                        });
+                        total_frames += 1;
+                    }
+                }
+                _ => {
+                    *excluded_pause_by_pid.entry(pid).or_insert(0) += 1;
+                }
+            }
         }
     }
 
@@ -167,7 +208,7 @@ pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32,
         frames.sort_by_key(|f| (f.start_mach_ns, f.frame));
     }
     by_pid.retain(|_, v| !v.is_empty());
-    by_pid
+    DecodedFrameTimes { by_pid, excluded_pause_by_pid }
 }
 
 /// Reads `busiest_thread_ms` and optional primary PID from guest `frame.profile` events.
@@ -188,8 +229,9 @@ pub fn decode_profile_info(events: &[Value]) -> GuestProfileInfo {
         if let Some(ms) = busiest {
             if let Some(p) = pid {
                 info.busiest_by_pid.entry(p).or_insert(ms);
+            } else {
+                info.busiest_global.get_or_insert(ms);
             }
-            info.busiest_global.get_or_insert(ms);
         }
     }
     info

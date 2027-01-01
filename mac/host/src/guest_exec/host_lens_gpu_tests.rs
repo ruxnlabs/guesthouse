@@ -365,8 +365,12 @@ fn wrong_version_and_cut_off_gpu_ring_files_degrade_safely() {
 
     let mut res3 = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
     add_host_events(&mut res3, &dir.0, "Win11", from_wall, from_mach, false);
-    let dig3 = res3.lens.unwrap().lens_digest.unwrap();
-    assert!(dig3.gpu.and_then(|g| g.busy_pct).is_some());
+    let lens3 = res3.lens.unwrap();
+    // Without a guest PID, `gpu.frames` reports machine-wide activity and leaves `digest.gpu` None.
+    assert_eq!(lens3.lens_digest.unwrap().gpu, None);
+    let gf3 = lens3.lens_events.iter().find(|e| e["kind"] == GPU_FRAMES_KIND).expect("machine gpu.frames");
+    assert_eq!(gf3["data"]["scope"], "machine");
+    assert!(gf3["data"]["busy_pct"].as_u64().is_some());
 }
 
 #[test]
@@ -528,4 +532,20 @@ fn activation_baseline_pipelines_subtract_cleanly_and_ask_error_surfaces_in_stat
     add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
     let lens2 = res2.lens.unwrap();
     assert!(!lens2.lens_events.iter().any(|e| e["kind"] == PIPELINES_KIND));
+}
+
+#[test]
+fn backwards_host_wall_clock_does_not_panic_in_command_time_clamp() {
+    let sync = ClockSync {
+        guest_start_ns: 20_000,
+        guest_end_ns: 25_000,
+        qpc_freq: 10_000_000,
+        qpc_start: 1,
+        qpc_end: 50,
+        ..ClockSync::default()
+    };
+    let time = CommandTime { from_ns: 20_000, to_ns: 10_000 };
+    let clamped = time.until_the_commands_end(Some(&sync), Some(0));
+    assert_eq!(clamped.from_ns, 20_000);
+    assert_eq!(clamped.to_ns, 20_000);
 }

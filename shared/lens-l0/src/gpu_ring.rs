@@ -47,6 +47,10 @@ pub const KOSM_HOST_LENS_COMPUTE: u32 = 2;
 pub const KOSM_HOST_LENS_MESH: u32 = 3;
 pub const KOSM_HOST_LENS_PIPE_FAILED: u32 = 1 << 8;
 pub const KOSM_HOST_LENS_PIPE_WAIT: u32 = 1 << 9;
+/// Bit set in `COMMIT.what` and `PART.what` when GPU start time (`t[3]`) was estimated (e.g.
+/// when Metal reported `GPUStartTime == 0` on ray-tracing acceleration-structure build commits).
+/// Mask off before reading `COMMIT.what` as the `PART` count or `PART.what` as its ordinal.
+pub const KOSM_HOST_LENS_START_ESTIMATED: u32 = 1 << 31;
 /// `PASS.op` flag (bit 0 unused in `kosm_host.h`; kept temporarily until passes.rs switches).
 pub const KOSM_HOST_LENS_PASS_OVERLAP: u32 = 1 << 0;
 /// `PASS.op` flag: a compute dispatch group between two barriers ran more than one shader.

@@ -41,6 +41,16 @@ pub fn union_in_window(merged: &[(u64, u64)], start: u64, end: u64) -> u64 {
     total
 }
 
+/// Computes the union length in nanoseconds of pre-merged disjoint `merged` intervals clipped to
+/// a list of disjoint half-open `[start, end)` `windows`.
+pub fn union_in_windows(merged: &[(u64, u64)], windows: &[(u64, u64)]) -> u64 {
+    let mut total = 0u64;
+    for &(start, end) in windows {
+        total = total.saturating_add(union_in_window(merged, start, end));
+    }
+    total
+}
+
 /// Nearest-rank percentile on a pre-sorted non-empty slice (`pct` in `1..=100`).
 pub fn percentile_sorted(sorted: &[u64], pct: usize) -> Option<u64> {
     if sorted.is_empty() {

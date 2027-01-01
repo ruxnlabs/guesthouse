@@ -12,9 +12,6 @@ use guesthouse_lens_l0::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-/// Tolerance around the command's `mach_ns` window for attributing fault rows.
-const FAULT_BEFORE_NS: u64 = 100_000_000;
-const FAULT_AFTER_NS: u64 = 200_000_000;
 /// Maximum timestamp skew when matching a `kosm_pipeline_refused` log row to a failed `PIPE` row.
 const REFUSED_MATCH_WINDOW_NS: u64 = 2_000_000_000;
 const MAX_DETAIL_BYTES: usize = 200;
@@ -72,22 +69,33 @@ fn row_time_mach_ns(row: &KosmLensRow) -> u64 {
             [row.t[2], row.t[1], row.t[0], row.t[4], row.t[3]].into_iter().find(|&t| t > 0).unwrap_or(0)
         }
         KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART => {
-            [row.t[4], row.t[3], row.t[2], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0)
+            [row.t[4], row.t[3], row.t[2], row.t[1], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0)
         }
         _ => row.t[0],
     }
 }
 
-fn in_window(ts_mach: u64, window: Option<(u64, u64)>) -> bool {
+/// Strictly checks whether a fault row falls within the command's `mach_ns` window (no pre/post
+/// margin and never accepting `0` timestamps when a command window is known).
+fn fault_in_window(row: &KosmLensRow, mach_ns: u64, window: Option<(u64, u64)>) -> bool {
     let Some((from, to)) = window else {
-        return true;
+        return mach_ns > 0;
     };
-    if ts_mach == 0 {
-        return true;
+    match row.kind {
+        KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART if row.t[3] > 0 && row.t[4] > row.t[3] => {
+            row.t[3] < to && row.t[4] > from
+        }
+        KOSM_HOST_LENS_PIPE => {
+            if row.t[1] > 0 && row.t[2] > row.t[1] && row.t[1] < to && row.t[2] > from {
+                return true;
+            }
+            if row.t[3] > 0 && row.t[4] > row.t[3] && row.t[3] < to && row.t[4] > from {
+                return true;
+            }
+            mach_ns > 0 && (from..=to).contains(&mach_ns)
+        }
+        _ => mach_ns > 0 && (from..=to).contains(&mach_ns),
     }
-    let lo = from.saturating_sub(FAULT_BEFORE_NS);
-    let hi = to.saturating_add(FAULT_AFTER_NS);
-    (lo..=hi).contains(&ts_mach)
 }
 
 fn truncate_detail(text: &str) -> String {
@@ -127,7 +135,7 @@ pub fn collect_gpu_faults(
             continue;
         }
         let mach_ns = row_time_mach_ns(&row);
-        if !in_window(mach_ns, window_mach) {
+        if !fault_in_window(&row, mach_ns, window_mach) {
             continue;
         }
         let wall_ns = if mach_ns > 0 { clock.mach_to_wall_ns(mach_ns).unwrap_or(0) } else { 0 };

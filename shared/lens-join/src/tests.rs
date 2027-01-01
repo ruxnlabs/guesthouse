@@ -218,6 +218,8 @@ fn mid_run_vm_pause_counter_offset_jump_keeps_frames_aligned() {
     sync.counter_end = Some(mach_ns_to_ticks(52 * S));
     bracket.to_wall_ns = 2_007 * S;
     bracket.to_mach_ns = Some(107 * S);
+    let pre_pause_clock =
+        make_clock(100 * S + 900 * MS, 2_000 * S + 900 * MS, mach_ns_to_ticks(50 * S) as i64, 0);
     let resumed_clock = make_clock(106 * S + 5 * MS, 2_006 * S + 5 * MS, mach_ns_to_ticks(55 * S) as i64, 0);
 
     // Frame 1 at guest +0.5s -> mach 100.5s..100.520s; Frame 2 at guest +1.5s -> mach 106.5s..106.520s.
@@ -228,8 +230,9 @@ fn mid_run_vm_pause_counter_offset_jump_keeps_frames_aligned() {
     let ring = make_ring(vec![
         rec_clock(1, 1, start_clock),
         rec_row(2, 1, commit_row(42, 1, 0, 1, 100 * S + 502 * MS, 100 * S + 520 * MS)),
-        rec_clock(3, 1, resumed_clock),
-        rec_row(4, 1, commit_row(42, 1, 0, 2, 106 * S + 502 * MS, 106 * S + 520 * MS)),
+        rec_clock(3, 1, pre_pause_clock),
+        rec_clock(4, 1, resumed_clock),
+        rec_row(5, 1, commit_row(42, 1, 0, 2, 106 * S + 502 * MS, 106 * S + 520 * MS)),
     ]);
     let out = join_gpu(&JoinInput {
         vm_name: "win11",
@@ -273,10 +276,10 @@ fn overlapping_queues_parts_and_commits_before_command_take_clipped_union() {
 
     // Commit 1 began BEFORE the command/frame: [99.990s, 100.005s) -> contributes 5 ms inside frame.
     let c_before = commit_row(10, 1, 0, 1, 100 * S - 10 * MS, 100 * S + 5 * MS);
-    // Commit 2 on queue 0 has 2 PARTs declared (`what = 2`), only 1 PART arrived (detects parts_lost = 1):
+    // Commit 2 on queue 0 has 1 PART declared (`what = 1`) and 1 PART arrived -> complete (100% covered).
     // PART 1: [100.004s, 100.012s), COMMIT final part: [100.010s, 100.018s).
     let mut c_with_parts = commit_row(10, 1, 0, 2, 100 * S + 10 * MS, 100 * S + 18 * MS);
-    c_with_parts.what = 2;
+    c_with_parts.what = 1;
     let p1 = part_row(10, 1, 0, 2, 1, 100 * S + 4 * MS, 100 * S + 12 * MS);
     // Queue 1 completely overlaps [100.002s, 100.016s) -> union stays [100.000s, 100.018s) = 18 ms (90%), NEVER >100%.
     let c_q1 = commit_row(10, 1, 1, 1, 100 * S + 2 * MS, 100 * S + 16 * MS);
@@ -300,13 +303,41 @@ fn overlapping_queues_parts_and_commits_before_command_take_clipped_union() {
         refused_logs: &[],
         deep: false,
     });
-    assert_eq!(out.parts_lost, 1);
+    assert_eq!(out.parts_lost, 0);
     let gpu = out.digest_gpu.unwrap();
     assert_eq!(gpu.frame_ms, Some(18.0));
     assert_eq!(gpu.busy_pct, Some(90));
     assert_eq!(gpu.bound, Some(FrameBound::Gpu));
-    let gf = out.events.iter().find(|e| e["kind"] == "gpu.frames").unwrap();
+
+    // When a declared PART is missing (`what = 2`, only 1 arrived -> `parts_lost = 1`, 4/5 = 80% < 95%),
+    // `gpu.frames` reports the partial measurement and `parts_lost`, while `bound` and `digest.gpu` are omitted.
+    c_with_parts.what = 2;
+    let ring_lost = make_ring(vec![
+        rec_clock(1, 1, clock_line),
+        rec_row(2, 1, c_before),
+        rec_row(3, 1, p1),
+        rec_row(4, 1, c_with_parts),
+        rec_row(5, 1, c_q1),
+        rec_row(6, 1, unknown),
+    ]);
+    let out_lost = join_gpu(&JoinInput {
+        vm_name: "win11",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &guest_events,
+        ring: &ring_lost,
+        refused_logs: &[],
+        deep: false,
+    });
+    assert_eq!(out_lost.parts_lost, 1);
+    assert_eq!(out_lost.digest_gpu, None);
+    let gf = out_lost.events.iter().find(|e| e["kind"] == "gpu.frames").unwrap();
     assert_eq!(gf["data"]["parts_lost"], 1);
+    assert_eq!(gf["data"]["covered_pct"], 80);
+    assert_eq!(gf["data"]["incomplete_reason"], "parts_lost");
+    assert!(gf["data"].get("bound").is_none());
+    assert_eq!(gf["data"]["gpu_ms"]["p50"], 18.0);
+    assert_eq!(gf["data"]["busy_pct"], 90);
 }
 
 #[test]
@@ -378,7 +409,8 @@ fn two_programs_report_per_pid_gpu_frames_others_busy_and_bound_classification()
 #[test]
 fn zero_frames_older_guest_and_split_icd_native_vulkan_behave_honestly() {
     let (sync, clock_line, bracket) = exact_clock_fixture();
-    // 1. Older guest without `frame.times` (0 frames): busy_pct and totals only, no bound.
+    // 1a. Older guest without `frame.times` AND without any guest PID: machine-wide summary only,
+    // kept out of per-command `digest.gpu`.
     let ring = make_ring(vec![
         rec_clock(1, 1, clock_line),
         rec_row(2, 1, commit_row(55, 1, 0, 1, 100 * S, 100 * S + 400 * MS)),
@@ -392,7 +424,24 @@ fn zero_frames_older_guest_and_split_icd_native_vulkan_behave_honestly() {
         refused_logs: &[],
         deep: false,
     });
-    let gpu = out.digest_gpu.expect("busy_pct only");
+    assert_eq!(out.digest_gpu, None);
+    let gf = out.events.iter().find(|e| e["kind"] == "gpu.frames").expect("machine-wide gpu.frames");
+    assert_eq!(gf["data"]["scope"], "machine");
+    assert_eq!(gf["data"]["busy_pct"], 40);
+
+    // 1b. Zero-frame compute run WITH known PID (from `frame.profile`): per-process `digest.gpu`.
+    let prof_pid =
+        vec![json!({"source":"guest","kind":"frame.profile","pid":55,"data":{"busiest_thread_ms":1.0}})];
+    let out_pid = join_gpu(&JoinInput {
+        vm_name: "win11",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &prof_pid,
+        ring: &ring,
+        refused_logs: &[],
+        deep: false,
+    });
+    let gpu = out_pid.digest_gpu.expect("per-process busy_pct");
     assert_eq!(gpu.frame_ms, None);
     assert_eq!(gpu.busy_pct, Some(40));
     assert_eq!(gpu.bound, None);
@@ -818,5 +867,52 @@ fn real_captures_from_env_join_cleanly() {
                 assert!(frames.iter().all(|f| f["stations"]["shown"]["from_present_ms"].is_f64()));
             }
         }
+    }
+
+    // Also verify the ray-tracing capture (`rt-deep.json` + `rt-deep.bin`) whose RT build commits
+    // have GPU start == 0 and GPU end > 0, recovering estimated starts cleanly.
+    let rt_ring_path = dir.join("rt-deep.bin");
+    let rt_json_path = dir.join("rt-deep.json");
+    if rt_ring_path.is_file() && rt_json_path.is_file() {
+        let ring_bytes = std::fs::read(&rt_ring_path).expect("read rt-deep.bin");
+        let ring = guesthouse_lens_l0::parse_ring_bytes(&ring_bytes).expect("parse rt-deep.bin");
+        let raw = std::fs::read_to_string(&rt_json_path).expect("rt-deep.json");
+        let doc: Value = serde_json::from_str(&raw).expect("parse rt-deep.json");
+        let sync: ClockSync = serde_json::from_value(doc["clock_sync"].clone()).expect("clock_sync");
+        let guest_events: Vec<Value> = doc["lens_events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e["source"].as_str() != Some("host"))
+            .collect();
+        let bracket = HostClockBracket {
+            from_wall_ns: sync.guest_start_ns,
+            to_wall_ns: sync.guest_end_ns,
+            from_mach_ns: None,
+            to_mach_ns: None,
+        };
+        let out = join_gpu(&JoinInput {
+            vm_name: "win11",
+            clock_sync: Some(&sync),
+            host_bracket: bracket,
+            guest_events: &guest_events,
+            ring: &ring,
+            refused_logs: &[],
+            deep: true,
+        });
+        assert_eq!(out.alignment, ClockAlignment::Exact);
+        let gf = out
+            .events
+            .iter()
+            .find(|e| e["kind"] == "gpu.frames" && e["pid"] == 2600)
+            .expect("rt-deep pid 2600 gpu.frames");
+        assert!(
+            gf["data"]["starts_estimated"].as_u64().unwrap_or(0) > 0,
+            "rt-deep must report estimated starts: {}",
+            gf["data"]
+        );
+        assert!(gf["data"]["covered_pct"].as_u64().unwrap_or(0) >= 95, "{}", gf["data"]);
+        assert!(out.digest_gpu.is_some());
     }
 }
