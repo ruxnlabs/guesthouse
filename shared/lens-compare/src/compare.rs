@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Comparing two sets of `guesthouse-vm exec --lens --json` runs.
 
+use crate::compare_warnings::collect_warnings;
 use crate::facts::{FactChanges, compare_facts};
 use crate::format::build_summary_line;
-use crate::run::{LensDepth, RunRecord, VramOrigin};
+use crate::run::RunRecord;
 use crate::stats::{
-    ALPHA, DriftFinding, HodgesLehmann, MIN_EQUIVALENCE_CI_LEVEL, MIN_HOLM_ALL_RUNS, MIN_PRIMARY_RUNS,
-    SpreadSummary, can_reject_individually, detect_drift, estimate_runs_needed, hodges_lehmann, holm_adjust,
-    mann_whitney_exact, summarize_spread,
+    ALPHA, HodgesLehmann, MIN_EQUIVALENCE_CI_LEVEL, MIN_HOLM_ALL_RUNS, MIN_PRIMARY_RUNS, SpreadSummary,
+    can_reject_individually, estimate_runs_needed, hodges_lehmann, holm_adjust, mann_whitney_exact,
+    summarize_spread,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub use crate::facts::{FactRegression, HotspotGrowth, SideFacts};
@@ -50,6 +51,13 @@ impl Default for CompareOptions {
     fn default() -> Self {
         Self { min_change_pct: DEFAULT_MIN_CHANGE_PCT }
     }
+}
+
+/// Common numerator/denominator policy chosen across both sides of a comparison.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetricBasis {
+    pub use_frame_times_fps: bool,
+    pub use_interval_slow_frames: bool,
 }
 
 /// Metrics compared across runs whenever present on both sides.
@@ -120,13 +128,13 @@ impl MetricId {
         !matches!(self, Self::Fps)
     }
 
-    fn extract(self, run: &RunRecord, use_frame_times_basis: bool) -> Option<f64> {
+    pub(crate) fn extract(self, run: &RunRecord, basis: MetricBasis) -> Option<f64> {
         match self {
             Self::FrameP50Ms => run.frame_p50_ms,
             Self::FrameP95Ms => run.frame_p95_ms,
             Self::FrameMaxMs => run.frame_max_ms,
             Self::Fps => {
-                if use_frame_times_basis {
+                if basis.use_frame_times_fps {
                     run.frame_times_fps.or(run.fps)
                 } else if let (Some(count), Some(dur_s)) =
                     (run.frame_count.filter(|&c| c > 0), run.run_duration_s)
@@ -139,12 +147,18 @@ impl MetricId {
                 }
             }
             Self::SlowFramesPerMin => {
-                let span_s = if use_frame_times_basis { run.frame_times_span_s } else { run.run_duration_s };
-                match (run.frame_count, run.spikes, span_s) {
-                    (Some(c), Some(s), Some(sp)) if c > 0 && sp > 0.0 => Some(s as f64 / (sp / 60.0)),
-                    _ => (!use_frame_times_basis && !run.fps_from_frame_times)
-                        .then_some(run.slow_frames_per_min)
-                        .flatten(),
+                if basis.use_interval_slow_frames {
+                    match (run.interval_slow_count, run.interval_slow_span_s) {
+                        (Some(cnt), Some(sp)) if sp > 0.0 => Some(cnt as f64 / (sp / 60.0)),
+                        _ => None,
+                    }
+                } else {
+                    match (run.frame_count, run.spikes, run.run_duration_s) {
+                        (Some(c), Some(s), Some(dur_s)) if c > 0 && dur_s > 0.0 => {
+                            Some(s as f64 / (dur_s / 60.0))
+                        }
+                        _ => (!run.slow_frames_from_intervals).then_some(run.slow_frames_per_min).flatten(),
+                    }
                 }
             }
             Self::GpuFrameMs => run.gpu_frame_ms,
@@ -186,8 +200,9 @@ impl MetricVerdict {
 pub enum FamilyPolicy {
     /// Fewer than 4 runs on the smaller side: all metrics stay `unclear`.
     BelowMinimum,
-    /// 4 or 5 runs on the smaller side: only the primary metric (`frame_p50_ms` or `duration_ms`)
-    /// is tested alone at `alpha = 0.05`; other metrics are reported descriptively as `not_judged`.
+    /// 4 or 5 runs on the smaller side: only the primary metric (`frame_p50_ms` for rendering runs,
+    /// `duration_ms` for frameless runs) is tested alone at `alpha = 0.05`; other metrics are
+    /// reported descriptively as `not_judged`.
     PrimaryOnly,
     /// 6 or more runs on the smaller side: Holm step-down across all eligible metrics.
     HolmAll,
@@ -264,9 +279,14 @@ pub struct MetricComparison {
     /// Exact Hodges-Lehmann shift `AFTER - BEFORE` in metric units.
     pub hl_diff: f64,
     pub hl_diff_ci: [f64; 2],
+    /// Whether the low / high `hl_diff_ci` endpoints are open (excluded) due to ties.
+    pub hl_diff_ci_open: [bool; 2],
     /// Exact Hodges-Lehmann percentage change (`None` when baseline is 0 and shift is non-zero).
     pub pct_change: Option<f64>,
     pub pct_ci: Option<[f64; 2]>,
+    /// Whether the low / high `pct_ci` endpoints are open (excluded) due to ties.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pct_ci_open: Option<[bool; 2]>,
     /// Achieved confidence level of the Hodges-Lehmann interval.
     pub ci_level: f64,
     /// Exact two-sided Mann-Whitney U permutation p-value (or normal approx when `approximate`).
@@ -294,6 +314,8 @@ pub enum WarningKind {
     DifferentHostLens,
     MixedTimeBasis,
     PartialFrameTimes,
+    LowGpuCoverage,
+    EstimatedGpuStarts,
     EventsLost,
     IncompleteCapture,
     ColdStart,
@@ -368,22 +390,43 @@ pub fn compare_runs(before: &[RunRecord], after: &[RunRecord], opts: CompareOpti
     };
     let min_change_frac = min_change_pct / 100.0;
 
-    // Choose one common time basis across all rendering runs on both sides so FPS and
-    // slow-frames/min always share the same numerator and denominator on BEFORE and AFTER.
+    // Choose common numerator/denominator bases across all rendering runs on both sides:
+    // - FPS uses `frame.times`/`frame.way` only when every rendering run has valid full coverage.
+    // - Slow frames/min uses interval-counted slow frames (via `slow_frame_ms`) over those exact
+    //   intervals only when every rendering run has contiguous `frame.times` + `slow_frame_ms`;
+    //   otherwise both sides use whole-run `spikes / run_duration_s`.
     let rendering_runs: Vec<&RunRecord> =
         before.iter().chain(after.iter()).filter(|r| r.has_rendering_frames()).collect();
-    let with_ft_count = rendering_runs.iter().filter(|r| r.frame_times_span_s.is_some()).count();
-    let use_frame_times_basis = !rendering_runs.is_empty() && with_ft_count == rendering_runs.len();
+    let with_ft_fps_count = rendering_runs.iter().filter(|r| r.frame_times_fps.is_some()).count();
+    let use_frame_times_fps = !rendering_runs.is_empty() && with_ft_fps_count == rendering_runs.len();
 
-    let mut warnings = collect_warnings(before, after, min_change_frac, use_frame_times_basis);
+    let with_interval_slow_count = rendering_runs
+        .iter()
+        .filter(|r| r.interval_slow_count.is_some() && r.interval_slow_span_s.is_some_and(|s| s > 0.0))
+        .count();
+    let use_interval_slow_frames =
+        !rendering_runs.is_empty() && with_interval_slow_count == rendering_runs.len();
 
-    if !rendering_runs.is_empty() && with_ft_count > 0 && !use_frame_times_basis {
+    let basis = MetricBasis { use_frame_times_fps, use_interval_slow_frames };
+    let mut warnings = collect_warnings(before, after, min_change_frac, basis);
+
+    if !rendering_runs.is_empty() && with_ft_fps_count > 0 && !use_frame_times_fps {
         warnings.push(ComparabilityWarning {
             kind: WarningKind::MixedTimeBasis,
             side: None,
             files: Vec::new(),
             message: format!(
-                "Only {with_ft_count}/{} rendering runs have full-coverage frame.times/frame.way; using total duration_ms as a common basis for FPS and slow frames/min on both sides.",
+                "Only {with_ft_fps_count}/{} rendering runs have full-coverage frame.times/frame.way; using total duration_ms as a common basis for FPS and slow frames/min on both sides.",
+                rendering_runs.len()
+            ),
+        });
+    } else if !rendering_runs.is_empty() && with_interval_slow_count > 0 && !use_interval_slow_frames {
+        warnings.push(ComparabilityWarning {
+            kind: WarningKind::MixedTimeBasis,
+            side: None,
+            files: Vec::new(),
+            message: format!(
+                "Only {with_interval_slow_count}/{} rendering runs have contiguous frame.times with slow_frame_ms; using whole-run spikes and duration_ms for slow frames/min on both sides.",
                 rendering_runs.len()
             ),
         });
@@ -397,16 +440,27 @@ pub fn compare_runs(before: &[RunRecord], after: &[RunRecord], opts: CompareOpti
     } else {
         FamilyPolicy::HolmAll
     };
-    let any_p50 =
-        before.iter().any(|r| r.frame_p50_ms.is_some()) || after.iter().any(|r| r.frame_p50_ms.is_some());
-    let primary_metric = if any_p50 {
-        MetricId::FrameP50Ms
-    } else if before.iter().any(|r| r.duration_ms.is_some()) || after.iter().any(|r| r.duration_ms.is_some())
-    {
-        MetricId::DurationMs
-    } else {
-        MetricId::Fps
-    };
+
+    // Rendering runs ALWAYS have `frame_p50_ms` as their primary metric; never fall back to
+    // `duration_ms` when frames were drawn.
+    let before_has_frames = before.iter().any(RunRecord::has_rendering_frames);
+    let after_has_frames = after.iter().any(RunRecord::has_rendering_frames);
+    let before_has_p50 = before.iter().any(|r| r.frame_p50_ms.is_some());
+    let after_has_p50 = after.iter().any(|r| r.frame_p50_ms.is_some());
+    let has_any_rendering = before_has_frames || after_has_frames;
+    let missing_rendering_p50 =
+        (before_has_frames && !before_has_p50) || (after_has_frames && !after_has_p50);
+
+    if before_has_frames && after_has_frames && !before_has_p50 && !after_has_p50 {
+        warnings.push(ComparabilityWarning {
+            kind: WarningKind::MissingMetric,
+            side: None,
+            files: Vec::new(),
+            message: "Runs drew frames on both sides, but frame p50 is missing on BEFORE and AFTER; rendering runs cannot be declared same from duration alone.".into(),
+        });
+    }
+
+    let primary_metric = if has_any_rendering { MetricId::FrameP50Ms } else { MetricId::DurationMs };
 
     struct RawMetric {
         id: MetricId,
@@ -424,8 +478,8 @@ pub fn compare_runs(before: &[RunRecord], after: &[RunRecord], opts: CompareOpti
     let mut missing_metrics = Vec::new();
 
     for id in MetricId::ALL {
-        let xs: Vec<f64> = before.iter().filter_map(|r| id.extract(r, use_frame_times_basis)).collect();
-        let ys: Vec<f64> = after.iter().filter_map(|r| id.extract(r, use_frame_times_basis)).collect();
+        let xs: Vec<f64> = before.iter().filter_map(|r| id.extract(r, basis)).collect();
+        let ys: Vec<f64> = after.iter().filter_map(|r| id.extract(r, basis)).collect();
         if xs.is_empty() && ys.is_empty() {
             continue;
         }
@@ -535,8 +589,10 @@ pub fn compare_runs(before: &[RunRecord], after: &[RunRecord], opts: CompareOpti
             after: a_sum.into(),
             hl_diff: rm.hl.diff,
             hl_diff_ci: [rm.hl.diff_ci_low, rm.hl.diff_ci_high],
+            hl_diff_ci_open: rm.hl.diff_ci_open,
             pct_change: rm.hl.pct,
             pct_ci: rm.hl.pct_ci_low.zip(rm.hl.pct_ci_high).map(|(l, h)| [l, h]),
+            pct_ci_open: rm.hl.pct_ci_open,
             ci_level: rm.hl.ci_level,
             p_value: rm.p_raw,
             p_adjusted,
@@ -548,7 +604,8 @@ pub fn compare_runs(before: &[RunRecord], after: &[RunRecord], opts: CompareOpti
     }
 
     let facts = compare_facts(before, after);
-    let (verdict, worse_by) = overall_verdict(&metrics, &missing_metrics, &facts, family_policy);
+    let (verdict, worse_by) =
+        overall_verdict(&metrics, &missing_metrics, &facts, family_policy, missing_rendering_p50);
     let summary = build_summary_line(
         verdict,
         worse_by,
@@ -558,6 +615,7 @@ pub fn compare_runs(before: &[RunRecord], after: &[RunRecord], opts: CompareOpti
         &facts,
         before.len(),
         after.len(),
+        missing_rendering_p50,
     );
 
     CompareReport {
@@ -628,6 +686,7 @@ fn overall_verdict(
     missing_metrics: &[MissingMetric],
     facts: &FactChanges,
     family_policy: FamilyPolicy,
+    missing_rendering_p50: bool,
 ) -> (CompareVerdict, Option<WorseBy>) {
     if metrics.iter().any(|m| m.verdict == MetricVerdict::Slower) {
         return (CompareVerdict::Slower, Some(WorseBy::Metrics));
@@ -635,7 +694,7 @@ fn overall_verdict(
     if facts.any_worse() {
         return (CompareVerdict::Slower, Some(WorseBy::Facts));
     }
-    if family_policy == FamilyPolicy::BelowMinimum {
+    if family_policy == FamilyPolicy::BelowMinimum || missing_rendering_p50 {
         return (CompareVerdict::Unclear, None);
     }
 
@@ -654,298 +713,4 @@ fn overall_verdict(
         return (CompareVerdict::Same, None);
     }
     (CompareVerdict::Unclear, None)
-}
-
-fn collect_warnings(
-    before: &[RunRecord],
-    after: &[RunRecord],
-    min_change_frac: f64,
-    use_frame_times_basis: bool,
-) -> Vec<ComparabilityWarning> {
-    let mut warnings = Vec::new();
-
-    // 0. Blocked run order warning FIRST so it appears in the first lines of output.
-    if let Some(w) = check_blocked_run_order(before, after) {
-        warnings.push(w);
-    }
-
-    // 1. Different programs (within a side or between sides).
-    let progs_of = |runs: &[RunRecord]| -> BTreeSet<String> {
-        runs.iter().filter_map(|r| r.program.as_ref().map(|p| p.to_ascii_lowercase())).collect()
-    };
-    let display_progs = |runs: &[RunRecord]| -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for r in runs {
-            if let Some(p) = &r.program
-                && seen.insert(p.to_ascii_lowercase())
-            {
-                out.push(p.clone());
-            }
-        }
-        out
-    };
-    let b_progs = progs_of(before);
-    let a_progs = progs_of(after);
-    if b_progs.len() > 1 {
-        warnings.push(ComparabilityWarning {
-            kind: WarningKind::DifferentProgram,
-            side: Some("before".into()),
-            files: Vec::new(),
-            message: format!("BEFORE mixes multiple programs: {}.", display_progs(before).join(", ")),
-        });
-    }
-    if a_progs.len() > 1 {
-        warnings.push(ComparabilityWarning {
-            kind: WarningKind::DifferentProgram,
-            side: Some("after".into()),
-            files: Vec::new(),
-            message: format!("AFTER mixes multiple programs: {}.", display_progs(after).join(", ")),
-        });
-    }
-    if !b_progs.is_empty() && !a_progs.is_empty() && b_progs != a_progs {
-        warnings.push(ComparabilityWarning {
-            kind: WarningKind::DifferentProgram,
-            side: None,
-            files: Vec::new(),
-            message: format!(
-                "Different programs compared: BEFORE ran {}, AFTER ran {}.",
-                display_progs(before).join(", "),
-                display_progs(after).join(", ")
-            ),
-        });
-    }
-
-    // 2. Different Lens depth (none / light / deep).
-    let depths_of = |runs: &[RunRecord]| -> BTreeSet<LensDepth> { runs.iter().map(|r| r.depth).collect() };
-    let fmt_depths = |set: &BTreeSet<LensDepth>| -> String {
-        set.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")
-    };
-    let b_depths = depths_of(before);
-    let a_depths = depths_of(after);
-    if b_depths != a_depths || b_depths.len() > 1 || a_depths.len() > 1 {
-        warnings.push(ComparabilityWarning {
-            kind: WarningKind::DifferentLensDepth,
-            side: None,
-            files: Vec::new(),
-            message: format!(
-                "Different Lens depths: BEFORE has [{}], AFTER has [{}] (deep capture adds overhead).",
-                fmt_depths(&b_depths),
-                fmt_depths(&a_depths)
-            ),
-        });
-    }
-
-    // 3. Host Lens (`lens-events on`) mismatch.
-    let b_host = before.iter().any(|r| r.has_host_lens);
-    let a_host = after.iter().any(|r| r.has_host_lens);
-    let b_vram_origins: BTreeSet<VramOrigin> = before.iter().filter_map(|r| r.vram_origin).collect();
-    let a_vram_origins: BTreeSet<VramOrigin> = after.iter().filter_map(|r| r.vram_origin).collect();
-    if b_host != a_host
-        || (!b_vram_origins.is_empty() && !a_vram_origins.is_empty() && b_vram_origins != a_vram_origins)
-    {
-        warnings.push(ComparabilityWarning {
-            kind: WarningKind::DifferentHostLens,
-            side: None,
-            files: Vec::new(),
-            message: "Host Lens events (`lens-events on`) are present on only one side; host GPU and VRAM numbers are not comparable.".into(),
-        });
-    }
-
-    // 4. Partial or invalid `frame.times` / `frame.way`.
-    for (side_name, runs) in [("BEFORE", before), ("AFTER", after)] {
-        let rejected: Vec<(&str, &str)> = runs
-            .iter()
-            .filter_map(|r| r.frame_times_rejected_reason.as_deref().map(|reason| (r.label.as_str(), reason)))
-            .collect();
-        if !rejected.is_empty() {
-            let files: Vec<String> = rejected.iter().map(|(f, _)| (*f).to_owned()).collect();
-            let detail: Vec<String> = rejected.iter().map(|(f, r)| format!("{f} ({r})")).collect();
-            warnings.push(ComparabilityWarning {
-                kind: WarningKind::PartialFrameTimes,
-                side: Some(side_name.to_ascii_lowercase()),
-                files,
-                message: format!(
-                    "{side_name} could not use frame.times/frame.way on: {}.",
-                    detail.join(", ")
-                ),
-            });
-        }
-    }
-
-    // 5. Lost or dropped events (saturating accumulation).
-    for (side_name, runs) in [("BEFORE", before), ("AFTER", after)] {
-        let affected: Vec<(&str, u64)> = runs
-            .iter()
-            .filter(|r| r.events_dropped > 0)
-            .map(|r| (r.label.as_str(), r.events_dropped))
-            .collect();
-        if !affected.is_empty() {
-            let total_dropped = affected.iter().fold(0u64, |acc, &(_, n)| acc.saturating_add(n));
-            let files: Vec<String> = affected.iter().map(|(f, _)| (*f).to_owned()).collect();
-            let detail: Vec<String> = affected.iter().map(|(f, n)| format!("{f} ({n})")).collect();
-            warnings.push(ComparabilityWarning {
-                kind: WarningKind::EventsLost,
-                side: Some(side_name.to_ascii_lowercase()),
-                files,
-                message: format!(
-                    "{side_name} lost {total_dropped} Lens events ({}); timings and hotspots may cover only part of the run.",
-                    detail.join(", ")
-                ),
-            });
-        }
-    }
-
-    // 6. Incomplete capture (`lens.status` has `complete: false`).
-    for (side_name, runs) in [("BEFORE", before), ("AFTER", after)] {
-        let inc: Vec<&RunRecord> = runs.iter().filter(|r| r.status_incomplete).collect();
-        if !inc.is_empty() {
-            let files: Vec<String> = inc.iter().map(|r| r.label.clone()).collect();
-            let mut notes = BTreeSet::new();
-            for r in &inc {
-                for n in &r.status_notes {
-                    notes.insert(n.as_str());
-                }
-            }
-            let suffix = if notes.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", notes.into_iter().collect::<Vec<_>>().join("; "))
-            };
-            warnings.push(ComparabilityWarning {
-                kind: WarningKind::IncompleteCapture,
-                side: Some(side_name.to_ascii_lowercase()),
-                files,
-                message: format!(
-                    "{side_name} has lens.status complete=false on {}/{} runs{suffix}.",
-                    inc.len(),
-                    runs.len()
-                ),
-            });
-        }
-    }
-
-    // 7. Cold start and monotonic time drift within each side (never silently dropped).
-    for (side_name, runs) in [("BEFORE", before), ("AFTER", after)] {
-        check_side_drift(side_name, runs, min_change_frac, use_frame_times_basis, &mut warnings);
-    }
-
-    warnings
-}
-
-fn check_blocked_run_order(before: &[RunRecord], after: &[RunRecord]) -> Option<ComparabilityWarning> {
-    if before.len() + after.len() < 3 || before.is_empty() || after.is_empty() {
-        return None;
-    }
-    let b_ts: Vec<u64> = before.iter().filter_map(|r| r.guest_start_ns).collect();
-    let a_ts: Vec<u64> = after.iter().filter_map(|r| r.guest_start_ns).collect();
-    if b_ts.len() != before.len() || a_ts.len() != after.len() {
-        return None;
-    }
-    let b_min = *b_ts.iter().min()?;
-    let b_max = *b_ts.iter().max()?;
-    let a_min = *a_ts.iter().min()?;
-    let a_max = *a_ts.iter().max()?;
-    if b_max < a_min {
-        Some(ComparabilityWarning {
-            kind: WarningKind::BlockedRunOrder,
-            side: None,
-            files: Vec::new(),
-            message: "All BEFORE runs ran before all AFTER runs; machine drift (heat, caches, other load) looks the same as a change. Run them in turn instead (A B B A ...) after warm-up runs.".into(),
-        })
-    } else if a_max < b_min {
-        Some(ComparabilityWarning {
-            kind: WarningKind::BlockedRunOrder,
-            side: None,
-            files: Vec::new(),
-            message: "All AFTER runs ran before all BEFORE runs; machine drift (heat, caches, other load) looks the same as a change. Run them in turn instead (A B B A ...) after warm-up runs.".into(),
-        })
-    } else {
-        None
-    }
-}
-
-fn check_side_drift(
-    side_name: &str,
-    runs: &[RunRecord],
-    min_change_frac: f64,
-    use_frame_times_basis: bool,
-    warnings: &mut Vec<ComparabilityWarning>,
-) {
-    if runs.len() < 3 {
-        return;
-    }
-    // Order by `guest_start_ns` when every run on this side has a timestamp.
-    let mut ordered: Vec<&RunRecord> = runs.iter().collect();
-    if ordered.iter().all(|r| r.guest_start_ns.is_some()) {
-        ordered.sort_by_key(|r| r.guest_start_ns.unwrap_or(0));
-    }
-
-    let checks: &[(MetricId, bool)] = &[
-        (MetricId::FrameP50Ms, false),
-        (MetricId::DurationMs, false),
-        (MetricId::FrameP95Ms, false),
-        (MetricId::GpuFrameMs, false),
-        (MetricId::PipelineWaitMs, true),
-        (MetricId::PipelineBuildMs, true),
-    ];
-
-    let mut reported_cold = false;
-    let mut reported_drift = false;
-
-    for &(metric, is_pipeline_cache) in checks {
-        let mut vals = Vec::with_capacity(ordered.len());
-        let mut labels = Vec::with_capacity(ordered.len());
-        for run in &ordered {
-            if let Some(v) = metric.extract(run, use_frame_times_basis) {
-                vals.push(v);
-                labels.push(run.label.clone());
-            }
-        }
-        if vals.len() < 3 {
-            continue;
-        }
-        if let Some(finding) =
-            detect_drift(&vals, metric.lower_is_better(), min_change_frac, is_pipeline_cache)
-        {
-            match finding {
-                DriftFinding::ColdStart { first_value, rest_median, excess_pct } if !reported_cold => {
-                    reported_cold = true;
-                    let first_file = labels[0].clone();
-                    warnings.push(ComparabilityWarning {
-                        kind: WarningKind::ColdStart,
-                        side: Some(side_name.to_ascii_lowercase()),
-                        files: vec![first_file.clone()],
-                        message: format!(
-                            "{side_name} looks like a cold start on `{first_file}` ({}: {:.1} {} vs rest median {:.1} {}, +{:.0} %); kept in statistics.",
-                            metric.display_name(),
-                            first_value,
-                            metric.unit(),
-                            rest_median,
-                            metric.unit(),
-                            excess_pct
-                        ),
-                    });
-                }
-                DriftFinding::MonotonicDrift { spearman_rho, getting_slower, change_pct }
-                    if !reported_drift =>
-                {
-                    reported_drift = true;
-                    let dir = if getting_slower { "slows down" } else { "speeds up" };
-                    warnings.push(ComparabilityWarning {
-                        kind: WarningKind::TimeDrift,
-                        side: Some(side_name.to_ascii_lowercase()),
-                        files: labels,
-                        message: format!(
-                            "{side_name} drifts in time ({} {dir} across runs by {:.1} %, rho = {:.2}); kept in statistics.",
-                            metric.display_name(),
-                            change_pct,
-                            spearman_rho
-                        ),
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
 }

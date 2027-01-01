@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Extracting metrics, facts, and metadata from `guesthouse-vm exec --lens --json` output.
 
-use crate::run_frames::extract_frame_timing;
+use crate::run_frames::{ClockWindow, extract_frame_timing};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -9,6 +9,9 @@ use std::fmt;
 
 /// How the note of a guest begins whose processor can't sample.
 const NO_SAMPLING: &str = "this guest's processor can't sample";
+
+/// Minimum `gpu.frames` coverage percentage required before a run's GPU values may be compared.
+pub const MIN_GPU_COVERAGE_PCT: f64 = 95.0;
 
 /// Upper bound on raw JSON bytes accepted for a single run (64 MiB).
 pub const MAX_RUN_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -113,18 +116,22 @@ pub struct RunRecord {
     pub has_frames: bool,
     pub frame_count: Option<u64>,
     pub spikes: Option<u64>,
+    pub slow_frame_ms: Option<f64>,
     pub frame_times_fps: Option<f64>,
     pub frame_times_span_s: Option<f64>,
+    pub interval_slow_count: Option<u64>,
+    pub interval_slow_span_s: Option<f64>,
     pub run_duration_s: Option<f64>,
     pub frame_times_rejected_reason: Option<String>,
 
-    // Numeric metrics (None when not present in this run)
+    // Numeric metrics (None when not present or excluded for low coverage)
     pub frame_p50_ms: Option<f64>,
     pub frame_p95_ms: Option<f64>,
     pub frame_max_ms: Option<f64>,
     pub fps: Option<f64>,
     pub fps_from_frame_times: bool,
     pub slow_frames_per_min: Option<f64>,
+    pub slow_frames_from_intervals: bool,
     pub gpu_frame_ms: Option<f64>,
     pub busiest_thread_ms: Option<f64>,
     pub pipeline_wait_ms: Option<f64>,
@@ -132,12 +139,22 @@ pub struct RunRecord {
     pub peak_vram_mb: Option<f64>,
     pub duration_ms: Option<f64>,
 
+    // Host `gpu.frames` metadata
+    pub gpu_coverage_pct: Option<f64>,
+    pub gpu_excluded_low_coverage: bool,
+    pub gpu_incomplete_reason: Option<String>,
+    pub gpu_bound_frames: Option<u64>,
+    pub gpu_frames_total: Option<u64>,
+    pub gpu_starts_estimated: u64,
+
     // Non-numeric facts
     pub signal: Option<String>,
     pub exit_code: Option<i64>,
     pub exec_error: Option<String>,
     pub faults_total: u64,
     pub fault_kinds: BTreeMap<String, u64>,
+    pub unclear_faults_total: u64,
+    pub unclear_fault_kinds: BTreeMap<String, u64>,
     pub benign_queue_stalls: BTreeMap<String, u64>,
     pub refused_pipelines: Option<u64>,
     pub bound: Option<String>,
@@ -177,6 +194,17 @@ pub fn is_failure_signal(signal: &str) -> bool {
     matches!(signal, "crash" | "hang" | "gpu_stall" | "render_fault" | "program_failed")
 }
 
+struct ParsedGpuFrames {
+    frames: u64,
+    gpu_total_ms: f64,
+    covered_pct: Option<f64>,
+    incomplete_reason: Option<String>,
+    gpu_ms_p50: Option<f64>,
+    bound: Option<String>,
+    gpu_bound_frames: Option<u64>,
+    starts_estimated: u64,
+}
+
 /// Parses one `exec --lens --json` output document into a [`RunRecord`].
 pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRecord, ParseRunError> {
     let label = label.into();
@@ -197,6 +225,9 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
 
     let clock_sync = obj.get("clock_sync").and_then(Value::as_object);
     let qpc_freq = clock_sync.and_then(|c| c.get("qpc_freq")).and_then(Value::as_u64).filter(|&f| f > 0);
+    let qpc_start = clock_sync.and_then(|c| c.get("qpc_start")).and_then(Value::as_u64);
+    let qpc_end = clock_sync.and_then(|c| c.get("qpc_end")).and_then(Value::as_u64);
+    let clock_window = ClockWindow { qpc_freq, qpc_start, qpc_end };
     let guest_start_ns = clock_sync.and_then(|c| c.get("guest_start_ns")).and_then(Value::as_u64);
     let clock_duration_s = clock_sync.and_then(|c| {
         let start = c.get("guest_start_ns")?.as_u64()?;
@@ -218,28 +249,36 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
     let mut gpu_pipelines: Option<&serde_json::Map<String, Value>> = None;
     let mut gpu_vram: Option<&serde_json::Map<String, Value>> = None;
     let mut vram_alloc: Option<&serde_json::Map<String, Value>> = None;
-    let mut lens_status: Option<&serde_json::Map<String, Value>> = None;
     let mut frame_times_events: Vec<&serde_json::Map<String, Value>> = Vec::new();
-    let mut frame_way_events: Vec<&serde_json::Map<String, Value>> = Vec::new();
+    let mut frame_way_events: Vec<(&serde_json::Map<String, Value>, Option<u64>)> = Vec::new();
+    let mut gpu_frames_candidates: Vec<ParsedGpuFrames> = Vec::new();
     let mut has_host_lens = false;
     let mut has_deep_event = false;
     let mut explicit_depth: Option<LensDepth> = None;
 
     let mut fault_kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unclear_fault_kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut benign_queue_stalls: BTreeMap<String, u64> = BTreeMap::new();
     let mut fault_sum_from_events: u64 = 0;
+    let mut unclear_faults_total: u64 = 0;
     let mut refused_from_faults: u64 = 0;
     let mut events_dropped: u64 = obj.get("lens_events_dropped").and_then(Value::as_u64).unwrap_or(0);
-    let mut extra_gpu_frame_ms: Option<f64> = None;
-    let mut extra_bound: Option<String> = None;
+    let mut ring_rows_lost: u64 = 0;
+    let mut ring_parts_lost: u64 = 0;
+    let mut extra_gpu_summary_ms: Option<f64> = None;
+    let mut extra_gpu_summary_bound: Option<String> = None;
+    let mut status_incomplete = false;
+    let mut status_notes: Vec<String> = Vec::new();
 
     for ev in events {
         let Some(ev_obj) = ev.as_object() else { continue };
-        if ev_obj.get("source").and_then(Value::as_str) == Some("host") {
+        let is_host = ev_obj.get("source").and_then(Value::as_str) == Some("host");
+        if is_host {
             has_host_lens = true;
         }
         let kind = ev_obj.get("kind").and_then(Value::as_str).unwrap_or("");
         let data = ev_obj.get("data").and_then(Value::as_object);
+        let outer_pid = ev_obj.get("pid").and_then(Value::as_u64);
 
         if let Some(d) = data {
             if let Some(lost) = d.get("lost").and_then(Value::as_u64) {
@@ -261,14 +300,14 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
                 }
             }
             "frame.times" => {
-                if let Some(d) = data {
+                if !is_host && let Some(d) = data {
                     frame_times_events.push(d);
                 }
             }
             "frame.way" => {
                 has_deep_event = true;
-                if let Some(d) = data {
-                    frame_way_events.push(d);
+                if !is_host && let Some(d) = data {
+                    frame_way_events.push((d, outer_pid));
                 }
             }
             k if k.starts_with("gpu.pass") || k.starts_with("frame.pass") => {
@@ -291,15 +330,32 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
             }
             "lens.status" => {
                 if let Some(d) = data {
-                    lens_status = Some(d);
+                    accumulate_lens_status(
+                        d,
+                        &mut status_incomplete,
+                        &mut status_notes,
+                        &mut ring_rows_lost,
+                        &mut ring_parts_lost,
+                    );
                 }
             }
-            "gpu.frames" | "gpu.summary" => {
+            "gpu.frames" => {
                 if let Some(d) = data {
-                    extra_gpu_frame_ms =
-                        extra_gpu_frame_ms.or_else(|| d.get("frame_ms").and_then(finite_nonneg));
-                    extra_bound =
-                        extra_bound.or_else(|| d.get("bound").and_then(Value::as_str).map(str::to_owned));
+                    ring_rows_lost =
+                        ring_rows_lost.max(d.get("rows_lost").and_then(Value::as_u64).unwrap_or(0));
+                    ring_parts_lost =
+                        ring_parts_lost.max(d.get("parts_lost").and_then(Value::as_u64).unwrap_or(0));
+                    if d.get("scope").and_then(Value::as_str) != Some("machine") {
+                        gpu_frames_candidates.push(parse_gpu_frames(d));
+                    }
+                }
+            }
+            "gpu.summary" => {
+                if let Some(d) = data {
+                    extra_gpu_summary_ms =
+                        extra_gpu_summary_ms.or_else(|| d.get("frame_ms").and_then(finite_nonneg));
+                    extra_gpu_summary_bound = extra_gpu_summary_bound
+                        .or_else(|| d.get("bound").and_then(Value::as_str).map(str::to_owned));
                 }
             }
             "render.fault" => {
@@ -310,9 +366,15 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
                         .filter(|s| !s.is_empty())
                         .unwrap_or("render_fault");
                     let count = d.get("count").and_then(Value::as_u64).unwrap_or(1).max(1);
-                    let entry = fault_kinds.entry(what.to_owned()).or_insert(0);
-                    *entry = entry.saturating_add(count);
-                    fault_sum_from_events = fault_sum_from_events.saturating_add(count);
+                    if d.get("effect").and_then(Value::as_str) == Some("unclear") {
+                        let entry = unclear_fault_kinds.entry(what.to_owned()).or_insert(0);
+                        *entry = entry.saturating_add(count);
+                        unclear_faults_total = unclear_faults_total.saturating_add(count);
+                    } else {
+                        let entry = fault_kinds.entry(what.to_owned()).or_insert(0);
+                        *entry = entry.saturating_add(count);
+                        fault_sum_from_events = fault_sum_from_events.saturating_add(count);
+                    }
                 }
             }
             "gpu.fault" => {
@@ -357,6 +419,8 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
         }
     }
 
+    events_dropped = events_dropped.saturating_add(ring_rows_lost).saturating_add(ring_parts_lost);
+
     if let Some(d) = digest.and_then(|d| d.get("depth")).and_then(Value::as_str) {
         explicit_depth = parse_depth_word(d).or(explicit_depth);
     }
@@ -384,9 +448,16 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
         .and_then(|f| f.get("spikes"))
         .and_then(Value::as_u64)
         .or_else(|| frame_profile.and_then(|fp| fp.get("slow_frames")).and_then(Value::as_u64));
+    let slow_frame_ms = frame_profile.and_then(|fp| fp.get("slow_frame_ms")).and_then(finite_pos);
     let has_frames = frame_count.is_some_and(|c| c > 0) || frame_p50_ms.is_some();
 
-    let timing = extract_frame_timing(&frame_times_events, &frame_way_events, qpc_freq, frame_count);
+    let timing = extract_frame_timing(
+        &frame_times_events,
+        &frame_way_events,
+        clock_window,
+        frame_count,
+        slow_frame_ms,
+    );
 
     let run_duration_s = duration_ms
         .filter(|&ms| ms > 0.0)
@@ -394,24 +465,64 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
         .or(clock_duration_s)
         .filter(|&s| s.is_finite() && s > 0.0);
 
-    let (fps, fps_from_frame_times, active_span_s) = match (timing.fps, timing.span_s) {
-        (Some(ft_fps), Some(span_s)) => (Some(ft_fps), true, Some(span_s)),
+    let (fps, fps_from_frame_times) = match (timing.fps, timing.span_s) {
+        (Some(ft_fps), Some(_)) => (Some(ft_fps), true),
         _ => match (frame_count.filter(|&c| c > 0), run_duration_s) {
-            (Some(count), Some(dur_s)) => (Some(count as f64 / dur_s), false, Some(dur_s)),
-            _ => (None, false, run_duration_s),
+            (Some(count), Some(dur_s)) => (Some(count as f64 / dur_s), false),
+            _ => (None, false),
         },
     };
 
-    let slow_frames_per_min = match (frame_count, spikes, active_span_s) {
-        (Some(c), Some(s), Some(span_s)) if c > 0 && span_s > 0.0 => Some(s as f64 / (span_s / 60.0)),
-        _ => None,
-    };
+    // Slow frames/min MUST count slow frames and time over the exact same stretch: either
+    // interval-counted from contiguous `frame.times` (using `slow_frame_ms`) or whole-run
+    // `spikes / run_duration_s`. Never divide whole-run `spikes` by a `frame.times`/`frame.way` span.
+    let (slow_frames_per_min, slow_frames_from_intervals) =
+        match (timing.interval_slow_count, timing.interval_slow_span_s) {
+            (Some(cnt), Some(span_s)) if span_s > 0.0 => (Some(cnt as f64 / (span_s / 60.0)), true),
+            _ => match (frame_count, spikes, run_duration_s) {
+                (Some(c), Some(s), Some(dur_s)) if c > 0 && dur_s > 0.0 => {
+                    (Some(s as f64 / (dur_s / 60.0)), false)
+                }
+                _ => (None, false),
+            },
+        };
+
+    // Pick primary per-process `gpu.frames` matching `lens-join` priority (presenting processes
+    // first, then highest total GPU time and frame count).
+    let primary_gf = gpu_frames_candidates.into_iter().max_by(|a, b| {
+        (a.frames > 0)
+            .cmp(&(b.frames > 0))
+            .then_with(|| a.gpu_total_ms.total_cmp(&b.gpu_total_ms))
+            .then_with(|| a.frames.cmp(&b.frames))
+    });
 
     let digest_gpu = digest.and_then(|d| d.get("gpu")).and_then(Value::as_object);
-    let gpu_frame_ms =
-        digest_gpu.and_then(|g| g.get("frame_ms")).and_then(finite_nonneg).or(extra_gpu_frame_ms);
-    let bound =
-        digest_gpu.and_then(|g| g.get("bound")).and_then(Value::as_str).map(str::to_owned).or(extra_bound);
+    let digest_cov = digest_gpu.and_then(parse_covered_pct);
+    let gpu_coverage_pct = primary_gf.as_ref().and_then(|g| g.covered_pct).or(digest_cov);
+    let gpu_incomplete_reason = primary_gf.as_ref().and_then(|g| g.incomplete_reason.clone());
+    let gpu_excluded_low_coverage = gpu_coverage_pct.is_some_and(|pct| pct < MIN_GPU_COVERAGE_PCT);
+
+    let (gpu_frame_ms, bound, gpu_bound_frames, gpu_frames_total, gpu_starts_estimated) =
+        if gpu_excluded_low_coverage {
+            (None, None, None, None, 0)
+        } else {
+            let ms = digest_gpu
+                .and_then(|g| g.get("frame_ms"))
+                .and_then(finite_nonneg)
+                .or_else(|| primary_gf.as_ref().and_then(|g| g.gpu_ms_p50))
+                .or(extra_gpu_summary_ms);
+            let b = digest_gpu
+                .and_then(|g| g.get("bound"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| primary_gf.as_ref().and_then(|g| g.bound.clone()))
+                .or(extra_gpu_summary_bound);
+            let gbf = primary_gf.as_ref().and_then(|g| g.gpu_bound_frames);
+            let gft = primary_gf.as_ref().and_then(|g| (g.frames > 0).then_some(g.frames));
+            let est = primary_gf.as_ref().map_or(0, |g| g.starts_estimated);
+            (ms, b, gbf, gft, est)
+        };
 
     let busiest_thread_ms = frame_profile
         .and_then(|fp| fp.get("busiest_thread_ms"))
@@ -446,18 +557,6 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
     let hotspots = extract_hotspots(frame_profile, digest, spikes);
     let program = extract_program(obj, digest, events);
 
-    let status_notes: Vec<String> = lens_status
-        .and_then(|s| s.get("notes"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect()
-        })
-        .unwrap_or_default();
-    // Every guest on a Mac says this of itself in every run, so it sets no two runs apart.
-    let status_incomplete = lens_status.and_then(|s| s.get("complete")).and_then(Value::as_bool)
-        == Some(false)
-        && !(status_notes.len() == 1 && status_notes[0].starts_with(NO_SAMPLING));
-
     Ok(RunRecord {
         label,
         run_id,
@@ -468,8 +567,11 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
         has_frames,
         frame_count,
         spikes,
+        slow_frame_ms,
         frame_times_fps: timing.fps,
         frame_times_span_s: timing.span_s,
+        interval_slow_count: timing.interval_slow_count,
+        interval_slow_span_s: timing.interval_slow_span_s,
         run_duration_s,
         frame_times_rejected_reason: timing.rejected_reason,
         frame_p50_ms,
@@ -478,17 +580,26 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
         fps,
         fps_from_frame_times,
         slow_frames_per_min,
+        slow_frames_from_intervals,
         gpu_frame_ms,
         busiest_thread_ms,
         pipeline_wait_ms,
         pipeline_build_ms,
         peak_vram_mb,
         duration_ms,
+        gpu_coverage_pct,
+        gpu_excluded_low_coverage,
+        gpu_incomplete_reason,
+        gpu_bound_frames,
+        gpu_frames_total,
+        gpu_starts_estimated,
         signal,
         exit_code,
         exec_error,
         faults_total,
         fault_kinds,
+        unclear_faults_total,
+        unclear_fault_kinds,
         benign_queue_stalls,
         refused_pipelines,
         bound,
@@ -498,6 +609,89 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
         status_notes,
         guest_start_ns,
     })
+}
+
+fn accumulate_lens_status(
+    d: &serde_json::Map<String, Value>,
+    status_incomplete: &mut bool,
+    status_notes: &mut Vec<String>,
+    ring_rows_lost: &mut u64,
+    ring_parts_lost: &mut u64,
+) {
+    *ring_rows_lost = (*ring_rows_lost).max(d.get("rows_lost").and_then(Value::as_u64).unwrap_or(0));
+    *ring_parts_lost = (*ring_parts_lost).max(d.get("parts_lost").and_then(Value::as_u64).unwrap_or(0));
+
+    let ev_notes: Vec<String> = d
+        .get("notes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+        })
+        .unwrap_or_default();
+
+    // Every guest on a Mac reports `NO_SAMPLING` on every run; only a real gap marks incomplete.
+    let only_no_sampling = ev_notes.len() == 1 && ev_notes[0].starts_with(NO_SAMPLING);
+    if d.get("complete").and_then(Value::as_bool) == Some(false) && !only_no_sampling {
+        *status_incomplete = true;
+    }
+
+    let reason = d.get("reason").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let detail = d.get("detail").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if reason == Some("clock_offset_changed") {
+        *status_incomplete = true;
+    }
+
+    let mut push_unique = |note: &str| {
+        if !status_notes.iter().any(|existing| existing == note) {
+            status_notes.push(note.to_owned());
+        }
+    };
+    if !ev_notes.is_empty() {
+        for n in &ev_notes {
+            push_unique(n);
+        }
+    } else if let Some(det) = detail {
+        push_unique(det);
+    } else if let Some(r) = reason {
+        push_unique(r);
+    }
+}
+
+fn parse_covered_pct(d: &serde_json::Map<String, Value>) -> Option<f64> {
+    let val = d.get("covered_pct")?;
+    if val.is_null() {
+        return None;
+    }
+    // Fail closed if `covered_pct` is present but invalid/negative.
+    Some(finite_nonneg(val).unwrap_or(0.0))
+}
+
+fn parse_gpu_frames(d: &serde_json::Map<String, Value>) -> ParsedGpuFrames {
+    let frames = d.get("frames").and_then(Value::as_u64).unwrap_or(0);
+    let gpu_total_ms = d.get("gpu_total_ms").and_then(finite_nonneg).unwrap_or(0.0);
+    let covered_pct = parse_covered_pct(d);
+    let incomplete_reason =
+        d.get("incomplete_reason").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let gpu_ms_p50 = d
+        .get("gpu_ms")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("p50"))
+        .and_then(finite_nonneg)
+        .or_else(|| d.get("frame_ms").and_then(finite_nonneg));
+    let bound = d.get("bound").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let gpu_bound_frames = d.get("gpu_bound_frames").and_then(Value::as_u64);
+    let starts_estimated = d.get("starts_estimated").and_then(Value::as_u64).unwrap_or(0);
+
+    ParsedGpuFrames {
+        frames,
+        gpu_total_ms,
+        covered_pct,
+        incomplete_reason,
+        gpu_ms_p50,
+        bound,
+        gpu_bound_frames,
+        starts_estimated,
+    }
 }
 
 fn validate_exec_envelope(label: &str, obj: &serde_json::Map<String, Value>) -> Result<(), ParseRunError> {

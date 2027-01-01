@@ -8,6 +8,14 @@ use crate::compare::{
 use crate::facts::FactChanges;
 use std::fmt::Write as _;
 
+fn interval_brackets(open: [bool; 2]) -> (char, char) {
+    (if open[0] { '(' } else { '[' }, if open[1] { ')' } else { ']' })
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_summary_line(
     verdict: CompareVerdict,
@@ -18,6 +26,7 @@ pub(crate) fn build_summary_line(
     facts: &FactChanges,
     before_n: usize,
     after_n: usize,
+    missing_rendering_p50: bool,
 ) -> String {
     let highlight = |target: MetricVerdict| -> Option<&MetricComparison> {
         metrics.iter().filter(|m| m.verdict == target).max_by(|a, b| {
@@ -96,6 +105,16 @@ pub(crate) fn build_summary_line(
             }
             let open_judged: Vec<&MetricComparison> =
                 metrics.iter().filter(|m| m.verdict == MetricVerdict::Unclear).collect();
+            if missing_rendering_p50 {
+                if let Some(mm) = missing_metrics.iter().find(|m| m.metric == MetricId::FrameP50Ms) {
+                    return format!(
+                        "Unclear: runs drew frames but frame p50 is only on {}.",
+                        mm.present_on.to_ascii_uppercase()
+                    );
+                }
+                return "Unclear: runs drew frames without frame p50 (cannot declare same from duration)."
+                    .to_owned();
+            }
             if !missing_metrics.is_empty() && open_judged.is_empty() {
                 let names: Vec<String> = missing_metrics
                     .iter()
@@ -142,19 +161,26 @@ fn fmt_metric_headline(m: &MetricComparison) -> String {
         .filter(|&(pct, [lo, hi])| pct.abs() < 1000.0 && lo >= -100.0 && hi < 1000.0);
     match (sane_pct, has_ci) {
         (Some((pct, [lo, hi])), true) => {
-            format!("{} {b} -> {a} {} ({pct:+.1} %, {lo:+.1} to {hi:+.1} %)", m.label, m.unit)
+            let (lb, rb) = interval_brackets(m.pct_ci_open.unwrap_or([false, false]));
+            let (pct, lo, hi) = (clean_zero(pct), clean_zero(lo), clean_zero(hi));
+            format!("{} {b} -> {a} {} ({pct:+.1} %, {lb}{lo:+.1} to {hi:+.1}{rb} %)", m.label, m.unit)
         }
         (Some((pct, _)), false) => {
+            let pct = clean_zero(pct);
             format!("{} {b} -> {a} {} ({pct:+.1} %, no CI)", m.label, m.unit)
         }
         (None, true) => {
+            let (lb, rb) = interval_brackets(m.hl_diff_ci_open);
+            let (d, lo, hi) =
+                (clean_zero(m.hl_diff), clean_zero(m.hl_diff_ci[0]), clean_zero(m.hl_diff_ci[1]));
             format!(
-                "{} {b} -> {a} {} ({:+.1} {}, {:+.1} to {:+.1} {})",
-                m.label, m.unit, m.hl_diff, m.unit, m.hl_diff_ci[0], m.hl_diff_ci[1], m.unit
+                "{} {b} -> {a} {} ({d:+.1} {}, {lb}{lo:+.1} to {hi:+.1}{rb} {})",
+                m.label, m.unit, m.unit, m.unit
             )
         }
         (None, false) => {
-            format!("{} {b} -> {a} {} ({:+.1} {}, no CI)", m.label, m.unit, m.hl_diff, m.unit)
+            let d = clean_zero(m.hl_diff);
+            format!("{} {b} -> {a} {} ({d:+.1} {}, no CI)", m.label, m.unit, m.unit)
         }
     }
 }
@@ -199,12 +225,19 @@ pub fn format_compare_text(report: &CompareReport) -> String {
                 .zip(m.pct_ci)
                 .filter(|&(pct, [lo, hi])| pct.abs() < 1000.0 && lo >= -100.0 && hi < 1000.0);
             let change_str = match (sane_pct, has_ci) {
-                (Some((pct, [lo, hi])), true) => format!("{pct:+.1}% ({lo:+.1}..{hi:+.1}%)"),
-                (Some((pct, _)), false) => format!("{pct:+.1}% (no CI)"),
-                (None, true) => {
-                    format!("{:+.1} {} ({:+.1}..{:+.1})", m.hl_diff, m.unit, m.hl_diff_ci[0], m.hl_diff_ci[1])
+                (Some((pct, [lo, hi])), true) => {
+                    let (lb, rb) = interval_brackets(m.pct_ci_open.unwrap_or([false, false]));
+                    let (pct, lo, hi) = (clean_zero(pct), clean_zero(lo), clean_zero(hi));
+                    format!("{pct:+.1}% {lb}{lo:+.1}..{hi:+.1}{rb}%")
                 }
-                (None, false) => format!("{:+.1} {} (no CI)", m.hl_diff, m.unit),
+                (Some((pct, _)), false) => format!("{:+.1}% (no CI)", clean_zero(pct)),
+                (None, true) => {
+                    let (lb, rb) = interval_brackets(m.hl_diff_ci_open);
+                    let (d, lo, hi) =
+                        (clean_zero(m.hl_diff), clean_zero(m.hl_diff_ci[0]), clean_zero(m.hl_diff_ci[1]));
+                    format!("{d:+.1} {} {lb}{lo:+.1}..{hi:+.1}{rb}", m.unit)
+                }
+                (None, false) => format!("{:+.1} {} (no CI)", clean_zero(m.hl_diff), m.unit),
             };
             let approx_tag = if m.approximate { " [approx]" } else { "" };
             let verdict_str = match (m.verdict, m.runs_needed_per_side, m.not_judged_reason.as_deref()) {

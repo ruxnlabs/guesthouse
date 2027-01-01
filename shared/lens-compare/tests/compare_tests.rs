@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit and fixture tests for `guesthouse-lens-compare` run comparison and exact statistics.
 
-use base64::Engine;
+use guesthouse_lens_capture::frame_times::pack_deltas;
 use guesthouse_lens_compare::stats::{
     binomial_u128, hodges_lehmann, holm_adjust, mann_whitney_exact, min_runs_for_holm,
 };
@@ -16,22 +16,7 @@ fn fixture_run(name: &str, text: &str) -> guesthouse_lens_compare::RunRecord {
 }
 
 fn encode_uleb128(vals: &[u64]) -> String {
-    let mut bytes = Vec::new();
-    for &v in vals {
-        let mut cur = v;
-        loop {
-            let mut b = (cur & 0x7f) as u8;
-            cur >>= 7;
-            if cur != 0 {
-                b |= 0x80;
-            }
-            bytes.push(b);
-            if cur == 0 {
-                break;
-            }
-        }
-    }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    pack_deltas(vals)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,19 +411,19 @@ fn frame_times_leb128_and_new_p2_p3_fields_work() {
             json!({
                 "kind": "frame.times",
                 "source": "guest",
-                "data": {"pid": 42, "from_qpc": qpc0, "first": 0, "count": 50, "unit_ns": 100_000, "deltas": d_win0}
+                "data": {"pid": 42, "from_qpc": qpc0, "first": 1, "count": 51, "unit_ns": 100_000, "deltas": d_win0}
             }),
             json!({
                 "kind": "frame.times",
                 "source": "guest",
-                "data": {"pid": 42, "from_qpc": qpc1, "first": 550, "count": 50, "unit_ns": 100_000, "deltas": d_win1}
+                "data": {"pid": 42, "from_qpc": qpc1, "first": 551, "count": 51, "unit_ns": 100_000, "deltas": d_win1}
             }),
         ];
         if deep {
             events.push(json!({
                 "kind": "frame.way",
                 "source": "guest",
-                "data": {"pid": 42, "frame": [0, 599], "present_start_qpc": [qpc0, qpc1 + qpc_freq / 2]}
+                "data": {"pid": 42, "frame": [1, 601], "present_start_qpc": [qpc0, qpc1 + qpc_freq / 2]}
             }));
         }
         if fault {

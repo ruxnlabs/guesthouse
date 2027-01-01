@@ -2,7 +2,7 @@
 //! Targeted regression tests for every statistical, parsing, overflow, fact-attribution,
 //! time-basis, and run-order review finding and policy decision.
 
-use base64::Engine;
+use guesthouse_lens_capture::frame_times::pack_deltas;
 use guesthouse_lens_compare::stats::{
     ALPHA, hodges_lehmann, mann_whitney_exact, median_sorted, summarize_spread,
 };
@@ -13,22 +13,7 @@ use guesthouse_lens_compare::{
 use serde_json::json;
 
 fn encode_uleb128(vals: &[u64]) -> String {
-    let mut bytes = Vec::new();
-    for &v in vals {
-        let mut cur = v;
-        loop {
-            let mut b = (cur & 0x7f) as u8;
-            cur >>= 7;
-            if cur != 0 {
-                b |= 0x80;
-            }
-            bytes.push(b);
-            if cur == 0 {
-                break;
-            }
-        }
-    }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    pack_deltas(vals)
 }
 
 fn minimal_frame_run(
@@ -72,9 +57,9 @@ fn must_fix_1_partial_frame_times_and_old_vs_new_guest_use_common_time_basis() {
                 "source": "guest",
                 "data": {
                     "pid": 10,
-                    "first": 0,
+                    "first": 1,
                     "from_qpc": 1000,
-                    "count": count_field.unwrap_or(d.len() as u64),
+                    "count": count_field.unwrap_or(d.len() as u64 + 1),
                     "unit_ns": 1000,
                     "deltas": encode_uleb128(d)
                 }
@@ -111,16 +96,17 @@ fn must_fix_1_partial_frame_times_and_old_vs_new_guest_use_common_time_basis() {
     let fps_m = rep_old.metrics.iter().find(|m| m.metric == MetricId::Fps).unwrap();
     assert!((fps_m.before.median - fps_m.after.median).abs() < 1e-6);
 
-    // 3. Even if frames omit p50_ms at n=4 (PrimaryOnly), primary falls back cleanly to duration_ms.
+    // 3. Rendering runs that omit p50_ms at n=4 MUST stay Unclear (never Same from duration_ms).
     let mut b4_nop50 = before[..4].to_vec();
     let mut a4_nop50 = after_old[..4].to_vec();
     for r in b4_nop50.iter_mut().chain(a4_nop50.iter_mut()) {
         r.frame_p50_ms = None;
     }
     let rep_nop50 = compare_runs(&b4_nop50, &a4_nop50, CompareOptions::default());
-    assert_eq!(rep_nop50.verdict, CompareVerdict::Same);
+    assert_eq!(rep_nop50.verdict, CompareVerdict::Unclear);
+    assert_eq!(rep_nop50.exit_code, 2);
     let dur_m = rep_nop50.metrics.iter().find(|m| m.metric == MetricId::DurationMs).unwrap();
-    assert_eq!(dur_m.verdict, MetricVerdict::Same);
+    assert_eq!(dur_m.verdict, MetricVerdict::NotJudged);
 }
 
 #[test]
@@ -194,8 +180,8 @@ fn must_fix_3_and_small_3_saturating_counters_and_extreme_f64_medians_never_pani
                 {"kind": "render.fault", "source": "guest", "data": {"what": "oom", "count": count_b}},
                 {"kind": "gpu.fault", "source": "host", "data": {"reason": "metal_err", "times": count_a}},
                 {"kind": "gpu.queue_stall", "source": "host", "data": {"reason": "metal_hang", "times": count_a}},
-                {"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 0, "count": 1, "unit_ns": max_u64, "deltas": d1}},
-                {"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 1, "count": 1, "unit_ns": max_u64, "deltas": d1}},
+                {"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 1, "from_qpc": 1000, "count": 2, "unit_ns": max_u64, "deltas": d1}},
+                {"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 2, "from_qpc": 2000, "count": 2, "unit_ns": max_u64, "deltas": d1}},
             ]
         });
         parse_run_json(label, &obj.to_string()).unwrap()
@@ -504,7 +490,7 @@ fn should_fix_6_timing_validation_frame_way_pid_isolation_and_hotspot_scope() {
             "exit_code": 0,
             "duration_ms": 2000,
             "lens_digest": {"signal": "quiet", "frames": {"count": 100, "p50_ms": 10.0}},
-            "lens_events": [{"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 0, "count": 2, "unit_ns": 1000, "deltas": d100}}]
+            "lens_events": [{"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 1, "from_qpc": 1000, "count": 2, "unit_ns": 1000, "deltas": d100}}]
         })
         .to_string(),
     )
@@ -519,7 +505,7 @@ fn should_fix_6_timing_validation_frame_way_pid_isolation_and_hotspot_scope() {
             "exit_code": 0,
             "duration_ms": 2000,
             "lens_digest": {"signal": "quiet", "frames": {"count": 100, "p50_ms": 10.0}},
-            "lens_events": [{"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 1, "count": 101, "unit_ns": 1000, "deltas": d100}}]
+            "lens_events": [{"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 1, "from_qpc": 1000, "count": 101, "unit_ns": 1000, "deltas": d100}}]
         })
         .to_string(),
     )
@@ -535,7 +521,7 @@ fn should_fix_6_timing_validation_frame_way_pid_isolation_and_hotspot_scope() {
             "exit_code": 0,
             "duration_ms": 2000,
             "lens_digest": {"signal": "quiet", "frames": {"count": 9, "p50_ms": 10.0}},
-            "lens_events": [{"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 0, "count": 1, "unit_ns": 1000, "deltas": d1}}]
+            "lens_events": [{"kind": "frame.times", "source": "guest", "data": {"pid": 1, "first": 1, "from_qpc": 1000, "count": 2, "unit_ns": 1000, "deltas": d1}}]
         })
         .to_string(),
     )
@@ -555,10 +541,10 @@ fn should_fix_6_timing_validation_frame_way_pid_isolation_and_hotspot_scope() {
                 "source": "guest",
                 "data": {
                     "rows": [
-                        [101, 0, 1_000_000, 1_001_000, 0, 0, 0, 0],
-                        [101, 100, 2_000_000, 2_001_000, 0, 0, 0, 100],
-                        [202, 0, 2_000_000, 2_001_000, 0, 0, 0, 0],
-                        [202, 100, 3_000_000, 3_001_000, 0, 0, 0, 100]
+                        [101, 1, 1_000_000, 1_001_000, 0, 0, 0, 0],
+                        [101, 101, 2_000_000, 2_001_000, 0, 0, 0, 100],
+                        [202, 1, 2_000_000, 2_001_000, 0, 0, 0, 0],
+                        [202, 101, 3_000_000, 3_001_000, 0, 0, 0, 100]
                     ]
                 }
             }]

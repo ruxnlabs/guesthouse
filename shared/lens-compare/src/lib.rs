@@ -5,6 +5,7 @@
 //! processes. Callers load JSON text or PNG bytes and pass them in.
 
 pub mod compare;
+mod compare_warnings;
 pub mod facts;
 pub mod format;
 mod image_diag;

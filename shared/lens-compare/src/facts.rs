@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Non-numeric fact comparisons (signals, exit codes, hard faults, refused pipelines, lost frames,
-//! bound, and hotspots whose time per slow frame grew most).
+//! bound, GPU-bound frame share, unclear render faults, and hotspots whose time per slow frame
+//! grew most).
 
 use crate::run::RunRecord;
 use crate::stats::median;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Non-numeric facts summarized for one side.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,8 +19,16 @@ pub struct SideFacts {
     pub exit_codes: BTreeMap<String, usize>,
     pub faults_total: u64,
     pub fault_kinds: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unclear_faults_total: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unclear_fault_kinds: BTreeMap<String, u64>,
     pub refused_pipelines_total: Option<u64>,
     pub bounds: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_bound_frames_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_frames_total: Option<u64>,
     pub runs_with_frames: usize,
 }
 
@@ -55,6 +68,8 @@ pub struct FactChanges {
     pub exit_worse: bool,
     pub faults_changed: bool,
     pub faults_worse: bool,
+    #[serde(default)]
+    pub unclear_faults_changed: bool,
     pub refused_pipelines_changed: bool,
     pub refused_pipelines_worse: bool,
     pub frames_lost: bool,
@@ -74,11 +89,13 @@ impl FactChanges {
         self.signal_changed
             || self.exit_changed
             || self.faults_changed
+            || self.unclear_faults_changed
             || self.refused_pipelines_changed
             || self.frames_lost
             || self.bound_changed
             || !self.regressions.is_empty()
             || !self.new_hotspots.is_empty()
+            || !self.notes.is_empty()
     }
 }
 
@@ -98,6 +115,9 @@ fn summarize_side_facts(runs: &[RunRecord]) -> SideFacts {
     let mut facts = SideFacts::default();
     let mut saw_refused = false;
     let mut refused_sum = 0u64;
+    let mut saw_gbf = false;
+    let mut gbf_sum = 0u64;
+    let mut gft_sum = 0u64;
 
     for r in runs {
         if let Some(sig) = &r.signal {
@@ -113,6 +133,11 @@ fn summarize_side_facts(runs: &[RunRecord]) -> SideFacts {
             let entry = facts.fault_kinds.entry(kind.clone()).or_insert(0);
             *entry = entry.saturating_add(cnt);
         }
+        facts.unclear_faults_total = facts.unclear_faults_total.saturating_add(r.unclear_faults_total);
+        for (kind, &cnt) in &r.unclear_fault_kinds {
+            let entry = facts.unclear_fault_kinds.entry(kind.clone()).or_insert(0);
+            *entry = entry.saturating_add(cnt);
+        }
         if let Some(refused) = r.refused_pipelines {
             saw_refused = true;
             refused_sum = refused_sum.saturating_add(refused);
@@ -121,12 +146,21 @@ fn summarize_side_facts(runs: &[RunRecord]) -> SideFacts {
             let e = facts.bounds.entry(bound.clone()).or_insert(0);
             *e = e.saturating_add(1);
         }
+        if let (Some(gbf), Some(gft)) = (r.gpu_bound_frames, r.gpu_frames_total) {
+            saw_gbf = true;
+            gbf_sum = gbf_sum.saturating_add(gbf);
+            gft_sum = gft_sum.saturating_add(gft);
+        }
         if r.has_rendering_frames() {
             facts.runs_with_frames = facts.runs_with_frames.saturating_add(1);
         }
     }
     if saw_refused {
         facts.refused_pipelines_total = Some(refused_sum);
+    }
+    if saw_gbf {
+        facts.gpu_bound_frames_total = Some(gbf_sum);
+        facts.gpu_frames_total = Some(gft_sum);
     }
     facts
 }
@@ -233,7 +267,8 @@ pub(crate) fn compare_facts(before: &[RunRecord], after: &[RunRecord]) -> FactCh
         ));
     }
 
-    // 4. Hard faults (`render.fault`, hard `gpu.fault`, hard `gpu.queue_stall`, `digest.faults`).
+    // 4. Hard faults (`render.fault` excluding `effect: "unclear"`, hard `gpu.fault`,
+    //    hard `gpu.queue_stall`, `digest.faults`).
     let b_fault_runs = before.iter().filter(|r| r.faults_total > 0).count();
     let a_fault_runs = after.iter().filter(|r| r.faults_total > 0).count();
     let b_fault_med = if before.is_empty() {
@@ -293,6 +328,22 @@ pub(crate) fn compare_facts(before: &[RunRecord], after: &[RunRecord]) -> FactCh
         ));
     }
 
+    // 4b. Informational `render.fault` events marked `effect: "unclear"` (never exit 1 on their own).
+    let b_unclear_runs = before.iter().filter(|r| r.unclear_faults_total > 0).count();
+    let a_unclear_runs = after.iter().filter(|r| r.unclear_faults_total > 0).count();
+    let unclear_faults_changed = b.unclear_faults_total != a.unclear_faults_total
+        || b_unclear_runs != a_unclear_runs
+        || b.unclear_fault_kinds != a.unclear_fault_kinds;
+    if unclear_faults_changed {
+        notes.push(format!(
+            "unclear render faults (non-fatal): BEFORE {b_unclear_runs}/{b_len} runs, total {} ({}) -> AFTER {a_unclear_runs}/{a_len} runs, total {} ({})",
+            b.unclear_faults_total,
+            fmt_u64_map(&b.unclear_fault_kinds),
+            a.unclear_faults_total,
+            fmt_u64_map(&a.unclear_fault_kinds)
+        ));
+    }
+
     // 5. Exit code / exec error regressions (higher failure rate or a new non-zero exit / error).
     let b_fail_runs = before.iter().filter(|r| is_bad_exit(r)).count();
     let a_fail_runs = after.iter().filter(|r| is_bad_exit(r)).count();
@@ -336,7 +387,7 @@ pub(crate) fn compare_facts(before: &[RunRecord], after: &[RunRecord]) -> FactCh
         ));
     }
 
-    // 6. Bound (informational change only; does not trigger exit 1 on its own).
+    // 6. Bound and `gpu_bound_frames` share (informational only; does not trigger exit 1 on its own).
     let bound_changed = !b.bounds.is_empty()
         && !a.bounds.is_empty()
         && b.bounds.keys().collect::<BTreeSet<_>>() != a.bounds.keys().collect::<BTreeSet<_>>();
@@ -346,6 +397,20 @@ pub(crate) fn compare_facts(before: &[RunRecord], after: &[RunRecord]) -> FactCh
             fmt_count_map(&b.bounds),
             fmt_count_map(&a.bounds)
         ));
+    }
+    if let (Some(b_gbf), Some(b_gft), Some(a_gbf), Some(a_gft)) = (
+        b.gpu_bound_frames_total,
+        b.gpu_frames_total.filter(|&t| t > 0),
+        a.gpu_bound_frames_total,
+        a.gpu_frames_total.filter(|&t| t > 0),
+    ) {
+        let b_pct = 100.0 * b_gbf as f64 / b_gft as f64;
+        let a_pct = 100.0 * a_gbf as f64 / a_gft as f64;
+        if bound_changed || (a_pct - b_pct).abs() >= 5.0 || (b_gbf == 0) != (a_gbf == 0) {
+            notes.push(format!(
+                "gpu-bound frames: BEFORE {b_gbf}/{b_gft} ({b_pct:.1} %) -> AFTER {a_gbf}/{a_gft} ({a_pct:.1} %)"
+            ));
+        }
     }
 
     // 7. Hotspots (only compare runs with the same normalization scope: per-slow-frame vs whole-run).
@@ -360,6 +425,7 @@ pub(crate) fn compare_facts(before: &[RunRecord], after: &[RunRecord]) -> FactCh
         exit_worse,
         faults_changed,
         faults_worse,
+        unclear_faults_changed,
         refused_pipelines_changed,
         refused_pipelines_worse,
         frames_lost,
