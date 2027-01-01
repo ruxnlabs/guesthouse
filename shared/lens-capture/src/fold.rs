@@ -697,6 +697,7 @@ impl FrameFolder {
             normal_share: share(normal.total(), all_normal),
         });
         FrameProfileReport {
+            last_present_qpc: self.frames.timelines.values().filter_map(|t| t.done.last().copied()).max(),
             presents_dropped: self.frames.presents_dropped,
             hotspots: rank(hotspots.collect(), true),
             slow_frame_count: frames.spikes,

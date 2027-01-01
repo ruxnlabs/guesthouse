@@ -65,6 +65,18 @@ pub struct Missing<'a> {
     pub is_blind: bool,
 }
 
+/// How long before the end of a command its last frame may be for it to have drawn until then. Its threads are
+/// held for a moment before, so that their stacks can be read.
+const DREW_LATELY_MS: u64 = 1_500;
+
+/// Whether the command still drew when its time was up.
+fn drew_to_the_end(frames: &FrameProfileReport, clock: &ClockSync) -> bool {
+    frames.last_present_qpc.is_some_and(|last| {
+        let ticks = u128::from(clock.qpc_end.saturating_sub(last));
+        clock.qpc_freq > 0 && ticks * 1000 <= u128::from(DREW_LATELY_MS) * u128::from(clock.qpc_freq)
+    })
+}
+
 /// Portable finalizer that builds `lens_digest` (`<= 600` B), packs `lens_events` (`<= 49_152` B),
 /// and attaches `clock_sync` + `lens_events_dropped` (including ETW session/raw-cap drops) to `result`.
 #[allow(clippy::too_many_arguments)]
@@ -237,7 +249,9 @@ pub fn finalize_capture(
     }
 
     // Threads that do nothing are no hang by themselves, only a command that didn't end in its time is.
-    let hang_detected = result.error == Some(ExecError::Timeout);
+    // Nor is one that drew frames until it was ended, as a game does.
+    let hang_detected =
+        result.error == Some(ExecError::Timeout) && !drew_to_the_end(frame_report, &clock_sync);
     if let Some(hang) = hang_report {
         if hang_detected {
             primary_id.get_or_insert_with(|| hang.event_id.clone());

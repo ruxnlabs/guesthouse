@@ -56,6 +56,37 @@ fn only_a_command_that_ran_out_of_time_hung() {
 }
 
 #[test]
+fn a_game_that_drew_until_its_time_was_up_did_not_hang() {
+    let signal = |last_present_qpc, missing| {
+        let mut result = ExecResultPayload { error: Some(ExecError::Timeout), ..Default::default() };
+        let sync = ClockSync { qpc_freq: 1_000, qpc_end: 20_000, ..ClockSync::default() };
+        let frames = FrameProfileReport { last_present_qpc, ..frames_report(&[0, 16], None) };
+        let drops = EtwDropStats::default();
+        finalize_result(
+            "r",
+            "vm",
+            33.3,
+            sync,
+            &frames,
+            None,
+            Some(&hang()),
+            None,
+            drops,
+            missing,
+            &mut result,
+        );
+        let lens = result.lens.unwrap();
+        // The stacks are there in any case.
+        assert!(lens.lens_events.iter().any(|event| event["kind"] == "hang.stacks"));
+        lens.lens_digest.unwrap().signal
+    };
+    assert_eq!(signal(Some(19_980), Missing::default()), LensSignal::Quiet);
+    assert_eq!(signal(Some(18_500), Missing::default()), LensSignal::Quiet);
+    assert_eq!(signal(Some(18_499), Missing::default()), LensSignal::Hang);
+    assert_eq!(signal(None, Missing::default()), LensSignal::Hang);
+}
+
+#[test]
 fn a_timeout_without_stacks_does_not_point_to_any() {
     let digest = finalized(Some(ExecError::Timeout), None, Missing::default()).lens_digest.unwrap();
     assert_eq!((digest.signal, digest.next), (LensSignal::Hang, None));
@@ -704,7 +735,8 @@ fn only_known_missing_work_raises_render_fault() {
 fn a_timeout_without_stacks_never_points_past_lost_work_to_a_slow_frame() {
     let mut g = Graphics::default();
     g.faults.driver_fault(42, 100, &[1, 1, 1, 0, 0, 0, 0]);
-    let lens = with_graphics(0, Some(ExecError::Timeout), g, &frames_report(&[0, 70], None));
+    let stopped_drawing = FrameProfileReport { last_present_qpc: None, ..frames_report(&[0, 70], None) };
+    let lens = with_graphics(0, Some(ExecError::Timeout), g, &stopped_drawing);
     let d = lens.lens_digest.unwrap();
     assert_eq!((d.signal, d.faults), (LensSignal::Hang, Some(1)));
     assert_eq!((d.primary_id, d.next), (None, None));

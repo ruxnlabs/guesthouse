@@ -28,6 +28,8 @@ pub struct FrameProfileReport {
     pub frames: Option<DigestFrames>,
     /// Presents beyond the per-run frame or process cap.
     pub presents_dropped: u64,
+    /// When the last frame of any of its processes was presented, in the guest's QPC.
+    pub last_present_qpc: Option<u64>,
     pub times: Vec<crate::frame_times::FrameTimes>,
     pub busiest_thread_ms: Option<f64>,
     pub hotspots: Vec<CorrelatedHotspot>,
