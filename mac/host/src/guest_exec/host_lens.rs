@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! What the Mac saw of a machine's graphics while a command ran, put beside what the guest's Lens says.
+//!
+//! The graphics helper writes `<run_dir>/lens-events.jsonl` when `GUESTHOUSE_LENS_EVENTS` is on. Here the rows
+//! of the command's time are read, and their sum goes into the command's result: Metal's video memory, which a
+//! Windows guest with Kosmodrom can't measure itself, pipelines Metal refused, and faults and stalls. All of it
+//! is of the whole machine and not only of the command. Without the log, or without Lens in the guest, the
+//! result stays as it is.
+
+use guesthouse_guest_exec::{
+    ClockSync, DigestVram, ExecResult, LensDigest, LensResult, LensSignal, VramSource,
+};
+use guesthouse_lens_capture::{fit_digest, pack_events_with_limits};
+use guesthouse_lens_l0::{
+    DEFAULT_MAX_FILE_BYTES, FLOCK_WAIT_LIMIT, FlockGuard, LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE,
+    PRESENT_KIND,
+};
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const VRAM_KIND: &str = "gpu.vram";
+const PIPELINES_KIND: &str = "gpu.pipelines";
+/// In a row of [`VRAM_KIND`] that is no measurement but says that the machine wanted more than it may have.
+const CAP_EXCEEDED: &str = "cap_exceeded";
+const REFUSED: &str = "kosm_pipeline_refused";
+const FAULT_KIND: &str = "gpu.fault";
+const STALL_KIND: &str = "gpu.queue_stall";
+
+/// A row may be stamped this much before the command's start and after its end and still be of it.
+const BEFORE: Duration = Duration::from_millis(100);
+const AFTER: Duration = Duration::from_millis(200);
+/// Two processes write the log, so a row may stand this much after a later one.
+const DISORDER: Duration = Duration::from_secs(5);
+/// What the host's events may add to a result, and how long one of them is at most.
+const MOST_BYTES: usize = 12 << 10;
+const MOST_ROW_BYTES: usize = 2 << 10;
+/// The most rows that say different things. Equal ones are counted in one.
+const MOST_ROWS: usize = 64;
+const MIB: u64 = 1 << 20;
+
+/// The time a command had, on the Mac's clock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommandTime {
+    pub(crate) from_ns: u64,
+    pub(crate) to_ns: u64,
+}
+
+impl CommandTime {
+    /// The guest works on its report after the command, and that time is not the command's.
+    fn until_the_commands_end(self, sync: Option<&ClockSync>, ahead: Option<i128>) -> Self {
+        let end = sync.zip(ahead).and_then(|(sync, ahead)| {
+            u64::try_from(i128::from(sync.guest_end_ns).saturating_sub(ahead)).ok()
+        });
+        Self { to_ns: end.unwrap_or(self.to_ns).clamp(self.from_ns, self.to_ns), ..self }
+    }
+}
+
+pub(crate) fn now_ns() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(now.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Adds what the Mac saw from `from_ns` until now to `result`, if the guest's Lens watched the command.
+pub(crate) fn add_host_events(result: &mut ExecResult, run_dir: &Path, vm_name: &str, from_ns: u64) {
+    let Some(lens) = &mut result.lens else { return };
+    let time = CommandTime { from_ns, to_ns: now_ns() };
+    let ahead = lens.clock_sync.as_ref().and_then(|sync| guest_ahead_ns(sync, time));
+    let time = time.until_the_commands_end(lens.clock_sync.as_ref(), ahead);
+    let rows = Rows::read(run_dir, time);
+    add_rows(lens, rows, vm_name, time, ahead);
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn ts_of(row: &Value) -> u64 {
+    row["ts_ns"].as_u64().unwrap_or(0)
+}
+
+/// The rows of a command's time.
+#[derive(Debug, Default)]
+struct Rows {
+    /// In the order of their times.
+    during: Vec<Value>,
+    /// The last of these kinds before the command, as both are only written when something changed.
+    vram_before: Option<Value>,
+    pipelines_before: Option<Value>,
+}
+
+impl Rows {
+    fn read(run_dir: &Path, time: CommandTime) -> Self {
+        let mut rows = Self::default();
+        let mut ids = HashSet::new();
+        // A full log is moved to the other file under the lock of the first. Without that lock a row can be
+        // gone from the one and not be in the other yet, or be in both, so then both are read, the older last.
+        let active = open_log(&run_dir.join(LENS_EVENTS_FILE)).ok();
+        let lock = active
+            .as_ref()
+            .and_then(|file| FlockGuard::acquire_bounded(file.as_raw_fd(), FLOCK_WAIT_LIMIT).ok());
+        let has_all = active
+            .as_ref()
+            .and_then(|file| read_log(file).ok())
+            .is_some_and(|text| rows.take(&text, time, &mut ids));
+        if !(has_all && lock.is_some())
+            && let Ok(text) =
+                open_log(&run_dir.join(LENS_EVENTS_PREVIOUS_FILE)).and_then(|file| read_log(&file))
+        {
+            rows.take(&text, time, &mut ids);
+        }
+        drop(lock);
+        rows.during.sort_by_key(ts_of);
+        rows
+    }
+
+    /// Takes the rows of one file in, from its end. Whether all there can be was found.
+    fn take(&mut self, text: &str, time: CommandTime, ids: &mut HashSet<String>) -> bool {
+        let from = time.from_ns.saturating_sub(nanos(BEFORE));
+        let to = time.to_ns.saturating_add(nanos(AFTER));
+        let earliest = from.saturating_sub(nanos(DISORDER));
+        for line in text.rsplit('\n') {
+            // A long log is mostly of earlier times, so a row's time is looked at before all of it is read.
+            let Some(ts_ns) = quick_ts(line) else { continue };
+            let has_before = self.vram_before.is_some() && self.pipelines_before.is_some();
+            if ts_ns < earliest && has_before {
+                return true;
+            }
+            let is_during = (from..=to).contains(&ts_ns);
+            let is_before = ts_ns < from
+                && ((self.vram_before.is_none() && line.contains(VRAM_KIND) && !line.contains(CAP_EXCEEDED))
+                    || (self.pipelines_before.is_none() && line.contains(PIPELINES_KIND)));
+            if !is_during && !is_before {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+            if row["source"] != "host" || ts_of(&row) != ts_ns {
+                continue;
+            }
+            if is_before {
+                match row["kind"].as_str() {
+                    Some(VRAM_KIND) => _ = self.vram_before.get_or_insert(row),
+                    Some(PIPELINES_KIND) => _ = self.pipelines_before.get_or_insert(row),
+                    _ => {}
+                }
+            } else if row["id"].as_str().is_some_and(|id| ids.insert(id.to_owned())) {
+                self.during.push(row);
+            }
+        }
+        false
+    }
+
+    fn of_kind(&self, kind: &str) -> impl DoubleEndedIterator<Item = &Value> {
+        self.during.iter().filter(move |row| row["kind"] == kind)
+    }
+
+    /// The video memory at the command's start, its peak and its end, as an event.
+    fn vram(&self) -> Option<Value> {
+        let used = |row: &Value| row["data"]["used_bytes"].as_u64();
+        let samples = || {
+            let rows = self.vram_before.iter().chain(self.of_kind(VRAM_KIND));
+            rows.filter(|row| used(row).is_some() && !is_cap_exceeded(row))
+        };
+        let peak = samples().max_by_key(|row| used(row))?;
+        let last = samples().next_back()?;
+        let mut event = peak.clone();
+        let data = event["data"].as_object_mut()?;
+        data.insert("peak_used_bytes".into(), used(peak).into());
+        data.insert("used_bytes".into(), used(last).into());
+        data.insert("start_used_bytes".into(), self.vram_before.as_ref().and_then(used).into());
+        for field in ["footprint_bytes", "hostmem_bytes"] {
+            let most = samples().filter_map(|row| row["data"][field].as_u64()).max();
+            data.insert(field.into(), most.into());
+        }
+        Some(event)
+    }
+
+    /// What became of the machine's pipelines in the command's time, as an event.
+    fn pipelines(&self) -> Option<Value> {
+        /// Those that only go up. Another version's helper may not have all of them.
+        const SUMS: &[&str] = &[
+            "queued",
+            "built",
+            "refused",
+            "libraries_refused",
+            "archive_hits",
+            "build_ms",
+            "waits",
+            "wait_ms",
+        ];
+        let mut event = self.of_kind(PIPELINES_KIND).next_back()?.clone();
+        let data = event["data"].as_object_mut()?;
+        let before = self.pipelines_before.as_ref().map(|row| &row["data"]);
+        // A graphics helper that started anew counts from 0 again.
+        let went_on = |before: &&Value| data.iter().all(|(field, now)| number(&before[field]) <= number(now));
+        let Some(before) = before.filter(went_on) else { return Some(event) };
+        for (field, now) in data.iter_mut().filter(|(field, _)| SUMS.contains(&field.as_str())) {
+            let more = number(now) - number(&before[field]);
+            *now = if now.is_u64() { json!(more as u64) } else { json!(tenths(more)) };
+        }
+        // The longest one so far was before the command, so nothing is known of those in it. The store is
+        // opened once.
+        data.retain(|field, now| SUMS.contains(&field.as_str()) || *now != before[field]);
+        Some(event)
+    }
+
+    /// The frames the Mac showed in the command's time, as an event.
+    fn presents(&self, time: CommandTime) -> Option<Value> {
+        let mut event = self.of_kind(PRESENT_KIND).next_back()?.clone();
+        let rollups = || self.of_kind(PRESENT_KIND).filter(|row| row["data"]["layer"] == "rollup");
+        let sum = |field: &str| rollups().filter_map(|row| row["data"][field].as_u64()).sum::<u64>();
+        // A frame that took longer than the command had run for is the pause before its first one.
+        let is_of_it = |row: &&Value| {
+            let ran_ms = ts_of(row).saturating_sub(time.from_ns) as f64 / 1e6;
+            number(&row["data"]["max_ms"]) <= ran_ms
+        };
+        let slowest =
+            rollups().filter(is_of_it).map(|row| number(&row["data"]["max_ms"])).fold(0.0, f64::max);
+        let (count, spikes) = (sum("count"), sum("spikes"));
+        if count == 0 {
+            return None;
+        }
+        event["data"] = json!({ "layer": "run", "count": count, "spikes": spikes, "max_ms": slowest });
+        Some(event)
+    }
+
+    /// The faults, stalls, pauses and whatever else there is, each said once with how often it came. What
+    /// brought the GPU to a halt is never left out for how many pipelines were refused.
+    fn others(&self) -> (Vec<Value>, u32) {
+        let is_summed = |row: &&Value| {
+            row["kind"].as_str().is_none_or(|kind| [PIPELINES_KIND, PRESENT_KIND].contains(&kind))
+                || (row["kind"] == VRAM_KIND && !is_cap_exceeded(row))
+        };
+        let (refused, others): (Vec<&Value>, Vec<&Value>) = self
+            .during
+            .iter()
+            .filter(|row| !is_summed(row))
+            .partition(|row| row["data"]["reason"] == REFUSED);
+        let mut events = Vec::new();
+        let mut left_out = 0;
+        for row in others.into_iter().chain(refused) {
+            left_out += u32::from(!count_in(&mut events, row));
+        }
+        (events, left_out)
+    }
+}
+
+/// Adds a row, or counts it with one that says the same. Whether there was room for it.
+fn count_in(events: &mut Vec<Value>, row: &Value) -> bool {
+    let plain = |data: &Value| {
+        let mut data = data.as_object().cloned().unwrap_or_default();
+        for added in ["times", "last_ts_ns"] {
+            data.remove(added);
+        }
+        data
+    };
+    let is_same =
+        |event: &Value| event["kind"] == row["kind"] && plain(&event["data"]) == plain(&row["data"]);
+    // A pause and a resume say when, so they are not taken together.
+    let same = events.iter().position(|event| row["kind"] != "vm.pause" && is_same(event));
+    if let Some(data) = same.and_then(|at| events[at]["data"].as_object_mut()) {
+        let times = data.get("times").and_then(Value::as_u64).unwrap_or(1);
+        data.insert("times".into(), (times + 1).into());
+        data.insert("last_ts_ns".into(), ts_of(row).into());
+        return true;
+    }
+    if events.len() < MOST_ROWS {
+        events.push(row.clone());
+    }
+    events.len() < MOST_ROWS || events.last().is_some_and(|last| last["id"] == row["id"])
+}
+
+/// The time of a row as [`guesthouse_lens_l0::format_host_line`] writes it, without reading all of it.
+fn quick_ts(line: &str) -> Option<u64> {
+    let (_, after) = line.split_once("\"ts_ns\":")?;
+    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    after[..digits].parse().ok()
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap_or(0.0)
+}
+
+fn tenths(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
+}
+
+fn is_cap_exceeded(row: &Value) -> bool {
+    row["data"][CAP_EXCEEDED] == true
+}
+
+fn open_log(path: &Path) -> io::Result<File> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let file = OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// A row that is cut off is no JSON, and is passed over.
+fn read_log(file: &File) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    file.take(2 * DEFAULT_MAX_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// How far the guest's clock is ahead of the Mac's, in nanoseconds. The guest reads its clock first as soon as
+/// it has the command, so that is taken for the same moment. An older guest first starts its capture, which
+/// makes it up to half a second too much. It reads its clock again at the command's end, and the result is only
+/// sent after what the capture has to work out, so that time says little. But it can't be after the result came.
+fn guest_ahead_ns(sync: &ClockSync, time: CommandTime) -> Option<i128> {
+    let most = i128::from(sync.guest_start_ns) - i128::from(time.from_ns);
+    let least = i128::from(sync.guest_end_ns) - i128::from(time.to_ns);
+    let is_sane = sync.guest_start_ns != 0 && sync.guest_end_ns >= sync.guest_start_ns;
+    (is_sane && least <= most).then_some(most)
+}
+
+fn add_rows(lens: &mut LensResult, rows: Rows, vm_name: &str, time: CommandTime, ahead: Option<i128>) {
+    let (vram, pipelines) = (rows.vram(), rows.pipelines());
+    let (others, mut left_out) = rows.others();
+    let (refused, halts): (Vec<Value>, Vec<Value>) =
+        others.into_iter().partition(|row| row["data"]["reason"] == REFUSED);
+    // In this order they go into the result as long as there is room.
+    let mut events = halts;
+    events.extend(vram.clone().into_iter().chain(pipelines).chain(rows.presents(time)).chain(refused));
+    if events.is_empty() {
+        return;
+    }
+    for event in events.iter_mut().filter_map(Value::as_object_mut) {
+        stamp(event, vm_name, ahead);
+    }
+    let (mut events, too_long) = pack_events_with_limits(events, MOST_ROW_BYTES, MOST_BYTES);
+    events.sort_by_key(ts_of);
+    left_out += too_long.unwrap_or(0);
+    if let Some(digest) = &mut lens.lens_digest {
+        add_to_digest(digest, &events, vram.as_ref());
+    }
+    lens.lens_events.extend(events);
+    if left_out > 0 {
+        lens.lens_events_dropped = Some(lens.lens_events_dropped.unwrap_or(0).saturating_add(left_out));
+    }
+}
+
+/// Names the machine as the guest's events do, and says when it was on the guest's clock.
+fn stamp(event: &mut Map<String, Value>, vm_name: &str, ahead: Option<i128>) {
+    event.insert("vm".into(), vm_name.into());
+    let ts_ns = event.get("ts_ns").and_then(Value::as_u64);
+    let in_guest = ts_ns.zip(ahead).and_then(|(ts_ns, ahead)| u64::try_from(i128::from(ts_ns) + ahead).ok());
+    event.insert("guest_ts_ns".into(), in_guest.into());
+}
+
+/// Whether the guest's work on the GPU was lost or came to a halt in it, and not only one thing was left out.
+fn is_halt(event: &Value) -> bool {
+    let reason = event["data"]["reason"].as_str().unwrap_or("");
+    match event["kind"].as_str() {
+        // The guest's program ended before its work did, as many do, or a window on the Mac is slow.
+        Some(STALL_KIND) => !["kosm_close_timeout", "reader_fence_timeout"].contains(&reason),
+        Some(FAULT_KIND) => {
+            event["data"]["stopped"] == true
+                || reason.ends_with("out_of_memory")
+                || ["metal_", "guest_metal_", "guest_kosm_", "guest_context_", "vk_queue_"]
+                    .iter()
+                    .any(|start| reason.starts_with(start))
+        }
+        _ => false,
+    }
+}
+
+fn add_to_digest(digest: &mut LensDigest, events: &[Value], vram: Option<&Value>) {
+    let first = |is_it: fn(&Value) -> bool| events.iter().find(|event| is_it(event));
+    if digest.signal.precedence() < LensSignal::GpuStall.precedence()
+        && let Some(halt) = first(is_halt)
+    {
+        digest.signal = LensSignal::GpuStall;
+        digest.primary_id = halt["id"].as_str().map(str::to_owned);
+        digest.next = halt["kind"].as_str().map(|kind| format!("inspect {kind}"));
+    } else if digest.signal.precedence() < LensSignal::VramCap.precedence()
+        && let Some(cap) = first(is_cap_exceeded)
+    {
+        digest.signal = LensSignal::VramCap;
+        digest.primary_id = cap["id"].as_str().map(str::to_owned);
+        digest.next = Some(format!("inspect {VRAM_KIND}"));
+    } else if digest.signal.precedence() <= LensSignal::Unknown.precedence()
+        && let Some(refused) = first(|event| event["data"]["reason"] == REFUSED)
+    {
+        // Nothing stood out in the guest, which doesn't hear that its draws were left out.
+        digest.primary_id = refused["id"].as_str().map(str::to_owned);
+        digest.next = Some(format!("inspect {FAULT_KIND}"));
+    }
+    if let Some(vram) = vram {
+        let mb = |field: &str| vram["data"][field].as_u64().map(|bytes| bytes / MIB);
+        let in_guest = digest.vram.and_then(|vram| vram.peak_mb).unwrap_or(0);
+        // The guest sees only what its kernel allocates. With Kosmodrom that is next to nothing, as the Mac
+        // allocates the textures and buffers.
+        if mb("peak_used_bytes").is_some_and(|peak| peak > in_guest) {
+            digest.vram = Some(DigestVram {
+                live_mb: mb("used_bytes"),
+                peak_mb: mb("peak_used_bytes"),
+                cap_mb: digest.vram.and_then(|vram| vram.cap_mb),
+                source: Some(VramSource::HostMetal),
+            });
+        }
+    }
+    fit_digest(digest);
+}
+
+#[cfg(test)]
+#[path = "host_lens_tests.rs"]
+mod tests;

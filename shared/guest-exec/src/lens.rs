@@ -233,7 +233,18 @@ impl PartialEq for DigestHotspot {
 
 impl Eq for DigestHotspot {}
 
+/// Who measured the video memory in a digest, if it was not the guest's kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VramSource {
+    /// Metal on the Mac. It is the whole machine's, and not only the command's.
+    HostMetal,
+    /// A newer one that this end doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestVram {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_mb: Option<u64>,
@@ -241,6 +252,8 @@ pub struct DigestVram {
     pub peak_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<VramSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

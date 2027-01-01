@@ -183,6 +183,9 @@ struct Settings {
     /// Hold a running guest while the Mac sleeps. On by default on macOS.
     #[serde(default = "default_on")]
     pause_on_sleep: bool,
+    /// Whether the graphics helper writes `lens-events.jsonl`, for `exec --lens`.
+    #[serde(default)]
+    lens_events: bool,
     #[serde(default)]
     on_close: OnClose,
     #[serde(default)]
@@ -358,6 +361,8 @@ pub struct Machine {
     /// Whether a Linux machine's main system disk uses `virtio-blk-pci` with a dedicated IOThread.
     pub system_disk_virtio: bool,
     pub pause_on_sleep: bool,
+    /// Whether the graphics helper writes `lens-events.jsonl` from the machine's next start.
+    pub lens_events: bool,
     pub on_close: OnClose,
     pub idle_action: IdleAction,
     pub idle_minutes: u32,
@@ -596,6 +601,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         tso_choice,
         system_disk_virtio,
         pause_on_sleep: settings.pause_on_sleep,
+        lens_events: settings.lens_events,
         on_close: settings.on_close,
         idle_action: settings.idle_action,
         idle_minutes: clamp_idle_minutes(settings.idle_minutes),
@@ -717,6 +723,14 @@ pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), St
 pub fn set_pause_on_sleep(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         settings["pause_on_sleep"] = on.into();
+        Ok(())
+    })
+}
+
+/// Read at the machine's start, as the graphics helper opens the log before its sandbox closes.
+pub fn set_lens_events(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["lens_events"] = on.into();
         Ok(())
     })
 }

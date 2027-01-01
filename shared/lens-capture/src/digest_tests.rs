@@ -52,7 +52,7 @@ fn digest_precedence_and_600_byte_hard_cap_with_zero_possible_causes() {
                 off_ms: Some(45.2),
             })
             .collect(),
-        vram: Some(DigestVram { live_mb: Some(7800), peak_mb: Some(8192), cap_mb: Some(8192) }),
+        vram: Some(DigestVram { live_mb: Some(7800), peak_mb: Some(8192), cap_mb: Some(8192), source: None }),
         alloc_hotspots: (0..8)
             .map(|i| DigestAlloc { frame: format!("alloc{i}!{}", "ß".repeat(80)), mb: 512, count: 12 })
             .collect(),
@@ -132,7 +132,7 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
                 off_ms: Some(1.0),
             },
         ],
-        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(61), cap_mb: None }),
+        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(61), cap_mb: None, source: None }),
         alloc_hotspots: vec![
             DigestAlloc {
                 frame: "nuklear_hud_sim.exe!create_staging_tex (viewport_win32_d3d11.c:88)".into(),
@@ -167,7 +167,7 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
         run_id: "r-4332-2".into(),
         primary_id: Some("g4332-2".into()),
         own_frame: Some(vram_top.into()),
-        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(3906), cap_mb: None }),
+        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(3906), cap_mb: None, source: None }),
         alloc_hotspots: vec![
             DigestAlloc { frame: vram_top.into(), mb: 3897, count: 1042 },
             DigestAlloc {

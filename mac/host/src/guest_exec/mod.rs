@@ -14,6 +14,7 @@ mod copy_dir_put;
 pub(crate) mod copy_fs;
 pub(crate) mod copy_io;
 pub(crate) mod copy_mcp;
+mod host_lens;
 pub mod live;
 pub(crate) mod promise;
 pub mod stdin;
@@ -36,9 +37,29 @@ pub use live::LiveWriter;
 pub use stdin::StdinSource;
 pub use v2_client::{ExecOptions, Output, Timing, run_exec, run_exec_with_stdin};
 
+/// Runs a command as [`run_exec_with_stdin`] does. What Lens says of it is marked as the word of the machine it
+/// ran in, and what the Mac saw of that machine's graphics meanwhile is put beside it.
+pub(crate) fn run_exec_with_lens(
+    connector: &dyn GuestConnector,
+    command: guesthouse_guest_exec::ExecOpen,
+    stdin: StdinSource,
+    output: Output,
+    options: &ExecOptions,
+    (run_dir, vm_name): (&std::path::Path, &str),
+) -> guesthouse_guest_exec::ExecResult {
+    let from_ns = host_lens::now_ns();
+    let mut result = run_exec_with_stdin(connector, command, stdin, output, options);
+    mark_guest_events(&mut result, vm_name);
+    host_lens::add_host_events(&mut result, run_dir, vm_name, from_ns);
+    result
+}
+
 /// Marks the Lens events of a command's result as those of the machine it ran in, as a guest can send any.
 pub(crate) fn mark_guest_events(result: &mut guesthouse_guest_exec::ExecResult, vm_name: &str) {
     let Some(lens) = &mut result.lens else { return };
+    if let Some(vram) = lens.lens_digest.as_mut().and_then(|digest| digest.vram.as_mut()) {
+        vram.source = None;
+    }
     let primary_id = lens.lens_digest.as_mut().and_then(|digest| digest.primary_id.as_mut());
     guesthouse_lens_l0::mark_guest_events(&mut lens.lens_events, primary_id, vm_name);
 }

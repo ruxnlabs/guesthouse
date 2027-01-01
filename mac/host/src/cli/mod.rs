@@ -85,10 +85,14 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              share-virtiofs, share-project-files, share-cache-ms,
                              system-disk-virtio, vmm, tpm, secure-boot,
                              remote-desktop, ssh, allow-mcp, allow-mcp-exec,
-                             allow-mcp-admin, mcp-cp-max-mib, disk-flush, pause-on-sleep
+                             allow-mcp-admin, mcp-cp-max-mib, disk-flush, pause-on-sleep,
+                             lens-events
   set MACHINE tso on|off|auto
   set MACHINE nested on|off|default
   set MACHINE pause-on-sleep on|off
+  set MACHINE lens-events on|off
+                             from its next start, have exec --lens also say what
+                             the Mac saw of the machine's graphics
   set MACHINE on-close default|keep|pause|shutdown
   set MACHINE clipboard-to-guest off|command|automatic
   set MACHINE KEY on|off     clipboard, clipboard-to-mac, clipboard-plain-text,

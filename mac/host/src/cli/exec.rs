@@ -3,9 +3,9 @@
 
 use crate::cli::{Problem, find_machine};
 use crate::guest_exec::{
-    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, lens_line, mark_guest_events,
-    run_exec_with_stdin,
+    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, lens_line, run_exec_with_lens,
 };
+use crate::store;
 use guesthouse_basics::text::shown;
 use guesthouse_guest_exec::result::{CLI_OTHER_EXIT_CODE, DEFAULT_JSON_STREAM_LIMIT};
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, LensMode, LensOpen, map_cli_exit_code};
@@ -360,17 +360,19 @@ pub(super) fn run(
     };
     let options = ExecOptions::default();
     let _signals = SignalRelay::start(options.cancel.clone());
+    let run_dir = store::run_folder(machines, &machine.id);
+    let from = (&*run_dir, &*vm_name);
     let connector =
         AgentSockConnector::new(machines.to_path_buf(), machine).with_cancel(options.cancel.clone());
     if request.json {
-        let mut result = run_exec_with_stdin(
+        let result = run_exec_with_lens(
             &connector,
             request.to_open(),
             stdin,
             Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
             &options,
+            from,
         );
-        mark_guest_events(&mut result, &vm_name);
         return finish_json(&result, out);
     }
     if live_stdio {
@@ -386,24 +388,24 @@ pub(super) fn run(
             Ok(writer) => writer,
             Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
-        let mut result = run_exec_with_stdin(
+        let result = run_exec_with_lens(
             &connector,
             request.to_open(),
             stdin,
             Output::Live { stdout, stderr },
             &options,
+            from,
         );
-        mark_guest_events(&mut result, &vm_name);
         return Ok(finish_live(&result, &mut diagnostics));
     }
-    let mut result = run_exec_with_stdin(
+    let result = run_exec_with_lens(
         &connector,
         request.to_open(),
         stdin,
         Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
         &options,
+        from,
     );
-    mark_guest_events(&mut result, &vm_name);
     if !result.stdout.is_empty() {
         out.write_all(result.stdout.as_bytes())?;
         out.flush()?;
