@@ -56,16 +56,19 @@ Set `RUXN_DEV_PDB=1` on `dxmt-win/airconv-build.sh`, `ruxnwddm/build.sh`, `dxmt-
 
 Build `dxmt-win/airconv-build.sh` with `RUXN_DEV_PDB=1` as well if you want shader-compiler line info inside `winemetal.pdb`. On ARM64EC, `dxmt-win/build.sh` defines `-DDECLSPEC_CHPE_PATCHABLE=` under `RUXN_DEV_PDB=1` to avoid an LLVM 23 CodeView `.debug$S` associative-section error on `DXMT_HOTPATCHABLE` COMDAT methods (release builds leave `DECLSPEC_CHPE_PATCHABLE` enabled). PDBs stay beside the build outputs (`ROOT/build/ruxnwddm/*.pdb`, `ROOT/build/dxmt-win/obj/*.pdb`, `ROOT/build/dxmt-win/arm64x/*.pdb`, `ROOT/build/vk-win/*/arm64x/*.pdb`, or `meson/` / `arm64/` when `RUXN_ARM64X=0`) and are never copied to `stick/` or put in the installer or release manifest. Switching `RUXN_DEV_PDB` between `0` (or unset) and `1` automatically discards cached objects and Meson build directories from the opposite mode.
 
-For a release, keep the PDBs from the build that supplied the files for signing.
-Rebuilding from the same commit later can give them different IDs. With the default
+`RUXN_DEV_PDB=1` changes the binaries, even with release optimization. Symbols
+fit only the build they came from. For a release, keep the PDBs from the build
+that supplied the files for signing. A rebuild from the same commit can have
+different IDs. With the default
 ARM64X build, set `RUXN_PDB_ROOT` to that same build folder when packaging the signed files.
 
     RUXN_PDB_ROOT=ROOT sh release/package.sh SIGNED_DIR OUT_DIR
 
 This writes a private `guesthouse-windows-driver-VERSION-symbols.zip` beside `OUT_DIR`.
 It holds the kernel, user-mode driver, winemetal, DXGI, D3D11 and D3D12 PDBs, plus the
-full Vulkan ICD's PDB when present. Keep the zip outside the upload. The installer and the
-manifest stay the same. Without `RUXN_PDB_ROOT` no archive is made.
+full Vulkan ICD's PDB when present. OpenGL and the x86 companions are outside
+this archive. Keep the zip outside the upload. The installer and the manifest
+stay the same. Without `RUXN_PDB_ROOT` no archive is made.
 
 ## Seeing a frame and a fault in Lens
 
@@ -88,13 +91,18 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
   a zero-terminated UTF-8 detail of up to 120 bytes. Kinds 1 through 7 are
   `left_out`, `stand_in`, `call_failed`, `device_lost`, `pipeline_failed`, `unsupported`
   and `dxmt_error`. Each site reports immediately, then at most once per second
-  for that kind. The next occurrence after a second includes the intervening repeats.
-  A short burst can end before the repeats are reported. Lens also checks DXGI
-  Present results and keeps the first example and total reported count per kind
-  in `render.fault`. Several layers can report the same failure.
+  for that kind. Further occurrences or a Present after the deadline report
+  the accumulated repeats. Device teardown and FreeLibrary flush pending counts
+  early. Process termination can still lose repeats. After 512 sites each kind
+  gets its own overflow counter. Lens also checks DXGI Present results and keeps
+  the first example and total reported count per kind in `render.fault`.
+  Several layers can report the same failure.
 * `FrameCommit` (opcode 11, keyword 2) has `version:u8`, `frame:u64`, `ctx:u16`,
   `queue:u16`, `open_serial:u32`, `commit_no:u64`, and in v1 `present_tid:u32` and
-  `present_qpc:u64`. A D3D11 completion can arrive after Present returned.
+  `present_qpc:u64`. For asynchronous D3D11, winemetal matches the Win32
+  event passed to Flush1 with the queue event ID and value signalled by the
+  encoder. The writer is captured as soon as both are known, before the next
+  chunk can reuse the surface. This can be after Present returns.
   Lens matches the original thread and timestamp inside a DXGI Present of the
   same process and uses its one-based Present_Start number in `frame.way`.
   Each packed row lists PID, frame, start and end QPC, context, queue, open serial
@@ -111,17 +119,38 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
   the GPU samples it. A binding alone cannot tell which pixels were used or
   whether the compositor's result reached the display.
 
-Lens enables the provider across processes. A deep capture keeps a read only
+Lens uses a separate `GuesthouseLensRender` ETW session for this provider so
+its system-wide traffic has its own buffers. Early faults can precede a job
+notification, and readers such as `dwm.exe` are outside the command. The
+agent holds up to 64 early faults for five seconds and accepts a process's
+late events only through its reported exit time. A deep capture keeps a read only
 when its producer matches all four fields of a `FrameCommit` already seen for
 a different PID in the command. Missing shared GPU synchronization, a missing
 or late producer event, or an unstable entry can leave a frame without a read.
 Each `frame.read` row has the eight numbers above in that order. Repeated
 composition keeps the first three distinct reader commits and the latest one.
-Lens samples `frame.way` and its matching reads together, allowing up to 16 KiB
-of JSON for both, including the event envelopes.
+Lens samples `frame.way` and its matching reads together. It adds the eight
+longest intervals per process, measured from the preceding Present_Start,
+to the regular sample. The rows are in time order. Both events together get
+up to 16 KiB including envelopes. Under pressure Lens thins the regular
+sample first, then repeated reads, then the number of long intervals per
+process. A shortfall of available DXGI or matching driver events can leave
+gaps. The two streams can arrive in either order. The agent holds at most
+2,048 unmatched records from each.
 
-A fault says what the driver saw. A warning can be recoverable. A program can
-also get wrong pixels with every call succeeding. Check its exit code
+In `render.fault`, `effect` is `missing` for `left_out`, `stand_in`, `device_lost`,
+`pipeline_failed` and `unsupported`. Only these kinds count towards the digest's
+`faults` and can raise `render_fault`. For `call_failed` and `dxmt_error` the
+effect is `unclear`. A program might be probing a feature or recover from a
+failed call. Inspect these events with `inspect render.fault`. General DXMT
+warnings and a geometry shader's retry in compute are omitted.
+
+The optional `frame.profile.presents_dropped` counts presents beyond the
+1,048,576-present or 64-presenter history limit. `busiest_thread_ms` is the
+median of the longest measured thread times per frame, rounded to 0.1 ms.
+It is omitted unless a majority of frames have measured CPU time.
+
+A program can get wrong pixels with every call succeeding. Check its exit code
 (`program_failed`) or compare the image to a reference. Older drivers still
 give Lens DXGI results but have no events from this provider.
 
