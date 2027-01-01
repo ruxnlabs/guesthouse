@@ -128,10 +128,10 @@ pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> Deco
         let Some(from_qpc) = data["from_qpc"].as_u64() else {
             continue;
         };
-        let Some(first) = data["first"].as_u64() else {
+        let Some(first) = data["first"].as_u64().filter(|&f| f >= 1) else {
             continue;
         };
-        let Some(count) = data["count"].as_u64() else {
+        let Some(count) = data["count"].as_u64().filter(|&c| c >= 2) else {
             continue;
         };
         let Some(unit_ns) = data["unit_ns"].as_u64().filter(|&u| (1..=MAX_UNIT_NS).contains(&u)) else {
@@ -140,23 +140,36 @@ pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> Deco
         let Some(deltas_b64) = data["deltas"].as_str() else {
             continue;
         };
-        if count == 0 || deltas_b64.len() > MAX_DELTAS_B64_BYTES {
+        if deltas_b64.len() > MAX_DELTAS_B64_BYTES {
             continue;
         }
         if clock.alignment() == crate::clock::ClockAlignment::None {
             continue;
         }
+        let Some(expected_deltas) = usize::try_from(count - 1).ok() else {
+            continue;
+        };
+        if expected_deltas == 0 || expected_deltas > MAX_FRAMES_PER_EVENT {
+            continue;
+        }
         let Some(raw_bytes) = decode_base64(deltas_b64) else {
             continue;
         };
-        let limit = (count as usize).min(MAX_FRAMES_PER_EVENT).min(MAX_TOTAL_FRAMES - total_frames);
-        let deltas = decode_uleb128_list(&raw_bytes, limit);
-        if deltas.is_empty() {
+        let Some(deltas) = decode_uleb128_list_strict(&raw_bytes, expected_deltas) else {
+            continue;
+        };
+        if deltas.len() != expected_deltas {
             continue;
         }
+        let cmd_window = clock.command_window_mach_ns();
+        let window_slack =
+            if clock.alignment() == crate::clock::ClockAlignment::Estimated { 100_000_000u64 } else { 0 };
         let entry = by_pid.entry(pid).or_default();
         let mut cum_ns = 0u64;
         for (idx, delta_units) in deltas.into_iter().enumerate() {
+            if total_frames >= MAX_TOTAL_FRAMES {
+                break;
+            }
             let Some(dur_ns) = delta_units.checked_mul(unit_ns) else {
                 break;
             };
@@ -186,6 +199,13 @@ pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> Deco
                         && e.mach_ns >= s.mach_ns
                         && e.mach_ns.saturating_sub(s.mach_ns).abs_diff(dur_ns) <= 1_000 =>
                 {
+                    if let Some((win_start, win_end)) = cmd_window {
+                        let lo = win_start.saturating_sub(window_slack);
+                        let hi = win_end.saturating_add(window_slack);
+                        if e.mach_ns <= lo || s.mach_ns >= hi {
+                            continue;
+                        }
+                    }
                     if seen_keys.insert((pid, frame_no)) {
                         entry.push(GuestFrame {
                             pid,
@@ -241,26 +261,24 @@ pub(crate) fn is_guest_kind(event: &Value, kind: &str) -> bool {
     event["kind"].as_str() == Some(kind) && event["source"].as_str() != Some("host")
 }
 
-/// Strict RFC 4648 base64 decoder (with or without padding, rejecting non-base64 bytes).
+/// Strict RFC 4648 base64 decoder (valid padded or unpadded form, rejecting non-base64 bytes,
+/// surplus padding, or non-zero trailing pad bits).
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Some(Vec::new());
     }
-    if bytes.len() % 4 == 1 {
-        return None;
-    }
+    let mut pad_count = 0usize;
     let mut out = Vec::with_capacity((bytes.len() / 4 + 1) * 3);
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
-    let mut saw_pad = false;
 
     for &b in bytes {
         if b == b'=' {
-            saw_pad = true;
+            pad_count += 1;
             continue;
         }
-        if saw_pad {
+        if pad_count > 0 {
             return None;
         }
         let val = match b {
@@ -278,6 +296,16 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
             out.push((acc >> bits) as u8);
             acc &= (1 << bits) - 1;
         }
+    }
+    let data_len = bytes.len() - pad_count;
+    let valid_pad = match data_len % 4 {
+        0 => pad_count == 0,
+        2 => pad_count == 0 || pad_count == 2,
+        3 => pad_count == 0 || pad_count == 1,
+        _ => false,
+    };
+    if !valid_pad {
+        return None;
     }
     // Reject non-zero trailing pad bits (non-canonical base64).
     if acc != 0 {
@@ -330,12 +358,15 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes up to `limit` unsigned LEB128 integers, stopping cleanly on truncated or overflowing
-/// varints.
-pub fn decode_uleb128_list(bytes: &[u8], limit: usize) -> Vec<u64> {
+/// Decodes unsigned LEB128 integers strictly, returning `None` if any varint is truncated,
+/// overflows `u64`, or if trailing bytes remain past `limit`.
+pub fn decode_uleb128_list_strict(bytes: &[u8], limit: usize) -> Option<Vec<u64>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while pos < bytes.len() && out.len() < limit {
+    while pos < bytes.len() {
+        if out.len() >= limit {
+            return None;
+        }
         let mut val = 0u64;
         let mut shift = 0u32;
         let mut finished = false;
@@ -344,10 +375,10 @@ pub fn decode_uleb128_list(bytes: &[u8], limit: usize) -> Vec<u64> {
             pos += 1;
             let low = u64::from(byte & 0x7f);
             if shift == 63 && low > 1 {
-                return out;
+                return None;
             }
             if shift >= 64 {
-                return out;
+                return None;
             }
             val |= low << shift;
             if (byte & 0x80) == 0 {
@@ -357,9 +388,15 @@ pub fn decode_uleb128_list(bytes: &[u8], limit: usize) -> Vec<u64> {
             shift += 7;
         }
         if !finished {
-            break;
+            return None;
         }
         out.push(val);
     }
-    out
+    Some(out)
+}
+
+/// Decodes up to `limit` unsigned LEB128 integers, returning an empty list on truncated or
+/// overflowing inputs.
+pub fn decode_uleb128_list(bytes: &[u8], limit: usize) -> Vec<u64> {
+    decode_uleb128_list_strict(bytes, limit).unwrap_or_default()
 }

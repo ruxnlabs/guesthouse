@@ -549,3 +549,211 @@ fn backwards_host_wall_clock_does_not_panic_in_command_time_clamp() {
     assert_eq!(clamped.from_ns, 20_000);
     assert_eq!(clamped.to_ns, 20_000);
 }
+
+#[test]
+fn guest_gpu_verdict_is_cleared_and_digest_and_guest_budgets_are_enforced_without_host_events() {
+    use guesthouse_guest_exec::lens::{DigestGpu, FrameBound};
+    use guesthouse_lens_capture::{MAX_DIGEST_BYTES, serialized_len};
+
+    let dir = TempDir::new("guest-budgets-empty-host");
+    let from_wall = now_ns().saturating_sub(500 * MS);
+    let to_wall = from_wall + 100 * MS;
+    let from_mach = mach_now_ns().saturating_sub(500 * MS);
+    let to_mach = from_mach + 100 * MS;
+    let sync = ClockSync {
+        guest_start_ns: from_wall,
+        guest_end_ns: to_wall,
+        qpc_freq: 10_000_000,
+        qpc_start: 1,
+        qpc_end: 1_000_001,
+        ..ClockSync::default()
+    };
+
+    // 1. case-badbudget + forged guest digest.gpu + host-ID collision: even with NO host files in
+    // `dir`, `mark_guest_events` clears guest-supplied `digest.gpu`, prefixes `h555-rf-1`, and
+    // `add_host_events_at` enforces <= 600 B digest and <= 4096 B per event!
+    let mut res = make_exec_result(
+        LensSignal::Quiet,
+        None,
+        sync,
+        vec![json!({
+            "id": "h555-rf-1",
+            "source": "guest",
+            "kind": "unusual",
+            "data": { "text": "s".repeat(4500) }
+        })],
+    );
+    {
+        let dig = res.lens.as_mut().unwrap().lens_digest.as_mut().unwrap();
+        dig.run_id = "x".repeat(620);
+        dig.gpu = Some(DigestGpu { frame_ms: Some(17.0), busy_pct: Some(100), bound: Some(FrameBound::Gpu) });
+    }
+    crate::guest_exec::mark_guest_events(&mut res, "Win11");
+    add_host_events_at(&mut res, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
+
+    let lens = res.lens.unwrap();
+    let dig = lens.lens_digest.unwrap();
+    assert_eq!(dig.gpu, None, "guest-supplied digest.gpu must be cleared");
+    assert!(serialized_len(&dig) <= MAX_DIGEST_BYTES, "digest exceeded 600 B");
+    assert_eq!(lens.lens_events[0]["id"], "g-h555-rf-1");
+    assert!(serde_json::to_vec(&lens.lens_events[0]).unwrap().len() <= MOST_ROW_BYTES);
+
+    // 2. case-limits: 14 separate 3,892-byte guest events (~54.5 KiB > 48 KiB) must be packed to
+    // <= 48 KiB even when the host produces zero events.
+    let many_guest: Vec<Value> = (0..14)
+        .map(|i| {
+            json!({
+                "id": format!("g-big-{i}"),
+                "source": "guest",
+                "kind": "unusual",
+                "data": { "text": "a".repeat(3800) }
+            })
+        })
+        .collect();
+    let mut res2 = make_exec_result(LensSignal::Quiet, None, sync, many_guest);
+    crate::guest_exec::mark_guest_events(&mut res2, "Win11");
+    add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
+
+    let lens2 = res2.lens.unwrap();
+    let total_bytes = serde_json::to_vec(&lens2.lens_events).unwrap().len();
+    assert!(total_bytes <= GUEST_MOST_BYTES, "guest events exceeded 48 KiB: {total_bytes}");
+    assert!(lens2.lens_events_dropped.unwrap_or(0) > 0);
+}
+
+#[test]
+fn truncated_frame_way_recomputes_traced_and_unkept_pids_preserve_raw_guest_rows() {
+    use guesthouse_lens_l0::KOSM_HOST_LENS_DEEP;
+
+    // 1. case-longway: an oversized host `frame.way` event (> 4096 B) has entries popped by
+    // `pack_host_events`; `data.traced` MUST be recomputed to match `data.frames.len()`!
+    let huge_frames: Vec<Value> = (1..=6)
+        .map(|i| {
+            json!({
+                "frame": 1_000_000_000_000u64 + i,
+                "pick": if i == 1 { "median" } else { "slowest" },
+                "frame_ms": 16.67,
+                "stations": {
+                    "game": { "start_ms": 0.0, "dur_ms": 16.67, "extra": "z".repeat(550) },
+                    "present": { "start_ms": 16.67, "dur_ms": 0.1 }
+                }
+            })
+        })
+        .collect();
+    let oversized_way = json!({
+        "id": "h77-fw-1",
+        "ts_ns": 1_000,
+        "source": "host",
+        "vm": "Win11",
+        "kind": FRAME_WAY_KIND,
+        "pid": 10,
+        "data": { "pid": 10, "traced": 6, "frames": huge_frames }
+    });
+    assert!(serde_json::to_vec(&oversized_way).unwrap().len() > MOST_ROW_BYTES);
+    let (packed, _) = pack_host_events(vec![oversized_way], MOST_ROW_BYTES, MOST_BYTES);
+    assert_eq!(packed.len(), 1);
+    let surviving_frames = packed[0]["data"]["frames"].as_array().unwrap().len();
+    assert!(surviving_frames < 6);
+    assert_eq!(packed[0]["data"]["traced"].as_u64(), Some(surviving_frames as u64));
+
+    // 2. case-eight: 8 presenting PIDs each with full deep `frame.way` summaries exceed 24 KiB;
+    // host drops some `frame.way` events to stay <= 24 KiB, and raw guest `frame.way` rows MUST
+    // only be removed for PIDs whose host summary survived!
+    let dir = TempDir::new("eight-pids-way-budget");
+    let from_wall = now_ns().saturating_sub(500 * MS);
+    let to_wall = from_wall + 500 * MS;
+    let from_mach = mach_now_ns().saturating_sub(500 * MS);
+    let to_mach = from_mach + 500 * MS;
+    let guest_counter_start = mach_ns_to_ticks(10 * S);
+    let counter_offset = (mach_ns_to_ticks(from_mach) as i64) - (guest_counter_start as i64);
+    let sync = ClockSync {
+        guest_start_ns: from_wall,
+        guest_end_ns: to_wall,
+        qpc_freq: 10_000_000,
+        qpc_start: 10_000_000,
+        qpc_end: 15_000_000,
+        counter_start: Some(guest_counter_start),
+        counter_end: Some(guest_counter_start + mach_ns_to_ticks(500 * MS)),
+        counter_freq: Some(FREQ_24M),
+    };
+
+    let mut writer = LensGpuWriter::open(&dir.0).unwrap();
+    let mut clock = sample_clock(from_mach, from_wall, counter_offset);
+    clock.depth = KOSM_HOST_LENS_DEEP;
+    let mut rows = Vec::new();
+    let mut guest_events = Vec::new();
+    for p_idx in 0..10u32 {
+        let pid = 100 + p_idx;
+        let deltas = [10u64, 11, 12, 13, 14, 15, 16];
+        guest_events.push(json!({
+            "id": format!("g-ft-{pid}"),
+            "source": "guest",
+            "kind": "frame.times",
+            "pid": pid,
+            "data": {
+                "pid": pid,
+                "from_qpc": sync.qpc_start,
+                "first": 1,
+                "count": deltas.len() + 1,
+                "unit_ns": MS,
+                "deltas": encode_uleb128_base64(&deltas),
+            }
+        }));
+        let mut way_rows = Vec::new();
+        let mut cum = 0u64;
+        for (idx, &d) in deltas.iter().enumerate() {
+            cum += d;
+            let fno = (idx + 2) as u64;
+            let ps_qpc = sync.qpc_start + cum * 10_000;
+            let ps_mach = from_mach + cum * MS;
+            way_rows.push(json!([pid, fno, ps_qpc, ps_qpc + 1_000, p_idx + 1, 0, 1, fno]));
+            rows.push(KosmLensRow {
+                kind: KOSM_HOST_LENS_COMMIT,
+                pid,
+                ctx: (p_idx + 1) as u16,
+                queue: 0,
+                open_serial: 1,
+                commit_no: fno,
+                t: [ps_mach - 100_000, ps_mach, ps_mach + 100_000, ps_mach + 200_000, ps_mach + 800_000],
+                ..KosmLensRow::default()
+            });
+        }
+        guest_events.push(json!({
+            "id": format!("g-fw-{pid}"),
+            "source": "guest",
+            "kind": FRAME_WAY_KIND,
+            "pid": pid,
+            "data": { "rows": way_rows }
+        }));
+    }
+    writer.write_batch(clock, &rows).unwrap();
+
+    let mut res = make_exec_result(LensSignal::Quiet, None, sync, guest_events);
+    add_host_events_at(&mut res, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, true, None);
+    let lens = res.lens.unwrap();
+    let host_way_pids: HashSet<u64> = lens
+        .lens_events
+        .iter()
+        .filter(|e| e["source"] == "host" && e["kind"] == FRAME_WAY_KIND)
+        .filter_map(|e| e["pid"].as_u64())
+        .collect();
+    let guest_way_pids: HashSet<u64> = lens
+        .lens_events
+        .iter()
+        .filter(|e| e["source"] == "guest" && e["kind"] == FRAME_WAY_KIND)
+        .filter_map(|e| e["data"]["rows"].as_array()?.first()?.as_array()?.first()?.as_u64())
+        .collect();
+    assert!(
+        !host_way_pids.is_empty() && host_way_pids.len() < 10,
+        "expected host budget eviction: {host_way_pids:?}"
+    );
+    assert!(!guest_way_pids.is_empty(), "evicted PIDs must keep their raw guest frame.way rows");
+    assert!(
+        host_way_pids.is_disjoint(&guest_way_pids),
+        "kept host PIDs ({host_way_pids:?}) must not overlap surviving raw guest PIDs ({guest_way_pids:?})"
+    );
+    assert_eq!(
+        host_way_pids.len() + guest_way_pids.len(),
+        10,
+        "every PID must have either host or raw guest way"
+    );
+}

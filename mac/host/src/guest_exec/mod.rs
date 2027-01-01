@@ -98,8 +98,12 @@ pub(crate) fn run_exec_with_lens(
 /// Marks the Lens events of a command's result as those of the machine it ran in, as a guest can send any.
 pub(crate) fn mark_guest_events(result: &mut guesthouse_guest_exec::ExecResult, vm_name: &str) {
     let Some(lens) = &mut result.lens else { return };
-    if let Some(vram) = lens.lens_digest.as_mut().and_then(|digest| digest.vram.as_mut()) {
-        vram.source = None;
+    if let Some(digest) = lens.lens_digest.as_mut() {
+        if let Some(vram) = digest.vram.as_mut() {
+            vram.source = None;
+        }
+        // `digest.gpu` is owned exclusively by the Mac host join; never trust a guest-supplied verdict.
+        digest.gpu = None;
     }
     let primary_id = lens.lens_digest.as_mut().and_then(|digest| digest.primary_id.as_mut());
     guesthouse_lens_l0::mark_guest_events(&mut lens.lens_events, primary_id, vm_name);

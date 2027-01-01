@@ -116,7 +116,7 @@ fn frame_times_event(pid: u32, from_qpc: u64, first: u64, unit_ns: u64, deltas: 
             "pid": pid,
             "from_qpc": from_qpc,
             "first": first,
-            "count": deltas.len(),
+            "count": deltas.len() + 1,
             "unit_ns": unit_ns,
             "deltas": encode_uleb128_base64(deltas),
         }

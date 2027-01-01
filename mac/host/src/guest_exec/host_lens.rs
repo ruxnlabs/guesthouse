@@ -49,6 +49,8 @@ const AFTER: Duration = Duration::from_millis(200);
 const DISORDER: Duration = Duration::from_secs(5);
 /// What the host's events may add to a result, and how long one of them is at most.
 const MOST_BYTES: usize = 24 << 10;
+/// Maximum byte budget enforced on untrusted guest events (independent of the host budget).
+const GUEST_MOST_BYTES: usize = 48 << 10;
 const MOST_ROW_BYTES: usize = 4096;
 /// The most rows that say different things. Equal ones are counted in one.
 const MOST_ROWS: usize = 64;
@@ -498,9 +500,16 @@ fn add_rows_with_gpu(
         }));
     }
 
-    if events.is_empty() && join.as_ref().is_none_or(|j| j.digest_gpu.is_none() && j.host_faults == 0) {
-        return;
-    }
+    let produced_way_pids: HashSet<u32> = join
+        .as_ref()
+        .map(|j| {
+            j.events
+                .iter()
+                .filter(|e| e["kind"] == FRAME_WAY_KIND)
+                .filter_map(|e| e["pid"].as_u64().and_then(|p| u32::try_from(p).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let (mut events, too_long) = pack_host_events(events, MOST_ROW_BYTES, MOST_BYTES);
     events.sort_by_key(ts_of);
@@ -508,25 +517,82 @@ fn add_rows_with_gpu(
     if let Some(digest) = &mut lens.lens_digest {
         add_to_digest(digest, &events, vram.as_ref(), join.as_ref());
     }
-    // Drop the guest's raw `frame.way` and `frame.read` rows once the joined host `frame.way`
-    // summary has been produced from them.
-    if events.iter().any(|e| e["kind"] == FRAME_WAY_KIND) {
+
+    // Strip raw guest `frame.way` rows ONLY for PIDs whose host `frame.way` summary survived
+    // budget packing, and strip guest `frame.read` only when every produced `frame.way` PID survived.
+    let kept_way_pids: HashSet<u32> = events
+        .iter()
+        .filter(|e| e["kind"] == FRAME_WAY_KIND)
+        .filter_map(|e| e["pid"].as_u64().and_then(|p| u32::try_from(p).ok()))
+        .collect();
+    if !kept_way_pids.is_empty() {
         let drop_way = join.as_ref().is_some_and(|j| j.consumed_guest_frame_way);
-        let drop_read = join.as_ref().is_some_and(|j| j.consumed_guest_frame_read);
+        let drop_read = join.as_ref().is_some_and(|j| j.consumed_guest_frame_read)
+            && !produced_way_pids.is_empty()
+            && produced_way_pids.is_subset(&kept_way_pids);
         if drop_way || drop_read {
-            lens.lens_events.retain(|e| {
-                if e["source"].as_str() == Some("host") {
-                    return true;
-                }
-                let kind = e["kind"].as_str().unwrap_or("");
-                !(drop_way && kind == FRAME_WAY_KIND) && !(drop_read && kind == FRAME_READ_KIND)
-            });
+            strip_consumed_guest_way_and_read(&mut lens.lens_events, &kept_way_pids, drop_way, drop_read);
         }
     }
+
+    // Always enforce guest event budgets (<= 48 KiB total, <= 4 KiB per item) even when the host
+    // adds zero events, because guest payloads are untrusted.
+    let (guest_packed, guest_dropped) =
+        pack_events_with_limits(std::mem::take(&mut lens.lens_events), MOST_ROW_BYTES, GUEST_MOST_BYTES);
+    lens.lens_events = guest_packed;
+    left_out = left_out.saturating_add(guest_dropped.unwrap_or(0));
+
     lens.lens_events.extend(events);
     if left_out > 0 {
         lens.lens_events_dropped = Some(lens.lens_events_dropped.unwrap_or(0).saturating_add(left_out));
     }
+}
+
+/// Removes raw guest `frame.way` rows only for PIDs in `kept_way_pids`, and removes guest
+/// `frame.read` rows when `drop_read` is true. Preserves raw rows for PIDs whose host `frame.way`
+/// summary was evicted by the host byte budget.
+fn strip_consumed_guest_way_and_read(
+    guest_events: &mut Vec<Value>,
+    kept_way_pids: &HashSet<u32>,
+    drop_way: bool,
+    drop_read: bool,
+) {
+    let mut kept = Vec::with_capacity(guest_events.len());
+    for mut ev in guest_events.drain(..) {
+        if ev["source"].as_str() == Some("host") {
+            kept.push(ev);
+            continue;
+        }
+        let kind = ev["kind"].as_str().unwrap_or("");
+        if drop_read && kind == FRAME_READ_KIND {
+            continue;
+        }
+        if drop_way && kind == FRAME_WAY_KIND {
+            if let Some(rows) = ev["data"]["rows"].as_array_mut() {
+                rows.retain(|row| {
+                    let row_pid = row
+                        .as_array()
+                        .and_then(|a| a.first()?.as_u64())
+                        .or_else(|| row.get("pid").and_then(Value::as_u64))
+                        .and_then(|p| u32::try_from(p).ok());
+                    row_pid.is_none_or(|p| !kept_way_pids.contains(&p))
+                });
+                if rows.is_empty() {
+                    continue;
+                }
+            } else {
+                let ev_pid = ev["pid"]
+                    .as_u64()
+                    .or_else(|| ev["data"]["pid"].as_u64())
+                    .and_then(|p| u32::try_from(p).ok());
+                if ev_pid.is_some_and(|p| kept_way_pids.contains(&p)) {
+                    continue;
+                }
+            }
+        }
+        kept.push(ev);
+    }
+    *guest_events = kept;
 }
 
 /// Host priority tier so GPU halts, `render.fault`, `gpu.frames`, and deep summaries are never
@@ -560,12 +626,21 @@ fn pack_host_events(events: Vec<Value>, max_item_bytes: usize, max_total_bytes: 
         let (mut one, one_dropped) =
             pack_events_with_limits(vec![event], max_item_bytes, max_item_bytes.saturating_add(2));
         dropped = dropped.saturating_add(one_dropped.unwrap_or(0));
-        if let Some(clean) = one.pop()
-            && let Ok(bytes) = serde_json::to_vec(&clean)
-            && bytes.len() <= max_item_bytes
-        {
-            let priority = host_event_priority(&clean);
-            items.push(Entry { idx, priority, size: bytes.len(), value: clean });
+        if let Some(mut clean) = one.pop() {
+            // If `pack_events_with_limits` truncated `frame.way.data.frames` to fit `max_item_bytes`,
+            // recompute `data.traced` so it accurately reflects the surviving entry count.
+            if clean["kind"] == FRAME_WAY_KIND
+                && let Some(data) = clean["data"].as_object_mut()
+                && let Some(len) = data.get("frames").and_then(Value::as_array).map(Vec::len)
+            {
+                data.insert("traced".into(), json!(len));
+            }
+            if let Ok(bytes) = serde_json::to_vec(&clean)
+                && bytes.len() <= max_item_bytes
+            {
+                let priority = host_event_priority(&clean);
+                items.push(Entry { idx, priority, size: bytes.len(), value: clean });
+            }
         }
     }
 

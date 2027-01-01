@@ -25,8 +25,8 @@ pub use clock::{ClockAlignment, ClockModel, HostClockBracket, MappedTime, guest_
 pub use faults::{HostFaultSummary, RefusedPipelineLog, pipe_kind_name};
 pub use guest_events::{
     DecodedFrameTimes, GuestFrame, GuestProfileInfo, decode_base64, decode_frame_times,
-    decode_frame_times_detailed, decode_profile_info, decode_uleb128_list, encode_uleb128_base64,
-    extract_fallback_guest_pids, extract_frame_times_pids,
+    decode_frame_times_detailed, decode_profile_info, decode_uleb128_list, decode_uleb128_list_strict,
+    encode_uleb128_base64, extract_fallback_guest_pids, extract_frame_times_pids,
 };
 pub use intervals::{
     busy_pct, merge_intervals, percentile_sorted, round_hundredths_ms, round_hundredths_ms_signed,

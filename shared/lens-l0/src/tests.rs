@@ -196,16 +196,23 @@ fn a_guests_events_cannot_pass_for_the_hosts() {
         json!({"id": "g8-1", "vm": "windows-guest", "source": "guest", "kind": "frame.profile"}),
         json!({"id": host["id"], "vm": "other", "source": "host", "kind": "gpu.fault"}),
         json!({"id": "host-1", "kind": "x"}),
+        json!({"id": "h555-rf-1", "kind": "other"}),
+        json!({"id": "h77-gf-1", "kind": "other"}),
+        json!({"id": "h-ring-ver", "kind": "other"}),
+        json!({"id": "h-ask-err", "kind": "other"}),
         json!("not an event"),
     ];
     let mut primary_id = host["id"].as_str().unwrap().to_owned();
     mark_guest_events(&mut events, Some(&mut primary_id), "Win11");
-    let of = |field: &str| events[..3].iter().map(|event| event[field].clone()).collect::<Vec<_>>();
-    assert_eq!(of("id"), ["g8-1", "g-h42-7", "host-1"]);
+    let of = |field: &str| events[..7].iter().map(|event| event[field].clone()).collect::<Vec<_>>();
+    assert_eq!(
+        of("id"),
+        ["g8-1", "g-h42-7", "host-1", "g-h555-rf-1", "g-h77-gf-1", "g-h-ring-ver", "g-h-ask-err"]
+    );
     assert_eq!(primary_id, "g-h42-7", "it still names the same event");
-    assert_eq!(of("source"), ["guest"; 3]);
-    assert_eq!(of("vm"), ["Win11"; 3]);
-    assert_eq!(events[3], "not an event");
+    assert_eq!(of("source"), ["guest"; 7]);
+    assert_eq!(of("vm"), ["Win11"; 7]);
+    assert_eq!(events[7], "not an event");
 
     mark_guest_events(&mut events, None, "");
     assert_eq!(events[0]["vm"], "Win11");

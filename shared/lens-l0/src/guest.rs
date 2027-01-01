@@ -21,13 +21,16 @@ pub fn mark_guest_events(events: &mut [Value], primary_id: Option<&mut String>, 
     }
 }
 
-/// The host's ids are `h`, its process id, `-` and a number, as [`crate::format_host_line`] writes them.
+/// Reserves every host-style ID prefix (`h-...` or `h<digits>-...`), covering log rows
+/// (`h<pid>-<seq>`), join events (`h<pid>-gf-1`, `h<pid>-rf-1`, `h<pid>-fw-1`, `h<pid>-gp-1`,
+/// `h<pid>-st-1`), and host status rows (`h-ring-ver`, `h-ask-err`).
 fn keep_off_host_ids(id: &mut String) {
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    let of_host = id
-        .strip_prefix('h')
-        .and_then(|rest| rest.split_once('-'))
-        .is_some_and(|(pid, count)| number(pid) && number(count));
+    let of_host = id.strip_prefix('h').is_some_and(|rest| {
+        rest.starts_with('-')
+            || rest
+                .split_once('-')
+                .is_some_and(|(digits, _)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    });
     if of_host {
         id.insert_str(0, "g-");
     }

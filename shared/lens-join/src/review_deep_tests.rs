@@ -678,3 +678,57 @@ fn gpu_passes_clips_to_frame_windows_uses_true_machine_union_and_decodes_mixed_h
     assert_eq!(gp_flags["data"]["helper_groups"], 1);
     assert!(gp_flags["data"].get("unknown_detail").is_none());
 }
+
+#[test]
+fn strict_frame_times_validation_rejects_corrupt_counts_padding_truncated_leb_and_outside_windows() {
+    let (sync, bracket) = sync_for(100);
+    let ring = make_ring(vec![clk(0), com_ns(10, 1, 0, 1, 1, ns(2), ns(7))]);
+
+    // 1. Strict base64 padding checks: reject surplus `=` padding.
+    assert!(decode_base64("AA===").is_none());
+    assert!(decode_base64("AAAA=").is_none());
+    assert!(decode_base64("AAA==").is_none());
+    assert!(decode_base64("AA=").is_none());
+    assert_eq!(decode_base64("AA=="), Some(vec![0]));
+    assert_eq!(decode_base64("AA"), Some(vec![0]));
+
+    // 2. Strict LEB128 checks: reject truncated varints (high bit set at EOF) and trailing extra values.
+    assert!(decode_uleb128_list_strict(&[10, 0x80], 2).is_none());
+    assert!(decode_uleb128_list_strict(&[10, 20], 1).is_none());
+    assert_eq!(decode_uleb128_list_strict(&[10, 20], 2), Some(vec![10, 20]));
+
+    // 3. case-corrupt: count=1 with 1 delta, first=0, count mismatch (count=4 with 1 delta), and
+    // truncated LEB128 must ALL be rejected -> no gpu.frames and no digest.gpu!
+    let corrupt_events = vec![
+        json!({"source":"guest","kind":"frame.times","pid":10,"data":{"pid":10,"from_qpc":qp(0),"first":1,"count":1,"unit_ns":MS,"deltas":encode_uleb128_base64(&[10])}}),
+        json!({"source":"guest","kind":"frame.times","pid":10,"data":{"pid":10,"from_qpc":qp(0),"first":0,"count":2,"unit_ns":MS,"deltas":encode_uleb128_base64(&[10])}}),
+        json!({"source":"guest","kind":"frame.times","pid":10,"data":{"pid":10,"from_qpc":qp(0),"first":1,"count":4,"unit_ns":MS,"deltas":encode_uleb128_base64(&[10])}}),
+        json!({"source":"guest","kind":"frame.times","pid":10,"data":{"pid":10,"from_qpc":qp(0),"first":1,"count":3,"unit_ns":MS,"deltas":"CoA="}}),
+        prof(Some(10), 1.0),
+    ];
+    let out_corrupt = join_gpu(&JoinInput {
+        vm_name: "win11",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &corrupt_events,
+        ring: &ring,
+        refused_logs: &[],
+        deep: false,
+    });
+    assert_eq!(out_corrupt.digest_gpu, None);
+    assert!(!out_corrupt.events.iter().any(|e| e["kind"] == "gpu.frames"));
+
+    // 4. case-outside: frame window starting at +1,000 ms in a 100 ms command must be rejected!
+    let outside_events = vec![ft(10, 1000, 1, &[10]), prof(Some(10), 1.0)];
+    let out_outside = join_gpu(&JoinInput {
+        vm_name: "win11",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &outside_events,
+        ring: &ring,
+        refused_logs: &[],
+        deep: false,
+    });
+    assert_eq!(out_outside.digest_gpu, None);
+    assert!(!out_outside.events.iter().any(|e| e["kind"] == "gpu.frames"));
+}
