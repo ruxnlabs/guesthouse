@@ -298,3 +298,63 @@ fn concurrent_ring_snapshots_never_expose_unpublished_slots_or_bad_checksum() {
     writer_thread.join().unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn default_64mib_ring_stays_sparse_and_full_read_fits_within_budget() {
+    use std::os::unix::fs::MetadataExt;
+
+    assert_eq!(LENS_GPU_DEFAULT_CAPACITY, 524_288);
+    assert_eq!(LENS_GPU_MAX_CAPACITY, 1_048_576);
+
+    let dir = temp_dir("sparse-64mib");
+    let mut writer = LensGpuWriter::open(&dir).unwrap();
+    let clock = ClockLine {
+        mach_ns: 1_000_000,
+        wall_ns: 2_000_000,
+        counter_offset: 0,
+        lost_total: 0,
+        helper_pid: std::process::id(),
+        timebase_numer: 125,
+        timebase_denom: 3,
+        depth: KOSM_HOST_LENS_LIGHT,
+        flags: 0,
+    };
+    let small_rows = vec![KosmLensRow { kind: 1, pid: 7, commit_no: 1, ..KosmLensRow::default() }; 8];
+    writer.write_batch(clock, &small_rows).unwrap();
+    let meta = fs::metadata(dir.join(LENS_GPU_FILE)).unwrap();
+    // Sparse file grows only with written slots (logical & allocated size both far below 64 MiB).
+    assert!(meta.len() < 64 * 1024, "small run logical len {} should not preallocate 64 MiB", meta.len());
+    assert!(
+        meta.blocks().saturating_mul(512) < 1024 * 1024,
+        "small run allocated bytes {} should stay sparse",
+        meta.blocks().saturating_mul(512)
+    );
+
+    // Fill the entire 524,288-slot (64 MiB) ring plus a small wrap-around and measure snapshot read + parse.
+    let batch: Vec<KosmLensRow> =
+        (0..4095).map(|i| KosmLensRow { kind: 1, pid: 7, commit_no: i, ..KosmLensRow::default() }).collect();
+    // 128 batches × (4095 rows + 1 clock) = 524,288 records, plus 9 earlier = 524,297 total (wraps 9).
+    for b in 0..128u64 {
+        let mut c = clock;
+        c.mach_ns = 1_000_000 + (b + 1) * 10_000_000;
+        writer.write_batch(c, &batch).unwrap();
+    }
+    drop(writer);
+
+    let t0 = Instant::now();
+    let parsed = read_lens_gpu_ring(&dir).unwrap().unwrap();
+    let elapsed = t0.elapsed();
+    eprintln!("full 64 MiB (524,288 rows) read+parse: {:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    assert_eq!(parsed.header.capacity, LENS_GPU_DEFAULT_CAPACITY);
+    assert_eq!(parsed.header.write_seq, 9 + 128 * 4096);
+    assert_eq!(parsed.records.len(), LENS_GPU_DEFAULT_CAPACITY as usize);
+    assert_eq!(parsed.ring_overwritten, 9);
+    assert_eq!(parsed.in_ring_missing, 0);
+    assert_eq!(parsed.torn_slots, 0);
+    // In release builds (used by the shipping CLI) reading + parsing all 64 MiB must stay well under 300 ms.
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < Duration::from_millis(300), "full 64 MiB read+parse took {elapsed:?} (>= 300 ms)");
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -452,6 +452,75 @@ pub(crate) fn part_overlaps_window(row: &KosmLensRow, window: Option<(u64, u64)>
     hi > 0 && lo <= to && hi >= from
 }
 
+/// Minimum frame count required to judge a clean trailing stretch when the start of the run was overwritten.
+pub(crate) const MIN_STRETCH_FRAMES: usize = 300;
+/// Minimum span duration (5 seconds) required to judge a clean trailing stretch.
+pub(crate) const MIN_STRETCH_NS: u64 = 5_000_000_000;
+
+/// Clean lossless trailing stretch eligible for a verdict when the start of the ring wrapped.
+#[derive(Debug, Clone)]
+pub(crate) struct TrailingStretch {
+    pub first_idx: usize,
+    pub start_mach_ns: u64,
+    pub end_mach_ns: u64,
+    pub windows: Vec<(u64, u64)>,
+    pub span_ns: u64,
+}
+
+/// Checks whether the start of `frames` was overwritten by ring wrap-around (`first_expected > 1`)
+/// while the surviving tail up to the end of `frames` is one continuous, lossless stretch of at
+/// least [`MIN_STRETCH_NS`] (5 s) and [`MIN_STRETCH_FRAMES`] (300 frames). Any row loss, missing
+/// `PART`, coverage gap, or unstamped commit inside the stretch disqualifies it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_clean_trailing_stretch(
+    ring: &ParsedGpuRing,
+    coverage_windows: &[(u64, u64)],
+    frames: &[GuestFrame],
+    pid: u32,
+    pid_rows_lost: u64,
+    pid_unstamped: &[UnstampedCommit],
+    missing_part_commits: &[(u32, u64, u64)],
+    loss_for_window: &impl Fn(Option<(u64, u64)>) -> u64,
+) -> Option<TrailingStretch> {
+    let first_expected = ring.header.write_seq.saturating_sub(ring.header.capacity).saturating_add(1);
+    if first_expected <= 1 || pid_rows_lost == 0 || frames.len() < MIN_STRETCH_FRAMES {
+        return None;
+    }
+    let last_frame_end = frames.last()?.end_mach_ns;
+    let &(cov_start, cov_end) = coverage_windows.last()?;
+    if cov_end < last_frame_end {
+        return None;
+    }
+    let first_idx = frames.partition_point(|f| f.start_mach_ns < cov_start);
+    let stretch_frames = &frames[first_idx..];
+    if stretch_frames.len() < MIN_STRETCH_FRAMES {
+        return None;
+    }
+    let start_mach_ns = stretch_frames.first()?.start_mach_ns;
+    let end_mach_ns = stretch_frames.last()?.end_mach_ns;
+    let windows = merge_intervals(stretch_frames.iter().map(|f| (f.start_mach_ns, f.end_mach_ns)).collect());
+    let span_ns: u64 = windows.iter().map(|&(s, e)| e - s).sum();
+    if span_ns < MIN_STRETCH_NS {
+        return None;
+    }
+    // Require 100% lossless coverage inside the stretch: zero unstamped commits, zero time gaps,
+    // zero sequence-local row loss, and zero missing PARTs overlapping the stretch.
+    let (eff_cov, unstamped_in_stretch) =
+        apply_unstamped_to_coverage(coverage_windows, pid_unstamped, stretch_frames);
+    if unstamped_in_stretch > 0 || union_in_windows(&eff_cov, &windows) != span_ns {
+        return None;
+    }
+    if loss_for_window(Some((start_mach_ns, end_mach_ns))) > 0 {
+        return None;
+    }
+    let parts_lost_in_stretch =
+        missing_part_commits.iter().any(|&(p, s, e)| p == pid && s < end_mach_ns && e > start_mach_ns);
+    if parts_lost_in_stretch {
+        return None;
+    }
+    Some(TrailingStretch { first_idx, start_mach_ns, end_mach_ns, windows, span_ns })
+}
+
 fn row_latest_ts(row: &KosmLensRow) -> Option<u64> {
     row.t.iter().copied().filter(|&t| t > 0).max()
 }

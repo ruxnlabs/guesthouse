@@ -67,7 +67,10 @@ pub(crate) fn build_gpu_passes_events(
                     passes_by_pid.get(&pid).cloned().unwrap_or_default(),
                     unmeasured_by_pid.get(&pid).cloned().unwrap_or_default(),
                     windows,
-                    ctx.frames_by_pid.get(&pid).map_or(0, |v| v.len() as u64),
+                    ctx.passes_frames_by_pid
+                        .get(&pid)
+                        .copied()
+                        .unwrap_or_else(|| ctx.frames_by_pid.get(&pid).map_or(0, |v| v.len() as u64)),
                     ctx.gpu_total_by_pid.get(&pid).copied().unwrap_or(0),
                 )
             }

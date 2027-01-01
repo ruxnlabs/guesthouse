@@ -42,10 +42,13 @@ pub(crate) struct DeepContext<'a> {
     pub vm_name: &'a str,
     pub clock: &'a ClockModel,
     pub cmd_window: Option<(u64, u64)>,
+    /// Earliest surviving clock line when the start of `lens-gpu.bin` wrapped and overwrote earlier rows.
+    pub overwritten_before_mach: Option<u64>,
     pub fallback_wall_ns: u64,
     pub guest_events: &'a [Value],
     pub frames_by_pid: &'a BTreeMap<u32, Vec<GuestFrame>>,
     pub frame_windows_by_pid: &'a BTreeMap<u32, Vec<(u64, u64)>>,
+    pub passes_frames_by_pid: &'a BTreeMap<u32, u64>,
     pub merged_by_pid: &'a BTreeMap<u32, Vec<(u64, u64)>>,
     pub gpu_total_by_pid: &'a BTreeMap<u32, u64>,
     pub all_pids_union_ns: u64,
@@ -315,7 +318,7 @@ pub(crate) fn build_deep_events(
         }
         let pid_intervals = ctx.merged_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
         let read_state = PidReadState::build(way_rows, &read_rows, &index);
-        let selected = select_frames_to_trace(pid, frames, way_rows, ctx.clock);
+        let selected = select_frames_to_trace(pid, frames, way_rows, ctx.clock, ctx.overwritten_before_mach);
         if selected.is_empty() {
             continue;
         }
@@ -324,7 +327,13 @@ pub(crate) fn build_deep_events(
         let mut last_ts_mach = 0u64;
         for cand in selected {
             last_ts_mach = last_ts_mach.max(cand.present_start_mach.or(cand.frame_end_mach).unwrap_or(0));
-            traced.push(build_frame_trace(&cand, pid_intervals, &index, &read_state));
+            traced.push(build_frame_trace(
+                &cand,
+                pid_intervals,
+                &index,
+                &read_state,
+                ctx.overwritten_before_mach,
+            ));
         }
 
         let ts_wall =
@@ -374,6 +383,7 @@ fn select_frames_to_trace(
     frames: &[GuestFrame],
     way_rows: &[GuestWayRow],
     clock: &ClockModel,
+    overwritten_before_mach: Option<u64>,
 ) -> Vec<FrameCandidate> {
     let way_by_frame: HashMap<u64, GuestWayRow> = way_rows.iter().map(|&w| (w.frame, w)).collect();
 
@@ -445,8 +455,28 @@ fn select_frames_to_trace(
 
     let mut by_dur: Vec<usize> = (0..pool.len()).collect();
     by_dur.sort_by_key(|&i| (pool[i].rank_dur_ns.unwrap_or(0), pool[i].frame));
-    // Nearest-rank p50 (matching `percentile_sorted(sorted, 50)`).
-    let median_idx = by_dur[by_dur.len().div_ceil(2).saturating_sub(1)];
+    // Nearest-rank p50 across ALL measured frames.
+    let exact_median_idx = by_dur[by_dur.len().div_ceil(2).saturating_sub(1)];
+    let median_dur_ns = pool[exact_median_idx].rank_dur_ns.unwrap_or(0);
+    // For `"median"`, choose the traced frame (`way.is_some()`) nearest to the median duration
+    // (preferring one outside any overwritten ring prefix), falling back to the untraced exact
+    // median only if no frame in the run has a `frame.way` row.
+    let median_idx = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.way.is_some()
+                && overwritten_before_mach
+                    .is_none_or(|cut| c.frame_start_mach.or(c.present_start_mach).is_none_or(|t| t >= cut))
+        })
+        .min_by_key(|(_, c)| (c.rank_dur_ns.unwrap_or(0).abs_diff(median_dur_ns), c.frame))
+        .or_else(|| {
+            pool.iter()
+                .enumerate()
+                .filter(|(_, c)| c.way.is_some())
+                .min_by_key(|(_, c)| (c.rank_dur_ns.unwrap_or(0).abs_diff(median_dur_ns), c.frame))
+        })
+        .map_or(exact_median_idx, |(i, _)| i);
 
     let mut chosen = Vec::with_capacity(1 + MAX_SLOWEST_WAY_FRAMES);
     let mut seen = HashSet::new();
@@ -479,14 +509,22 @@ fn build_frame_trace(
     pid_intervals: &[(u64, u64)],
     index: &DeepIndex,
     read_state: &PidReadState,
+    overwritten_before_mach: Option<u64>,
 ) -> Value {
-    let frame_gpu_ns = match (cand.frame_start_mach, cand.frame_end_mach) {
-        (Some(s), Some(e)) if e > s => Some(union_in_window(pid_intervals, s, e)),
-        _ => None,
+    let in_overwritten = overwritten_before_mach.is_some_and(|cut| {
+        cand.frame_start_mach.or(cand.present_start_mach).or(cand.frame_end_mach).is_some_and(|t| t < cut)
+    });
+    let frame_gpu_ns = if in_overwritten {
+        None
+    } else {
+        match (cand.frame_start_mach, cand.frame_end_mach) {
+            (Some(s), Some(e)) if e > s => Some(union_in_window(pid_intervals, s, e)),
+            _ => None,
+        }
     };
 
     // If this selected frame has no guest `frame.way` row, report it honestly as `"not_traced"`
-    // with its frame number, duration, and frame-level GPU time rather than dropping it.
+    // with its frame number, duration, and (when not overwritten) frame-level GPU time.
     let Some(way_row) = cand.way else {
         let mut obj = Map::new();
         obj.insert("frame".into(), json!(cand.frame));
@@ -497,7 +535,10 @@ fn build_frame_trace(
             obj.insert("frame_ms".into(), json!(round_hundredths_ms(dur)));
         }
         obj.insert("not_traced".into(), json!(true));
-        obj.insert("reason".into(), json!("no_frame_way_row"));
+        obj.insert(
+            "reason".into(),
+            json!(if in_overwritten { "rows_overwritten" } else { "no_frame_way_row" }),
+        );
         if let Some(fg) = frame_gpu_ns {
             obj.insert("gpu_ms".into(), json!(round_hundredths_ms(fg)));
         }
@@ -599,6 +640,7 @@ fn build_frame_trace(
         CommitLookup::Missing | CommitLookup::Ambiguous => {
             let reason = match matched_commit {
                 CommitLookup::Ambiguous => "ambiguous_commit_link",
+                _ if in_overwritten => "rows_overwritten",
                 _ => "no_commit_link",
             };
             let gpu = match frame_gpu_ns {

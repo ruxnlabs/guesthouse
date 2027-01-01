@@ -17,6 +17,7 @@ mod coverage;
 pub mod faults;
 pub mod guest_events;
 pub mod intervals;
+mod no_frames;
 pub mod passes;
 pub mod way;
 mod way_decode;
@@ -40,7 +41,7 @@ pub(crate) use coverage::is_valid_gpu_interval;
 use coverage::{
     UnstampedCommit, apply_unstamped_to_coverage, build_unstamped_record, commit_overlaps_window,
     compute_coverage, compute_coverage_windows, compute_dylib_lost, compute_ring_lost,
-    estimate_missing_starts, part_overlaps_window, row_touches_command_window,
+    estimate_missing_starts, find_clean_trailing_stretch, part_overlaps_window, row_touches_command_window,
     strict_interval_overlaps_window,
 };
 use guesthouse_guest_exec::ClockSync;
@@ -204,7 +205,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
         }
     }
 
-    let mut expected_parts: HashMap<CommitKey, (u32, u32)> = HashMap::new();
+    let mut expected_parts: HashMap<CommitKey, (u32, u32, u64, u64)> = HashMap::new();
     let mut raw_intervals_by_pid: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
     let mut commit_count_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
     let mut valid_gpu_commits_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
@@ -224,7 +225,16 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 }
                 let part_count = row.what & !KOSM_HOST_LENS_START_ESTIMATED;
                 if part_count > 0 {
-                    expected_parts.insert(CommitKey::from_row(epoch, &row), (row.pid, part_count));
+                    let (cs, ce) = if is_valid_gpu_interval(row.t[3], row.t[4]) {
+                        (row.t[3], row.t[4])
+                    } else {
+                        let ts = [row.t[4], row.t[3], row.t[2], row.t[1], row.t[0]]
+                            .into_iter()
+                            .find(|&t| t > 0)
+                            .unwrap_or(0);
+                        (ts, ts.saturating_add(1))
+                    };
+                    expected_parts.insert(CommitKey::from_row(epoch, &row), (row.pid, part_count, cs, ce));
                 }
                 if is_valid_gpu_interval(row.t[3], row.t[4]) {
                     raw_intervals_by_pid.entry(row.pid).or_default().push((row.t[3], row.t[4]));
@@ -312,12 +322,14 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
 
     let mut parts_lost = 0u64;
     let mut parts_lost_by_pid: HashMap<u32, u64> = HashMap::new();
-    for (key, &(pid, expected)) in &expected_parts {
+    let mut missing_part_commits: Vec<(u32, u64, u64)> = Vec::new();
+    for (key, &(pid, expected, cs, ce)) in &expected_parts {
         let seen = observed_parts.get(key).copied().unwrap_or(0);
         if expected > seen {
             let diff = u64::from(expected - seen);
             parts_lost = parts_lost.saturating_add(diff);
             *parts_lost_by_pid.entry(pid).or_insert(0) += diff;
+            missing_part_commits.push((pid, cs, ce));
         }
     }
 
@@ -371,6 +383,12 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
     let mut primary: Option<PrimaryCandidate> = None;
     let mut gpu_total_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
     let mut frame_windows_by_pid: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut passes_frames_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
+    let first_expected =
+        input.ring.header.write_seq.saturating_sub(input.ring.header.capacity).saturating_add(1);
+    let overwritten_before_mach = (first_expected > 1)
+        .then(|| clocks_with_seq.iter().filter(|(_, c)| c.mach_ns > 0).map(|(_, c)| c.mach_ns).min())
+        .flatten();
     let all_pids_union_ns = if let Some((win_start, win_end)) = cmd_window {
         for (&pid, intervals) in &merged_by_pid {
             gpu_total_by_pid.insert(pid, union_in_window(intervals, win_start, win_end));
@@ -447,14 +465,40 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 pid_parts_lost,
                 0,
             );
-            let incomplete_reason = coverage_incomplete.or(end_incomplete_reason);
             let has_full_coverage =
                 covered_pct >= MIN_VERDICT_COVERAGE_PCT && end_incomplete_reason.is_none();
+            let trailing_stretch = if !has_full_coverage && end_incomplete_reason.is_none() {
+                find_clean_trailing_stretch(
+                    input.ring,
+                    &coverage_windows,
+                    frames,
+                    *pid,
+                    pid_rows_lost,
+                    pid_unstamped,
+                    &missing_part_commits,
+                    &loss_for_window,
+                )
+            } else {
+                None
+            };
+            let judged = has_full_coverage || trailing_stretch.is_some();
+            let incomplete_reason =
+                if trailing_stretch.is_some() { None } else { coverage_incomplete.or(end_incomplete_reason) };
+            let (eval_frames, eval_windows, eval_span_ns, eval_gpu_span_ns) =
+                if let Some(st) = &trailing_stretch {
+                    let g = union_in_windows(pid_intervals, &st.windows);
+                    (&frames[st.first_idx..], st.windows.as_slice(), st.span_ns, g)
+                } else {
+                    (frames.as_slice(), frame_windows.as_slice(), span_ns, pid_gpu_span_ns)
+                };
+            gpu_total_by_pid.insert(*pid, eval_gpu_span_ns);
+            frame_windows_by_pid.insert(*pid, eval_windows.to_vec());
+            passes_frames_by_pid.insert(*pid, eval_frames.len() as u64);
 
             let busiest_ms = profile_info.busiest_for(*pid, single_presenter);
-            let mut per_frame_gpu_ns = Vec::with_capacity(frames.len());
-            let mut per_frame_dur_ns = Vec::with_capacity(frames.len());
-            let mut per_frame_ratios: Vec<(u64, u64)> = Vec::with_capacity(frames.len());
+            let mut per_frame_gpu_ns = Vec::with_capacity(eval_frames.len());
+            let mut per_frame_dur_ns = Vec::with_capacity(eval_frames.len());
+            let mut per_frame_ratios: Vec<(u64, u64)> = Vec::with_capacity(eval_frames.len());
             let mut gpu_bound_frames = 0u64;
 
             struct FrameMetric {
@@ -462,9 +506,9 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 gpu_ns: u64,
                 gpu_bound: bool,
             }
-            let mut metrics = Vec::with_capacity(frames.len());
+            let mut metrics = Vec::with_capacity(eval_frames.len());
 
-            for f in frames {
+            for f in eval_frames {
                 let gpu_ns = union_in_window(pid_intervals, f.start_mach_ns, f.end_mach_ns);
                 per_frame_gpu_ns.push(gpu_ns);
                 per_frame_dur_ns.push(f.dur_ns);
@@ -491,8 +535,8 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
 
             // Single run-level bound decision from medians of the same frame population:
             // GPU if median(GPU / frame) >= 0.85, else CPU if busiest_thread_ms / median(frame) >= 0.85,
-            // else wait (omitted if coverage < 95% or busiest_thread_ms is unknown for this process).
-            let overall_bound = if !has_full_coverage {
+            // else wait (omitted if coverage < 95% without a clean trailing stretch, or CPU unknown).
+            let overall_bound = if !judged {
                 None
             } else if is_frame_gpu_bound(med_ratio_gpu, med_ratio_dur) {
                 Some(FrameBound::Gpu)
@@ -511,10 +555,10 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 None
             };
 
-            let pct = busy_pct(pid_gpu_span_ns, span_ns);
+            let pct = busy_pct(eval_gpu_span_ns, eval_span_ns);
             let others_intervals = merge_other_pids(&merged_by_pid, Some(*pid));
-            let others_gpu_ns = union_in_windows(&others_intervals, &frame_windows);
-            let others_pct = busy_pct(others_gpu_ns, span_ns);
+            let others_gpu_ns = union_in_windows(&others_intervals, eval_windows);
+            let others_pct = busy_pct(others_gpu_ns, eval_span_ns);
 
             // Pick up to 8 slowest frames and attach shader pipeline waits clipped to each frame.
             metrics.sort_by(|a, b| {
@@ -539,7 +583,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 entry.insert("frame".into(), json!(m.frame.frame));
                 entry.insert("frame_ms".into(), json!(round_tenths_ms(m.frame.dur_ns)));
                 entry.insert("gpu_ms".into(), json!(round_tenths_ms(m.gpu_ns)));
-                if has_full_coverage {
+                if judged {
                     entry.insert("gpu_bound".into(), json!(m.gpu_bound));
                 }
                 if !frame_waits.is_empty() {
@@ -570,6 +614,18 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
             data.insert("scope".into(), json!("process"));
             data.insert("frames".into(), json!(frames.len() as u64));
             data.insert("covered_pct".into(), json!(covered_pct));
+            if let Some(st) = &trailing_stretch {
+                let run_origin =
+                    cmd_window.map_or(frames[0].start_mach_ns, |(s, _)| s.min(frames[0].start_mach_ns));
+                data.insert(
+                    "stretch".into(),
+                    json!({
+                        "from_ms": round_tenths_ms(st.start_mach_ns.saturating_sub(run_origin)),
+                        "to_ms": round_tenths_ms(st.end_mach_ns.saturating_sub(run_origin)),
+                        "frames": eval_frames.len() as u64,
+                    }),
+                );
+            }
             if let Some(why) = incomplete_reason {
                 data.insert("incomplete_reason".into(), json!(why));
             }
@@ -589,7 +645,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
             if let Some(b) = overall_bound {
                 data.insert("bound".into(), json!(bound_str(b)));
             }
-            if has_full_coverage {
+            if judged {
                 data.insert("gpu_bound_frames".into(), json!(gpu_bound_frames));
             }
             data.insert("others_busy_pct".into(), json!(others_pct));
@@ -600,7 +656,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
             if unstamped_in_frames > 0 {
                 data.insert("unstamped_commits".into(), json!(unstamped_in_frames));
             }
-            data.insert("gpu_total_ms".into(), json!(round_tenths_ms(pid_gpu_span_ns)));
+            data.insert("gpu_total_ms".into(), json!(round_tenths_ms(eval_gpu_span_ns)));
             data.insert("clock".into(), json!(clock.alignment().as_str()));
             if let Some(hs) = handshake {
                 data.insert("handshake".into(), json!({ "start": hs.start, "end": hs.end }));
@@ -625,10 +681,10 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 Value::Object(data),
             ));
 
-            if has_full_coverage {
+            if judged {
                 let candidate = PrimaryCandidate {
-                    frames: frames.len() as u64,
-                    gpu_total_ns: pid_gpu_span_ns,
+                    frames: eval_frames.len() as u64,
+                    gpu_total_ns: eval_gpu_span_ns,
                     event_index,
                     digest_gpu: DigestGpu {
                         frame_ms: Some(round_tenths_ms(p50_gpu_ns)),
@@ -648,168 +704,27 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
         && let Some((win_start, win_end)) = cmd_window
         && win_end > win_start
     {
-        // Older guest without `frame.times` or a zero-frame compute run.
-        // Never substitute whole-machine GPU activity when a specific guest PID is known!
-        let span_ns = win_end - win_start;
-        let cmd_windows = [(win_start, win_end)];
-        let ts_wall = clock.mach_to_wall_ns(win_end).unwrap_or(input.host_bracket.to_wall_ns);
-
-        if let Some(pid) = fallback_pid {
-            let pid_parts_lost = parts_lost_by_pid.get(&pid).copied().unwrap_or(0);
-            let pid_surviving: u64 = rows
-                .iter()
-                .filter(|(_, r)| r.pid == pid && row_touches_command_window(r, cmd_window))
-                .count() as u64;
-            let pid_unstamped_count = unstamped_by_pid.get(&pid).map_or(0, |v| v.len() as u64);
-            let (covered_pct, coverage_incomplete) = compute_coverage(
-                &coverage_windows,
-                &coverage_windows,
-                &cmd_windows,
-                span_ns,
-                pid_surviving,
-                rows_lost,
-                pid_parts_lost,
-                pid_unstamped_count,
-            );
-            let incomplete_reason = coverage_incomplete.or(end_incomplete_reason);
-            let has_full_coverage =
-                covered_pct >= MIN_VERDICT_COVERAGE_PCT && end_incomplete_reason.is_none();
-            let pid_intervals = merged_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
-            let pid_commits = commit_count_by_pid.get(&pid).copied().unwrap_or(0);
-            let pid_valid_commits = valid_gpu_commits_by_pid.get(&pid).copied().unwrap_or(0);
-            let gpu_ns = union_in_window(pid_intervals, win_start, win_end);
-
-            if pid_valid_commits > 0 || gpu_ns > 0 {
-                let others_intervals = merge_other_pids(&merged_by_pid, Some(pid));
-                let pct = busy_pct(gpu_ns, span_ns);
-                let others_pct = busy_pct(union_in_window(&others_intervals, win_start, win_end), span_ns);
-                let mut data = Map::new();
-                data.insert("pid".into(), json!(pid));
-                data.insert("scope".into(), json!("process"));
-                data.insert("frames".into(), json!(0));
-                data.insert("covered_pct".into(), json!(covered_pct));
-                if let Some(why) = incomplete_reason {
-                    data.insert("incomplete_reason".into(), json!(why));
-                }
-                data.insert("busy_pct".into(), json!(pct));
-                data.insert("others_busy_pct".into(), json!(others_pct));
-                data.insert("commits".into(), json!(pid_commits));
-                if let Some(&est) = starts_estimated_by_pid.get(&pid).filter(|&&n| n > 0) {
-                    data.insert("starts_estimated".into(), json!(est));
-                }
-                if pid_unstamped_count > 0 {
-                    data.insert("unstamped_commits".into(), json!(pid_unstamped_count));
-                }
-                data.insert("gpu_total_ms".into(), json!(round_tenths_ms(gpu_ns)));
-                if let Some(hs) = handshake {
-                    data.insert("handshake".into(), json!({ "start": hs.start, "end": hs.end }));
-                }
-                if rows_lost > 0 {
-                    data.insert("rows_lost".into(), json!(rows_lost));
-                }
-                if pid_parts_lost > 0 {
-                    data.insert("parts_lost".into(), json!(pid_parts_lost));
-                }
-                out.events.push(make_host_event(
-                    next_id("gf"),
-                    ts_wall,
-                    clock.host_wall_to_guest_ns(ts_wall),
-                    input.vm_name,
-                    "gpu.frames",
-                    Some(pid),
-                    Value::Object(data),
-                ));
-                if has_full_coverage {
-                    out.digest_gpu = Some(DigestGpu { frame_ms: None, busy_pct: Some(pct), bound: None });
-                }
-            } else if clock.has_clock_lines() {
-                let (reason, detail) = if pid_commits > 0 {
-                    (
-                        "no_gpu_timestamps",
-                        "Kosmodrom commits were recorded for this process, but none carried valid Metal GPU timestamps; GPU time is not known.",
-                    )
-                } else {
-                    (
-                        "no_kosm_commits",
-                        "No Kosmodrom Metal commits were recorded for this process; machine-wide GPU activity is not attributed to it.",
-                    )
-                };
-                out.events.push(make_host_event(
-                    next_id("st"),
-                    ts_wall,
-                    clock.host_wall_to_guest_ns(ts_wall),
-                    input.vm_name,
-                    "lens.status",
-                    Some(pid),
-                    json!({
-                        "gpu_times": "none",
-                        "reason": reason,
-                        "detail": detail,
-                    }),
-                ));
-            }
-        } else {
-            // No guest PID is known at all: emit an explicit machine-wide summary and keep it out
-            // of per-command `digest.gpu`.
-            let all_surviving: u64 =
-                rows.iter().filter(|(_, r)| row_touches_command_window(r, cmd_window)).count() as u64;
-            let all_unstamped: u64 = unstamped_by_pid.values().map(|v| v.len() as u64).sum();
-            let (covered_pct, coverage_incomplete) = compute_coverage(
-                &coverage_windows,
-                &coverage_windows,
-                &cmd_windows,
-                span_ns,
-                all_surviving,
-                rows_lost,
-                parts_lost,
-                all_unstamped,
-            );
-            let incomplete_reason = coverage_incomplete.or(end_incomplete_reason);
-            let all_intervals = merge_other_pids(&merged_by_pid, None);
-            let total_commits: u64 = commit_count_by_pid.values().copied().sum();
-            let total_valid: u64 = valid_gpu_commits_by_pid.values().copied().sum();
-            let gpu_ns = union_in_window(&all_intervals, win_start, win_end);
-            if total_valid > 0 || gpu_ns > 0 {
-                let pct = busy_pct(gpu_ns, span_ns);
-                let mut data = Map::new();
-                data.insert("pid".into(), Value::Null);
-                data.insert("scope".into(), json!("machine"));
-                data.insert("frames".into(), json!(0));
-                data.insert("covered_pct".into(), json!(covered_pct));
-                if let Some(why) = incomplete_reason {
-                    data.insert("incomplete_reason".into(), json!(why));
-                }
-                data.insert("busy_pct".into(), json!(pct));
-                data.insert("others_busy_pct".into(), json!(0));
-                data.insert("commits".into(), json!(total_commits));
-                let total_est: u64 = starts_estimated_by_pid.values().copied().sum();
-                if total_est > 0 {
-                    data.insert("starts_estimated".into(), json!(total_est));
-                }
-                if all_unstamped > 0 {
-                    data.insert("unstamped_commits".into(), json!(all_unstamped));
-                }
-                data.insert("gpu_total_ms".into(), json!(round_tenths_ms(gpu_ns)));
-                if let Some(hs) = handshake {
-                    data.insert("handshake".into(), json!({ "start": hs.start, "end": hs.end }));
-                }
-                if rows_lost > 0 {
-                    data.insert("rows_lost".into(), json!(rows_lost));
-                }
-                if parts_lost > 0 {
-                    data.insert("parts_lost".into(), json!(parts_lost));
-                }
-                out.events.push(make_host_event(
-                    next_id("gf"),
-                    ts_wall,
-                    clock.host_wall_to_guest_ns(ts_wall),
-                    input.vm_name,
-                    "gpu.frames",
-                    None,
-                    Value::Object(data),
-                ));
-            }
-        }
+        let nf_ctx = no_frames::NoFramesContext {
+            vm_name: input.vm_name,
+            clock: &clock,
+            fallback_wall_ns: input.host_bracket.to_wall_ns,
+            fallback_pid,
+            win_start,
+            win_end,
+            rows: &rows,
+            rows_lost,
+            parts_lost,
+            parts_lost_by_pid: &parts_lost_by_pid,
+            unstamped_by_pid: &unstamped_by_pid,
+            coverage_windows: &coverage_windows,
+            end_incomplete_reason,
+            merged_by_pid: &merged_by_pid,
+            commit_count_by_pid: &commit_count_by_pid,
+            valid_gpu_commits_by_pid: &valid_gpu_commits_by_pid,
+            starts_estimated_by_pid: &starts_estimated_by_pid,
+            handshake,
+        };
+        out.digest_gpu = no_frames::build_no_frames_summary(&nf_ctx, &mut next_id, &mut out.events);
     }
 
     // If a PID declared `frame.times` but ALL of its frames were excluded due to pause/offset
@@ -862,10 +777,12 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
             vm_name: input.vm_name,
             clock: &clock,
             cmd_window,
+            overwritten_before_mach,
             fallback_wall_ns: input.host_bracket.to_wall_ns,
             guest_events: input.guest_events,
             frames_by_pid: &frames_by_pid,
             frame_windows_by_pid: &frame_windows_by_pid,
+            passes_frames_by_pid: &passes_frames_by_pid,
             merged_by_pid: &merged_by_pid,
             gpu_total_by_pid: &gpu_total_by_pid,
             all_pids_union_ns,
@@ -915,7 +832,10 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
     out
 }
 
-fn merge_other_pids(by_pid: &BTreeMap<u32, Vec<(u64, u64)>>, exclude: Option<u32>) -> Vec<(u64, u64)> {
+pub(crate) fn merge_other_pids(
+    by_pid: &BTreeMap<u32, Vec<(u64, u64)>>,
+    exclude: Option<u32>,
+) -> Vec<(u64, u64)> {
     let mut all = Vec::new();
     for (&pid, intervals) in by_pid {
         if exclude == Some(pid) {
@@ -967,6 +887,8 @@ mod review_deep_tests;
 mod review_second_tests;
 #[cfg(test)]
 mod review_tests;
+#[cfg(test)]
+mod stretch_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

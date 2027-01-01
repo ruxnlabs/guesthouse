@@ -618,6 +618,10 @@ pub fn read_gpu_ring_header(run_dir: &Path) -> Result<Option<GpuRingHeader>, Gpu
 }
 
 fn read_header_from_fd(fd: i32) -> Result<GpuRingHeader, GpuRingError> {
+    read_header_raw_from_fd(fd).map(|(_, hdr)| hdr)
+}
+
+fn read_header_raw_from_fd(fd: i32) -> Result<([u8; LENS_GPU_RECORD_BYTES], GpuRingHeader), GpuRingError> {
     let mut last_err = GpuRingError::Empty;
     for attempt in 0..MAX_SNAPSHOT_RETRIES {
         let mut buf = [0u8; LENS_GPU_RECORD_BYTES];
@@ -625,7 +629,7 @@ fn read_header_from_fd(fd: i32) -> Result<GpuRingHeader, GpuRingError> {
             return Err(GpuRingError::TruncatedHeader);
         };
         match decode_header(&buf[..n]) {
-            Ok(hdr) => return Ok(hdr),
+            Ok(hdr) => return Ok((buf, hdr)),
             Err(GpuRingError::BadChecksum) if attempt + 1 < MAX_SNAPSHOT_RETRIES => {
                 last_err = GpuRingError::BadChecksum;
                 thread::yield_now();
@@ -699,8 +703,8 @@ pub fn read_lens_gpu_ring(run_dir: &Path) -> Result<Option<ParsedGpuRing>, GpuRi
     let mut last_err: Option<GpuRingError> = None;
 
     for attempt in 0..MAX_SNAPSHOT_RETRIES {
-        let hdr_before = match read_header_from_fd(fd) {
-            Ok(hdr) => hdr,
+        let (hdr_raw, hdr_before) = match read_header_raw_from_fd(fd) {
+            Ok(pair) => pair,
             Err(err) => {
                 last_err = Some(err);
                 if matches!(err, GpuRingError::BadChecksum) && attempt + 1 < MAX_SNAPSHOT_RETRIES {
@@ -710,26 +714,30 @@ pub fn read_lens_gpu_ring(run_dir: &Path) -> Result<Option<ParsedGpuRing>, GpuRi
                 break;
             }
         };
-        let mut bytes = Vec::new();
-        let read_len = ((1 + hdr_before.capacity) * LENS_GPU_RECORD_BYTES as u64).min(max_bytes);
-        // Read starting from offset 0 via a fresh pread loop so offset never drifts across retries.
-        let mut offset = 0u64;
-        let mut chunk = vec![0u8; 64 * 1024];
+        let slots_needed = hdr_before.write_seq.min(hdr_before.capacity);
+        let max_ring_bytes = ((1 + slots_needed) * LENS_GPU_RECORD_BYTES as u64).min(max_bytes);
+        let file_len = file.metadata().map_or(max_ring_bytes, |m| m.len());
+        let read_len = max_ring_bytes.min(file_len).max(LENS_GPU_RECORD_BYTES as u64) as usize;
+        // Anchor the snapshot to `hdr_before` in `bytes[..128]` and `pread` only the slots
+        // starting at offset 128 in 4 MiB slices, so concurrent writes after `hdr_before` cannot
+        // advance `header.write_seq` past `read_len` and cause a spurious truncation retry.
+        let mut bytes = vec![0u8; read_len];
+        bytes[..LENS_GPU_RECORD_BYTES].copy_from_slice(&hdr_raw);
+        let mut offset = LENS_GPU_RECORD_BYTES;
+        const CHUNK_BYTES: usize = 4 * 1024 * 1024;
         while offset < read_len {
-            let want = chunk.len().min((read_len - offset) as usize);
-            match pread_at_most(fd, offset, &mut chunk[..want]) {
+            let end = (offset + CHUNK_BYTES).min(read_len);
+            match pread_at_most(fd, offset as u64, &mut bytes[offset..end]) {
                 Ok(0) => break,
-                Ok(n) => {
-                    bytes.extend_from_slice(&chunk[..n]);
-                    offset += n as u64;
-                }
+                Ok(n) => offset += n,
                 Err(_) => {
                     last_err = Some(GpuRingError::TruncatedHeader);
-                    bytes.clear();
+                    offset = 0;
                     break;
                 }
             }
         }
+        bytes.truncate(offset);
         if bytes.is_empty() {
             last_err = Some(GpuRingError::Empty);
             break;

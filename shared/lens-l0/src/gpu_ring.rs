@@ -9,10 +9,12 @@ pub const LENS_GPU_FILE: &str = "lens-gpu.bin";
 pub const LENS_GPU_MAGIC: [u8; 8] = *b"GHLGPU01";
 pub const LENS_GPU_VERSION: u32 = 1;
 pub const LENS_GPU_RECORD_BYTES: usize = 128;
-/// Default ring capacity: 131,072 records × 128 bytes = 16 MiB (plus 128-byte header).
-pub const LENS_GPU_DEFAULT_CAPACITY: u64 = 131_072;
-/// Upper bound accepted by readers so a malformed header cannot force an unbounded read.
-pub const LENS_GPU_MAX_CAPACITY: u64 = 262_144;
+/// Default ring capacity: 524,288 records × 128 bytes = 64 MiB sparse (plus 128-byte header).
+/// Holds ~40 s of deep WickedEngine (~13,000 rows/s) and ~10 minutes of light telemetry; the file
+/// grows sparsely with written slots and is unlinked on the next fresh VM start to reclaim disk space.
+pub const LENS_GPU_DEFAULT_CAPACITY: u64 = 524_288;
+/// Upper bound accepted by readers so a malformed header cannot force an unbounded read (128 MiB).
+pub const LENS_GPU_MAX_CAPACITY: u64 = 1_048_576;
 
 /// `lens-gpu.bin` record kinds.
 pub const GPU_RECORD_CLOCK: u32 = 1;
