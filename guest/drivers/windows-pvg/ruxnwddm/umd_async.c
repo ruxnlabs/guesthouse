@@ -439,7 +439,12 @@ void umd_async_start(UMD_DEVICE *dev)
 		umd_logf("umd async: completer trial failed; present will wait synchronously");
 		if (a->thread)
 			end(a, 0);
-		leave(dev, a);
+		// In the runtime's callback it may wait for a lock that the runtime
+		// holds until the device is made: then the close waits for it.
+		if (InterlockedOr(&a->door, DOOR_SHUT) & DOOR_INSIDE)
+			dev->async_late = a;
+		else
+			leave(dev, a);
 		return;
 	}
 	// The trial signalled the fence to 1. Blt presents rely on the second
@@ -539,8 +544,17 @@ void umd_async_stop(UMD_DEVICE *dev)
 	struct umd_async *a = dev ? dev->async : NULL;
 	BOOL dead, ended;
 
-	if (!a)
+	if (!a) {
+		// What the runtime's callback uses goes with the device.
+		a = dev ? dev->async_late : NULL;
+		if (!a)
+			return;
+		dev->async_late = NULL;
+		if (!end(a, UMD_ASYNC_STOP_MS))
+			umd_logf("umd async: the completer given up at the start does not end; left to itself");
+		leave(dev, a);
 		return;
+	}
 	// First the completer: Windows may hold its lock on the device now, and a
 	// frame that came to an end would take the completer into it.
 	dead = WaitForSingleObject(a->thread, 0) == WAIT_OBJECT_0;

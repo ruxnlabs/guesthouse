@@ -134,7 +134,7 @@ typedef struct {
 	ID3D11DeviceContext1 *context_inner;
 	HANDLE context;
 	pthread_mutex_t lock;
-	struct umd_async *async;
+	struct umd_async *async, *async_late;
 	ULONG64 sync_reads[UMD_SURFSYNC_FRAME_MAX], sync_writes[UMD_SURFSYNC_FRAME_MAX];
 	UINT sync_read_count, sync_write_count;
 } UMD_DEVICE;

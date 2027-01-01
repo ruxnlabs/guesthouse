@@ -10,8 +10,8 @@ mkdir -p "$out"
 sed '/^#include/d' "$here/../umd_async.c" > "$out/umd_async.inc"
 "${CC:-cc}" -std=gnu11 -g -O1 -Wall -Wextra -Werror -Wno-format -pthread -fsanitize="$san" -I"$out" -I"$here" \
 	"$here/async_close_test.c" -o "$out/async-close"
-bad=0 scenes="1 2 3 4 5 6 7 8 9 10 11"
-[ "$san" != thread ] || scenes="1 2 3 4 5 6 7 8 9 11"
+bad=0 scenes="1 2 3 4 5 6 7 8 9 10 11 12"
+[ "$san" != thread ] || scenes="1 2 3 4 5 6 7 8 9 11 12"
 # Each scene in a process of its own, side by side.
 for scene in $scenes; do "$out/async-close" $scene > "$out/$scene.log" 2>&1 & eval "p$scene=$!"; done
 for scene in $scenes; do
