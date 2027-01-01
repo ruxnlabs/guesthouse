@@ -107,6 +107,7 @@ void wm_trace_say(const char *kind, const char *what);
 extern struct object objects[MOST_OBJECTS];
 extern unsigned object_count;
 obj_handle_t new_object(enum kind kind);
+obj_handle_t new_data_object(void *copy, uint64_t length);
 struct object *get(obj_handle_t handle, enum kind kind);
 void wm_obj_read_lock(void);
 void wm_obj_read_unlock(void);

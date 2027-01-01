@@ -468,6 +468,17 @@ verifier looks at what comes out. Metal's own compiler has no part in it.
 It uses the shaders in `sm6/`. SHADERS is a folder of a program's instead, as
 `RUXNUMD_SHADER_DUMP` writes them, its root signatures too.
 
+What one shader writes and the next one reads have to go by the same names,
+also in shaders whose signatures were stripped. This asks Metal itself for such
+pairs, so it needs a Mac with Metal 4:
+
+    python3 dxmt-win/tests/check-stage-signatures.py ROOT OUT
+
+The caches of `wm_shader.c`, in memory and on the disk, run under the sanitizers
+with a stand-in for Windows:
+
+    sh dxmt-win/tests/check-shader-cache.sh ROOT OUT
+
 ## Check the experimental Direct3D ray tracing path
 
 Build `airconv`, `ruxnwddm` and DXMT from the same revision. The DXIL compiler
