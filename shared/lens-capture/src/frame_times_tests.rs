@@ -45,3 +45,10 @@ fn contiguous_windows_share_the_boundary_and_leave_room_for_other_processes() {
     assert_eq!(chunks[1].first + chunks[1].count, 2001);
     assert_eq!((chunks[2].pid, chunks[2].from_qpc), (43, 32));
 }
+
+#[test]
+fn reject_oversized_input_and_zero_based_windows() {
+    assert!(unpack_deltas(&"AAAA".repeat(1025)).is_none());
+    let window = FrameTimes { pid: 2, from_qpc: 1, first: 0, count: 2, unit_ns: 1, deltas: "AA==".into() };
+    assert_eq!(window.offsets_ns(), None);
+}

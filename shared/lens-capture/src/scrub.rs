@@ -2,7 +2,7 @@
 //!
 //! Redacts secret-bearing object keys (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `AUTH`, `CREDENTIAL`,
 //! etc.) and common credential/token patterns inside strings, while strictly preserving numeric
-//! `[u64; 3]` `gpu.present` `data.token` arrays.
+//! `[u64; 3]` `gpu.present` `data.token` arrays and packed `frame.times` deltas.
 
 use serde_json::Value;
 
@@ -41,46 +41,64 @@ const TOKEN_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
-/// Scrubs a full V1 Lens event JSON object, preserving numeric `[u64; 3]` `gpu.present` `data.token`.
+#[derive(Clone, Copy, PartialEq)]
+enum Data {
+    Other,
+    Present,
+    Times,
+}
+
+/// Preserve only the structured binary fields directly inside the right event's data.
 pub fn scrub_event(event: &mut Value) {
-    let is_gpu_present = event.get("kind").and_then(Value::as_str) == Some("gpu.present");
+    let data = match event.get("kind").and_then(Value::as_str) {
+        Some("gpu.present") => Data::Present,
+        Some("frame.times") => Data::Times,
+        _ => Data::Other,
+    };
     if let Value::Object(map) = event {
         for (key, value) in map.iter_mut() {
-            if key == "data" && is_gpu_present {
-                scrub_value_inner(value, true);
+            if key == "data" {
+                scrub_value_inner(value, data);
             } else if is_sensitive_key(key) {
                 *value = Value::String(REDACTED.to_owned());
             } else {
-                scrub_value_inner(value, false);
+                scrub_value_inner(value, Data::Other);
             }
         }
     } else {
-        scrub_value_inner(event, false);
+        scrub_value_inner(event, Data::Other);
     }
 }
 
-/// Recursively scrubs any JSON value without `gpu.present` exemption.
+/// Recursively scrubs any JSON value without event-specific exemptions.
 pub fn scrub_value(value: &mut Value) {
-    scrub_value_inner(value, false);
+    scrub_value_inner(value, Data::Other);
 }
 
-fn scrub_value_inner(value: &mut Value, allow_present_token: bool) {
+fn scrub_value_inner(value: &mut Value, data: Data) {
     match value {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
-                if allow_present_token && key == "token" && is_numeric_present_token(child) {
+                if data == Data::Present && key == "token" && is_numeric_present_token(child) {
+                    continue;
+                }
+                // A legal base64 word can include a token prefix, even after '+' or '/'.
+                if data == Data::Times
+                    && key == "deltas"
+                    && child.as_str().and_then(crate::frame_times::unpack_deltas).is_some()
+                {
                     continue;
                 }
                 if is_sensitive_key(key) {
                     *child = Value::String(REDACTED.to_owned());
                 } else {
-                    scrub_value_inner(child, false);
+                    scrub_value_inner(child, Data::Other);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                scrub_value_inner(item, false);
+                scrub_value_inner(item, Data::Other);
             }
         }
         Value::String(text) => {

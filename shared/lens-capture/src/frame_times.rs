@@ -40,9 +40,10 @@ pub fn pack_deltas(deltas: &[u64]) -> String {
 }
 
 /// Read what [`pack_deltas`] wrote. Reject incomplete, overflowing and non-canonical
-/// encodings. Values are still in the event's units, without the initial QPC reading.
+/// encodings or strings larger than a complete Lens event (4096 bytes).
+/// Values are still in the event's units, without the initial QPC reading.
 pub fn unpack_deltas(text: &str) -> Option<Vec<u64>> {
-    if !text.len().is_multiple_of(4) {
+    if text.len() > crate::MAX_EVENT_LINE_BYTES || !text.len().is_multiple_of(4) {
         return None;
     }
     let mut deltas = Vec::new();
@@ -89,7 +90,7 @@ impl FrameTimes {
     /// No allocation depends on an untrusted count.
     pub fn offsets_ns(&self) -> Option<Vec<u64>> {
         let deltas = unpack_deltas(&self.deltas)?;
-        if self.unit_ns == 0 || self.count != 1 + deltas.len() as u64 {
+        if self.first == 0 || self.unit_ns == 0 || self.count != 1 + deltas.len() as u64 {
             return None;
         }
         let mut times = Vec::with_capacity(deltas.len() + 1);

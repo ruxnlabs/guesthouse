@@ -75,3 +75,32 @@ fn a_function_s_name_is_no_secret() {
         assert!(!scrub_str(secret).contains("abc123"), "{secret}");
     }
 }
+
+#[test]
+fn only_canonical_frame_deltas_bypass_token_scrubbing() {
+    let source = [143363, 20557, 16667, 16667, 16667];
+    let encoded = frame_times::pack_deltas(&source);
+    assert_eq!(encoded, "g+AIzaABm4IBm4IBm4IB");
+    let event = |kind, deltas: &str| {
+        make_v1_event(
+            "g1",
+            1,
+            None,
+            "guest",
+            "vm",
+            kind,
+            None,
+            None,
+            json!({"deltas":deltas, "more":{"deltas":encoded},"text":encoded}),
+        )
+    };
+    let (events, _) = pack_events(vec![event("frame.times", &encoded)]);
+    assert_eq!(events[0]["data"]["deltas"], encoded);
+    assert_eq!(events[0]["data"]["more"]["deltas"], "g+<redacted>");
+    assert_eq!(events[0]["data"]["text"], "g+<redacted>");
+    assert_eq!(event("frame.way", &encoded)["data"]["deltas"], "g+<redacted>");
+    for suffix in [" !!!!", "=x==", "\n", "AA="] {
+        let ev = event("frame.times", &format!("{encoded}{suffix}"));
+        assert!(!ev["data"]["deltas"].as_str().unwrap().contains("AIza"));
+    }
+}
