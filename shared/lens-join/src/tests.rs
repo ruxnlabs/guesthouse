@@ -549,12 +549,14 @@ fn shader_stutter_and_gpu_faults_attribute_to_command_pids_and_keep_unrelated_re
     let refused_logs = vec![
         RefusedPipelineLog {
             id: "h-ref-1".into(),
+            pid: None,
             ts_ns: 2_000 * S + 9 * 16 * MS + 3 * MS,
             what: "render".into(),
             detail: "bad fragment output".into(),
         },
         RefusedPipelineLog {
             id: "h-ref-other".into(),
+            pid: None,
             ts_ns: 2_000 * S + 9 * 16 * MS + 50 * MS,
             what: "render".into(),
             detail: "unrelated background app refusal".into(),

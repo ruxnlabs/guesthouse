@@ -162,8 +162,6 @@ pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> Deco
             continue;
         }
         let cmd_window = clock.command_window_mach_ns();
-        let window_slack =
-            if clock.alignment() == crate::clock::ClockAlignment::Estimated { 100_000_000u64 } else { 0 };
         let entry = by_pid.entry(pid).or_default();
         let mut cum_ns = 0u64;
         for (idx, delta_units) in deltas.into_iter().enumerate() {
@@ -200,9 +198,16 @@ pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> Deco
                         && e.mach_ns.saturating_sub(s.mach_ns).abs_diff(dur_ns) <= 1_000 =>
                 {
                     if let Some((win_start, win_end)) = cmd_window {
-                        let lo = win_start.saturating_sub(window_slack);
-                        let hi = win_end.saturating_add(window_slack);
-                        if e.mach_ns <= lo || s.mach_ns >= hi {
+                        // A frame counts only if it genuinely overlaps the command AND both ends
+                        // lie within the command with a tolerance of at most one frame (capped at
+                        // half the command span so a hostile frame longer than the command cannot
+                        // inflate its own tolerance).
+                        let cmd_dur = win_end.saturating_sub(win_start);
+                        let tol = dur_ns.min(cmd_dur / 2);
+                        let lo = win_start.saturating_sub(tol);
+                        let hi = win_end.saturating_add(tol);
+                        if e.mach_ns <= win_start || s.mach_ns >= win_end || s.mach_ns < lo || e.mach_ns > hi
+                        {
                             continue;
                         }
                     }

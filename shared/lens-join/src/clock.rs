@@ -297,6 +297,15 @@ fn select_active_epochs(lines: &[(u32, ClockLine)], host: HostClockBracket) -> V
         })
         .map(|&(e, _)| e)
         .collect();
+    // Also include the helper epoch that was running right at `lo` (the epoch of the latest clock
+    // line at or before `lo`), unless already superseded by a clock line right at `lo` — `max_by_key`
+    // breaks ties in favor of the higher epoch so `oldstale`/`conflict` stay strictly on the new
+    // epoch while mid-window restarts (`uncertain`) retain both epochs that ran during `[lo, hi]`.
+    if let Some(&(start_epoch, _)) =
+        lines.iter().filter(|(_, c)| ts_of(c) <= lo).max_by_key(|&&(e, ref c)| (ts_of(c), e))
+    {
+        in_win.push(start_epoch);
+    }
     in_win.sort_unstable();
     in_win.dedup();
     if !in_win.is_empty() {

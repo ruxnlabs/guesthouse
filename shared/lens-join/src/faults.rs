@@ -2,7 +2,7 @@
 //! COMMIT/PART rows become one `render.fault` event per kind (source `host`), adding to
 //! `digest.faults` and raising the signal to `render_fault`.
 
-use crate::clock::ClockModel;
+use crate::clock::{ClockAlignment, ClockModel};
 use guesthouse_lens_l0::{
     KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_PART,
     KOSM_HOST_LENS_PIPE, KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_PIPE_WAIT, KOSM_HOST_LENS_RENDER,
@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, HashSet};
 
 /// Maximum timestamp skew when matching a `kosm_pipeline_refused` log row to a failed `PIPE` row.
 const REFUSED_MATCH_WINDOW_NS: u64 = 2_000_000_000;
+/// Under estimated (wall-clock) alignment, exclude the final 250 ms before command end so
+/// teardown/timeout faults caused by ending the program are never blamed on it.
+const ESTIMATED_FAULT_END_MARGIN_NS: u64 = 250_000_000;
 const MAX_DETAIL_BYTES: usize = 200;
 
 /// Metadata of a `gpu.fault` (`reason == "kosm_pipeline_refused"`) row read from `lens-events.jsonl`
@@ -22,6 +25,7 @@ const MAX_DETAIL_BYTES: usize = 200;
 #[derive(Debug, Clone)]
 pub struct RefusedPipelineLog {
     pub id: String,
+    pub pid: Option<u32>,
     pub ts_ns: u64,
     pub what: String,
     pub detail: String,
@@ -63,11 +67,18 @@ fn skip_kind_name(what: u32) -> &'static str {
     }
 }
 
-fn row_time_mach_ns(row: &KosmLensRow) -> u64 {
+/// Completion timestamp of a fault row: for `SKIP` its own timestamp (`t[0]`), for `PIPE` the
+/// build end (`t[2]`) or wait end (`t[4]`), and for `COMMIT`/`PART` the GPU end (`t[4]`, falling
+/// back to the latest non-zero timestamp only if Metal produced no GPU end).
+fn fault_end_mach_ns(row: &KosmLensRow) -> u64 {
     match row.kind {
         KOSM_HOST_LENS_SKIP => row.t[0],
         KOSM_HOST_LENS_PIPE => {
-            [row.t[2], row.t[1], row.t[0], row.t[4], row.t[3]].into_iter().find(|&t| t > 0).unwrap_or(0)
+            if (row.what & KOSM_HOST_LENS_PIPE_WAIT) != 0 {
+                [row.t[4], row.t[2], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0)
+            } else {
+                [row.t[2], row.t[4], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0)
+            }
         }
         KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART => {
             [row.t[4], row.t[3], row.t[2], row.t[1], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0)
@@ -76,27 +87,22 @@ fn row_time_mach_ns(row: &KosmLensRow) -> u64 {
     }
 }
 
-/// Strictly checks whether a fault row falls within the command's `mach_ns` window (no pre/post
-/// margin and never accepting `0` timestamps when a command window is known).
-fn fault_in_window(row: &KosmLensRow, mach_ns: u64, window: Option<(u64, u64)>) -> bool {
-    let Some((from, to)) = window else {
-        return mach_ns > 0;
-    };
-    match row.kind {
-        KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART if row.t[3] > 0 && row.t[4] > row.t[3] => {
-            row.t[3] < to && row.t[4] > from
-        }
-        KOSM_HOST_LENS_PIPE => {
-            if row.t[1] > 0 && row.t[2] > row.t[1] && row.t[1] < to && row.t[2] > from {
-                return true;
-            }
-            if row.t[3] > 0 && row.t[4] > row.t[3] && row.t[3] < to && row.t[4] > from {
-                return true;
-            }
-            mach_ns > 0 && (from..=to).contains(&mach_ns)
-        }
-        _ => mach_ns > 0 && (from..=to).contains(&mach_ns),
+/// Strictly checks whether a fault completed before the command's end so faults caused by tearing
+/// down the program on `--timeout` are never blamed on it. Exact clock uses zero post-end slack;
+/// estimated alignment excludes the last 250 ms before command end.
+fn fault_in_window(row: &KosmLensRow, window: Option<(u64, u64)>, alignment: ClockAlignment) -> bool {
+    let end_t = fault_end_mach_ns(row);
+    if end_t == 0 {
+        return false;
     }
+    let Some((from, to)) = window else {
+        return true;
+    };
+    let cutoff = match alignment {
+        ClockAlignment::Exact => to,
+        ClockAlignment::Estimated | ClockAlignment::None => to.saturating_sub(ESTIMATED_FAULT_END_MARGIN_NS),
+    };
+    cutoff >= from && end_t >= from && end_t <= cutoff
 }
 
 fn truncate_detail(text: &str) -> String {
@@ -135,16 +141,23 @@ pub fn collect_gpu_faults(
     // `PIPE_WAIT | PIPE_FAILED` for the same build into a single refusal, preferring the build row.
     type FailedPipeKey = (u32, u32, u16, u32, u64, u64);
     let mut failed_pipes: BTreeMap<FailedPipeKey, (KosmLensRow, u64)> = BTreeMap::new();
+    // Track all failed PIPE rows across ALL PIDs so an unscoped (`pid: None`) refusal log is never
+    // attributed when another process also failed a pipeline of the same kind in the same window.
+    let mut all_failed_pipe_events: Vec<(u32, &'static str, u64)> = Vec::new();
+    let alignment = clock.alignment();
 
     for &(epoch, row) in rows {
-        if !command_pids.contains(&row.pid) {
-            continue;
-        }
-        let mach_ns = row_time_mach_ns(&row);
-        if !fault_in_window(&row, mach_ns, window_mach) {
+        let mach_ns = fault_end_mach_ns(&row);
+        if !fault_in_window(&row, window_mach, alignment) {
             continue;
         }
         let wall_ns = if mach_ns > 0 { clock.mach_to_wall_ns(mach_ns).unwrap_or(0) } else { 0 };
+        if row.kind == KOSM_HOST_LENS_PIPE && (row.what & KOSM_HOST_LENS_PIPE_FAILED) != 0 {
+            all_failed_pipe_events.push((row.pid, pipe_kind_name(row.what), wall_ns));
+        }
+        if !command_pids.contains(&row.pid) {
+            continue;
+        }
 
         match row.kind {
             KOSM_HOST_LENS_SKIP => {
@@ -195,16 +208,44 @@ pub fn collect_gpu_faults(
     for (row, mach_ns) in failed_pipes.into_values() {
         let wall_ns = if mach_ns > 0 { clock.mach_to_wall_ns(mach_ns).unwrap_or(0) } else { 0 };
         let kind = pipe_kind_name(row.what);
-        // Match at most one closest unclaimed `kosm_pipeline_refused` log line so unrelated
-        // processes' refused pipelines stay untouched in `lens-events.jsonl`.
-        let best_log = refused_logs
+        // Never match a log stamped with a different PID. Prefer exact-PID matches; for unscoped
+        // (`pid: None`) logs from `pvg-host`, match only when no other PID failed a pipeline of
+        // the same kind within `REFUSED_MATCH_WINDOW_NS` and the closest log is unique (no ties).
+        fn pick_unique(candidates: Vec<(&RefusedPipelineLog, u64)>) -> Option<&RefusedPipelineLog> {
+            let min_dist = candidates.iter().map(|&(_, d)| d).min()?;
+            let mut at_min = candidates.into_iter().filter(|&(_, d)| d == min_dist);
+            let first = at_min.next()?.0;
+            if at_min.next().is_some() { None } else { Some(first) }
+        }
+        let exact_pid_cands: Vec<(&RefusedPipelineLog, u64)> = refused_logs
             .iter()
             .filter(|log| {
                 !matched_refused_ids.contains(&log.id)
+                    && log.pid == Some(row.pid)
                     && matches_refused_kind(kind, &log.what)
                     && (wall_ns == 0 || log.ts_ns.abs_diff(wall_ns) <= REFUSED_MATCH_WINDOW_NS)
             })
-            .min_by_key(|log| if wall_ns == 0 { 0 } else { log.ts_ns.abs_diff(wall_ns) });
+            .map(|log| (log, if wall_ns == 0 { 0 } else { log.ts_ns.abs_diff(wall_ns) }))
+            .collect();
+        let best_log = pick_unique(exact_pid_cands).or_else(|| {
+            let unscoped_cands: Vec<(&RefusedPipelineLog, u64)> = refused_logs
+                .iter()
+                .filter(|log| {
+                    !matched_refused_ids.contains(&log.id)
+                        && log.pid.is_none()
+                        && matches_refused_kind(kind, &log.what)
+                        && (wall_ns == 0 || log.ts_ns.abs_diff(wall_ns) <= REFUSED_MATCH_WINDOW_NS)
+                        && !all_failed_pipe_events.iter().any(|&(other_pid, other_kind, other_wall)| {
+                            other_pid != row.pid
+                                && other_kind == kind
+                                && (other_wall == 0
+                                    || log.ts_ns.abs_diff(other_wall) <= REFUSED_MATCH_WINDOW_NS)
+                        })
+                })
+                .map(|log| (log, if wall_ns == 0 { 0 } else { log.ts_ns.abs_diff(wall_ns) }))
+                .collect();
+            pick_unique(unscoped_cands)
+        });
         let matched_detail = best_log.and_then(|log| {
             matched_refused_ids.insert(log.id.clone());
             (!log.detail.is_empty()).then(|| format!("{kind}: {}", truncate_detail(&log.detail)))

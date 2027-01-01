@@ -116,6 +116,7 @@ pub struct JoinOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CommitKey {
     pub epoch: u32,
+    pub pid: u32,
     pub ctx: u16,
     pub queue: u16,
     pub open_serial: u32,
@@ -124,7 +125,14 @@ pub(crate) struct CommitKey {
 
 impl CommitKey {
     pub(crate) fn from_row(epoch: u32, row: &KosmLensRow) -> Self {
-        Self { epoch, ctx: row.ctx, queue: row.queue, open_serial: row.open_serial, commit_no: row.commit_no }
+        Self {
+            epoch,
+            pid: row.pid,
+            ctx: row.ctx,
+            queue: row.queue,
+            open_serial: row.open_serial,
+            commit_no: row.commit_no,
+        }
     }
 }
 
@@ -146,6 +154,7 @@ struct PipeWait {
 struct PrimaryCandidate {
     frames: u64,
     gpu_total_ns: u64,
+    event_index: usize,
     digest_gpu: DigestGpu,
 }
 
@@ -575,6 +584,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                     "max": round_tenths_ms(max_gpu_ns),
                 }),
             );
+            data.insert("frame_p50_ms".into(), json!(round_tenths_ms(p50_frame_ns)));
             data.insert("busy_pct".into(), json!(pct));
             if let Some(b) = overall_bound {
                 data.insert("bound".into(), json!(bound_str(b)));
@@ -604,6 +614,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
             data.insert("slowest".into(), Value::Array(slowest_json));
 
             let ts_wall = clock.mach_to_wall_ns(last_frame_end).unwrap_or(input.host_bracket.to_wall_ns);
+            let event_index = out.events.len();
             out.events.push(make_host_event(
                 next_id("gf"),
                 ts_wall,
@@ -618,6 +629,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
                 let candidate = PrimaryCandidate {
                     frames: frames.len() as u64,
                     gpu_total_ns: pid_gpu_span_ns,
+                    event_index,
                     digest_gpu: DigestGpu {
                         frame_ms: Some(round_tenths_ms(p50_gpu_ns)),
                         busy_pct: Some(pct),
@@ -822,6 +834,9 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
     }
 
     if let Some(best) = primary {
+        if let Some(data) = out.events.get_mut(best.event_index).and_then(|e| e["data"].as_object_mut()) {
+            data.insert("primary".into(), json!(true));
+        }
         out.digest_gpu = Some(best.digest_gpu);
     }
 

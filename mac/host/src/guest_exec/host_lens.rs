@@ -388,10 +388,11 @@ impl Rows {
             .filter(|row| row["data"]["reason"] == REFUSED)
             .filter_map(|row| {
                 let id = row["id"].as_str()?.to_owned();
+                let pid = row["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
                 let ts_ns = ts_of(row);
                 let what = row["data"]["what"].as_str().unwrap_or("").to_owned();
                 let detail = row["data"]["detail"].as_str().unwrap_or("").to_owned();
-                Some(RefusedPipelineLog { id, ts_ns, what, detail })
+                Some(RefusedPipelineLog { id, pid, ts_ns, what, detail })
             })
             .collect()
     }

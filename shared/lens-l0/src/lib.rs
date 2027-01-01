@@ -33,7 +33,7 @@ pub use gpu_ring::{
     LENS_GPU_DEFAULT_CAPACITY, LENS_GPU_FILE, LENS_GPU_MAGIC, LENS_GPU_MAX_CAPACITY, LENS_GPU_RECORD_BYTES,
     LENS_GPU_VERSION, ParsedGpuRing, decode_header, encode_header, encode_record, parse_ring_bytes,
 };
-pub use guest::{digest_line, mark_guest_events};
+pub use guest::{digest_line, digest_line_with_events, mark_guest_events};
 pub use ring::RotationMode;
 #[cfg(unix)]
 pub use ring::{

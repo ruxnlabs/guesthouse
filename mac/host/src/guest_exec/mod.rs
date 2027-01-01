@@ -132,7 +132,8 @@ pub(crate) fn mark_guest_events(result: &mut guesthouse_guest_exec::ExecResult, 
 pub(crate) fn lens_line(result: &guesthouse_guest_exec::ExecResult) -> Option<String> {
     /// More than a digest of a guest that keeps to its limit has.
     const LONGEST: usize = 600;
-    let digest = serde_json::to_value(result.lens.as_ref()?.lens_digest.as_ref()?).ok()?;
-    let line = guesthouse_lens_l0::digest_line(&digest)?;
+    let lens = result.lens.as_ref()?;
+    let digest = serde_json::to_value(lens.lens_digest.as_ref()?).ok()?;
+    let line = guesthouse_lens_l0::digest_line_with_events(&digest, &lens.lens_events)?;
     Some(guesthouse_basics::text::shown_short(&line, LONGEST))
 }

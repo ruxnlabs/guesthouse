@@ -61,20 +61,33 @@ pub(crate) type UnmeasuredCommit = (u64, u64, u64);
 struct DeepIndex {
     /// Commits keyed by full 5-tuple `(pid, ProducerId)` -> list of `(epoch, row)`.
     commits_by_pid_prod: HashMap<(u32, ProducerId), Vec<(u32, KosmLensRow)>>,
-    commits_by_key: HashMap<CommitKey, KosmLensRow>,
+    /// Commits keyed by full 6-tuple `CommitKey { epoch, pid, ctx, queue, open_serial, commit_no }`.
+    commits_by_key: HashMap<CommitKey, Vec<KosmLensRow>>,
+    /// Commits keyed by `(epoch, ProducerId)` for `frame.read` reader lookup (which lacks reader PID;
+    /// accepted only when unique in that epoch).
+    commits_by_epoch_prod: HashMap<(u32, ProducerId), Vec<KosmLensRow>>,
     /// Commits keyed by `ProducerId` -> earliest `t[0]` across active epochs (for ordering
     /// multiple `frame.read` readers chronologically rather than by raw `commit_no`).
     reader_ts_by_prod: HashMap<ProducerId, u64>,
     parts_by_key: HashMap<CommitKey, Vec<KosmLensRow>>,
     waits_by_producer: HashMap<(u32, ProducerId), Vec<KosmLensRow>>,
-    /// Strict 5-tuple + epoch SHOW lookup: `(epoch, pid, ProducerId)`.
-    shows_by_pid_prod: HashMap<(u32, u32, ProducerId), KosmLensRow>,
-    /// Strict 4-tuple + epoch SHOW lookup (never ignoring `queue`), used only when a `frame.read`
-    /// reader commit was missing so the reader's PID is unavailable.
-    shows_by_epoch_prod: HashMap<(u32, ProducerId), KosmLensRow>,
-    showns_by_seq: HashMap<(u32, u64), KosmLensRow>,
+    /// Strict 6-tuple `(epoch, pid, ProducerId)` SHOW lookup (accepted only when unique).
+    shows_by_pid_prod: HashMap<(u32, u32, ProducerId), Vec<KosmLensRow>>,
+    showns_by_seq: HashMap<(u32, u64), Vec<KosmLensRow>>,
     unmeasured_commits_by_pid: BTreeMap<u32, Vec<UnmeasuredCommit>>,
     passes_by_pid: BTreeMap<u32, Vec<KosmLensRow>>,
+}
+
+enum CommitLookup {
+    Found(u32, KosmLensRow),
+    Missing,
+    Ambiguous,
+}
+
+enum UniqueLookup {
+    Found(KosmLensRow),
+    Missing,
+    Ambiguous,
 }
 
 impl DeepIndex {
@@ -82,11 +95,11 @@ impl DeepIndex {
         let mut idx = Self {
             commits_by_pid_prod: HashMap::new(),
             commits_by_key: HashMap::new(),
+            commits_by_epoch_prod: HashMap::new(),
             reader_ts_by_prod: HashMap::new(),
             parts_by_key: HashMap::new(),
             waits_by_producer: HashMap::new(),
             shows_by_pid_prod: HashMap::new(),
-            shows_by_epoch_prod: HashMap::new(),
             showns_by_seq: HashMap::new(),
             unmeasured_commits_by_pid: BTreeMap::new(),
             passes_by_pid: BTreeMap::new(),
@@ -107,7 +120,8 @@ impl DeepIndex {
                 KOSM_HOST_LENS_COMMIT => {
                     let key = CommitKey::from_row(epoch, &row);
                     let prod = ProducerId::from_row(&row);
-                    idx.commits_by_key.insert(key, row);
+                    idx.commits_by_key.entry(key).or_default().push(row);
+                    idx.commits_by_epoch_prod.entry((epoch, prod)).or_default().push(row);
                     idx.commits_by_pid_prod.entry((row.pid, prod)).or_default().push((epoch, row));
                     let read_ts = [row.t[0], row.t[2], row.t[3]].into_iter().find(|&t| t > 0).unwrap_or(0);
                     if read_ts > 0 {
@@ -140,11 +154,10 @@ impl DeepIndex {
                 }
                 KOSM_HOST_LENS_SHOW if row.commit_no > 0 => {
                     let prod = ProducerId::from_row(&row);
-                    idx.shows_by_pid_prod.entry((epoch, row.pid, prod)).or_insert(row);
-                    idx.shows_by_epoch_prod.entry((epoch, prod)).or_insert(row);
+                    idx.shows_by_pid_prod.entry((epoch, row.pid, prod)).or_default().push(row);
                 }
                 KOSM_HOST_LENS_SHOWN if row.a > 0 => {
-                    idx.showns_by_seq.insert((epoch, row.a), row);
+                    idx.showns_by_seq.entry((epoch, row.a)).or_default().push(row);
                 }
                 // Keep zero-duration PASS rows too (`t[2] >= t[0]`) so pass counts remain complete.
                 KOSM_HOST_LENS_PASS
@@ -158,35 +171,50 @@ impl DeepIndex {
         idx
     }
 
-    /// Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` commit lookup.
-    fn find_commit(&self, pid: u32, prod: ProducerId, ref_mach: u64) -> Option<(u32, KosmLensRow)> {
-        let list = self.commits_by_pid_prod.get(&(pid, prod))?;
-        list.iter().copied().min_by_key(|(_, row)| {
-            let t = [row.t[0], row.t[2], row.t[3]].into_iter().find(|&x| x > 0).unwrap_or(0);
-            t.abs_diff(ref_mach)
-        })
+    /// Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` commit lookup. Rejects
+    /// non-unique matches across epochs or duplicate commits instead of guessing by timestamp.
+    fn find_commit(&self, pid: u32, prod: ProducerId) -> CommitLookup {
+        let Some(list) = self.commits_by_pid_prod.get(&(pid, prod)) else {
+            return CommitLookup::Missing;
+        };
+        match list.as_slice() {
+            [(epoch, row)] => CommitLookup::Found(*epoch, *row),
+            [] => CommitLookup::Missing,
+            _ => CommitLookup::Ambiguous,
+        }
     }
 
-    fn find_commit_in_epoch(&self, epoch: u32, prod: ProducerId) -> Option<KosmLensRow> {
-        self.commits_by_key
-            .get(&CommitKey {
-                epoch,
-                ctx: prod.ctx,
-                queue: prod.queue,
-                open_serial: prod.open_serial,
-                commit_no: prod.commit_no,
-            })
-            .copied()
+    fn find_unique_commit_by_key(&self, key: CommitKey) -> UniqueLookup {
+        match self.commits_by_key.get(&key).map(Vec::as_slice) {
+            Some([row]) => UniqueLookup::Found(*row),
+            None | Some([]) => UniqueLookup::Missing,
+            Some(_) => UniqueLookup::Ambiguous,
+        }
     }
 
-    /// Strict 5-tuple + epoch SHOW lookup (never ignoring `queue` or `pid`).
-    fn find_show_for_pid(&self, epoch: u32, pid: u32, prod: ProducerId) -> Option<KosmLensRow> {
-        self.shows_by_pid_prod.get(&(epoch, pid, prod)).copied()
+    fn find_unique_commit_in_epoch(&self, epoch: u32, prod: ProducerId) -> UniqueLookup {
+        match self.commits_by_epoch_prod.get(&(epoch, prod)).map(Vec::as_slice) {
+            Some([row]) => UniqueLookup::Found(*row),
+            None | Some([]) => UniqueLookup::Missing,
+            Some(_) => UniqueLookup::Ambiguous,
+        }
     }
 
-    /// Strict 4-tuple + epoch SHOW lookup (still requiring exact `queue`) when reader PID is unknown.
-    fn find_show_without_pid(&self, epoch: u32, prod: ProducerId) -> Option<KosmLensRow> {
-        self.shows_by_epoch_prod.get(&(epoch, prod)).copied()
+    /// Strict 6-tuple `(epoch, pid, ctx, queue, open_serial, commit_no)` SHOW lookup.
+    fn find_show_for_pid(&self, epoch: u32, pid: u32, prod: ProducerId) -> UniqueLookup {
+        match self.shows_by_pid_prod.get(&(epoch, pid, prod)).map(Vec::as_slice) {
+            Some([row]) => UniqueLookup::Found(*row),
+            None | Some([]) => UniqueLookup::Missing,
+            Some(_) => UniqueLookup::Ambiguous,
+        }
+    }
+
+    fn find_shown_for_seq(&self, epoch: u32, seq: u64) -> UniqueLookup {
+        match self.showns_by_seq.get(&(epoch, seq)).map(Vec::as_slice) {
+            Some([row]) => UniqueLookup::Found(*row),
+            None | Some([]) => UniqueLookup::Missing,
+            Some(_) => UniqueLookup::Ambiguous,
+        }
     }
 
     fn commit_gpu_union(&self, epoch: u32, commit: &KosmLensRow) -> (Option<u64>, Option<u64>, u64, usize) {
@@ -332,7 +360,7 @@ pub(crate) fn build_deep_events(
 struct FrameCandidate {
     pid: u32,
     frame: u64,
-    pick: &'static str,
+    pick: Option<&'static str>,
     rank_dur_ns: Option<u64>,
     frame_start_mach: Option<u64>,
     frame_end_mach: Option<u64>,
@@ -349,44 +377,9 @@ fn select_frames_to_trace(
 ) -> Vec<FrameCandidate> {
     let way_by_frame: HashMap<u64, GuestWayRow> = way_rows.iter().map(|&w| (w.frame, w)).collect();
 
-    // Rank across ALL measured frames in `frame.times` whenever available so slow frames that the
-    // guest did not sample in `frame.way` are surfaced honestly as `"not_traced"` rather than
-    // silently dropped, and frame 1 (which has no frame interval) is never ranked by Present alone.
-    let mut pool: Vec<FrameCandidate> = if !frames.is_empty() {
-        frames
-            .iter()
-            .map(|&f| {
-                let way = way_by_frame.get(&f.frame).copied();
-                let (ps_mach, pe_mach, usable_way) = match way {
-                    Some(w) => match clock.qpc_to_mach_ns(w.present_start_qpc) {
-                        Some(ps) => {
-                            let pe = if w.present_end_qpc > 0 {
-                                clock.qpc_to_mach_ns(w.present_end_qpc)
-                            } else {
-                                None
-                            };
-                            (Some(ps), pe, Some(w))
-                        }
-                        None => (None, None, None),
-                    },
-                    None => (None, None, None),
-                };
-                FrameCandidate {
-                    pid,
-                    frame: f.frame,
-                    pick: "slowest",
-                    rank_dur_ns: Some(f.dur_ns),
-                    frame_start_mach: Some(f.start_mach_ns),
-                    frame_end_mach: Some(f.end_mach_ns),
-                    present_start_mach: ps_mach,
-                    present_end_mach: pe_mach,
-                    way: usable_way,
-                }
-            })
-            .collect()
-    } else {
-        // Fallback when `frame.times` is absent for this PID (only `frame.way` rows exist).
-        way_rows
+    // Without frame intervals (`frame.times` absent), never label frames `"median"` or `"slowest"`.
+    if frames.is_empty() {
+        let mut pool: Vec<FrameCandidate> = way_rows
             .iter()
             .filter_map(|&w| {
                 let ps_mach = clock.qpc_to_mach_ns(w.present_start_qpc)?;
@@ -395,7 +388,7 @@ fn select_frames_to_trace(
                 Some(FrameCandidate {
                     pid,
                     frame: w.frame,
-                    pick: "slowest",
+                    pick: None,
                     rank_dur_ns: None,
                     frame_start_mach: None,
                     frame_end_mach: None,
@@ -404,8 +397,47 @@ fn select_frames_to_trace(
                     way: Some(w),
                 })
             })
-            .collect()
-    };
+            .collect();
+        pool.sort_by_key(|c| c.frame);
+        pool.dedup_by_key(|c| c.frame);
+        pool.truncate(1 + MAX_SLOWEST_WAY_FRAMES);
+        return pool;
+    }
+
+    // Rank across ALL measured frames in `frame.times` whenever available so slow frames that the
+    // guest did not sample in `frame.way` are surfaced honestly as `"not_traced"` rather than
+    // silently dropped, and frame 1 (which has no frame interval) is never ranked by Present alone.
+    let mut pool: Vec<FrameCandidate> = frames
+        .iter()
+        .map(|&f| {
+            let way = way_by_frame.get(&f.frame).copied();
+            let (ps_mach, pe_mach, usable_way) = match way {
+                Some(w) => match clock.qpc_to_mach_ns(w.present_start_qpc) {
+                    Some(ps) => {
+                        let pe = if w.present_end_qpc > 0 {
+                            clock.qpc_to_mach_ns(w.present_end_qpc)
+                        } else {
+                            None
+                        };
+                        (Some(ps), pe, Some(w))
+                    }
+                    None => (None, None, None),
+                },
+                None => (None, None, None),
+            };
+            FrameCandidate {
+                pid,
+                frame: f.frame,
+                pick: Some("slowest"),
+                rank_dur_ns: Some(f.dur_ns),
+                frame_start_mach: Some(f.start_mach_ns),
+                frame_end_mach: Some(f.end_mach_ns),
+                present_start_mach: ps_mach,
+                present_end_mach: pe_mach,
+                way: usable_way,
+            }
+        })
+        .collect();
 
     if pool.is_empty() {
         return Vec::new();
@@ -418,7 +450,7 @@ fn select_frames_to_trace(
 
     let mut chosen = Vec::with_capacity(1 + MAX_SLOWEST_WAY_FRAMES);
     let mut seen = HashSet::new();
-    pool[median_idx].pick = "median";
+    pool[median_idx].pick = Some("median");
     seen.insert(pool[median_idx].frame);
     chosen.push(median_idx);
 
@@ -435,7 +467,7 @@ fn select_frames_to_trace(
             break;
         }
         if seen.insert(pool[idx].frame) {
-            pool[idx].pick = "slowest";
+            pool[idx].pick = Some("slowest");
             chosen.push(idx);
         }
     }
@@ -458,7 +490,9 @@ fn build_frame_trace(
     let Some(way_row) = cand.way else {
         let mut obj = Map::new();
         obj.insert("frame".into(), json!(cand.frame));
-        obj.insert("pick".into(), json!(cand.pick));
+        if let Some(pick) = cand.pick {
+            obj.insert("pick".into(), json!(pick));
+        }
         if let Some(dur) = cand.rank_dur_ns {
             obj.insert("frame_ms".into(), json!(round_hundredths_ms(dur)));
         }
@@ -489,100 +523,109 @@ fn build_frame_trace(
         _ => missing_station("not_known", "no_present_call"),
     };
 
-    // Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` lookup.
-    let matched_commit =
-        index.find_commit(cand.pid, ProducerId::from_way(&way_row), cand.present_start_mach.unwrap_or(0));
+    // Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` lookup; ambiguous matches across
+    // active epochs are reported as `not_known` rather than guessed by closest timestamp.
+    let matched_commit = index.find_commit(cand.pid, ProducerId::from_way(&way_row));
 
-    let (handed, encoding, gpu_wait, gpu, comp, shown) = if let Some((epoch, commit)) = matched_commit {
-        let key = CommitKey::from_row(epoch, &commit);
-        let parts = index.parts_by_key.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+    let (handed, encoding, gpu_wait, gpu, comp, shown) = match matched_commit {
+        CommitLookup::Found(epoch, commit) => {
+            let key = CommitKey::from_row(epoch, &commit);
+            let parts = index.parts_by_key.get(&key).map(Vec::as_slice).unwrap_or(&[]);
 
-        // Station 3: handed to Kosmodrom. Preserve the signed offset from Present_Start without
-        // clamping, and NEVER turn that signed offset into `dur_ms` when `t[1]` is missing.
-        let handed = if commit.t[0] > 0 {
-            let mut obj = Map::new();
-            obj.insert("start_ms".into(), json!(rel_ms(commit.t[0])));
-            if commit.t[1] > 0 && commit.t[1] >= commit.t[0] {
-                obj.insert("dur_ms".into(), json!(round_hundredths_ms(commit.t[1] - commit.t[0])));
-            }
-            if let Some(ps) = cand.present_start_mach {
-                obj.insert(
-                    "from_present_ms".into(),
-                    json!(round_hundredths_ms_signed(i128::from(commit.t[0]) - i128::from(ps))),
-                );
-            }
-            Value::Object(obj)
-        } else {
-            missing_station("not_known", "no_ring_read")
-        };
-
-        let earliest_submit =
-            parts.iter().map(|p| p.t[2]).chain(std::iter::once(commit.t[2])).filter(|&t| t > 0).min();
-        let (earliest_gpu_start, latest_gpu_end, commit_gpu_ns, part_count) =
-            index.commit_gpu_union(epoch, &commit);
-
-        let encoding = if commit.t[1] > 0 && commit.t[2] >= commit.t[1] {
-            json!({
-                "start_ms": rel_ms(commit.t[1]),
-                "dur_ms": round_hundredths_ms(commit.t[2] - commit.t[1]),
-            })
-        } else {
-            missing_station("not_known", "no_encode_time")
-        };
-
-        let gpu_wait = match (earliest_submit, earliest_gpu_start) {
-            (Some(sub), Some(gs)) => json!({
-                "start_ms": rel_ms(sub),
-                "dur_ms": round_hundredths_ms_signed(i128::from(gs) - i128::from(sub)),
-            }),
-            _ => missing_station("not_known", "no_gpu_start"),
-        };
-
-        let gpu = if let Some(gs) = earliest_gpu_start {
-            let mut obj = Map::new();
-            obj.insert("start_ms".into(), json!(rel_ms(gs)));
-            obj.insert("dur_ms".into(), json!(round_hundredths_ms(commit_gpu_ns)));
-            if let Some(fg) = frame_gpu_ns {
-                obj.insert("frame_gpu_ms".into(), json!(round_hundredths_ms(fg)));
-            }
-            let expected_parts = (commit.what & !KOSM_HOST_LENS_START_ESTIMATED) as usize;
-            if expected_parts > 0 {
-                obj.insert("parts".into(), json!(part_count));
-                if expected_parts > part_count {
-                    obj.insert("parts_lost".into(), json!(expected_parts - part_count));
+            // Station 3: handed to Kosmodrom. Preserve the signed offset from Present_Start without
+            // clamping, and NEVER turn that signed offset into `dur_ms` when `t[1]` is missing.
+            let handed = if commit.t[0] > 0 {
+                let mut obj = Map::new();
+                obj.insert("start_ms".into(), json!(rel_ms(commit.t[0])));
+                if commit.t[1] > 0 && commit.t[1] >= commit.t[0] {
+                    obj.insert("dur_ms".into(), json!(round_hundredths_ms(commit.t[1] - commit.t[0])));
                 }
-            }
-            Value::Object(obj)
-        } else {
-            missing_station("not_known", "no_gpu_time")
-        };
+                if let Some(ps) = cand.present_start_mach {
+                    obj.insert(
+                        "from_present_ms".into(),
+                        json!(round_hundredths_ms_signed(i128::from(commit.t[0]) - i128::from(ps))),
+                    );
+                }
+                Value::Object(obj)
+            } else {
+                missing_station("not_known", "no_ring_read")
+            };
 
-        let (comp, shown) =
-            build_comp_and_shown(cand, epoch, &commit, latest_gpu_end, origin, index, read_state);
-        (handed, encoding, gpu_wait, gpu, comp, shown)
-    } else {
-        let gpu = match frame_gpu_ns {
-            Some(fg) => json!({
-                "missing": true,
-                "status": "not_known",
-                "reason": "no_commit_link",
-                "frame_gpu_ms": round_hundredths_ms(fg),
-            }),
-            None => missing_station("not_known", "no_commit_link"),
-        };
-        (
-            missing_station("not_known", "no_commit_link"),
-            missing_station("not_known", "no_commit_link"),
-            missing_station("not_known", "no_commit_link"),
-            gpu,
-            missing_station("not_known", "no_commit_link"),
-            missing_station("not_known", "no_commit_link"),
-        )
+            let earliest_submit =
+                parts.iter().map(|p| p.t[2]).chain(std::iter::once(commit.t[2])).filter(|&t| t > 0).min();
+            let (earliest_gpu_start, latest_gpu_end, commit_gpu_ns, part_count) =
+                index.commit_gpu_union(epoch, &commit);
+
+            let encoding = if commit.t[1] > 0 && commit.t[2] >= commit.t[1] {
+                json!({
+                    "start_ms": rel_ms(commit.t[1]),
+                    "dur_ms": round_hundredths_ms(commit.t[2] - commit.t[1]),
+                })
+            } else {
+                missing_station("not_known", "no_encode_time")
+            };
+
+            let gpu_wait = match (earliest_submit, earliest_gpu_start) {
+                (Some(sub), Some(gs)) => json!({
+                    "start_ms": rel_ms(sub),
+                    "dur_ms": round_hundredths_ms_signed(i128::from(gs) - i128::from(sub)),
+                }),
+                _ => missing_station("not_known", "no_gpu_start"),
+            };
+
+            let gpu = if let Some(gs) = earliest_gpu_start {
+                let mut obj = Map::new();
+                obj.insert("start_ms".into(), json!(rel_ms(gs)));
+                obj.insert("dur_ms".into(), json!(round_hundredths_ms(commit_gpu_ns)));
+                if let Some(fg) = frame_gpu_ns {
+                    obj.insert("frame_gpu_ms".into(), json!(round_hundredths_ms(fg)));
+                }
+                let expected_parts = (commit.what & !KOSM_HOST_LENS_START_ESTIMATED) as usize;
+                if expected_parts > 0 {
+                    obj.insert("parts".into(), json!(part_count));
+                    if expected_parts > part_count {
+                        obj.insert("parts_lost".into(), json!(expected_parts - part_count));
+                    }
+                }
+                Value::Object(obj)
+            } else {
+                missing_station("not_known", "no_gpu_time")
+            };
+
+            let (comp, shown) =
+                build_comp_and_shown(cand, epoch, &commit, latest_gpu_end, origin, index, read_state);
+            (handed, encoding, gpu_wait, gpu, comp, shown)
+        }
+        CommitLookup::Missing | CommitLookup::Ambiguous => {
+            let reason = match matched_commit {
+                CommitLookup::Ambiguous => "ambiguous_commit_link",
+                _ => "no_commit_link",
+            };
+            let gpu = match frame_gpu_ns {
+                Some(fg) => json!({
+                    "missing": true,
+                    "status": "not_known",
+                    "reason": reason,
+                    "frame_gpu_ms": round_hundredths_ms(fg),
+                }),
+                None => missing_station("not_known", reason),
+            };
+            (
+                missing_station("not_known", reason),
+                missing_station("not_known", reason),
+                missing_station("not_known", reason),
+                gpu,
+                missing_station("not_known", reason),
+                missing_station("not_known", reason),
+            )
+        }
     };
 
     let mut frame_obj = Map::new();
     frame_obj.insert("frame".into(), json!(cand.frame));
-    frame_obj.insert("pick".into(), json!(cand.pick));
+    if let Some(pick) = cand.pick {
+        frame_obj.insert("pick".into(), json!(pick));
+    }
     if let Some(dur) = cand.rank_dur_ns {
         frame_obj.insert("frame_ms".into(), json!(round_hundredths_ms(dur)));
     }
@@ -616,6 +659,8 @@ fn build_comp_and_shown(
     let later_frame_was_read = read_state.max_read_frame.is_some_and(|m| m > cand.frame);
 
     // 1. Check `frame.read` link (DWM's driver reported which producer commit it read).
+    // Both `composition` and `shown` require a unique reader `COMMIT` in this epoch so the
+    // reader's PID is verified; if the reader COMMIT is missing or ambiguous, neither is known.
     if let Some(&reader_id) = read_state.reader_by_prod.get(&prod_id) {
         if read_state.shared_reader_frames.contains(&cand.frame) {
             let status = if later_frame_was_read { "not_shown" } else { "not_known" };
@@ -624,78 +669,119 @@ fn build_comp_and_shown(
                 missing_station(status, "shared_reader_commit"),
             );
         }
-        let reader_commit = index.find_commit_in_epoch(epoch, reader_id);
-        let comp = if let Some(rc) = reader_commit {
-            let (_, r_gpu_end, r_gpu_ns, _) = index.commit_gpu_union(epoch, &rc);
-            let start = rc.t[0];
-            let end = r_gpu_end.or((rc.t[4] > 0).then_some(rc.t[4])).unwrap_or(start);
-            let mut obj = Map::new();
-            if start > 0 {
-                obj.insert("start_ms".into(), json!(rel_ms(start)));
-                obj.insert("dur_ms".into(), json!(round_hundredths_ms(end.saturating_sub(start))));
-                if let Some(ge) = game_gpu_end {
-                    obj.insert(
-                        "after_gpu_ms".into(),
-                        json!(round_hundredths_ms_signed(i128::from(start) - i128::from(ge))),
-                    );
-                }
+        let rc = match index.find_unique_commit_in_epoch(epoch, reader_id) {
+            UniqueLookup::Found(rc) => rc,
+            UniqueLookup::Missing => {
+                return (
+                    missing_station("not_known", "reader_commit_missing"),
+                    missing_station("not_known", "reader_commit_missing"),
+                );
             }
-            obj.insert("pid".into(), json!(rc.pid));
-            if r_gpu_ns > 0 {
-                obj.insert("gpu_ms".into(), json!(round_hundredths_ms(r_gpu_ns)));
+            UniqueLookup::Ambiguous => {
+                return (
+                    missing_station("not_known", "ambiguous_reader_commit"),
+                    missing_station("not_known", "ambiguous_reader_commit"),
+                );
             }
-            Value::Object(obj)
-        } else {
-            missing_station("not_known", "reader_commit_missing")
         };
-
-        let show = match reader_commit {
-            Some(rc) => index.find_show_for_pid(epoch, rc.pid, reader_id),
-            None => index.find_show_without_pid(epoch, reader_id),
-        };
-        let shown = match show {
-            Some(s) => build_shown_station(s, epoch, cand.present_start_mach, origin, index),
-            None => missing_station("not_known", "no_show_link"),
-        };
-        return (comp, shown);
-    }
-
-    // 2. Direct-flip check: exact 5-tuple SHOW naming the game's own commit takes precedence over
-    // heuristic WAIT fallback so an internal cross-context wait never hides a direct display flip.
-    if let Some(show) = index.find_show_for_pid(epoch, commit.pid, prod_id) {
-        return (
-            missing_station("not_known", "direct_flip"),
-            build_shown_station(show, epoch, cand.present_start_mach, origin, index),
-        );
-    }
-
-    // 3. Fallback: explicit Kosmodrom `WAIT` row from ANOTHER PROCESS waiting on this commit
-    // (never a second context inside the same game process).
-    let comp_wait = index
-        .waits_by_producer
-        .get(&(epoch, prod_id))
-        .and_then(|list| list.iter().find(|w| w.pid != commit.pid).copied());
-    if let Some(wait_row) = comp_wait {
-        let consumer_id = ProducerId::from_row(&wait_row);
-        let c_commit = index.find_commit_in_epoch(epoch, consumer_id);
-        let (_, c_gpu_end, c_gpu_ns, _) =
-            c_commit.as_ref().map_or((None, None, 0, 0), |cc| index.commit_gpu_union(epoch, cc));
-        let start = if wait_row.t[0] > 0 { wait_row.t[0] } else { c_commit.map_or(0, |cc| cc.t[0]) };
-        let end = c_gpu_end.or_else(|| c_commit.map(|cc| cc.t[4]).filter(|&t| t > 0)).unwrap_or(start);
+        let (_, r_gpu_end, r_gpu_ns, _) = index.commit_gpu_union(epoch, &rc);
+        let start = rc.t[0];
+        let end = r_gpu_end.or((rc.t[4] > 0).then_some(rc.t[4])).unwrap_or(start);
         let mut obj = Map::new();
         if start > 0 {
             obj.insert("start_ms".into(), json!(rel_ms(start)));
             obj.insert("dur_ms".into(), json!(round_hundredths_ms(end.saturating_sub(start))));
+            if let Some(ge) = game_gpu_end {
+                obj.insert(
+                    "after_gpu_ms".into(),
+                    json!(round_hundredths_ms_signed(i128::from(start) - i128::from(ge))),
+                );
+            }
         }
-        obj.insert("pid".into(), json!(wait_row.pid));
-        if c_gpu_ns > 0 {
-            obj.insert("gpu_ms".into(), json!(round_hundredths_ms(c_gpu_ns)));
+        obj.insert("pid".into(), json!(rc.pid));
+        if r_gpu_ns > 0 {
+            obj.insert("gpu_ms".into(), json!(round_hundredths_ms(r_gpu_ns)));
         }
-        let shown = index
-            .find_show_for_pid(epoch, wait_row.pid, consumer_id)
-            .map(|show| build_shown_station(show, epoch, cand.present_start_mach, origin, index))
-            .unwrap_or_else(|| missing_station("not_known", "no_show_link"));
+        let shown = match index.find_show_for_pid(epoch, rc.pid, reader_id) {
+            UniqueLookup::Found(s) => build_shown_station(s, epoch, cand.present_start_mach, origin, index),
+            UniqueLookup::Ambiguous => missing_station("not_known", "ambiguous_show_link"),
+            UniqueLookup::Missing => missing_station("not_known", "no_show_link"),
+        };
         return (Value::Object(obj), shown);
+    }
+
+    // 2. Direct-flip check: exact 6-tuple SHOW naming the game's own commit takes precedence over
+    // heuristic WAIT fallback so an internal cross-context wait never hides a direct display flip.
+    match index.find_show_for_pid(epoch, commit.pid, prod_id) {
+        UniqueLookup::Found(show) => {
+            return (
+                missing_station("not_known", "direct_flip"),
+                build_shown_station(show, epoch, cand.present_start_mach, origin, index),
+            );
+        }
+        UniqueLookup::Ambiguous => {
+            return (
+                missing_station("not_known", "direct_flip"),
+                missing_station("not_known", "ambiguous_show_link"),
+            );
+        }
+        UniqueLookup::Missing => {}
+    }
+
+    // 3. Fallback: explicit Kosmodrom `WAIT` row from ANOTHER PROCESS waiting on this commit.
+    // Must name a single unique foreign consumer whose `COMMIT` exists in this epoch; if multiple
+    // foreign consumers waited or the consumer's `COMMIT` is missing, report `not_known`.
+    if let Some(list) = index.waits_by_producer.get(&(epoch, prod_id)) {
+        let mut consumers: HashMap<CommitKey, KosmLensRow> = HashMap::new();
+        for &w in list {
+            if w.pid != commit.pid {
+                consumers.entry(CommitKey::from_row(epoch, &w)).or_insert(w);
+            }
+        }
+        if consumers.len() > 1 {
+            return (
+                missing_station("not_known", "ambiguous_waiter"),
+                missing_station("not_known", "ambiguous_waiter"),
+            );
+        }
+        if let Some((consumer_key, wait_row)) = consumers.into_iter().next() {
+            let cc = match index.find_unique_commit_by_key(consumer_key) {
+                UniqueLookup::Found(cc) => cc,
+                UniqueLookup::Missing => {
+                    return (
+                        missing_station("not_known", "waiter_commit_missing"),
+                        missing_station("not_known", "waiter_commit_missing"),
+                    );
+                }
+                UniqueLookup::Ambiguous => {
+                    return (
+                        missing_station("not_known", "ambiguous_waiter_commit"),
+                        missing_station("not_known", "ambiguous_waiter_commit"),
+                    );
+                }
+            };
+            let consumer_id = ProducerId::from_row(&wait_row);
+            let (_, c_gpu_end, c_gpu_ns, _) = index.commit_gpu_union(epoch, &cc);
+            let start = if wait_row.t[0] > 0 { wait_row.t[0] } else { cc.t[0] };
+            let end = c_gpu_end.or((cc.t[4] > 0).then_some(cc.t[4])).unwrap_or(start);
+            let mut obj = Map::new();
+            if start > 0 {
+                obj.insert("start_ms".into(), json!(rel_ms(start)));
+                obj.insert("dur_ms".into(), json!(round_hundredths_ms(end.saturating_sub(start))));
+            }
+            obj.insert("pid".into(), json!(wait_row.pid));
+            if c_gpu_ns > 0 {
+                obj.insert("gpu_ms".into(), json!(round_hundredths_ms(c_gpu_ns)));
+            }
+            let shown = match index.find_show_for_pid(epoch, wait_row.pid, consumer_id) {
+                UniqueLookup::Found(show) => {
+                    build_shown_station(show, epoch, cand.present_start_mach, origin, index)
+                }
+                UniqueLookup::Ambiguous => missing_station("not_known", "ambiguous_show_link"),
+                UniqueLookup::Missing => missing_station("not_known", "no_show_link"),
+            };
+            return (Value::Object(obj), shown);
+        }
     }
 
     // 4. No reader/direct-show/cross-process-wait link: report "not_shown" only if a later frame
@@ -712,35 +798,38 @@ fn build_shown_station(
     index: &DeepIndex,
 ) -> Value {
     let rel_ms = |ts: u64| round_hundredths_ms_signed(i128::from(ts) - i128::from(origin));
-    if let Some(shown_row) = index.showns_by_seq.get(&(epoch, show.a)) {
-        let mut obj = Map::new();
-        if show.t[0] > 0 {
-            obj.insert("start_ms".into(), json!(rel_ms(show.t[0])));
+    match index.find_shown_for_seq(epoch, show.a) {
+        UniqueLookup::Found(shown_row) => {
+            let mut obj = Map::new();
+            if show.t[0] > 0 {
+                obj.insert("start_ms".into(), json!(rel_ms(show.t[0])));
+            }
+            if shown_row.t[0] >= show.t[0] && show.t[0] > 0 {
+                obj.insert("dur_ms".into(), json!(round_hundredths_ms(shown_row.t[0] - show.t[0])));
+            }
+            if let Some(ps) = present_start
+                && shown_row.t[0] > 0
+            {
+                obj.insert(
+                    "from_present_ms".into(),
+                    json!(round_hundredths_ms_signed(i128::from(shown_row.t[0]) - i128::from(ps))),
+                );
+            }
+            if shown_row.b == 0 {
+                obj.insert("refused".into(), json!(true));
+            }
+            Value::Object(obj)
         }
-        if shown_row.t[0] >= show.t[0] && show.t[0] > 0 {
-            obj.insert("dur_ms".into(), json!(round_hundredths_ms(shown_row.t[0] - show.t[0])));
+        UniqueLookup::Ambiguous => missing_station("not_known", "ambiguous_shown_reply"),
+        UniqueLookup::Missing if show.t[0] > 0 => {
+            json!({
+                "start_ms": rel_ms(show.t[0]),
+                "missing": true,
+                "status": "not_known",
+                "reason": "no_shown_reply",
+            })
         }
-        if let Some(ps) = present_start
-            && shown_row.t[0] > 0
-        {
-            obj.insert(
-                "from_present_ms".into(),
-                json!(round_hundredths_ms_signed(i128::from(shown_row.t[0]) - i128::from(ps))),
-            );
-        }
-        if shown_row.b == 0 {
-            obj.insert("refused".into(), json!(true));
-        }
-        Value::Object(obj)
-    } else if show.t[0] > 0 {
-        json!({
-            "start_ms": rel_ms(show.t[0]),
-            "missing": true,
-            "status": "not_known",
-            "reason": "no_shown_reply",
-        })
-    } else {
-        missing_station("not_known", "no_show_link")
+        UniqueLookup::Missing => missing_station("not_known", "no_show_link"),
     }
 }
 

@@ -312,6 +312,7 @@ fn failed_pipe_build_and_waiter_count_as_one_refusal_and_library_log_is_not_misa
     // An unrelated "library" refused log must NOT be consumed by a "render" PIPE row!
     let unrelated_lib_log = RefusedPipelineLog {
         id: "h555-9".to_owned(),
+        pid: None,
         ts_ns: BASE_WALL + 3 * MS,
         what: "library".to_owned(),
         detail: "unrelated library failure".to_owned(),

@@ -256,6 +256,22 @@ fn a_digest_is_one_line_with_what_it_has() {
         "faults": 1,
     });
     assert_eq!(line(cpu_bound).unwrap(), "quiet, GPU 4.1 ms a frame, CPU-bound, 1 graphics fault");
+
+    // Multi-process pooled digest: digest_line_with_events uses primary gpu.frames's own frame_p50_ms
+    // (and stretch suffix when present), never mixing populations even when gpu_ms < pooled p50.
+    let pooled = json!({
+        "signal": "quiet",
+        "frames": {"count": 5, "p50_ms": 10.0, "p95_ms": 30.0, "max_ms": 30.0, "spikes": 0},
+        "gpu": {"frame_ms": 5.0, "busy_pct": 17, "bound": "wait"},
+    });
+    let events = vec![
+        json!({"source": "host", "kind": "gpu.frames", "data": {"pid": 10, "frames": 3, "frame_p50_ms": 10.0}}),
+        json!({"source": "host", "kind": "gpu.frames", "data": {"pid": 11, "frames": 2, "frame_p50_ms": 30.0, "primary": true, "stretch": {"from_ms": 77_000.0, "to_ms": 150_000.0}}}),
+    ];
+    assert_eq!(
+        digest_line_with_events(&pooled, &events).unwrap(),
+        "quiet, 5 frames, p50 10.0 ms, p95 30.0 ms, slowest 30.0 ms, GPU 5.0 ms of 30.0 ms a frame, wait-bound, in the last 73 s"
+    );
 }
 
 #[test]
