@@ -8,7 +8,7 @@ use guesthouse_guest_exec::ClockSync;
 use guesthouse_lens_capture::{
     FoldEvent, FrameFolder, FrameProfileReport, UNKNOWN_ADDR, VramSummary, is_system_frame,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The most events of video memory that are kept of one run.
 pub const MAX_RAW_SAMPLES: usize = 65_536;
@@ -63,6 +63,10 @@ impl Places {
 pub struct RawCapture {
     /// Every process of the command that was seen.
     pub pids: HashSet<u32>,
+    // ETW buffers can arrive after the job has reported the end of a process.
+    exited: HashMap<u32, u64>,
+    // The opposite race matters too. Up to 64 valid driver records, 127 bytes each.
+    early: VecDeque<(u32, u64, Vec<u8>)>,
     /// The whole paths of programs, for those that Windows' events only name.
     pub image_paths: HashMap<u32, String>,
     pub modules: Vec<RawModule>,
@@ -83,6 +87,46 @@ pub struct RawCapture {
 }
 
 impl RawCapture {
+    pub fn owns(&self, pid: u32, at: u64) -> bool {
+        self.pids.contains(&pid) && self.exited.get(&pid).is_none_or(|&end| at <= end)
+    }
+
+    pub fn retire(&mut self, pid: u32, at: u64) {
+        if self.pids.contains(&pid) {
+            self.exited.entry(pid).and_modify(|end| *end = (*end).min(at)).or_insert(at);
+        }
+    }
+
+    pub fn expire(&mut self, now: u64, freq: u64) {
+        self.early.retain(|&(_, at, _)| now.saturating_sub(at) <= freq.saturating_mul(5));
+    }
+
+    pub fn admit(&mut self, pid: u32, now: u64, freq: u64) -> bool {
+        if !self.pids.insert(pid) {
+            return false;
+        }
+        self.expire(now, freq);
+        self.early.retain(|(source, at, bytes)| {
+            if *source != pid {
+                return true;
+            }
+            self.faults.driver_fault(pid, *at, bytes);
+            false
+        });
+        true
+    }
+
+    pub fn driver_fault(&mut self, pid: u32, at: u64, bytes: &[u8]) {
+        if self.owns(pid, at) {
+            self.faults.driver_fault(pid, at, bytes);
+        } else if !self.pids.contains(&pid) && super::etw_render::Faults::decode_fault(bytes).is_some() {
+            if self.early.len() == 64 {
+                self.early.pop_front();
+            }
+            self.early.push_back((pid, at, bytes[..bytes.len().min(127)].to_vec()));
+        }
+    }
+
     /// Marks this capture blind due to a runtime ETW failure, keeping each distinct reason once.
     pub fn record_etw_fault(&mut self, note: &str) {
         self.etw_blind = true;

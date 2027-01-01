@@ -77,3 +77,41 @@ fn the_addresses_of_slow_frames_are_asked_for_before_those_of_allocations() {
     assert_eq!(raw.addrs(2), vec![TICK, 0x1020]);
     assert_eq!(raw.addrs(9), vec![TICK, 0x1020, 0x1050]);
 }
+
+#[test]
+fn faults_can_beat_the_job_notification_but_never_belong_to_another_command() {
+    let mut raw = RawCapture::default();
+    let fail = [1, 1, 2, 0, 0, 0, b'A', 0];
+    raw.driver_fault(GAME, 10, &fail);
+    raw.driver_fault(77, 11, &fail);
+    raw.driver_fault(GAME, 12, &fail);
+    assert!(raw.faults.0.is_empty());
+    assert!(raw.admit(GAME, 60, 10));
+    assert!(!raw.admit(GAME, 61, 10));
+    assert!(raw.admit(77, 62, 10));
+    let f = &raw.faults.0["left_out"];
+    assert_eq!((f.pid, f.first_qpc, f.count, f.detail.as_str()), (GAME, 10, 4, "A"));
+    for _ in 0..1000 {
+        raw.driver_fault(80, 90, &fail);
+    }
+    raw.driver_fault(80, 90, &[0; 65535]);
+    raw.admit(80, 90, 10);
+    assert_eq!(raw.faults.0["left_out"].count, 4 + 64 * 2);
+}
+
+#[test]
+fn a_pid_ends_at_exit_even_if_its_last_events_reach_us_afterwards() {
+    let mut raw = RawCapture::default();
+    raw.admit(GAME, 1, 10);
+    raw.retire(GAME, 40);
+    raw.retire(GAME, 51);
+    assert!(raw.owns(GAME, 40));
+    assert!(!raw.owns(GAME, 41));
+    assert!(!raw.admit(GAME, 63, 10));
+    let fail = [0, 1, 1, 0, 0, 0];
+    raw.driver_fault(GAME, 70, &fail);
+    raw.driver_fault(GAME, 39, &fail);
+    assert_eq!(raw.faults.0["left_out"].first_qpc, 39);
+    assert_eq!(raw.faults.0["left_out"].count, 1);
+    assert!(!raw.owns(GAME, 70));
+}

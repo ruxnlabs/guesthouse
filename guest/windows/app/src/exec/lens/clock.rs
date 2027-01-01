@@ -40,7 +40,7 @@ pub fn guest_now_ns() -> u64 {
 }
 
 #[cfg(windows)]
-fn query_qpc() -> u64 {
+pub fn query_qpc() -> u64 {
     let mut counter: i64 = 0;
     // SAFETY: `counter` is a valid out-pointer.
     unsafe {

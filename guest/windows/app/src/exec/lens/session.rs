@@ -79,6 +79,11 @@ pub fn capture(
             match ears.words.recv_timeout(wait) {
                 Ok(Word::Starts { time_up }) => session.time_up = time_up,
                 Ok(Word::New { pid }) => session.on_new_pid(pid),
+                Ok(Word::Left { pid, at }) => {
+                    if let Some(etw) = &mut session.etw {
+                        etw.note_exit(pid, at);
+                    }
+                }
                 Ok(Word::Seen { pids, cpu_100ns }) => session.see(pids, cpu_100ns, ears),
                 Ok(Word::Stacks { trigger, threads }) => session.take_stacks(trigger, threads),
                 Ok(Word::Over { exit_code, error, until }) => {

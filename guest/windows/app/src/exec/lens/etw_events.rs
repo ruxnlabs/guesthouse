@@ -40,6 +40,8 @@ pub struct Subscriber {
     pub raw: Arc<Mutex<RawCapture>>,
     /// The processes that run now, the one that was seen last at the end.
     pub alive: Vec<u32>,
+    /// Only a PID in an earlier snapshot can be retired by the next snapshot.
+    pub polled: HashSet<u32>,
     /// Which processes' modules were asked for already.
     pub has_modules_of: HashSet<u32>,
     /// The threads of the run's processes, and which process each is of.
@@ -201,7 +203,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
         if let Some(img) = parse_image_load_64(user_data) {
             for sub in runs.values() {
                 let mut raw = lock(&sub.raw);
-                if raw.pids.contains(&img.pid) || img.pid == 0 {
+                if raw.owns(img.pid, qpc) || img.pid == 0 {
                     if raw.modules.len() < MAX_MODULES {
                         raw.modules.push(RawModule {
                             pid: img.pid,
@@ -222,7 +224,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
         let Some((s_pid, s_tid)) = stackwalk_ids(user_data) else { return };
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if !raw.pids.contains(&s_pid) {
+            if !raw.owns(s_pid, qpc) {
                 continue;
             }
             if s_tid != 0 {
@@ -249,7 +251,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
             let real_pid = resolve_sample_profile_pid(pid, s_tid, &raw.pids, &lock(&sub.tid_to_pid));
-            if let Some(real_pid) = real_pid {
+            if let Some(real_pid) = real_pid.filter(|&pid| raw.owns(pid, qpc)) {
                 if s_tid != 0 && s_tid != u32::MAX {
                     sub.add_thread(s_tid, real_pid);
                 }
@@ -274,7 +276,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                     // The number was another thread's of the run.
                     raw.fold(old_pid, qpc, stops(th.tid, Leaves::Gone));
                 }
-                if raw.pids.contains(&th.pid) {
+                if raw.owns(th.pid, qpc) {
                     sub.add_thread(th.tid, th.pid);
                 }
             }
@@ -286,7 +288,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
         if let Some(th) = parse_thread_lifecycle(user_data) {
             for sub in runs.values() {
                 let mut raw = lock(&sub.raw);
-                if sub.thread_ends(th.tid, th.pid) {
+                if sub.thread_ends(th.tid, th.pid) && raw.owns(th.pid, qpc) {
                     raw.fold(th.pid, qpc, stops(th.tid, Leaves::Ends));
                 }
             }
@@ -307,10 +309,10 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                     continue;
                 }
                 let mut raw = lock(&sub.raw);
-                if raw.pids.contains(&old_pid) {
+                if raw.owns(old_pid, qpc) {
                     raw.fold(old_pid, qpc, stops(cs.old_tid, cs.old_leaves));
                 }
-                if raw.pids.contains(&new_pid) {
+                if raw.owns(new_pid, qpc) {
                     raw.fold(new_pid, qpc, FoldEvent::Switch { old: None, new: Some(cs.new_tid) });
                 }
             }
@@ -321,7 +323,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if guid_eq(provider, GUID_DXGI) && matches!(event_id, 42 | 43) {
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if !raw.pids.contains(&pid) {
+            if !raw.owns(pid, qpc) {
                 continue;
             }
             if event_id == 42 {
@@ -345,12 +347,10 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             let mut raw = lock(&sub.raw);
             if opcode == super::etw_render::FRAME_READ && sub.deep {
                 raw.ways.read(pid, qpc, user_data);
-            } else if raw.pids.contains(&pid) {
-                match opcode {
-                    super::etw_render::FAULT => raw.faults.driver_fault(pid, qpc, user_data),
-                    super::etw_render::FRAME_COMMIT if sub.deep => raw.ways.commit(pid, tid, qpc, user_data),
-                    _ => {}
-                }
+            } else if opcode == super::etw_render::FAULT {
+                raw.driver_fault(pid, qpc, user_data);
+            } else if opcode == super::etw_render::FRAME_COMMIT && sub.deep && raw.owns(pid, qpc) {
+                raw.ways.commit(pid, tid, qpc, user_data);
             }
         }
         return;
@@ -365,7 +365,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                 continue;
             }
             let mut raw = lock(&sub.raw);
-            let pid_matches = raw.pids.contains(&pid);
+            let pid_matches = raw.owns(pid, qpc);
             let accept = if alloc.is_create {
                 pid_matches
             } else {

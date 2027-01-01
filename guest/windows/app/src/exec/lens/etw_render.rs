@@ -39,20 +39,26 @@ impl Faults {
     }
 
     /// version:u8, kind:u8, count:u32, then (v1 and later) a zero-terminated short text.
-    pub fn driver_fault(&mut self, pid: u32, at: u64, bytes: &[u8]) {
-        let [version, kind, a, b, c, d, rest @ ..] = bytes else { return };
-        let Some(&what) = KINDS.get(usize::from(*kind).wrapping_sub(1)) else { return };
+    pub fn decode_fault(bytes: &[u8]) -> Option<(&'static str, u32, &[u8])> {
+        let [version, kind, a, b, c, d, rest @ ..] = bytes else { return None };
+        let &what = KINDS.get(usize::from(*kind).wrapping_sub(1))?;
         let count = u32::from_le_bytes([*a, *b, *c, *d]);
         if count == 0 {
-            return;
+            return None;
         }
         let text = if *version == 0 {
             &[][..]
         } else {
-            let Some(end) = rest.iter().take(121).position(|&b| b == 0) else { return };
+            let end = rest.iter().take(121).position(|&b| b == 0)?;
             &rest[..end]
         };
-        self.add(pid, at, what, count, || String::from_utf8_lossy(text).into_owned());
+        Some((what, count, text))
+    }
+
+    pub fn driver_fault(&mut self, pid: u32, at: u64, bytes: &[u8]) {
+        if let Some((what, count, text)) = Self::decode_fault(bytes) {
+            self.add(pid, at, what, count, || String::from_utf8_lossy(text).into_owned());
+        }
     }
 
     /// Present_Stop has Result (HRESULT) first. DXGI_STATUS_* succeeds, and

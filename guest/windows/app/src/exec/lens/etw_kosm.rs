@@ -238,6 +238,9 @@ pub fn handle_kosm_region_event(
             continue;
         }
         let mut raw = lock(&sub.raw);
+        if ev.is_create && !raw.owns(ev.pid, qpc) {
+            continue;
+        }
         let accepted = {
             let mut live = lock(&sub.live_kosm_handles);
             accept_kosm_region_event(&ev, &raw.pids, &mut live, MAX_RAW_SAMPLES)

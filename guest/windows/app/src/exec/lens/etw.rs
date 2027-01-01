@@ -4,7 +4,7 @@
 //! What the events say is worked out in [`correlate`](super::correlate), and no file is opened here.
 
 use super::ask::MAX_MODULES;
-use super::clock::query_qpc_freq;
+use super::clock::{query_qpc, query_qpc_freq};
 use super::correlate::{RawCapture, RawModule};
 use super::etw_events::{MAX_TID_MAP, Subscriber, Subscribers, read, spawn_consumer, write};
 use super::etw_parse::{
@@ -157,6 +157,7 @@ impl EtwLease {
             }
         }
         update_alive(&mut run.alive, pids);
+        run.polled.extend(pids);
         if !pids.is_empty() {
             Looked::at(pids).add_to(&mut run);
         }
@@ -246,7 +247,7 @@ impl EtwLease {
         // As in `update_pids`: no event waits for Windows, and the process gets known with its threads.
         let threads = threads_of(&HashSet::from([pid]));
         if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id)
-            && lock(&run.raw).pids.insert(pid)
+            && lock(&run.raw).admit(pid, query_qpc(), query_qpc_freq())
         {
             add_threads(&run.tid_to_pid, threads);
             if !run.alive.contains(&pid) {
@@ -254,6 +255,13 @@ impl EtwLease {
             }
         }
         watch_gpu_for(&self.subscribers);
+    }
+
+    pub fn note_exit(&mut self, pid: u32, at: u64) {
+        if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id) {
+            lock(&run.raw).retire(pid, at);
+            run.alive.retain(|&p| p != pid);
+        }
     }
 
     /// Takes in the processes the command has now.
@@ -270,9 +278,21 @@ impl EtwLease {
         let threads = if new.is_empty() { Vec::new() } else { threads_of(&new) };
         let mut unknown = Vec::new();
         if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id) {
+            let (now, freq) = (query_qpc(), query_qpc_freq());
+            let mut raw = lock(&run.raw);
+            raw.expire(now, freq);
+            // The job's completion port is optional. Polls also bound the lifetime
+            // of processes when the port or a departure notification was missed.
+            for pid in run.polled.drain().filter(|pid| !pids.contains(pid)) {
+                raw.retire(pid, now);
+            }
+            run.polled.extend(pids);
+            for pid in new {
+                raw.admit(pid, now, freq);
+            }
             update_alive(&mut run.alive, pids);
-            unknown.extend(pids.iter().copied().filter(|pid| !run.has_modules_of.contains(pid)));
-            lock(&run.raw).pids.extend(new);
+            run.alive.retain(|&pid| raw.owns(pid, now));
+            unknown.extend(run.alive.iter().copied().filter(|pid| !run.has_modules_of.contains(pid)));
             add_threads(&run.tid_to_pid, threads);
         }
         if !unknown.is_empty() {
