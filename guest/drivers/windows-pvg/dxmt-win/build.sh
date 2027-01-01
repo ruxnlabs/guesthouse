@@ -33,10 +33,20 @@ src=$(cd "$(dirname "$0")" && pwd)
 # stand-in (which needs glslang and the unpublished airc); CHECKS=0 leaves
 # out the check that runs on the Mac (DXMT's parser reading the triangle's
 # shaders). Both are on by default, as the lab has always built.
+# RUXN_DEV_PDB=1 keeps -O2, compiles ARM64, ARM64EC and x64 with -g -gcodeview,
+# and writes PDBs beside the built DLLs/EXEs (never copied to stick/).
 standin=${RUXN_STANDIN:-1}
 checks=${CHECKS:-1}
 arm64x=${RUXN_ARM64X:-1}
 wow64=${RUXN_WOW64:-1}
+dev_pdb=0
+if [ "${RUXN_DEV_PDB:-0}" = 1 ]; then dev_pdb=1; fi
+pdb_cflags=
+pdb_link_exe=
+if [ "$dev_pdb" = 1 ]; then
+	pdb_cflags="-g -gcodeview"
+	pdb_link_exe="-Wl,--pdb= -Wl,--Xlink=/pdbaltpath:%_PDB%"
+fi
 lab_log_flag=
 if [ "${RUXN_LAB_LOG:-0}" = 1 ]; then lab_log_flag=-DRUXN_LAB_LOG; fi
 out=$root/build/dxmt-win
@@ -48,7 +58,29 @@ x86_cc=$mingw/i686-w64-mingw32-clang
 dxmt_clone=$root/.tools/src/dxmt
 dxmt_commit=f9bff57
 
+sync_pdb_dir() {
+	prev_pdb=0
+	[ -f "$1/.ruxn_dev_pdb" ] && prev_pdb=1
+	if [ "$prev_pdb" != "$dev_pdb" ]; then
+		rm -rf "$1"
+	fi
+}
+
+sync_pdb_dir "$out/obj"
+sync_pdb_dir "$out/obj-ec"
+if [ "$winemetal_only" != --winemetal ]; then
+	sync_pdb_dir "$out/arm64x"
+	sync_pdb_dir "$out/meson"
+	sync_pdb_dir "$out/meson-ec"
+fi
+
 mkdir -p "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/host" "$out/stick"
+if [ "$dev_pdb" = 1 ]; then
+	touch "$out/obj/.ruxn_dev_pdb" "$out/obj-ec/.ruxn_dev_pdb"
+	if [ "$winemetal_only" != --winemetal ]; then
+		touch "$out/arm64x/.ruxn_dev_pdb"
+	fi
+fi
 
 # DXMT: a copy of the clone (never the clone itself) with our diff.
 if [ ! -d "$out/src" ]; then
@@ -208,12 +240,12 @@ for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$s
 		"$out/gen/stubs.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
-	"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
+	"$cc" -O2 $pdb_cflags -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
 		-o "$out/obj/$base.o"
 	wm_objs="$wm_objs $out/obj/$base.o"
 	if [ "$arm64x" = 1 ]; then
 		# shellcheck disable=SC2086
-		"$ec_cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
+		"$ec_cc" -O2 $pdb_cflags -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
 			-o "$out/obj-ec/$base.o"
 		wm_ec_objs="$wm_ec_objs $out/obj-ec/$base.o"
 	fi
@@ -247,6 +279,11 @@ llvm_lib_names="LLVMPasses LLVMTarget LLVMObjCARCOpts LLVMCoroutines LLVMipo
 	LLVMDebugInfoDWARF LLVMObject LLVMTextAPI LLVMMCParser LLVMMC LLVMDebugInfoCodeView
 	LLVMBitReader LLVMCore LLVMRemarks LLVMBitstreamReader LLVMBinaryFormat LLVMSupport
 	LLVMDemangle"
+if [ "$dev_pdb" = 1 ]; then
+	set -- "-Wl,--pdb=$out/obj/winemetal.pdb" "-Wl,--Xlink=/pdbaltpath:%_PDB%"
+else
+	set -- -s
+fi
 if [ "$arm64x" = 1 ]; then
 	llvm_lib_ec=$root/.tools/llvm15-win-arm64ec/lib
 	ec_renames=$renames
@@ -264,7 +301,7 @@ if [ "$arm64x" = 1 ]; then
 	llvm_libs_arm64=$(for l in $llvm_lib_names; do printf ' %s' "$llvm_lib/lib$l.a"; done)
 	llvm_libs_arm64ec=$(for l in $llvm_lib_names; do printf ' %s' "$llvm_lib_ec/lib$l.a"; done)
 	# shellcheck disable=SC2086
-	"$cc++" -shared -static -s -Wl,-m,arm64xpe -Wl,--file-alignment=4096 \
+	"$cc++" -shared -static "$@" -Wl,-m,arm64xpe -Wl,--file-alignment=4096 \
 		-o "$out/obj/winemetal.dll" $wm_objs $wm_ec_objs \
 		"$out/obj/libairconv-renamed.a" "$out/obj-ec/libairconv-renamed.a" \
 		-Wl,--start-group $llvm_libs_arm64 $llvm_libs_arm64ec -Wl,--end-group \
@@ -273,7 +310,7 @@ if [ "$arm64x" = 1 ]; then
 else
 	llvm_libs=$(for l in $llvm_lib_names; do printf ' -l%s' "$l"; done)
 	# shellcheck disable=SC2086
-	"$cc++" -shared -static -s -o "$out/obj/winemetal.dll" $wm_objs \
+	"$cc++" -shared -static "$@" -o "$out/obj/winemetal.dll" $wm_objs \
 		"$out/obj/libairconv-renamed.a" -L"$llvm_lib" $llvm_libs -lpsapi -lshell32 -lole32 -luuid -ladvapi32 \
 		-lntdll -Wl,--out-implib,"$out/obj/libwinemetal.dll.a"
 fi
@@ -307,9 +344,19 @@ fi
 # DXMT's d3d11.dll, d3d12.dll and dxgi.dll, linked against it.
 meson_path=$mingw:$root/.venv/bin:$PATH
 if [ ! -f "$out/meson/build.ninja" ]; then
-	(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson" \
-		--cross-file build-aarch64-llvm-mingw.txt --buildtype release \
-		-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+	if [ "$dev_pdb" = 1 ]; then
+		(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson" \
+			--cross-file build-aarch64-llvm-mingw.txt --buildtype release \
+			-Dc_args="-g -gcodeview" -Dcpp_args="-g -gcodeview" \
+			-Dc_link_args="-Wl,--pdb= -Wl,--Xlink=/pdbaltpath:%_PDB%" \
+			-Dcpp_link_args="-Wl,--pdb= -Wl,--Xlink=/pdbaltpath:%_PDB%" \
+			-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+		touch "$out/meson/.ruxn_dev_pdb"
+	else
+		(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson" \
+			--cross-file build-aarch64-llvm-mingw.txt --buildtype release \
+			-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+	fi
 elif ! grep -q "ruxnd3d12\.dll" "$out/meson/build.ninja"; then
 	PATH=$meson_path "$root/.venv/bin/meson" configure "$out/meson" -Denable_d3d12=true
 fi
@@ -320,7 +367,13 @@ fi
 PATH=$meson_path ninja -C "$out/meson" src/d3d11/ruxnd3d11.dll src/d3d12/ruxnd3d12.dll src/dxgi/ruxndxgi.dll
 
 if [ "$arm64x" = 1 ]; then
-	cat > "$out/build-arm64ec-llvm-mingw.txt" <<'EOF_CROSS'
+	ec_cross_args="['-D_M_ARM64EC=1', '-D_ARM64EC_=1']"
+	if [ "$dev_pdb" = 1 ]; then
+		# LLVM 23 rejects .debug$S associative sections on ARM64EC
+		# hybrid_patchable COMDAT methods (DXMT_HOTPATCHABLE).
+		ec_cross_args="['-D_M_ARM64EC=1', '-D_ARM64EC_=1', '-DDECLSPEC_CHPE_PATCHABLE=', '-g', '-gcodeview']"
+	fi
+	cat > "$out/build-arm64ec-llvm-mingw.txt" <<EOF_CROSS
 [binaries]
 c = 'arm64ec-w64-mingw32-clang'
 cpp = 'arm64ec-w64-mingw32-clang++'
@@ -329,8 +382,8 @@ strip = 'llvm-strip'
 windres = 'arm64ec-w64-mingw32-windres'
 
 [built-in options]
-c_args = ['-D_M_ARM64EC=1', '-D_ARM64EC_=1']
-cpp_args = ['-D_M_ARM64EC=1', '-D_ARM64EC_=1']
+c_args = $ec_cross_args
+cpp_args = $ec_cross_args
 
 [properties]
 needs_exe_wrapper = true
@@ -345,15 +398,16 @@ EOF_CROSS
 		(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson-ec" \
 			--cross-file "$out/build-arm64ec-llvm-mingw.txt" --buildtype release \
 			-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+		if [ "$dev_pdb" = 1 ]; then touch "$out/meson-ec/.ruxn_dev_pdb"; fi
 	elif ! grep -q "ruxnd3d12\.dll" "$out/meson-ec/build.ninja"; then
 		PATH=$meson_path "$root/.venv/bin/meson" configure "$out/meson-ec" -Denable_d3d12=true
 	fi
 	PATH=$meson_path ninja -C "$out/meson-ec" src/d3d11/ruxnd3d11.dll src/d3d12/ruxnd3d12.dll src/dxgi/ruxndxgi.dll
 	# Link ARM64 and ARM64EC objects + static archives into ARM64X ruxndxgi.dll and ruxnd3d11.dll.
-	PATH=$meson_path python3 - "$out" "$cc++" <<'PY_LINK'
+	PATH=$meson_path python3 - "$out" "$cc++" "$dev_pdb" <<'PY_LINK'
 import json, os, shlex, subprocess, sys
 
-out, cxx = sys.argv[1], sys.argv[2]
+out, cxx, dev_pdb = sys.argv[1], sys.argv[2], sys.argv[3]
 src_root = os.path.join(out, "src")
 
 def collect(build_dir, dll_name):
@@ -411,9 +465,11 @@ def filter_args(args, skip_implibs):
             continue
         if (
             a.startswith("-Wl,--out-implib=")
+            or a.startswith("-Wl,--pdb")
+            or a.startswith("-Wl,--Xlink=/pdbaltpath:")
             or a.endswith(".def")
             or a.startswith("-Wl,--version-script")
-            or a in ("-shared", "-static", "-Wl,--start-group", "-Wl,--end-group", "-Wl,--file-alignment=4096", "-Lsystem32")
+            or a in ("-shared", "-static", "-s", "-Wl,--start-group", "-Wl,--end-group", "-Wl,--file-alignment=4096", "-Lsystem32")
         ):
             continue
         if not os.path.isabs(a) and a.endswith(".a"):
@@ -426,13 +482,19 @@ def filter_args(args, skip_implibs):
 def drop_res(objs):
     return [p for p in objs if not os.path.basename(p).endswith(("version.o", ".rc.o", ".res"))]
 
+def link_debug_args(pdb_path):
+    if dev_pdb == "1":
+        return [f"-Wl,--pdb={pdb_path}", "-Wl,--Xlink=/pdbaltpath:%_PDB%"]
+    return ["-s"]
+
 dxgi_a64, dxgi_a64_libs, dxgi_args = collect(os.path.join(out, "meson"), "ruxndxgi")
 dxgi_ec, dxgi_ec_libs, _ = collect(os.path.join(out, "meson-ec"), "ruxndxgi")
 dxgi_def = os.path.join(src_root, "src", "dxgi", "dxgi.def")
 dxgi_implib = os.path.join(out, "arm64x", "libruxndxgi.dll.a")
 dxgi_out = os.path.join(out, "arm64x", "ruxndxgi.dll")
 dxgi_cmd = [
-    cxx, "-shared", "-static", "-s", "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
+    cxx, "-shared", "-static", *link_debug_args(os.path.join(out, "arm64x", "ruxndxgi.pdb")),
+    "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
     "-o", dxgi_out,
     "-Wl,--start-group", *dxgi_a64, *drop_res(dxgi_ec), *dxgi_a64_libs, *dxgi_ec_libs, "-Wl,--end-group",
     dxgi_def, *filter_args(dxgi_args, ()),
@@ -445,7 +507,8 @@ d3d_ec, d3d_ec_libs, _ = collect(os.path.join(out, "meson-ec"), "ruxnd3d11")
 d3d_def = os.path.join(src_root, "src", "d3d11", "d3d11.def")
 d3d_out = os.path.join(out, "arm64x", "ruxnd3d11.dll")
 d3d_cmd = [
-    cxx, "-shared", "-static", "-s", "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
+    cxx, "-shared", "-static", *link_debug_args(os.path.join(out, "arm64x", "ruxnd3d11.pdb")),
+    "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
     "-o", d3d_out,
     "-Wl,--start-group", *d3d_a64, *drop_res(d3d_ec), *d3d_a64_libs, *d3d_ec_libs, "-Wl,--end-group",
     d3d_def, dxgi_implib, *filter_args(d3d_args, ("ruxndxgi.dll.a",)),
@@ -457,7 +520,8 @@ d12_ec, d12_ec_libs, _ = collect(os.path.join(out, "meson-ec"), "ruxnd3d12")
 d12_def = os.path.join(src_root, "src", "d3d12", "d3d12.def")
 d12_out = os.path.join(out, "arm64x", "ruxnd3d12.dll")
 d12_cmd = [
-    cxx, "-shared", "-static", "-s", "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
+    cxx, "-shared", "-static", *link_debug_args(os.path.join(out, "arm64x", "ruxnd3d12.pdb")),
+    "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
     "-o", d12_out,
     "-Wl,--start-group", *d12_a64, *drop_res(d12_ec), *d12_a64_libs, *d12_ec_libs, "-Wl,--end-group",
     d12_def, dxgi_implib, *filter_args(d12_args, ("ruxndxgi.dll.a",)),
@@ -530,7 +594,10 @@ fi
 
 # The test programs.
 build_d3d12more() {
-	"$1" -O2 -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" \
+	more_pdb=
+	if [ "$2" != -x86 ]; then more_pdb="$pdb_cflags $pdb_link_exe"; fi
+	# shellcheck disable=SC2086
+	"$1" -O2 $more_pdb -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" \
 		"$src/d3d12more.c" "$src/d3d12more_sync.c" "$src/d3d12more_occlusion.c" \
 		"$src/d3d12more_visibility.c" "$src/d3d12more_layered.c" "$src/d3d12more_draws.c" \
 		"$src/d3d12more_textures.c" "$src/d3d12more_placed.c" "$src/d3d12more_pool.c" \
@@ -540,37 +607,51 @@ build_d3d12more() {
 		-o "$out/obj/d3d12more$2.exe" -ldxgi -ld3d12 -ldxguid
 }
 
-"$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri.exe" \
+# shellcheck disable=SC2086
+"$cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri.exe" \
 	-ldxgi -ld3d11 -ldxguid
-"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x64.exe" \
+# shellcheck disable=SC2086
+"$x64_cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x64.exe" \
 	-ldxgi -ld3d11 -ldxguid
-"$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri.exe" \
+# shellcheck disable=SC2086
+"$cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri.exe" \
 	-ldxgi -ld3d12 -ldxguid -luser32
-"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x64.exe" \
+# shellcheck disable=SC2086
+"$x64_cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x64.exe" \
 	-ldxgi -ld3d12 -ldxguid -luser32
 # Feature level 12_0 and shader model 6.0 (DXIL from sm6/sm6_shaders.h).
 for arch in arm64 x64; do
 	if [ "$arch" = arm64 ]; then arch_cc=$cc; suffix=; else arch_cc=$x64_cc; suffix=-x64; fi
-	"${arch_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share$suffix.exe" -ld3d11 -ldxgi -ldxguid
-	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12multi.c" \
+	# shellcheck disable=SC2086
+	"${arch_cc}++" -std=c++17 -O2 $pdb_cflags $pdb_link_exe -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share$suffix.exe" -ld3d11 -ldxgi -ldxguid
+	# shellcheck disable=SC2086
+	"$arch_cc" -std=c11 -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d12multi.c" \
 		-o "$out/obj/d3d12multi$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
-	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps$suffix.exe" \
+	# shellcheck disable=SC2086
+	"$arch_cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps$suffix.exe" \
 		-ldxgi -ld3d12 -ldxguid
-	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" -o "$out/obj/d3d12sm6$suffix.exe" \
+	# shellcheck disable=SC2086
+	"$arch_cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" -o "$out/obj/d3d12sm6$suffix.exe" \
 		-ldxgi -ld3d12 -ldxguid
-	[ "$arch" != arm64 ] || "$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12cs.c" -o "$out/obj/d3d12cs.exe" \
+	# shellcheck disable=SC2086
+	[ "$arch" != arm64 ] || "$arch_cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12cs.c" -o "$out/obj/d3d12cs.exe" \
 		-ldxgi -ld3d12 -ldxguid
-	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12logic.c" \
+	# shellcheck disable=SC2086
+	"$arch_cc" -std=c11 -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d12logic.c" \
 		-o "$out/obj/d3d12logic$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
-	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12guard.c" \
+	# shellcheck disable=SC2086
+	"$arch_cc" -std=gnu11 -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d12guard.c" \
 		-o "$out/obj/d3d12guard$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
-	"$arch_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12conservative.c" \
+	# shellcheck disable=SC2086
+	"$arch_cc" -std=gnu11 -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d12conservative.c" \
 		-o "$out/obj/d3d12conservative$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	build_d3d12more "$arch_cc" "$suffix"
 done
-"$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
+# shellcheck disable=SC2086
+"$cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
 	-ld3d9 -lgdi32 -luser32
-"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x64.exe" \
+# shellcheck disable=SC2086
+"$x64_cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x64.exe" \
 	-ld3d9 -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
 	"${x86_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share-x86.exe" -ld3d11 -ldxgi -ldxguid
@@ -586,17 +667,23 @@ if [ "$wow64" = 1 ]; then
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x86.exe" \
 		-ld3d9 -lgdi32 -luser32
 fi
-"$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/spin.c" -o "$out/obj/spin.exe" -ldxgi -ld3d11 -ldxguid -luser32
-"$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/bltwin.c" -o "$out/obj/bltwin.exe" \
-	-ld3d11 -ldxguid -luser32 -lgdi32
-"$cc" -O2 -Wall -Wextra -Werror -I"$src/../ruxnwddm" -c "$src/pvg_kmt.c" -o "$out/obj/memgrow_kmt.o"
 # shellcheck disable=SC2086
-"${cc}++" -O2 -Wall -Wextra -Werror $lab_log_flag -mconsole -I"$src/../ruxnwddm" "$src/memgrow.cpp" "$out/obj/memgrow_kmt.o" \
+"$cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/spin.c" -o "$out/obj/spin.exe" -ldxgi -ld3d11 -ldxguid -luser32
+# shellcheck disable=SC2086
+"$cc" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/bltwin.c" -o "$out/obj/bltwin.exe" \
+	-ld3d11 -ldxguid -luser32 -lgdi32
+# shellcheck disable=SC2086
+"$cc" -O2 $pdb_cflags -Wall -Wextra -Werror -I"$src/../ruxnwddm" -c "$src/pvg_kmt.c" -o "$out/obj/memgrow_kmt.o"
+# shellcheck disable=SC2086
+"${cc}++" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror $lab_log_flag -mconsole -I"$src/../ruxnwddm" "$src/memgrow.cpp" "$out/obj/memgrow_kmt.o" \
 	-o "$out/obj/memgrow.exe" -ld3d11 -ldxguid
-"${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/videoprobe.cpp" -o "$out/obj/videoprobe.exe" -ld3d11 -ldxguid
-"${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/outprobe.cpp" -o "$out/obj/outprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32
+# shellcheck disable=SC2086
+"${cc}++" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/videoprobe.cpp" -o "$out/obj/videoprobe.exe" -ld3d11 -ldxguid
+# shellcheck disable=SC2086
+"${cc}++" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole "$src/outprobe.cpp" -o "$out/obj/outprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32
 # kmtprobe: d3dkmthk.h from the SDK's shared headers, searched after llvm-mingw's own.
-"${cc}++" -O2 -Wall -Wextra -Werror -mconsole -idirafter "$root/.tools/wdk/microsoft.windows.sdk.cpp/c/Include/10.0.28000.0/shared" \
+# shellcheck disable=SC2086
+"${cc}++" -O2 $pdb_cflags $pdb_link_exe -Wall -Wextra -Werror -mconsole -idirafter "$root/.tools/wdk/microsoft.windows.sdk.cpp/c/Include/10.0.28000.0/shared" \
 	"$src/kmtprobe.cpp" -o "$out/obj/kmtprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32 -lgdi32
 
 cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \

@@ -17,6 +17,9 @@
 #                 otherwise full.
 #   RUXN_ARM64X=1|0 (default: 1)  Build hybrid ARM64X DLL (0 = ARM64 only)
 #   RUXN_WOW64=1|0  (default: 1)  Build x86 WoW64 DLL + probes
+#   RUXN_DEV_PDB=1|0 (default: 0) Keep optimization, compile ARM64/ARM64EC/x64
+#                                 with -g -gcodeview, and write PDBs beside the
+#                                 built DLLs/EXEs (never copied to stick/).
 #
 # Guest A/B selection:
 #   set VK_DRIVER_FILES=.\ruxnvk_icd.json         (Full ICD)
@@ -29,6 +32,14 @@ root=$(CDPATH='' cd -- "$1" && pwd)
 arm64x=${RUXN_ARM64X:-1}
 wow64=${RUXN_WOW64:-1}
 vk_split_raw=${RUXN_VK_SPLIT:-auto}
+dev_pdb=0
+if [ "${RUXN_DEV_PDB:-0}" = 1 ]; then dev_pdb=1; fi
+pdb_cflags=
+pdb_link_exe=
+if [ "$dev_pdb" = 1 ]; then
+	pdb_cflags="-g -gcodeview"
+	pdb_link_exe="-Wl,--pdb= -Wl,--Xlink=/pdbaltpath:%_PDB%"
+fi
 
 llvm="$root/.tools/llvm-mingw/bin"
 venv=${VENV:-$root/.venv/bin}
@@ -95,7 +106,16 @@ if [ "$build_split" = 1 ]; then
 fi
 
 out="$root/build/vk-win"
+sync_pdb_dir() {
+	prev_pdb=0
+	[ -f "$1/.ruxn_dev_pdb" ] && prev_pdb=1
+	if [ "$prev_pdb" != "$dev_pdb" ]; then
+		rm -rf "$1"
+	fi
+}
+sync_pdb_dir "$out/obj"
 mkdir -p "$out/gen" "$out/obj" "$out/stick"
+if [ "$dev_pdb" = 1 ]; then touch "$out/obj/.ruxn_dev_pdb"; fi
 
 cat > "$out/gen/cross-aarch64.txt" <<EOF
 [binaries]
@@ -176,13 +196,22 @@ setup_arch() {
 	arch=$2
 	cross=$3
 	bdir="$out/$mode/$arch"
+	if [ "$arch" = arm64 ] || [ "$arch" = arm64ec ]; then
+		sync_pdb_dir "$bdir"
+	fi
 	extra_c="-DVK_USE_PLATFORM_WIN32_KHR"
 	if [ "$arch" = arm64ec ]; then
 		extra_c="$extra_c -fms-extensions"
 	fi
+	if [ "$dev_pdb" = 1 ] && { [ "$arch" = arm64 ] || [ "$arch" = arm64ec ]; }; then
+		extra_c="$extra_c -g -gcodeview"
+	fi
 	set --
 	if [ "$arch" = x86 ]; then
 		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
+	elif [ "$arch" = arm64 ] && [ "$dev_pdb" = 1 ]; then
+		set -- -Dc_link_args="-Wl,--pdb= -Wl,--Xlink=/pdbaltpath:%_PDB%" \
+			-Dcpp_link_args="-Wl,--pdb= -Wl,--Xlink=/pdbaltpath:%_PDB%"
 	fi
 	if [ "$mode" = split ]; then
 		vk_driver="kosm_split"
@@ -216,6 +245,9 @@ setup_arch() {
 			-Dc_args="$extra_c" \
 			-Dcpp_args="$extra_c" \
 			"$@"
+		if [ "$dev_pdb" = 1 ] && { [ "$arch" = arm64 ] || [ "$arch" = arm64ec ]; }; then
+			touch "$bdir/.ruxn_dev_pdb"
+		fi
 	fi
 	ninja -C "$bdir" "$target_dll"
 	if [ "$mode" = full ]; then
@@ -236,11 +268,14 @@ link_arm64x() {
 	target_dll=$2
 	out_name=$3
 	imp_name=$4
+	pdb_name=${out_name%.dll}.pdb
+	sync_pdb_dir "$out/$mode/arm64x"
 	mkdir -p "$out/$mode/arm64x"
-	"$venv/python3" - "$llvm/aarch64-w64-mingw32-clang++" "$out/$mode" "$target_dll" "$out_name" "$imp_name" <<'PY_LINK'
+	if [ "$dev_pdb" = 1 ]; then touch "$out/$mode/arm64x/.ruxn_dev_pdb"; fi
+	"$venv/python3" - "$llvm/aarch64-w64-mingw32-clang++" "$out/$mode" "$target_dll" "$out_name" "$imp_name" "$pdb_name" "$dev_pdb" <<'PY_LINK'
 import os, shlex, subprocess, sys
 
-cxx, mode_dir, target_suffix, out_name, imp_name = sys.argv[1:6]
+cxx, mode_dir, target_suffix, out_name, imp_name, pdb_name, dev_pdb = sys.argv[1:8]
 
 def collect(bdir, target_suffix):
     ninja = os.path.join(bdir, "build.ninja")
@@ -296,8 +331,10 @@ ec_o, ec_w, ec_a, _, _ = collect(os.path.join(mode_dir, "arm64ec"), target_suffi
 
 vk_out = os.path.join(mode_dir, "arm64x", out_name)
 vk_imp = os.path.join(mode_dir, "arm64x", imp_name)
+vk_pdb = os.path.join(mode_dir, "arm64x", pdb_name)
+link_dbg = [f"-Wl,--pdb={vk_pdb}", "-Wl,--Xlink=/pdbaltpath:%_PDB%"] if dev_pdb == "1" else ["-s"]
 cmd = [
-    cxx, "-shared", "-static", "-s", "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
+    cxx, "-shared", "-static", *link_dbg, "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
     "-Wl,--nxcompat", "-Wl,--dynamicbase",
     "-o", vk_out,
     f"-Wl,--out-implib,{vk_imp}",
@@ -400,13 +437,13 @@ done
 
 cflags="-O2 -Wall -Wextra -Werror -mconsole -I$mesa/include -I$out/gen -I$src/../ruxnwddm -I$src/../dxmt-win"
 # shellcheck disable=SC2086
-"$llvm/aarch64-w64-mingw32-clang" $cflags "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-arm64.exe" -lgdi32 -luser32
+"$llvm/aarch64-w64-mingw32-clang" $cflags $pdb_cflags $pdb_link_exe "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-arm64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
-"$llvm/x86_64-w64-mingw32-clang" $cflags "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-x64.exe" -lgdi32 -luser32
+"$llvm/x86_64-w64-mingw32-clang" $cflags $pdb_cflags $pdb_link_exe "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-x64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
-"$llvm/aarch64-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-arm64.exe" -lgdi32 -luser32
+"$llvm/aarch64-w64-mingw32-clang" $cflags $pdb_cflags $pdb_link_exe "$src/vktri.c" -o "$out/obj/vktri-arm64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
-"$llvm/x86_64-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-x64.exe" -lgdi32 -luser32
+"$llvm/x86_64-w64-mingw32-clang" $cflags $pdb_cflags $pdb_link_exe "$src/vktri.c" -o "$out/obj/vktri-x64.exe" -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
 	# shellcheck disable=SC2086
 	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-x86.exe" -lgdi32 -luser32

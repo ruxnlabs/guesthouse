@@ -50,6 +50,12 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
 The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
 
+### Developer debug symbols (`RUXN_DEV_PDB=1`)
+
+Set `RUXN_DEV_PDB=1` on `dxmt-win/airconv-build.sh`, `ruxnwddm/build.sh`, `dxmt-win/build.sh`, and `vk-win/build.sh` to emit matching CodeView PDB files while keeping release optimization (`-O2` / `--buildtype=release`). The scripts compile ARM64, ARM64EC, and x64 targets with `-g -gcodeview`, replace `-s` with `-Wl,--pdb=<path>` on llvm-mingw links, and add `/DEBUG:FULL /PDB:<path> /OPT:REF,ICF` on `lld-link` links. The embedded CodeView record stores only the bare PDB filename (`/PDBALTPATH:%_PDB%` / `-Wl,--Xlink=/pdbaltpath:%_PDB%`) so host paths are not written into binaries while Lens still matches by GUID and age.
+
+Build `dxmt-win/airconv-build.sh` with `RUXN_DEV_PDB=1` as well if you want shader-compiler line info inside `winemetal.pdb`. On ARM64EC, `dxmt-win/build.sh` defines `-DDECLSPEC_CHPE_PATCHABLE=` under `RUXN_DEV_PDB=1` to avoid an LLVM 23 CodeView `.debug$S` associative-section error on `DXMT_HOTPATCHABLE` COMDAT methods (release builds leave `DECLSPEC_CHPE_PATCHABLE` enabled). PDBs stay beside the build outputs (`ROOT/build/ruxnwddm/*.pdb`, `ROOT/build/dxmt-win/obj/*.pdb`, `ROOT/build/dxmt-win/arm64x/*.pdb`, `ROOT/build/vk-win/*/arm64x/*.pdb`, or `meson/` / `arm64/` when `RUXN_ARM64X=0`) and are never copied to `stick/` or picked up by `release/payload.sh` or `release/package.sh`. Switching `RUXN_DEV_PDB` between `0` (or unset) and `1` automatically discards cached objects and Meson build directories from the opposite mode.
+
 ## Check the Vulkan ICDs
 
 The native tools build checks that all six acceleration structure kernels
