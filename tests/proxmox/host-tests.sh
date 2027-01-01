@@ -307,6 +307,26 @@ test_host_keeps_a_stanza_that_is_off_and_one_of_another_repository() {
         fail "the twin is $(cat "$d/proxmox-no-subscription.sources")"
 }
 
+# Proxmox's web interface turns a repository off with Enabled: false.
+test_host_leaves_a_stanza_that_the_web_interface_turned_off() {
+    make_fresh_host
+    d=$R/etc/apt/sources.list.d
+    mkdir -p "$d"
+    printf 'Types: deb\nURIs: https://enterprise.proxmox.com/debian/ceph-squid\nSuites: trixie\nComponents: enterprise\nEnabled: false\n' >"$d/ceph.sources"
+    cp "$d/ceph.sources" "$T/ceph.before"
+    run_host --dry-run
+    exit_was 2
+    not_said "enterprise repository"
+    { cat "$T/ceph.before"; printf '\nTypes: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\nEnabled: true\n'; } >"$d/proxmox.sources"
+    run_host --no-subscription --yes
+    exit_was 0
+    [ "$(cat "$d/proxmox.sources")" = "$(cat "$T/ceph.before"; printf '\nTypes: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\nEnabled: no')" ] ||
+        fail "proxmox.sources is $(cat "$d/proxmox.sources")"
+    [ "$(cat "$d/proxmox-no-subscription.sources")" = "$(printf 'Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-no-subscription')" ] ||
+        fail "the twin is $(cat "$d/proxmox-no-subscription.sources")"
+    cmp -s "$d/ceph.sources" "$T/ceph.before" || fail "ceph.sources was touched"
+}
+
 test_host_leaves_an_enterprise_list_file_by_hand() {
     make_fresh_host
     mkdir -p "$R/etc/apt/sources.list.d"

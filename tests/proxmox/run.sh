@@ -54,7 +54,7 @@ make_host() {
     echo 'lockdown,capability,landlock,yama,apparmor,ima,evm' >"$R/sys/kernel/security/lsm"
     printf 'MemTotal:       63553536 kB\nMemAvailable:   27000000 kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n' >"$R/proc/meminfo"
     echo pve >"$R/etc/hostname"
-    touch "$R/dev/kvm"
+    touch "$R/dev/kvm" "$R/usr/lib/x86_64-linux-gnu/libGL.so.1" "$R/usr/lib/x86_64-linux-gnu/libEGL.so.1"
     make_card 0000:c4:00.0 0x1002 0x15bf amdgpu
     printf 'root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n' >"$R/etc/passwd"
     printf 'kvm:x:103:alice\nrender:x:104:alice\n' >"$R/etc/group"
@@ -645,6 +645,15 @@ EOF
     run_check
     exit_was 0
     said "ok       VM 144: A Linux guest on AMD's native context, with virglrenderer 1.3.0-1+amd1 and AMD's part."
+    # qemu-server refuses to start it when either of these is missing.
+    for library in libGL.so.1 libEGL.so.1; do
+        mv "$R/usr/lib/x86_64-linux-gnu/$library" "$T/$library"
+        run_check
+        exit_was 1
+        said "failed   VM 144: It has vga: virtio-gl, and Proxmox doesn't start it without the host's libGL.so.1 and libEGL.so.1."
+        said "apt install libgl1 libegl1"
+        mv "$T/$library" "$R/usr/lib/x86_64-linux-gnu/$library"
+    done
 }
 
 test_an_enterprise_repository_that_is_on_is_a_warning() {
@@ -665,6 +674,32 @@ test_an_enterprise_repository_that_is_off_is_no_matter() {
     printf '# deb https://enterprise.proxmox.com/debian/pve trixie pve-enterprise\n' >"$R/etc/apt/sources.list.d/old.list"
     run_check
     said "ok       Package sources: No enterprise repository is on."
+}
+
+# apt reads the whole value, and one it doesn't know as yes.
+test_a_source_is_off_with_each_word_apt_takes_for_no() {
+    mkdir -p "$R/etc/apt/sources.list.d"
+    for line in 'Enabled: no' 'Enabled: false' 'Enabled: without' 'Enabled: off' 'Enabled: disable' 'Enabled: 0' \
+        'Enabled: False' 'ENABLED: OFF' 'Enabled:false' 'Enabled: false  '; do
+        printf 'Types: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\n%s\n' "$line" \
+            >"$R/etc/apt/sources.list.d/pve-enterprise.sources"
+        run_check
+        grep -qF "No enterprise repository is on." "$T/said" || fail "'$line' isn't off"
+    done
+    for line in 'Enabled: yes' 'Enabled: true' 'Enabled: 1' 'Enabled:' 'Enabled: nope' 'Enabled: no way' '#Enabled: false'; do
+        printf 'Types: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\n%s\n' "$line" \
+            >"$R/etc/apt/sources.list.d/pve-enterprise.sources"
+        run_check
+        grep -qF "Proxmox's enterprise repository is on" "$T/said" || fail "'$line' isn't on"
+    done
+    # Each stanza of a file counts for itself.
+    printf 'Enabled: false\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\n\nURIs: http://example.org/debian\nSuites: trixie\n' \
+        >"$R/etc/apt/sources.list.d/pve-enterprise.sources"
+    run_check
+    said "No enterprise repository is on."
+    printf '\nURIs: https://enterprise.proxmox.com/debian/ceph-squid\nSuites: trixie\n' >>"$R/etc/apt/sources.list.d/pve-enterprise.sources"
+    run_check
+    said "Proxmox's enterprise repository is on, in /etc/apt/sources.list.d/pve-enterprise.sources."
 }
 
 test_an_enterprise_line_in_a_list_file_is_seen() {

@@ -22,6 +22,13 @@ check_native_vm() {
         virtio-gl*) ;;
         *) fail "$title" "It asks for AMD's native context, with vga: ${vga:-std}." "It needs vga: virtio-gl." && return ;;
     esac
+    # qemu-server looks for these two files before it starts a VM with virtio-gl.
+    libraries=$(file /usr/lib/x86_64-linux-gnu)
+    if [ ! -e "$libraries/libGL.so.1" ] || [ ! -e "$libraries/libEGL.so.1" ]; then
+        fail "$title" "It has vga: virtio-gl, and Proxmox doesn't start it without the host's libGL.so.1 and libEGL.so.1." \
+            "apt install libgl1 libegl1."
+        return
+    fi
     qemu_version=$(installed pve-qemu-kvm)
     renderer_kind=$(native_renderer_kind "$qemu_version")
     case $renderer_kind in

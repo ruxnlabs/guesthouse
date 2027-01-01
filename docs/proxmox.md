@@ -58,7 +58,7 @@ guesthouse-pve linux --vmid 301 --profile server --distro debian
 guesthouse-pve linux --vmid 301 --profile server --distro debian --guest
 ```
 
-For an existing x86-64 Linux VM with OS type `l26`, go straight to the second command. It sets `vga` and `args` for AMD native context using virtio-gl. Keep SSH or serial access for headless use. This requires a single amdgpu render node, a compatible QEMU and an AMD-enabled virglrenderer. The standard GPU-PV package alone is insufficient. Both profiles use the installed system and leave desktop installation to the operator. ROCm, HIP and /dev/kfd are outside this path.
+For an existing x86-64 Linux VM with OS type `l26`, go straight to the second command. It sets `vga` and `args` for AMD native context using virtio-gl. Keep SSH or serial access for headless use. This requires a single amdgpu render node, a compatible QEMU and an AMD-enabled virglrenderer. The standard GPU-PV package alone is insufficient. Proxmox also wants `libgl1` and `libegl1` on the host before it starts a VM with virtio-gl, and a fresh install may lack them: `apt install libgl1 libegl1`. Without them the command stops before it changes the VM. Both profiles use the installed system and leave desktop installation to the operator. ROCm, HIP and /dev/kfd are outside this path.
 
 The optional **Set up Mesa** step requires a running, writable x86-64 systemd guest with virtio_gpu and network access to its package repositories. Enable the QEMU Guest Agent on both sides. New Linux VMs get the Proxmox agent channel automatically. The guest OS and agent installation remain manual.
 

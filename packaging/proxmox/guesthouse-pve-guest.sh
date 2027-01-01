@@ -12,6 +12,18 @@ usage() {
     echo 'Usage: sh guesthouse-pve-guest.sh --profile desktop|server --distro fedora|ubuntu|debian|arch|cachyos [--dry-run|--apply]'
 }
 
+# Whether a render node is virtio_gpu's. Newer kernels hang the node on the parent of the virtio device,
+# on PCI bound to virtio-pci as a network card's is, so the driver is looked for on its virtio child too.
+virtio_render_node() {
+    for node in "$1"/renderD[0-9]*; do
+        [ -c "$2/${node##*/}" ] || continue
+        for link in "$node/device/driver" "$node"/device/virtio[0-9]*/driver; do
+            case $(readlink "$link" 2>/dev/null || true) in */virtio_gpu) return 0 ;; esac
+        done
+    done
+    return 1
+}
+
 profile='' distro='' mode=''
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -110,13 +122,7 @@ if [ "$family" = fedora ]; then
 fi
 
 # A virtio render node alone also exists on non-native boots.
-virtio=no
-for node in /sys/class/drm/renderD[0-9]*; do
-    [ -c "/dev/dri/${node##*/}" ] || continue
-    driver=$(readlink "$node/device/driver" 2>/dev/null || true)
-    case $driver in */virtio_gpu) virtio=yes ;; esac
-done
-[ "$virtio" = yes ] || fail 'No virtio_gpu render node. Check the guest kernel and VM display.'
+virtio_render_node /sys/class/drm /dev/dri || fail 'No virtio_gpu render node. Check the guest kernel and VM display.'
 fw=/sys/firmware/qemu_fw_cfg/by_name/opt/guesthouse
 [ -r "$fw/amd-mode/raw" ] || modprobe qemu_fw_cfg || fail 'Cannot load qemu_fw_cfg.'
 [ -r "$fw/amd-mode/raw" ] && [ "$(tr -d '\000' <"$fw/amd-mode/raw")" = native ] ||

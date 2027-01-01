@@ -343,6 +343,21 @@ test_update_apply_migrates_legacy_guesthouse_sources_only_when_pure() {
     [ -f "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "moved mixed guesthouse.sources"
 }
 
+# update reads the sources in Python, and takes the same words for off as the shell scripts.
+test_update_apply_passes_over_a_desktop_source_that_is_off() {
+    make_update_apply_host
+    echo 0.19.2-1 >"$S/candidate"
+    echo '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.' >"$S/apt-plan"
+    words=$(sed -n "s/^APT_OFF='^(\(.*\))\$'$/\1/p" "$SCRIPT" | tr '|' ' ')
+    [ "$words" = "no false without off disable 0" ] || fail "guesthouse-pve.sh's words for off are: $words"
+    for word in no false without off disable 0 False; do
+        printf 'Types: deb\nURIs: https://pkg.ruxn.com/guesthouse/apt\nSuites: stable\nComponents: main\nEnabled: %s\n' "$word" \
+            >"$R/etc/apt/sources.list.d/guesthouse.sources"
+        run_update_apply --suite stable --dry-run
+        ! grep -qF "Refusing update" "$T/said" || fail "'Enabled: $word' isn't off"
+    done
+}
+
 test_update_apply_unhold_qemu_and_native_context_protection() {
     make_update_apply_host
     echo 0.19.2-1 >"$S/candidate"

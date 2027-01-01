@@ -19,6 +19,8 @@ ARGS = ("-global virtio-vga-gl.drm_native_context=on -global virtio-vga-gl.blob=
         "-global virtio-vga-gl.hostmem=8G -fw_cfg name=opt/guesthouse/amd-mode,string=native")
 LIBDIR = Path("/usr/lib/x86_64-linux-gnu")
 LIB = "libvirglrenderer.so.1"
+# qemu-server looks for these two files before it starts a VM with virtio-gl.
+GL_PACKAGES = {"libGL.so.1": "libgl1", "libEGL.so.1": "libegl1"}
 
 
 def run(*cmd):
@@ -53,6 +55,12 @@ def check_host():
     if ((device / "vendor").read_text().strip() != "0x1002"
             or (device / "driver").resolve().name != "amdgpu"):
         raise RuntimeError("The host render node must use AMD's amdgpu driver.")
+
+    libraries = ROOT / LIBDIR.relative_to("/")
+    missing = [package for name, package in GL_PACKAGES.items() if not (libraries / name).exists()]
+    if missing:
+        raise RuntimeError("Proxmox does not start a VM with virtio-gl without the host's OpenGL and EGL "
+                           f"libraries. Run apt install {' '.join(missing)} on the host, then try again.")
 
     # The properties alone also exist on QEMU builds without async fences.
     version = installed("pve-qemu-kvm")

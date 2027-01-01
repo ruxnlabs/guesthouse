@@ -205,11 +205,11 @@ plan_no_subscription() {
 # Each enabled stanza that names enterprise.proxmox.com gets Enabled: no, and its twin, from
 # download.proxmox.com with no-subscription for enterprise, goes in the file named second.
 off_and_twin() {
-    awk -v twin="$2" '
+    awk -v twin="$2" -v off="$APT_OFF" '
         function flush(   i, j, k, l, on, w) {
             if (!n)
                 return
-            on = uris ~ /enterprise\.proxmox\.com/ && tolower(enabled) != "no"
+            on = uris ~ /enterprise\.proxmox\.com/ && enabled !~ off
             if (printed)
                 print ""
             for (i = 1; i <= n; i++)
@@ -248,7 +248,7 @@ off_and_twin() {
         /^[[:space:]]*$/ { flush(); next }
         { line[++n] = $0 }
         tolower($1) == "uris:" { uris = $0 }
-        tolower($1) == "enabled:" { enabled = $2 }
+        tolower($0) ~ /^enabled:/ { enabled = tolower($0); gsub(/^[^:]*:[[:space:]]*|[[:space:]]+$/, "", enabled) }
         END { flush(); exit !written }
     ' "$1"
 }

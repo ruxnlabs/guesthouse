@@ -162,5 +162,71 @@ class GuestAgent(unittest.TestCase):
                 self.assertFalse(list(Path(work).iterdir()))
 
 
+class Host(unittest.TestCase):
+    """check_host and the display step on a made-up host with one AMD card."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        device = self.root / "sys/class/drm/renderD128/device"
+        self.libraries = self.root / "usr/lib/x86_64-linux-gnu"
+        for folder in (device, self.libraries, self.root / "dev/dri", self.root / "sys/bus/pci/drivers/amdgpu"):
+            folder.mkdir(parents=True)
+        (self.root / "dev/dri/renderD128").touch()
+        (device / "vendor").write_text("0x1002\n")
+        (device / "driver").symlink_to(self.root / "sys/bus/pci/drivers/amdgpu")
+        (self.libraries / linux.LIB).write_bytes(b"amdgpu_ccmd")
+        for name in ("libGL.so.1", "libEGL.so.1"):
+            (self.libraries / name).touch()
+        self.calls = []
+        for target, value in (("ROOT", self.root), ("run", self.run_command)):
+            patcher = patch.object(linux, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_command(self, *cmd):
+        self.calls.append(cmd)
+        if cmd[0] == "dpkg-query":
+            versions = {"pve-manager": "9.3.1", "pve-qemu-kvm": "11.1.3-7+virgl1", "libvirglrenderer1": "1.3.0-1+amd1"}
+            return f"ii {versions[cmd[-1]]}"
+        if cmd[0] == "ldd":
+            return f"\t{linux.LIB} => {linux.LIBDIR / linux.LIB} (0x1234)"
+        if "virtio-vga-gl,help" in cmd:
+            return "  drm_native_context=<bool>\n  blob=<bool>\n  hostmem=<size>"
+        if cmd[:2] == ("qm", "status"):
+            return "status: stopped"
+        return ""
+
+    def configure(self, apply):
+        options = SimpleNamespace(vmid="301", profile="desktop", distro="arch", confirm=False, apply=apply)
+        before, after = dict(digest="a" * 40), dict(digest="b" * 40, args=linux.ARGS, vga="virtio-gl")
+        with (patch.object(linux, "config", side_effect=[before, after]),
+              patch.object(linux, "approved", return_value=apply), patch("builtins.print")):
+            linux.configure(options)
+
+    def changes(self):
+        return [cmd for cmd in self.calls if cmd[:2] == ("qm", "set")]
+
+    def test_display_is_set_with_the_gl_libraries(self):
+        self.configure(apply=False)
+        self.assertEqual(self.changes(), [])
+        self.configure(apply=True)
+        self.assertEqual(len(self.changes()), 1)
+
+    def test_missing_gl_libraries_stop_it_before_any_change(self):
+        for names, install in ((["libGL.so.1"], "apt install libgl1 on"),
+                               (["libEGL.so.1"], "apt install libegl1 on"),
+                               (["libGL.so.1", "libEGL.so.1"], "apt install libgl1 libegl1 on")):
+            for name in names:
+                (self.libraries / name).unlink()
+            for apply in (False, True):
+                with self.subTest(names=names, apply=apply), self.assertRaisesRegex(RuntimeError, install):
+                    self.configure(apply)
+            for name in names:
+                (self.libraries / name).touch()
+        self.assertEqual(self.changes(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

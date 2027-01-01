@@ -265,7 +265,7 @@ test_setup_cut_short_anywhere_runs_nothing() {
 # setup.sh can't read host's files, as it comes alone, so what it shares with host is written twice, and has
 # to stay the same: the key, the source, the pin and how a key's fingerprint is read.
 test_setup_writes_what_host_writes() {
-    for name in PROXMOX_REPO PROXMOX_REPO_PATTERN GPUPV_SOURCES; do
+    for name in PROXMOX_REPO PROXMOX_REPO_PATTERN GPUPV_SOURCES APT_OFF; do
         line=$(grep -m 1 "^$name=" "$SCRIPT")
         grep -qxF -- "$line" "$SETUP" || fail "setup.sh hasn't guesthouse-pve.sh's $line"
     done
@@ -330,7 +330,7 @@ test_setup_stops_at_another_file_that_names_the_repository() {
     [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
     # One that's off is no matter.
     rm "$R/etc/apt/sources.list.d/ruxn-proxmox.list"
-    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/ruxn.gpg\nEnabled: no\n' \
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/ruxn.gpg\nEnabled: false\n' \
         >"$R/etc/apt/sources.list.d/ruxn.sources"
     run_setup
     exit_was 0
