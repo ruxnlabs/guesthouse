@@ -8,14 +8,7 @@
 
  #include "../util_env.hpp"
  #include "util_string.hpp"
-@@ -36,14 +37,24 @@
- }
-
- void Logger::warn(const std::string &message) {
-+#ifdef _WIN32
-+  LensFault(LensDxmtError, __builtin_return_address(0), message.c_str());
-+#endif
-   s_instance.emitMsg(LogLevel::Warn, message);
+@@ -40,10 +41,17 @@
  }
 
  void Logger::err(const std::string &message) {
@@ -27,7 +20,7 @@
 
  void Logger::log(LogLevel level, const std::string &message) {
 +#ifdef _WIN32
-+  if (level == LogLevel::Warn || level == LogLevel::Error)
++  if (level == LogLevel::Error)
 +    LensFault(LensDxmtError, __builtin_return_address(0), message.c_str());
 +#endif
    s_instance.emitMsg(level, message);
@@ -98,6 +91,124 @@
 
      auto *compute = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
      if (SkipResourceBinding || dispatch)
+@@ -1308,6 +1315,7 @@
+
+       MTL_DXGI_FORMAT_DESC dst_format;
+       if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), dst_desc.Format, dst_format))) {
++        PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: unsupported format");
+         WARN("CopyTextureRegion: unsupported format ", dst_desc.Format);
+         return;
+       }
+@@ -1320,6 +1328,7 @@
+
+         MTL_DXGI_FORMAT_DESC src_format;
+         if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pSrc->PlacedFootprint.Footprint.Format, src_format))) {
++          PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: unsupported format");
+           WARN("CopyTextureRegion: unsupported format ", pSrc->PlacedFootprint.Footprint.Format);
+           return;
+         }
+@@ -1351,6 +1360,7 @@
+
+         MTL_DXGI_FORMAT_DESC src_format;
+         if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format))) {
++          PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: unsupported format");
+           WARN("CopyTextureRegion: unsupported format ", src_desc.Format);
+           return;
+         }
+@@ -1366,6 +1376,7 @@
+           // in this path, one/both of dst/src would be depth-stencil texture
+
+           if (dst_planar_count > 1 && src_planar_count > 1 && dst_planar != src_planar) {
++            PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: unmatched planar");
+             WARN("CopyTextureRegion: unmatched planar"); // just in case
+             return;
+           }
+@@ -1377,6 +1388,7 @@
+           const auto texel_size = texel_of(src->pixelFormat(), src_depth, src_planar, src_format.BytesPerTexel);
+           if (dst->sampleCount() > 1 || src->sampleCount() > 1 || !texel_size ||
+               texel_size != texel_of(dst->pixelFormat(), dst_depth, dst_planar, dst_format.BytesPerTexel)) {
++            PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: no copy from format");
+             WARN("CopyTextureRegion: no copy from format ", src_desc.Format, " to ", dst_desc.Format);
+             return;
+           }
+@@ -1438,6 +1450,7 @@
+
+       MTL_DXGI_FORMAT_DESC dst_format;
+       if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pDst->PlacedFootprint.Footprint.Format, dst_format))) {
++        PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: unsupported format");
+         WARN("CopyTextureRegion: unsupported format ", pDst->PlacedFootprint.Footprint.Format);
+         return;
+       }
+@@ -1449,6 +1462,7 @@
+
+         MTL_DXGI_FORMAT_DESC src_format;
+         if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format))) {
++          PVG_LENS(dxmt::LensLeftOut, "CopyTextureRegion: unsupported format");
+           WARN("CopyTextureRegion: unsupported format ", src_desc.Format);
+           return;
+         }
+@@ -1517,6 +1531,7 @@
+           DstDesc.Height != SrcDesc.Height || DstDesc.DepthOrArraySize != SrcDesc.DepthOrArraySize ||
+           DstDesc.MipLevels != SrcDesc.MipLevels || pDst->texture->sampleCount() > 1 ||
+           pSrc->texture->sampleCount() > 1) {
++        PVG_LENS(dxmt::LensLeftOut, "CopyResource: no copy from format");
+         WARN("CopyResource: no copy from format ", SrcDesc.Format, " to ", DstDesc.Format);
+         return;
+       }
+@@ -2319,6 +2334,8 @@
+       ID3D12Resource *pCountBuffer
+   ) {
+     if (pCountBuffer) {
++      if (MaxCommandCount)
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect skipped: count buffers are not supported yet");
+       WARN("ExecuteIndirect: count buffers are not supported yet, skipped");
+       return;
+     }
+@@ -2336,6 +2353,8 @@
+     if (status == DrawCallStatus::Invalid)
+       return;
+     if (status != DrawCallStatus::Ordinary) {
++      if (MaxCommandCount)
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect skipped: geometry or tessellation pipelines are not supported yet");
+       WARN("ExecuteIndirect: geometry or tessellation pipelines are not supported yet, skipped");
+       return;
+     }
+@@ -2499,6 +2518,8 @@
+     MTLD3D12RootSignature *rootsig = dispatch ? rootsig_compute_.ptr() : rootsig_graphics_.ptr();
+     auto expand = device_->GetIndirectExpandPipeline();
+     if (!MaxCommandCount || !expand || (!rootsig && !sig->ExpandOps.empty())) {
++      if (MaxCommandCount)
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect skipped: no expansion kernel or no root signature");
+       WARN("ExecuteIndirect: no expansion kernel or no root signature, skipped");
+       return;
+     }
+@@ -2527,6 +2548,8 @@
+                           rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
+     if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * ((root_words + sig->DrawWords) * sizeof(uint32_t)) +
+                                     (chosen_later ? 32ull * rootsig->NumStaticSamplers : 0) + kDrawHeapBytes)) {
++      if (MaxCommandCount)
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect skipped: no scratch");
+       WARN("ExecuteIndirect: no room for ", MaxCommandCount, " commands, skipped");
+       return;
+     }
+@@ -2653,6 +2676,8 @@
+     if (status == DrawCallStatus::Invalid)
+       return;
+     if (status != DrawCallStatus::Ordinary) {
++      if (MaxCommandCount)
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect skipped: geometry or tessellation pipelines are not supported yet");
+       WARN("ExecuteIndirect: geometry or tessellation pipelines are not supported yet, skipped");
+       return;
+     }
+@@ -2911,6 +2936,8 @@
+
+   void STDMETHODCALLTYPE
+   OMSetDepthBounds(FLOAT Min, FLOAT Max) {
++    if (Min != 0.0f || Max != 1.0f)
++      PVG_LENS(dxmt::LensUnsupported, "OMSetDepthBounds: bounds ignored");
+     WARN("OMSetDepthBounds: ignoring (", Min, ", ", Max, ")");
+   }
+
 --- a/src/d3d12/d3d12_command_list_conservative.inc
 +++ b/src/d3d12/d3d12_command_list_conservative.inc
 @@ -26,6 +26,7 @@
@@ -108,3 +219,67 @@
      uint32_t n = ++times;
      if (!(n & (n - 1)))
        WARN("conservative rasterization: ", what..., "; left out (", n, n == 1 ? " time)" : " times)");
+--- a/src/d3d12/d3d12_command_list_gs_compute.inc
++++ b/src/d3d12/d3d12_command_list_gs_compute.inc
+@@ -73,6 +73,8 @@
+     static bool said_topology, said_room;
+
+     if (!primitives || !Instances) {
++      if (Count && Instances)
++        PVG_LENS(dxmt::LensLeftOut, "Draw: unsupported geometry shader topology");
+       if (Count && !std::exchange(said_topology, true))
+         WARN("Draw: a geometry shader in compute takes points, lines and triangles, lists and strips; left out");
+       return;
+@@ -83,6 +85,7 @@
+     uint64_t indices = slots * pso->gs_indices_per_slot * 4;
+     if (vs_out > kMostScratch || vertices > kMostScratch || indices > kMostScratch ||
+         !allocator_->ReserveGPUHeap(kDrawHeapBytes)) {
++      PVG_LENS(dxmt::LensLeftOut, "Draw: no geometry scratch");
+       if (!std::exchange(said_room, true))
+         WARN("Draw: a geometry shader in compute needs scratch of ", vs_out, ", ", vertices, " and ", indices,
+              " bytes, past the 16 MiB of a buffer object; draws like it are left out");
+--- a/src/d3d12/d3d12_command_list_indirect_routes.inc
++++ b/src/d3d12/d3d12_command_list_indirect_routes.inc
+@@ -104,6 +104,8 @@
+       return false;
+     static bool said_roots, said_kernel, said_topology;
+     if (!sig->Expandable || !sig->ExpandOps.empty() || !MaxCommandCount) {
++      if (MaxCommandCount)
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect: root arguments or buffer views cannot be carried");
+       if (MaxCommandCount && !std::exchange(said_roots, true))
+         WARN("ExecuteIndirect: commands that set root arguments or buffer views, with a folded, compute "
+              "geometry or tessellation pipeline, are not carried; left out");
+@@ -114,6 +116,7 @@
+     auto setup = device_->GetHelperKernel(kernels[route]);
+     auto spread = route == 3 ? device_->GetHelperKernel("ruxn_tess_factor_spread") : setup;
+     if (!setup || !spread) {
++      PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect: no helper kernel for the route");
+       if (!std::exchange(said_kernel, true))
+         WARN("ExecuteIndirect: no helper kernel for the route; left out");
+       return true;
+@@ -150,6 +153,7 @@
+     } else if (route == 2) {
+       uint32_t n;
+       if (!GeometryPrimitiveRule(n, strip)) {
++        PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect: unsupported geometry shader topology");
+         if (!std::exchange(said_topology, true))
+           WARN("ExecuteIndirect: a geometry shader in compute takes points, lines and triangles; left out");
+         return true;
+@@ -178,6 +182,7 @@
+       p->a[5] = p->a[6] = (uint32_t)share;
+     }
+     if (route != 1 && share < 4096) {
++      PVG_LENS(dxmt::LensLeftOut, "ExecuteIndirect: no scratch for the route");
+       if (!std::exchange(said_topology, true))
+         WARN("ExecuteIndirect: ", MaxCommandCount, " commands leave too little scratch each; left out");
+       return true;
+--- a/src/d3d12/d3d12_command_list_ts_native.inc
++++ b/src/d3d12/d3d12_command_list_ts_native.inc
+@@ -20,6 +20,7 @@
+     uint64_t patch_data = (uint64_t)groups * Instances * pso->ts_block_size;
+     uint64_t factors = (uint64_t)patches * Instances * pso->ts_factor_size;
+     if (patch_data > kMostScratch || factors > kMostScratch || !allocator_->ReserveGPUHeap(kDrawHeapBytes)) {
++      PVG_LENS(dxmt::LensLeftOut, "Draw: no tessellation scratch");
+       if (!std::exchange(said_room, true))
+         WARN("Draw: tessellation needs scratch of ", patch_data, " and ", factors,
+              " bytes, past the 16 MiB of a buffer object; draws like it are left out");

@@ -272,9 +272,12 @@ void umd_lens_error(const char *what, HRESULT hr)
 	if (!lens_enabled(LENS_LIGHT) || !what || !FAILED(hr))
 		return;
 	if ((ULONG)hr == 0x887a0005 || (ULONG)hr == 0x887a0006 || (ULONG)hr == 0x887a0007 ||
-	    hr == D3DDDIERR_DEVICEREMOVED)
+	    (ULONG)hr == 0x887a0020 || hr == D3DDDIERR_DEVICEREMOVED)
 		kind = LENS_DEVICE_LOST;
-	umd_sformat(text, sizeof(text), "%s hr=0x%x", UMD_S(what), (ULONG)hr);
+	// A rejected mesh feature probe has its own longer diagnostic.
+	else if (lens_starts(what, "CreatePipelineState") && !what[sizeof("CreatePipelineState") - 1])
+		kind = LENS_PIPELINE_FAILED;
+	umd_sformat(text, sizeof(text), "%s hr=%x", UMD_S(what), (ULONG)hr);
 	lens_fault(kind, what, text);
 }
 

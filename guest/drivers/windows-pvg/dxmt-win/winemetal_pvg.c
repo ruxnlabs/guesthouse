@@ -96,35 +96,46 @@ __declspec(dllexport) void RuxnLensFault(unsigned kind, const void *site, const 
 		// Skip capability probes and messages already counted at the
 		// decision to omit a draw or dispatch, before DXMT samples its log.
 		if (strstr(line, "interface query") || strstr(line, "QueryInterface") ||
-		    strstr(line, "CheckFeatureSupport") || strstr(line, "groups left out, compute shader") ||
+		    strstr(line, "CheckFeatureSupport") || strstr(line, "CheckMultisampleQualityLevels") ||
+		    strstr(line, "the geometry shader does not fold") ||
+		    strstr(line, "the compute path for geometry shaders is needed") ||
+		    strstr(line, "groups left out, compute shader") ||
 		    strstr(line, "rays left out (") || strstr(line, "It runs, but may take the GPU long") ||
 		    (strstr(line, "conservative rasterization:") && strstr(line, "left out")))
 			return;
-		if (strstr(line, "CopyTextureRegion:") || strstr(line, "CopyResource: no copy") ||
-		    strstr(line, "ResolveSubresource: invalid") || strstr(line, ", skipped") ||
-		    strstr(line, "and did nothing"))
+		if (strstr(line, "left out") || strstr(line, "LEFT OUT") || strstr(line, ", skipped") ||
+		    strstr(line, "and did nothing") || strstr(line, ": no copy") ||
+		    strstr(line, "ResolveSubresource: invalid"))
 			kind = LENS_LEFT_OUT;
-		else if (strstr(line, ": ignoring ") || strstr(line, " unsupported"))
+		else if (strstr(line, "Failed to create ") && (strstr(line, "PSO:") || strstr(line, "compute library:")))
+			kind = LENS_PIPELINE_FAILED;
+		// A rejected descriptor can be a probe. These messages say the
+		// call continued without honoring the argument.
+		else if (strstr(line, ": ignoring ") || strstr(line, "3D UAV with WSlice unsupported") ||
+			 strstr(line, "unsupported, ignoring") || strstr(line, "unsupported; ignoring"))
 			kind = LENS_UNSUPPORTED;
 	}
 	lens_fault(kind, site, line);
 }
 
-// Report the failure before the log's own sampling. Recoverable allocation
-// probes are not evidence of a lost draw or an error returned to the caller.
+// Report the failure before the log's own sampling. Keep recoverable
+// errors separate from actual loss of work.
 static void lens_failed(const void *place, const char *line)
 {
 	unsigned kind;
-	if (strstr(line, "no more work is handed over") || (!creating && means_lost_work(line) && !strstr(line, "status 0xc000009c")))
+	if (strstr(line, "no more work is handed over") || strstr(line, "status 0xc00000a3") ||
+	    (!creating && means_lost_work(line) && !strstr(line, "status 0xc000009c")))
 		kind = LENS_DEVICE_LOST;
-	else if (strstr(line, "unsupported") || strstr(line, "rasterizer ordered views") || strstr(line, "out of range"))
+	else if (strstr(line, "unsupported pipeline logic operation") || strstr(line, "rasterizer ordered views"))
 		kind = LENS_UNSUPPORTED;
 	else if (strstr(line, "PipelineState") || strstr(line, "newLibrary") || strstr(line, "SM50"))
 		kind = LENS_PIPELINE_FAILED;
 	else if (strstr(line, "kosm cb:") || strstr(line, "status 0xc000009c"))
 		kind = LENS_LEFT_OUT;
 	else
-		return;
+		// Waiting for a value or region, opening a surface, creating
+		// a heap etc. failed. The caller may have recovered.
+		kind = LENS_CALL_FAILED;
 	lens_fault(kind, place, line);
 }
 

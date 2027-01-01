@@ -16,6 +16,7 @@
 
 #undef WARN
 #define WARN(...) ((void)0)
+#define PVG_LENS(kind, detail) ((void)0)
 #undef IMPLEMENT_ME
 #define IMPLEMENT_ME abort();
 

@@ -5,7 +5,7 @@
 #include <windows.h>
 namespace dxmt {
 // Same values as umd_lens.h. The optional export takes a plain C unsigned.
-enum { LensLeftOut = 1, LensDxmtError = 7 };
+enum { LensLeftOut = 1, LensUnsupported = 6, LensDxmtError = 7 };
 inline void
 LensFault(unsigned kind, const void *site, const char *detail) {
   using Tell = void(__cdecl *)(unsigned, const void *, const char *);

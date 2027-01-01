@@ -288,6 +288,7 @@ struct shared_mutex { // tells whether somebody has to wait
   void unlock_shared() { give(); }
 };
 #define WARN(...) ((void)0)
+#define PVG_LENS(kind, detail) ((void)0)
 #define ERR(...) ((void)0)
 
 template <typename T, bool = true> struct Com {

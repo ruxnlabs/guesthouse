@@ -24,12 +24,11 @@
 HRESULT umd12_ret(const char *ddi, HRESULT hr)
 {
 	if (FAILED(hr) && hr != E_PENDING) {
-		const char *create = "Create";
-		UINT i = 0;
-
-		while (create[i] && create[i] == ddi[i])
-			++i;
-		if (!create[i])
+		if (lens_enabled(LENS_LIGHT) &&
+		    (lens_starts(ddi, "Create") || lens_starts(ddi, "OpenAdapter12") ||
+		     lens_starts(ddi, "OpenHeapAndResource") || lens_starts(ddi, "MapHeap") ||
+		     lens_starts(ddi, "MakeResident") || lens_starts(ddi, "ResetCommandList") ||
+		     lens_starts(ddi, "SerializeLibrary") || lens_starts(ddi, "inner device: DLLs not loaded")))
 			umd_lens_error(ddi, hr);
 		umd_logf("umd12 FAIL %s hr=%x", UMD_S(ddi), (ULONG64)(ULONG)hr);
 	}

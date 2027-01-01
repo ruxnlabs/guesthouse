@@ -23,6 +23,15 @@ static inline BOOL lens_enabled(ULONG keyword)
 	return (__atomic_load_n(&lens_keywords, __ATOMIC_RELAXED) & keyword) != 0;
 }
 
+// The user-mode driver has no C runtime.
+static inline BOOL lens_starts(const char *text, const char *prefix)
+{
+	while (*prefix)
+		if (*text++ != *prefix++)
+			return FALSE;
+	return TRUE;
+}
+
 void lens_register(void);
 void lens_unregister(BOOL exiting);
 void lens_fault(unsigned kind, const void *place, const char *detail);
