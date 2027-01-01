@@ -157,6 +157,9 @@ fn gpupv_adapter_alloc_backfill_and_exit_teardown_yield_peak_mb_and_own_hotspots
         qpc_freq: 10_000_000,
         qpc_start: 10_000_000,
         qpc_end: 20_000_000,
+        counter_start: None,
+        counter_end: None,
+        counter_freq: None,
     };
     let pids = HashSet::from([500u32]);
     let resolve = |addrs: &[u64]| -> FrameName {

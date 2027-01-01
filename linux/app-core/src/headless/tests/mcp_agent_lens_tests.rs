@@ -126,6 +126,9 @@ fn mcp_agent_accepts_lens_fields_validates_pdb_paths_and_preserves_or_strips_res
                 qpc_freq: 10_000_000,
                 qpc_start: 100,
                 qpc_end: 200,
+                counter_start: None,
+                counter_end: None,
+                counter_freq: None,
             }),
             lens_digest: Some(LensDigest {
                 signal: LensSignal::FrameStall,
@@ -134,6 +137,8 @@ fn mcp_agent_accepts_lens_fields_validates_pdb_paths_and_preserves_or_strips_res
                 exception: None,
                 own_frame: Some("game.exe!Tick".into()),
                 threads: None,
+                gpu: None,
+                faults: None,
                 frames: Some(DigestFrames {
                     count: 60,
                     p50_ms: Some(16.6),

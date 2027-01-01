@@ -94,6 +94,7 @@ impl ClockBracket {
             qpc_freq: self.qpc_freq,
             qpc_start: self.qpc_start,
             qpc_end: qpc_end.max(self.qpc_start),
+            ..ClockSync::default()
         }
     }
 }

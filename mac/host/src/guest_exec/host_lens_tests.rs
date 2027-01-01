@@ -57,8 +57,14 @@ fn pipelines(id: u64, ts_ns: u64, built: u64, wait_ms: f64, wait_max_ms: f64) ->
 
 /// What a guest's Lens says of a run in which nothing stood out. Its clock is 5 seconds ahead.
 fn quiet() -> LensResult {
-    let sync =
-        ClockSync { guest_start_ns: 105 * S, guest_end_ns: 115 * S, qpc_freq: 1, qpc_start: 0, qpc_end: 1 };
+    let sync = ClockSync {
+        guest_start_ns: 105 * S,
+        guest_end_ns: 115 * S,
+        qpc_freq: 1,
+        qpc_start: 0,
+        qpc_end: 1,
+        ..ClockSync::default()
+    };
     let digest = LensDigest {
         signal: LensSignal::Quiet,
         run_id: "r-1-1".into(),
@@ -66,6 +72,8 @@ fn quiet() -> LensResult {
         exception: None,
         own_frame: None,
         threads: None,
+        gpu: None,
+        faults: None,
         frames: None,
         hotspots: vec![],
         vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(57), ..DigestVram::default() }),

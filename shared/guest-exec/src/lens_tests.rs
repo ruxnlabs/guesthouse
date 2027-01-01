@@ -64,6 +64,7 @@ fn lens_open_round_trips_exact_schema_and_redacts_pdb_paths_in_debug() {
         track_vram: Some(true),
         hang_lead_ms: Some(1500),
         host_t0_ns: Some(1_735_340_000_100_000_000),
+        depth: Some(LensDepth::Deep),
     };
     let debug = format!("{lens:?}");
     assert!(debug.contains("<2 redacted>"), "{debug}");
@@ -82,6 +83,7 @@ fn lens_open_round_trips_exact_schema_and_redacts_pdb_paths_in_debug() {
             "track_vram": true,
             "hang_lead_ms": 1500,
             "host_t0_ns": 1_735_340_000_100_000_000u64,
+            "depth": "deep",
         })
     );
     let decoded = decode_open_v2(&encoded).unwrap();
@@ -106,6 +108,9 @@ fn lens_result_round_trips_and_omits_empty_fields() {
                 qpc_freq: 10_000_000,
                 qpc_start: 1000,
                 qpc_end: 2000,
+                counter_start: Some(2400),
+                counter_end: Some(4800),
+                counter_freq: Some(24_000_000),
             }),
             lens_digest: Some(LensDigest {
                 signal: LensSignal::FrameStall,
@@ -121,6 +126,12 @@ fn lens_result_round_trips_and_omits_empty_fields() {
                     max_ms: Some(48.2),
                     spikes: 3,
                 }),
+                gpu: Some(DigestGpu {
+                    frame_ms: Some(14.2),
+                    busy_pct: Some(91),
+                    bound: Some(FrameBound::Gpu),
+                }),
+                faults: Some(2),
                 hotspots: vec![DigestHotspot {
                     frame: "game.exe!Tick".into(),
                     on_ms: Some(28.1),
@@ -160,6 +171,18 @@ fn read_with(lens: Value) -> [ExecResultPayload; 2] {
     });
     let decoded = decode_exec_result_v2(&v2).unwrap();
     [serde_json::from_slice(&v1).unwrap(), decoded.payload]
+}
+
+#[test]
+fn a_depth_or_a_bound_that_only_a_newer_end_knows_costs_nothing_else() {
+    let open: LensOpen = serde_json::from_value(json!({ "mode": "on", "depth": "abyssal" })).unwrap();
+    assert_eq!((open.mode, open.is_deep()), (LensMode::On, false));
+    assert!(!serde_json::to_string(&LensOpen::default()).unwrap().contains("depth"));
+
+    let digest = json!({ "signal": "quiet", "run_id": "r1", "gpu": { "frame_ms": 3.5, "bound": "fabric" } });
+    let digest: LensDigest = serde_json::from_value(digest).unwrap();
+    let gpu = digest.gpu.unwrap();
+    assert_eq!((gpu.frame_ms, gpu.busy_pct, gpu.bound), (Some(3.5), None, Some(FrameBound::Unknown)));
 }
 
 #[test]

@@ -306,7 +306,12 @@ pub fn finalize_result_with_kosm(
         gpu_stall: false,
         vram_cap,
         hang: hang_detected,
+        faults: 0,
         frame_stall,
+        // A crash and a command that was ended have a word of their own.
+        program_failed: !crash_detected
+            && result.error.is_none()
+            && result.exit_code.is_some_and(|code| code != 0),
         is_blind: missing.is_blind,
         primary_id,
         exception,

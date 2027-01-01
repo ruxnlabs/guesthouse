@@ -9,6 +9,9 @@ const SYNC: ClockSync = ClockSync {
     qpc_freq: 1_000_000_000,
     qpc_start: 0,
     qpc_end: 1_000_000_000,
+    counter_start: None,
+    counter_end: None,
+    counter_freq: None,
 };
 
 const MIB: u64 = 1024 * 1024;

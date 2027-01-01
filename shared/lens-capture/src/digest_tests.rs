@@ -195,3 +195,17 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
     assert_eq!(vram_digest.alloc_hotspots[0].frame, vram_top);
     assert!(vram_digest.alloc_hotspots[0].frame.len() > 24);
 }
+
+#[test]
+fn a_fault_of_the_graphics_and_a_programs_own_word_are_no_quiet_run() {
+    let base = DigestInput { run_id: "r-1".into(), ..Default::default() };
+    let signal = |input: DigestInput| classify_signal(&input);
+    assert_eq!(signal(DigestInput { faults: 1, frame_stall: true, ..base.clone() }), LensSignal::RenderFault);
+    assert_eq!(signal(DigestInput { faults: 1, hang: true, ..base.clone() }), LensSignal::Hang);
+    assert_eq!(
+        signal(DigestInput { program_failed: true, is_blind: true, ..base.clone() }),
+        LensSignal::ProgramFailed
+    );
+    let digest = build_digest(DigestInput { faults: 3, ..base });
+    assert_eq!(digest.faults, Some(3));
+}
