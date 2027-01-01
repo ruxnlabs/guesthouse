@@ -27,6 +27,8 @@ const FIRST_PAUSE: Duration = Duration::from_millis(1);
 const LONGEST_PAUSE: Duration = Duration::from_millis(20);
 /// The most read of a file whose text is short.
 const MOST_SHORT_FILE_BYTES: u64 = 8192;
+/// Maximum PIDs collected from a cgroup tree during Lens polling and hang sampling.
+const MAX_CGROUP_PIDS: usize = 1024;
 /// Names left over from an agent that was killed. More than this can't be in the way.
 const MOST_NAMES_TRIED: usize = 10_000;
 
@@ -140,6 +142,21 @@ impl Group {
         holds_others(&self.folder, first)
     }
 
+    /// All visible PIDs in this cgroup and its sub-cgroups, sorted and deduplicated.
+    pub fn pids(&self) -> Vec<u32> {
+        let mut pids = Vec::new();
+        collect_pids(&self.folder, &mut pids);
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    /// Cumulative CPU usage (`usage_usec`) from `cpu.stat`, if available.
+    pub fn cpu_usage_usec(&self) -> Option<u64> {
+        let text = read_short(&self.folder.join("cpu.stat")).ok()?;
+        parse_cpu_usage_usec(&text)
+    }
+
     /// Whether the command left anything running when its first process ended. A process that has just
     /// ended can count as one of the cgroup's for a moment more, and isn't taken for one that runs.
     pub fn has_leftovers(&self, first: Option<u32>) -> bool {
@@ -202,6 +219,80 @@ fn holds_others(folder: &Path, first: Option<u32>) -> bool {
     // 0 is a process that can't be seen from here, or is gone by now.
     others.into_iter().any(|pid: u32| pid != 0 && Some(pid) != first)
         || folders_in(folder).any(|folder| holds_others(&folder, first))
+}
+
+fn collect_pids(folder: &Path, out: &mut Vec<u32>) {
+    if out.len() >= MAX_CGROUP_PIDS {
+        return;
+    }
+    read_cgroup_pids(&folder.join("cgroup.procs"), out);
+    if out.len() >= MAX_CGROUP_PIDS {
+        return;
+    }
+    for inner in folders_in(folder) {
+        if out.len() >= MAX_CGROUP_PIDS {
+            break;
+        }
+        collect_pids(&inner, out);
+    }
+}
+
+fn read_cgroup_pids(path: &Path, out: &mut Vec<u32>) {
+    if out.len() >= MAX_CGROUP_PIDS {
+        return;
+    }
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let mut buf = Vec::new();
+    // Read one byte past the cap to detect truncation and avoid parsing a partial trailing PID.
+    let limit = MOST_SHORT_FILE_BYTES.saturating_add(1);
+    if file.take(limit).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let truncated = buf.len() as u64 > MOST_SHORT_FILE_BYTES;
+    if truncated {
+        buf.truncate(MOST_SHORT_FILE_BYTES as usize);
+    }
+    parse_cgroup_pids_bytes(&buf, truncated, MAX_CGROUP_PIDS, out);
+}
+
+fn parse_cgroup_pids_bytes(bytes: &[u8], truncated: bool, max_pids: usize, out: &mut Vec<u32>) {
+    if out.len() >= max_pids {
+        return;
+    }
+    let slice = if truncated {
+        match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &bytes[..=pos],
+            None => return,
+        }
+    } else {
+        bytes
+    };
+    for line in slice.split(|&b| b == b'\n') {
+        if out.len() >= max_pids {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(pid) = trimmed.parse::<u32>()
+            && pid != 0
+        {
+            out.push(pid);
+        }
+    }
+}
+
+fn parse_cpu_usage_usec(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(char::is_whitespace)?;
+        (key == "usage_usec").then(|| value.trim().parse().ok()).flatten()
+    })
 }
 
 fn folders_in(folder: &Path) -> impl Iterator<Item = PathBuf> {

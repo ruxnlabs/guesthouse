@@ -29,7 +29,10 @@ on:
       - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
       - guest/drivers/linux-guesthouse-bus/**
+      - guest/linux/exec-agent/**
       - guest/linux/kosm-panel/**
+      - shared/guest-exec/**
+      - shared/lens-capture/**
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml
   push:
@@ -38,7 +41,10 @@ on:
       - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
       - guest/drivers/linux-guesthouse-bus/**
+      - guest/linux/exec-agent/**
       - guest/linux/kosm-panel/**
+      - shared/guest-exec/**
+      - shared/lens-capture/**
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml
   workflow_dispatch:

@@ -638,6 +638,12 @@ pub fn chmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
     check(unsafe { libc::fchmod(fd.as_raw_fd(), (mode & 0o777) as libc::mode_t) })
 }
 
+/// Changes owner and group on an open file or directory descriptor.
+pub fn chown_fd(fd: BorrowedFd<'_>, uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: the descriptor is open and the call only changes its owner and group IDs.
+    check(unsafe { libc::fchown(fd.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) })
+}
+
 /// Makes an unreadable subdirectory owned by the caller `0o700` without following symlinks.
 ///
 /// Opens the target with `O_PATH | O_DIRECTORY | O_NOFOLLOW` to pin its directory inode, then

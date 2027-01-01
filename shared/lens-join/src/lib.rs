@@ -183,7 +183,7 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
             }
             GpuRingBody::Row(row) => {
                 // Unknown row kinds are ignored cleanly for forward compatibility with newer dylibs.
-                if (1..=8).contains(&row.kind) {
+                if (1..=9).contains(&row.kind) {
                     rows.push((rec.helper_epoch, row));
                 }
             }

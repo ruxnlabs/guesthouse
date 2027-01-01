@@ -74,30 +74,57 @@ pub fn extract_frame_times_pids(events: &[Value]) -> Vec<u32> {
     pids
 }
 
+const MAX_FALLBACK_EVENTS: usize = 256;
+const MAX_FALLBACK_GUEST_PIDS: usize = 64;
+
 /// Extracts fallback guest PIDs from non-`frame.times` diagnostic events (`render.fault`,
-/// `crash.dump`, `hang.stacks`, `frame.profile`) for zero-frame runs without `frame.times`.
+/// `crash.dump`, `hang.stacks`, `frame.profile`, and Linux/structured `lens.status`) for
+/// zero-frame runs without `frame.times`. Strictly bounded against untrusted guest payloads.
 pub fn extract_fallback_guest_pids(events: &[Value]) -> Vec<u32> {
+    fn push_pid(seen: &mut HashSet<u32>, pids: &mut Vec<u32>, raw: Option<u64>) {
+        if pids.len() >= MAX_FALLBACK_GUEST_PIDS {
+            return;
+        }
+        if let Some(pid) = raw.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0)
+            && seen.insert(pid)
+        {
+            pids.push(pid);
+        }
+    }
+
     let mut seen = HashSet::new();
     let mut pids = Vec::new();
-    for event in events {
+    for event in events.iter().take(MAX_FALLBACK_EVENTS) {
+        if pids.len() >= MAX_FALLBACK_GUEST_PIDS {
+            break;
+        }
         if event["source"].as_str() == Some("host") {
             continue;
         }
         let kind = event["kind"].as_str().unwrap_or("");
+        if kind == "lens.status" {
+            let data = &event["data"];
+            let declares_pids = data["guest_os"].as_str() == Some("linux")
+                || data.get("primary_pid").is_some()
+                || data.get("pids").is_some();
+            if !declares_pids {
+                continue;
+            }
+            push_pid(&mut seen, &mut pids, data["primary_pid"].as_u64());
+            push_pid(&mut seen, &mut pids, event["pid"].as_u64());
+            push_pid(&mut seen, &mut pids, data["pid"].as_u64());
+            if let Some(arr) = data["pids"].as_array() {
+                for item in arr.iter().take(MAX_FALLBACK_GUEST_PIDS) {
+                    push_pid(&mut seen, &mut pids, item.as_u64());
+                }
+            }
+            continue;
+        }
         if !matches!(kind, "render.fault" | "crash.dump" | "hang.stacks" | "frame.profile") {
             continue;
         }
-        let Some(pid) = event["pid"]
-            .as_u64()
-            .or_else(|| event["data"]["pid"].as_u64())
-            .and_then(|p| u32::try_from(p).ok())
-            .filter(|&p| p > 0)
-        else {
-            continue;
-        };
-        if seen.insert(pid) {
-            pids.push(pid);
-        }
+        push_pid(&mut seen, &mut pids, event["pid"].as_u64());
+        push_pid(&mut seen, &mut pids, event["data"]["pid"].as_u64());
     }
     pids
 }

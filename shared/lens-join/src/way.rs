@@ -16,8 +16,9 @@ pub use crate::way_decode::{
 use crate::{CommitKey, is_valid_gpu_interval, make_host_event};
 use guesthouse_lens_l0::{
     KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS,
-    KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_START_ESTIMATED, KOSM_HOST_LENS_WAIT,
-    KosmLensRow,
+    KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_START_ESTIMATED, KOSM_HOST_LENS_SURF,
+    KOSM_HOST_LENS_SURF_IMPORTED, KOSM_HOST_LENS_SURF_INFERRED, KOSM_HOST_LENS_SURF_READ,
+    KOSM_HOST_LENS_SURF_WRITE, KOSM_HOST_LENS_WAIT, KosmLensRow,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,6 +76,10 @@ struct DeepIndex {
     reader_ts_by_prod: HashMap<ProducerId, u64>,
     parts_by_key: HashMap<CommitKey, Vec<KosmLensRow>>,
     waits_by_producer: HashMap<(u32, ProducerId), Vec<KosmLensRow>>,
+    /// Surface `(mapping_id, surface_gen, write_ts)` triples written by each commit (`KOSM_HOST_LENS_SURF_WRITE`).
+    surf_writes_by_commit: HashMap<CommitKey, Vec<(u64, u64, u64)>>,
+    /// Host `KOSM_HOST_LENS_SURF_READ` rows keyed by `(epoch, mapping_id, surface_gen)`.
+    surf_reads_by_gen: HashMap<(u32, u64, u64), Vec<KosmLensRow>>,
     /// Strict 6-tuple `(epoch, pid, ProducerId)` SHOW lookup (accepted only when unique).
     shows_by_pid_prod: HashMap<(u32, u32, ProducerId), Vec<KosmLensRow>>,
     showns_by_seq: HashMap<(u32, u64), Vec<KosmLensRow>>,
@@ -94,6 +99,12 @@ enum UniqueLookup {
     Ambiguous,
 }
 
+enum SurfaceReadLookup {
+    Found { consumer: CommitKey, read_row: KosmLensRow, inferred: bool },
+    Missing,
+    Ambiguous,
+}
+
 impl DeepIndex {
     fn build(rows: &[(u32, KosmLensRow)], cmd_window: Option<(u64, u64)>, active_epochs: &[u32]) -> Self {
         let mut idx = Self {
@@ -103,6 +114,8 @@ impl DeepIndex {
             reader_ts_by_prod: HashMap::new(),
             parts_by_key: HashMap::new(),
             waits_by_producer: HashMap::new(),
+            surf_writes_by_commit: HashMap::new(),
+            surf_reads_by_gen: HashMap::new(),
             shows_by_pid_prod: HashMap::new(),
             showns_by_seq: HashMap::new(),
             unmeasured_commits_by_pid: BTreeMap::new(),
@@ -164,6 +177,18 @@ impl DeepIndex {
                 KOSM_HOST_LENS_SHOWN if row.a > 0 => {
                     idx.showns_by_seq.entry((epoch, row.a)).or_default().push(row);
                 }
+                KOSM_HOST_LENS_SURF if row.a > 0 && row.b > 0 && row.commit_no > 0 => match row.what {
+                    KOSM_HOST_LENS_SURF_WRITE => {
+                        idx.surf_writes_by_commit
+                            .entry(CommitKey::from_row(epoch, &row))
+                            .or_default()
+                            .push((row.a, row.b, row.t[0]));
+                    }
+                    KOSM_HOST_LENS_SURF_READ => {
+                        idx.surf_reads_by_gen.entry((epoch, row.a, row.b)).or_default().push(row);
+                    }
+                    _ => {}
+                },
                 // Keep zero-duration PASS rows too (`t[2] >= t[0]`) so pass counts remain complete.
                 KOSM_HOST_LENS_PASS
                     if row.t[0] > 0 && row.t[2] >= row.t[0] && (row.t[2] - row.t[0]) <= MAX_PASS_DUR_NS =>
@@ -264,20 +289,130 @@ impl DeepIndex {
         let gpu_ns: u64 = merged.iter().map(|&(s, e)| e - s).sum();
         (gpu_start, gpu_end, gpu_ns, parts.len())
     }
+
+    /// Resolves the foreign-PID consumer commit that read an imported surface written by `commit`
+    /// via host `KOSM_HOST_LENS_SURF` rows (`SURF_WRITE` -> `SURF_READ` sharing `(epoch, mapping_id,
+    /// surface_gen)` with `read_ts >= write_ts`). Explicit reads take precedence over inferred
+    /// bindless reads; consumers with a matching `SHOW` take precedence over unshown foreign readers;
+    /// distinct competing foreign PIDs at the same evidence tier return [`SurfaceReadLookup::Ambiguous`].
+    fn find_surface_reader(&self, epoch: u32, commit: &KosmLensRow) -> SurfaceReadLookup {
+        let Some(writes) = self.surf_writes_by_commit.get(&CommitKey::from_row(epoch, commit)) else {
+            return SurfaceReadLookup::Missing;
+        };
+        let mut explicit: HashMap<CommitKey, KosmLensRow> = HashMap::new();
+        let mut inferred: HashMap<CommitKey, KosmLensRow> = HashMap::new();
+        for &(mapping_id, surf_gen, write_ts) in writes {
+            let Some(reads) = self.surf_reads_by_gen.get(&(epoch, mapping_id, surf_gen)) else {
+                continue;
+            };
+            for &r in reads {
+                if r.pid == commit.pid || r.commit_no == 0 || (r.op & KOSM_HOST_LENS_SURF_IMPORTED) == 0 {
+                    continue;
+                }
+                let key = CommitKey::from_row(epoch, &r);
+                // Enforce causal ordering using the encode-time SURF_READ timestamp (`r.t[0]`),
+                // which is stamped in the same encode phase as `SURF_WRITE.t[0]` (unlike consumer
+                // `COMMIT.t[0]`, which is stamped earlier when the ring thread first reads the commit).
+                let read_ts = if r.t[0] > 0 {
+                    r.t[0]
+                } else {
+                    self.commits_by_key
+                        .get(&key)
+                        .and_then(|v| {
+                            v.iter()
+                                .filter_map(|c| [c.t[2], c.t[3], c.t[0]].into_iter().find(|&t| t > 0))
+                                .min()
+                        })
+                        .unwrap_or(0)
+                };
+                if write_ts > 0 && read_ts > 0 && read_ts < write_ts {
+                    continue;
+                }
+                let target =
+                    if (r.op & KOSM_HOST_LENS_SURF_INFERRED) == 0 { &mut explicit } else { &mut inferred };
+                target
+                    .entry(key)
+                    .and_modify(|existing| {
+                        let cur_ts = if existing.t[0] > 0 { existing.t[0] } else { u64::MAX };
+                        let new_ts = if r.t[0] > 0 { r.t[0] } else { u64::MAX };
+                        if new_ts < cur_ts {
+                            *existing = r;
+                        }
+                    })
+                    .or_insert(r);
+            }
+        }
+        let (chosen, is_inferred) = if !explicit.is_empty() {
+            (explicit, false)
+        } else if !inferred.is_empty() {
+            (inferred, true)
+        } else {
+            return SurfaceReadLookup::Missing;
+        };
+
+        // Prefer consumer commits that actually produced a SHOW over auxiliary readers (e.g. capture).
+        let with_show: Vec<(CommitKey, KosmLensRow)> = chosen
+            .iter()
+            .filter(|&(key, r)| {
+                matches!(
+                    self.find_show_for_pid(epoch, key.pid, ProducerId::from_row(r)),
+                    UniqueLookup::Found(_)
+                )
+            })
+            .map(|(&k, &r)| (k, r))
+            .collect();
+        let pool: Vec<(CommitKey, KosmLensRow)> =
+            if !with_show.is_empty() { with_show } else { chosen.into_iter().collect() };
+
+        // Multiple distinct foreign PIDs competing at the same evidence tier are ambiguous.
+        let mut distinct_pids = HashSet::new();
+        for &(key, _) in &pool {
+            distinct_pids.insert(key.pid);
+        }
+        if distinct_pids.len() > 1 {
+            return SurfaceReadLookup::Ambiguous;
+        }
+
+        // Within a single compositor PID (e.g. multiple refreshes displaying the same window surface),
+        // pick the earliest consumer commit deterministically.
+        pool.into_iter()
+            .min_by_key(|&(key, r)| {
+                let commit_ts = self
+                    .commits_by_key
+                    .get(&key)
+                    .and_then(|v| {
+                        v.iter().filter_map(|c| [c.t[0], c.t[2], c.t[3]].into_iter().find(|&t| t > 0)).min()
+                    })
+                    .or_else(|| (r.t[0] > 0).then_some(r.t[0]))
+                    .unwrap_or(u64::MAX);
+                (commit_ts, key.pid, key.commit_no, key.open_serial, key.queue, key.ctx)
+            })
+            .map_or(SurfaceReadLookup::Missing, |(consumer, read_row)| SurfaceReadLookup::Found {
+                consumer,
+                read_row,
+                inferred: is_inferred,
+            })
+    }
 }
 
-/// Per-PID reader analysis built from `frame.read` rows.
+/// Per-PID reader analysis built from `frame.read` rows and host surface-read rows.
 struct PidReadState {
-    /// Producer commit -> earliest reader commit (ordered by DWM's `COMMIT.t[0]` timestamp).
+    /// Producer commit -> earliest reader commit (ordered by compositor's `COMMIT.t[0]` timestamp).
     reader_by_prod: HashMap<ProducerId, ProducerId>,
     /// Frames that share the same reader commit as another frame (never shown on their own).
     shared_reader_frames: HashSet<u64>,
-    /// Highest frame number of this PID that matched a `frame.read` entry.
+    /// Frames that share the same explicit host-tracked surface reader commit as another frame.
+    surf_shared_explicit_frames: HashSet<u64>,
+    /// Frames that share the same inferred host-tracked surface reader commit as another frame.
+    surf_shared_inferred_frames: HashSet<u64>,
+    /// Highest frame number of this PID with verified consumption/display evidence (`frame.read`,
+    /// direct `SHOW` not refused, unique foreign `WAIT` with shown consumer commit, or explicit
+    /// `SURF_READ` with shown consumer commit).
     max_read_frame: Option<u64>,
 }
 
 impl PidReadState {
-    fn build(way_rows: &[GuestWayRow], read_rows: &[GuestReadRow], index: &DeepIndex) -> Self {
+    fn build(pid: u32, way_rows: &[GuestWayRow], read_rows: &[GuestReadRow], index: &DeepIndex) -> Self {
         let order_key = |prod: ProducerId| {
             let ts = index.reader_ts_by_prod.get(&prod).copied().unwrap_or(u64::MAX);
             (ts, prod.commit_no, prod.open_serial, prod.queue, prod.ctx)
@@ -295,12 +430,85 @@ impl PidReadState {
         }
 
         let mut frames_per_reader: HashMap<ProducerId, Vec<u64>> = HashMap::new();
+        let mut frames_per_surf_explicit: HashMap<CommitKey, Vec<u64>> = HashMap::new();
+        let mut frames_per_surf_inferred: HashMap<CommitKey, Vec<u64>> = HashMap::new();
         let mut max_read_frame: Option<u64> = None;
+        let bump = |max: &mut Option<u64>, frame: u64| {
+            *max = Some(max.map_or(frame, |m| m.max(frame)));
+        };
+
         for w in way_rows {
             let prod = ProducerId::from_way(w);
             if let Some(&reader) = reader_by_prod.get(&prod) {
                 frames_per_reader.entry(reader).or_default().push(w.frame);
-                max_read_frame = Some(max_read_frame.map_or(w.frame, |m| m.max(w.frame)));
+                bump(&mut max_read_frame, w.frame);
+                continue;
+            }
+            let CommitLookup::Found(epoch, commit) = index.find_commit(pid, prod) else {
+                continue;
+            };
+            // Mirror branch 2 (`build_comp_and_shown`): stop on Found OR Ambiguous direct SHOW.
+            match index.find_show_for_pid(epoch, commit.pid, prod) {
+                UniqueLookup::Found(show) => {
+                    let refused = matches!(
+                        index.find_shown_for_seq(epoch, show.a),
+                        UniqueLookup::Found(shown) if shown.b == 0
+                    );
+                    if !refused {
+                        bump(&mut max_read_frame, w.frame);
+                    }
+                    continue;
+                }
+                UniqueLookup::Ambiguous => continue,
+                UniqueLookup::Missing => {}
+            }
+            // Mirror branch 3: explicit foreign WAIT.
+            if let Some(list) = index.waits_by_producer.get(&(epoch, prod)) {
+                let mut consumers: HashMap<CommitKey, KosmLensRow> = HashMap::new();
+                for &wr in list {
+                    if wr.pid != commit.pid {
+                        consumers.entry(CommitKey::from_row(epoch, &wr)).or_insert(wr);
+                    }
+                }
+                if !consumers.is_empty() {
+                    if consumers.len() == 1
+                        && let Some((consumer_key, wr)) = consumers.into_iter().next()
+                        && let UniqueLookup::Found(_) = index.find_unique_commit_by_key(consumer_key)
+                        && let UniqueLookup::Found(show) =
+                            index.find_show_for_pid(epoch, wr.pid, ProducerId::from_row(&wr))
+                    {
+                        let refused = matches!(
+                            index.find_shown_for_seq(epoch, show.a),
+                            UniqueLookup::Found(shown) if shown.b == 0
+                        );
+                        if !refused {
+                            bump(&mut max_read_frame, w.frame);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Mirror branch 3b: host surface write -> read lineage.
+            if let SurfaceReadLookup::Found { consumer, read_row, inferred } =
+                index.find_surface_reader(epoch, &commit)
+            {
+                if inferred {
+                    frames_per_surf_inferred.entry(consumer).or_default().push(w.frame);
+                } else {
+                    frames_per_surf_explicit.entry(consumer).or_default().push(w.frame);
+                    if let UniqueLookup::Found(cc) = index.find_unique_commit_by_key(consumer)
+                        && let UniqueLookup::Found(show) =
+                            index.find_show_for_pid(epoch, cc.pid, ProducerId::from_row(&read_row))
+                    {
+                        let refused = matches!(
+                            index.find_shown_for_seq(epoch, show.a),
+                            UniqueLookup::Found(shown) if shown.b == 0
+                        );
+                        if !refused {
+                            bump(&mut max_read_frame, w.frame);
+                        }
+                    }
+                }
             }
         }
 
@@ -312,8 +520,42 @@ impl PidReadState {
                 }
             }
         }
+        let mut surf_shared_explicit_frames = HashSet::new();
+        for (key, frames) in &frames_per_surf_explicit {
+            let reader_prod = ProducerId {
+                ctx: key.ctx,
+                queue: key.queue,
+                open_serial: key.open_serial,
+                commit_no: key.commit_no,
+            };
+            let cross_shared = frames_per_reader.contains_key(&reader_prod);
+            if frames.len() > 1 || cross_shared {
+                for &f in frames {
+                    surf_shared_explicit_frames.insert(f);
+                }
+                if let Some(guest_frames) = frames_per_reader.get(&reader_prod) {
+                    for &f in guest_frames {
+                        shared_reader_frames.insert(f);
+                    }
+                }
+            }
+        }
+        let mut surf_shared_inferred_frames = HashSet::new();
+        for frames in frames_per_surf_inferred.values() {
+            if frames.len() > 1 {
+                for &f in frames {
+                    surf_shared_inferred_frames.insert(f);
+                }
+            }
+        }
 
-        Self { reader_by_prod, shared_reader_frames, max_read_frame }
+        Self {
+            reader_by_prod,
+            shared_reader_frames,
+            surf_shared_explicit_frames,
+            surf_shared_inferred_frames,
+            max_read_frame,
+        }
     }
 }
 
@@ -343,7 +585,7 @@ pub(crate) fn build_deep_events(
             continue;
         }
         let pid_intervals = ctx.merged_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
-        let read_state = PidReadState::build(way_rows, &read_rows, &index);
+        let read_state = PidReadState::build(pid, way_rows, &read_rows, &index);
         let selected = select_frames_to_trace(pid, frames, way_rows, ctx.clock, ctx.overwritten_before_mach);
         if selected.is_empty() {
             continue;
@@ -836,6 +1078,12 @@ fn build_comp_and_shown(
             if start > 0 {
                 obj.insert("start_ms".into(), json!(rel_ms(start)));
                 obj.insert("dur_ms".into(), json!(round_hundredths_ms(end.saturating_sub(start))));
+                if let Some(ge) = game_gpu_end {
+                    obj.insert(
+                        "after_gpu_ms".into(),
+                        json!(round_hundredths_ms_signed(i128::from(start) - i128::from(ge))),
+                    );
+                }
             }
             obj.insert("pid".into(), json!(wait_row.pid));
             if c_gpu_ns > 0 {
@@ -852,8 +1100,81 @@ fn build_comp_and_shown(
         }
     }
 
-    // 4. No reader/direct-show/cross-process-wait link: report "not_shown" only if a later frame
-    // was read, else "not_known".
+    // 3b. Fallback: host-observed surface lineage (`KOSM_HOST_LENS_SURF`: producer `SURF_WRITE`
+    // -> foreign consumer `SURF_READ` sharing `(epoch, mapping_id, surface_gen)`). Used on Linux
+    // composited desktops when a client surface is read by the compositor without a `frame.read`
+    // event or explicit cross-context `WAIT`.
+    match index.find_surface_reader(epoch, commit) {
+        SurfaceReadLookup::Ambiguous => {
+            return (
+                missing_station("not_known", "ambiguous_surface_reader"),
+                missing_station("not_known", "ambiguous_surface_reader"),
+            );
+        }
+        SurfaceReadLookup::Found { consumer: consumer_key, read_row, inferred: is_inferred } => {
+            let is_shared = if is_inferred {
+                read_state.surf_shared_inferred_frames.contains(&cand.frame)
+            } else {
+                read_state.surf_shared_explicit_frames.contains(&cand.frame)
+            };
+            if is_shared {
+                let status = if later_frame_was_read { "not_shown" } else { "not_known" };
+                return (
+                    missing_station(status, "shared_reader_commit"),
+                    missing_station(status, "shared_reader_commit"),
+                );
+            }
+            let cc = match index.find_unique_commit_by_key(consumer_key) {
+                UniqueLookup::Found(cc) => cc,
+                UniqueLookup::Missing => {
+                    return (
+                        missing_station("not_known", "reader_commit_missing"),
+                        missing_station("not_known", "reader_commit_missing"),
+                    );
+                }
+                UniqueLookup::Ambiguous => {
+                    return (
+                        missing_station("not_known", "ambiguous_reader_commit"),
+                        missing_station("not_known", "ambiguous_reader_commit"),
+                    );
+                }
+            };
+            let consumer_id = ProducerId::from_row(&cc);
+            let (_, c_gpu_end, c_gpu_ns, _) = index.commit_gpu_union(epoch, &cc);
+            let start = if cc.t[0] > 0 { cc.t[0] } else { read_row.t[0] };
+            let end = c_gpu_end.or((cc.t[4] > 0).then_some(cc.t[4])).unwrap_or(start);
+            let mut obj = Map::new();
+            if start > 0 {
+                obj.insert("start_ms".into(), json!(rel_ms(start)));
+                obj.insert("dur_ms".into(), json!(round_hundredths_ms(end.saturating_sub(start))));
+                if let Some(ge) = game_gpu_end {
+                    obj.insert(
+                        "after_gpu_ms".into(),
+                        json!(round_hundredths_ms_signed(i128::from(start) - i128::from(ge))),
+                    );
+                }
+            }
+            obj.insert("pid".into(), json!(cc.pid));
+            if c_gpu_ns > 0 {
+                obj.insert("gpu_ms".into(), json!(round_hundredths_ms(c_gpu_ns)));
+            }
+            if is_inferred {
+                obj.insert("inferred".into(), json!(true));
+            }
+            let shown = match index.find_show_for_pid(epoch, cc.pid, consumer_id) {
+                UniqueLookup::Found(show) => {
+                    build_shown_station(show, epoch, cand.present_start_mach, origin, index)
+                }
+                UniqueLookup::Ambiguous => missing_station("not_known", "ambiguous_show_link"),
+                UniqueLookup::Missing => missing_station("not_known", "no_show_link"),
+            };
+            return (Value::Object(obj), shown);
+        }
+        SurfaceReadLookup::Missing => {}
+    }
+
+    // 4. No reader/direct-show/cross-process-wait/surface-read link: report "not_shown" only if a
+    // later frame was read or shown, else "not_known".
     let status = if later_frame_was_read { "not_shown" } else { "not_known" };
     (missing_station(status, "no_reader_link"), missing_station(status, "no_show_link"))
 }
@@ -921,7 +1242,7 @@ fn row_in_deep_window(row: &KosmLensRow, window: Option<(u64, u64)>) -> bool {
             }
         }
         KOSM_HOST_LENS_PASS => row.t[0] > 0 && row.t[2] >= row.t[0] && row.t[0] <= hi && row.t[2] >= lo,
-        KOSM_HOST_LENS_WAIT | KOSM_HOST_LENS_SHOW | KOSM_HOST_LENS_SHOWN => {
+        KOSM_HOST_LENS_WAIT | KOSM_HOST_LENS_SHOW | KOSM_HOST_LENS_SHOWN | KOSM_HOST_LENS_SURF => {
             row.t[0] > 0 && (lo..=hi).contains(&row.t[0])
         }
         _ => false,

@@ -3,12 +3,12 @@ use super::*;
 #[test]
 fn an_exit_code_is_the_programs_or_tells_the_signal() {
     let code = |raw| exit_code(ExitStatus::from_raw(raw));
-    assert_eq!(code(0), 0);
-    assert_eq!(code(7 << 8), 7);
-    assert_eq!(code(255 << 8), 255);
-    assert_eq!(code(libc::SIGKILL), 137);
+    assert_eq!(code(0), (0, None));
+    assert_eq!(code(7 << 8), (7, None));
+    assert_eq!(code(255 << 8), (255, None));
+    assert_eq!(code(libc::SIGKILL), (137, Some(libc::SIGKILL)));
     // With a core dump, which isn't part of the number.
-    assert_eq!(code(libc::SIGSEGV | 0x80), 139);
+    assert_eq!(code(libc::SIGSEGV | 0x80), (139, Some(libc::SIGSEGV)));
 }
 
 #[test]

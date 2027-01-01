@@ -574,17 +574,19 @@ A command in a Linux guest has the user's rights, but none of what a program of 
 
 ### Why a program crashed, hung or drew slowly
 
-With `--lens`, a Windows guest watches the command while it runs: a crash, a hang before its `--timeout`, slow frames, and the video memory it takes. When it ends, `exec` prints one line about it on stderr, after the command's own output:
+With `--lens`, a Windows or Linux guest watches the command while it runs: a crash, a hang before its `--timeout`, slow frames, and the video memory it takes. On Linux, combine `--desktop` with `--lens` for graphical programs so they find the active Wayland/X11 session. When it ends, `exec` prints one line about it on stderr, after the command's own output:
 
 ```sh
 guesthouse-vm exec NAME --timeout 60s --lens --lens-pdb-path 'C:\game\pdb' -- 'C:\game\game.exe'
+guesthouse-vm exec NAME --desktop --timeout 60s --lens --lens-depth deep -- vkcube
 ```
 
 ```text
 guesthouse-vm: Lens: frame_stall in game.exe!Tick, 3480 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow, GPU 14.2 ms of 16.6 ms a frame, GPU-bound
 ```
 
-- `--lens` alone is `--lens auto`: a guest that can't do it, as a Linux one, runs the command without it. With `--lens on` nothing is started there, and the error is `start_failed`. Without the option, or with `--lens off`, nothing is watched.
+- `--lens` alone is `--lens auto`: a guest whose agent does not support Lens runs the command without it. With `--lens on` nothing is started there, and the error is `start_failed`. Without the option, or with `--lens off`, nothing is watched.
+- On Linux guests with an up-to-date `guesthouse-exec-agent`, `pvg` driver, and KosmicKrisp Vulkan driver, `--lens` records Vulkan swapchain presents (`frame.times`, and `frame.way` with `deep`), exact `CNTVCT_EL0` clock alignment, fatal-signal crashes (`crash.dump`), and pre-kill `/proc` wait channels on timeouts (`hang.stacks`). CPU profiling, user stack unwinding, and `.pdb` symbol resolution are Windows-only today (`lens.status` notes `cpu_profile: "unavailable"`, and `bound` cannot distinguish `cpu` from `wait` without a thread profile). OpenGL/Zink paths that do not present through Vulkan swapchains still receive per-process GPU busy % and `gpu.passes`, with `frames: 0`.
 - The first word is what stood out most, in priority order: `crash`, `gpu_stall`, `vram_cap`, `hang`, `render_fault`, `frame_stall`, `program_failed`, or `quiet` for none of them. It is `unknown` if nothing was seen but not everything could be watched. A timeout counts as a hang unless the process that presented the most frames presented one within the last 500 ms. A game can keep drawing while its logic hangs, so in an otherwise quiet run Lens still suggests `inspect hang.stacks` when stacks are available.
 - The line ends with the GPU's part if it is known: how much of a typical frame the GPU worked for the program, and what held the frames up. In a very long run that can be of its last part only, and then the line says `in the last 73 s`.
 - `--lens-depth light|deep` chooses how closely Lens looks, and turns `--lens` on by itself. It can't be given with `--lens off`.
@@ -613,7 +615,7 @@ On a Mac, the graphics helper measures the GPU for as long as a command with `--
   - `starts_estimated` counts work that Metal gave no start for, as some of ray tracing. Its time is then counted from when Metal got it or the work before it ended, whichever was later.
   - `others_busy_pct` is the GPU's work for other programs, such as Windows' own desktop.
 - `render.fault` is a fault of the graphics that Windows or the program may not tell of, with how often it came and when first. The guest sends such events too. With `effect` as `missing`, something was surely left out, lost or replaced, so a picture can be wrong. These are counted in the digest's `faults` and make the signal `render_fault`. With `unclear` it is an error that may mean nothing, as when a program only tries if something works. What happens after the command's end doesn't count, as ending a program interrupts its work.
-- `frame.way`, with `deep`, follows a typical frame and up to five of the slowest from the program to the screen. Its `stations` are `game` (since the frame before), `present` (the call), `handed_to_kosm`, `encoding`, `gpu_wait`, `gpu`, `composition` (Windows draws the desktop with it) and `shown`. A station that isn't known says so and is never guessed. A frame that the guest kept no record of has `not_traced`. Which picture Windows took for the desktop is the newest one at that moment, which is no proof of what the GPU read.
+- `frame.way`, with `deep`, follows a typical frame and up to five of the slowest from the program to the screen. Its `stations` are `game` (since the frame before), `present` (the call), `handed_to_kosm`, `encoding`, `gpu_wait`, `gpu`, `composition` (Windows DWM or the Linux compositor draws the desktop with it; direct scanout uses `direct_flip`) and `shown`. A station that isn't known says so and is never guessed. A frame that the guest kept no record of has `not_traced`. Which picture the compositor took for the desktop is the newest one at that moment (marked `inferred: true` when linked through host surface-generation tracking on bindless compositors), which is no proof of what the GPU read.
 - `gpu.passes`, with `deep`, has the steps that took the GPU the most time: render passes and groups of compute dispatches, by shader, kind and size. `mixed` groups have several shaders, and the one named is that of the biggest dispatch. `unmeasured` is how many have no time. Steps can overlap, so the shares can add up to over 100 %.
 - `gpu.vram`, `gpu.pipelines`, `gpu.present`, `gpu.fault` and `gpu.queue_stall` are of the whole machine and not only of the command: the video memory that Metal has for it, how many of the guest's pipelines were built and how long its work waited for them, the frames the Mac showed, and faults and stalls. Windows only sees a small part of the video memory there, so where the Mac measured more, `vram` in the digest has that, with `source` as `host_metal`.
 

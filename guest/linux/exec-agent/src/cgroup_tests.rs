@@ -167,3 +167,45 @@ fn no_program_gets_the_door_to_its_cgroup() {
         assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
     }
 }
+
+#[test]
+fn collect_pids_discards_truncated_trailing_line_and_caps_count() {
+    let mut pids = Vec::new();
+    parse_cgroup_pids_bytes(b"101\n202\n0\n+55\nbad\n987", true, MAX_CGROUP_PIDS, &mut pids);
+    assert_eq!(pids, vec![101, 202]);
+
+    let mut uncapped = Vec::new();
+    parse_cgroup_pids_bytes(b"101\n202\n987", false, MAX_CGROUP_PIDS, &mut uncapped);
+    assert_eq!(uncapped, vec![101, 202, 987]);
+
+    let mut capped = Vec::new();
+    let many: String = (1..=1200u32).map(|p| format!("{p}\n")).collect();
+    parse_cgroup_pids_bytes(many.as_bytes(), false, MAX_CGROUP_PIDS, &mut capped);
+    assert_eq!(capped.len(), MAX_CGROUP_PIDS);
+    assert_eq!(capped[0], 1);
+    assert_eq!(capped[MAX_CGROUP_PIDS - 1], MAX_CGROUP_PIDS as u32);
+
+    // Build a real file spanning MOST_SHORT_FILE_BYTES mid-PID and verify the partial PID is dropped.
+    // Use 10-digit PIDs (11 bytes/line) so all complete lines stay well under MAX_CGROUP_PIDS.
+    let pretend = Pretend::new(false);
+    let mut text = String::new();
+    let mut n = 1_000_000_000u32;
+    while text.len() + 11 < MOST_SHORT_FILE_BYTES as usize {
+        text.push_str(&format!("{n}\n"));
+        n += 1;
+    }
+    let last_complete = n - 1;
+    while text.len() + 1 < MOST_SHORT_FILE_BYTES as usize {
+        text.push('\n');
+    }
+    text.push_str("123456");
+    assert!(text.len() > MOST_SHORT_FILE_BYTES as usize);
+    let procs_path = pretend.0.join("cgroup.procs");
+    fs::write(&procs_path, &text).unwrap();
+    let mut read_back = Vec::new();
+    read_cgroup_pids(&procs_path, &mut read_back);
+    assert!(read_back.len() < MAX_CGROUP_PIDS);
+    assert_eq!(read_back.last().copied(), Some(last_complete));
+    assert!(!read_back.contains(&123456));
+    assert!(!read_back.contains(&1));
+}

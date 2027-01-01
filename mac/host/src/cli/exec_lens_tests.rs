@@ -73,3 +73,24 @@ fn lens_depth_turns_lens_on_and_rejects_invalid_or_off_combinations() {
         assert!(matches!(parse(&words(bad)), Err(Problem::Usage(_))), "{bad:?}");
     }
 }
+
+#[test]
+fn desktop_option_parses_and_rejects_admin_or_value() {
+    let words = |s: &[&str]| -> Vec<String> { s.iter().map(|w| (*w).to_owned()).collect() };
+
+    let req = parse(&words(&["fedora", "--desktop", "--lens", "on", "--", "vkcube"])).unwrap();
+    assert!(req.desktop);
+    assert!(!req.admin);
+    assert_eq!(req.lens, Some(LensMode::On));
+    let open = req.to_open();
+    assert!(open.desktop);
+    assert!(!open.admin);
+
+    for bad in [
+        &["fedora", "--desktop", "--admin", "--", "vkcube"][..],
+        &["fedora", "--admin", "--desktop", "--", "vkcube"][..],
+        &["fedora", "--desktop=1", "--", "vkcube"][..],
+    ] {
+        assert!(matches!(parse(&words(bad)), Err(Problem::Usage(_))), "{bad:?}");
+    }
+}

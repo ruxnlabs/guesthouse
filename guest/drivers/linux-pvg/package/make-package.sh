@@ -8,6 +8,8 @@
 #   install.sh                          installs the four below (and with --gnome or
 #                                       --plasma one of the last two), says how on /dev/ttyAMA0
 #   guesthouse-guest-agent.py           the Mac's guest helper, put in place of an older one
+#   guesthouse-exec-agent               the v2 exec/copy/Lens agent for Linux guests
+#   guesthouse-exec-agent.service       its systemd unit
 #   pvg-dkms_V_all.deb                  the kernel driver's sources, built by DKMS
 #   pvg-mesa_V_arm64.deb                our Mesa in /opt/pvg-mesa
 #   kosm-mesa_V_arm64.deb               Kosmodrom's Vulkan driver in /opt/kosm-mesa, every
@@ -45,6 +47,8 @@
 #   PVG_KOSM_SPLIT_X86  optional Split-ICD libvulkan_kosm_split.so for x86-64
 #   PVG_KOSM_PANEL   Kosmodrom's window, guesthouse-kosm-panel, built elsewhere for
 #                    the VM's system: it goes into kosm-mesa and the VM builds none
+#   PVG_EXEC_AGENT   guesthouse-exec-agent built elsewhere for the VM's system: it
+#                    goes into the package and the VM builds none
 #   PVG_VM_UP        yes: the build VM runs already
 set -eu
 root=$(cd "$1" && pwd)
@@ -138,14 +142,23 @@ rm -rf "$src"
 $vm ssh 'rm -rf ~/pkg-in && mkdir ~/pkg-in'
 COPYFILE_DISABLE=1 tar -C "$in" -cf - . | $vm ssh 'tar -C ~/pkg-in -xf - 2>/dev/null'
 rm -rf "$in"
-# Kosmodrom's window, when none was handed in: cargo builds it in the VM from
-# the repo at the driver's commit, the whole of it, as cargo reads every
-# member of the workspace.
-if [ ! -f "${PVG_KOSM_PANEL:-}" ]; then
+# Kosmodrom's window and the v2 exec agent, when not handed in: cargo builds
+# them in the VM from the repo at the driver's commit, the whole of it, as cargo
+# reads every member of the workspace.
+need_src=no
+[ ! -f "${PVG_KOSM_PANEL:-}" ] && need_src=yes
+[ ! -f "${PVG_EXEC_AGENT:-}" ] && need_src=yes
+if [ "$need_src" = yes ]; then
 	$vm ssh 'rm -rf ~/panel-src && mkdir ~/panel-src'
 	git -C "$root" archive "$driver" | $vm ssh 'tar -C ~/panel-src -xf -'
+fi
+if [ ! -f "${PVG_KOSM_PANEL:-}" ]; then
 	$vm ssh sh -s < "$here/vm-panel.sh"
 	$vm ssh 'mkdir -p ~/pkg-in/panel && cp ~/panel-out/guesthouse-kosm-panel ~/pkg-in/panel/'
+fi
+exec_agent=${PVG_EXEC_AGENT:-}
+if [ ! -f "$exec_agent" ]; then
+	$vm ssh sh -s < "$here/vm-exec-agent.sh"
 fi
 if [ -n "$pvg_rpm_release" ]; then
 	$vm ssh sh -s < "$here/vm-rpms.sh"
@@ -169,6 +182,14 @@ $vm ssh 'tar -C ~/pkg-out -cf - .' | tar -C "$out" -xf -
 sed -e "s|@VERSION@|$version|" -e "s|@SYSTEM@|$system|" "$here/install.sh" > "$out/install.sh"
 chmod 755 "$out/install.sh"
 pvg_copy_helper "$root" "$out"
+if [ -f "$exec_agent" ]; then
+	pvg_copy_exec_agent "$root" "$out" "$exec_agent"
+else
+	$vm ssh 'tar -C ~/exec-agent-out -cf - guesthouse-exec-agent' | tar -C "$out" -xf -
+	[ -s "$out/guesthouse-exec-agent" ] || { echo "make-package: guesthouse-exec-agent missing or empty" >&2; exit 1; }
+	git -C "$root" show "$driver:guest/linux/exec-agent/guesthouse-exec-agent.service" > "$out/guesthouse-exec-agent.service"
+	pvg_copy_exec_agent "$root" "$out" "$out/guesthouse-exec-agent" "$out/guesthouse-exec-agent.service"
+fi
 pvg_write_manifest "$out" "$version"
 ls -l "$out"
 cat "$out/$pvg_manifest_name"

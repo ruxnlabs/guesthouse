@@ -24,6 +24,7 @@ const TIMEOUT: &str = "--timeout";
 const CWD: &str = "--cwd";
 const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
+const DESKTOP: &str = "--desktop";
 const STDIN: &str = "--stdin";
 const LENS: &str = "--lens";
 const LENS_DEPTH: &str = "--lens-depth";
@@ -43,6 +44,7 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub admin: bool,
+    pub desktop: bool,
     pub stdin: bool,
     pub lens: Option<LensMode>,
     pub lens_depth: Option<LensDepth>,
@@ -61,6 +63,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("cwd", &self.cwd)
             .field("env", &env)
             .field("admin", &self.admin)
+            .field("desktop", &self.desktop)
             .field("stdin", &self.stdin)
             .field("lens", &self.lens)
             .field("lens_depth", &self.lens_depth)
@@ -89,7 +92,7 @@ impl ExecRequest {
             env: self.env.clone(),
             admin: self.admin,
             unprivileged: false,
-            desktop: false,
+            desktop: self.desktop,
             stdin: false,
             timeout_ms: self.timeout_ms,
             lens,
@@ -119,6 +122,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     let mut cwd: Option<&str> = None;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut admin = false;
+    let mut desktop = false;
     let mut stdin = false;
     let mut lens: Option<LensMode> = None;
     let mut lens_depth: Option<LensDepth> = None;
@@ -136,6 +140,10 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
             }
             ADMIN => {
                 admin = true;
+                index += 1;
+            }
+            DESKTOP => {
+                desktop = true;
                 index += 1;
             }
             STDIN => {
@@ -213,7 +221,9 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     LENS => "exec takes --lens or --lens auto|on|off, not --lens=...".to_owned(),
                     LENS_DEPTH => "exec takes --lens-depth light|deep, not --lens-depth=...".to_owned(),
                     LENS_PDB_PATH => "exec takes --lens-pdb-path PATH, not --lens-pdb-path=...".to_owned(),
-                    ADMIN | STDIN | JSON if other.contains('=') => format!("{option} takes no value."),
+                    ADMIN | DESKTOP | STDIN | JSON if other.contains('=') => {
+                        format!("{option} takes no value.")
+                    }
                     _ => format!("exec has no option {option}."),
                 };
                 return Err(Problem::Usage(message));
@@ -244,6 +254,9 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     if command.is_empty() {
         return Err(Problem::Usage("exec needs a non-empty command after --.".into()));
     }
+    if admin && desktop {
+        return Err(Problem::Usage("--admin and --desktop cannot be combined.".into()));
+    }
     if !lens_pdb_paths.is_empty() {
         if lens == Some(LensMode::Off) {
             return Err(Problem::Usage("--lens-pdb-path cannot be combined with --lens off.".into()));
@@ -264,6 +277,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
         cwd: cwd.map(str::to_owned),
         env,
         admin,
+        desktop,
         stdin,
         lens,
         lens_depth,

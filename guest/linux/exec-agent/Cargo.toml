@@ -9,10 +9,19 @@ license-file.workspace = true
 
 # Only meaningful on Linux guests; builds as a stub elsewhere so workspace checks work on every host.
 [target.'cfg(target_os = "linux")'.dependencies]
-# Shared wire format v1 framing, session state, credit accounting, and result types.
+# Shared wire format framing, session state, credit accounting, and result types.
 guesthouse-guest-exec.workspace = true
+# Shared Lens digest trimming, event budgeting, and frame.times encoding.
+guesthouse-lens-capture.workspace = true
+serde_json = "1"
 # User lookup, credential switching (setgroups/setgid/setuid), non-blocking fd polling, and pre_exec cgroup placement.
 libc = "0.2"
+
+[dev-dependencies]
+# Portable Lens feed parser and report builder tests run on every host, including macOS.
+guesthouse-guest-exec.workspace = true
+guesthouse-lens-capture.workspace = true
+serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The host's end of the port, which the tests have an agent die under.

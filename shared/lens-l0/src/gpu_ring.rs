@@ -36,6 +36,12 @@ pub const KOSM_HOST_LENS_SKIP: u32 = 5;
 pub const KOSM_HOST_LENS_PIPE: u32 = 6;
 pub const KOSM_HOST_LENS_PASS: u32 = 7;
 pub const KOSM_HOST_LENS_PART: u32 = 8;
+pub const KOSM_HOST_LENS_SURF: u32 = 9;
+
+pub const KOSM_HOST_LENS_SURF_WRITE: u32 = 1;
+pub const KOSM_HOST_LENS_SURF_READ: u32 = 2;
+pub const KOSM_HOST_LENS_SURF_IMPORTED: u32 = 1 << 0;
+pub const KOSM_HOST_LENS_SURF_INFERRED: u32 = 1 << 1;
 
 pub const KOSM_HOST_LENS_SKIP_PIPELINE: u32 = 1;
 pub const KOSM_HOST_LENS_SKIP_LIBRARY: u32 = 2;

@@ -2636,7 +2636,9 @@ version = "0.28.0"
 dependencies = [
  "guesthouse-agent-broker",
  "guesthouse-guest-exec",
+ "guesthouse-lens-capture",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

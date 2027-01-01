@@ -68,6 +68,7 @@ pub enum State {
     Running,
     Ended {
         exit_code: i64,
+        signal: Option<i32>,
         at: Instant,
     },
     /// It never started, or nobody can say how it ended.
@@ -259,7 +260,10 @@ fn watch(mut command: Command, mut failed_step: PipeReader, time_up: Option<Inst
     *shared.state() = (State::Running, Some(child.id()));
     shared.control.wake.raise();
     match child.wait() {
-        Ok(status) => shared.set(State::Ended { exit_code: exit_code(status), at: Instant::now() }),
+        Ok(status) => {
+            let (exit_code, signal) = exit_code(status);
+            shared.set(State::Ended { exit_code, signal, at: Instant::now() });
+        }
         // The agent was started with its children's ends ignored, so the kernel kept nothing of it.
         Err(error) => {
             let why = format!("how the command ended isn't known: {error}");
@@ -268,12 +272,11 @@ fn watch(mut command: Command, mut failed_step: PipeReader, time_up: Option<Inst
     }
 }
 
-/// The program's own code, which the kernel cuts to 0 to 255, or 128 and the number of the signal that
-/// ended it, as a shell says it.
-fn exit_code(status: ExitStatus) -> i64 {
+/// The program's own code (0 to 255) with `None`, or `128 + signal` with the raw terminating signal.
+fn exit_code(status: ExitStatus) -> (i64, Option<i32>) {
     match (status.code(), status.signal()) {
-        (Some(code), _) => i64::from(code),
-        (None, signal) => SIGNAL_BASE + i64::from(signal.unwrap_or(0)),
+        (Some(code), _) => (i64::from(code), None),
+        (None, signal) => (SIGNAL_BASE + i64::from(signal.unwrap_or(0)), signal),
     }
 }
 

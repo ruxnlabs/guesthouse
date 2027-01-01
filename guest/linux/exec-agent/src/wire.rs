@@ -12,8 +12,8 @@
 
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::v2::{
-    DEFAULT_INITIAL_WINDOW, HelloV2, NO_SESSION, V2FrameDecoder, V2GuestEvent, V2GuestSession,
-    encode_cp_result_v2, encode_exec_result_v2,
+    DEFAULT_INITIAL_WINDOW, FEATURE_LENS_CAPTURE, HelloV2, NO_SESSION, V2FrameDecoder, V2GuestEvent,
+    V2GuestSession, encode_cp_result_v2, encode_exec_result_v2,
 };
 use guesthouse_guest_exec::{
     BrokerEvent, BrokerSession, CpResultPayload, DecodeError, ExecError, ExecResultPayload, Frame,
@@ -50,8 +50,11 @@ impl Protocol {
     /// connection at that, tells those who wait for a command, and connects again. Version 1 says a HELLO of its
     /// own anyway.
     pub fn no_session(self, max_streams: u32) -> Option<Vec<u8>> {
-        let hello =
-            HelloV2::new(max_streams, DEFAULT_INITIAL_WINDOW).of_session(Some(NO_SESSION)).encode().ok()?;
+        let hello = HelloV2::new(max_streams, DEFAULT_INITIAL_WINDOW)
+            .with_feature(FEATURE_LENS_CAPTURE)
+            .of_session(Some(NO_SESSION))
+            .encode()
+            .ok()?;
         (self == Self::V2).then(|| frame_of(FrameType::Hello, 0, &hello))
     }
 
@@ -60,10 +63,29 @@ impl Protocol {
         self == Self::V2 && cancelled_at.is_some_and(|at| at.elapsed() >= HEARD_AFTER_CANCEL)
     }
 
-    /// A RESULT's frame. One that is too long, which only a copy's process could make up, goes without its
-    /// texts.
+    /// A RESULT's frame. If `lens_events` pushes an exec RESULT past the frame payload ceiling,
+    /// drops `lens_events` (incrementing `lens_events_dropped`) before falling back to a stub RESULT.
     pub fn result_frame(self, stream_id: u32, result: &ResultPayload) -> Vec<u8> {
-        let payload = self.encode_result(result).unwrap_or_else(|_| {
+        let payload = self.encode_result(result).unwrap_or_else(|err| {
+            if matches!(err, MessageError::TooLarge { .. })
+                && let ResultPayload::Exec(exec) = result
+                && exec.lens.as_ref().is_some_and(|lens| !lens.lens_events.is_empty())
+            {
+                let mut trimmed = exec.clone();
+                if let Some(lens) = &mut trimmed.lens {
+                    let extra = u32::try_from(lens.lens_events.len()).unwrap_or(u32::MAX);
+                    lens.lens_events.clear();
+                    lens.lens_events_dropped =
+                        Some(lens.lens_events_dropped.unwrap_or(0).saturating_add(extra));
+                    if let Some(digest) = &mut lens.lens_digest {
+                        digest.primary_id = None;
+                        digest.next = None;
+                    }
+                }
+                if let Ok(encoded) = self.encode_result(&ResultPayload::Exec(trimmed)) {
+                    return encoded;
+                }
+            }
             let error = Some(result.error().unwrap_or(ExecError::ConnectionLost));
             let message = Some("how it ended was too long to say".to_owned());
             let short = match result {
@@ -150,7 +172,9 @@ impl Wire {
     pub fn new(protocol: Protocol, max_streams: u32) -> Self {
         match protocol {
             Protocol::V1 => Self::V1 { session: BrokerSession::new(max_streams), max_streams },
-            Protocol::V2 => Self::V2(V2GuestSession::new(max_streams, DEFAULT_INITIAL_WINDOW)),
+            Protocol::V2 => Self::V2(
+                V2GuestSession::new(max_streams, DEFAULT_INITIAL_WINDOW).with_feature(FEATURE_LENS_CAPTURE),
+            ),
         }
     }
 
@@ -257,4 +281,78 @@ fn frame_of(kind: FrameType, stream_id: u32, payload: &[u8]) -> Vec<u8> {
 /// Every hasher std makes has random keys of its own.
 fn new_session_id() -> u64 {
     RandomState::new().build_hasher().finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guesthouse_guest_exec::v2::decode_exec_result_v2;
+    use guesthouse_guest_exec::{LensDigest, LensResult, LensSignal};
+    use serde_json::json;
+
+    #[test]
+    fn oversized_result_clears_dangling_digest_references() {
+        let mut events = Vec::new();
+        for i in 0..40 {
+            events.push(json!({
+                "id": format!("g1-{i}"),
+                "kind": "frame.times",
+                "payload": "x".repeat(2048),
+            }));
+        }
+        let result = ResultPayload::Exec(ExecResultPayload {
+            exit_code: Some(0),
+            lens: Some(Box::new(LensResult {
+                clock_sync: None,
+                lens_digest: Some(LensDigest {
+                    signal: LensSignal::FrameStall,
+                    run_id: "r-1".to_owned(),
+                    primary_id: Some("g1-0".to_owned()),
+                    exception: None,
+                    own_frame: None,
+                    threads: None,
+                    frames: None,
+                    gpu: None,
+                    faults: None,
+                    hotspots: Vec::new(),
+                    vram: None,
+                    alloc_hotspots: Vec::new(),
+                    next: Some("inspect frame.times".to_owned()),
+                }),
+                lens_events: events,
+                lens_events_dropped: Some(2),
+            })),
+            ..Default::default()
+        });
+
+        // Protocol V1 (FrameDecoder starts waiting for a HELLO frame first)
+        let mut v1_decoder = FrameDecoder::new();
+        let hello_bytes = encode_hello(&Hello::new(1, 1));
+        let mut hello_slice = hello_bytes.as_slice();
+        assert!(v1_decoder.next_frame(&mut hello_slice).unwrap().is_some());
+        let v1_bytes = Protocol::V1.result_frame(1, &result);
+        let mut slice = v1_bytes.as_slice();
+        let v1_frame = v1_decoder.next_frame(&mut slice).unwrap().unwrap();
+        let ResultPayload::Exec(v1_exec) = ResultPayload::decode(&v1_frame.payload).unwrap() else {
+            panic!("expected exec result");
+        };
+        let v1_lens = v1_exec.lens.expect("digest preserved after dropping lens_events");
+        assert!(v1_lens.lens_events.is_empty());
+        assert_eq!(v1_lens.lens_events_dropped, Some(42));
+        let v1_digest = v1_lens.lens_digest.expect("digest present");
+        assert_eq!(v1_digest.primary_id, None);
+        assert_eq!(v1_digest.next, None);
+
+        // Protocol V2
+        let v2_bytes = Protocol::V2.result_frame(1, &result);
+        let mut slice = v2_bytes.as_slice();
+        let v2_frame = V2FrameDecoder::new().next_frame(&mut slice).unwrap().unwrap();
+        let v2_decoded = decode_exec_result_v2(&v2_frame.payload).unwrap();
+        let v2_lens = v2_decoded.payload.lens.expect("digest preserved after dropping lens_events");
+        assert!(v2_lens.lens_events.is_empty());
+        assert_eq!(v2_lens.lens_events_dropped, Some(42));
+        let v2_digest = v2_lens.lens_digest.expect("digest present");
+        assert_eq!(v2_digest.primary_id, None);
+        assert_eq!(v2_digest.next, None);
+    }
 }

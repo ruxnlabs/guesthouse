@@ -39,6 +39,8 @@ mod desktop;
 mod dir_copy;
 #[cfg(target_os = "linux")]
 mod exec;
+#[cfg(any(target_os = "linux", test))]
+mod lens;
 #[cfg(target_os = "linux")]
 mod link;
 #[cfg(target_os = "linux")]

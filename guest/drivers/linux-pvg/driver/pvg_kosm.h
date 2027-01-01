@@ -478,6 +478,8 @@ int kosm_pieces_mmap(const struct kosm_pieces *pieces, struct vm_area_struct *vm
 void *kosm_pieces_vmap(const struct kosm_pieces *pieces, u64 size);
 
 /* pvg_kosm_wait.c: who waits, fences and gates. */
+bool kosm_producer_live(struct pvg_kosm *kosm, const struct pvg_show_wait *w);
+void kosm_surface_set_writer(struct pvg_surface *surface, const struct pvg_show_wait *writer);
 void kosm_ctx_wait_bits(struct pvg_kosm_ctx *ctx);
 void kosm_ctx_signal_locked(struct pvg_kosm_ctx *ctx, int error);
 bool kosm_ctx_wake(struct pvg_kosm_ctx *ctx, int error, bool force);
