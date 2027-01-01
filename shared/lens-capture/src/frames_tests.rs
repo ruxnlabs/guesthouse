@@ -17,6 +17,7 @@ fn own_code_frame_attribution_skips_system_and_hex_frames_with_stack0_fallback()
         "imgui_vram_d3d11.exe!ImGui::UnregisterFontAtlas (imgui.cpp:42)".into(),
     ];
     assert!(is_system_frame("d3d11.dll+0x123"));
+    assert!(is_system_frame("D3D12Core.dll+0x1EBAF0"));
     assert!(is_system_frame("dxgi.dll+0x456"));
     assert!(is_system_frame("dxgmms2.sys+0x900"));
     assert!(is_system_frame("nvwgf2umx.dll+0x200"));

@@ -54,6 +54,7 @@ pub fn classify_signal(input: &DigestInput) -> LensSignal {
 pub fn build_digest(input: DigestInput) -> LensDigest {
     let signal = classify_signal(&input);
     let frames = input.frames.map(|mut f| {
+        f.p50_ms = sanitize_opt_ms(f.p50_ms);
         f.p95_ms = sanitize_opt_ms(f.p95_ms);
         f.max_ms = sanitize_opt_ms(f.max_ms);
         f

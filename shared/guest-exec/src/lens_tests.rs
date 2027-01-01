@@ -114,7 +114,13 @@ fn lens_result_round_trips_and_omits_empty_fields() {
                 exception: None,
                 own_frame: Some("game.exe!Tick".into()),
                 threads: Some(4),
-                frames: Some(DigestFrames { count: 120, p95_ms: Some(16.9), max_ms: Some(48.2), spikes: 3 }),
+                frames: Some(DigestFrames {
+                    count: 120,
+                    p50_ms: Some(16.6),
+                    p95_ms: Some(16.9),
+                    max_ms: Some(48.2),
+                    spikes: 3,
+                }),
                 hotspots: vec![DigestHotspot {
                     frame: "game.exe!Tick".into(),
                     on_ms: Some(28.1),
@@ -134,6 +140,7 @@ fn lens_result_round_trips_and_omits_empty_fields() {
     assert_eq!(decoded.payload, rich);
     let val: Value = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(val["lens_digest"]["signal"], "frame_stall");
+    assert_eq!(val["lens_digest"]["frames"]["p50_ms"], 16.6);
     assert!(val["lens_digest"].get("possible_causes").is_none());
     assert_eq!(val["lens_events_dropped"], 2);
 }
@@ -188,7 +195,7 @@ fn lens_digest_deserializes_partial_specs_payloads_and_u64_counters() {
     let parsed: LensDigest = serde_json::from_value(raw).unwrap();
     assert_eq!(
         parsed.frames,
-        Some(DigestFrames { count: big, p95_ms: None, max_ms: Some(51.2), spikes: big })
+        Some(DigestFrames { count: big, p50_ms: None, p95_ms: None, max_ms: Some(51.2), spikes: big })
     );
     assert_eq!(
         parsed.hotspots,
@@ -200,6 +207,7 @@ fn lens_digest_deserializes_partial_specs_payloads_and_u64_counters() {
         vec![DigestAlloc { frame: "game.exe!CreateTex".into(), mb: 256, count: big }]
     );
     let encoded = serde_json::to_string(&parsed).unwrap();
+    assert!(!encoded.contains("p50_ms"), "{encoded}");
     assert!(!encoded.contains("p95_ms"), "{encoded}");
     assert!(!encoded.contains("off_ms"), "{encoded}");
     assert!(!encoded.contains("peak_mb"), "{encoded}");

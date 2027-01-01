@@ -38,7 +38,13 @@ fn digest_precedence_and_600_byte_hard_cap_with_zero_possible_causes() {
         exception: Some(format!("0xC0000005 Bearer supersecret {}", "X".repeat(200))),
         own_frame: Some(format!("game.exe!{}::Tick", "Ä".repeat(120))),
         threads: Some(64),
-        frames: Some(DigestFrames { count: 10_000, p95_ms: Some(18.4), max_ms: Some(210.5), spikes: 42 }),
+        frames: Some(DigestFrames {
+            count: 10_000,
+            p50_ms: Some(16.7),
+            p95_ms: Some(18.4),
+            max_ms: Some(210.5),
+            spikes: 42,
+        }),
         hotspots: (0..8)
             .map(|i| DigestHotspot {
                 frame: format!("module{i}.dll!LongSymbolName_{}", "Ö".repeat(80)),
@@ -70,6 +76,7 @@ fn numbers_that_are_none_are_left_out() {
         frame_stall: true,
         frames: Some(DigestFrames {
             count: 10,
+            p50_ms: Some(f64::INFINITY),
             p95_ms: Some(f64::NAN),
             max_ms: Some(f64::INFINITY),
             spikes: 1,
@@ -82,6 +89,7 @@ fn numbers_that_are_none_are_left_out() {
         ..DigestInput::default()
     };
     let digest = build_digest(bad_floats);
+    assert_eq!(digest.frames.unwrap().p50_ms, None);
     assert_eq!(digest.frames.unwrap().p95_ms, None);
     assert_eq!(digest.frames.unwrap().max_ms, None);
     assert_eq!(digest.hotspots[0].on_ms, None);
@@ -103,7 +111,13 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
         frame_stall: true,
         primary_id: Some("g4272-2".into()),
         own_frame: Some(stall_top.into()),
-        frames: Some(DigestFrames { count: 179, p95_ms: Some(18.0), max_ms: Some(38.9), spikes: 6 }),
+        frames: Some(DigestFrames {
+            count: 179,
+            p50_ms: Some(16.7),
+            p95_ms: Some(18.0),
+            max_ms: Some(38.9),
+            spikes: 6,
+        }),
         hotspots: vec![
             DigestHotspot { frame: stall_top.into(), on_ms: Some(3.0), off_ms: Some(88.1) },
             DigestHotspot { frame: stall_2nd.into(), on_ms: Some(9.0), off_ms: Some(74.4) },

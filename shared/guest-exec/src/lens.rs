@@ -177,6 +177,12 @@ pub struct DigestFrames {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_finite_f64"
     )]
+    pub p50_ms: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
     pub p95_ms: Option<f64>,
     #[serde(
         default,
@@ -191,6 +197,7 @@ pub struct DigestFrames {
 impl PartialEq for DigestFrames {
     fn eq(&self, other: &Self) -> bool {
         self.count == other.count
+            && opt_canonical_f64_bits(self.p50_ms) == opt_canonical_f64_bits(other.p50_ms)
             && opt_canonical_f64_bits(self.p95_ms) == opt_canonical_f64_bits(other.p95_ms)
             && opt_canonical_f64_bits(self.max_ms) == opt_canonical_f64_bits(other.max_ms)
             && self.spikes == other.spikes
