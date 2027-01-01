@@ -92,8 +92,10 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
   `left_out`, `stand_in`, `call_failed`, `device_lost`, `pipeline_failed`, `unsupported`
   and `dxmt_error`. Each site reports immediately, then at most once per second
   for that kind. Further occurrences or a Present after the deadline report
-  the accumulated repeats. Device teardown and FreeLibrary flush pending counts
-  early. Process termination can still lose repeats. After 512 sites each kind
+  the accumulated repeats. The last Direct3D device to close in the process
+  and FreeLibrary flush pending counts early. Closing a probe device leaves
+  the other devices' counts alone. Process termination can still lose repeats.
+  After 512 sites each kind
   gets its own overflow counter. Lens also checks DXGI Present results and keeps
   the first example and total reported count per kind in `render.fault`.
   Several layers can report the same failure.
@@ -101,8 +103,10 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
   `queue:u16`, `open_serial:u32`, `commit_no:u64`, and in v1 `present_tid:u32` and
   `present_qpc:u64`. For asynchronous D3D11, winemetal matches the Win32
   event passed to Flush1 with the queue event ID and value signalled by the
-  encoder. The writer is captured as soon as both are known, before the next
-  chunk can reuse the surface. This can be after Present returns.
+  encoder. This can be after Present returns. Winemetal keeps the last 256
+  signals by full event ID. A higher value suffices when the history shows
+  where the queue crossed the requested value. A later write to the surface
+  before the match, or an uncertain crossing, leaves the frame without a row.
   Lens matches the original thread and timestamp inside a DXGI Present of the
   same process and uses its one-based Present_Start number in `frame.way`.
   Each packed row lists PID, frame, start and end QPC, context, queue, open serial
@@ -120,13 +124,24 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
   whether the compositor's result reached the display.
 
 Lens uses a separate `GuesthouseLensRender` ETW session for this provider so
-its system-wide traffic has its own buffers. Early faults can precede a job
-notification, and readers such as `dwm.exe` are outside the command. The
-agent holds up to 64 early faults for five seconds and accepts a process's
-late events only through its reported exit time. A deep capture keeps a read only
-when its producer matches all four fields of a `FrameCommit` already seen for
-a different PID in the command. Missing shared GPU synchronization, a missing
-or late producer event, or an unstable entry can leave a frame without a read.
+its system-wide traffic has its own per-processor buffers. If the session is
+unavailable, `lens.status` says so and DXGI and kernel capture continue.
+When a run ends while another continues, Lens flushes all active sessions
+and allows their consumers up to 250 ms in total to finish the buffers.
+
+Early faults can precede a job notification. The agent holds up to 64 for
+five seconds, at most eight per PID. Events must follow both the start of
+the run and process creation and fall no later than the reported exit. When
+Windows cannot give the creation time, the agent uses the first observation
+instead. If the job reuses a retired process number, `lens.status` reports
+the gap. The frame timeline can describe only the first process with that PID.
+
+Readers such as `dwm.exe` are outside the command. A deep capture keeps a read
+only when its producer matches all four fields of a `FrameCommit` for a different
+PID in the command. The agent can match up to 256 reads that arrived first,
+within 1.5 s of the corresponding commit. Missing shared GPU synchronization,
+a missing or late producer event, or an unstable entry can leave a frame
+without a read.
 Each `frame.read` row has the eight numbers above in that order. Repeated
 composition keeps the first three distinct reader commits and the latest one.
 Lens samples `frame.way` and its matching reads together. It adds the eight
@@ -136,7 +151,9 @@ up to 16 KiB including envelopes. Under pressure Lens thins the regular
 sample first, then repeated reads, then the number of long intervals per
 process. A shortfall of available DXGI or matching driver events can leave
 gaps. The two streams can arrive in either order. The agent holds at most
-2,048 unmatched records from each.
+2,048 unmatched records from each. To allow for a presenting thread moving
+between processors, it orders up to 4,096 DXGI start and stop records by QPC
+over a window of 1.5 s. A full queue can shorten this window.
 
 In `render.fault`, `effect` is `missing` for `left_out`, `stand_in`, `device_lost`,
 `pipeline_failed` and `unsupported`. Only these kinds count towards the digest's
