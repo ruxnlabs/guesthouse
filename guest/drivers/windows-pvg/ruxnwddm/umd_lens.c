@@ -113,10 +113,11 @@ static SRWLOCK rate_lock = SRWLOCK_INIT;
 // synchronization turned off. A later commit on some other queue or surface
 // must never be substituted for it. DXMT uses Kosmodrom queue zero.
 struct writer {
-	ULONG64 token, commit;
+	ULONG64 token, commit, generation;
 	ULONG ctx, serial;
 };
 static struct writer writers[128];
+static ULONG64 generation;
 // Only winemetal uses these. Each DXMT queue encodes its chunks in order.
 // A Flush1 can bind the Win32 event before or after its chunk was encoded.
 struct pending_frame {
@@ -128,9 +129,11 @@ struct pending_frame {
 static struct pending_frame pending_frames[64];
 struct signal {
 	ULONG event;
-	ULONG64 value;
+	ULONG64 value, generation;
 };
-static struct signal signals[128];
+#define SIGNAL_HISTORY 256
+static struct signal signals[SIGNAL_HISTORY];
+static unsigned signal_next;
 static SRWLOCK writer_lock = SRWLOCK_INIT;
 static LONG64 frames;
 
@@ -336,7 +339,7 @@ void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit)
 	}
 	struct writer *w = &writers[slot];
 	if (lens_enabled(LENS_DEEP) && (w->token != token || w->ctx != ctx || w->serial != serial || w->commit < commit))
-		*w = (struct writer){token, commit, ctx, serial};
+		*w = (struct writer){token, commit, ++generation, ctx, serial};
 	ReleaseSRWLockExclusive(&writer_lock);
 }
 
@@ -351,13 +354,13 @@ void lens_begin(struct lens_present *p, ULONG64 token)
 	p->qpc = qpc.QuadPart;
 }
 
-static struct frame_data frame_locked(const struct lens_present *p)
+static struct frame_data frame_locked(const struct lens_present *p, ULONG64 through)
 {
 	struct frame_data data = {1, p->frame, 0, 0, 0, 0, p->tid, p->qpc};
 
 	for (unsigned i = 0; i < ARRAYSIZE(writers); ++i) {
 		const struct writer *w = &writers[i];
-		if (p->token && w->token == p->token) {
+		if (p->token && w->token == p->token && w->generation <= through) {
 			data.ctx = (USHORT)w->ctx;
 			data.open_serial = w->serial;
 			data.commit_no = w->commit;
@@ -377,7 +380,7 @@ void lens_present(const struct lens_present *p)
 	if (exiting())
 		return;
 	AcquireSRWLockShared(&writer_lock);
-	struct frame_data data = frame_locked(p);
+	struct frame_data data = frame_locked(p, generation);
 	ReleaseSRWLockShared(&writer_lock);
 	emit_frame(&data);
 }
@@ -407,18 +410,49 @@ void lens_arm(HANDLE handle, const struct lens_present *p)
 	ReleaseSRWLockExclusive(&writer_lock);
 }
 
+// Keep the full event id and the writer generation at each signal. A
+// bind may arrive several chunks later. A jump counts only when we saw
+// the previous, lower value. An evicted crossing or an overwritten image
+// is an unknown dependency, never evidence for a newer frame.
+static BOOL reached_locked(const struct pending_frame *f, struct frame_data *data)
+{
+	const struct signal *crossing = NULL;
+	for (unsigned n = 1; n <= SIGNAL_HISTORY; ++n) {
+		const struct signal *s = &signals[(signal_next - n) % SIGNAL_HISTORY];
+		if (s->event != f->event)
+			continue;
+		if (s->value < f->value) {
+			if (!crossing)
+				return FALSE;
+			*data = frame_locked(&f->present, crossing->generation);
+			return TRUE;
+		}
+		crossing = s;
+	}
+	if (crossing && crossing->value == f->value)
+		*data = frame_locked(&f->present, crossing->generation);
+	return crossing != NULL;
+}
+
 // With a handle, Flush1 is binding its event under the immediate context
 // lock. Otherwise this is the encoder, after publishing the chunk's writes
-// and before it can encode the next chunk. The second of the two snapshots
-// the writer. Waiting for the CPU wake could instead pick a later frame.
+// and before it can encode the next chunk.
 void lens_sync(HANDLE handle, ULONG id, ULONG64 value)
 {
-	struct signal *s = &signals[id % ARRAYSIZE(signals)];
 	if (!id || exiting())
 		return;
 	AcquireSRWLockExclusive(&writer_lock);
-	if (!handle)
-		*s = (struct signal){id, value};
+	if (!lens_enabled(LENS_DEEP)) {
+		ReleaseSRWLockExclusive(&writer_lock);
+		return;
+	}
+	if (!handle) {
+		if (!value) // a new event reused the id
+			for (unsigned i = 0; i < SIGNAL_HISTORY; ++i)
+				if (signals[i].event == id)
+					signals[i].event = 0;
+		signals[signal_next++ % SIGNAL_HISTORY] = (struct signal){id, value, generation};
+	}
 	for (unsigned i = 0; i < ARRAYSIZE(pending_frames); ++i) {
 		struct pending_frame *f = &pending_frames[i];
 		if (!f->handle)
@@ -431,14 +465,12 @@ void lens_sync(HANDLE handle, ULONG id, ULONG64 value)
 		} else if (f->event != id) {
 			continue;
 		}
-		if (!value) {
-			f->handle = NULL; // a new event reused the id
+		struct frame_data data = {0};
+		if (value && !reached_locked(f, &data))
 			continue;
-		}
-		if (s->event != id || s->value != f->value)
-			continue;
-		struct frame_data data = frame_locked(&f->present);
 		f->handle = NULL;
+		if (!data.commit_no)
+			continue;
 		ReleaseSRWLockExclusive(&writer_lock);
 		emit_frame(&data);
 		if (handle)

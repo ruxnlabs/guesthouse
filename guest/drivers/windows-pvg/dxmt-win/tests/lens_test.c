@@ -221,6 +221,36 @@ int main(void)
 	__atomic_store_n(&lens_keywords, 3, __ATOMIC_RELAXED);
 	lens_sync(ev1, 23, 101);
 	assert(events == 536);
+	// Another event with the same low bits must not replace this one.
+	lens_arm(ev1, &first);
+	lens_sync(NULL, 23 + 128, 0);
+	lens_sync(NULL, 23 + 128, 105);
+	lens_sync(ev1, 23, 101);
+	assert(events == 537 && payload[17] == 12);
+	// A later chunk has signalled without changing the image.
+	lens_arm(ev1, &first);
+	lens_writer(17, 7, 3, 13);
+	lens_sync(NULL, 23, 102);
+	lens_sync(NULL, 23, 103);
+	lens_sync(ev1, 23, 102);
+	assert(events == 538 && payload[17] == 13);
+	// Values can skip the exact target. The first crossing is enough.
+	lens_arm(ev1, &first);
+	lens_sync(ev1, 23, 104);
+	lens_writer(17, 7, 3, 14);
+	lens_sync(NULL, 23, 105);
+	assert(events == 539 && payload[17] == 14);
+	// But a writer after that crossing is never evidence for this frame.
+	lens_arm(ev1, &first);
+	lens_writer(17, 7, 3, 15);
+	lens_sync(NULL, 23, 106);
+	lens_writer(17, 7, 3, 16);
+	lens_sync(NULL, 23, 107);
+	lens_sync(ev1, 23, 106);
+	lens_sync(NULL, 23, 108);
+	assert(events == 539);
+	for (unsigned i = 0; i < ARRAYSIZE(pending_frames); ++i)
+		assert(pending_frames[i].handle != ev1);
 	omitted("ending");
 	assert(due_ms);
 	// Another DLL can tear down a device during ExitProcess before
@@ -235,6 +265,6 @@ int main(void)
 	lens_unregister(TRUE);
 	assert(registered && !lens_keywords);
 	omitted("process exit");
-	assert(events == 536);
+	assert(events == 539);
 	puts("Lens: schemas, keywords, fault rates, UTF-8, per-surface commits and reads passed");
 }
