@@ -141,14 +141,49 @@ int main(void)
 	text[121] = 0;
 	LENS_FAULT(LENS_CALL_FAILED, text);
 	assert(events == 10 && bytes == 127 && payload[125] == 'A' && !payload[126]);
+	// Fill the table of distinct sites. A later fault of each kind
+	// still needs its own first report.
+	static char sites[520];
+	control(NULL, 0, 0, 0, 0, NULL, NULL);
+	control(NULL, 1, 4, 1, 0, NULL, NULL);
+	for (unsigned i = 0; i < 512; i++)
+		lens_fault(LENS_DXMT_ERROR, &sites[i], "different sites");
+	assert(events == 522);
+	for (unsigned k = 1; k <= 7; ++k)
+		lens_fault(k, &sites[512 + k], "overflow");
+	assert(events == 529);
+	strcpy(text, "overflow tail");
+	lens_fault(LENS_DEVICE_LOST, &sites[519], text);
+	lens_fault(LENS_DEVICE_LOST, &sites[519], text);
+	strcpy(text, "unrelated");
+	now += 999;
+	lens_flush_faults(FALSE);
+	assert(events == 529);
+	++now;
+	lens_flush_faults(FALSE);
+	assert(events == 530 && payload[1] == LENS_DEVICE_LOST && payload[2] == 2);
+	assert(!strcmp((char *)payload + 6, "overflow tail"));
+	lens_flush_faults(FALSE);
+	assert(events == 530 && !due_ms);
+
+	control(NULL, 0, 0, 0, 0, NULL, NULL);
+	control(NULL, 1, 4, 1, 0, NULL, NULL);
+	omitted("first");
+	omitted("second");
+	omitted("third");
+	lens_flush_faults(TRUE);
+	assert(events == 532 && payload[2] == 2 && !due_ms);
+	omitted("on unload");
 	lens_unregister(FALSE);
-	assert(events == 10);
+	assert(events == 533 && payload[2] == 1 && !due_ms);
 	assert(!registered && !lens_keywords);
 	lens_register();
 	control(NULL, 1, 4, 3, 0, NULL, NULL);
+	omitted("ending");
+	assert(due_ms);
 	lens_unregister(TRUE);
 	assert(registered && !lens_keywords);
 	omitted("process exit");
-	assert(events == 10);
+	assert(events == 533);
 	puts("Lens: schemas, keywords, fault rates, UTF-8, per-surface commits and reads passed");
 }

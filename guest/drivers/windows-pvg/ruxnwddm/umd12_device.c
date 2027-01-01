@@ -69,6 +69,8 @@ void APIENTRY umd12_destroy_device(D3D12DDI_HDEVICE h)
 		ID3D12Device_Release(dev->inner);
 		dev->inner = NULL;
 	}
+	if (lens_enabled(LENS_LIGHT))
+		umd_flush_faults(TRUE);
 	if (dev->lock_ready) {
 		DeleteCriticalSection(&dev->lock);
 		dev->lock_ready = FALSE;

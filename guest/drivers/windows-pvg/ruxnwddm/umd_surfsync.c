@@ -88,6 +88,8 @@ static LONG64 sync_spin_ticks;		// ~1 ms of Yield/SwitchToThread
 static LONG64 sync_timeout_ticks;	// ~62 ms bounded wait
 static LONG sync_my_pid;
 static LONG sync_gpu_disabled;
+typedef void (*FLUSH_FAULTS)(BOOL all);
+static FLUSH_FAULTS flush_winemetal;
 static KOSM_GET_IDENTITY kosm_get_identity;
 static KOSM_LAST_COMMIT kosm_last_commit;
 static KOSM_QUEUE_WAIT_CTX kosm_queue_wait_ctx;
@@ -263,6 +265,8 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 {
 	if (!winemetal)
 		return;
+	__atomic_store_n(&flush_winemetal, (FLUSH_FAULTS)(void *)GetProcAddress(winemetal, "RuxnLensFlush"),
+			 __ATOMIC_RELEASE);
 	kosm_get_identity = (KOSM_GET_IDENTITY)(void *)GetProcAddress(winemetal, "RuxnKosmGetContextIdentity");
 	kosm_last_commit = (KOSM_LAST_COMMIT)(void *)GetProcAddress(winemetal, "RuxnKosmLastCommit");
 	kosm_queue_wait_ctx = (KOSM_QUEUE_WAIT_CTX)(void *)GetProcAddress(winemetal, "RuxnKosmQueueWaitCtx");
@@ -271,6 +275,16 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 		(KOSM_SET_SURFACE_COMMIT_NOTIFY)(void *)GetProcAddress(winemetal, "RuxnKosmSetSurfaceCommitNotify");
 	if (kosm_set_surface_commit_notify)
 		kosm_set_surface_commit_notify(surfsync_on_kosm_commit);
+}
+
+// Each library owns its own registration and counts. Both inner device
+// loaders retain the winemetal module for the lifetime of the process.
+void umd_flush_faults(BOOL all)
+{
+	FLUSH_FAULTS flush = __atomic_load_n(&flush_winemetal, __ATOMIC_ACQUIRE);
+	lens_flush_faults(all);
+	if (flush)
+		flush(all);
 }
 
 static BOOL gpu_sync_identity(unsigned int *ctx, unsigned int *serial,

@@ -98,10 +98,16 @@ static void write_event(UCHAR opcode, ULONG keyword, const void *meta, ULONG siz
 // variable contents. A storm of slightly different messages costs one slot.
 struct rate {
 	const void *place;
-	ULONG kind, count;
+	ULONG kind, bytes;
 	ULONG64 last;
+	struct fault_data pending;
 };
-static struct rate rates[512];
+// The last seven slots take overflow by kind so a flood of one kind
+// cannot silence the first device loss, missing draw, etc.
+#define RATE_SITES 512
+static struct rate rates[RATE_SITES + LENS_DXMT_ERROR];
+// Earliest time to check the table, or zero with no pending repeats.
+static _Alignas(8) ULONG64 due_ms;
 static SRWLOCK rate_lock = SRWLOCK_INIT;
 
 // Last committed write to each surface in this process, even with display
@@ -140,6 +146,7 @@ static void NTAPI enabled(LPCGUID source, ULONG control, UCHAR level, ULONGLONG 
 		AcquireSRWLockExclusive(&rate_lock);
 		for (unsigned i = 0; i < ARRAYSIZE(rates); ++i)
 			rates[i].place = NULL;
+		__atomic_store_n(&due_ms, 0, __ATOMIC_RELAXED);
 		ReleaseSRWLockExclusive(&rate_lock);
 	}
 }
@@ -161,6 +168,8 @@ void lens_register(void)
 void lens_unregister(BOOL process_exit)
 {
 	// At process exit the owner of any of these locks may have been killed.
+	if (!process_exit)
+		lens_flush_faults(TRUE);
 	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
 	if (process_exit)
 		return;
@@ -174,41 +183,14 @@ void lens_unregister(BOOL process_exit)
 	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
 }
 
-void lens_fault(unsigned kind, const void *place, const char *detail)
+static ULONG fault_payload(struct fault_data *data, unsigned kind, const char *detail, ULONG count)
 {
-	struct fault_data data;
-	ULONG i = 0;
-	ULONG start = (ULONG)(((ULONG_PTR)place >> 3) ^ (kind * 131u));
-	ULONG64 now;
-	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR || exiting())
-		return;
-	AcquireSRWLockExclusive(&rate_lock);
-	now = GetTickCount64();
-	for (; i < ARRAYSIZE(rates); ++i) {
-		struct rate *r = &rates[(start + i) % ARRAYSIZE(rates)];
-
-		if (r->place && (r->place != place || r->kind != kind))
-			continue;
-		if (r->place && now - r->last < 1000) {
-			if (r->count != 0xffffffffu)
-				r->count++;
-			ReleaseSRWLockExclusive(&rate_lock);
-			return;
-		}
-		data.count = !r->place ? 1 : r->count == 0xffffffffu ? 0xffffffffu : r->count + 1;
-		r->place = place;
-		r->kind = kind;
-		r->last = now;
-		r->count = 0;
-		break;
-	}
-	ReleaseSRWLockExclusive(&rate_lock);
-	if (i == ARRAYSIZE(rates))
-		return;
-	data.version = 1;
-	data.kind = (UCHAR)kind;
+	ULONG i;
+	data->version = 1;
+	data->kind = (UCHAR)kind;
+	data->count = count;
 	for (i = 0; i < 120 && detail[i]; ++i)
-		data.detail[i] = detail[i];
+		data->detail[i] = detail[i];
 	if (i == 120 && (detail[i] & 0xc0) == 0x80) {
 		ULONG start = i - 1;
 		while (start && (detail[start] & 0xc0) == 0x80)
@@ -218,8 +200,80 @@ void lens_fault(unsigned kind, const void *place, const char *detail)
 		if (start + width > i)
 			i = start;
 	}
-	data.detail[i] = 0;
-	write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, 6 + i + 1);
+	data->detail[i] = 0;
+	return 6 + i + 1;
+}
+
+// Under rate_lock. A slot can only have one outstanding deadline.
+static void schedule(ULONG64 when)
+{
+	ULONG64 due = __atomic_load_n(&due_ms, __ATOMIC_RELAXED);
+	if (!due || when < due)
+		__atomic_store_n(&due_ms, when, __ATOMIC_RELAXED);
+}
+
+void lens_fault(unsigned kind, const void *place, const char *detail)
+{
+	struct fault_data data;
+	ULONG start = (ULONG)(((ULONG_PTR)place >> 3) ^ (kind * 131u));
+	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR || exiting())
+		return;
+	AcquireSRWLockExclusive(&rate_lock);
+	ULONG64 now = GetTickCount64();
+	struct rate *r = &rates[RATE_SITES + kind - 1];
+	for (unsigned i = 0; i < RATE_SITES; ++i) {
+		struct rate *slot = &rates[(start + i) % RATE_SITES];
+		if (!slot->place || (slot->place == place && slot->kind == kind)) {
+			r = slot;
+			break;
+		}
+	}
+	ULONG count = r->place ? r->pending.count : 0;
+	if (r->place && now - r->last < 1000) {
+		if (!count) {
+			// A temporary diagnostic won't be valid at the next Present.
+			r->bytes = fault_payload(&r->pending, kind, detail, 1);
+			schedule(r->last + 1000);
+		} else if (count != 0xffffffffu) {
+			++r->pending.count;
+		}
+		ReleaseSRWLockExclusive(&rate_lock);
+		return;
+	}
+	r->place = place;
+	r->kind = kind;
+	r->last = now;
+	r->pending.count = 0;
+	ReleaseSRWLockExclusive(&rate_lock);
+	ULONG bytes = fault_payload(&data, kind, detail, count == 0xffffffffu ? count : count + 1);
+	write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, bytes);
+}
+
+void lens_flush_faults(BOOL all)
+{
+	ULONG64 due = __atomic_load_n(&due_ms, __ATOMIC_RELAXED);
+	if (!due || exiting() || (!all && GetTickCount64() < due))
+		return;
+	AcquireSRWLockExclusive(&rate_lock);
+	__atomic_store_n(&due_ms, 0, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < ARRAYSIZE(rates); ++i) {
+		struct rate *r = &rates[i];
+		if (!r->place || !r->pending.count)
+			continue;
+		ULONG64 now = GetTickCount64();
+		if (!all && now - r->last < 1000) {
+			schedule(r->last + 1000);
+			continue;
+		}
+		struct fault_data data = r->pending;
+		ULONG bytes = r->bytes;
+		r->last = now;
+		r->pending.count = 0;
+		ReleaseSRWLockExclusive(&rate_lock);
+		write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, bytes);
+		AcquireSRWLockExclusive(&rate_lock);
+	}
+	ReleaseSRWLockExclusive(&rate_lock);
 }
 
 void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit)

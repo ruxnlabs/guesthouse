@@ -146,6 +146,8 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 	BOOL said;
 	LONG frame;
 
+	if (lens_enabled(LENS_LIGHT))
+		umd_flush_faults(FALSE);
 	if (!out)
 		return;
 	umd_zero(out, sizeof(*out));

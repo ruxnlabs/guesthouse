@@ -183,6 +183,8 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	BOOL fill_cpu = FALSE, to_window, wait;
 	HRESULT hr;
 
+	if (lens_enabled(LENS_LIGHT))
+		umd_flush_faults(FALSE);
 	if (umd_inner_work_lost(dev))
 		return D3DDDIERR_DEVICEREMOVED;
 

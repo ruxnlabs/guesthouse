@@ -253,6 +253,8 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 		umd11_stats_log(dev, "end");
 	if (dev->inner)
 		umd_inner_destroy(dev);
+	if (lens_enabled(LENS_LIGHT))
+		umd_flush_faults(TRUE);
 	umd_log("DestroyDevice draws", dev->draws);
 	umd_frame_cap_end(&dev->frame_cap);
 	umd_note(dev, UMD_NOTE_DRAW, dev->draws);

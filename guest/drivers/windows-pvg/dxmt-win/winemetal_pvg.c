@@ -86,6 +86,11 @@ __declspec(dllexport) unsigned WINAPI RuxnWorkLost(void)
 	return (unsigned)work_lost;
 }
 
+__declspec(dllexport) void RuxnLensFlush(BOOL all)
+{
+	lens_flush_faults(all);
+}
+
 // Optional entry point used by DXMT's logger and by checks before work is
 // dropped. The address identifies a site, never part of the text sent out.
 __declspec(dllexport) void RuxnLensFault(unsigned kind, const void *site, const char *line)
