@@ -19,12 +19,12 @@ fn slow_frame() -> RawCapture {
         image_paths: HashMap::from([(GAME, r"C:\game\game.exe".to_owned())]),
         ..RawCapture::default()
     };
-    raw.fold(0, FoldEvent::Present);
-    raw.fold(MS, FoldEvent::Switch { old: None, new: Some(1) });
-    raw.fold(90 * MS, FoldEvent::Switch { old: Some((1, Leaves::Ready)), new: None });
-    raw.fold(91 * MS, FoldEvent::Switch { old: None, new: Some(1) });
-    raw.fold(91 * MS, FoldEvent::Stack { tid: 1, of: 91 * MS, addrs: vec![WAIT, TICK, 0x1020] });
-    raw.fold(100 * MS, FoldEvent::Present);
+    raw.fold(42, 0, FoldEvent::Present);
+    raw.fold(42, MS, FoldEvent::Switch { old: None, new: Some(1) });
+    raw.fold(42, 90 * MS, FoldEvent::Switch { old: Some((1, Leaves::Ready)), new: None });
+    raw.fold(42, 91 * MS, FoldEvent::Switch { old: None, new: Some(1) });
+    raw.fold(42, 91 * MS, FoldEvent::Stack { tid: 1, of: 91 * MS, addrs: vec![WAIT, TICK, 0x1020] });
+    raw.fold(42, 100 * MS, FoldEvent::Present);
     raw.finish();
     raw
 }

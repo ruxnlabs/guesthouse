@@ -221,6 +221,20 @@ pub fn finalize_capture(
         ));
     }
 
+    for window in &frame_report.times {
+        let ts = super::clock::qpc_to_unix_ns(window.from_qpc, &clock_sync);
+        events.push(make_v1_event(
+            make_event_id(),
+            ts,
+            Some(ts),
+            "guest",
+            vm_label,
+            "frame.times",
+            Some(window.pid),
+            None,
+            json!(window),
+        ));
+    }
     let mut vram_notable = false;
     if let Some(vram) = vram_summary
         && (vram.peak_bytes > 0 || vram.total_allocs > 0 || vram.live_bytes > 0)

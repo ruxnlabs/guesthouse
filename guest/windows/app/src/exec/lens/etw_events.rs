@@ -231,7 +231,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             if let Some((of, _, tid, addrs)) = parse_stackwalk_64(user_data)
                 && !addrs.is_empty()
             {
-                raw.fold(qpc, FoldEvent::Stack { tid, of, addrs });
+                raw.fold(s_pid, qpc, FoldEvent::Stack { tid, of, addrs });
             }
         }
         return;
@@ -257,7 +257,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                 if !is_whole && ip != 0 && ip < USER_MODE_ADDR_LIMIT {
                     addrs.push(ip);
                 }
-                raw.fold(qpc, FoldEvent::Sample { tid: s_tid, addrs, is_whole });
+                raw.fold(real_pid, qpc, FoldEvent::Sample { tid: s_tid, addrs, is_whole });
             }
         }
         return;
@@ -267,10 +267,11 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
         if let Some(th) = parse_thread_lifecycle(user_data) {
             for sub in runs.values() {
                 let mut raw = lock(&sub.raw);
-                let had_it = opcode == 1 && lock(&sub.tid_to_pid).remove(&th.tid).is_some();
-                if had_it {
+                if opcode == 1
+                    && let Some(old_pid) = lock(&sub.tid_to_pid).remove(&th.tid)
+                {
                     // The number was another thread's of the run.
-                    raw.fold(qpc, stops(th.tid, Leaves::Gone));
+                    raw.fold(old_pid, qpc, stops(th.tid, Leaves::Gone));
                 }
                 if raw.pids.contains(&th.pid) {
                     sub.add_thread(th.tid, th.pid);
@@ -285,7 +286,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             for sub in runs.values() {
                 let mut raw = lock(&sub.raw);
                 if sub.thread_ends(th.tid, th.pid) {
-                    raw.fold(qpc, stops(th.tid, Leaves::Ends));
+                    raw.fold(th.pid, qpc, stops(th.tid, Leaves::Ends));
                 }
             }
         }
@@ -305,10 +306,11 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                     continue;
                 }
                 let mut raw = lock(&sub.raw);
-                let old = raw.pids.contains(&old_pid).then_some((cs.old_tid, cs.old_leaves));
-                let new = raw.pids.contains(&new_pid).then_some(cs.new_tid);
-                if old.is_some() || new.is_some() {
-                    raw.fold(qpc, FoldEvent::Switch { old, new });
+                if raw.pids.contains(&old_pid) {
+                    raw.fold(old_pid, qpc, stops(cs.old_tid, cs.old_leaves));
+                }
+                if raw.pids.contains(&new_pid) {
+                    raw.fold(new_pid, qpc, FoldEvent::Switch { old: None, new: Some(cs.new_tid) });
                 }
             }
         }
@@ -322,7 +324,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             let mut raw = lock(&sub.raw);
             if raw.pids.contains(&pid) {
                 sub.add_thread(tid, pid);
-                raw.fold(qpc, FoldEvent::Present);
+                raw.fold(pid, qpc, FoldEvent::Present);
             }
         }
         return;

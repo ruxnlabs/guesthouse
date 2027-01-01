@@ -484,3 +484,42 @@ fn a_busy_second_does_not_cost_the_frames_that_come_at_its_end() {
     let frames = folder.report(name_of).frames.unwrap();
     assert_eq!((folder.dropped(), frames.count, frames.spikes, frames.max_ms), (0, 59, 0, Some(16.0)));
 }
+
+#[test]
+fn interleaved_processes_keep_their_own_presents_and_thread_time() {
+    let mut folder = FrameFolder::default();
+    let mut push = |pid, at, event| folder.push_for(pid, at * MS, event, &mut innermost);
+    for at in [0u64, 10, 20] {
+        push(7, at, FoldEvent::Present);
+    }
+    for at in [5, 70] {
+        push(9, at, FoldEvent::Present);
+    }
+    // Thread 1 runs twice in the first frame and on into the second.
+    push(7, 0, comes(1));
+    push(7, 4, leaves(1, Leaves::Waits));
+    push(7, 7, comes(1));
+    push(7, 16, leaves(1, Leaves::Ends));
+    // Another thread is busier in the second. Its time does not add to thread 1's.
+    push(7, 10, comes(2));
+    push(7, 19, leaves(2, Leaves::Ready));
+    push(9, 0, comes(3));
+    push(9, 55, leaves(3, Leaves::Ready));
+    folder.finish(&mut innermost);
+    let r = folder.report(name_of);
+    assert_eq!(r.frames.unwrap().count, 3);
+    assert_eq!(r.frames.unwrap().spikes, 1);
+    assert_eq!(r.busiest_thread_ms, Some(9.0)); // median of 7, 9 and 50
+    assert_eq!(r.to_event_data(33.3)["busiest_thread_ms"], 9.0);
+    assert_eq!(r.times.len(), 2);
+    assert_eq!(r.times[0].pid, 7);
+    assert_eq!(r.times[0].offsets_ns(), Some(vec![0, 10 * MS, 20 * MS]));
+    assert_eq!(r.times[1].pid, 9);
+    assert_eq!(r.times[1].offsets_ns(), Some(vec![0, 65 * MS]));
+}
+
+#[test]
+fn no_switches_give_no_cpu_estimate_and_a_thread_that_never_stops_is_not_invented() {
+    let r = report([(0, FoldEvent::Present), (MS, comes(7)), (8 * MS, FoldEvent::Present)]);
+    assert!(!r.to_event_data(33.3).as_object().unwrap().contains_key("busiest_thread_ms"));
+}

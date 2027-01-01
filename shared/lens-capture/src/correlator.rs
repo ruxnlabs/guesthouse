@@ -26,6 +26,8 @@ pub struct CorrelatedHotspot {
 #[derive(Debug, Clone, Default)]
 pub struct FrameProfileReport {
     pub frames: Option<DigestFrames>,
+    pub times: Vec<crate::frame_times::FrameTimes>,
+    pub busiest_thread_ms: Option<f64>,
     pub hotspots: Vec<CorrelatedHotspot>,
     pub slow_frame_count: u64,
     pub normal_frame_count: u64,
@@ -41,7 +43,7 @@ impl FrameProfileReport {
     }
 
     pub fn to_event_data(&self, slow_frame_ms: f64) -> Value {
-        json!({
+        let mut data = json!({
             "slow_frame_ms": round1(slow_frame_ms),
             "frames": self.frames.as_ref().map(|f| json!({
                 "count": f.count,
@@ -60,7 +62,11 @@ impl FrameProfileReport {
                 "slow_share": h.slow_share,
                 "normal_share": h.normal_share,
             })).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(ms) = self.busiest_thread_ms {
+            data["busiest_thread_ms"] = json!(ms);
+        }
+        data
     }
 }
 

@@ -90,9 +90,9 @@ impl RawCapture {
     }
 
     /// Counts an event of a frame or a thread that happened at `qpc`.
-    pub fn fold(&mut self, qpc: u64, event: FoldEvent) {
+    pub fn fold(&mut self, pid: u32, qpc: u64, event: FoldEvent) {
         let Self { folder, places, modules, .. } = self;
-        folder.push(qpc, event, &mut |addrs| places.place_of(modules, addrs));
+        folder.push_for(pid, qpc, event, &mut |addrs| places.place_of(modules, addrs));
     }
 
     /// Counts the events that were still held, once no more can come.

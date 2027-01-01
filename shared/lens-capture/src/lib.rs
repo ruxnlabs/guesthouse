@@ -4,6 +4,7 @@ pub mod budget;
 pub mod correlator;
 pub mod digest;
 pub mod fold;
+pub mod frame_times;
 pub mod frames;
 pub mod pdb_policy;
 pub mod scrub;

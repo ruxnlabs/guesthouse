@@ -17,7 +17,7 @@
 use crate::correlator::{CorrelatedHotspot, FrameProfileReport, rank};
 use crate::frames::{FrameName, UNKNOWN_FRAME};
 use guesthouse_guest_exec::{DigestFrames, LensOpen};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The address that stands for a place nothing is known of.
 pub const UNKNOWN_ADDR: u64 = 0;
@@ -32,6 +32,7 @@ const STEP_MS: u64 = 250;
 const MAX_HELD: usize = 524_288;
 /// The most frames a run has. At 1000 a second that is a quarter of an hour.
 const MAX_FRAMES: usize = 1 << 20;
+const MAX_PRESENTERS: usize = 64;
 /// The most places that are told apart. What is spent at any more counts as spent at an unknown one.
 const MAX_ADDRS: usize = 65_536;
 /// How many of a thread's stops wait for their stacks at a time. Windows walks a stack only when the thread gets
@@ -82,6 +83,7 @@ impl FoldEvent {
     }
 }
 
+type ThreadId = (u32, u32); // process and thread
 type Span = (u64, u64);
 
 /// A thread's last time on a processor and its time without one after that, which both go to one place.
@@ -100,6 +102,8 @@ enum Now {
 
 #[derive(Debug)]
 struct Thread {
+    /// Index and sum of this thread's slices in the last frame in which it ran.
+    busy: (usize, u64),
     now: Now,
     /// What only lacks the stack, the last one at the end.
     rests: Vec<Rest>,
@@ -158,38 +162,62 @@ impl Places {
 
 /// The frames so far, and what was spent where in them.
 #[derive(Debug, Default)]
-struct Frames {
+struct Timeline {
     /// When each frame was done, in order. A frame goes from one to the next.
     done: Vec<u64>,
     /// How much of the time up to each of them was in slow frames.
     slow_until: Vec<u64>,
+    /// Longest time on one thread so far, per interval. The last is still open.
+    busiest: Vec<u64>,
+    /// For the frame that is not done yet, so that nobody knows which of the two it is.
+    open: Places,
+}
+
+#[derive(Debug, Default)]
+struct Frames {
+    // All processes share the same caps for frame history and completed work.
+    timelines: BTreeMap<u32, Timeline>,
+    count: usize,
+    open_places: usize,
     slow_from: u64,
     slow: Places,
     normal: Places,
-    /// For the frame that is not done yet, so that nobody knows which of the two it is.
-    open: Places,
-    /// For the time before the first frame.
     before: Places,
 }
 
-impl Frames {
-    fn present(&mut self, at: u64) -> bool {
-        if self.done.len() >= MAX_FRAMES {
-            return false;
+impl Timeline {
+    /// Switches are counted in time order. A span known only at switch out can
+    /// cover several completed frames. No wait for the stack is needed here.
+    fn ran(&mut self, thread: &mut Thread, from: u64, to: u64) {
+        let start = self.done.partition_point(|&at| at <= from).saturating_sub(1);
+        for i in start..self.done.len() {
+            let begin = self.done[i].max(from);
+            if begin >= to {
+                break;
+            }
+            let end = self.done.get(i + 1).copied().unwrap_or(to).min(to);
+            if thread.busy.0 != i {
+                thread.busy = (i, 0);
+            }
+            thread.busy.1 += end - begin;
+            self.busiest[i] = self.busiest[i].max(thread.busy.1);
         }
+    }
+
+    fn present(&mut self, at: u64, slow_from: u64, slow: &mut Places, normal: &mut Places) {
         let mut slow_until = 0;
         if let (Some(&last), Some(&until)) = (self.done.last(), self.slow_until.last()) {
             let took = at - last;
-            let is_slow = took > self.slow_from;
+            let is_slow = took > slow_from;
             slow_until = until + if is_slow { took } else { 0 };
-            let places = if is_slow { &mut self.slow } else { &mut self.normal };
+            let places = if is_slow { slow } else { normal };
             for (addr, spent) in self.open.0.drain() {
                 places.at(addr).join(spent);
             }
         }
         self.done.push(at);
         self.slow_until.push(slow_until);
-        true
+        self.busiest.push(0);
     }
 
     /// How much of the time up to `at` was in slow frames that are done.
@@ -202,21 +230,56 @@ impl Frames {
             _ => until,
         }
     }
+}
+
+impl Frames {
+    fn present(&mut self, pid: u32, at: u64) -> bool {
+        if self.count >= MAX_FRAMES
+            || (self.timelines.len() >= MAX_PRESENTERS && !self.timelines.contains_key(&pid))
+        {
+            return false;
+        }
+        self.count += 1;
+        let line = self.timelines.entry(pid).or_default();
+        self.open_places -= line.open.0.len();
+        line.present(at, self.slow_from, &mut self.slow, &mut self.normal);
+        if line.open.0.capacity() > MAX_ADDRS / MAX_PRESENTERS {
+            line.open = Places::default();
+        }
+        true
+    }
+
+    fn durations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.timelines.values().flat_map(|t| t.done.windows(2).map(|w| w[1] - w[0]))
+    }
 
     /// Counts a time that is over.
-    fn spend(&mut self, (from, to): Span, kind: Kind, addr: u64) {
-        let first = self.done.first().copied().unwrap_or(u64::MAX);
+    fn spend(&mut self, pid: u32, (from, to): Span, kind: Kind, addr: u64) {
+        let Some(line) = self.timelines.get_mut(&pid) else {
+            self.before.at(addr).add(kind, to - from);
+            return;
+        };
+        let first = line.done[0];
         if from < first.min(to) {
             self.before.at(addr).add(kind, first.min(to) - from);
         }
-        let Some(&last) = self.done.last() else { return };
+        let Some(&last) = line.done.last() else { return };
         let from = from.max(first);
         if to > last.max(from) {
-            self.open.at(addr).add(kind, to - last.max(from));
+            let places = &mut line.open.0;
+            let addr =
+                if self.open_places < MAX_ADDRS || places.contains_key(&addr) { addr } else { UNKNOWN_ADDR };
+            places
+                .entry(addr)
+                .or_insert_with(|| {
+                    self.open_places += 1;
+                    Spent::default()
+                })
+                .add(kind, to - last.max(from));
         }
         let to = to.min(last);
         if to > from {
-            let slow = self.slow_before(to) - self.slow_before(from);
+            let slow = line.slow_before(to) - line.slow_before(from);
             if slow > 0 {
                 self.slow.at(addr).add(kind, slow);
             }
@@ -231,20 +294,21 @@ impl Frames {
 #[derive(Debug)]
 pub struct FrameFolder {
     ticks_per_ms: f64,
+    freq: u64,
     hold: u64,
     step: u64,
     sample: u64,
     /// Whether the switches are all there is to know the running time from.
     has_no_samples: bool,
     slow_frame_ms: f64,
-    held: Vec<(u64, FoldEvent)>,
+    held: Vec<(u64, u32, FoldEvent)>,
     newest: u64,
     /// Everything up to here is counted already.
     counted: Option<u64>,
     /// When to count the next of them.
     next: u64,
     dropped: u32,
-    threads: HashMap<u32, Thread>,
+    threads: HashMap<ThreadId, Thread>,
     frames: Frames,
 }
 
@@ -268,6 +332,7 @@ impl FrameFolder {
         let ticks_per_ms = ticks_per_s as f64 / 1_000.0;
         Self {
             ticks_per_ms,
+            freq: ticks_per_s,
             hold: ticks(HOLD_MS),
             step: ticks(STEP_MS),
             sample: ticks(SAMPLE_MS),
@@ -294,9 +359,21 @@ impl FrameFolder {
 
     /// Takes in what happened at `at`. `place_of` says which address of a callstack stands for it.
     pub fn push(&mut self, at: u64, event: FoldEvent, place_of: &mut impl FnMut(&[u64]) -> u64) {
+        self.push_for(0, at, event, place_of);
+    }
+
+    /// Count an event in one process. Split a switch between processes into
+    /// its two halves before passing it here.
+    pub fn push_for(
+        &mut self,
+        pid: u32,
+        at: u64,
+        event: FoldEvent,
+        place_of: &mut impl FnMut(&[u64]) -> u64,
+    ) {
         if let FoldEvent::Switch { old: old @ Some(_), new: new @ Some(_) } = event {
-            self.push(at, FoldEvent::Switch { old, new: None }, place_of);
-            return self.push(at, FoldEvent::Switch { old: None, new }, place_of);
+            self.push_for(pid, at, FoldEvent::Switch { old, new: None }, place_of);
+            return self.push_for(pid, at, FoldEvent::Switch { old: None, new }, place_of);
         }
         if self.counted.is_some_and(|counted| at < counted) {
             self.dropped = self.dropped.saturating_add(1);
@@ -306,7 +383,7 @@ impl FrameFolder {
             self.next = at.saturating_add(self.hold + self.step);
         }
         self.newest = self.newest.max(at);
-        self.held.push((at, event));
+        self.held.push((at, pid, event));
         if self.newest >= self.next {
             self.next = self.newest.saturating_add(self.step);
             self.count_until(self.newest.saturating_sub(self.hold), place_of);
@@ -321,53 +398,53 @@ impl FrameFolder {
     /// Counts what is left. Nothing may come after it.
     pub fn finish(&mut self, place_of: &mut impl FnMut(&[u64]) -> u64) {
         self.count_until(u64::MAX, place_of);
-        for (_, mut thread) in std::mem::take(&mut self.threads) {
-            self.settle(&mut thread);
+        for ((pid, _), mut thread) in std::mem::take(&mut self.threads) {
+            self.settle(pid, &mut thread);
             // How long it stands there is not known, and most such threads have nothing to do. Nor is it how long
             // one still runs that was not seen to stop, as it may be that this was missed long ago.
             if let Now::Stands { on, addr, .. } = thread.now {
-                self.ran(on, addr.unwrap_or(UNKNOWN_ADDR));
+                self.ran(pid, on, addr.unwrap_or(UNKNOWN_ADDR));
             }
         }
     }
 
     fn sort(&mut self) {
         // Stable, as it is fast for what comes in few ordered pieces.
-        self.held.sort_by_key(|(at, event)| (*at, event.order()));
+        self.held.sort_by_key(|(at, _, event)| (*at, event.order()));
     }
 
     fn count_until(&mut self, until: u64, place_of: &mut impl FnMut(&[u64]) -> u64) {
         self.sort();
-        let later = self.held.split_off(self.held.partition_point(|&(at, _)| at <= until));
-        for (at, event) in std::mem::replace(&mut self.held, later) {
-            self.count(at, event, place_of);
+        let later = self.held.split_off(self.held.partition_point(|&(at, _, _)| at <= until));
+        for (at, pid, event) in std::mem::replace(&mut self.held, later) {
+            self.count(pid, at, event, place_of);
         }
         self.counted = self.counted.max(Some(until));
     }
 
-    fn count(&mut self, at: u64, event: FoldEvent, place_of: &mut impl FnMut(&[u64]) -> u64) {
+    fn count(&mut self, pid: u32, at: u64, event: FoldEvent, place_of: &mut impl FnMut(&[u64]) -> u64) {
         match event {
             FoldEvent::Present => {
-                if !self.frames.present(at) {
+                if !self.frames.present(pid, at) {
                     self.dropped = self.dropped.saturating_add(1);
                 }
             }
             FoldEvent::Switch { old, new } => {
                 if let Some((tid, leaves)) = old {
-                    self.stops(at, tid, leaves);
+                    self.stops(at, (pid, tid), leaves);
                 }
                 if let Some(tid) = new {
-                    self.starts(at, tid);
+                    self.starts(at, (pid, tid));
                 }
             }
             FoldEvent::Sample { tid, addrs, is_whole } => {
                 let addr = place_of(&addrs);
                 if is_whole {
-                    return self.sampled(at, addr);
+                    return self.sampled(pid, at, addr);
                 }
-                let before = self.thread(tid, at).and_then(|thread| thread.sample.replace((at, addr)));
+                let before = self.thread((pid, tid), at).and_then(|thread| thread.sample.replace((at, addr)));
                 if let Some((at, addr)) = before {
-                    self.sampled(at, addr);
+                    self.sampled(pid, at, addr);
                 }
             }
             FoldEvent::Stack { tid, of, addrs } => {
@@ -375,16 +452,16 @@ impl FrameFolder {
                 if addrs.is_empty() {
                     return;
                 }
-                let Some(thread) = self.threads.get_mut(&tid) else { return };
+                let Some(thread) = self.threads.get_mut(&(pid, tid)) else { return };
                 let place = place_of(&addrs);
                 if thread.sample.is_some_and(|(at, _)| at == of) {
                     thread.sample = None;
-                    return self.sampled(of, place);
+                    return self.sampled(pid, of, place);
                 }
                 let is_of_it = |rest: &Rest| rest.off.0 <= of && of <= rest.off.1;
                 if let Some(at) = thread.rests.iter().position(is_of_it) {
                     let rest = thread.rests.remove(at);
-                    self.rested(rest, place);
+                    self.rested(pid, rest, place);
                 } else if let Now::Stands { since, addr, .. } = &mut thread.now
                     && *since <= of
                 {
@@ -395,16 +472,17 @@ impl FrameFolder {
     }
 
     /// The thread, which is taken to run since `at` if it was not seen before.
-    fn thread(&mut self, tid: u32, at: u64) -> Option<&mut Thread> {
+    fn thread(&mut self, tid: ThreadId, at: u64) -> Option<&mut Thread> {
         if self.threads.len() >= MAX_THREADS && !self.threads.contains_key(&tid) {
             self.dropped = self.dropped.saturating_add(1);
             return None;
         }
-        let new = || Thread { now: Now::Runs { since: at }, rests: Vec::new(), sample: None };
+        let new = || Thread { busy: (0, 0), now: Now::Runs { since: at }, rests: Vec::new(), sample: None };
         Some(self.threads.entry(tid).or_insert_with(new))
     }
 
-    fn stops(&mut self, at: u64, tid: u32, leaves: Leaves) {
+    fn stops(&mut self, at: u64, tid: ThreadId, leaves: Leaves) {
+        let pid = tid.0;
         let is_ready = match leaves {
             Leaves::Waits => false,
             Leaves::Ready => true,
@@ -418,23 +496,33 @@ impl FrameFolder {
                 if let Now::Stands { on, .. } = &mut thread.now {
                     *on = (since < at).then_some((since, at));
                 }
+                if let Some(line) = self.frames.timelines.get_mut(&pid) {
+                    line.ran(self.threads.get_mut(&tid).unwrap(), since, at);
+                }
             }
             // It came and went again unseen, so since when it ran is not known.
-            Now::Stands { on, addr, .. } => self.ran(on, addr.unwrap_or(UNKNOWN_ADDR)),
+            Now::Stands { on, addr, .. } => self.ran(pid, on, addr.unwrap_or(UNKNOWN_ADDR)),
         }
     }
 
-    fn ends(&mut self, at: u64, tid: u32, is_now: bool) {
+    fn ends(&mut self, at: u64, tid: ThreadId, is_now: bool) {
+        let pid = tid.0;
         let Some(mut thread) = self.threads.remove(&tid) else { return };
-        self.settle(&mut thread);
+        self.settle(pid, &mut thread);
         match thread.now {
-            Now::Runs { since } if is_now => self.ran(Some((since, at)), UNKNOWN_ADDR),
+            Now::Runs { since } if is_now => {
+                if let Some(line) = self.frames.timelines.get_mut(&pid) {
+                    line.ran(&mut thread, since, at);
+                }
+                self.ran(pid, Some((since, at)), UNKNOWN_ADDR);
+            }
             Now::Runs { .. } => {}
-            Now::Stands { on, addr, .. } => self.ran(on, addr.unwrap_or(UNKNOWN_ADDR)),
+            Now::Stands { on, addr, .. } => self.ran(pid, on, addr.unwrap_or(UNKNOWN_ADDR)),
         }
     }
 
-    fn starts(&mut self, at: u64, tid: u32) {
+    fn starts(&mut self, at: u64, tid: ThreadId) {
+        let pid = tid.0;
         let Some(thread) = self.thread(tid, at) else { return };
         // One that already runs was switched out unseen.
         let Now::Stands { on, since, is_ready, addr } =
@@ -444,39 +532,39 @@ impl FrameFolder {
         };
         let rest = Rest { on, off: (since, at), is_ready };
         if let Some(addr) = addr {
-            return self.rested(rest, addr);
+            return self.rested(pid, rest, addr);
         }
         thread.rests.push(rest);
         if thread.rests.len() > MAX_RESTS {
             let oldest = thread.rests.remove(0);
-            self.rested(oldest, UNKNOWN_ADDR);
+            self.rested(pid, oldest, UNKNOWN_ADDR);
         }
     }
 
     /// Counts what of a thread still waited for its stack.
-    fn settle(&mut self, thread: &mut Thread) {
+    fn settle(&mut self, pid: u32, thread: &mut Thread) {
         for rest in std::mem::take(&mut thread.rests) {
-            self.rested(rest, UNKNOWN_ADDR);
+            self.rested(pid, rest, UNKNOWN_ADDR);
         }
         if let Some((at, innermost)) = thread.sample.take() {
-            self.sampled(at, innermost);
+            self.sampled(pid, at, innermost);
         }
     }
 
-    fn rested(&mut self, Rest { on, off, is_ready }: Rest, addr: u64) {
-        self.ran(on, addr);
-        self.frames.spend(off, if is_ready { Kind::Ready } else { Kind::Off }, addr);
+    fn rested(&mut self, pid: u32, Rest { on, off, is_ready }: Rest, addr: u64) {
+        self.ran(pid, on, addr);
+        self.frames.spend(pid, off, if is_ready { Kind::Ready } else { Kind::Off }, addr);
     }
 
-    fn ran(&mut self, span: Option<Span>, addr: u64) {
+    fn ran(&mut self, pid: u32, span: Option<Span>, addr: u64) {
         if let Some(span) = span.filter(|_| self.has_no_samples) {
-            self.frames.spend(span, Kind::On, addr);
+            self.frames.spend(pid, span, Kind::On, addr);
         }
     }
 
-    fn sampled(&mut self, at: u64, addr: u64) {
+    fn sampled(&mut self, pid: u32, at: u64, addr: u64) {
         if !self.has_no_samples {
-            self.frames.spend((at, at.saturating_add(self.sample)), Kind::On, addr);
+            self.frames.spend(pid, (at, at.saturating_add(self.sample)), Kind::On, addr);
         }
     }
 
@@ -490,8 +578,16 @@ impl FrameFolder {
         };
         // Only what is in slow frames is ever said, or without frames what is in the whole run. The others are
         // for telling whether it is always there.
-        let Frames { slow, normal, open, before, done, .. } = &self.frames;
-        let (first, then) = if done.len() < 2 { (before, open) } else { (slow, normal) };
+        let Frames { slow, normal, before, .. } = &self.frames;
+        let mut opened = Places::default();
+        let (first, then) = if self.frames.durations().next().is_none() {
+            for (&addr, &spent) in self.frames.timelines.values().flat_map(|t| &t.open.0) {
+                opened.at(addr).join(spent);
+            }
+            (before, &opened)
+        } else {
+            (slow, normal)
+        };
         let then_only = ranked(then).into_iter().filter(|(_, addr)| !first.0.contains_key(addr));
         let addrs = ranked(first).into_iter().chain(then_only).map(|(_, addr)| addr);
         addrs.filter(|&addr| addr != UNKNOWN_ADDR).take(most).collect()
@@ -500,7 +596,7 @@ impl FrameFolder {
     /// The report, with each place by its name. Places of one name count as one.
     pub fn report(&self, mut name_of: impl FnMut(u64) -> FrameName) -> FrameProfileReport {
         let ms = |ticks: u64| ticks as f64 / self.ticks_per_ms;
-        let durations = self.frames.done.windows(2).map(|pair| ms(pair[1] - pair[0]));
+        let durations = self.frames.durations().map(ms);
         let mut durations: Vec<f64> = durations.collect();
         let mut name = |addr| if addr == UNKNOWN_ADDR { UNKNOWN_FRAME.into() } else { name_of(addr) };
         let share = |part: u64, all: u64| if all > 0 { part as f64 / all as f64 } else { 0.0 };
@@ -508,7 +604,9 @@ impl FrameFolder {
             // A program that drew nothing has no slow frames to tell apart, so this is what took the most time
             // in all. That all counts as normal.
             let mut by_name: HashMap<FrameName, Spent> = HashMap::new();
-            for (&addr, &spent) in self.frames.before.0.iter().chain(&self.frames.open.0) {
+            for (&addr, &spent) in
+                self.frames.before.0.iter().chain(self.frames.timelines.values().flat_map(|t| &t.open.0))
+            {
                 by_name.entry(name(addr)).or_default().join(spent);
             }
             let all: u64 = by_name.values().map(|spent| spent.total()).sum();
@@ -525,8 +623,7 @@ impl FrameFolder {
                 ..FrameProfileReport::default()
             };
         }
-        let spikes =
-            self.frames.done.windows(2).filter(|pair| pair[1] - pair[0] > self.frames.slow_from).count();
+        let spikes = self.frames.durations().filter(|&t| t > self.frames.slow_from).count();
         let count = durations.len() as u64;
         durations.sort_by(f64::total_cmp);
         let tenths = |ms: f64| Some((ms * 10.0).round() / 10.0);
@@ -538,6 +635,20 @@ impl FrameFolder {
             spikes: spikes as u64,
         };
 
+        let times = crate::frame_times::windows(
+            self.freq,
+            self.frames.timelines.iter().map(|(&pid, t)| (pid, t.done.as_slice())),
+        );
+        durations.clear();
+        for t in self.frames.timelines.values() {
+            durations.extend(t.busiest[..t.done.len() - 1].iter().copied().map(ms));
+        }
+        let busiest_thread_ms = if durations.iter().any(|&t| t > 0.0) {
+            durations.sort_by(f64::total_cmp);
+            Some(nearest_rank(&durations, 50))
+        } else {
+            None
+        };
         let mut by_name: HashMap<FrameName, (Spent, Spent)> = HashMap::new();
         for (&addr, &spent) in &self.frames.slow.0 {
             by_name.entry(name(addr)).or_default().0.join(spent);
@@ -561,6 +672,8 @@ impl FrameFolder {
             slow_frame_count: frames.spikes,
             normal_frame_count: count - frames.spikes,
             frames: Some(frames),
+            busiest_thread_ms,
+            times,
         }
     }
 }
