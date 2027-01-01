@@ -52,13 +52,15 @@ pub(crate) fn run_exec_with_lens(
         _ if lens.is_deep() => Some(guesthouse_helper_mac::lens_ask::AskDepth::Deep),
         _ => Some(guesthouse_helper_mac::lens_ask::AskDepth::Light),
     });
+    let is_deep = ask_depth == Some(guesthouse_helper_mac::lens_ask::AskDepth::Deep);
     let _lens_lease = ask_depth.and_then(|depth| {
         guesthouse_helper_mac::lens_ask::LensAskLease::acquire(run_dir, depth, 0).ok().flatten()
     });
     let from_ns = host_lens::now_ns();
+    let from_mach_ns = guesthouse_helper_mac::lens_ask::mach_now_ns();
     let mut result = run_exec_with_stdin(connector, command, stdin, output, options);
     mark_guest_events(&mut result, vm_name);
-    host_lens::add_host_events(&mut result, run_dir, vm_name, from_ns);
+    host_lens::add_host_events(&mut result, run_dir, vm_name, from_ns, from_mach_ns, is_deep);
     result
 }
 

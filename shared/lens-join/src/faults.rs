@@ -1,0 +1,243 @@
+//! GPU fault aggregation for the command's PIDs: SKIP rows, failed PIPE rows, and Metal errors on
+//! COMMIT/PART rows become one `render.fault` event per kind (source `host`), adding to
+//! `digest.faults` and raising the signal to `render_fault`.
+
+use crate::clock::ClockModel;
+use guesthouse_lens_l0::{
+    KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_PART,
+    KOSM_HOST_LENS_PIPE, KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_RENDER, KOSM_HOST_LENS_SKIP,
+    KOSM_HOST_LENS_SKIP_GROUP, KOSM_HOST_LENS_SKIP_INSTANCE, KOSM_HOST_LENS_SKIP_LIBRARY,
+    KOSM_HOST_LENS_SKIP_MULTI, KOSM_HOST_LENS_SKIP_PIPELINE, KOSM_HOST_LENS_SKIP_RENDER, KosmLensRow,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+
+/// Tolerance around the command's `mach_ns` window for attributing fault rows.
+const FAULT_BEFORE_NS: u64 = 100_000_000;
+const FAULT_AFTER_NS: u64 = 200_000_000;
+/// Maximum timestamp skew when matching a `kosm_pipeline_refused` log row to a failed `PIPE` row.
+const REFUSED_MATCH_WINDOW_NS: u64 = 2_000_000_000;
+const MAX_DETAIL_BYTES: usize = 200;
+
+/// Metadata of a `gpu.fault` (`reason == "kosm_pipeline_refused"`) row read from `lens-events.jsonl`
+/// so we can attach Metal's own refusal text when a failed `PIPE` row ties it to the command's PID.
+#[derive(Debug, Clone)]
+pub struct RefusedPipelineLog {
+    pub id: String,
+    pub ts_ns: u64,
+    pub what: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostFaultSummary {
+    pub events: Vec<Value>,
+    pub total_faults: u64,
+    pub matched_refused_ids: HashSet<String>,
+}
+
+struct Acc {
+    count: u64,
+    first_mach_ns: u64,
+    first_wall_ns: u64,
+    first_pid: u32,
+    detail: String,
+}
+
+pub fn pipe_kind_name(what: u32) -> &'static str {
+    match what & 0xff {
+        KOSM_HOST_LENS_RENDER => "render",
+        KOSM_HOST_LENS_COMPUTE => "compute",
+        KOSM_HOST_LENS_MESH => "mesh",
+        _ => "pipeline",
+    }
+}
+
+fn skip_kind_name(what: u32) -> &'static str {
+    match what {
+        KOSM_HOST_LENS_SKIP_PIPELINE => "skip_pipeline",
+        KOSM_HOST_LENS_SKIP_LIBRARY => "skip_library",
+        KOSM_HOST_LENS_SKIP_GROUP => "skip_group",
+        KOSM_HOST_LENS_SKIP_RENDER => "skip_render",
+        KOSM_HOST_LENS_SKIP_MULTI => "skip_multi",
+        KOSM_HOST_LENS_SKIP_INSTANCE => "skip_instance",
+        _ => "skip_other",
+    }
+}
+
+fn row_time_mach_ns(row: &KosmLensRow) -> u64 {
+    match row.kind {
+        KOSM_HOST_LENS_SKIP => row.t[0],
+        KOSM_HOST_LENS_PIPE => {
+            [row.t[2], row.t[1], row.t[0], row.t[4], row.t[3]].into_iter().find(|&t| t > 0).unwrap_or(0)
+        }
+        KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART => {
+            [row.t[4], row.t[3], row.t[2], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0)
+        }
+        _ => row.t[0],
+    }
+}
+
+fn in_window(ts_mach: u64, window: Option<(u64, u64)>) -> bool {
+    let Some((from, to)) = window else {
+        return true;
+    };
+    if ts_mach == 0 {
+        return true;
+    }
+    let lo = from.saturating_sub(FAULT_BEFORE_NS);
+    let hi = to.saturating_add(FAULT_AFTER_NS);
+    (lo..=hi).contains(&ts_mach)
+}
+
+fn truncate_detail(text: &str) -> String {
+    if text.len() <= MAX_DETAIL_BYTES {
+        return text.to_owned();
+    }
+    let cut = text.floor_char_boundary(MAX_DETAIL_BYTES);
+    text[..cut].to_owned()
+}
+
+fn matches_refused_kind(pipe_kind: &str, log_what: &str) -> bool {
+    log_what == pipe_kind
+        || (pipe_kind == "render" && log_what == "logic render")
+        || (pipe_kind == "mesh" && log_what == "logic mesh")
+        || log_what == "library"
+}
+
+/// Collects SKIP rows, failed PIPE rows, and COMMIT/PART Metal errors belonging to `command_pids`.
+pub fn collect_gpu_faults(
+    rows: &[(u32, KosmLensRow)],
+    command_pids: &HashSet<u32>,
+    window_mach: Option<(u64, u64)>,
+    clock: &ClockModel,
+    refused_logs: &[RefusedPipelineLog],
+    vm_name: &str,
+    helper_pid: u32,
+) -> HostFaultSummary {
+    if command_pids.is_empty() {
+        return HostFaultSummary { events: Vec::new(), total_faults: 0, matched_refused_ids: HashSet::new() };
+    }
+
+    let mut by_kind: BTreeMap<&'static str, Acc> = BTreeMap::new();
+    let mut matched_refused_ids = HashSet::new();
+
+    for &(_, row) in rows {
+        if !command_pids.contains(&row.pid) {
+            continue;
+        }
+        let mach_ns = row_time_mach_ns(&row);
+        if !in_window(mach_ns, window_mach) {
+            continue;
+        }
+        let wall_ns = if mach_ns > 0 { clock.mach_to_wall_ns(mach_ns).unwrap_or(0) } else { 0 };
+
+        match row.kind {
+            KOSM_HOST_LENS_SKIP => {
+                let what = skip_kind_name(row.what);
+                let ops = row.b.max(1);
+                let detail = || {
+                    if row.a != 0 {
+                        format!("skipped work (record op {}, id {:#x})", row.op, row.a)
+                    } else {
+                        format!("skipped work (record op {})", row.op)
+                    }
+                };
+                update_acc(&mut by_kind, what, ops, mach_ns, wall_ns, row.pid, detail);
+            }
+            KOSM_HOST_LENS_PIPE if (row.what & KOSM_HOST_LENS_PIPE_FAILED) != 0 => {
+                let kind = pipe_kind_name(row.what);
+                // Match at most one closest unclaimed `kosm_pipeline_refused` log line so unrelated
+                // processes' refused pipelines stay untouched in `lens-events.jsonl`.
+                let best_log = refused_logs
+                    .iter()
+                    .filter(|log| {
+                        !matched_refused_ids.contains(&log.id)
+                            && matches_refused_kind(kind, &log.what)
+                            && (wall_ns == 0 || log.ts_ns.abs_diff(wall_ns) <= REFUSED_MATCH_WINDOW_NS)
+                    })
+                    .min_by_key(|log| if wall_ns == 0 { 0 } else { log.ts_ns.abs_diff(wall_ns) });
+                let matched_detail = best_log.and_then(|log| {
+                    matched_refused_ids.insert(log.id.clone());
+                    (!log.detail.is_empty()).then(|| format!("{kind}: {}", truncate_detail(&log.detail)))
+                });
+                let detail = || {
+                    matched_detail.unwrap_or_else(|| {
+                        format!("{kind} pipeline refused (shader {:016x}, id {})", row.a, row.b)
+                    })
+                };
+                update_acc(&mut by_kind, "pipeline_refused", 1, mach_ns, wall_ns, row.pid, detail);
+            }
+            KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART if row.a != 0 => {
+                let detail = || {
+                    format!(
+                        "Metal command buffer error {} (ctx {}, queue {}, commit {})",
+                        row.a, row.ctx, row.queue, row.commit_no
+                    )
+                };
+                update_acc(&mut by_kind, "metal_error", 1, mach_ns, wall_ns, row.pid, detail);
+            }
+            _ => {}
+        }
+    }
+
+    let mut events = Vec::with_capacity(by_kind.len());
+    let mut total_faults = 0u64;
+    for (idx, (what, acc)) in by_kind.into_iter().enumerate() {
+        total_faults = total_faults.saturating_add(acc.count);
+        let guest_ts =
+            (acc.first_wall_ns > 0).then(|| clock.host_wall_to_guest_ns(acc.first_wall_ns)).flatten();
+        events.push(json!({
+            "id": format!("h{helper_pid}-rf-{}", idx + 1),
+            "ts_ns": acc.first_wall_ns,
+            "guest_ts_ns": guest_ts,
+            "source": "host",
+            "vm": vm_name,
+            "kind": "render.fault",
+            "pid": acc.first_pid,
+            "proc": Value::Null,
+            "data": {
+                "what": what,
+                "effect": "missing",
+                "count": acc.count,
+                "first_ts_ns": acc.first_wall_ns,
+                "detail": truncate_detail(&acc.detail),
+            }
+        }));
+    }
+
+    HostFaultSummary { events, total_faults, matched_refused_ids }
+}
+
+fn update_acc(
+    map: &mut BTreeMap<&'static str, Acc>,
+    what: &'static str,
+    add_count: u64,
+    mach_ns: u64,
+    wall_ns: u64,
+    pid: u32,
+    make_detail: impl FnOnce() -> String,
+) {
+    match map.get_mut(what) {
+        Some(acc) => {
+            acc.count = acc.count.saturating_add(add_count);
+            if mach_ns > 0 && (acc.first_mach_ns == 0 || mach_ns < acc.first_mach_ns) {
+                acc.first_mach_ns = mach_ns;
+                acc.first_wall_ns = wall_ns;
+                acc.first_pid = pid;
+            }
+        }
+        None => {
+            map.insert(
+                what,
+                Acc {
+                    count: add_count,
+                    first_mach_ns: mach_ns,
+                    first_wall_ns: wall_ns,
+                    first_pid: pid,
+                    detail: make_detail(),
+                },
+            );
+        }
+    }
+}

@@ -2785,6 +2785,7 @@ dependencies = [
  "guesthouse-idle-core",
  "guesthouse-lens-capture",
  "guesthouse-lens-compare",
+ "guesthouse-lens-join",
  "guesthouse-lens-l0",
  "guesthouse-mcp-core",
  "guesthouse-recipes-core",
@@ -2918,6 +2919,16 @@ dependencies = [
  "base64",
  "flate2",
  "png 0.18.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "guesthouse-lens-join"
+version = "0.28.0"
+dependencies = [
+ "guesthouse-guest-exec",
+ "guesthouse-lens-l0",
  "serde",
  "serde_json",
 ]

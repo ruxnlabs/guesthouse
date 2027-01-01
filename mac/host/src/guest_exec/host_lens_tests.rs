@@ -291,7 +291,7 @@ fn without_a_log_or_without_lens_the_result_stays_as_it_is() {
     dir.write(LENS_EVENTS_FILE, &[vram(1, 20 * S, 800)]);
     assert!(Rows::read(&dir.0, TIME).vram_before.is_some());
     let mut result = ExecResult::exited(0);
-    add_host_events(&mut result, &dir.0, "Win11", now_ns() - S);
+    add_host_events(&mut result, &dir.0, "Win11", now_ns() - S, mach_now_ns().saturating_sub(S), false);
     assert!(result.lens.is_none());
     // No link is followed.
     fs::rename(dir.0.join(LENS_EVENTS_FILE), dir.0.join("other")).unwrap();

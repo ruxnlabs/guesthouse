@@ -1,0 +1,295 @@
+//! Bounded decoders for untrusted guest Lens events (`frame.times`, `frame.profile`, `frame.way`).
+//!
+//! Every count, array length, string length, and numeric value from the guest is bounded and
+//! validated so hostile guest payloads can never cause unbounded allocation, overflow, or panics.
+
+use crate::clock::ClockModel;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+/// Hard caps protecting the host from hostile guest `frame.times` / `frame.way` payloads.
+pub const MAX_FRAME_TIMES_EVENTS: usize = 16;
+pub const MAX_DELTAS_B64_BYTES: usize = 24_576;
+pub const MAX_FRAMES_PER_EVENT: usize = 32_768;
+pub const MAX_TOTAL_FRAMES: usize = 65_536;
+pub const MAX_UNIT_NS: u64 = 1_000_000_000;
+/// Single frame duration cap (1 hour in ns).
+pub const MAX_FRAME_DUR_NS: u64 = 3_600_000_000_000;
+/// Maximum `busiest_thread_ms` accepted from `frame.profile` (1 hour).
+pub const MAX_BUSIEST_THREAD_MS: f64 = 3_600_000.0;
+
+/// One decoded guest frame interval mapped to Mac `mach_absolute_time` nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestFrame {
+    pub pid: u32,
+    pub frame: u64,
+    pub start_mach_ns: u64,
+    pub end_mach_ns: u64,
+    pub dur_ns: u64,
+}
+
+/// Summary extracted from guest `frame.profile` events.
+#[derive(Debug, Default, Clone)]
+pub struct GuestProfileInfo {
+    /// Per-PID `busiest_thread_ms` when `frame.profile` carries a `pid`.
+    pub busiest_by_pid: BTreeMap<u32, f64>,
+    /// Fallback `busiest_thread_ms` when a single `frame.profile` has no `pid` or applies globally.
+    pub busiest_global: Option<f64>,
+    /// Primary guest PID seen in `frame.profile` (for zero-frame runs without `frame.times`).
+    pub primary_pid: Option<u32>,
+}
+
+impl GuestProfileInfo {
+    pub fn busiest_for(&self, pid: u32) -> Option<f64> {
+        self.busiest_by_pid.get(&pid).copied().or(self.busiest_global)
+    }
+}
+
+/// Extracts all distinct non-zero PIDs declared in guest `frame.times` events, even when clock
+/// alignment is unavailable.
+pub fn extract_frame_times_pids(events: &[Value]) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    let mut pids = Vec::new();
+    for event in events.iter().filter(|e| is_guest_kind(e, "frame.times")).take(MAX_FRAME_TIMES_EVENTS) {
+        let Some(pid) = event["data"]["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        if seen.insert(pid) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Decodes all guest `frame.times` events into per-PID sorted, deduplicated [`GuestFrame`] lists.
+pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32, Vec<GuestFrame>> {
+    let mut by_pid: BTreeMap<u32, Vec<GuestFrame>> = BTreeMap::new();
+    let mut seen_keys: HashSet<(u32, u64)> = HashSet::new();
+    let mut total_frames = 0usize;
+
+    for event in events.iter().filter(|e| is_guest_kind(e, "frame.times")).take(MAX_FRAME_TIMES_EVENTS) {
+        if total_frames >= MAX_TOTAL_FRAMES {
+            break;
+        }
+        let data = &event["data"];
+        let Some(pid) = data["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0) else {
+            continue;
+        };
+        let Some(from_qpc) = data["from_qpc"].as_u64() else {
+            continue;
+        };
+        let Some(first) = data["first"].as_u64() else {
+            continue;
+        };
+        let Some(count) = data["count"].as_u64() else {
+            continue;
+        };
+        let Some(unit_ns) = data["unit_ns"].as_u64().filter(|&u| (1..=MAX_UNIT_NS).contains(&u)) else {
+            continue;
+        };
+        let Some(deltas_b64) = data["deltas"].as_str() else {
+            continue;
+        };
+        if count == 0 || deltas_b64.len() > MAX_DELTAS_B64_BYTES {
+            continue;
+        }
+        let Some(mut cur_mach) = clock.qpc_to_mach_ns(from_qpc) else {
+            continue;
+        };
+        let Some(raw_bytes) = decode_base64(deltas_b64) else {
+            continue;
+        };
+        let limit = (count as usize).min(MAX_FRAMES_PER_EVENT).min(MAX_TOTAL_FRAMES - total_frames);
+        let deltas = decode_uleb128_list(&raw_bytes, limit);
+        if deltas.is_empty() {
+            continue;
+        }
+        let entry = by_pid.entry(pid).or_default();
+        for (idx, delta_units) in deltas.into_iter().enumerate() {
+            let Some(dur_ns) = delta_units.checked_mul(unit_ns) else {
+                break;
+            };
+            if dur_ns > MAX_FRAME_DUR_NS {
+                break;
+            }
+            let Some(end_mach) = cur_mach.checked_add(dur_ns) else {
+                break;
+            };
+            // `from_qpc` is Present `first`; `deltas[idx]` spans Present `first + idx` to
+            // Present `first + idx + 1`, so the frame ending at that present is `first + idx + 1`.
+            let Some(frame_no) = first.checked_add(idx as u64).and_then(|n| n.checked_add(1)) else {
+                break;
+            };
+            if dur_ns > 0 && seen_keys.insert((pid, frame_no)) {
+                entry.push(GuestFrame {
+                    pid,
+                    frame: frame_no,
+                    start_mach_ns: cur_mach,
+                    end_mach_ns: end_mach,
+                    dur_ns,
+                });
+                total_frames += 1;
+            }
+            cur_mach = end_mach;
+        }
+    }
+
+    for frames in by_pid.values_mut() {
+        frames.sort_by_key(|f| (f.start_mach_ns, f.frame));
+    }
+    by_pid.retain(|_, v| !v.is_empty());
+    by_pid
+}
+
+/// Reads `busiest_thread_ms` and optional primary PID from guest `frame.profile` events.
+pub fn decode_profile_info(events: &[Value]) -> GuestProfileInfo {
+    let mut info = GuestProfileInfo::default();
+    for event in events.iter().filter(|e| is_guest_kind(e, "frame.profile")) {
+        let pid = event["pid"]
+            .as_u64()
+            .or_else(|| event["data"]["pid"].as_u64())
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        if info.primary_pid.is_none() {
+            info.primary_pid = pid;
+        }
+        let busiest = event["data"]["busiest_thread_ms"]
+            .as_f64()
+            .filter(|&ms| ms.is_finite() && (0.0..=MAX_BUSIEST_THREAD_MS).contains(&ms));
+        if let Some(ms) = busiest {
+            if let Some(p) = pid {
+                info.busiest_by_pid.entry(p).or_insert(ms);
+            }
+            info.busiest_global.get_or_insert(ms);
+        }
+    }
+    info
+}
+
+pub(crate) fn is_guest_kind(event: &Value, kind: &str) -> bool {
+    event["kind"].as_str() == Some(kind) && event["source"].as_str() != Some("host")
+}
+
+/// Strict RFC 4648 base64 decoder (with or without padding, rejecting non-base64 bytes).
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4 + 1) * 3);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut saw_pad = false;
+
+    for &b in bytes {
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    // Reject non-zero trailing pad bits (non-canonical base64).
+    if acc != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Encodes unsigned integers as LEB128 then RFC 4648 base64 (used by tests and callers).
+pub fn encode_uleb128_base64(values: &[u64]) -> String {
+    let mut raw = Vec::with_capacity(values.len() * 2);
+    for &mut_val in values {
+        let mut v = mut_val;
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            raw.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    encode_base64(&raw)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes up to `limit` unsigned LEB128 integers, stopping cleanly on truncated or overflowing
+/// varints.
+pub fn decode_uleb128_list(bytes: &[u8], limit: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() && out.len() < limit {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        let mut finished = false;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            pos += 1;
+            let low = u64::from(byte & 0x7f);
+            if shift == 63 && low > 1 {
+                return out;
+            }
+            if shift >= 64 {
+                return out;
+            }
+            val |= low << shift;
+            if (byte & 0x80) == 0 {
+                finished = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !finished {
+            break;
+        }
+        out.push(val);
+    }
+    out
+}

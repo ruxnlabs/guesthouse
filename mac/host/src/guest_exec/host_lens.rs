@@ -10,10 +10,12 @@
 use guesthouse_guest_exec::{
     ClockSync, DigestVram, ExecResult, LensDigest, LensResult, LensSignal, VramSource,
 };
+use guesthouse_helper_mac::lens_ask::{mach_now_ns, read_lens_gpu_ring};
 use guesthouse_lens_capture::{fit_digest, pack_events_with_limits};
+use guesthouse_lens_join::{HostClockBracket, JoinInput, JoinOutput, RefusedPipelineLog, join_gpu};
 use guesthouse_lens_l0::{
-    DEFAULT_MAX_FILE_BYTES, FLOCK_WAIT_LIMIT, FlockGuard, LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE,
-    PRESENT_KIND,
+    DEFAULT_MAX_FILE_BYTES, FLOCK_WAIT_LIMIT, FlockGuard, GpuRingError, LENS_EVENTS_FILE,
+    LENS_EVENTS_PREVIOUS_FILE, LENS_GPU_VERSION, PRESENT_KIND, ParsedGpuRing,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -31,6 +33,11 @@ const CAP_EXCEEDED: &str = "cap_exceeded";
 const REFUSED: &str = "kosm_pipeline_refused";
 const FAULT_KIND: &str = "gpu.fault";
 const STALL_KIND: &str = "gpu.queue_stall";
+const RENDER_FAULT_KIND: &str = "render.fault";
+const GPU_FRAMES_KIND: &str = "gpu.frames";
+const FRAME_WAY_KIND: &str = "frame.way";
+const GPU_PASSES_KIND: &str = "gpu.passes";
+const STATUS_KIND: &str = "lens.status";
 
 /// A row may be stamped this much before the command's start and after its end and still be of it.
 const BEFORE: Duration = Duration::from_millis(100);
@@ -38,8 +45,8 @@ const AFTER: Duration = Duration::from_millis(200);
 /// Two processes write the log, so a row may stand this much after a later one.
 const DISORDER: Duration = Duration::from_secs(5);
 /// What the host's events may add to a result, and how long one of them is at most.
-const MOST_BYTES: usize = 12 << 10;
-const MOST_ROW_BYTES: usize = 2 << 10;
+const MOST_BYTES: usize = 24 << 10;
+const MOST_ROW_BYTES: usize = 4096;
 /// The most rows that say different things. Equal ones are counted in one.
 const MOST_ROWS: usize = 64;
 const MIB: u64 = 1 << 20;
@@ -67,13 +74,36 @@ pub(crate) fn now_ns() -> u64 {
 }
 
 /// Adds what the Mac saw from `from_ns` until now to `result`, if the guest's Lens watched the command.
-pub(crate) fn add_host_events(result: &mut ExecResult, run_dir: &Path, vm_name: &str, from_ns: u64) {
+pub(crate) fn add_host_events(
+    result: &mut ExecResult,
+    run_dir: &Path,
+    vm_name: &str,
+    from_ns: u64,
+    from_mach_ns: u64,
+    is_deep: bool,
+) {
     let Some(lens) = &mut result.lens else { return };
-    let time = CommandTime { from_ns, to_ns: now_ns() };
+    let to_ns = now_ns();
+    let to_mach_ns = mach_now_ns();
+    let time = CommandTime { from_ns, to_ns };
     let ahead = lens.clock_sync.as_ref().and_then(|sync| guest_ahead_ns(sync, time));
     let time = time.until_the_commands_end(lens.clock_sync.as_ref(), ahead);
     let rows = Rows::read(run_dir, time);
-    add_rows(lens, rows, vm_name, time, ahead);
+    let (gpu_ring, ring_error) = match read_lens_gpu_ring(run_dir) {
+        Ok(ring) => (ring, None),
+        Err(err) => (None, Some(err)),
+    };
+    add_rows_with_gpu(
+        lens,
+        rows,
+        gpu_ring.as_ref(),
+        ring_error,
+        vm_name,
+        time,
+        Some((from_mach_ns, to_mach_ns)),
+        ahead,
+        is_deep,
+    );
 }
 
 fn nanos(duration: Duration) -> u64 {
@@ -231,7 +261,7 @@ impl Rows {
 
     /// The faults, stalls, pauses and whatever else there is, each said once with how often it came. What
     /// brought the GPU to a halt is never left out for how many pipelines were refused.
-    fn others(&self) -> (Vec<Value>, u32) {
+    fn others(&self, skip_ids: &HashSet<String>) -> (Vec<Value>, u32) {
         let is_summed = |row: &&Value| {
             row["kind"].as_str().is_none_or(|kind| [PIPELINES_KIND, PRESENT_KIND].contains(&kind))
                 || (row["kind"] == VRAM_KIND && !is_cap_exceeded(row))
@@ -240,6 +270,7 @@ impl Rows {
             .during
             .iter()
             .filter(|row| !is_summed(row))
+            .filter(|row| row["id"].as_str().is_none_or(|id| !skip_ids.contains(id)))
             .partition(|row| row["data"]["reason"] == REFUSED);
         let mut events = Vec::new();
         let mut left_out = 0;
@@ -247,6 +278,20 @@ impl Rows {
             left_out += u32::from(!count_in(&mut events, row));
         }
         (events, left_out)
+    }
+
+    fn refused_pipeline_logs(&self) -> Vec<RefusedPipelineLog> {
+        self.during
+            .iter()
+            .filter(|row| row["data"]["reason"] == REFUSED)
+            .filter_map(|row| {
+                let id = row["id"].as_str()?.to_owned();
+                let ts_ns = ts_of(row);
+                let what = row["data"]["what"].as_str().unwrap_or("").to_owned();
+                let detail = row["data"]["detail"].as_str().unwrap_or("").to_owned();
+                Some(RefusedPipelineLog { id, ts_ns, what, detail })
+            })
+            .collect()
     }
 }
 
@@ -321,30 +366,157 @@ fn guest_ahead_ns(sync: &ClockSync, time: CommandTime) -> Option<i128> {
     (is_sane && least <= most).then_some(most)
 }
 
+#[cfg(test)]
 fn add_rows(lens: &mut LensResult, rows: Rows, vm_name: &str, time: CommandTime, ahead: Option<i128>) {
+    add_rows_with_gpu(lens, rows, None, None, vm_name, time, None, ahead, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_rows_with_gpu(
+    lens: &mut LensResult,
+    rows: Rows,
+    gpu_ring: Option<&ParsedGpuRing>,
+    ring_error: Option<GpuRingError>,
+    vm_name: &str,
+    time: CommandTime,
+    mach_bracket: Option<(u64, u64)>,
+    ahead: Option<i128>,
+    is_deep: bool,
+) {
+    let refused_logs = rows.refused_pipeline_logs();
+    let join = gpu_ring.map(|ring| {
+        let host_bracket = HostClockBracket {
+            from_wall_ns: time.from_ns,
+            to_wall_ns: time.to_ns,
+            from_mach_ns: mach_bracket.map(|b| b.0),
+            to_mach_ns: mach_bracket.map(|b| b.1),
+        };
+        join_gpu(&JoinInput {
+            vm_name,
+            clock_sync: lens.clock_sync.as_ref(),
+            host_bracket,
+            guest_events: &lens.lens_events,
+            ring,
+            refused_logs: &refused_logs,
+            deep: is_deep,
+        })
+    });
+
+    let empty_ids = HashSet::new();
+    let matched_ids = join.as_ref().map_or(&empty_ids, |j| &j.matched_refused_ids);
     let (vram, pipelines) = (rows.vram(), rows.pipelines());
-    let (others, mut left_out) = rows.others();
+    let (others, mut left_out) = rows.others(matched_ids);
     let (refused, halts): (Vec<Value>, Vec<Value>) =
         others.into_iter().partition(|row| row["data"]["reason"] == REFUSED);
-    // In this order they go into the result as long as there is room.
-    let mut events = halts;
-    events.extend(vram.clone().into_iter().chain(pipelines).chain(rows.presents(time)).chain(refused));
-    if events.is_empty() {
-        return;
-    }
-    for event in events.iter_mut().filter_map(Value::as_object_mut) {
+
+    let mut log_events = halts;
+    log_events.extend(vram.clone().into_iter().chain(pipelines).chain(rows.presents(time)).chain(refused));
+    for event in log_events.iter_mut().filter_map(Value::as_object_mut) {
         stamp(event, vm_name, ahead);
     }
-    let (mut events, too_long) = pack_events_with_limits(events, MOST_ROW_BYTES, MOST_BYTES);
+
+    let mut events = log_events;
+    if let Some(j) = &join {
+        events.extend(j.events.iter().cloned());
+    } else if let Some(GpuRingError::WrongVersion(found)) = ring_error {
+        let guest_ts = ahead.and_then(|a| u64::try_from(i128::from(time.to_ns) + a).ok());
+        events.push(json!({
+            "id": "h-ring-ver",
+            "ts_ns": time.to_ns,
+            "guest_ts_ns": guest_ts,
+            "source": "host",
+            "vm": vm_name,
+            "kind": STATUS_KIND,
+            "pid": Value::Null,
+            "proc": Value::Null,
+            "data": {
+                "reason": "gpu_ring_version_mismatch",
+                "found_version": found,
+                "expected_version": LENS_GPU_VERSION,
+                "detail": "Host helper wrote an incompatible lens-gpu.bin version; GPU row join was skipped.",
+            }
+        }));
+    }
+
+    if events.is_empty() && join.as_ref().is_none_or(|j| j.digest_gpu.is_none() && j.host_faults == 0) {
+        return;
+    }
+
+    let (mut events, too_long) = pack_host_events(events, MOST_ROW_BYTES, MOST_BYTES);
     events.sort_by_key(ts_of);
-    left_out += too_long.unwrap_or(0);
+    left_out += too_long;
     if let Some(digest) = &mut lens.lens_digest {
-        add_to_digest(digest, &events, vram.as_ref());
+        add_to_digest(digest, &events, vram.as_ref(), join.as_ref());
     }
     lens.lens_events.extend(events);
     if left_out > 0 {
         lens.lens_events_dropped = Some(lens.lens_events_dropped.unwrap_or(0).saturating_add(left_out));
     }
+}
+
+/// Host priority tier so GPU halts, `render.fault`, `gpu.frames`, and deep summaries are never
+/// evicted by high-volume `kosm_pipeline_refused` rows under `MOST_BYTES`.
+fn host_event_priority(event: &Value) -> u8 {
+    if is_halt(event) || is_cap_exceeded(event) {
+        return 4;
+    }
+    match event["kind"].as_str().unwrap_or("") {
+        RENDER_FAULT_KIND | STATUS_KIND => 4,
+        GPU_FRAMES_KIND | VRAM_KIND | PIPELINES_KIND | PRESENT_KIND | "vm.pause" => 3,
+        FRAME_WAY_KIND | GPU_PASSES_KIND => 2,
+        FAULT_KIND if event["data"]["reason"] == REFUSED => 1,
+        _ => 1,
+    }
+}
+
+/// Scrubs and shrinks each host event via `pack_events_with_limits` (<= `max_item_bytes`), then
+/// greedily keeps highest host-priority events within `max_total_bytes`.
+fn pack_host_events(events: Vec<Value>, max_item_bytes: usize, max_total_bytes: usize) -> (Vec<Value>, u32) {
+    struct Entry {
+        idx: usize,
+        priority: u8,
+        size: usize,
+        value: Value,
+    }
+
+    let mut dropped = 0u32;
+    let mut items = Vec::with_capacity(events.len());
+    for (idx, event) in events.into_iter().enumerate() {
+        let (mut one, one_dropped) =
+            pack_events_with_limits(vec![event], max_item_bytes, max_item_bytes.saturating_add(2));
+        dropped = dropped.saturating_add(one_dropped.unwrap_or(0));
+        if let Some(clean) = one.pop()
+            && let Ok(bytes) = serde_json::to_vec(&clean)
+            && bytes.len() <= max_item_bytes
+        {
+            let priority = host_event_priority(&clean);
+            items.push(Entry { idx, priority, size: bytes.len(), value: clean });
+        }
+    }
+
+    let total_len = if items.is_empty() {
+        2
+    } else {
+        2 + items.iter().map(|e| e.size).sum::<usize>() + items.len().saturating_sub(1)
+    };
+    if total_len <= max_total_bytes {
+        return (items.into_iter().map(|e| e.value).collect(), dropped);
+    }
+
+    items.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.idx.cmp(&b.idx)));
+    let mut kept = Vec::new();
+    let mut used = 2usize;
+    for entry in items {
+        let added = entry.size + usize::from(!kept.is_empty());
+        if used + added <= max_total_bytes {
+            used += added;
+            kept.push(entry);
+        } else {
+            dropped = dropped.saturating_add(1);
+        }
+    }
+    kept.sort_by_key(|e| e.idx);
+    (kept.into_iter().map(|e| e.value).collect(), dropped)
 }
 
 /// Names the machine as the guest's events do, and says when it was on the guest's clock.
@@ -372,8 +544,17 @@ fn is_halt(event: &Value) -> bool {
     }
 }
 
-fn add_to_digest(digest: &mut LensDigest, events: &[Value], vram: Option<&Value>) {
+fn add_to_digest(digest: &mut LensDigest, events: &[Value], vram: Option<&Value>, join: Option<&JoinOutput>) {
     let first = |is_it: fn(&Value) -> bool| events.iter().find(|event| is_it(event));
+    if let Some(join) = join {
+        if let Some(gpu) = join.digest_gpu {
+            digest.gpu = Some(gpu);
+        }
+        if join.host_faults > 0 {
+            let total = digest.faults.unwrap_or(0).saturating_add(join.host_faults);
+            digest.faults = Some(total);
+        }
+    }
     if digest.signal.precedence() < LensSignal::GpuStall.precedence()
         && let Some(halt) = first(is_halt)
     {
@@ -386,6 +567,13 @@ fn add_to_digest(digest: &mut LensDigest, events: &[Value], vram: Option<&Value>
         digest.signal = LensSignal::VramCap;
         digest.primary_id = cap["id"].as_str().map(str::to_owned);
         digest.next = Some(format!("inspect {VRAM_KIND}"));
+    } else if digest.signal.precedence() < LensSignal::RenderFault.precedence()
+        && join.is_some_and(|j| j.host_faults > 0)
+        && let Some(fault) = first(|event| event["kind"] == RENDER_FAULT_KIND)
+    {
+        digest.signal = LensSignal::RenderFault;
+        digest.primary_id = fault["id"].as_str().map(str::to_owned);
+        digest.next = Some(format!("inspect {RENDER_FAULT_KIND}"));
     } else if digest.signal.precedence() <= LensSignal::Unknown.precedence()
         && let Some(refused) = first(|event| event["data"]["reason"] == REFUSED)
     {
@@ -410,6 +598,9 @@ fn add_to_digest(digest: &mut LensDigest, events: &[Value], vram: Option<&Value>
     fit_digest(digest);
 }
 
+#[cfg(test)]
+#[path = "host_lens_gpu_tests.rs"]
+mod gpu_tests;
 #[cfg(test)]
 #[path = "host_lens_tests.rs"]
 mod tests;
