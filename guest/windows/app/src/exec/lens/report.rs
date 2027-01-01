@@ -274,7 +274,8 @@ pub fn finalize_capture(
         ));
     }
     let frame_stall = frame_report.frames.as_ref().is_some_and(|f| f.spikes > 0);
-    if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() {
+    if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() || frame_report.presents_dropped > 0
+    {
         let id = make_event_id();
         if primary_id.is_none() && frame_stall && !vram_cap && !hang_detected {
             primary_id = Some(id.clone());

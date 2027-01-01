@@ -119,7 +119,11 @@ impl Series<'_> {
             // Round absolute offsets. Rounding each interval would accumulate drift.
             let elapsed = u128::from(at - from_qpc) * u128::from(1_000_000_000 / UNIT_NS);
             let offset = (elapsed + u128::from(freq / 2)) / u128::from(freq);
-            let Ok(offset) = u64::try_from(offset) else { break };
+            // The public decoder returns nanoseconds.
+            if offset > u128::from(u64::MAX / UNIT_NS) {
+                break;
+            }
+            let offset = offset as u64;
             let delta = offset - last;
             bytes += (64 - delta.leading_zeros() as usize).max(1).div_ceil(7);
             if bytes > MAX_BYTES {
@@ -138,6 +142,25 @@ impl Series<'_> {
         }
     }
 
+    /// Earliest start that still includes the present at `last`. A delta
+    /// between rounded offsets is at most the interval rounded up.
+    fn lead_in(&self, freq: u64, last: usize, mut bytes: usize) -> usize {
+        let scale = u128::from(1_000_000_000 / UNIT_NS);
+        let mut i = last;
+        while i > 0 {
+            let us = |dt| (u128::from(dt) * scale).div_ceil(u128::from(freq));
+            if us(self.done[last] - self.done[i - 1]) > u128::from(u64::MAX / UNIT_NS) {
+                break;
+            }
+            let delta = us(self.done[i] - self.done[i - 1]) as u64;
+            let width = (64 - delta.leading_zeros() as usize).max(1).div_ceil(7);
+            let Some(left) = bytes.checked_sub(width) else { break };
+            bytes = left;
+            i -= 1;
+        }
+        i
+    }
+
     fn windows(&self, freq: u64) -> Vec<FrameTimes> {
         let n = self.done.len();
         let mut result = Vec::new();
@@ -146,7 +169,7 @@ impl Series<'_> {
             let window = self.window(freq, start, n);
             if window.count == 1 {
                 // Even a single interval overflowed the time representation.
-                return result;
+                break;
             }
             start += window.count as usize - 1;
             result.push(window);
@@ -154,30 +177,41 @@ impl Series<'_> {
                 return result;
             }
         }
-        // Too long. Take the slowest interval and windows at the ends. If the slowest
-        // is already at one end, spend the spare window in the middle.
+        // A long run can change speed. Measure each window where it will be
+        // used. Reserve room for context before the slowest interval even if it
+        // falls at the very start of the final window.
         let slow = self.done.windows(2).enumerate().max_by_key(|(_, w)| w[1] - w[0]).unwrap().0;
-        let width = result.iter().map(|w| w.count as usize - 1).min().unwrap().max(1);
-        let mut starts = match self.slots {
-            1 => vec![slow.saturating_sub(width / 2).min(n - 1 - width)],
-            2 if slow < n / 2 => vec![slow.saturating_sub(width / 2), n - 1 - width],
-            2 => vec![0, slow.saturating_sub(width / 2).min(n - 1 - width)],
-            _ => {
-                let center = if slow < width || slow >= n - 1 - width { n / 2 } else { slow };
-                vec![0, (center - width / 2).clamp(width, n - 1 - 2 * width), n - 1 - width]
+        let mut tail = self.lead_in(freq, n - 1, MAX_BYTES);
+        let in_tail = tail <= slow.saturating_sub(16);
+        let head = result.first().map_or(0, |w| w.count as usize - 1);
+        let mut starts = Vec::new();
+        if self.slots == 3 {
+            starts.push(0);
+        }
+        if in_tail || (self.slots == 3 && slow < head) {
+            if self.slots == 3 {
+                let middle = head + tail.saturating_sub(head) / 2;
+                starts.push(self.lead_in(freq, middle, MAX_BYTES / 2).max(head));
+            } else if self.slots == 2 {
+                starts.push(0);
             }
-        };
-        // A region of longer deltas can take more bytes per frame. Ensure that
-        // the selected window still covers both ends of the slowest interval.
-        result.clear();
+        } else {
+            // With a single slot and distant anchors, keep the slow frame.
+            starts.push(self.lead_in(freq, slow + 1, MAX_BYTES / 2));
+            tail = tail.max(slow + 1);
+        }
+        if self.slots > 1 || in_tail {
+            starts.push(tail);
+        }
         starts.sort_unstable();
+        starts.dedup();
+        result.clear();
         for (i, &from) in starts.iter().enumerate() {
             let end = starts.get(i + 1).map_or(n, |next| next + 1);
-            let mut window = self.window(freq, from, end);
-            if (from..end - 1).contains(&slow) && from + window.count as usize <= slow + 1 {
-                window = self.window(freq, slow, end);
+            let window = self.window(freq, from, end);
+            if window.count > 1 {
+                result.push(window);
             }
-            result.push(window);
         }
         result
     }

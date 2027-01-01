@@ -26,6 +26,8 @@ pub struct CorrelatedHotspot {
 #[derive(Debug, Clone, Default)]
 pub struct FrameProfileReport {
     pub frames: Option<DigestFrames>,
+    /// Presents beyond the per-run frame or process cap.
+    pub presents_dropped: u64,
     pub times: Vec<crate::frame_times::FrameTimes>,
     pub busiest_thread_ms: Option<f64>,
     pub hotspots: Vec<CorrelatedHotspot>,
@@ -63,6 +65,9 @@ impl FrameProfileReport {
                 "normal_share": h.normal_share,
             })).collect::<Vec<_>>(),
         });
+        if self.presents_dropped > 0 {
+            data["presents_dropped"] = json!(self.presents_dropped);
+        }
         if let Some(ms) = self.busiest_thread_ms {
             data["busiest_thread_ms"] = json!(ms);
         }

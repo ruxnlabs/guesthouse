@@ -178,6 +178,7 @@ struct Frames {
     // All processes share the same caps for frame history and completed work.
     timelines: BTreeMap<u32, Timeline>,
     count: usize,
+    presents_dropped: u64,
     open_places: usize,
     slow_from: u64,
     slow: Places,
@@ -438,6 +439,7 @@ impl FrameFolder {
         match event {
             FoldEvent::Present => {
                 if !self.frames.present(pid, at) {
+                    self.frames.presents_dropped = self.frames.presents_dropped.saturating_add(1);
                     self.dropped = self.dropped.saturating_add(1);
                 }
             }
@@ -644,6 +646,7 @@ impl FrameFolder {
                 normal_share: share(spent.total(), all),
             });
             return FrameProfileReport {
+                presents_dropped: self.frames.presents_dropped,
                 hotspots: rank(hotspots.collect(), false),
                 ..FrameProfileReport::default()
             };
@@ -694,6 +697,7 @@ impl FrameFolder {
             normal_share: share(normal.total(), all_normal),
         });
         FrameProfileReport {
+            presents_dropped: self.frames.presents_dropped,
             hotspots: rank(hotspots.collect(), true),
             slow_frame_count: frames.spikes,
             normal_frame_count: count - frames.spikes,

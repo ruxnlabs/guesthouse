@@ -52,3 +52,46 @@ fn reject_oversized_input_and_zero_based_windows() {
     let window = FrameTimes { pid: 2, from_qpc: 1, first: 0, count: 2, unit_ns: 1, deltas: "AA==".into() };
     assert_eq!(window.offsets_ns(), None);
 }
+
+#[test]
+fn wider_late_deltas_preserve_the_tail_and_the_slowest_intervals_lead_in() {
+    for slow in [0, 7, 1500, 7500, 8650, 9220, 9325, 9326, 9900, 9999] {
+        let mut ticks = vec![0u64];
+        for i in 0..10_000 {
+            let dt = if i == slow {
+                5_000_000
+            } else if i > 6800 {
+                3_000_000
+            } else {
+                10_000
+            };
+            ticks.push(ticks[i] + dt);
+        }
+        for slots in [2, 3] {
+            let chunks = Series { pid: 3, done: &ticks, slots }.windows(1_000_000);
+            assert!(chunks.len() <= slots);
+            if slots == 3 {
+                assert_eq!(chunks[0].first, 1);
+            }
+            let tail = chunks.last().unwrap();
+            assert_eq!(tail.first + tail.count, 10_002, "slow {slow} slots {slots}");
+            assert!(chunks.iter().all(|w| w.count > 1 && w.deltas.len() <= 3600 && w.offsets_ns().is_some()));
+            assert!(chunks.windows(2).all(|p| p[0].first + p[0].count - 1 <= p[1].first));
+            assert!(
+                chunks.iter().any(|w| {
+                    let first = w.first as usize - 1;
+                    first <= slow.saturating_sub(16) && first + w.count as usize > slow + 1
+                }),
+                "missing lead-in at {slow} with {slots} slots"
+            );
+        }
+    }
+}
+
+#[test]
+fn oversized_intervals_do_not_make_singletons_or_undecodable_offsets() {
+    let ticks = [0, 1, u64::MAX / 1_000_000_000 + 1, u64::MAX, u64::MAX];
+    let chunks = windows(1, [(4, ticks.as_slice())].into_iter());
+    assert!(!chunks.is_empty());
+    assert!(chunks.iter().all(|w| w.count > 1 && w.offsets_ns().is_some()));
+}

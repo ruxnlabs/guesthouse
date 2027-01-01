@@ -554,3 +554,18 @@ fn the_last_switch_in_covers_completed_frames_through_the_last_present() {
     ]);
     assert_eq!(r.busiest_thread_ms, Some(2.0));
 }
+
+#[test]
+fn a_truncated_profile_reports_how_many_presents_were_omitted() {
+    let mut folder = FrameFolder::default();
+    folder.frames.count = MAX_FRAMES - 2;
+    for i in 0..7 {
+        folder.push(MS * i, FoldEvent::Present, &mut innermost);
+    }
+    folder.finish(&mut innermost);
+    let data = folder.report(name_of).to_event_data(33.3);
+    assert_eq!(data["presents_dropped"], 5);
+    assert_eq!(data["frames"]["count"], 1);
+    let complete = report([(MS, FoldEvent::Present), (3 * MS, FoldEvent::Present)]);
+    assert!(complete.to_event_data(33.3).get("presents_dropped").is_none());
+}
