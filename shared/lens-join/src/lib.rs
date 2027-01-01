@@ -13,11 +13,13 @@
 //!   intervals, nothing is fabricated for its GPU and a `lens.status` note explains why.
 
 pub mod clock;
+mod coverage;
 pub mod faults;
 pub mod guest_events;
 pub mod intervals;
 pub mod passes;
 pub mod way;
+mod way_decode;
 
 pub use clock::{ClockAlignment, ClockModel, HostClockBracket, MappedTime, guest_ahead_ns};
 pub use faults::{HostFaultSummary, RefusedPipelineLog, pipe_kind_name};
@@ -30,8 +32,15 @@ pub use intervals::{
     busy_pct, merge_intervals, percentile_sorted, round_hundredths_ms, round_hundredths_ms_signed,
     round_tenths_ms, share_tenths_pct, union_in_window, union_in_windows,
 };
-pub use way::{GuestReadRow, GuestWayRow, ProducerId, decode_guest_frame_read, decode_guest_frame_way};
+pub use way_decode::{
+    GuestReadRow, GuestWayRow, ProducerId, decode_guest_frame_read, decode_guest_frame_way,
+};
 
+pub(crate) use coverage::is_valid_gpu_interval;
+use coverage::{
+    commit_overlaps_window, compute_coverage, compute_coverage_windows, compute_dylib_lost,
+    compute_ring_lost, part_overlaps_window, row_touches_command_window, strict_interval_overlaps_window,
+};
 use guesthouse_guest_exec::ClockSync;
 use guesthouse_guest_exec::lens::{DigestGpu, FrameBound};
 use guesthouse_lens_l0::{
@@ -48,12 +57,9 @@ const MAX_PIPE_WAITS_PER_FRAME: usize = 4;
 /// Bound classification threshold (85% of frame duration).
 const BOUND_THRESHOLD_PCT: u64 = 85;
 /// Minimum coverage percentage required before publishing a run bound or `digest.gpu`.
-const MIN_VERDICT_COVERAGE_PCT: u8 = 95;
+pub(crate) const MIN_VERDICT_COVERAGE_PCT: u8 = 95;
 /// Single GPU interval sanity cap (1 hour in ns).
-const MAX_GPU_INTERVAL_NS: u64 = 3_600_000_000_000;
-/// Grace window after the last active clock line of a live Commit-A helper (`last_clock_mach_ns > 0`)
-/// before treating the tail as uncovered.
-const LIVE_CLOCK_STALE_GRACE_NS: u64 = 500_000_000;
+pub(crate) const MAX_GPU_INTERVAL_NS: u64 = 3_600_000_000_000;
 
 /// Input bundle for joining one command's guest Lens output with `lens-gpu.bin`.
 pub struct JoinInput<'a> {
@@ -331,11 +337,16 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
 
     let mut primary: Option<PrimaryCandidate> = None;
     let mut gpu_total_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
-    if let Some((win_start, win_end)) = cmd_window {
+    let mut frame_windows_by_pid: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+    let all_pids_union_ns = if let Some((win_start, win_end)) = cmd_window {
         for (&pid, intervals) in &merged_by_pid {
             gpu_total_by_pid.insert(pid, union_in_window(intervals, win_start, win_end));
         }
-    }
+        let all_merged = merge_other_pids(&merged_by_pid, None);
+        union_in_window(&all_merged, win_start, win_end)
+    } else {
+        0
+    };
 
     let single_presenter = frames_by_pid.len() == 1;
 
@@ -350,6 +361,7 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             let pid_valid_commits = valid_gpu_commits_by_pid.get(pid).copied().unwrap_or(0);
             let pid_gpu_span_ns = union_in_windows(pid_intervals, &frame_windows);
             gpu_total_by_pid.insert(*pid, pid_gpu_span_ns);
+            frame_windows_by_pid.insert(*pid, frame_windows.clone());
 
             // A process without valid Metal GPU intervals (Split-ICD native Vulkan, software
             // rendering, or commits whose GPU start/end stamps were all zero) must never receive
@@ -397,16 +409,13 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             let busiest_ms = profile_info.busiest_for(*pid, single_presenter);
             let mut per_frame_gpu_ns = Vec::with_capacity(frames.len());
             let mut per_frame_dur_ns = Vec::with_capacity(frames.len());
-            let mut per_frame_gpu_ratio_bp = Vec::with_capacity(frames.len());
-            let mut by_gpu = 0u64;
-            let mut by_cpu = 0u64;
-            let mut by_wait = 0u64;
-            let mut by_unknown = 0u64;
+            let mut per_frame_ratios: Vec<(u64, u64)> = Vec::with_capacity(frames.len());
+            let mut gpu_bound_frames = 0u64;
 
             struct FrameMetric {
                 frame: GuestFrame,
                 gpu_ns: u64,
-                bound: Option<FrameBound>,
+                gpu_bound: bool,
             }
             let mut metrics = Vec::with_capacity(frames.len());
 
@@ -414,41 +423,42 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
                 let gpu_ns = union_in_window(pid_intervals, f.start_mach_ns, f.end_mach_ns);
                 per_frame_gpu_ns.push(gpu_ns);
                 per_frame_dur_ns.push(f.dur_ns);
-                let gpu_bp = if f.dur_ns > 0 {
-                    ((u128::from(gpu_ns) * 10_000) / u128::from(f.dur_ns)).min(10_000) as u64
-                } else {
-                    0
-                };
-                per_frame_gpu_ratio_bp.push(gpu_bp);
-
-                let frame_bound = classify_frame_bound(gpu_ns, f.dur_ns, busiest_ms);
-                match frame_bound {
-                    Some(FrameBound::Gpu) => by_gpu += 1,
-                    Some(FrameBound::Cpu) => by_cpu += 1,
-                    Some(FrameBound::Wait) => by_wait += 1,
-                    _ => by_unknown += 1,
+                per_frame_ratios.push((gpu_ns, f.dur_ns));
+                let gpu_bound = is_frame_gpu_bound(gpu_ns, f.dur_ns);
+                if gpu_bound {
+                    gpu_bound_frames += 1;
                 }
-                metrics.push(FrameMetric { frame: *f, gpu_ns, bound: frame_bound });
+                metrics.push(FrameMetric { frame: *f, gpu_ns, gpu_bound });
             }
 
             per_frame_gpu_ns.sort_unstable();
             per_frame_dur_ns.sort_unstable();
-            per_frame_gpu_ratio_bp.sort_unstable();
+            per_frame_ratios.sort_unstable_by(|&(g1, d1), &(g2, d2)| {
+                (u128::from(g1) * u128::from(d2)).cmp(&(u128::from(g2) * u128::from(d1)))
+            });
 
             let p50_gpu_ns = percentile_sorted(&per_frame_gpu_ns, 50).unwrap_or(0);
             let p95_gpu_ns = percentile_sorted(&per_frame_gpu_ns, 95).unwrap_or(0);
             let max_gpu_ns = per_frame_gpu_ns.last().copied().unwrap_or(0);
             let p50_frame_ns = percentile_sorted(&per_frame_dur_ns, 50).unwrap_or(0);
-            let p50_gpu_bp = percentile_sorted(&per_frame_gpu_ratio_bp, 50).unwrap_or(0);
+            let p50_ratio_idx = per_frame_ratios.len().div_ceil(2).saturating_sub(1);
+            let (med_ratio_gpu, med_ratio_dur) = per_frame_ratios[p50_ratio_idx];
 
+            // Single run-level bound decision from medians of the same frame population:
+            // GPU if median(GPU / frame) >= 0.85, else CPU if busiest_thread_ms / median(frame) >= 0.85,
+            // else wait (omitted if coverage < 95% or busiest_thread_ms is unknown for this process).
             let overall_bound = if !has_full_coverage {
                 None
-            } else if p50_gpu_bp >= BOUND_THRESHOLD_PCT * 100 {
+            } else if is_frame_gpu_bound(med_ratio_gpu, med_ratio_dur) {
                 Some(FrameBound::Gpu)
             } else if let Some(b_ms) = busiest_ms {
                 if p50_frame_ns > 0 {
                     let frame_ms = p50_frame_ns as f64 / 1e6;
-                    if b_ms >= 0.85 * frame_ms { Some(FrameBound::Cpu) } else { Some(FrameBound::Wait) }
+                    if b_ms * 100.0 >= (BOUND_THRESHOLD_PCT as f64) * frame_ms {
+                        Some(FrameBound::Cpu)
+                    } else {
+                        Some(FrameBound::Wait)
+                    }
                 } else {
                     None
                 }
@@ -461,37 +471,47 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             let others_gpu_ns = union_in_windows(&others_intervals, &frame_windows);
             let others_pct = busy_pct(others_gpu_ns, span_ns);
 
-            // Pick up to 8 slowest frames and attach overlapping shader pipeline waits.
+            // Pick up to 8 slowest frames and attach shader pipeline waits clipped to each frame.
             metrics.sort_by(|a, b| {
                 b.frame.dur_ns.cmp(&a.frame.dur_ns).then_with(|| a.frame.frame.cmp(&b.frame.frame))
             });
             let waits = pipe_waits_by_pid.get(pid).map(Vec::as_slice).unwrap_or(&[]);
             let mut slowest_json = Vec::with_capacity(MAX_SLOWEST_FRAMES.min(metrics.len()));
             for m in metrics.iter().take(MAX_SLOWEST_FRAMES) {
-                let mut frame_waits: Vec<&PipeWait> = waits
+                let mut frame_waits: Vec<(&PipeWait, u64)> = waits
                     .iter()
-                    .filter(|w| w.wait_start < m.frame.end_mach_ns && w.wait_end > m.frame.start_mach_ns)
+                    .filter_map(|w| {
+                        let overlap = w
+                            .wait_end
+                            .min(m.frame.end_mach_ns)
+                            .saturating_sub(w.wait_start.max(m.frame.start_mach_ns));
+                        (overlap > 0).then_some((w, overlap))
+                    })
                     .collect();
-                frame_waits.sort_by_key(|a| std::cmp::Reverse(a.wait_ns));
+                frame_waits
+                    .sort_by(|(wa, oa), (wb, ob)| ob.cmp(oa).then_with(|| wb.wait_ns.cmp(&wa.wait_ns)));
                 let mut entry = Map::new();
                 entry.insert("frame".into(), json!(m.frame.frame));
                 entry.insert("frame_ms".into(), json!(round_tenths_ms(m.frame.dur_ns)));
                 entry.insert("gpu_ms".into(), json!(round_tenths_ms(m.gpu_ns)));
-                if has_full_coverage && let Some(b) = m.bound {
-                    entry.insert("bound".into(), json!(bound_str(b)));
+                if has_full_coverage {
+                    entry.insert("gpu_bound".into(), json!(m.gpu_bound));
                 }
                 if !frame_waits.is_empty() {
                     let list: Vec<Value> = frame_waits
                         .into_iter()
                         .take(MAX_PIPE_WAITS_PER_FRAME)
-                        .map(|w| {
+                        .map(|(w, overlap_ns)| {
                             let mut obj = Map::new();
                             obj.insert("hash".into(), json!(format!("{:016x}", w.hash)));
                             obj.insert("kind".into(), json!(w.kind));
                             if let Some(build_ns) = w.build_ns {
                                 obj.insert("build_ms".into(), json!(round_tenths_ms(build_ns)));
                             }
-                            obj.insert("wait_ms".into(), json!(round_tenths_ms(w.wait_ns)));
+                            obj.insert("wait_ms".into(), json!(round_tenths_ms(overlap_ns)));
+                            if overlap_ns < w.wait_ns {
+                                obj.insert("total_wait_ms".into(), json!(round_tenths_ms(w.wait_ns)));
+                            }
                             Value::Object(obj)
                         })
                         .collect();
@@ -523,13 +543,8 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             if let Some(b) = overall_bound {
                 data.insert("bound".into(), json!(bound_str(b)));
             }
-            if by_unknown == 0 {
-                data.insert("by_bound".into(), json!({ "gpu": by_gpu, "cpu": by_cpu, "wait": by_wait }));
-            } else {
-                data.insert(
-                    "by_bound".into(),
-                    json!({ "gpu": by_gpu, "cpu": by_cpu, "wait": by_wait, "unknown": by_unknown }),
-                );
+            if has_full_coverage {
+                data.insert("gpu_bound_frames".into(), json!(gpu_bound_frames));
             }
             data.insert("others_busy_pct".into(), json!(others_pct));
             data.insert("commits".into(), json!(pid_commits));
@@ -758,11 +773,14 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             fallback_wall_ns: input.host_bracket.to_wall_ns,
             guest_events: input.guest_events,
             frames_by_pid: &frames_by_pid,
+            frame_windows_by_pid: &frame_windows_by_pid,
             merged_by_pid: &merged_by_pid,
             gpu_total_by_pid: &gpu_total_by_pid,
+            all_pids_union_ns,
             rows: &rows,
             command_pids: &command_pids,
             fallback_pid,
+            has_any_known_pid: !command_pids.is_empty() || !fallback_guest_pids.is_empty(),
         };
         let deep_out = way::build_deep_events(&deep_ctx, &mut next_id);
         out.consumed_guest_frame_way = deep_out.consumed_guest_frame_way;
@@ -805,230 +823,6 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
     out
 }
 
-/// Builds the merged Mac `mach_ns` stretches during which the active helper epoch(s) were
-/// actively recording GPU rows.
-fn compute_coverage_windows(
-    epoch_clocks: &BTreeMap<u32, Vec<ClockLine>>,
-    rows: &[(u32, KosmLensRow)],
-    active_epochs: &[u32],
-    cmd_window: Option<(u64, u64)>,
-    has_live_clock_header: bool,
-) -> Vec<(u64, u64)> {
-    let any_nonzero_depth = epoch_clocks.values().flatten().any(|c| c.depth != 0);
-    let max_ring_epoch = epoch_clocks.keys().next_back().copied().unwrap_or(0);
-    let cmd_end = cmd_window.map_or(0, |(_, e)| e);
-
-    let mut last_row_by_epoch: HashMap<u32, u64> = HashMap::new();
-    for &(epoch, row) in rows {
-        if let Some(ts) = row_latest_ts(&row) {
-            last_row_by_epoch.entry(epoch).and_modify(|cur| *cur = (*cur).max(ts)).or_insert(ts);
-        }
-    }
-
-    let epochs_to_check: Vec<u32> = if active_epochs.is_empty() {
-        epoch_clocks.keys().copied().collect()
-    } else {
-        active_epochs.to_vec()
-    };
-
-    let mut raw = Vec::new();
-    for epoch in epochs_to_check {
-        let Some(lines) = epoch_clocks.get(&epoch) else {
-            continue;
-        };
-        let mut sorted: Vec<ClockLine> = lines.iter().copied().filter(|c| c.mach_ns > 0).collect();
-        sorted.sort_by_key(|c| c.mach_ns);
-        if sorted.is_empty() {
-            continue;
-        }
-        let mut active_start: Option<u64> = None;
-        let mut last_active = 0u64;
-        for c in &sorted {
-            let is_active = !any_nonzero_depth || c.depth != 0;
-            if is_active {
-                if active_start.is_none() {
-                    active_start = Some(c.mach_ns);
-                }
-                last_active = last_active.max(c.mach_ns);
-            } else if let Some(start) = active_start.take() {
-                let end = c.mach_ns.max(last_active);
-                if end > start {
-                    raw.push((start, end));
-                }
-            }
-        }
-        if let Some(start) = active_start {
-            let last_ev = last_active.max(last_row_by_epoch.get(&epoch).copied().unwrap_or(0));
-            let end = if epoch == max_ring_epoch {
-                if has_live_clock_header && cmd_end > last_ev.saturating_add(LIVE_CLOCK_STALE_GRACE_NS) {
-                    last_ev.saturating_add(LIVE_CLOCK_STALE_GRACE_NS)
-                } else {
-                    last_ev.max(cmd_end)
-                }
-            } else {
-                last_ev
-            };
-            if end > start {
-                raw.push((start, end));
-            }
-        }
-    }
-    merge_intervals(raw)
-}
-
-fn compute_coverage(
-    coverage_windows: &[(u64, u64)],
-    target_windows: &[(u64, u64)],
-    span_ns: u64,
-    surviving_in_cmd: u64,
-    total_lost: u64,
-    rows_lost: u64,
-    parts_lost: u64,
-) -> (u8, Option<&'static str>) {
-    if span_ns == 0 {
-        return (0, Some("no_measured_span"));
-    }
-    let time_covered_ns = union_in_windows(coverage_windows, target_windows).min(span_ns);
-    let time_pct = ((u128::from(time_covered_ns) * 100) / u128::from(span_ns)).min(100) as u8;
-
-    let covered_pct = if total_lost == 0 {
-        time_pct
-    } else {
-        let row_den = surviving_in_cmd.saturating_add(total_lost);
-        if row_den == 0 {
-            0
-        } else {
-            let num = u128::from(time_covered_ns).saturating_mul(u128::from(surviving_in_cmd));
-            let den = u128::from(span_ns).saturating_mul(u128::from(row_den));
-            ((num.saturating_mul(100)) / den).min(100) as u8
-        }
-    };
-
-    if covered_pct >= MIN_VERDICT_COVERAGE_PCT {
-        return (covered_pct, None);
-    }
-    let reason = if time_pct < MIN_VERDICT_COVERAGE_PCT && total_lost > 0 {
-        "partial_time_coverage_and_rows_lost"
-    } else if rows_lost > 0 {
-        "rows_lost"
-    } else if parts_lost > 0 {
-        "parts_lost"
-    } else {
-        "partial_time_coverage"
-    };
-    (covered_pct, Some(reason))
-}
-
-fn compute_dylib_lost(epoch_clocks: &BTreeMap<u32, Vec<ClockLine>>, window: Option<(u64, u64)>) -> u64 {
-    let mut total = 0u64;
-    for lines in epoch_clocks.values() {
-        if lines.is_empty() {
-            continue;
-        }
-        let Some((from, to)) = window else {
-            let lo = lines.iter().map(|c| c.lost_total).min().unwrap_or(0);
-            let hi = lines.iter().map(|c| c.lost_total).max().unwrap_or(0);
-            total = total.saturating_add(hi.saturating_sub(lo));
-            continue;
-        };
-        let end = to.saturating_add(200_000_000);
-        let pre = lines.iter().filter(|c| c.mach_ns <= from).map(|c| c.lost_total).max();
-        let in_win: Vec<u64> =
-            lines.iter().filter(|c| c.mach_ns > from && c.mach_ns <= end).map(|c| c.lost_total).collect();
-        if let Some(hi) = in_win.iter().copied().max() {
-            // If this helper epoch existed before the command, subtract its pre-command baseline;
-            // if the helper restarted mid-command, its fresh baseline was 0.
-            let lo = pre.unwrap_or(0);
-            total = total.saturating_add(hi.saturating_sub(lo));
-        }
-    }
-    total
-}
-
-fn compute_ring_lost(ring: &ParsedGpuRing, clock_lines: &[ClockLine], window: Option<(u64, u64)>) -> u64 {
-    if ring.ring_overwritten == 0 && ring.in_ring_missing == 0 {
-        return 0;
-    }
-    let Some((from, _)) = window else {
-        return ring.ring_overwritten;
-    };
-    let earliest_clock = clock_lines.iter().filter(|c| c.mach_ns > 0).map(|c| c.mach_ns).min();
-    if earliest_clock.is_some_and(|t| t <= from) {
-        // The ring still holds records from before this command started, so wrap-around happened earlier;
-        // count only gaps inside the surviving ring window (torn slots, truncated tails, overwrites).
-        ring.in_ring_missing
-    } else {
-        ring.ring_overwritten
-    }
-}
-
-pub(crate) fn is_valid_gpu_interval(start: u64, end: u64) -> bool {
-    start > 0 && end > start && (end - start) <= MAX_GPU_INTERVAL_NS
-}
-
-fn strict_interval_overlaps_window(start: u64, end: u64, window: Option<(u64, u64)>) -> bool {
-    let Some((from, to)) = window else {
-        return true;
-    };
-    start < to && end > from
-}
-
-fn commit_overlaps_window(row: &KosmLensRow, window: Option<(u64, u64)>) -> bool {
-    let Some((from, to)) = window else {
-        return true;
-    };
-    let start = row.t[3];
-    let end = row.t[4];
-    if is_valid_gpu_interval(start, end) {
-        return start < to && end > from;
-    }
-    let ts = [row.t[2], row.t[1], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0);
-    ts > 0 && (from..=to).contains(&ts)
-}
-
-fn part_overlaps_window(row: &KosmLensRow, window: Option<(u64, u64)>) -> bool {
-    let Some((from, to)) = window else {
-        return true;
-    };
-    let start = row.t[3];
-    let end = row.t[4];
-    if is_valid_gpu_interval(start, end) {
-        return start < to && end > from;
-    }
-    row.t[2] > 0 && (from..=to).contains(&row.t[2])
-}
-
-fn row_latest_ts(row: &KosmLensRow) -> Option<u64> {
-    row.t.iter().copied().filter(|&t| t > 0).max()
-}
-
-fn row_touches_command_window(row: &KosmLensRow, window: Option<(u64, u64)>) -> bool {
-    let Some((from, to)) = window else {
-        return true;
-    };
-    match row.kind {
-        KOSM_HOST_LENS_COMMIT => commit_overlaps_window(row, window),
-        KOSM_HOST_LENS_PART => part_overlaps_window(row, window),
-        KOSM_HOST_LENS_PIPE => {
-            if row.t[1] > 0 && row.t[2] > row.t[1] && row.t[1] < to && row.t[2] > from {
-                return true;
-            }
-            if row.t[3] > 0 && row.t[4] > row.t[3] && row.t[3] < to && row.t[4] > from {
-                return true;
-            }
-            row_latest_ts(row).is_some_and(|t| (from..=to).contains(&t))
-        }
-        guesthouse_lens_l0::KOSM_HOST_LENS_PASS => {
-            if row.t[0] > 0 && row.t[2] >= row.t[0] {
-                row.t[0] <= to && row.t[2] >= from
-            } else {
-                false
-            }
-        }
-        _ => row.t[0] > 0 && (from..=to).contains(&row.t[0]),
-    }
-}
-
 fn merge_other_pids(by_pid: &BTreeMap<u32, Vec<(u64, u64)>>, exclude: Option<u32>) -> Vec<(u64, u64)> {
     let mut all = Vec::new();
     for (&pid, intervals) in by_pid {
@@ -1040,16 +834,8 @@ fn merge_other_pids(by_pid: &BTreeMap<u32, Vec<(u64, u64)>>, exclude: Option<u32
     merge_intervals(all)
 }
 
-fn classify_frame_bound(gpu_ns: u64, frame_ns: u64, busiest_thread_ms: Option<f64>) -> Option<FrameBound> {
-    if frame_ns == 0 {
-        return None;
-    }
-    if u128::from(gpu_ns) * 100 >= u128::from(frame_ns) * u128::from(BOUND_THRESHOLD_PCT) {
-        return Some(FrameBound::Gpu);
-    }
-    let b_ms = busiest_thread_ms?;
-    let frame_ms = frame_ns as f64 / 1e6;
-    if b_ms >= 0.85 * frame_ms { Some(FrameBound::Cpu) } else { Some(FrameBound::Wait) }
+fn is_frame_gpu_bound(gpu_ns: u64, frame_ns: u64) -> bool {
+    frame_ns > 0 && u128::from(gpu_ns) * 100 >= u128::from(frame_ns) * u128::from(BOUND_THRESHOLD_PCT)
 }
 
 fn bound_str(bound: FrameBound) -> &'static str {
@@ -1083,6 +869,8 @@ pub(crate) fn make_host_event(
     })
 }
 
+#[cfg(test)]
+mod review_deep_tests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]

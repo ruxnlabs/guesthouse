@@ -7,7 +7,7 @@ use guesthouse_guest_exec::ClockSync;
 use guesthouse_lens_l0::{
     CLOCK_FLAG_HAS_COUNTER_OFFSET, ClockLine, GpuRingBody, GpuRingHeader, GpuRingRecord,
     KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_DEEP, KOSM_HOST_LENS_PART,
-    KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_PASS_MIXED, KOSM_HOST_LENS_PASS_OVERLAP, KOSM_HOST_LENS_RENDER,
+    KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_PASS_HELPER, KOSM_HOST_LENS_PASS_MIXED, KOSM_HOST_LENS_RENDER,
     KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_WAIT, KosmLensRow,
 };
 use serde_json::{Value, json};
@@ -384,7 +384,7 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
         a: 0x1111_2222_3333_4444,
         b: 5, // 1 compute group containing 5 parallel dispatches between barriers
         what: KOSM_HOST_LENS_COMPUTE | (1 << 8),
-        op: KOSM_HOST_LENS_PASS_OVERLAP | KOSM_HOST_LENS_PASS_MIXED,
+        op: KOSM_HOST_LENS_PASS_MIXED | KOSM_HOST_LENS_PASS_HELPER,
         ..KosmLensRow::default()
     };
     let comp_b = KosmLensRow {
@@ -394,7 +394,7 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
         a: 0x5555_6666_7777_8888,
         b: 3, // 1 compute group containing 3 dispatches, plus an unknown future op bit (1<<5)
         what: KOSM_HOST_LENS_COMPUTE | (2 << 8),
-        op: KOSM_HOST_LENS_PASS_OVERLAP | (1 << 5),
+        op: 1 << 5,
         ..KosmLensRow::default()
     };
     // Old PASS row from an earlier process that reused PID 42 30s ago -> MUST be ignored!
@@ -431,6 +431,7 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
     assert_eq!(gp["data"]["compute_groups"], 2);
     assert_eq!(gp["data"]["compute_dispatches"], 8);
     assert_eq!(gp["data"]["mixed_groups"], 1);
+    assert_eq!(gp["data"]["helper_groups"], 1);
     assert_eq!(gp["data"]["unknown_detail"], "0x20");
     assert_eq!(gp["data"]["unmeasured"], 7);
     let note = gp["data"]["note"].as_str().unwrap();
@@ -450,8 +451,8 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
     let cp = groups.iter().find(|g| g["hash"] == "1111222233334444").unwrap();
     assert_eq!(cp["groups"], 1);
     assert_eq!(cp["dispatches"], 5);
-    assert_eq!(cp["overlapping"], 1);
     assert_eq!(cp["mixed"], 1);
+    assert_eq!(cp["helper"], 1);
     let cp_b = groups.iter().find(|g| g["hash"] == "5555666677778888").unwrap();
     assert_eq!(cp_b["groups"], 1);
     assert_eq!(cp_b["dispatches"], 3);

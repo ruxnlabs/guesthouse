@@ -416,7 +416,7 @@ fn deep_mode_strips_raw_guest_frame_way_rows_once_host_frame_way_is_produced() {
     let pass = KosmLensRow {
         kind: KOSM_HOST_LENS_PASS,
         pid: 420,
-        t: [from_mach + 21 * MS, from_mach + 21 * MS + 300_000, from_mach + 22 * MS, 0, 0],
+        t: [from_mach + 10 * MS, from_mach + 12 * MS, from_mach + 15 * MS, 0, 0],
         a: 0x1234_5678,
         b: (1280u64 << 48) | (720u64 << 32) | 10,
         what: KOSM_HOST_LENS_RENDER,

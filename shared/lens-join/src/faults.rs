@@ -5,9 +5,10 @@
 use crate::clock::ClockModel;
 use guesthouse_lens_l0::{
     KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_PART,
-    KOSM_HOST_LENS_PIPE, KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_RENDER, KOSM_HOST_LENS_SKIP,
-    KOSM_HOST_LENS_SKIP_GROUP, KOSM_HOST_LENS_SKIP_INSTANCE, KOSM_HOST_LENS_SKIP_LIBRARY,
-    KOSM_HOST_LENS_SKIP_MULTI, KOSM_HOST_LENS_SKIP_PIPELINE, KOSM_HOST_LENS_SKIP_RENDER, KosmLensRow,
+    KOSM_HOST_LENS_PIPE, KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_PIPE_WAIT, KOSM_HOST_LENS_RENDER,
+    KOSM_HOST_LENS_SKIP, KOSM_HOST_LENS_SKIP_GROUP, KOSM_HOST_LENS_SKIP_INSTANCE,
+    KOSM_HOST_LENS_SKIP_LIBRARY, KOSM_HOST_LENS_SKIP_MULTI, KOSM_HOST_LENS_SKIP_PIPELINE,
+    KOSM_HOST_LENS_SKIP_RENDER, KosmLensRow,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -110,10 +111,11 @@ fn matches_refused_kind(pipe_kind: &str, log_what: &str) -> bool {
     log_what == pipe_kind
         || (pipe_kind == "render" && log_what == "logic render")
         || (pipe_kind == "mesh" && log_what == "logic mesh")
-        || log_what == "library"
 }
 
-/// Collects SKIP rows, failed PIPE rows, and COMMIT/PART Metal errors belonging to `command_pids`.
+/// Collects SKIP rows, failed PIPE rows (deduplicating a build failure and its waiters into one
+/// refusal per `(epoch, pid, ctx, open_serial, hash, pipeline_id)`), and COMMIT/PART Metal errors
+/// belonging to `command_pids` strictly inside `window_mach`.
 pub fn collect_gpu_faults(
     rows: &[(u32, KosmLensRow)],
     command_pids: &HashSet<u32>,
@@ -129,8 +131,12 @@ pub fn collect_gpu_faults(
 
     let mut by_kind: BTreeMap<&'static str, Acc> = BTreeMap::new();
     let mut matched_refused_ids = HashSet::new();
+    // Deduplicate a failed pipeline build (`PIPE_FAILED`) and any waiters that woke up with
+    // `PIPE_WAIT | PIPE_FAILED` for the same build into a single refusal, preferring the build row.
+    type FailedPipeKey = (u32, u32, u16, u32, u64, u64);
+    let mut failed_pipes: BTreeMap<FailedPipeKey, (KosmLensRow, u64)> = BTreeMap::new();
 
-    for &(_, row) in rows {
+    for &(epoch, row) in rows {
         if !command_pids.contains(&row.pid) {
             continue;
         }
@@ -154,27 +160,24 @@ pub fn collect_gpu_faults(
                 update_acc(&mut by_kind, what, ops, mach_ns, wall_ns, row.pid, detail);
             }
             KOSM_HOST_LENS_PIPE if (row.what & KOSM_HOST_LENS_PIPE_FAILED) != 0 => {
-                let kind = pipe_kind_name(row.what);
-                // Match at most one closest unclaimed `kosm_pipeline_refused` log line so unrelated
-                // processes' refused pipelines stay untouched in `lens-events.jsonl`.
-                let best_log = refused_logs
-                    .iter()
-                    .filter(|log| {
-                        !matched_refused_ids.contains(&log.id)
-                            && matches_refused_kind(kind, &log.what)
-                            && (wall_ns == 0 || log.ts_ns.abs_diff(wall_ns) <= REFUSED_MATCH_WINDOW_NS)
+                let key = (epoch, row.pid, row.ctx, row.open_serial, row.a, row.b);
+                let is_build = (row.what & KOSM_HOST_LENS_PIPE_WAIT) == 0;
+                failed_pipes
+                    .entry(key)
+                    .and_modify(|(cur_row, cur_mach)| {
+                        let cur_is_build = (cur_row.what & KOSM_HOST_LENS_PIPE_WAIT) == 0;
+                        let better_row = (is_build && !cur_is_build)
+                            || (is_build == cur_is_build
+                                && mach_ns > 0
+                                && (*cur_mach == 0 || mach_ns < *cur_mach));
+                        if better_row {
+                            *cur_row = row;
+                        }
+                        if mach_ns > 0 && (*cur_mach == 0 || mach_ns < *cur_mach) {
+                            *cur_mach = mach_ns;
+                        }
                     })
-                    .min_by_key(|log| if wall_ns == 0 { 0 } else { log.ts_ns.abs_diff(wall_ns) });
-                let matched_detail = best_log.and_then(|log| {
-                    matched_refused_ids.insert(log.id.clone());
-                    (!log.detail.is_empty()).then(|| format!("{kind}: {}", truncate_detail(&log.detail)))
-                });
-                let detail = || {
-                    matched_detail.unwrap_or_else(|| {
-                        format!("{kind} pipeline refused (shader {:016x}, id {})", row.a, row.b)
-                    })
-                };
-                update_acc(&mut by_kind, "pipeline_refused", 1, mach_ns, wall_ns, row.pid, detail);
+                    .or_insert((row, mach_ns));
             }
             KOSM_HOST_LENS_COMMIT | KOSM_HOST_LENS_PART if row.a != 0 => {
                 let detail = || {
@@ -187,6 +190,30 @@ pub fn collect_gpu_faults(
             }
             _ => {}
         }
+    }
+
+    for (row, mach_ns) in failed_pipes.into_values() {
+        let wall_ns = if mach_ns > 0 { clock.mach_to_wall_ns(mach_ns).unwrap_or(0) } else { 0 };
+        let kind = pipe_kind_name(row.what);
+        // Match at most one closest unclaimed `kosm_pipeline_refused` log line so unrelated
+        // processes' refused pipelines stay untouched in `lens-events.jsonl`.
+        let best_log = refused_logs
+            .iter()
+            .filter(|log| {
+                !matched_refused_ids.contains(&log.id)
+                    && matches_refused_kind(kind, &log.what)
+                    && (wall_ns == 0 || log.ts_ns.abs_diff(wall_ns) <= REFUSED_MATCH_WINDOW_NS)
+            })
+            .min_by_key(|log| if wall_ns == 0 { 0 } else { log.ts_ns.abs_diff(wall_ns) });
+        let matched_detail = best_log.and_then(|log| {
+            matched_refused_ids.insert(log.id.clone());
+            (!log.detail.is_empty()).then(|| format!("{kind}: {}", truncate_detail(&log.detail)))
+        });
+        let detail = || {
+            matched_detail
+                .unwrap_or_else(|| format!("{kind} pipeline refused (shader {:016x}, id {})", row.a, row.b))
+        };
+        update_acc(&mut by_kind, "pipeline_refused", 1, mach_ns, wall_ns, row.pid, detail);
     }
 
     let mut events = Vec::with_capacity(by_kind.len());
@@ -233,6 +260,7 @@ fn update_acc(
                 acc.first_mach_ns = mach_ns;
                 acc.first_wall_ns = wall_ns;
                 acc.first_pid = pid;
+                acc.detail = make_detail();
             }
         }
         None => {

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Deep-only `frame.way` timeline builder: joins guest `frame.way` and `frame.read` events with
-//! Mac `COMMIT`, `PART`, `WAIT`, `SHOW`, and `SHOWN` rows to trace the median frame and up to 5
-//! slowest frames across all 8 stations without ever guessing missing links by timestamp.
+//! Deep-only `frame.way` timeline builder: ranks ALL measured frames from `frame.times` (nearest-
+//! rank p50 median + up to 5 slowest), traces every selected frame that has a guest `frame.way`
+//! row across all 8 stations with full 5-tuple `(pid, ctx, open_serial, queue, commit_no)` + epoch
+//! matching, and marks unsampled selected frames honestly as `"not_traced"` rather than dropping
+//! them or substituting another frame.
 
 use crate::clock::ClockModel;
-use crate::guest_events::{GuestFrame, is_guest_kind};
+use crate::guest_events::GuestFrame;
 use crate::intervals::{merge_intervals, round_hundredths_ms, round_hundredths_ms_signed, union_in_window};
 use crate::passes::build_gpu_passes_events;
+pub use crate::way_decode::{
+    GuestReadRow, GuestWayRow, MAX_FRAME_WAY_EVENTS, MAX_FRAME_WAY_ROWS_PER_EVENT, MAX_TOTAL_FRAME_WAY_ROWS,
+    ProducerId, decode_guest_frame_read, decode_guest_frame_way,
+};
 use crate::{CommitKey, is_valid_gpu_interval, make_host_event};
 use guesthouse_lens_l0::{
     KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_SHOW,
@@ -15,63 +21,11 @@ use guesthouse_lens_l0::{
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Hard caps protecting the host from untrusted guest `frame.way` / `frame.read` payloads.
-pub const MAX_FRAME_WAY_EVENTS: usize = 64;
-pub const MAX_FRAME_WAY_ROWS_PER_EVENT: usize = 2048;
-pub const MAX_TOTAL_FRAME_WAY_ROWS: usize = 16_384;
 /// Number of slowest frames traced alongside the median frame in `frame.way`.
 const MAX_SLOWEST_WAY_FRAMES: usize = 5;
 const MAX_PASS_DUR_NS: u64 = 3_600_000_000_000;
 const WINDOW_BEFORE_NS: u64 = 100_000_000;
 const WINDOW_AFTER_NS: u64 = 200_000_000;
-
-/// One parsed row from a guest `frame.way` event linking a DXGI present to a Kosmodrom commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GuestWayRow {
-    pub pid: u32,
-    pub frame: u64,
-    pub present_start_qpc: u64,
-    pub present_end_qpc: u64,
-    pub ctx: u16,
-    pub queue: u16,
-    pub open_serial: u32,
-    pub commit_no: u64,
-}
-
-/// Commit identity `(ctx, queue, open_serial, commit_no)` matching `frame.way`, `frame.read`,
-/// `COMMIT`, `WAIT`, and `SHOW` rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProducerId {
-    pub ctx: u16,
-    pub queue: u16,
-    pub open_serial: u32,
-    pub commit_no: u64,
-}
-
-impl ProducerId {
-    fn from_row(row: &KosmLensRow) -> Self {
-        Self { ctx: row.ctx, queue: row.queue, open_serial: row.open_serial, commit_no: row.commit_no }
-    }
-
-    fn from_way(w: &GuestWayRow) -> Self {
-        Self { ctx: w.ctx, queue: w.queue, open_serial: w.open_serial, commit_no: w.commit_no }
-    }
-
-    fn from_wait_target(row: &KosmLensRow) -> Self {
-        let ctx = ((row.a >> 48) & 0xffff) as u16;
-        let queue = ((row.a >> 32) & 0xffff) as u16;
-        let open_serial = (row.a & 0xffff_ffff) as u32;
-        Self { ctx, queue, open_serial, commit_no: row.b }
-    }
-}
-
-/// One parsed row from a guest `frame.read` event linking a producer commit to a compositor
-/// (DWM) reader commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GuestReadRow {
-    pub producer: ProducerId,
-    pub reader: ProducerId,
-}
 
 /// Output of deep-only join (`frame.way` and `gpu.passes`).
 #[derive(Debug, Default)]
@@ -91,271 +45,92 @@ pub(crate) struct DeepContext<'a> {
     pub fallback_wall_ns: u64,
     pub guest_events: &'a [Value],
     pub frames_by_pid: &'a BTreeMap<u32, Vec<GuestFrame>>,
+    pub frame_windows_by_pid: &'a BTreeMap<u32, Vec<(u64, u64)>>,
     pub merged_by_pid: &'a BTreeMap<u32, Vec<(u64, u64)>>,
     pub gpu_total_by_pid: &'a BTreeMap<u32, u64>,
+    pub all_pids_union_ns: u64,
     pub rows: &'a [(u32, KosmLensRow)],
     pub command_pids: &'a HashSet<u32>,
     pub fallback_pid: Option<u32>,
+    pub has_any_known_pid: bool,
 }
 
-/// Parses guest `frame.way` events into per-PID rows. Accepts compact 8-element tuples, object
-/// rows, and structure-of-arrays encodings.
-pub fn decode_guest_frame_way(events: &[Value]) -> (BTreeMap<u32, Vec<GuestWayRow>>, bool) {
-    let mut by_pid: BTreeMap<u32, Vec<GuestWayRow>> = BTreeMap::new();
-    let mut seen_keys: HashSet<(u32, u64)> = HashSet::new();
-    let mut total = 0usize;
-    let mut saw_any_guest_event = false;
-
-    for event in events.iter().filter(|e| is_guest_kind(e, "frame.way")).take(MAX_FRAME_WAY_EVENTS) {
-        saw_any_guest_event = true;
-        if total >= MAX_TOTAL_FRAME_WAY_ROWS {
-            break;
-        }
-        let data = &event["data"];
-        if let Some(rows) = data["rows"].as_array() {
-            for item in rows.iter().take(MAX_FRAME_WAY_ROWS_PER_EVENT) {
-                if total >= MAX_TOTAL_FRAME_WAY_ROWS {
-                    break;
-                }
-                let parsed = parse_way_tuple(item).or_else(|| parse_way_object(item));
-                if let Some(row) = parsed
-                    && seen_keys.insert((row.pid, row.frame))
-                {
-                    by_pid.entry(row.pid).or_default().push(row);
-                    total += 1;
-                }
-            }
-        } else if let Some(frames) = data["frame"].as_array() {
-            let (Some(ps), Some(pe), Some(ctx), Some(q), Some(os), Some(cno)) = (
-                data["present_start_qpc"].as_array(),
-                data["present_end_qpc"].as_array(),
-                data["ctx"].as_array(),
-                data["queue"].as_array(),
-                data["open_serial"].as_array(),
-                data["commit_no"].as_array(),
-            ) else {
-                continue;
-            };
-            let len = frames
-                .len()
-                .min(ps.len())
-                .min(pe.len())
-                .min(ctx.len())
-                .min(q.len())
-                .min(os.len())
-                .min(cno.len())
-                .min(MAX_FRAME_WAY_ROWS_PER_EVENT);
-            let scalar_pid = data["pid"].as_u64().or_else(|| event["pid"].as_u64());
-            let pid_arr = data["pid"].as_array();
-            for i in 0..len {
-                if total >= MAX_TOTAL_FRAME_WAY_ROWS {
-                    break;
-                }
-                let pid_u64 = pid_arr.and_then(|a| a.get(i)?.as_u64()).or(scalar_pid);
-                if let Some(row) = validate_way_row(
-                    pid_u64,
-                    frames[i].as_u64(),
-                    ps[i].as_u64(),
-                    pe[i].as_u64(),
-                    ctx[i].as_u64(),
-                    q[i].as_u64(),
-                    os[i].as_u64(),
-                    cno[i].as_u64(),
-                ) && seen_keys.insert((row.pid, row.frame))
-                {
-                    by_pid.entry(row.pid).or_default().push(row);
-                    total += 1;
-                }
-            }
-        }
-    }
-
-    for rows in by_pid.values_mut() {
-        rows.sort_by_key(|r| (r.frame, r.present_start_qpc));
-    }
-    (by_pid, saw_any_guest_event)
-}
-
-/// Parses guest `frame.read` events:
-/// `{"rows": [[producer_ctx, producer_open_serial, producer_queue, producer_commit_no,
-///             reader_ctx, reader_open_serial, reader_queue, reader_commit_no], ...]}`.
-pub fn decode_guest_frame_read(events: &[Value]) -> (Vec<GuestReadRow>, bool) {
-    let mut out = Vec::new();
-    let mut saw_any = false;
-
-    for event in events.iter().filter(|e| is_guest_kind(e, "frame.read")).take(MAX_FRAME_WAY_EVENTS) {
-        saw_any = true;
-        if out.len() >= MAX_TOTAL_FRAME_WAY_ROWS {
-            break;
-        }
-        let Some(rows) = event["data"]["rows"].as_array() else {
-            continue;
-        };
-        for item in rows.iter().take(MAX_FRAME_WAY_ROWS_PER_EVENT) {
-            if out.len() >= MAX_TOTAL_FRAME_WAY_ROWS {
-                break;
-            }
-            if let Some(row) = parse_read_tuple(item).or_else(|| parse_read_object(item)) {
-                out.push(row);
-            }
-        }
-    }
-    (out, saw_any)
-}
-
-fn parse_read_tuple(item: &Value) -> Option<GuestReadRow> {
-    let arr = item.as_array()?;
-    if arr.len() < 8 {
-        return None;
-    }
-    validate_read_row(
-        arr[0].as_u64(),
-        arr[1].as_u64(),
-        arr[2].as_u64(),
-        arr[3].as_u64(),
-        arr[4].as_u64(),
-        arr[5].as_u64(),
-        arr[6].as_u64(),
-        arr[7].as_u64(),
-    )
-}
-
-fn parse_read_object(item: &Value) -> Option<GuestReadRow> {
-    let obj = item.as_object()?;
-    validate_read_row(
-        obj.get("producer_ctx").and_then(Value::as_u64),
-        obj.get("producer_open_serial").and_then(Value::as_u64),
-        obj.get("producer_queue").and_then(Value::as_u64),
-        obj.get("producer_commit_no").and_then(Value::as_u64),
-        obj.get("reader_ctx").and_then(Value::as_u64),
-        obj.get("reader_open_serial").and_then(Value::as_u64),
-        obj.get("reader_queue").and_then(Value::as_u64),
-        obj.get("reader_commit_no").and_then(Value::as_u64),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_read_row(
-    p_ctx: Option<u64>,
-    p_open_serial: Option<u64>,
-    p_queue: Option<u64>,
-    p_commit_no: Option<u64>,
-    r_ctx: Option<u64>,
-    r_open_serial: Option<u64>,
-    r_queue: Option<u64>,
-    r_commit_no: Option<u64>,
-) -> Option<GuestReadRow> {
-    let producer = ProducerId {
-        ctx: u16::try_from(p_ctx?).ok()?,
-        open_serial: u32::try_from(p_open_serial?).ok()?,
-        queue: u16::try_from(p_queue?).ok()?,
-        commit_no: p_commit_no.filter(|&c| c > 0)?,
-    };
-    let reader = ProducerId {
-        ctx: u16::try_from(r_ctx?).ok()?,
-        open_serial: u32::try_from(r_open_serial?).ok()?,
-        queue: u16::try_from(r_queue?).ok()?,
-        commit_no: r_commit_no.filter(|&c| c > 0)?,
-    };
-    Some(GuestReadRow { producer, reader })
-}
-
-fn parse_way_tuple(item: &Value) -> Option<GuestWayRow> {
-    let arr = item.as_array()?;
-    if arr.len() < 8 {
-        return None;
-    }
-    validate_way_row(
-        arr[0].as_u64(),
-        arr[1].as_u64(),
-        arr[2].as_u64(),
-        arr[3].as_u64(),
-        arr[4].as_u64(),
-        arr[5].as_u64(),
-        arr[6].as_u64(),
-        arr[7].as_u64(),
-    )
-}
-
-fn parse_way_object(item: &Value) -> Option<GuestWayRow> {
-    let obj = item.as_object()?;
-    validate_way_row(
-        obj.get("pid").and_then(Value::as_u64),
-        obj.get("frame").and_then(Value::as_u64),
-        obj.get("present_start_qpc").and_then(Value::as_u64),
-        obj.get("present_end_qpc").and_then(Value::as_u64),
-        obj.get("ctx").and_then(Value::as_u64),
-        obj.get("queue").and_then(Value::as_u64),
-        obj.get("open_serial").and_then(Value::as_u64),
-        obj.get("commit_no").and_then(Value::as_u64),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_way_row(
-    pid: Option<u64>,
-    frame: Option<u64>,
-    present_start_qpc: Option<u64>,
-    present_end_qpc: Option<u64>,
-    ctx: Option<u64>,
-    queue: Option<u64>,
-    open_serial: Option<u64>,
-    commit_no: Option<u64>,
-) -> Option<GuestWayRow> {
-    let pid = u32::try_from(pid?).ok().filter(|&p| p > 0)?;
-    let frame = frame?;
-    let present_start_qpc = present_start_qpc?;
-    let present_end_qpc = present_end_qpc?;
-    if present_end_qpc > 0 && present_end_qpc < present_start_qpc {
-        return None;
-    }
-    let ctx = u16::try_from(ctx?).ok()?;
-    let queue = u16::try_from(queue?).ok()?;
-    let open_serial = u32::try_from(open_serial?).ok()?;
-    let commit_no = commit_no?;
-    Some(GuestWayRow { pid, frame, present_start_qpc, present_end_qpc, ctx, queue, open_serial, commit_no })
-}
+/// `(start_mach, end_mach, unmeasured_op_count)` for one commit carrying `COMMIT.op > 0`.
+pub(crate) type UnmeasuredCommit = (u64, u64, u64);
 
 struct DeepIndex {
-    commits_by_prod: HashMap<ProducerId, Vec<(u32, KosmLensRow)>>,
+    /// Commits keyed by full 5-tuple `(pid, ProducerId)` -> list of `(epoch, row)`.
+    commits_by_pid_prod: HashMap<(u32, ProducerId), Vec<(u32, KosmLensRow)>>,
     commits_by_key: HashMap<CommitKey, KosmLensRow>,
+    /// Commits keyed by `ProducerId` -> earliest `t[0]` across active epochs (for ordering
+    /// multiple `frame.read` readers chronologically rather than by raw `commit_no`).
+    reader_ts_by_prod: HashMap<ProducerId, u64>,
     parts_by_key: HashMap<CommitKey, Vec<KosmLensRow>>,
     waits_by_producer: HashMap<(u32, ProducerId), Vec<KosmLensRow>>,
-    shows_by_prod: HashMap<(u32, ProducerId), KosmLensRow>,
-    shows_by_commit: HashMap<(u32, u64), Vec<KosmLensRow>>,
+    /// Strict 5-tuple + epoch SHOW lookup: `(epoch, pid, ProducerId)`.
+    shows_by_pid_prod: HashMap<(u32, u32, ProducerId), KosmLensRow>,
+    /// Strict 4-tuple + epoch SHOW lookup (never ignoring `queue`), used only when a `frame.read`
+    /// reader commit was missing so the reader's PID is unavailable.
+    shows_by_epoch_prod: HashMap<(u32, ProducerId), KosmLensRow>,
     showns_by_seq: HashMap<(u32, u64), KosmLensRow>,
-    unmeasured_by_pid: BTreeMap<u32, u64>,
+    unmeasured_commits_by_pid: BTreeMap<u32, Vec<UnmeasuredCommit>>,
     passes_by_pid: BTreeMap<u32, Vec<KosmLensRow>>,
 }
 
 impl DeepIndex {
-    fn build(rows: &[(u32, KosmLensRow)], cmd_window: Option<(u64, u64)>) -> Self {
+    fn build(rows: &[(u32, KosmLensRow)], cmd_window: Option<(u64, u64)>, active_epochs: &[u32]) -> Self {
         let mut idx = Self {
-            commits_by_prod: HashMap::new(),
+            commits_by_pid_prod: HashMap::new(),
             commits_by_key: HashMap::new(),
+            reader_ts_by_prod: HashMap::new(),
             parts_by_key: HashMap::new(),
             waits_by_producer: HashMap::new(),
-            shows_by_prod: HashMap::new(),
-            shows_by_commit: HashMap::new(),
+            shows_by_pid_prod: HashMap::new(),
+            shows_by_epoch_prod: HashMap::new(),
             showns_by_seq: HashMap::new(),
-            unmeasured_by_pid: BTreeMap::new(),
+            unmeasured_commits_by_pid: BTreeMap::new(),
             passes_by_pid: BTreeMap::new(),
         };
         for &(epoch, row) in rows {
+            if !active_epochs.is_empty() && !active_epochs.contains(&epoch) {
+                continue;
+            }
+            // Index all PARTs before window filtering so early PARTs of an in-window commit stay linked.
+            if row.kind == KOSM_HOST_LENS_PART {
+                idx.parts_by_key.entry(CommitKey::from_row(epoch, &row)).or_default().push(row);
+                continue;
+            }
             if !row_in_deep_window(&row, cmd_window) {
                 continue;
             }
             match row.kind {
                 KOSM_HOST_LENS_COMMIT => {
                     let key = CommitKey::from_row(epoch, &row);
+                    let prod = ProducerId::from_row(&row);
                     idx.commits_by_key.insert(key, row);
-                    idx.commits_by_prod.entry(ProducerId::from_row(&row)).or_default().push((epoch, row));
-                    if row.op > 0 {
-                        *idx.unmeasured_by_pid.entry(row.pid).or_insert(0) += u64::from(row.op);
+                    idx.commits_by_pid_prod.entry((row.pid, prod)).or_default().push((epoch, row));
+                    let read_ts = [row.t[0], row.t[2], row.t[3]].into_iter().find(|&t| t > 0).unwrap_or(0);
+                    if read_ts > 0 {
+                        idx.reader_ts_by_prod
+                            .entry(prod)
+                            .and_modify(|cur| *cur = (*cur).min(read_ts))
+                            .or_insert(read_ts);
                     }
-                }
-                KOSM_HOST_LENS_PART => {
-                    idx.parts_by_key.entry(CommitKey::from_row(epoch, &row)).or_default().push(row);
+                    if row.op > 0 {
+                        let (s, e) = if is_valid_gpu_interval(row.t[3], row.t[4]) {
+                            (row.t[3], row.t[4])
+                        } else {
+                            let ts = [row.t[2], row.t[1], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0);
+                            (ts, ts)
+                        };
+                        if s > 0 {
+                            idx.unmeasured_commits_by_pid.entry(row.pid).or_default().push((
+                                s,
+                                e,
+                                u64::from(row.op),
+                            ));
+                        }
+                    }
                 }
                 KOSM_HOST_LENS_WAIT => {
                     let prod = ProducerId::from_wait_target(&row);
@@ -364,14 +139,16 @@ impl DeepIndex {
                     }
                 }
                 KOSM_HOST_LENS_SHOW if row.commit_no > 0 => {
-                    idx.shows_by_prod.entry((epoch, ProducerId::from_row(&row))).or_insert(row);
-                    idx.shows_by_commit.entry((epoch, row.commit_no)).or_default().push(row);
+                    let prod = ProducerId::from_row(&row);
+                    idx.shows_by_pid_prod.entry((epoch, row.pid, prod)).or_insert(row);
+                    idx.shows_by_epoch_prod.entry((epoch, prod)).or_insert(row);
                 }
                 KOSM_HOST_LENS_SHOWN if row.a > 0 => {
                     idx.showns_by_seq.insert((epoch, row.a), row);
                 }
+                // Keep zero-duration PASS rows too (`t[2] >= t[0]`) so pass counts remain complete.
                 KOSM_HOST_LENS_PASS
-                    if row.t[0] > 0 && row.t[2] > row.t[0] && (row.t[2] - row.t[0]) <= MAX_PASS_DUR_NS =>
+                    if row.t[0] > 0 && row.t[2] >= row.t[0] && (row.t[2] - row.t[0]) <= MAX_PASS_DUR_NS =>
                 {
                     idx.passes_by_pid.entry(row.pid).or_default().push(row);
                 }
@@ -381,8 +158,9 @@ impl DeepIndex {
         idx
     }
 
-    fn find_commit(&self, prod: ProducerId, ref_mach: u64) -> Option<(u32, KosmLensRow)> {
-        let list = self.commits_by_prod.get(&prod)?;
+    /// Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` commit lookup.
+    fn find_commit(&self, pid: u32, prod: ProducerId, ref_mach: u64) -> Option<(u32, KosmLensRow)> {
+        let list = self.commits_by_pid_prod.get(&(pid, prod))?;
         list.iter().copied().min_by_key(|(_, row)| {
             let t = [row.t[0], row.t[2], row.t[3]].into_iter().find(|&x| x > 0).unwrap_or(0);
             t.abs_diff(ref_mach)
@@ -401,18 +179,14 @@ impl DeepIndex {
             .copied()
     }
 
-    fn find_show(&self, epoch: u32, prod: ProducerId, fallback_pid: u32) -> Option<KosmLensRow> {
-        self.shows_by_prod.get(&(epoch, prod)).copied().or_else(|| {
-            self.shows_by_commit.get(&(epoch, prod.commit_no)).and_then(|list| {
-                list.iter()
-                    .find(|s| {
-                        s.pid == fallback_pid
-                            && s.ctx == prod.ctx
-                            && (s.open_serial == 0 || s.open_serial == prod.open_serial)
-                    })
-                    .copied()
-            })
-        })
+    /// Strict 5-tuple + epoch SHOW lookup (never ignoring `queue` or `pid`).
+    fn find_show_for_pid(&self, epoch: u32, pid: u32, prod: ProducerId) -> Option<KosmLensRow> {
+        self.shows_by_pid_prod.get(&(epoch, pid, prod)).copied()
+    }
+
+    /// Strict 4-tuple + epoch SHOW lookup (still requiring exact `queue`) when reader PID is unknown.
+    fn find_show_without_pid(&self, epoch: u32, prod: ProducerId) -> Option<KosmLensRow> {
+        self.shows_by_epoch_prod.get(&(epoch, prod)).copied()
     }
 
     fn commit_gpu_union(&self, epoch: u32, commit: &KosmLensRow) -> (Option<u64>, Option<u64>, u64, usize) {
@@ -437,8 +211,7 @@ impl DeepIndex {
 
 /// Per-PID reader analysis built from `frame.read` rows.
 struct PidReadState {
-    /// Producer commit -> earliest reader commit (if DWM sampled a static frame multiple times,
-    /// the earliest commit is the first time the frame was shown).
+    /// Producer commit -> earliest reader commit (ordered by DWM's `COMMIT.t[0]` timestamp).
     reader_by_prod: HashMap<ProducerId, ProducerId>,
     /// Frames that share the same reader commit as another frame (never shown on their own).
     shared_reader_frames: HashSet<u64>,
@@ -447,20 +220,23 @@ struct PidReadState {
 }
 
 impl PidReadState {
-    fn build(way_rows: &[GuestWayRow], read_rows: &[GuestReadRow]) -> Self {
+    fn build(way_rows: &[GuestWayRow], read_rows: &[GuestReadRow], index: &DeepIndex) -> Self {
+        let order_key = |prod: ProducerId| {
+            let ts = index.reader_ts_by_prod.get(&prod).copied().unwrap_or(u64::MAX);
+            (ts, prod.commit_no, prod.open_serial, prod.queue, prod.ctx)
+        };
         let mut reader_by_prod: HashMap<ProducerId, ProducerId> = HashMap::new();
         for &r in read_rows {
             reader_by_prod
                 .entry(r.producer)
                 .and_modify(|cur| {
-                    if r.reader.commit_no < cur.commit_no {
+                    if order_key(r.reader) < order_key(*cur) {
                         *cur = r.reader;
                     }
                 })
                 .or_insert(r.reader);
         }
 
-        // Map each reader commit to every frame of this PID that points to it.
         let mut frames_per_reader: HashMap<ProducerId, Vec<u64>> = HashMap::new();
         let mut max_read_frame: Option<u64> = None;
         for w in way_rows {
@@ -471,8 +247,6 @@ impl PidReadState {
             }
         }
 
-        // If two or more frames share the same reader commit, none of them was shown by itself as
-        // a distinct frame; mark those frames so they report "not_shown" if a later frame was read.
         let mut shared_reader_frames = HashSet::new();
         for frames in frames_per_reader.values() {
             if frames.len() > 1 {
@@ -494,7 +268,7 @@ pub(crate) fn build_deep_events(
     let mut out = DeepOutput::default();
     let (way_by_pid, saw_guest_way) = decode_guest_frame_way(ctx.guest_events);
     let (read_rows, saw_guest_read) = decode_guest_frame_read(ctx.guest_events);
-    let index = DeepIndex::build(ctx.rows, ctx.cmd_window);
+    let index = DeepIndex::build(ctx.rows, ctx.cmd_window, ctx.clock.active_epochs());
 
     let mut way_pids: Vec<u32> = ctx.frames_by_pid.keys().copied().collect();
     for &pid in way_by_pid.keys() {
@@ -512,8 +286,8 @@ pub(crate) fn build_deep_events(
             continue;
         }
         let pid_intervals = ctx.merged_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
-        let read_state = PidReadState::build(way_rows, &read_rows);
-        let selected = select_frames_to_trace(frames, way_rows, ctx.clock);
+        let read_state = PidReadState::build(way_rows, &read_rows, &index);
+        let selected = select_frames_to_trace(pid, frames, way_rows, ctx.clock);
         if selected.is_empty() {
             continue;
         }
@@ -545,15 +319,21 @@ pub(crate) fn build_deep_events(
     out.consumed_guest_frame_way = saw_guest_way && emitted_any_way;
     out.consumed_guest_frame_read = saw_guest_read && emitted_any_way;
 
-    out.events.extend(build_gpu_passes_events(ctx, &index.passes_by_pid, &index.unmeasured_by_pid, next_id));
+    out.events.extend(build_gpu_passes_events(
+        ctx,
+        &index.passes_by_pid,
+        &index.unmeasured_commits_by_pid,
+        next_id,
+    ));
     out
 }
 
 #[derive(Debug, Clone)]
 struct FrameCandidate {
+    pid: u32,
     frame: u64,
     pick: &'static str,
-    rank_dur_ns: u64,
+    rank_dur_ns: Option<u64>,
     frame_start_mach: Option<u64>,
     frame_end_mach: Option<u64>,
     present_start_mach: Option<u64>,
@@ -562,47 +342,67 @@ struct FrameCandidate {
 }
 
 fn select_frames_to_trace(
+    pid: u32,
     frames: &[GuestFrame],
     way_rows: &[GuestWayRow],
     clock: &ClockModel,
 ) -> Vec<FrameCandidate> {
-    let frame_by_no: HashMap<u64, GuestFrame> = frames.iter().map(|f| (f.frame, *f)).collect();
-    let mut pool: Vec<FrameCandidate> = if !way_rows.is_empty() {
+    let way_by_frame: HashMap<u64, GuestWayRow> = way_rows.iter().map(|&w| (w.frame, w)).collect();
+
+    // Rank across ALL measured frames in `frame.times` whenever available so slow frames that the
+    // guest did not sample in `frame.way` are surfaced honestly as `"not_traced"` rather than
+    // silently dropped, and frame 1 (which has no frame interval) is never ranked by Present alone.
+    let mut pool: Vec<FrameCandidate> = if !frames.is_empty() {
+        frames
+            .iter()
+            .map(|&f| {
+                let way = way_by_frame.get(&f.frame).copied();
+                let (ps_mach, pe_mach, usable_way) = match way {
+                    Some(w) => match clock.qpc_to_mach_ns(w.present_start_qpc) {
+                        Some(ps) => {
+                            let pe = if w.present_end_qpc > 0 {
+                                clock.qpc_to_mach_ns(w.present_end_qpc)
+                            } else {
+                                None
+                            };
+                            (Some(ps), pe, Some(w))
+                        }
+                        None => (None, None, None),
+                    },
+                    None => (None, None, None),
+                };
+                FrameCandidate {
+                    pid,
+                    frame: f.frame,
+                    pick: "slowest",
+                    rank_dur_ns: Some(f.dur_ns),
+                    frame_start_mach: Some(f.start_mach_ns),
+                    frame_end_mach: Some(f.end_mach_ns),
+                    present_start_mach: ps_mach,
+                    present_end_mach: pe_mach,
+                    way: usable_way,
+                }
+            })
+            .collect()
+    } else {
+        // Fallback when `frame.times` is absent for this PID (only `frame.way` rows exist).
         way_rows
             .iter()
             .filter_map(|&w| {
                 let ps_mach = clock.qpc_to_mach_ns(w.present_start_qpc)?;
                 let pe_mach =
                     if w.present_end_qpc > 0 { clock.qpc_to_mach_ns(w.present_end_qpc) } else { None };
-                let gf = frame_by_no.get(&w.frame).copied();
-                let rank_dur_ns = gf
-                    .map(|f| f.dur_ns)
-                    .or_else(|| pe_mach.map(|pe| pe.saturating_sub(ps_mach)))
-                    .unwrap_or(0);
                 Some(FrameCandidate {
+                    pid,
                     frame: w.frame,
                     pick: "slowest",
-                    rank_dur_ns,
-                    frame_start_mach: gf.map(|f| f.start_mach_ns),
-                    frame_end_mach: gf.map(|f| f.end_mach_ns),
+                    rank_dur_ns: None,
+                    frame_start_mach: None,
+                    frame_end_mach: None,
                     present_start_mach: Some(ps_mach),
                     present_end_mach: pe_mach,
                     way: Some(w),
                 })
-            })
-            .collect()
-    } else {
-        frames
-            .iter()
-            .map(|&f| FrameCandidate {
-                frame: f.frame,
-                pick: "slowest",
-                rank_dur_ns: f.dur_ns,
-                frame_start_mach: Some(f.start_mach_ns),
-                frame_end_mach: Some(f.end_mach_ns),
-                present_start_mach: None,
-                present_end_mach: None,
-                way: None,
             })
             .collect()
     };
@@ -612,8 +412,9 @@ fn select_frames_to_trace(
     }
 
     let mut by_dur: Vec<usize> = (0..pool.len()).collect();
-    by_dur.sort_by_key(|&i| (pool[i].rank_dur_ns, pool[i].frame));
-    let median_idx = by_dur[by_dur.len() / 2];
+    by_dur.sort_by_key(|&i| (pool[i].rank_dur_ns.unwrap_or(0), pool[i].frame));
+    // Nearest-rank p50 (matching `percentile_sorted(sorted, 50)`).
+    let median_idx = by_dur[by_dur.len().div_ceil(2).saturating_sub(1)];
 
     let mut chosen = Vec::with_capacity(1 + MAX_SLOWEST_WAY_FRAMES);
     let mut seen = HashSet::new();
@@ -621,7 +422,15 @@ fn select_frames_to_trace(
     seen.insert(pool[median_idx].frame);
     chosen.push(median_idx);
 
-    for &idx in by_dur.iter().rev() {
+    let mut slowest_order: Vec<usize> = (0..pool.len()).collect();
+    slowest_order.sort_by(|&a, &b| {
+        pool[b]
+            .rank_dur_ns
+            .unwrap_or(0)
+            .cmp(&pool[a].rank_dur_ns.unwrap_or(0))
+            .then_with(|| pool[a].frame.cmp(&pool[b].frame))
+    });
+    for idx in slowest_order {
         if chosen.len() > MAX_SLOWEST_WAY_FRAMES {
             break;
         }
@@ -639,6 +448,28 @@ fn build_frame_trace(
     index: &DeepIndex,
     read_state: &PidReadState,
 ) -> Value {
+    let frame_gpu_ns = match (cand.frame_start_mach, cand.frame_end_mach) {
+        (Some(s), Some(e)) if e > s => Some(union_in_window(pid_intervals, s, e)),
+        _ => None,
+    };
+
+    // If this selected frame has no guest `frame.way` row, report it honestly as `"not_traced"`
+    // with its frame number, duration, and frame-level GPU time rather than dropping it.
+    let Some(way_row) = cand.way else {
+        let mut obj = Map::new();
+        obj.insert("frame".into(), json!(cand.frame));
+        obj.insert("pick".into(), json!(cand.pick));
+        if let Some(dur) = cand.rank_dur_ns {
+            obj.insert("frame_ms".into(), json!(round_hundredths_ms(dur)));
+        }
+        obj.insert("not_traced".into(), json!(true));
+        obj.insert("reason".into(), json!("no_frame_way_row"));
+        if let Some(fg) = frame_gpu_ns {
+            obj.insert("gpu_ms".into(), json!(round_hundredths_ms(fg)));
+        }
+        return Value::Object(obj);
+    };
+
     let origin = cand.frame_start_mach.or(cand.present_start_mach).unwrap_or(0);
     let rel_ms = |ts: u64| round_hundredths_ms_signed(i128::from(ts) - i128::from(origin));
 
@@ -658,29 +489,21 @@ fn build_frame_trace(
         _ => missing_station("not_known", "no_present_call"),
     };
 
-    let matched_commit = cand
-        .way
-        .and_then(|w| index.find_commit(ProducerId::from_way(&w), cand.present_start_mach.unwrap_or(0)));
-    let frame_gpu_ns = match (cand.frame_start_mach, cand.frame_end_mach) {
-        (Some(s), Some(e)) if e > s => Some(union_in_window(pid_intervals, s, e)),
-        _ => None,
-    };
+    // Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` lookup.
+    let matched_commit =
+        index.find_commit(cand.pid, ProducerId::from_way(&way_row), cand.present_start_mach.unwrap_or(0));
 
     let (handed, encoding, gpu_wait, gpu, comp, shown) = if let Some((epoch, commit)) = matched_commit {
         let key = CommitKey::from_row(epoch, &commit);
         let parts = index.parts_by_key.get(&key).map(Vec::as_slice).unwrap_or(&[]);
 
-        // Station 3: handed to Kosmodrom (signed offset from Present_Start preserved without clamping).
+        // Station 3: handed to Kosmodrom. Preserve the signed offset from Present_Start without
+        // clamping, and NEVER turn that signed offset into `dur_ms` when `t[1]` is missing.
         let handed = if commit.t[0] > 0 {
             let mut obj = Map::new();
             obj.insert("start_ms".into(), json!(rel_ms(commit.t[0])));
-            if commit.t[1] >= commit.t[0] && commit.t[1] > 0 {
+            if commit.t[1] > 0 && commit.t[1] >= commit.t[0] {
                 obj.insert("dur_ms".into(), json!(round_hundredths_ms(commit.t[1] - commit.t[0])));
-            } else if let Some(ps) = cand.present_start_mach {
-                obj.insert(
-                    "dur_ms".into(),
-                    json!(round_hundredths_ms_signed(i128::from(commit.t[0]) - i128::from(ps))),
-                );
             }
             if let Some(ps) = cand.present_start_mach {
                 obj.insert(
@@ -757,11 +580,15 @@ fn build_frame_trace(
         )
     };
 
-    json!({
-        "frame": cand.frame,
-        "pick": cand.pick,
-        "frame_ms": round_hundredths_ms(cand.rank_dur_ns),
-        "stations": {
+    let mut frame_obj = Map::new();
+    frame_obj.insert("frame".into(), json!(cand.frame));
+    frame_obj.insert("pick".into(), json!(cand.pick));
+    if let Some(dur) = cand.rank_dur_ns {
+        frame_obj.insert("frame_ms".into(), json!(round_hundredths_ms(dur)));
+    }
+    frame_obj.insert(
+        "stations".into(),
+        json!({
             "game": game_station,
             "present": present_station,
             "handed_to_kosm": handed,
@@ -770,8 +597,9 @@ fn build_frame_trace(
             "gpu": gpu,
             "composition": comp,
             "shown": shown,
-        }
-    })
+        }),
+    );
+    Value::Object(frame_obj)
 }
 
 fn build_comp_and_shown(
@@ -821,19 +649,32 @@ fn build_comp_and_shown(
             missing_station("not_known", "reader_commit_missing")
         };
 
-        let reader_pid = reader_commit.map_or(0, |rc| rc.pid);
-        let shown = match index.find_show(epoch, reader_id, reader_pid) {
-            Some(show) => build_shown_station(show, epoch, cand.present_start_mach, origin, index),
+        let show = match reader_commit {
+            Some(rc) => index.find_show_for_pid(epoch, rc.pid, reader_id),
+            None => index.find_show_without_pid(epoch, reader_id),
+        };
+        let shown = match show {
+            Some(s) => build_shown_station(s, epoch, cand.present_start_mach, origin, index),
             None => missing_station("not_known", "no_show_link"),
         };
         return (comp, shown);
     }
 
-    // 2. Fallback: explicit Kosmodrom `WAIT` row from another context waiting on this commit.
+    // 2. Direct-flip check: exact 5-tuple SHOW naming the game's own commit takes precedence over
+    // heuristic WAIT fallback so an internal cross-context wait never hides a direct display flip.
+    if let Some(show) = index.find_show_for_pid(epoch, commit.pid, prod_id) {
+        return (
+            missing_station("not_known", "direct_flip"),
+            build_shown_station(show, epoch, cand.present_start_mach, origin, index),
+        );
+    }
+
+    // 3. Fallback: explicit Kosmodrom `WAIT` row from ANOTHER PROCESS waiting on this commit
+    // (never a second context inside the same game process).
     let comp_wait = index
         .waits_by_producer
         .get(&(epoch, prod_id))
-        .and_then(|list| list.iter().find(|w| w.ctx != commit.ctx || w.pid != commit.pid).copied());
+        .and_then(|list| list.iter().find(|w| w.pid != commit.pid).copied());
     if let Some(wait_row) = comp_wait {
         let consumer_id = ProducerId::from_row(&wait_row);
         let c_commit = index.find_commit_in_epoch(epoch, consumer_id);
@@ -851,21 +692,14 @@ fn build_comp_and_shown(
             obj.insert("gpu_ms".into(), json!(round_hundredths_ms(c_gpu_ns)));
         }
         let shown = index
-            .find_show(epoch, consumer_id, wait_row.pid)
+            .find_show_for_pid(epoch, wait_row.pid, consumer_id)
             .map(|show| build_shown_station(show, epoch, cand.present_start_mach, origin, index))
             .unwrap_or_else(|| missing_station("not_known", "no_show_link"));
         return (Value::Object(obj), shown);
     }
 
-    // 3. Direct-flip check: SHOW directly naming the game's own commit.
-    if let Some(show) = index.find_show(epoch, prod_id, commit.pid) {
-        return (
-            missing_station("not_known", "direct_flip"),
-            build_shown_station(show, epoch, cand.present_start_mach, origin, index),
-        );
-    }
-
-    // 4. No reader/wait/show link: report "not_shown" only if a later frame was read, else "not_known".
+    // 4. No reader/direct-show/cross-process-wait link: report "not_shown" only if a later frame
+    // was read, else "not_known".
     let status = if later_frame_was_read { "not_shown" } else { "not_known" };
     (missing_station(status, "no_reader_link"), missing_station(status, "no_show_link"))
 }
@@ -926,19 +760,12 @@ fn row_in_deep_window(row: &KosmLensRow, window: Option<(u64, u64)>) -> bool {
                 row.t[3] < hi && row.t[4] > lo
             } else {
                 let ts = [row.t[2], row.t[1], row.t[0]].into_iter().find(|&t| t > 0).unwrap_or(0);
-                ts == 0 || (lo..=hi).contains(&ts)
+                ts > 0 && (lo..=hi).contains(&ts)
             }
         }
-        KOSM_HOST_LENS_PART => {
-            if is_valid_gpu_interval(row.t[3], row.t[4]) {
-                row.t[3] < hi && row.t[4] > lo
-            } else {
-                row.t[2] == 0 || (lo..=hi).contains(&row.t[2])
-            }
-        }
-        KOSM_HOST_LENS_PASS => row.t[0] > 0 && row.t[2] > row.t[0] && row.t[0] < hi && row.t[2] > lo,
+        KOSM_HOST_LENS_PASS => row.t[0] > 0 && row.t[2] >= row.t[0] && row.t[0] <= hi && row.t[2] >= lo,
         KOSM_HOST_LENS_WAIT | KOSM_HOST_LENS_SHOW | KOSM_HOST_LENS_SHOWN => {
-            row.t[0] == 0 || (lo..=hi).contains(&row.t[0])
+            row.t[0] > 0 && (lo..=hi).contains(&row.t[0])
         }
         _ => false,
     }

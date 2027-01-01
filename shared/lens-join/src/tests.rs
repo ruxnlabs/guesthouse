@@ -378,7 +378,8 @@ fn two_programs_report_per_pid_gpu_frames_others_busy_and_bound_classification()
     assert_eq!(gf_a["data"]["busy_pct"], 50);
     assert_eq!(gf_a["data"]["others_busy_pct"], 20);
     assert_eq!(gf_a["data"]["bound"], "cpu");
-    assert_eq!(gf_a["data"]["by_bound"], json!({"gpu": 0, "cpu": 4, "wait": 0}));
+    assert_eq!(gf_a["data"]["gpu_bound_frames"], 0);
+    assert!(gf_a["data"].get("by_bound").is_none());
     assert_eq!(gf_b["data"]["busy_pct"], 20);
     assert_eq!(gf_b["data"]["others_busy_pct"], 50);
     assert_eq!(gf_b["data"]["bound"], "wait");
@@ -863,8 +864,28 @@ fn real_captures_from_env_join_cleanly() {
                 assert!(out.consumed_guest_frame_read);
                 let fw = out.events.iter().find(|e| e["kind"] == "frame.way").expect("frame.way");
                 let frames = fw["data"]["frames"].as_array().unwrap();
-                assert!(frames.iter().all(|f| f["stations"]["composition"]["pid"].as_u64() == Some(8564)));
-                assert!(frames.iter().all(|f| f["stations"]["shown"]["from_present_ms"].is_f64()));
+                // Frame 131 (1364.72 ms) had no guest frame.way row and must appear as not_traced!
+                let f131 = frames.iter().find(|f| f["frame"] == 131).expect("frame 131 must not disappear");
+                assert_eq!(f131["not_traced"], true);
+                // Frame 1 (no frame interval) must NOT be ranked as slow.
+                assert!(!frames.iter().any(|f| f["frame"] == 1));
+                // Every traced frame (with stations) links through DWM PID 8564 to SHOWN.
+                let traced_frames: Vec<&Value> =
+                    frames.iter().filter(|f| f.get("stations").is_some()).collect();
+                assert!(!traced_frames.is_empty());
+                assert!(
+                    traced_frames.iter().all(|f| f["stations"]["composition"]["pid"].as_u64() == Some(8564))
+                );
+                assert!(traced_frames.iter().all(|f| f["stations"]["shown"]["from_present_ms"].is_f64()));
+                // Clipped shader 404977bcdf0f4ec2 must match clipped frame-span total (398.8 ms, not 400.1 ms).
+                let gp = out.events.iter().find(|e| e["kind"] == "gpu.passes").expect("gpu.passes");
+                let top = gp["data"]["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|g| g["hash"] == "404977bcdf0f4ec2")
+                    .expect("top shader");
+                assert_eq!(top["total_ms"], 398.8);
             }
         }
     }

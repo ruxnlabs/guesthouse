@@ -51,11 +51,10 @@ pub const KOSM_HOST_LENS_PIPE_WAIT: u32 = 1 << 9;
 /// when Metal reported `GPUStartTime == 0` on ray-tracing acceleration-structure build commits).
 /// Mask off before reading `COMMIT.what` as the `PART` count or `PART.what` as its ordinal.
 pub const KOSM_HOST_LENS_START_ESTIMATED: u32 = 1 << 31;
-/// `PASS.op` flag (bit 0 unused in `kosm_host.h`; kept temporarily until passes.rs switches).
-pub const KOSM_HOST_LENS_PASS_OVERLAP: u32 = 1 << 0;
-/// `PASS.op` flag: a compute dispatch group between two barriers ran more than one shader.
+/// `PASS.op` bit flags (`kosm_host.h`: bit 0 / `1` is unused).
+/// `KOSM_HOST_LENS_PASS_MIXED` (`2`): a compute dispatch group between two barriers ran more than one shader.
 pub const KOSM_HOST_LENS_PASS_MIXED: u32 = 1 << 1;
-/// `PASS.op` flag: the group's time includes dispatches added by the helper (multi-draws, checks).
+/// `PASS.op` flag (`4`): the group's time includes dispatches added by the helper (multi-draws, checks).
 pub const KOSM_HOST_LENS_PASS_HELPER: u32 = 1 << 2;
 
 /// `GpuRingHeader.flags` bit set while `libkosm_host`'s Lens row drainer is active in `pvg-host`.
