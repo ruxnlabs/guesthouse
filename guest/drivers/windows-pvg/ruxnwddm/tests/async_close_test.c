@@ -18,6 +18,7 @@ static atomic_bool locked_calls;
 static __thread jmp_buf *exit_to;
 static __thread bool in_dll;
 static atomic_bool dead, gpu_open, no_second_device, log_out;
+static atomic_bool until_close;	// the runtime's callback does not end before the close begins
 static bool keep_runtime;
 static UINT64 fence;
 static HANDLE pending[16];
@@ -177,6 +178,8 @@ static HRESULT create_sync(HANDLE d, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *so)
 }
 static HRESULT cpu_signal(HANDLE d, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *s)
 {
+	while (in_dll && until_close)
+		Sleep(10);
 	if (in_dll)
 		Sleep(callback_ms);
 	if (in_dll && locked_calls) {
@@ -272,6 +275,7 @@ static double close_device(UMD_DEVICE *dev)
 {
 	double t = now();
 
+	until_close = false;
 	pthread_mutex_lock(&runtime_lock);
 	umd_async_stop(dev);
 	pthread_mutex_unlock(&runtime_lock);
@@ -347,7 +351,7 @@ static void late(DWORD delay, bool second)
 	present(dev);
 	double t = close_device(dev);
 	snprintf(what, sizeof(what), "the thread starts after %u ms%s", delay, second ? ", a second device" : "");
-	result(what, t, 14, 1);	// it may just be in the callback
+	result(what, t, 14, 0);
 }
 
 static void too_long(int s)
@@ -401,7 +405,7 @@ int main(int argc, char **argv)
 		present(dev);
 		Sleep(8000);
 		t = close_device(dev);
-		result("the first signal takes 12 s", t, 1, 1);
+		result("the first signal takes 12 s", t, 1, 0);
 		break;
 	case 7:
 		// The runtime keeps its lock while it makes the device, and the
@@ -412,7 +416,7 @@ int main(int argc, char **argv)
 		present(dev);
 		Sleep(400);
 		t = close_device(dev);
-		result("the runtime's lock is held while the device is made", t, 1, 1);
+		result("the runtime's lock is held while the device is made", t, 1, 0);
 		break;
 	case 8:
 		// The same while the device goes, with frames the GPU does not finish.
@@ -463,6 +467,27 @@ int main(int argc, char **argv)
 		runtime = dev->runtime.handle;
 		t = close_device(dev);
 		result("a callback of the runtime takes 40 s", t, 14, 1);
+		free(runtime);
+		break;
+	case 12:
+		// Given up at the start while it is in the runtime's callback: the
+		// device goes at once, and that callback still reads the runtime's.
+		no_second_device = true;
+		until_close = true;
+		callback_ms = 400;
+		dev = open_device();
+		present(dev);
+		t = close_device(dev);
+		result("the first signal is under way when the device goes", t, 9, 0);
+		// As in scene 11, the close waits for it no longer than that.
+		no_second_device = true;
+		until_close = true;
+		callback_ms = 40000;
+		dev = open_device();
+		keep_runtime = true;
+		runtime = dev->runtime.handle;
+		t = close_device(dev);
+		result("the first signal takes 40 s more", t, 14, 1);
 		free(runtime);
 		break;
 	}

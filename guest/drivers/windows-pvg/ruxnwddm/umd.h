@@ -81,6 +81,7 @@ typedef struct umd_device {
 	struct umd_view *bound_dsv;
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
 	struct umd_async *async;	// GPU-timeline present completion (umd_async.c)
+	struct umd_async *async_late;	// one given up at the start: only the close waits for it
 	volatile LONG64 decoder_profiles;	// expiry (ms) and low 16 bits of codec/depth mask
 	void *decoders;			// umd_decoder.c: pictures may still be on their way
 	BOOL settling;			// one of them goes into its texture
