@@ -117,16 +117,23 @@ fn add_frame_events(events: &mut Vec<Value>, ways: &[FrameWay], clock: &ClockSyn
     let used = serde_json::to_vec(events).map_or(MAX_LENS_EVENTS_BYTES, |b| b.len());
     let limit = MAX_LENS_EVENTS_BYTES.saturating_sub(used).min(16 * 1024);
     let mut stride = 1;
+    let mut slowest = super::etw_render::SLOWEST;
+    let mut readers = 4;
     'fit: loop {
         let mut frames = Vec::new();
         let mut reads = Vec::new();
+        let mut ordinal = 0usize;
         for (i, way) in ways.iter().enumerate() {
-            if i.is_multiple_of(stride) || i + 1 == ways.len() {
+            let even = way.sampled && ordinal.is_multiple_of(stride);
+            ordinal += usize::from(way.sampled);
+            if even || way.slow_rank <= slowest || i == 0 || i + 1 == ways.len() {
                 frames.push((way.row[2], way.row));
-                reads.extend(way.reads.iter().map(|r| (r.qpc, r.row)));
+                reads.extend(way.reads.iter().take(readers).map(|r| (r.qpc, r.row)));
             }
         }
         reads.sort_unstable_by_key(|r| r.0);
+        let mut seen = std::collections::HashSet::new();
+        reads.retain(|(_, row)| seen.insert(*row));
         let mut sample = Vec::new();
         // Include both array brackets and the separators between events.
         let mut bytes = 1;
@@ -148,10 +155,18 @@ fn add_frame_events(events: &mut Vec<Value>, ways: &[FrameWay], clock: &ClockSyn
                 let len = serde_json::to_vec(&event).map_or(MAX_EVENT_LINE_BYTES + 1, |b| b.len());
                 bytes += len + 1;
                 if len > MAX_EVENT_LINE_BYTES || bytes > limit {
-                    if frames.len() <= 2 {
+                    // Protect each process's eight longest intervals through
+                    // every sampling pass. If these alone exceed the budget,
+                    // trim repeated composition first, then reduce ranks fairly.
+                    if stride < ordinal {
+                        stride *= 2;
+                    } else if readers > 1 {
+                        readers /= 2;
+                    } else if slowest > 0 {
+                        slowest -= 1;
+                    } else {
                         return (frames.len().div_ceil(30) + reads.len().div_ceil(30)) as u32;
                     }
-                    stride *= 2;
                     continue 'fit;
                 }
                 sample.push(event);

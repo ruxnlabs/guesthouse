@@ -137,6 +137,9 @@ pub struct FrameRead {
 pub struct FrameWay {
     pub row: [u64; 8],
     pub reads: Vec<FrameRead>,
+    /// Selection hints only. These are never part of the wire row.
+    pub sampled: bool,
+    pub slow_rank: usize,
 }
 
 #[derive(Debug)]
@@ -144,6 +147,7 @@ struct Present {
     pid: u32,
     tid: u32,
     start: u64,
+    elapsed: u64,
     end: Option<u64>,
     commit: Option<Commit>,
     reads: Vec<FrameRead>,
@@ -152,6 +156,16 @@ struct Present {
 // DXGI and the user-mode driver have separate ETW buffers. Either stream
 // can be ahead by a flush interval, even for calls that have already ended.
 const PENDING: usize = 2048;
+pub const SLOWEST: usize = 8;
+const PRESENTERS: usize = 64;
+
+#[derive(Default, Debug)]
+struct History {
+    last_start: Option<u64>,
+    // Only rows that left the regular sample. Each Present and its readers
+    // have a single owner even while new FrameRead records are arriving.
+    slowest: Vec<Present>,
+}
 
 /// Bound both incomplete calls and the rows sent to the host. When the run
 /// gets long keep every second, then every fourth, etc., plus the last one.
@@ -160,6 +174,7 @@ pub struct Ways {
     pending: std::collections::VecDeque<Present>,
     // Until DXGI supplies both endpoints, start is the original DDI stamp.
     early: std::collections::VecDeque<Present>,
+    history: BTreeMap<u32, History>,
     rows: Vec<Present>,
     last: Option<Present>,
     stride: usize,
@@ -175,7 +190,23 @@ impl Ways {
         if self.pending.len() >= PENDING {
             self.pending.pop_front();
         }
-        self.pending.push_back(Present { pid, tid, start, end: None, commit: None, reads: Vec::new() });
+        let mut elapsed = 0;
+        if self.history.len() < PRESENTERS || self.history.contains_key(&pid) {
+            let history = self.history.entry(pid).or_default();
+            if let Some(last) = history.last_start {
+                elapsed = start.saturating_sub(last);
+            }
+            history.last_start = Some(start);
+        }
+        self.pending.push_back(Present {
+            pid,
+            tid,
+            start,
+            elapsed,
+            end: None,
+            commit: None,
+            reads: Vec::new(),
+        });
     }
 
     pub fn stop(&mut self, pid: u32, tid: u32, at: u64) {
@@ -199,7 +230,15 @@ impl Ways {
 
     pub fn commit(&mut self, pid: u32, tid: u32, at: u64, bytes: &[u8]) {
         let Some((tid, stamp, commit)) = parse_commit(bytes, tid, at) else { return };
-        let frame = Present { pid, tid, start: stamp, end: None, commit: Some(commit), reads: Vec::new() };
+        let frame = Present {
+            pid,
+            tid,
+            start: stamp,
+            elapsed: 0,
+            end: None,
+            commit: Some(commit),
+            reads: Vec::new(),
+        };
         if let Some(i) = self.pending.iter().rposition(|p| {
             p.pid == pid && p.tid == tid && p.start <= stamp && p.end.is_some_and(|end| stamp <= end)
         }) {
@@ -214,10 +253,16 @@ impl Ways {
 
     /// DWM lies outside the command. Keep a read only against an exact
     /// FrameCommit from the command, even when Present_Stop hasn't arrived.
-    /// Both DDIs report the commit before letting the kernel show the surface.
+    /// A read received before its producer is unknown and left out.
     pub fn read(&mut self, reader_pid: u32, qpc: u64, bytes: &[u8]) {
         let Some((w, r)) = parse_read(bytes) else { return };
-        let mut frames = self.early.iter_mut().rev().chain(&mut self.last).chain(self.rows.iter_mut().rev());
+        let mut frames = self
+            .early
+            .iter_mut()
+            .rev()
+            .chain(&mut self.last)
+            .chain(self.rows.iter_mut().rev())
+            .chain(self.history.values_mut().flat_map(|h| &mut h.slowest));
         let Some(p) = frames.find(|p| p.pid != reader_pid && p.commit == Some(w)) else { return };
         let row = [
             u64::from(w.ctx),
@@ -239,18 +284,37 @@ impl Ways {
         }
     }
 
+    fn evict(&mut self, p: Present) {
+        let Some(history) = self.history.get_mut(&p.pid) else { return };
+        let slow = &mut history.slowest;
+        let pos = slow.partition_point(|other| (other.elapsed, other.start) >= (p.elapsed, p.start));
+        if p.elapsed > 0 && pos < SLOWEST {
+            slow.insert(pos, p);
+            slow.truncate(SLOWEST);
+        }
+    }
+
     fn take_ready(&mut self, i: usize, mut p: Present) {
         let call = self.pending.remove(i).unwrap();
         p.start = call.start;
+        p.elapsed = call.elapsed;
         p.end = call.end;
         self.stride = self.stride.max(1);
         if self.rows.len() == 300 {
-            self.rows = std::mem::take(&mut self.rows).into_iter().step_by(2).collect();
+            for (i, row) in std::mem::take(&mut self.rows).into_iter().enumerate() {
+                if i.is_multiple_of(2) {
+                    self.rows.push(row);
+                } else {
+                    self.evict(row);
+                }
+            }
             self.stride = self.stride.saturating_mul(2);
+        }
+        if let Some(last) = self.last.take() {
+            self.evict(last);
         }
         if self.seen.is_multiple_of(self.stride) {
             self.rows.push(p);
-            self.last = None;
         } else {
             self.last = Some(p);
         }
@@ -258,15 +322,24 @@ impl Ways {
     }
 
     pub fn rows(self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<FrameWay> {
-        let mut rows: Vec<_> = self
-            .rows
+        let regular = self.rows.into_iter().chain(self.last).map(|p| (true, p));
+        let extra = self.history.into_values().flat_map(|h| h.slowest).map(|p| (false, p));
+        let mut candidates: Vec<_> = regular.chain(extra).collect();
+        candidates.sort_unstable_by_key(|(_, p)| (p.pid, std::cmp::Reverse((p.elapsed, p.start))));
+        let mut ranks = BTreeMap::<u32, usize>::new();
+        let mut rows: Vec<_> = candidates
             .into_iter()
-            .chain(self.last)
-            .filter_map(|p| {
+            .filter_map(|(sampled, p)| {
                 let c = p.commit?;
                 // Present_Start also sees calls which never entered the driver. Number
                 // these exactly as frame.times did, even when the DDI count differs.
                 let frame = folder.present_number(p.pid, p.start)?;
+                let rank = ranks.entry(p.pid).or_default();
+                *rank += 1;
+                let slow_rank = if p.elapsed > 0 { *rank } else { usize::MAX };
+                if !sampled && slow_rank > SLOWEST {
+                    return None;
+                }
                 let row = [
                     u64::from(p.pid),
                     frame,
@@ -277,7 +350,7 @@ impl Ways {
                     u64::from(c.serial),
                     c.number,
                 ];
-                Some(FrameWay { row, reads: p.reads })
+                Some(FrameWay { row, reads: p.reads, sampled, slow_rank })
             })
             .collect();
         rows.sort_unstable_by_key(|r| r.row[2]);

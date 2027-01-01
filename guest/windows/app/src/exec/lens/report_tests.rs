@@ -608,7 +608,10 @@ fn the_way_to_a_frame_and_its_timing_survive_packing() {
     use guesthouse_lens_capture::frame_times::FrameTimes;
     let frames = frames_report(&[0, 16, 33], None);
     let row = [42, 2, 16_000_000, 17_000_000, 17, 0, 3, 92];
-    let graphics = Graphics { ways: vec![FrameWay { row, reads: vec![] }; 31], ..Graphics::default() };
+    let graphics = Graphics {
+        ways: vec![FrameWay { row, reads: vec![], sampled: true, slow_rank: usize::MAX }; 31],
+        ..Graphics::default()
+    };
     let lens = with_graphics(0, None, graphics, &frames);
     let event = lens.lens_events.iter().find(|e| e["kind"] == "frame.times").unwrap();
     let times: FrameTimes = serde_json::from_value(event["data"].clone()).unwrap();
@@ -638,7 +641,7 @@ fn frame_reads_follow_the_same_sample_even_under_the_wire_limit() {
                     row: [65535, serial, 65534, commit, 65533, serial - 1, 0, commit - k],
                 })
                 .collect();
-            FrameWay { row, reads }
+            FrameWay { row, reads, sampled: true, slow_rank: usize::MAX }
         })
         .collect();
     for filled in [0, MAX_LENS_EVENTS_BYTES - 5000] {
@@ -705,4 +708,69 @@ fn a_timeout_without_stacks_never_points_past_lost_work_to_a_slow_frame() {
     let d = lens.lens_digest.unwrap();
     assert_eq!((d.signal, d.faults), (LensSignal::Hang, Some(1)));
     assert_eq!((d.primary_id, d.next), (None, None));
+}
+
+#[test]
+fn keep_eight_slowest_per_process_with_their_reads_in_time_order() {
+    use super::super::etw_render::Ways;
+    use guesthouse_lens_capture::{FoldEvent, FrameFolder};
+    use std::collections::BTreeSet;
+
+    let mut ways = Ways::default();
+    let mut folder = FrameFolder::default();
+    let mut expected = BTreeSet::new();
+    let mut at = 100;
+    for frame in 1u64..=5000 {
+        let spike = (1..=8).any(|i| frame == i * 501 + 2);
+        at += if spike { 400 + frame } else { 10 };
+        for pid in [42u32, 43] {
+            let time = at + u64::from(pid);
+            let number = u64::from(pid) * 10000 + frame;
+            if spike {
+                expected.insert(number);
+            }
+            folder.push_for(pid, time, FoldEvent::Present, &mut |_| 0);
+            ways.start(pid, 4, time);
+            let mut commit = [0; 25];
+            commit[1] = 1;
+            commit[13] = 7;
+            commit[17..25].copy_from_slice(&number.to_le_bytes());
+            ways.commit(pid, 4, time + 1, &commit);
+            ways.stop(pid, 4, time + 2);
+            let mut read = [0; 33];
+            read[0] = 1;
+            read[3] = 7;
+            read[9..17].copy_from_slice(&number.to_le_bytes());
+            read[17] = 3;
+            read[19] = 9;
+            read[25..33].copy_from_slice(&time.to_le_bytes());
+            ways.read(44, time + 3, &read);
+        }
+    }
+    folder.finish(&mut |_| 0);
+    let ways = ways.rows(&folder);
+    assert!(ways.len() <= 301 + 2 * 8);
+    let mut events = Vec::new();
+    assert_eq!(add_frame_events(&mut events, &ways, &ClockSync::default(), VM_LABEL), 0);
+    assert!(serde_json::to_vec(&events).unwrap().len() <= 16 * 1024);
+    let rows = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["kind"] == kind)
+            .flat_map(|e| e["data"]["rows"].as_array().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (frames, reads) = (rows("frame.way"), rows("frame.read"));
+    for (group, clock, commit) in [(&frames, 2, 7), (&reads, 7, 3)] {
+        assert!(group.windows(2).all(|p| p[0][clock].as_u64() < p[1][clock].as_u64()));
+        let actual: BTreeSet<_> = group.iter().map(|r| r[commit].as_u64().unwrap()).collect();
+        assert_eq!(actual.len(), group.len());
+        assert!(
+            expected.is_subset(&actual),
+            "missing {:?}",
+            expected.difference(&actual).collect::<Vec<_>>()
+        );
+        assert!(actual.len() > expected.len());
+    }
+    assert_eq!(frames.len(), reads.len());
 }
