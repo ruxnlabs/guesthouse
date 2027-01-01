@@ -164,3 +164,10 @@ fn a_path_without_a_drive_is_looked_for_on_the_fixed_ones() {
         );
     }
 }
+
+#[test]
+fn a_symbol_only_names_what_is_in_it() {
+    assert!(is_in_symbol(224, 0) && is_in_symbol(224, 223));
+    assert!(!is_in_symbol(224, 224) && !is_in_symbol(224, 0x55F04));
+    assert!(is_in_symbol(0, 0x10), "its size isn't known");
+}

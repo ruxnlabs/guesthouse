@@ -277,6 +277,14 @@ pub fn module_basename(path: &str) -> String {
     if leaf.is_empty() { "<unknown>".to_owned() } else { leaf.to_owned() }
 }
 
+/// Whether an address `offset` bytes after a symbol's start is in it. Windows names the last symbol before an
+/// address, however far that is, so code that the PDB says nothing of would go by the name of other code. A
+/// `size` of 0 is one that isn't known.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_in_symbol(size: u32, offset: u64) -> bool {
+    size == 0 || offset < u64::from(size)
+}
+
 #[cfg(test)]
 #[path = "symbols_tests.rs"]
 mod tests;
