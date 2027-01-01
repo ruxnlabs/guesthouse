@@ -23,7 +23,7 @@
 mod event;
 
 use event::format_event;
-pub use event::{LensEvent, StampedEvent};
+pub use event::{LensEvent, PipelineCounts, StampedEvent};
 pub use guesthouse_lens_l0::{
     DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE, LENS_EVENTS_PREVIOUS_FILE, MAX_EVENT_LINE_BYTES,
     PRESENT_BUDGET_MIN_FILE_BYTES, RotationMode, escape_json, is_unsafe_path_error,
@@ -403,8 +403,8 @@ impl LensLog {
     }
 
     pub fn write_events(&mut self, events: &[StampedEvent]) {
-        for &item in events {
-            let _ = self.write_event(item);
+        for item in events {
+            let _ = self.write_event(item.clone());
         }
     }
 
@@ -412,7 +412,7 @@ impl LensLog {
     /// across the whole batch (for example during helper shutdown).
     pub fn write_events_until(&mut self, events: &[StampedEvent], deadline: Instant) -> usize {
         let mut written = 0usize;
-        for &item in events {
+        for item in events {
             if self.is_stopped(false) {
                 break;
             }
@@ -420,7 +420,7 @@ impl LensLog {
             if remaining.is_zero() {
                 break;
             }
-            if self.write_event_with_lock_budget(item, remaining.min(FLOCK_WAIT_LIMIT)) {
+            if self.write_event_with_lock_budget(item.clone(), remaining.min(FLOCK_WAIT_LIMIT)) {
                 written += 1;
             }
         }
