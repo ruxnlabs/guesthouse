@@ -12,9 +12,11 @@ use guesthouse_guest_exec::{
 };
 #[cfg(test)]
 use guesthouse_helper_mac::lens_ask::mach_now_ns;
-use guesthouse_helper_mac::lens_ask::read_lens_gpu_ring;
+use guesthouse_helper_mac::lens_ask::{HandshakeWait, read_lens_gpu_ring};
 use guesthouse_lens_capture::{fit_digest, pack_events_with_limits};
-use guesthouse_lens_join::{HostClockBracket, JoinInput, JoinOutput, RefusedPipelineLog, join_gpu};
+use guesthouse_lens_join::{
+    HandshakeInfo, HostClockBracket, JoinInput, JoinOutput, RefusedPipelineLog, join_gpu_with_handshake,
+};
 use guesthouse_lens_l0::{
     DEFAULT_MAX_FILE_BYTES, FLOCK_WAIT_LIMIT, FlockGuard, GpuRingError, LENS_EVENTS_FILE,
     LENS_EVENTS_PREVIOUS_FILE, LENS_GPU_VERSION, PRESENT_KIND, ParsedGpuRing,
@@ -79,6 +81,70 @@ pub(crate) fn now_ns() -> u64 {
     u64::try_from(now.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Start and end handshake outcome between the CLI and `guesthouse-pvg-host` over `lens-ask` /
+/// `lens-gpu.bin`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HostHandshake {
+    /// True when `<run_dir>/lens-ask` exists (modern on-demand helper) or lease acquisition failed.
+    pub(crate) has_ask_file: bool,
+    /// True when `lens-ask` already had `lens-events on` (`always_on`) active before this lease.
+    pub(crate) always_on: bool,
+    /// Result of waiting for start activation acknowledgment before launching the guest command.
+    pub(crate) start_wait: Option<HandshakeWait>,
+    /// Result of waiting for the end-of-command flush acknowledgment after the guest command ended.
+    pub(crate) end_wait: Option<HandshakeWait>,
+    /// Error acquiring the `lens-ask` lease, if any.
+    pub(crate) ask_error: Option<String>,
+    /// Error requesting the end-of-command flush, if any.
+    pub(crate) flush_error: Option<String>,
+}
+
+impl HostHandshake {
+    /// True when pre-command machine-log baselines (`gpu.pipelines`, `gpu.present`, `gpu.fault`,
+    /// `gpu.queue_stall`) can be attributed to this command: either an older helper without
+    /// `lens-ask`, a machine with `lens-events on` (`always_on`), or an acknowledged activation.
+    fn baseline_trusted(&self) -> bool {
+        !self.has_ask_file || self.always_on || self.start_wait == Some(HandshakeWait::Acknowledged)
+    }
+
+    fn start_str(&self) -> &'static str {
+        if self.ask_error.is_some() {
+            "failed"
+        } else {
+            self.start_wait.map_or("skipped", HandshakeWait::as_str)
+        }
+    }
+
+    fn end_str(&self) -> &'static str {
+        if self.flush_error.is_some() {
+            "failed"
+        } else {
+            self.end_wait.map_or("skipped", HandshakeWait::as_str)
+        }
+    }
+
+    fn end_incomplete(&self) -> bool {
+        self.flush_error.is_some()
+            || matches!(self.end_wait, Some(HandshakeWait::Incomplete | HandshakeWait::TimedOut))
+    }
+
+    fn to_join_info(&self) -> Option<HandshakeInfo> {
+        (self.has_ask_file || self.start_wait.is_some() || self.end_wait.is_some()).then(|| HandshakeInfo {
+            start: self.start_str(),
+            end: self.end_str(),
+            end_incomplete: self.end_incomplete(),
+        })
+    }
+
+    fn needs_status_event(&self) -> bool {
+        self.ask_error.is_some()
+            || self.flush_error.is_some()
+            || (self.has_ask_file
+                && (self.start_wait != Some(HandshakeWait::Acknowledged)
+                    || self.end_wait != Some(HandshakeWait::Acknowledged)))
+    }
+}
+
 /// Adds what the Mac saw from `from_ns` until `to_ns` to `result`, if the guest's Lens watched the command.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_host_events_at(
@@ -90,7 +156,7 @@ pub(crate) fn add_host_events_at(
     from_mach_ns: u64,
     to_mach_ns: u64,
     is_deep: bool,
-    ask_error: Option<&str>,
+    handshake: &HostHandshake,
 ) {
     let Some(lens) = &mut result.lens else { return };
     let time = CommandTime { from_ns, to_ns };
@@ -106,7 +172,7 @@ pub(crate) fn add_host_events_at(
         rows,
         gpu_ring.as_ref(),
         ring_error,
-        ask_error,
+        handshake,
         vm_name,
         time,
         Some((from_mach_ns, to_mach_ns)),
@@ -134,7 +200,7 @@ pub(crate) fn add_host_events(
         from_mach_ns,
         mach_now_ns(),
         is_deep,
-        None,
+        &HostHandshake::default(),
     );
 }
 
@@ -404,7 +470,7 @@ fn guest_ahead_ns(sync: &ClockSync, time: CommandTime) -> Option<i128> {
 
 #[cfg(test)]
 fn add_rows(lens: &mut LensResult, rows: Rows, vm_name: &str, time: CommandTime, ahead: Option<i128>) {
-    add_rows_with_gpu(lens, rows, None, None, None, vm_name, time, None, ahead, false);
+    add_rows_with_gpu(lens, rows, None, None, &HostHandshake::default(), vm_name, time, None, ahead, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,14 +479,15 @@ fn add_rows_with_gpu(
     rows: Rows,
     gpu_ring: Option<&ParsedGpuRing>,
     ring_error: Option<GpuRingError>,
-    ask_error: Option<&str>,
+    handshake: &HostHandshake,
     vm_name: &str,
     time: CommandTime,
     mach_bracket: Option<(u64, u64)>,
     ahead: Option<i128>,
     is_deep: bool,
 ) {
-    let refused_logs = rows.refused_pipeline_logs();
+    let baseline_trusted = handshake.baseline_trusted();
+    let refused_logs = if baseline_trusted { rows.refused_pipeline_logs() } else { Vec::new() };
     let join = gpu_ring.map(|ring| {
         let host_bracket = HostClockBracket {
             from_wall_ns: time.from_ns,
@@ -428,35 +495,90 @@ fn add_rows_with_gpu(
             from_mach_ns: mach_bracket.map(|b| b.0),
             to_mach_ns: mach_bracket.map(|b| b.1),
         };
-        join_gpu(&JoinInput {
-            vm_name,
-            clock_sync: lens.clock_sync.as_ref(),
-            host_bracket,
-            guest_events: &lens.lens_events,
-            ring,
-            refused_logs: &refused_logs,
-            deep: is_deep,
-        })
+        join_gpu_with_handshake(
+            &JoinInput {
+                vm_name,
+                clock_sync: lens.clock_sync.as_ref(),
+                host_bracket,
+                guest_events: &lens.lens_events,
+                ring,
+                refused_logs: &refused_logs,
+                deep: is_deep,
+            },
+            handshake.to_join_info(),
+        )
     });
 
     let empty_ids = HashSet::new();
     let matched_ids = join.as_ref().map_or(&empty_ids, |j| &j.matched_refused_ids);
-    let (vram, pipelines) = (rows.vram(), rows.pipelines());
-    let (others, mut left_out) = rows.others(matched_ids);
+    let vram = rows.vram();
+    let (pipelines, presents, others, mut left_out) = if baseline_trusted {
+        let (others, dropped) = rows.others(matched_ids);
+        (rows.pipelines(), rows.presents(time), others, dropped)
+    } else {
+        // Without an acknowledged start (or `lens-events on`), no pre-command baseline exists:
+        // keep only instantaneous non-fault/non-cumulative machine rows (`vm.pause`, `vram` cap).
+        let (all_others, dropped) = rows.others(matched_ids);
+        let safe_others =
+            all_others.into_iter().filter(|row| row["kind"] == "vm.pause" || is_cap_exceeded(row)).collect();
+        (None, None, safe_others, dropped)
+    };
     let (refused, halts): (Vec<Value>, Vec<Value>) =
         others.into_iter().partition(|row| row["data"]["reason"] == REFUSED);
 
     let mut log_events = halts;
-    log_events.extend(vram.clone().into_iter().chain(pipelines).chain(rows.presents(time)).chain(refused));
+    log_events.extend(vram.clone().into_iter().chain(pipelines).chain(presents).chain(refused));
     for event in log_events.iter_mut().filter_map(Value::as_object_mut) {
         stamp(event, vm_name, ahead);
     }
 
     let mut events = log_events;
-    if let Some(why) = ask_error {
+    if handshake.needs_status_event() {
         let guest_ts = ahead.and_then(|a| u64::try_from(i128::from(time.to_ns) + a).ok());
+        let (id, reason, detail) = if let Some(why) = &handshake.ask_error {
+            ("h-ask-err", "lens_ask_failed", why.clone())
+        } else if let Some(why) = &handshake.flush_error {
+            ("h-handshake", "end_flush_failed", format!("Could not request end-of-command flush: {why}"))
+        } else if handshake.end_wait == Some(HandshakeWait::Incomplete) {
+            (
+                "h-handshake",
+                "end_flush_incomplete",
+                "Helper hit its drain limit or a write error before emptying the GPU row queue at command end."
+                    .to_owned(),
+            )
+        } else if handshake.end_wait == Some(HandshakeWait::TimedOut) {
+            (
+                "h-handshake",
+                "end_flush_timed_out",
+                "Timed out waiting for helper to flush final logs and GPU rows after command end.".to_owned(),
+            )
+        } else if !baseline_trusted {
+            (
+                "h-handshake",
+                "start_not_acknowledged",
+                "Helper did not acknowledge Lens activation before command start; machine-log pipeline counts and faults are not known for this run.".to_owned(),
+            )
+        } else {
+            (
+                "h-handshake",
+                "kosm_not_ready",
+                "Kosmodrom GPU row drainer was not active during this command; GPU handshake was skipped."
+                    .to_owned(),
+            )
+        };
+        let mut data = Map::new();
+        data.insert("reason".into(), json!(reason));
+        data.insert("start_handshake".into(), json!(handshake.start_str()));
+        data.insert("end_handshake".into(), json!(handshake.end_str()));
+        if !baseline_trusted {
+            data.insert("baseline".into(), json!("not_known"));
+        }
+        if !baseline_trusted || handshake.end_incomplete() {
+            data.insert("complete".into(), json!(false));
+        }
+        data.insert("detail".into(), json!(detail));
         events.push(json!({
-            "id": "h-ask-err",
+            "id": id,
             "ts_ns": time.to_ns,
             "guest_ts_ns": guest_ts,
             "source": "host",
@@ -464,10 +586,7 @@ fn add_rows_with_gpu(
             "kind": STATUS_KIND,
             "pid": Value::Null,
             "proc": Value::Null,
-            "data": {
-                "reason": "lens_ask_failed",
-                "detail": why,
-            }
+            "data": Value::Object(data),
         }));
     }
     if let Some(j) = &join {

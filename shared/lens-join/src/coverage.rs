@@ -7,31 +7,19 @@ use guesthouse_lens_l0::{
     ClockLine, KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_PIPE,
     KosmLensRow, ParsedGpuRing,
 };
-use std::collections::{BTreeMap, HashMap};
-
-/// Grace window after the last active clock line of a live Commit-A helper (`last_clock_mach_ns > 0`)
-/// before treating the tail as uncovered.
-const LIVE_CLOCK_STALE_GRACE_NS: u64 = 500_000_000;
+use std::collections::BTreeMap;
 
 /// Builds the merged Mac `mach_ns` stretches during which the active helper epoch(s) were
 /// actively recording GPU rows.
+///
+/// Coverage strictly begins with the first live `ClockLine` of an active stretch and ends with
+/// the last live `ClockLine` (or closing `OFF` `ClockLine`) — never before the first clock line,
+/// never extended past the last clock line, and never inferred from header metadata without rows.
 pub(crate) fn compute_coverage_windows(
     epoch_clocks: &BTreeMap<u32, Vec<ClockLine>>,
-    rows: &[(u32, KosmLensRow)],
     active_epochs: &[u32],
-    cmd_window: Option<(u64, u64)>,
-    has_live_clock_header: bool,
 ) -> Vec<(u64, u64)> {
     let any_nonzero_depth = epoch_clocks.values().flatten().any(|c| c.depth != 0);
-    let max_ring_epoch = epoch_clocks.keys().next_back().copied().unwrap_or(0);
-    let cmd_end = cmd_window.map_or(0, |(_, e)| e);
-
-    let mut last_row_by_epoch: HashMap<u32, u64> = HashMap::new();
-    for &(epoch, row) in rows {
-        if let Some(ts) = row_latest_ts(&row) {
-            last_row_by_epoch.entry(epoch).and_modify(|cur| *cur = (*cur).max(ts)).or_insert(ts);
-        }
-    }
 
     let epochs_to_check: Vec<u32> = if active_epochs.is_empty() {
         epoch_clocks.keys().copied().collect()
@@ -65,20 +53,10 @@ pub(crate) fn compute_coverage_windows(
                 }
             }
         }
-        if let Some(start) = active_start {
-            let last_ev = last_active.max(last_row_by_epoch.get(&epoch).copied().unwrap_or(0));
-            let end = if epoch == max_ring_epoch {
-                if has_live_clock_header && cmd_end > last_ev.saturating_add(LIVE_CLOCK_STALE_GRACE_NS) {
-                    last_ev.saturating_add(LIVE_CLOCK_STALE_GRACE_NS)
-                } else {
-                    last_ev.max(cmd_end)
-                }
-            } else {
-                last_ev
-            };
-            if end > start {
-                raw.push((start, end));
-            }
+        if let Some(start) = active_start
+            && last_active > start
+        {
+            raw.push((start, last_active));
         }
     }
     merge_intervals(raw)

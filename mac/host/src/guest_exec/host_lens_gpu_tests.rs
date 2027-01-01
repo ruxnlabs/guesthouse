@@ -154,6 +154,9 @@ fn add_host_events_joins_gpu_ring_merges_faults_and_respects_budgets() {
     writer
         .write_batch(sample_clock(from_mach, from_wall, counter_offset), &[part, commit, skip, failed_pipe])
         .unwrap();
+    writer
+        .write_batch(sample_clock(from_mach + 100 * MS, from_wall + 100 * MS, counter_offset), &[])
+        .unwrap();
 
     // Write two `kosm_pipeline_refused` lines in lens-events.jsonl: one matches the failed PIPE
     // (same kind & timestamp), the other is for a different kind/time and must stay as `gpu.fault`.
@@ -503,9 +506,30 @@ fn activation_baseline_pipelines_subtract_cleanly_and_ask_error_surfaces_in_stat
     );
     fs::write(dir.0.join(LENS_EVENTS_FILE), format!("{baseline}{during}")).unwrap();
 
+    // 1. Acknowledged start: baseline pipelines at from_wall - 5 ms subtract cleanly (503 - 500 = 3).
+    let acked = HostHandshake {
+        has_ask_file: true,
+        always_on: false,
+        start_wait: Some(HandshakeWait::Acknowledged),
+        end_wait: Some(HandshakeWait::Acknowledged),
+        ..HostHandshake::default()
+    };
     let mut res = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
+    add_host_events_at(&mut res, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, &acked);
+    let lens = res.lens.unwrap();
+    let pipe = lens.lens_events.iter().find(|e| e["kind"] == PIPELINES_KIND).expect("pipelines event");
+    assert_eq!(pipe["data"]["built"], 3);
+    assert_eq!(pipe["data"]["wait_ms"], 12.5);
+
+    // 2. Ask failure -> surfaces in lens.status with baseline=not_known and suppresses pipelines.
+    let failed_ask = HostHandshake {
+        has_ask_file: true,
+        ask_error: Some("lens-ask lease table is full".to_owned()),
+        ..HostHandshake::default()
+    };
+    let mut res_err = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
     add_host_events_at(
-        &mut res,
+        &mut res_err,
         &dir.0,
         "Win11",
         from_wall,
@@ -513,23 +537,26 @@ fn activation_baseline_pipelines_subtract_cleanly_and_ask_error_surfaces_in_stat
         from_mach,
         to_mach,
         false,
-        Some("lens-ask lease table is full"),
+        &failed_ask,
     );
-    let lens = res.lens.unwrap();
-    let pipe = lens.lens_events.iter().find(|e| e["kind"] == PIPELINES_KIND).expect("pipelines event");
-    assert_eq!(pipe["data"]["built"], 3);
-    assert_eq!(pipe["data"]["wait_ms"], 12.5);
-    let ask_st = lens
+    let lens_err = res_err.lens.unwrap();
+    assert!(
+        !lens_err.lens_events.iter().any(|e| e["kind"] == PIPELINES_KIND),
+        "unacknowledged start must not report machine pipeline counts as the command's"
+    );
+    let ask_st = lens_err
         .lens_events
         .iter()
         .find(|e| e["kind"] == STATUS_KIND && e["data"]["reason"] == "lens_ask_failed")
         .expect("ask_error must surface in lens.status");
     assert_eq!(ask_st["data"]["detail"], "lens-ask lease table is full");
+    assert_eq!(ask_st["data"]["baseline"], "not_known");
+    assert_eq!(ask_st["data"]["complete"], false);
 
-    // When no new pipelines were built after the activation baseline, no gpu.pipelines event is emitted.
+    // 3. When no new pipelines were built after the activation baseline, no gpu.pipelines event is emitted.
     fs::write(dir.0.join(LENS_EVENTS_FILE), &baseline).unwrap();
     let mut res2 = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
-    add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
+    add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, &acked);
     let lens2 = res2.lens.unwrap();
     assert!(!lens2.lens_events.iter().any(|e| e["kind"] == PIPELINES_KIND));
 }
@@ -589,7 +616,17 @@ fn guest_gpu_verdict_is_cleared_and_digest_and_guest_budgets_are_enforced_withou
         dig.gpu = Some(DigestGpu { frame_ms: Some(17.0), busy_pct: Some(100), bound: Some(FrameBound::Gpu) });
     }
     crate::guest_exec::mark_guest_events(&mut res, "Win11");
-    add_host_events_at(&mut res, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
+    add_host_events_at(
+        &mut res,
+        &dir.0,
+        "Win11",
+        from_wall,
+        to_wall,
+        from_mach,
+        to_mach,
+        false,
+        &HostHandshake::default(),
+    );
 
     let lens = res.lens.unwrap();
     let dig = lens.lens_digest.unwrap();
@@ -612,7 +649,17 @@ fn guest_gpu_verdict_is_cleared_and_digest_and_guest_budgets_are_enforced_withou
         .collect();
     let mut res2 = make_exec_result(LensSignal::Quiet, None, sync, many_guest);
     crate::guest_exec::mark_guest_events(&mut res2, "Win11");
-    add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
+    add_host_events_at(
+        &mut res2,
+        &dir.0,
+        "Win11",
+        from_wall,
+        to_wall,
+        from_mach,
+        to_mach,
+        false,
+        &HostHandshake::default(),
+    );
 
     let lens2 = res2.lens.unwrap();
     let total_bytes = serde_json::to_vec(&lens2.lens_events).unwrap().len();
@@ -728,7 +775,17 @@ fn truncated_frame_way_recomputes_traced_and_unkept_pids_preserve_raw_guest_rows
     writer.write_batch(clock, &rows).unwrap();
 
     let mut res = make_exec_result(LensSignal::Quiet, None, sync, guest_events);
-    add_host_events_at(&mut res, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, true, None);
+    add_host_events_at(
+        &mut res,
+        &dir.0,
+        "Win11",
+        from_wall,
+        to_wall,
+        from_mach,
+        to_mach,
+        true,
+        &HostHandshake::default(),
+    );
     let lens = res.lens.unwrap();
     let host_way_pids: HashSet<u64> = lens
         .lens_events
@@ -756,4 +813,144 @@ fn truncated_frame_way_recomputes_traced_and_unkept_pids_preserve_raw_guest_rows
         10,
         "every PID must have either host or raw guest way"
     );
+}
+
+#[test]
+fn unacknowledged_start_suppresses_machine_baselines_and_propagates_both_handshake_waits() {
+    let dir = TempDir::new("unacked-handshake");
+    let from_wall = now_ns().saturating_sub(500 * MS);
+    let to_wall = from_wall + 250 * MS;
+    let from_mach = mach_now_ns().saturating_sub(500 * MS);
+    let to_mach = from_mach + 250 * MS;
+    let guest_counter_start = mach_ns_to_ticks(10 * S);
+    let counter_offset = (mach_ns_to_ticks(from_mach) as i64) - (guest_counter_start as i64);
+    let sync = ClockSync {
+        guest_start_ns: from_wall,
+        guest_end_ns: to_wall,
+        qpc_freq: 10_000_000,
+        qpc_start: 10_000_000,
+        qpc_end: 12_500_000,
+        counter_start: Some(guest_counter_start),
+        counter_end: Some(guest_counter_start + mach_ns_to_ticks(250 * MS)),
+        counter_freq: Some(FREQ_24M),
+    };
+
+    // Reproduce `nometallong`: helper woke 100 ms into the command and logged lifetime built=500,
+    // then built=503, plus a stale context-lost fault and a present rollup inside the command window.
+    let late_base = guesthouse_lens_l0::format_host_line(
+        7,
+        "win11",
+        1,
+        from_wall + 100 * MS,
+        PIPELINES_KIND,
+        &json!({ "built": 500, "queued": 500 }).to_string(),
+    );
+    let late_end = guesthouse_lens_l0::format_host_line(
+        7,
+        "win11",
+        2,
+        from_wall + 220 * MS,
+        PIPELINES_KIND,
+        &json!({ "built": 503, "queued": 503 }).to_string(),
+    );
+    let stale_fault = guesthouse_lens_l0::format_host_line(
+        7,
+        "win11",
+        3,
+        from_wall + 105 * MS,
+        FAULT_KIND,
+        &json!({ "reason": "guest_context_lost", "stopped": true }).to_string(),
+    );
+    let late_present = guesthouse_lens_l0::format_host_line(
+        7,
+        "win11",
+        4,
+        from_wall + 200 * MS,
+        PRESENT_KIND,
+        &json!({ "layer": "rollup", "count": 14, "spikes": 0, "max_ms": 16.0 }).to_string(),
+    );
+    fs::write(dir.0.join(LENS_EVENTS_FILE), format!("{late_base}{late_end}{stale_fault}{late_present}"))
+        .unwrap();
+
+    // 1. No Kosmodrom drainer (on-demand, start=Skipped, end=Skipped): MUST NOT report 503 builds
+    // or stale faults, and MUST surface both handshake waits + baseline=not_known in lens.status.
+    let nometal = HostHandshake {
+        has_ask_file: true,
+        always_on: false,
+        start_wait: Some(HandshakeWait::Skipped),
+        end_wait: Some(HandshakeWait::Skipped),
+        ..HostHandshake::default()
+    };
+    let mut res = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
+    add_host_events_at(&mut res, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, &nometal);
+    let lens = res.lens.unwrap();
+    assert!(!lens.lens_events.iter().any(|e| e["kind"] == PIPELINES_KIND));
+    assert!(!lens.lens_events.iter().any(|e| e["kind"] == FAULT_KIND));
+    assert!(!lens.lens_events.iter().any(|e| e["kind"] == PRESENT_KIND));
+    assert_eq!(lens.lens_digest.unwrap().signal, LensSignal::Quiet);
+    let st = lens
+        .lens_events
+        .iter()
+        .find(|e| e["kind"] == STATUS_KIND && e["data"]["reason"] == "start_not_acknowledged")
+        .expect("start_not_acknowledged status");
+    assert_eq!(st["data"]["start_handshake"], "skipped");
+    assert_eq!(st["data"]["end_handshake"], "skipped");
+    assert_eq!(st["data"]["baseline"], "not_known");
+    assert_eq!(st["data"]["complete"], false);
+
+    // 2. Activation timeout + end flush incomplete with a full GPU ring: suppresses unbaselined
+    // logs, withholds bound & digest.gpu, and surfaces both waits in lens.status & gpu.frames.
+    let mut writer = LensGpuWriter::open(&dir.0).unwrap();
+    let commit = KosmLensRow {
+        kind: KOSM_HOST_LENS_COMMIT,
+        pid: 420,
+        ctx: 1,
+        queue: 0,
+        open_serial: 1,
+        commit_no: 1,
+        t: [from_mach, from_mach + MS, from_mach + 2 * MS, from_mach, from_mach + 250 * MS],
+        ..KosmLensRow::default()
+    };
+    writer.write_batch(sample_clock(from_mach, from_wall, counter_offset), &[commit]).unwrap();
+    writer.write_batch(sample_clock(to_mach, to_wall, counter_offset), &[]).unwrap();
+
+    let guest_ft = json!({
+        "id": "g-ft-1",
+        "source": "guest",
+        "kind": "frame.times",
+        "pid": 420,
+        "data": {
+            "pid": 420,
+            "from_qpc": sync.qpc_start,
+            "first": 1,
+            "count": 2,
+            "unit_ns": MS,
+            "deltas": encode_uleb128_base64(&[250]),
+        }
+    });
+    let inc = HostHandshake {
+        has_ask_file: true,
+        always_on: false,
+        start_wait: Some(HandshakeWait::TimedOut),
+        end_wait: Some(HandshakeWait::Incomplete),
+        ..HostHandshake::default()
+    };
+    let mut res2 = make_exec_result(LensSignal::Quiet, None, sync, vec![guest_ft]);
+    add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, &inc);
+    let lens2 = res2.lens.unwrap();
+    assert_eq!(lens2.lens_digest.unwrap().gpu, None);
+    let gf = lens2.lens_events.iter().find(|e| e["kind"] == GPU_FRAMES_KIND).expect("gpu.frames");
+    assert!(gf["data"].get("bound").is_none());
+    assert_eq!(gf["data"]["incomplete_reason"], "end_flush_incomplete");
+    assert_eq!(gf["data"]["handshake"]["start"], "timed_out");
+    assert_eq!(gf["data"]["handshake"]["end"], "incomplete");
+    let st2 = lens2
+        .lens_events
+        .iter()
+        .find(|e| e["kind"] == STATUS_KIND && e["data"]["reason"] == "end_flush_incomplete")
+        .expect("end_flush_incomplete status");
+    assert_eq!(st2["data"]["start_handshake"], "timed_out");
+    assert_eq!(st2["data"]["end_handshake"], "incomplete");
+    assert_eq!(st2["data"]["baseline"], "not_known");
+    assert_eq!(st2["data"]["complete"], false);
 }

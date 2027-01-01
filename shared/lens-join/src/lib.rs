@@ -61,6 +61,18 @@ pub(crate) const MIN_VERDICT_COVERAGE_PCT: u8 = 95;
 /// Single GPU interval sanity cap (1 hour in ns).
 pub(crate) const MAX_GPU_INTERVAL_NS: u64 = 3_600_000_000_000;
 
+/// Outcome of the CLI's start/end `lens-ask` handshake with `guesthouse-pvg-host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeInfo {
+    /// Start wait outcome (`"acknowledged"`, `"incomplete"`, `"timed_out"`, `"skipped"`, `"failed"`).
+    pub start: &'static str,
+    /// End flush wait outcome (`"acknowledged"`, `"incomplete"`, `"timed_out"`, `"skipped"`, `"failed"`).
+    pub end: &'static str,
+    /// True when the end flush reported a capped, failed, or timed-out drain, withholding a
+    /// definite run bound and `digest.gpu`.
+    pub end_incomplete: bool,
+}
+
 /// Input bundle for joining one command's guest Lens output with `lens-gpu.bin`.
 pub struct JoinInput<'a> {
     pub vm_name: &'a str,
@@ -137,6 +149,12 @@ struct PrimaryCandidate {
 
 /// Runs the pure guest + Mac GPU join over a parsed `lens-gpu.bin` ring.
 pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
+    join_gpu_with_handshake(input, None)
+}
+
+/// Like [`join_gpu`], also carrying the CLI's start/end `lens-ask` handshake results into
+/// `gpu.frames` and withholding verdicts when the end flush reported an incomplete drain.
+pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<HandshakeInfo>) -> JoinOutput {
     let mut clock_lines = Vec::new();
     let mut epoch_clock_pairs = Vec::new();
     let mut epoch_clocks: BTreeMap<u32, Vec<ClockLine>> = BTreeMap::new();
@@ -308,14 +326,13 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
     let merged_by_pid: BTreeMap<u32, Vec<(u64, u64)>> =
         raw_intervals_by_pid.into_iter().map(|(pid, v)| (pid, merge_intervals(v))).collect();
 
-    let coverage_windows = compute_coverage_windows(
-        &epoch_clocks,
-        &rows,
-        clock.active_epochs(),
-        cmd_window,
-        input.ring.header.last_clock_mach_ns > 0,
-    );
+    let coverage_windows = compute_coverage_windows(&epoch_clocks, clock.active_epochs());
     let total_lost = rows_lost.saturating_add(parts_lost);
+    let end_incomplete_reason = handshake.filter(|h| h.end_incomplete).map(|h| match h.end {
+        "timed_out" => "end_flush_timed_out",
+        "failed" => "end_flush_failed",
+        _ => "end_flush_incomplete",
+    });
 
     let frame_times_pids = extract_frame_times_pids(input.guest_events);
     let fallback_guest_pids = extract_fallback_guest_pids(input.guest_events);
@@ -395,7 +412,7 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
                 continue;
             }
 
-            let (covered_pct, incomplete_reason) = compute_coverage(
+            let (covered_pct, coverage_incomplete) = compute_coverage(
                 &coverage_windows,
                 &frame_windows,
                 span_ns,
@@ -404,7 +421,9 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
                 rows_lost,
                 parts_lost,
             );
-            let has_full_coverage = covered_pct >= MIN_VERDICT_COVERAGE_PCT;
+            let incomplete_reason = coverage_incomplete.or(end_incomplete_reason);
+            let has_full_coverage =
+                covered_pct >= MIN_VERDICT_COVERAGE_PCT && end_incomplete_reason.is_none();
 
             let busiest_ms = profile_info.busiest_for(*pid, single_presenter);
             let mut per_frame_gpu_ns = Vec::with_capacity(frames.len());
@@ -553,6 +572,9 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             }
             data.insert("gpu_total_ms".into(), json!(round_tenths_ms(pid_gpu_span_ns)));
             data.insert("clock".into(), json!(clock.alignment().as_str()));
+            if let Some(hs) = handshake {
+                data.insert("handshake".into(), json!({ "start": hs.start, "end": hs.end }));
+            }
             if rows_lost > 0 {
                 data.insert("rows_lost".into(), json!(rows_lost));
             }
@@ -598,7 +620,7 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
         // Never substitute whole-machine GPU activity when a specific guest PID is known!
         let span_ns = win_end - win_start;
         let cmd_windows = [(win_start, win_end)];
-        let (covered_pct, incomplete_reason) = compute_coverage(
+        let (covered_pct, coverage_incomplete) = compute_coverage(
             &coverage_windows,
             &cmd_windows,
             span_ns,
@@ -607,7 +629,8 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             rows_lost,
             parts_lost,
         );
-        let has_full_coverage = covered_pct >= MIN_VERDICT_COVERAGE_PCT;
+        let incomplete_reason = coverage_incomplete.or(end_incomplete_reason);
+        let has_full_coverage = covered_pct >= MIN_VERDICT_COVERAGE_PCT && end_incomplete_reason.is_none();
         let ts_wall = clock.mach_to_wall_ns(win_end).unwrap_or(input.host_bracket.to_wall_ns);
 
         if let Some(pid) = fallback_pid {
@@ -635,6 +658,9 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
                     data.insert("starts_estimated".into(), json!(est));
                 }
                 data.insert("gpu_total_ms".into(), json!(round_tenths_ms(gpu_ns)));
+                if let Some(hs) = handshake {
+                    data.insert("handshake".into(), json!({ "start": hs.start, "end": hs.end }));
+                }
                 if rows_lost > 0 {
                     data.insert("rows_lost".into(), json!(rows_lost));
                 }
@@ -704,6 +730,9 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
                     data.insert("starts_estimated".into(), json!(total_est));
                 }
                 data.insert("gpu_total_ms".into(), json!(round_tenths_ms(gpu_ns)));
+                if let Some(hs) = handshake {
+                    data.insert("handshake".into(), json!({ "start": hs.start, "end": hs.end }));
+                }
                 if rows_lost > 0 {
                     data.insert("rows_lost".into(), json!(rows_lost));
                 }

@@ -167,11 +167,15 @@ fn partial_coverage_and_lost_rows_suppress_bound_and_digest_gpu() {
     assert!(gf["data"].get("bound").is_none(), "partial coverage must omit bound");
     assert!(gf["data"]["incomplete_reason"].is_string());
 
-    // 2. Late activation at +50 ms with 0 lost rows -> 50% time coverage -> no bound, no digest.gpu.
+    // 2. Late activation at +50 ms with closing clock at +100 ms -> 50% time coverage -> no bound, no digest.gpu.
     let late_ring = ring_from(
-        vec![clk(50, 0, 1, KOSM_HOST_LENS_LIGHT, CLOCK_FLAG_HAS_COUNTER_OFFSET), com(50, 100, 10, 1, 1)],
+        vec![
+            clk(50, 0, 1, KOSM_HOST_LENS_LIGHT, CLOCK_FLAG_HAS_COUNTER_OFFSET),
+            com(50, 100, 10, 1, 1),
+            clk(100, 0, 1, KOSM_HOST_LENS_LIGHT, CLOCK_FLAG_HAS_COUNTER_OFFSET),
+        ],
         64,
-        2,
+        3,
         0,
     );
     let out_late = join_gpu(&JoinInput {
@@ -276,9 +280,10 @@ fn mid_block_offset_jump_excludes_pause_crossing_frames_and_keeps_post_resume_ex
             clk(5050, 5000, 1, KOSM_HOST_LENS_DEEP, CLOCK_FLAG_HAS_COUNTER_OFFSET),
             com(5050, 5060, 10, 3, 1),
             com(5060, 5070, 10, 4, 1),
+            clk(5100, 5000, 1, KOSM_HOST_LENS_DEEP, CLOCK_FLAG_HAS_COUNTER_OFFSET),
         ],
         64,
-        7,
+        8,
         0,
     );
     let out = join_gpu(&JoinInput {
@@ -315,9 +320,10 @@ fn older_helper_epoch_offset_is_never_borrowed_by_new_epoch_without_offset() {
             clk(-100, 200, 1, KOSM_HOST_LENS_LIGHT, CLOCK_FLAG_HAS_COUNTER_OFFSET),
             clk(0, 0, 2, KOSM_HOST_LENS_LIGHT, 0),
             com(0, 10, 10, 1, 2),
+            clk(100, 0, 2, KOSM_HOST_LENS_LIGHT, 0),
         ],
         64,
-        3,
+        4,
         0,
     );
     let out = join_gpu(&JoinInput {
@@ -576,4 +582,92 @@ fn zero_gpu_start_with_valid_end_estimates_from_submit_or_prev_queue_end_and_mas
     assert_eq!(gf["data"]["gpu_total_ms"], 15.0);
     assert_eq!(gf["data"]["busy_pct"], 75);
     assert_eq!(gf["data"]["starts_estimated"], 2);
+}
+
+#[test]
+fn strict_live_clock_coverage_never_extends_500ms_or_from_header_without_rows_and_honors_end_incomplete() {
+    use guesthouse_lens_l0::GPU_HDR_FLAG_KOSM_READY;
+
+    let (sync, bracket) = sync_for(100, true);
+    let guest_events = vec![ft_event(10, 0, 1, &[10; 10]), prof_event(Some(10), 1.0)];
+
+    // 1. case-offs + liveheader: live clock lines stop at +20 ms (even with live header flags set)
+    // over ten 10 ms frames [0..100 ms] -> strictly 20% covered (no 500 ms grace extension),
+    // no bound, no digest.gpu.
+    let mut offs_ring = ring_from(
+        vec![
+            clk(0, 0, 1, KOSM_HOST_LENS_DEEP, CLOCK_FLAG_HAS_COUNTER_OFFSET),
+            com(0, 10, 10, 1, 1),
+            clk(20, 0, 1, KOSM_HOST_LENS_DEEP, CLOCK_FLAG_HAS_COUNTER_OFFSET),
+        ],
+        64,
+        3,
+        0,
+    );
+    offs_ring.header.ack_ask_seq = 1;
+    offs_ring.header.last_clock_mach_ns = ns(20);
+    offs_ring.header.last_clock_depth = KOSM_HOST_LENS_DEEP;
+    offs_ring.header.flags = GPU_HDR_FLAG_KOSM_READY;
+
+    let out_offs = join_gpu(&JoinInput {
+        vm_name: "win11",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &guest_events,
+        ring: &offs_ring,
+        refused_logs: &[],
+        deep: false,
+    });
+    assert_eq!(out_offs.digest_gpu, None, "coverage ending at +20 ms must omit digest.gpu");
+    let gf = out_offs.events.iter().find(|e| e["kind"] == "gpu.frames").expect("gpu.frames");
+    assert_eq!(gf["data"]["covered_pct"], 20);
+    assert!(gf["data"].get("bound").is_none());
+    assert_eq!(gf["data"]["incomplete_reason"], "partial_time_coverage");
+
+    // 2. Header with last_clock_mach_ns set but ZERO clock rows -> 0% coverage (never inferred from header).
+    let mut hdr_only = ring_from(vec![com(0, 100, 10, 1, 1)], 64, 1, 0);
+    hdr_only.header.last_clock_mach_ns = ns(100);
+    hdr_only.header.last_clock_depth = KOSM_HOST_LENS_DEEP;
+    hdr_only.header.flags = GPU_HDR_FLAG_KOSM_READY;
+    let out_hdr = join_gpu(&JoinInput {
+        vm_name: "win11",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &guest_events,
+        ring: &hdr_only,
+        refused_logs: &[],
+        deep: false,
+    });
+    assert_eq!(out_hdr.digest_gpu, None);
+
+    // 3. Full [0..100 ms] ring coverage WITH an incomplete end-of-command drain handshake ->
+    // carries both waits into `gpu.frames`, withholds bound and digest.gpu.
+    let full_ring = ring_from(
+        vec![
+            clk(0, 0, 1, KOSM_HOST_LENS_DEEP, CLOCK_FLAG_HAS_COUNTER_OFFSET),
+            com(0, 100, 10, 1, 1),
+            clk(100, 0, 1, KOSM_HOST_LENS_DEEP, CLOCK_FLAG_HAS_COUNTER_OFFSET),
+        ],
+        64,
+        3,
+        0,
+    );
+    let out_inc = join_gpu_with_handshake(
+        &JoinInput {
+            vm_name: "win11",
+            clock_sync: Some(&sync),
+            host_bracket: bracket,
+            guest_events: &guest_events,
+            ring: &full_ring,
+            refused_logs: &[],
+            deep: false,
+        },
+        Some(HandshakeInfo { start: "acknowledged", end: "incomplete", end_incomplete: true }),
+    );
+    assert_eq!(out_inc.digest_gpu, None, "incomplete end flush must omit digest.gpu");
+    let gf_inc = out_inc.events.iter().find(|e| e["kind"] == "gpu.frames").expect("gpu.frames");
+    assert!(gf_inc["data"].get("bound").is_none());
+    assert_eq!(gf_inc["data"]["incomplete_reason"], "end_flush_incomplete");
+    assert_eq!(gf_inc["data"]["handshake"]["start"], "acknowledged");
+    assert_eq!(gf_inc["data"]["handshake"]["end"], "incomplete");
 }

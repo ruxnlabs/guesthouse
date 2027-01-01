@@ -53,19 +53,26 @@ pub(crate) fn run_exec_with_lens(
         _ => Some(guesthouse_helper_mac::lens_ask::AskDepth::Light),
     });
     let is_deep = ask_depth == Some(guesthouse_helper_mac::lens_ask::AskDepth::Deep);
-    let mut ask_error: Option<String> = None;
+    let mut handshake = host_lens::HostHandshake::default();
     let lens_lease = match ask_depth {
         Some(depth) => match guesthouse_helper_mac::lens_ask::LensAskLease::acquire(run_dir, depth, 0) {
-            Ok(lease) => lease,
+            Ok(Some(lease)) => {
+                handshake.has_ask_file = true;
+                handshake.always_on = lease.always_on();
+                Some(lease)
+            }
+            Ok(None) => None,
             Err(err) => {
-                ask_error = Some(err.to_string());
+                handshake.has_ask_file = true;
+                handshake.ask_error = Some(err.to_string());
                 None
             }
         },
         None => None,
     };
     if let Some(lease) = &lens_lease {
-        let _ = lease.wait_for_activation(run_dir, std::time::Duration::from_millis(200));
+        handshake.start_wait =
+            Some(lease.wait_for_activation(run_dir, std::time::Duration::from_millis(200)));
     }
     let from_ns = host_lens::now_ns();
     let from_mach_ns = guesthouse_helper_mac::lens_ask::mach_now_ns();
@@ -73,11 +80,23 @@ pub(crate) fn run_exec_with_lens(
     let to_ns = host_lens::now_ns();
     let to_mach_ns = guesthouse_helper_mac::lens_ask::mach_now_ns();
     // Keep the lease active while requesting and awaiting the helper's end-of-command flush.
-    if let Some(lease) = &lens_lease
-        && let Ok(Some(flush_seq)) = lease.request_flush()
-    {
-        let _ =
-            lease.wait_for_end_flush(run_dir, flush_seq, to_mach_ns, std::time::Duration::from_millis(300));
+    if let Some(lease) = &lens_lease {
+        match lease.request_flush() {
+            Ok(Some(flush_seq)) => {
+                handshake.end_wait = Some(lease.wait_for_end_flush(
+                    run_dir,
+                    flush_seq,
+                    to_mach_ns,
+                    std::time::Duration::from_millis(300),
+                ));
+            }
+            Ok(None) => {
+                handshake.flush_error = Some("lens-ask lease table rejected flush renewal".to_owned());
+            }
+            Err(err) => {
+                handshake.flush_error = Some(err.to_string());
+            }
+        }
     }
     mark_guest_events(&mut result, vm_name);
     host_lens::add_host_events_at(
@@ -89,7 +108,7 @@ pub(crate) fn run_exec_with_lens(
         from_mach_ns,
         to_mach_ns,
         is_deep,
-        ask_error.as_deref(),
+        &handshake,
     );
     drop(lens_lease);
     result

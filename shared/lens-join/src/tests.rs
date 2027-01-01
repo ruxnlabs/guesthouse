@@ -171,9 +171,11 @@ fn exact_clock_ignores_guest_wall_clock_jump_and_estimated_fallback_works_for_ol
     sync.guest_end_ns = sync.guest_start_ns.saturating_sub(3600 * S);
     assert_eq!(guest_ahead_ns(&sync, bracket.from_wall_ns, bracket.to_wall_ns), None);
 
+    let end_clock = make_clock(101 * S, 2_001 * S, clock_line.counter_offset, 0);
     let ring = make_ring(vec![
         rec_clock(1, 1, clock_line),
         rec_row(2, 1, commit_row(42, 1, 0, 1, 100 * S + MS, 100 * S + 16 * MS)),
+        rec_clock(3, 1, end_clock),
     ]);
     // Frame 1: 16 ms starting at qpc_start (exact mach = 100s .. 100.016s).
     let guest_events = vec![frame_times_event(42, sync.qpc_start, 1, 100_000, &[160])];
@@ -227,12 +229,14 @@ fn mid_run_vm_pause_counter_offset_jump_keeps_frames_aligned() {
         frame_times_event(42, sync.qpc_start + 5_000_000, 1, MS, &[20]),
         frame_times_event(42, sync.qpc_start + 15_000_000, 2, MS, &[20]),
     ];
+    let end_clock = make_clock(107 * S, 2_007 * S, mach_ns_to_ticks(55 * S) as i64, 0);
     let ring = make_ring(vec![
         rec_clock(1, 1, start_clock),
         rec_row(2, 1, commit_row(42, 1, 0, 1, 100 * S + 502 * MS, 100 * S + 520 * MS)),
         rec_clock(3, 1, pre_pause_clock),
         rec_clock(4, 1, resumed_clock),
         rec_row(5, 1, commit_row(42, 1, 0, 2, 106 * S + 502 * MS, 106 * S + 520 * MS)),
+        rec_clock(6, 1, end_clock),
     ]);
     let out = join_gpu(&JoinInput {
         vm_name: "win11",
@@ -286,6 +290,7 @@ fn overlapping_queues_parts_and_commits_before_command_take_clipped_union() {
     // Unknown kind = 99 must be skipped silently without erroring.
     let unknown = KosmLensRow { kind: 99, pid: 10, ..KosmLensRow::default() };
 
+    let end_clock = make_clock(101 * S, 2_001 * S, clock_line.counter_offset, 0);
     let ring = make_ring(vec![
         rec_clock(1, 1, clock_line),
         rec_row(2, 1, c_before),
@@ -293,6 +298,7 @@ fn overlapping_queues_parts_and_commits_before_command_take_clipped_union() {
         rec_row(4, 1, c_with_parts),
         rec_row(5, 1, c_q1),
         rec_row(6, 1, unknown),
+        rec_clock(7, 1, end_clock),
     ]);
     let out = join_gpu(&JoinInput {
         vm_name: "win11",
@@ -319,6 +325,7 @@ fn overlapping_queues_parts_and_commits_before_command_take_clipped_union() {
         rec_row(4, 1, c_with_parts),
         rec_row(5, 1, c_q1),
         rec_row(6, 1, unknown),
+        rec_clock(7, 1, end_clock),
     ]);
     let out_lost = join_gpu(&JoinInput {
         vm_name: "win11",
@@ -362,6 +369,8 @@ fn two_programs_report_per_pid_gpu_frames_others_busy_and_bound_classification()
         recs.push(rec_row(seq, 1, commit_row(200, 2, 0, i + 1, base + 10 * MS, base + 14 * MS)));
         seq += 1;
     }
+    let end_clock = make_clock(101 * S, 2_001 * S, clock_line.counter_offset, 0);
+    recs.push(rec_clock(seq, 1, end_clock));
     let out = join_gpu(&JoinInput {
         vm_name: "win11",
         clock_sync: Some(&sync),
@@ -398,6 +407,7 @@ fn two_programs_report_per_pid_gpu_frames_others_busy_and_bound_classification()
         ring: &make_ring(vec![
             rec_clock(1, 1, clock_line),
             rec_row(2, 1, commit_row(100, 1, 0, 1, 100 * S, 100 * S + 10 * MS)),
+            rec_clock(3, 1, end_clock),
         ]),
         refused_logs: &[],
         deep: false,
@@ -412,9 +422,11 @@ fn zero_frames_older_guest_and_split_icd_native_vulkan_behave_honestly() {
     let (sync, clock_line, bracket) = exact_clock_fixture();
     // 1a. Older guest without `frame.times` AND without any guest PID: machine-wide summary only,
     // kept out of per-command `digest.gpu`.
+    let end_clock = make_clock(101 * S, 2_001 * S, clock_line.counter_offset, 0);
     let ring = make_ring(vec![
         rec_clock(1, 1, clock_line),
         rec_row(2, 1, commit_row(55, 1, 0, 1, 100 * S, 100 * S + 400 * MS)),
+        rec_clock(3, 1, end_clock),
     ]);
     let out = join_gpu(&JoinInput {
         vm_name: "win11",
