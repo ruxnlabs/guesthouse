@@ -54,7 +54,60 @@ The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-wi
 
 Set `RUXN_DEV_PDB=1` on `dxmt-win/airconv-build.sh`, `ruxnwddm/build.sh`, `dxmt-win/build.sh`, and `vk-win/build.sh` to emit matching CodeView PDB files while keeping release optimization (`-O2` / `--buildtype=release`). The scripts compile ARM64, ARM64EC, and x64 targets with `-g -gcodeview`, replace `-s` with `-Wl,--pdb=<path>` on llvm-mingw links, and add `/DEBUG:FULL /PDB:<path> /OPT:REF,ICF` on `lld-link` links. The embedded CodeView record stores only the bare PDB filename (`/PDBALTPATH:%_PDB%` / `-Wl,--Xlink=/pdbaltpath:%_PDB%`) so host paths are not written into binaries while Lens still matches by GUID and age.
 
-Build `dxmt-win/airconv-build.sh` with `RUXN_DEV_PDB=1` as well if you want shader-compiler line info inside `winemetal.pdb`. On ARM64EC, `dxmt-win/build.sh` defines `-DDECLSPEC_CHPE_PATCHABLE=` under `RUXN_DEV_PDB=1` to avoid an LLVM 23 CodeView `.debug$S` associative-section error on `DXMT_HOTPATCHABLE` COMDAT methods (release builds leave `DECLSPEC_CHPE_PATCHABLE` enabled). PDBs stay beside the build outputs (`ROOT/build/ruxnwddm/*.pdb`, `ROOT/build/dxmt-win/obj/*.pdb`, `ROOT/build/dxmt-win/arm64x/*.pdb`, `ROOT/build/vk-win/*/arm64x/*.pdb`, or `meson/` / `arm64/` when `RUXN_ARM64X=0`) and are never copied to `stick/` or picked up by `release/payload.sh` or `release/package.sh`. Switching `RUXN_DEV_PDB` between `0` (or unset) and `1` automatically discards cached objects and Meson build directories from the opposite mode.
+Build `dxmt-win/airconv-build.sh` with `RUXN_DEV_PDB=1` as well if you want shader-compiler line info inside `winemetal.pdb`. On ARM64EC, `dxmt-win/build.sh` defines `-DDECLSPEC_CHPE_PATCHABLE=` under `RUXN_DEV_PDB=1` to avoid an LLVM 23 CodeView `.debug$S` associative-section error on `DXMT_HOTPATCHABLE` COMDAT methods (release builds leave `DECLSPEC_CHPE_PATCHABLE` enabled). PDBs stay beside the build outputs (`ROOT/build/ruxnwddm/*.pdb`, `ROOT/build/dxmt-win/obj/*.pdb`, `ROOT/build/dxmt-win/arm64x/*.pdb`, `ROOT/build/vk-win/*/arm64x/*.pdb`, or `meson/` / `arm64/` when `RUXN_ARM64X=0`) and are never copied to `stick/` or put in the installer or release manifest. Switching `RUXN_DEV_PDB` between `0` (or unset) and `1` automatically discards cached objects and Meson build directories from the opposite mode.
+
+For a release, keep the PDBs from the build that supplied the files for signing.
+Rebuilding from the same commit later can give them different IDs. With the default
+ARM64X build, set `RUXN_PDB_ROOT` to that same build folder when packaging the signed files.
+
+    RUXN_PDB_ROOT=ROOT sh release/package.sh SIGNED_DIR OUT_DIR
+
+This writes a private `guesthouse-windows-driver-VERSION-symbols.zip` beside `OUT_DIR`.
+It holds the kernel, user-mode driver, winemetal, DXGI, D3D11 and D3D12 PDBs, plus the
+full Vulkan ICD's PDB when present. Keep the zip outside the upload. The installer and the
+manifest stay the same. Without `RUXN_PDB_ROOT` no archive is made.
+
+## Seeing a frame and a fault in Lens
+
+The user-mode driver and winemetal register the TraceLogging provider
+`Guesthouse.Ruxnumd.Lens`. Lens enables faults with `--lens` and also records which
+commit wrote the presented image with `--lens-depth deep`. Neither needs a driver log
+or a manifest. To look at the raw events in Windows, start a trace in an elevated
+command prompt, run the program, then stop the trace.
+
+    logman start GuesthouseRender -ets -o "%TEMP%\guesthouse-render.etl" -p "{1ffd689b-213c-5548-cbd8-671c03da8e7f}" 0x3 4
+    logman stop GuesthouseRender -ets
+
+Open the ETL in Windows Performance Analyzer under Generic Events. Filter by provider
+and process. Use mask `0x1` for faults alone. The payloads are little-endian, packed,
+and begin with a version byte. Append fields at the end so readers can keep using
+the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
+`guest/windows/app/src/exec/lens/etw_render.rs`.
+
+* `Fault` (opcode 10, keyword 1) has `version:u8`, `kind:u8`, `count:u32`, and in v1
+  a zero-terminated UTF-8 detail of up to 120 bytes. Kinds 1 through 7 are
+  `left_out`, `stand_in`, `call_failed`, `device_lost`, `pipeline_failed`, `unsupported`
+  and `dxmt_error`. Each site reports immediately, then at most once per second
+  for that kind. The next occurrence after a second includes the intervening repeats.
+  A short burst can end before the repeats are reported. Lens also checks DXGI
+  Present results and keeps the first example and total reported count per kind
+  in `render.fault`. Several layers can report the same failure.
+* `FrameCommit` (opcode 11, keyword 2) has `version:u8`, `frame:u64`, `ctx:u16`,
+  `queue:u16`, `open_serial:u32`, `commit_no:u64`, and in v1 `present_tid:u32` and
+  `present_qpc:u64`. A D3D11 completion can arrive after Present returned.
+  Lens matches the original thread and timestamp inside a DXGI Present of the
+  same process and uses its one-based Present_Start number in `frame.way`.
+  Each packed row lists PID, frame, start and end QPC, context, queue, open serial
+  and commit number. A zero commit means no writer was identified. Such frames
+  and unmatched events have no row. Long runs retain a sample.
+
+A fault says what the driver saw. A warning can be recoverable. A program can
+also get wrong pixels with every call succeeding. Check its exit code
+(`program_failed`) or compare the image to a reference. Older drivers still
+give Lens DXGI results but have no events from this provider.
+
+On the Mac, `sh dxmt-win/tests/check-lens.sh OUT` runs the writer against stand-ins
+for ETW, checks the layouts and keywords, and exercises repeats and surface matching.
 
 ## Check the Vulkan ICDs
 
