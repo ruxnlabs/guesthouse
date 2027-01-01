@@ -3,6 +3,7 @@
 // memory. A blit fails the test where the Mac's side would refuse it, which ends
 // the context there, and for depth and colour in one blit: the Mac's side lets
 // that pass by its size, but Metal defines no such copy.
+#include "../pvg_lens.hpp"
 #include "dxmt_format.cpp"
 #include "util_bit.hpp"
 #include <algorithm>
@@ -16,7 +17,6 @@
 
 #undef WARN
 #define WARN(...) ((void)0)
-#define PVG_LENS(kind, detail) ((void)0)
 #undef IMPLEMENT_ME
 #define IMPLEMENT_ME abort();
 
