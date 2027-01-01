@@ -214,6 +214,9 @@ impl Bypass {
     }
 
     pub fn set_lens(&mut self, lens: LensHandle) {
+        if self.counter_offset != 0 {
+            lens.set_counter_offset(self.counter_offset as i64);
+        }
         self.lens = lens;
     }
 
@@ -255,6 +258,7 @@ impl Bypass {
         }
         if let Some(offset) = transport::clock(message) {
             self.counter_offset = offset;
+            self.lens.set_counter_offset(offset as i64);
             match &self.running {
                 Some(Consumer::Stub(running)) => running.clock(offset)?,
                 Some(Consumer::Dylib(running)) if running.set_clock(offset) => {}

@@ -307,24 +307,36 @@ fn kosm_message(
 }
 
 fn open_lens_session(socket: &Path, resuming: bool) -> io::Result<Option<crate::lens::LensSession>> {
-    if !guesthouse_helper_mac::environment::lens_events_enabled() {
-        return Ok(None);
-    }
+    let always_on = guesthouse_helper_mac::environment::lens_events_enabled();
     let run_dir = socket.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let fallback_vm = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("vm");
     let vm_name = guesthouse_helper_mac::environment::lens_vm_name(fallback_vm);
-    resolve_lens_open(crate::lens::LensSession::open_if_enabled(run_dir, &vm_name), resuming)
+    resolve_lens_open_for(
+        crate::lens::LensSession::open_for_run(run_dir, &vm_name, always_on).map(Some),
+        resuming,
+        always_on,
+    )
 }
 
+#[cfg(test)]
 fn resolve_lens_open(
     opened: io::Result<Option<crate::lens::LensSession>>,
     resuming: bool,
 ) -> io::Result<Option<crate::lens::LensSession>> {
+    resolve_lens_open_for(opened, resuming, true)
+}
+
+fn resolve_lens_open_for(
+    opened: io::Result<Option<crate::lens::LensSession>>,
+    resuming: bool,
+    always_on: bool,
+) -> io::Result<Option<crate::lens::LensSession>> {
     match opened {
         Ok(session) => Ok(session),
-        Err(err) if !resuming || guesthouse_helper_mac::lens_log::is_unsafe_path_error(&err) => Err(err),
+        Err(err) if guesthouse_helper_mac::lens_log::is_unsafe_path_error(&err) => Err(err),
+        Err(err) if always_on && !resuming => Err(err),
         Err(err) => {
-            eprintln!("pvg-host: lens: disabled on --resume after open error: {err}");
+            eprintln!("pvg-host: lens: disabled after open error: {err}");
             Ok(None)
         }
     }

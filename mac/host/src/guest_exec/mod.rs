@@ -47,6 +47,14 @@ pub(crate) fn run_exec_with_lens(
     options: &ExecOptions,
     (run_dir, vm_name): (&std::path::Path, &str),
 ) -> guesthouse_guest_exec::ExecResult {
+    let ask_depth = command.lens.as_ref().and_then(|lens| match lens.mode {
+        guesthouse_guest_exec::LensMode::Off => None,
+        _ if lens.is_deep() => Some(guesthouse_helper_mac::lens_ask::AskDepth::Deep),
+        _ => Some(guesthouse_helper_mac::lens_ask::AskDepth::Light),
+    });
+    let _lens_lease = ask_depth.and_then(|depth| {
+        guesthouse_helper_mac::lens_ask::LensAskLease::acquire(run_dir, depth, 0).ok().flatten()
+    });
     let from_ns = host_lens::now_ns();
     let mut result = run_exec_with_stdin(connector, command, stdin, output, options);
     mark_guest_events(&mut result, vm_name);

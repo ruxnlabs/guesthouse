@@ -229,3 +229,140 @@ fn a_digest_is_one_line_with_what_it_has() {
         "frame_stall, 120 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow, video memory up to 900 MB of 1024 MB"
     );
 }
+
+#[test]
+fn lens_ask_roundtrip_leases_expiry_horizon_and_version_errors() {
+    let mut state = AskState { helper_pid: 4242, ..AskState::default() };
+    state.set_always_on(false);
+    let now = 10_000_000_000u64;
+    assert_eq!(state.effective(now), AskSummary::default());
+
+    assert!(state.upsert_lease(
+        AskSlot {
+            lease_id: 1,
+            until_mono_ns: now + 5_000_000_000,
+            depth: AskDepth::Light,
+            pid: 0,
+            client_pid: 10
+        },
+        now
+    ));
+    assert!(state.upsert_lease(
+        AskSlot {
+            lease_id: 2,
+            until_mono_ns: now + 4_000_000_000,
+            depth: AskDepth::Deep,
+            pid: 777,
+            client_pid: 11
+        },
+        now
+    ));
+    let sum = state.effective(now);
+    assert_eq!((sum.always_on, sum.depth, sum.pid, sum.active_leases), (false, AskDepth::Deep, 777, 2));
+
+    // A second deep lease for a different pid widens deep pid to 0 (all).
+    assert!(state.upsert_lease(
+        AskSlot {
+            lease_id: 3,
+            until_mono_ns: now + 4_000_000_000,
+            depth: AskDepth::Deep,
+            pid: 888,
+            client_pid: 12
+        },
+        now
+    ));
+    assert_eq!(state.effective(now).pid, 0);
+
+    // Corrupted/hostile far-future expiry beyond LENS_ASK_MAX_HORIZON_NS is ignored.
+    let mut bad_horizon = AskState::default();
+    bad_horizon.slots[0] = Some(AskSlot {
+        lease_id: 9,
+        until_mono_ns: now + LENS_ASK_MAX_HORIZON_NS + 1,
+        depth: AskDepth::Deep,
+        pid: 0,
+        client_pid: 1,
+    });
+    assert_eq!(bad_horizon.effective(now).depth, AskDepth::Off);
+
+    // Encode -> decode round-trip and torn-slot rejection.
+    let mut encoded = encode_ask(&state);
+    assert_eq!(decode_ask(&encoded).unwrap(), state);
+    encoded[LENS_ASK_HEADER_BYTES + 10] ^= 0xff; // corrupt slot 0
+    let torn = decode_ask(&encoded).unwrap();
+    assert!(torn.slots[0].is_none());
+    assert!(torn.slots[1].is_some());
+
+    // Wrong version and truncated header return explicit errors.
+    let mut wrong_ver = encode_ask(&state);
+    wrong_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    assert_eq!(decode_ask(&wrong_ver), Err(AskError::WrongVersion(99)));
+    assert_eq!(decode_ask(&wrong_ver[..16]), Err(AskError::Truncated));
+}
+
+#[test]
+fn gpu_ring_handles_wrong_version_cutoff_torn_slots_and_unknown_row_kind() {
+    assert_eq!(std::mem::size_of::<KosmLensRow>(), 96);
+    let hdr = GpuRingHeader { capacity: 4, write_seq: 3, helper_epoch: 1, helper_pid: 55, lost_total: 0 };
+    let clock = ClockLine {
+        mach_ns: 500,
+        wall_ns: 900,
+        counter_offset: -7,
+        lost_total: 0,
+        helper_pid: 55,
+        timebase_numer: 125,
+        timebase_denom: 3,
+        depth: KOSM_HOST_LENS_LIGHT,
+        flags: CLOCK_FLAG_HAS_COUNTER_OFFSET,
+    };
+    let commit = KosmLensRow {
+        kind: KOSM_HOST_LENS_COMMIT,
+        pid: 123,
+        ctx: 2,
+        queue: 1,
+        open_serial: 9,
+        commit_no: 44,
+        t: [10, 20, 30, 40, 50],
+        a: 0,
+        b: (2u64 << 32) | 5,
+        what: 1,
+        op: 0,
+        pad: [0, 0],
+    };
+    let unknown_kind = KosmLensRow { kind: 99, pid: 123, ..KosmLensRow::default() };
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&encode_header(&hdr));
+    raw.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 1,
+        helper_epoch: 1,
+        body: GpuRingBody::Clock(clock),
+    }));
+    raw.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 2,
+        helper_epoch: 1,
+        body: GpuRingBody::Row(commit),
+    }));
+    raw.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 3,
+        helper_epoch: 1,
+        body: GpuRingBody::Row(unknown_kind),
+    }));
+
+    let parsed = parse_ring_bytes(&raw).unwrap();
+    assert_eq!(parsed.records.len(), 3);
+    assert_eq!(parsed.records[0].body, GpuRingBody::Clock(clock));
+    assert_eq!(parsed.records[1].body, GpuRingBody::Row(commit));
+    assert_eq!(parsed.records[2].body, GpuRingBody::Row(unknown_kind));
+    assert_eq!((parsed.ring_overwritten, parsed.torn_slots, parsed.truncated_tail_bytes), (0, 0, 0));
+
+    // Cut off mid-record never yields half a row.
+    let cutoff = parse_ring_bytes(&raw[..raw.len() - 50]).unwrap();
+    assert_eq!(cutoff.records.len(), 2);
+    assert_eq!(cutoff.truncated_tail_bytes, LENS_GPU_RECORD_BYTES - 50);
+
+    // Wrong version number returns WrongVersion.
+    let mut wrong_ver = raw.clone();
+    wrong_ver[8..12].copy_from_slice(&42u32.to_le_bytes());
+    assert_eq!(parse_ring_bytes(&wrong_ver), Err(GpuRingError::WrongVersion(42)));
+    assert_eq!(parse_ring_bytes(&raw[..64]), Err(GpuRingError::TruncatedHeader));
+}

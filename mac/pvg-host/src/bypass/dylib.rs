@@ -357,7 +357,7 @@ unsafe extern "C" fn map(
             let mapped = memory::host_pointer(&shared.memory, at, size)
                 .or_else(|| shared.hostmem.as_ref().and_then(|hm| hm.guest_pointer(at, size)));
             if mapped.is_some()
-                && shared.lens.is_enabled()
+                && shared.lens.has_session()
                 && region == 0
                 && size >= crate::lens::KOSM_CTX_HEADER_SIZE as u64
             {
@@ -880,7 +880,7 @@ pub fn start(
     // thread can hear that the guest took it.
     let modes = modes.filter(|_| shows && taken.heard());
     let hostmem_bytes = hostmem.as_ref().map_or(0, HostMem::len);
-    if lens.is_enabled() {
+    if lens.has_session() {
         lens.attach_kosm_kernel_block(memory, setup.kernel_block, setup.kernel_block_bytes);
     }
     let memory = memory.clone();
@@ -939,7 +939,7 @@ pub fn start(
         shared.lens.detach_kosm();
         return Err("kosm_host_start refused (its log says why)".into());
     }
-    if let Some(counts) = pipeline_counts.filter(|_| shared.lens.is_enabled()) {
+    if let Some(counts) = pipeline_counts.filter(|_| shared.lens.has_session()) {
         let host = Handle(host);
         shared.lens.attach_pipelines(move || pipelines_of(&host, counts));
     }

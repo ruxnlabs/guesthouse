@@ -512,3 +512,53 @@ fn apply_lens_env_sets_variables_only_when_enabled() {
         on.get_envs().any(|(key, val)| key == environment::LENS_VM_NAME && val == Some(OsStr::new("win-id")))
     );
 }
+
+#[test]
+fn writes_lens_events_distinguishes_quiet_newer_helper_active_lease_always_on_and_older_helper() {
+    use guesthouse_helper_mac::lens_ask::{AskDepth, LensAskHost, LensAskLease};
+    if environment::lens_events_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let run_dir = dir.path().join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    // Older helper: no `lens-ask`, log existence means on.
+    assert!(!writes_lens_events(&run_dir));
+    assert!(!has_always_on_lens_events(&run_dir));
+    fs::write(run_dir.join(LENS_EVENTS_FILE), "").unwrap();
+    assert!(writes_lens_events(&run_dir));
+    assert!(has_always_on_lens_events(&run_dir));
+
+    // Newer quiet helper: both `lens-events.jsonl` and `lens-ask` (always_on=false) exist -> off.
+    let _host = LensAskHost::open(&run_dir, false).unwrap();
+    assert!(!writes_lens_events(&run_dir));
+    assert!(!has_always_on_lens_events(&run_dir));
+
+    // Active transient `exec --lens` lease: writes_lens_events is true, always_on stays false.
+    let lease = LensAskLease::acquire(&run_dir, AskDepth::Light, 0).unwrap().unwrap();
+    assert!(writes_lens_events(&run_dir));
+    assert!(!has_always_on_lens_events(&run_dir));
+    drop(lease);
+    assert!(!writes_lens_events(&run_dir));
+
+    // Always-on newer helper (`lens-events on`): both are true.
+    let _host_on = LensAskHost::open(&run_dir, true).unwrap();
+    assert!(writes_lens_events(&run_dir));
+    assert!(has_always_on_lens_events(&run_dir));
+
+    // Fresh-start rotation resets `lens-ask` and `lens-gpu.bin` while leaving symlinks untouched.
+    fs::write(run_dir.join(LENS_GPU_FILE), b"stale").unwrap();
+    rotate_lens_log("win-rot", &run_dir, false).unwrap();
+    assert!(!run_dir.join(LENS_ASK_FILE).exists());
+    assert!(!run_dir.join(LENS_GPU_FILE).exists());
+
+    let outside = dir.path().join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    symlink(&outside, run_dir.join(LENS_ASK_FILE)).unwrap();
+    symlink(&outside, run_dir.join(LENS_GPU_FILE)).unwrap();
+    rotate_lens_log("win-rot", &run_dir, false).unwrap();
+    assert!(run_dir.join(LENS_ASK_FILE).symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(run_dir.join(LENS_GPU_FILE).symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+}

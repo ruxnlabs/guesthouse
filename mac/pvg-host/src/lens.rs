@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Optional, off-by-default L0 host-GPU telemetry for `guesthouse-pvg-host`.
+//! L0 host-GPU telemetry for `guesthouse-pvg-host`, turned on either permanently (`lens-events on` /
+//! `GUESTHOUSE_LENS_EVENTS=1`) or on demand by `exec --lens` through `<run_dir>/lens-ask`.
 //!
-//! When `GUESTHOUSE_LENS_EVENTS` is unset or `0` (default), [`LensSession::open_if_enabled`]
-//! returns `Ok(None)` without opening any file or spawning any thread, and [`LensHandle::disabled`]
-//! reduces every instrumentation call to a single `Option` branch with no clock read, lock, or
-//! allocation.
-//!
-//! When enabled, `<run_dir>/lens-events.jsonl` is opened strictly before Seatbelt locks down file
-//! opens, while the single background flusher thread (`"pvg-lens-log"`) is spawned strictly after
-//! Seatbelt entry. Producers only push stamped events into a bounded in-memory ring buffer so no
-//! Metal completion handler, export thread, or Kosmodrom ring thread ever performs disk I/O.
+//! `lens-events.jsonl`, `lens-events.1.jsonl`, `lens-ask`, and `lens-gpu.bin` are opened strictly
+//! before Seatbelt locks down file opens, while the single background flusher thread
+//! (`"pvg-lens-log"`) is spawned strictly after Seatbelt entry. When neither `lens-events on` nor
+//! an active `lens-ask` lease is present, the session stays quiet: every instrumentation call is a
+//! single relaxed atomic load with no clock read, lock, or allocation, and the flusher only polls
+//! `lens-ask` via one 544-byte `pread` every 100 ms.
 
 mod monitor;
 
@@ -17,6 +15,7 @@ use crate::display::ShownSurface;
 use crate::guest_memory::GuestMemory;
 use crate::own::{self, MetalMemoryStats};
 use guesthouse_helper_mac::environment;
+use guesthouse_helper_mac::lens_ask::{AskDepth, LensAskHost, LensGpuWriter};
 use guesthouse_helper_mac::lens_log::{
     DEFAULT_MAX_FILE_BYTES, LensEvent, LensLog, PipelineCounts, StampedEvent, monotonic_raw_ns,
 };
@@ -25,7 +24,7 @@ use monitor::KosmFaultMonitor;
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +33,8 @@ use std::time::{Duration, Instant};
 pub const LENS_EVENT_BUFFER_CAP: usize = 2048;
 
 const VRAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// Poll `<run_dir>/lens-ask` at most 10 times a second with one cheap `pread`.
+const ASK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_BATCH_BUDGET: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_millis(500);
 const KOSM_HOST_LOG_ERROR: i32 = 0;
@@ -49,6 +50,12 @@ struct Pipelines {
     last: PipelineCounts,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AskTarget {
+    depth: AskDepth,
+    pid: u32,
+}
+
 struct RingState {
     queue: VecDeque<StampedEvent>,
     stop: bool,
@@ -57,27 +64,88 @@ struct RingState {
 struct LensInner {
     state: Mutex<RingState>,
     wake: Condvar,
+    /// True whenever events should be recorded (`always_on` or an active `lens-ask` lease).
+    recording: AtomicBool,
     active: AtomicBool,
     hostmem_bytes: AtomicU64,
+    counter_offset: AtomicI64,
+    counter_offset_known: AtomicBool,
     kosm_attached: AtomicBool,
     kosm_monitor: Mutex<KosmFaultMonitor>,
     pipelines: Mutex<Pipelines>,
+    ask_state: Mutex<AskTarget>,
+    ask_wake: Condvar,
+    gpu_ring: Option<Arc<Mutex<LensGpuWriter>>>,
 }
 
 impl LensInner {
-    fn new() -> Self {
+    fn new(always_on: bool, gpu_ring: Option<LensGpuWriter>) -> Self {
         Self {
             state: Mutex::new(RingState {
                 queue: VecDeque::with_capacity(LENS_EVENT_BUFFER_CAP),
                 stop: false,
             }),
             wake: Condvar::new(),
+            recording: AtomicBool::new(always_on),
             active: AtomicBool::new(false),
             hostmem_bytes: AtomicU64::new(0),
+            counter_offset: AtomicI64::new(0),
+            counter_offset_known: AtomicBool::new(false),
             kosm_attached: AtomicBool::new(false),
             kosm_monitor: Mutex::new(KosmFaultMonitor::new()),
             pipelines: Mutex::new(Pipelines::default()),
+            ask_state: Mutex::new(AskTarget::default()),
+            ask_wake: Condvar::new(),
+            gpu_ring: gpu_ring.map(|w| Arc::new(Mutex::new(w))),
         }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
+    }
+
+    fn counter_offset(&self) -> Option<i64> {
+        self.counter_offset_known.load(Ordering::Acquire).then(|| self.counter_offset.load(Ordering::Relaxed))
+    }
+
+    fn write_gpu_batch(
+        &self,
+        depth: u32,
+        lost_total: u64,
+        rows: &[guesthouse_helper_mac::lens_ask::KosmLensRow],
+    ) {
+        let Some(ring) = &self.gpu_ring else { return };
+        let (mach_ns, wall_ns) = guesthouse_helper_mac::lens_ask::mach_and_wall_now_ns();
+        let (timebase_numer, timebase_denom) = guesthouse_helper_mac::lens_ask::mach_timebase();
+        let (counter_offset, flags) = match self.counter_offset() {
+            Some(off) => (off, guesthouse_helper_mac::lens_ask::CLOCK_FLAG_HAS_COUNTER_OFFSET),
+            None => (0, 0),
+        };
+        let clock = guesthouse_helper_mac::lens_ask::ClockLine {
+            mach_ns,
+            wall_ns,
+            counter_offset,
+            lost_total,
+            helper_pid: std::process::id(),
+            timebase_numer,
+            timebase_denom,
+            depth,
+            flags,
+        };
+        let mut writer = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = writer.write_batch(clock, rows);
+    }
+
+    fn update_ask(&self, always_on: bool, depth: AskDepth, pid: u32) -> (bool, bool) {
+        let want_recording = always_on || !matches!(depth, AskDepth::Off);
+        let was_recording = self.recording.swap(want_recording, Ordering::AcqRel);
+        let target = AskTarget { depth, pid };
+        let mut guard = self.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard != target {
+            *guard = target;
+            self.ask_wake.notify_all();
+        }
+        (was_recording, want_recording)
     }
 
     fn push(&self, stamped: StampedEvent) {
@@ -96,7 +164,7 @@ impl LensInner {
     }
 
     fn poll_kosm_faults(&self) {
-        if !self.kosm_attached.load(Ordering::Acquire) {
+        if !self.is_recording() || !self.kosm_attached.load(Ordering::Acquire) {
             return;
         }
         let mut events = Vec::new();
@@ -111,6 +179,9 @@ impl LensInner {
 
     /// Records the guest's pipelines if anything became of one since the last time.
     fn poll_pipelines(&self) {
+        if !self.is_recording() {
+            return;
+        }
         let counts = {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(reader) = &pipelines.reader else { return };
@@ -134,16 +205,27 @@ impl LensHandle {
         Self(None)
     }
 
-    pub fn is_enabled(&self) -> bool {
+    /// True whenever a pre-opened Lens session exists (even while currently quiet), so rare setup
+    /// hooks stay attached and work immediately when `lens-ask` activates Lens without a restart.
+    pub fn has_session(&self) -> bool {
         self.0.is_some()
     }
 
-    /// Stamps and buffers `make_event()` if telemetry is enabled.
-    /// Zero-overhead when disabled: a single branch, with no clock read, allocation, or lock.
+    /// True only when telemetry should actually be recorded right now.
+    /// Zero-overhead when disabled or quiet: at most one relaxed atomic load.
+    pub fn is_enabled(&self) -> bool {
+        self.0.as_ref().is_some_and(|inner| inner.is_recording())
+    }
+
+    /// Stamps and buffers `make_event()` if telemetry is currently recording.
+    /// Zero-overhead when disabled or quiet: no clock read, allocation, or lock.
     pub fn record(&self, make_event: impl FnOnce() -> LensEvent) {
         let Some(inner) = &self.0 else {
             return;
         };
+        if !inner.is_recording() {
+            return;
+        }
         inner.push(StampedEvent::now(make_event()));
     }
 
@@ -153,7 +235,25 @@ impl LensHandle {
             return;
         };
         inner.hostmem_bytes.store(bytes, Ordering::Relaxed);
-        inner.active.store(true, Ordering::Release);
+        if inner.is_recording() {
+            inner.active.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records the latest host-to-guest counter offset (`Mac counter - guest CNTVCT_EL0`) from
+    /// QEMU/VMM's `CLOCK` message for `lens-gpu.bin` clock lines.
+    pub(crate) fn set_counter_offset(&self, counter_offset: i64) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        inner.counter_offset.store(counter_offset, Ordering::Relaxed);
+        inner.counter_offset_known.store(true, Ordering::Release);
+    }
+
+    /// Whether a `lens-gpu.bin` ring writer was pre-opened for this session.
+    #[cfg(test)]
+    pub(crate) fn has_gpu_ring(&self) -> bool {
+        self.0.as_ref().is_some_and(|inner| inner.gpu_ring.is_some())
     }
 
     /// Attaches the Kosmodrom kernel block window for passive guest Metal fault monitoring.
@@ -186,7 +286,8 @@ impl LensHandle {
         inner.poll_kosm_faults();
     }
 
-    /// From now on `reader` is asked once a second. It may only be called until [`Self::detach_pipelines`].
+    /// From now on `reader` is asked once a second while recording. It may only be called until
+    /// [`Self::detach_pipelines`].
     pub(crate) fn attach_pipelines(&self, reader: impl Fn() -> PipelineCounts + Send + 'static) {
         let Some(inner) = &self.0 else {
             return;
@@ -195,7 +296,7 @@ impl LensHandle {
         *inner.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
     }
 
-    /// Asks the reader once more and lets go of it, so the dylib may stop after this.
+    /// Asks the reader once more (when recording) and lets go of it, so the dylib may stop after this.
     pub(crate) fn detach_pipelines(&self) {
         let Some(inner) = &self.0 else {
             return;
@@ -417,20 +518,41 @@ impl LensHandle {
     }
 }
 
-/// Owns the pre-opened `LensLog` descriptor and background flusher thread for one VM session.
+/// Owns the pre-opened `LensLog`, `LensAskHost`, and `LensGpuWriter` descriptors and background
+/// flusher thread for one VM session.
 ///
 /// Dropping `LensSession` signals the flusher thread to drain and exit (or drains directly if
 /// [`Self::start_flusher`] was never called) so all buffered events are flushed cleanly.
 pub struct LensSession {
     inner: Arc<LensInner>,
     log: Arc<Mutex<Option<LensLog>>>,
+    ask: Arc<Mutex<Option<LensAskHost>>>,
+    always_on: bool,
     flusher: Option<JoinHandle<()>>,
 }
 
 impl LensSession {
+    /// Opens `<run_dir>/lens-events.jsonl`, `lens-events.1.jsonl`, `lens-ask`, and `lens-gpu.bin`
+    /// strictly before Seatbelt. When `always_on` is `false`, the session stays quiet until a CLI
+    /// registers a lease in `lens-ask`.
+    pub fn open_for_run(run_dir: &Path, vm_name: &str, always_on: bool) -> io::Result<Self> {
+        let log = LensLog::open(run_dir, vm_name, DEFAULT_MAX_FILE_BYTES)?;
+        let ask = LensAskHost::open(run_dir, always_on)?;
+        let gpu_ring = LensGpuWriter::open(run_dir)?;
+        let initial = ask.poll();
+        let inner = Arc::new(LensInner::new(initial.wants_events(), Some(gpu_ring)));
+        inner.update_ask(always_on, initial.depth, initial.pid);
+        Ok(Self {
+            inner,
+            log: Arc::new(Mutex::new(Some(log))),
+            ask: Arc::new(Mutex::new(Some(ask))),
+            always_on,
+            flusher: None,
+        })
+    }
+
     /// Opens `<run_dir>/lens-events.jsonl` if `GUESTHOUSE_LENS_EVENTS=1`.
-    /// Must be called strictly before Seatbelt entry; returns `Ok(None)` without creating any
-    /// file or thread when disabled.
+    /// Kept for tests that check explicit env-gated opening.
     pub fn open_if_enabled(run_dir: &Path, vm_name: &str) -> io::Result<Option<Self>> {
         if !environment::lens_events_enabled() {
             return Ok(None);
@@ -438,23 +560,35 @@ impl LensSession {
         Self::open_with_limit(run_dir, vm_name, DEFAULT_MAX_FILE_BYTES).map(Some)
     }
 
-    /// Unconditionally opens `<run_dir>/lens-events.jsonl` with an explicit size cap.
+    /// Unconditionally opens `<run_dir>/lens-events.jsonl` with an explicit size cap (always on).
     pub fn open_with_limit(run_dir: &Path, vm_name: &str, max_bytes: u64) -> io::Result<Self> {
         let log = LensLog::open(run_dir, vm_name, max_bytes)?;
-        Ok(Self { inner: Arc::new(LensInner::new()), log: Arc::new(Mutex::new(Some(log))), flusher: None })
+        Ok(Self {
+            inner: Arc::new(LensInner::new(true, None)),
+            log: Arc::new(Mutex::new(Some(log))),
+            ask: Arc::new(Mutex::new(None)),
+            always_on: true,
+            flusher: None,
+        })
     }
 
     /// Like [`Self::open_with_limit`], with raw per-frame `gpu.present` emission (no 1-second rollup).
     pub fn open_raw_with_limit(run_dir: &Path, vm_name: &str, max_bytes: u64) -> io::Result<Self> {
         let log = LensLog::open(run_dir, vm_name, max_bytes)?.with_present_rollup(false);
-        Ok(Self { inner: Arc::new(LensInner::new()), log: Arc::new(Mutex::new(Some(log))), flusher: None })
+        Ok(Self {
+            inner: Arc::new(LensInner::new(true, None)),
+            log: Arc::new(Mutex::new(Some(log))),
+            ask: Arc::new(Mutex::new(None)),
+            always_on: true,
+            flusher: None,
+        })
     }
 
     pub fn handle(&self) -> LensHandle {
         LensHandle(Some(Arc::clone(&self.inner)))
     }
 
-    /// Spawns the background `"pvg-lens-log"` flusher and VRAM sampler thread.
+    /// Spawns the background `"pvg-lens-log"` flusher, ask poller, and VRAM sampler thread.
     /// Call strictly after Seatbelt entry.
     pub fn start_flusher(&mut self) {
         self.start_flusher_with_interval(VRAM_SAMPLE_INTERVAL);
@@ -466,11 +600,14 @@ impl LensSession {
         }
         let inner = Arc::clone(&self.inner);
         let log_slot = Arc::clone(&self.log);
+        let ask_slot = Arc::clone(&self.ask);
+        let always_on = self.always_on;
         match std::thread::Builder::new().name("pvg-lens-log".to_owned()).spawn(move || {
             let Some(log) = log_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() else {
                 return;
             };
-            run_flusher(inner, log, sample_interval);
+            let ask = ask_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+            run_flusher(inner, log, ask, always_on, sample_interval);
         }) {
             Ok(thread) => self.flusher = Some(thread),
             Err(why) => eprintln!("pvg-host: lens: could not start flusher thread: {why}"),
@@ -485,6 +622,7 @@ impl Drop for LensSession {
             state.stop = true;
             self.inner.wake.notify_all();
         }
+        self.inner.ask_wake.notify_all();
         if let Some(thread) = self.flusher.take() {
             let _ = thread.join();
         }
@@ -497,14 +635,33 @@ impl Drop for LensSession {
     }
 }
 
-fn run_flusher(inner: Arc<LensInner>, mut log: LensLog, sample_interval: Duration) {
+fn run_flusher(
+    inner: Arc<LensInner>,
+    mut log: LensLog,
+    ask: Option<LensAskHost>,
+    always_on: bool,
+    sample_interval: Duration,
+) {
     // SAFETY: sets QoS class of this background telemetry thread only; no invariants affected.
     unsafe {
         let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
     let mut batch = Vec::new();
     let mut sampler = VramSampler::new();
+    let ask_interval = ASK_POLL_INTERVAL.min(sample_interval);
     let mut next_sample = Instant::now() + sample_interval;
+    let mut next_ask = Instant::now() + ask_interval;
+
+    let sample_once = |sampler: &mut VramSampler, log: &mut LensLog| {
+        log.flush_rollup_if_over(monotonic_raw_ns());
+        inner.poll_kosm_faults();
+        inner.poll_pipelines();
+        let was_active = inner.active.swap(false, Ordering::AcqRel);
+        let hostmem_bytes = inner.hostmem_bytes.load(Ordering::Relaxed);
+        sampler.sample(was_active, hostmem_bytes, own::metal_memory_stats, process_phys_footprint, |event| {
+            let _ = log.write_event(StampedEvent::now(event));
+        });
+    };
 
     loop {
         let (stopped, now) = {
@@ -514,10 +671,15 @@ fn run_flusher(inner: Arc<LensInner>, mut log: LensLog, sample_interval: Duratio
                     break;
                 }
                 let now = Instant::now();
-                if now >= next_sample {
+                let next_tick = match (&ask, inner.is_recording()) {
+                    (Some(_), true) => next_ask.min(next_sample),
+                    (Some(_), false) => next_ask,
+                    (None, _) => next_sample,
+                };
+                if now >= next_tick {
                     break;
                 }
-                let wait = next_sample.saturating_duration_since(now);
+                let wait = next_tick.saturating_duration_since(now);
                 let (guard, _) =
                     inner.wake.wait_timeout(state, wait).unwrap_or_else(|poisoned| poisoned.into_inner());
                 state = guard;
@@ -544,22 +706,35 @@ fn run_flusher(inner: Arc<LensInner>, mut log: LensLog, sample_interval: Duratio
             batch.clear();
         }
 
-        if now >= next_sample {
+        if let Some(ask_host) = &ask
+            && now >= next_ask
+        {
+            next_ask = now + ask_interval;
+            let summary = ask_host.poll();
+            let (was_recording, is_recording) = inner.update_ask(always_on, summary.depth, summary.pid);
+            if !was_recording && is_recording {
+                // Capture an immediate clock line and VRAM/pipeline baseline at the start of an on-demand run.
+                inner.write_gpu_batch(summary.depth.as_kosm_level(), 0, &[]);
+                sampler = VramSampler::new();
+                sample_once(&mut sampler, &mut log);
+                let flushed = inner.drain_all();
+                if !flushed.is_empty() {
+                    let _ = log.write_events_until(&flushed, Instant::now() + FLUSH_BATCH_BUDGET);
+                }
+                next_sample = now + sample_interval;
+            } else if was_recording && !is_recording {
+                // Drain final state before returning to quiet mode.
+                log.flush_rollup();
+                let flushed = inner.drain_all();
+                if !flushed.is_empty() {
+                    let _ = log.write_events_until(&flushed, Instant::now() + FLUSH_BATCH_BUDGET);
+                }
+            }
+        }
+
+        if inner.is_recording() && now >= next_sample {
             next_sample = now + sample_interval;
-            log.flush_rollup_if_over(monotonic_raw_ns());
-            inner.poll_kosm_faults();
-            inner.poll_pipelines();
-            let was_active = inner.active.swap(false, Ordering::AcqRel);
-            let hostmem_bytes = inner.hostmem_bytes.load(Ordering::Relaxed);
-            sampler.sample(
-                was_active,
-                hostmem_bytes,
-                own::metal_memory_stats,
-                process_phys_footprint,
-                |event| {
-                    let _ = log.write_event(StampedEvent::now(event));
-                },
-            );
+            sample_once(&mut sampler, &mut log);
         }
     }
 }
@@ -690,6 +865,8 @@ fn is_kosm_host_fault_error(line: &str) -> bool {
     FAULT_PATTERNS.iter().any(|pat| contains_ignore_ascii_case(line, pat))
 }
 
+#[cfg(test)]
+mod ask_tests;
 #[cfg(test)]
 mod pipeline_tests;
 #[cfg(test)]
