@@ -2,12 +2,14 @@
 //! and what they are to say.
 
 use super::etw_parse::{
-    WIN_ERROR_CANCELLED, WIN_ERROR_NOT_SUPPORTED, WIN_ERROR_SUCCESS, WIN_EVENT_TRACE_FLAG_CSWITCH,
-    WIN_EVENT_TRACE_FLAG_IMAGE_LOAD, WIN_EVENT_TRACE_FLAG_PROFILE, WIN_EVENT_TRACE_FLAG_THREAD,
-    shutting_down_error, start_kernel_with_profile_fallback, trace_stack_tracing_note,
+    SessionBuffers, WIN_ERROR_CANCELLED, WIN_ERROR_NOT_SUPPORTED, WIN_ERROR_SUCCESS,
+    WIN_EVENT_TRACE_FLAG_CSWITCH, WIN_EVENT_TRACE_FLAG_IMAGE_LOAD, WIN_EVENT_TRACE_FLAG_PROFILE,
+    WIN_EVENT_TRACE_FLAG_THREAD, shutting_down_error, start_kernel_with_profile_fallback,
+    trace_stack_tracing_note,
 };
 use crate::broker::windows::sys::{Owned, wide};
 use std::io;
+use std::num::NonZero;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE, HANDLE, LUID,
 };
@@ -71,9 +73,10 @@ pub fn start_kernel_session(is_shutting_down: impl Fn() -> bool) -> io::Result<K
     let base_flags = EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_IMAGE_LOAD | EVENT_TRACE_FLAG_THREAD;
     let full_flags = EVENT_TRACE_FLAG_PROFILE | base_flags;
     let mode = EVENT_TRACE_SYSTEM_LOGGER_MODE | EVENT_TRACE_REAL_TIME_MODE;
+    let buffers = SessionBuffers::kernel(std::thread::available_parallelism().map_or(1, NonZero::get));
     let (handle, cpu_profiling) =
         start_kernel_with_profile_fallback(full_flags, base_flags, &is_shutting_down, |flags| {
-            start_session(KERNEL_SESSION_NAME, mode, flags, &is_shutting_down)
+            start_session(KERNEL_SESSION_NAME, mode, flags, buffers, &is_shutting_down)
         })?;
     if is_shutting_down() {
         let _ = stop_session(KERNEL_SESSION_NAME, handle);
@@ -102,7 +105,7 @@ pub fn start_kernel_session(is_shutting_down: impl Fn() -> bool) -> io::Result<K
 
 /// Starts the graphics' session, which says nothing before it has a process to say it of.
 pub fn start_gpu_session(is_shutting_down: impl Fn() -> bool) -> io::Result<CONTROLTRACE_HANDLE> {
-    start_session(GPU_SESSION_NAME, EVENT_TRACE_REAL_TIME_MODE, 0, &is_shutting_down)
+    start_session(GPU_SESSION_NAME, EVENT_TRACE_REAL_TIME_MODE, 0, SessionBuffers::GPU, &is_shutting_down)
 }
 
 /// Defers `EnableTraceEx2` on the GPU session until at least one target PID is present, and
@@ -153,13 +156,14 @@ fn start_session(
     name: &str,
     log_mode: u32,
     enable_flags: u32,
+    buffers: SessionBuffers,
     is_shutting_down: &impl Fn() -> bool,
 ) -> io::Result<CONTROLTRACE_HANDLE> {
     if is_shutting_down() {
         return Err(shutting_down_error());
     }
     let name_w = wide(name);
-    let mut buf = props_buffer(&name_w, log_mode, enable_flags);
+    let mut buf = props_buffer(&name_w, log_mode, enable_flags, Some(buffers));
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     // SAFETY: `buf` holds a properly sized `EVENT_TRACE_PROPERTIES`; `name_w` is NUL-terminated.
     let mut err = unsafe {
@@ -173,7 +177,7 @@ fn start_session(
         if is_shutting_down() {
             return Err(shutting_down_error());
         }
-        buf = props_buffer(&name_w, log_mode, enable_flags);
+        buf = props_buffer(&name_w, log_mode, enable_flags, Some(buffers));
         // SAFETY: as above.
         err = unsafe {
             StartTraceW(&mut handle, name_w.as_ptr(), buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>())
@@ -185,7 +189,14 @@ fn start_session(
     Ok(handle)
 }
 
-fn props_buffer(name_w: &[u16], log_mode: u32, enable_flags: u32) -> Vec<u64> {
+/// What Windows is told of a session to start, or has room to answer in for one that runs, which needs no
+/// `buffers`.
+fn props_buffer(
+    name_w: &[u16],
+    log_mode: u32,
+    enable_flags: u32,
+    buffers: Option<SessionBuffers>,
+) -> Vec<u64> {
     let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
     let name_bytes = size_of_val(name_w);
     let total_bytes = props_size + name_bytes;
@@ -200,10 +211,12 @@ fn props_buffer(name_w: &[u16], log_mode: u32, enable_flags: u32) -> Vec<u64> {
         (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         // ClientContext = 1 selects QPC timestamps on both sessions for exact correlation.
         (*props).Wnode.ClientContext = 1;
-        (*props).BufferSize = 64;
-        (*props).MinimumBuffers = 8;
-        (*props).MaximumBuffers = 64;
-        (*props).FlushTimer = 1;
+        if let Some(buffers) = buffers {
+            (*props).BufferSize = buffers.size_kb;
+            (*props).MinimumBuffers = buffers.at_least;
+            (*props).MaximumBuffers = buffers.at_most;
+            (*props).FlushTimer = buffers.flush_secs;
+        }
         (*props).LogFileMode = log_mode;
         (*props).EnableFlags = enable_flags;
         (*props).LoggerNameOffset = props_size as u32;
@@ -249,7 +262,7 @@ fn enable_system_profile_privilege() {
 /// Goes by the session's handle alone. With a name Windows would take whichever session has that now, and
 /// that can be another agent's.
 fn control_session_lost(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> Result<(u32, u32), u32> {
-    let mut buf = props_buffer(&wide(name), 0, 0);
+    let mut buf = props_buffer(&wide(name), 0, 0, None);
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
     // SAFETY: `buf` is 8-byte aligned and sized for `EVENT_TRACE_PROPERTIES` + trailing name.
     let err = unsafe { ControlTraceW(handle, std::ptr::null(), props, code) };
@@ -274,7 +287,7 @@ pub fn stop_session(name: &str, session: CONTROLTRACE_HANDLE) -> Result<(u32, u3
 /// Stops the session of this name that an agent left behind, if there is one.
 pub fn stop_leftover(name: &str) {
     let name_w = wide(name);
-    let mut buf = props_buffer(&name_w, 0, 0);
+    let mut buf = props_buffer(&name_w, 0, 0, None);
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
     let none = CONTROLTRACE_HANDLE { Value: 0 };
     // SAFETY: the name ends with a nul, and `buf` is aligned and has room for the structure and a name.

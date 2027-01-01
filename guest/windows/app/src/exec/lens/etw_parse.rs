@@ -30,14 +30,39 @@ const MAX_RAW_STACK_SCAN: usize = 256;
 /// Cumulative ETW loss and raw-buffer drop counts captured during one Lens run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EtwDropStats {
+    /// Lost by Windows, which had no free buffer for them.
     pub etw_events_lost: u32,
     pub etw_buffers_lost: u32,
+    /// Came, but the run had as many of their kind as it keeps.
     pub raw_cap_drops: u32,
 }
 
 impl EtwDropStats {
     pub fn total(self) -> u32 {
         self.etw_events_lost.saturating_add(self.etw_buffers_lost).saturating_add(self.raw_cap_drops)
+    }
+}
+
+/// The memory Windows has for a session's events until the agent took them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionBuffers {
+    /// The size of one, in KB.
+    pub size_kb: u32,
+    pub at_least: u32,
+    pub at_most: u32,
+    /// How many seconds an event waits at most in a buffer that isn't full.
+    pub flush_secs: u32,
+}
+
+impl SessionBuffers {
+    /// Graphics' events are only of the command's processes, a few thousand a second.
+    pub const GPU: Self = Self { size_kb: 64, at_least: 8, at_most: 64, flush_secs: 1 };
+
+    /// The kernel's events are every switch of threads in Windows, each with its stack. Each processor fills
+    /// buffers of its own, so it needs one to fill while another is taken.
+    pub fn kernel(processors: usize) -> Self {
+        let at_least = u32::try_from(processors).unwrap_or(u32::MAX).saturating_mul(2).clamp(16, 256);
+        Self { size_kb: 256, at_least, at_most: 256, flush_secs: 1 }
     }
 }
 
@@ -373,6 +398,14 @@ pub fn select_sample_addrs(extended: &[u64], stackwalk: Option<&[u64]>, ip: u64)
     if ip != 0 && ip < USER_MODE_ADDR_LIMIT { vec![ip] } else { Vec::new() }
 }
 
+/// The process and the thread a 64-bit `StackWalk` event is of. Most are of other programs, so this is looked at
+/// before [`parse_stackwalk_64`] makes a list of the addresses.
+pub fn stackwalk_ids(bytes: &[u8]) -> Option<(u32, u32)> {
+    let ids: [u8; 8] = bytes.get(8..16)?.try_into().ok()?;
+    let [p0, p1, p2, p3, t0, t1, t2, t3] = ids;
+    Some((u32::from_le_bytes([p0, p1, p2, p3]), u32::from_le_bytes([t0, t1, t2, t3])))
+}
+
 /// Parses a 64-bit `StackWalk` kernel event payload (`EventTimeStamp: u64`, `StackProcess: u32`,
 /// `StackThread: u32`, `Stack1..N: u64`), filtering out kernel PCs (`>= USER_MODE_ADDR_LIMIT`)
 /// before applying the frame cap so kernel frames never crowd out calling application frames.
@@ -642,7 +675,7 @@ where
 /// Atomically snapshots the chosen GPU PIDs and the exact active capture handles participating in
 /// that filter update from `runs`, updating `has_unwatched` on any capture with excluded alive PIDs.
 ///
-/// Must be called while holding the `subscribers` mutex so `chosen` and `targets` reflect one
+/// Must be called while holding the `subscribers` lock so `chosen` and `targets` reflect one
 /// consistent snapshot before `subscribers` is dropped for `EnableTraceEx2`.
 pub fn snapshot_gpu_filter_targets<'a, I>(runs: I, max_pids: usize) -> (Vec<u32>, Vec<Arc<Mutex<RawCapture>>>)
 where

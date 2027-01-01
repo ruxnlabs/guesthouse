@@ -146,8 +146,9 @@ fn the_finalizer_keeps_to_its_schema_and_budgets() {
     assert!(res.clock_sync.is_some());
     assert_eq!(res.lens_events_dropped, Some(6));
     let fp = res.lens_events.iter().find(|e| e["kind"] == "frame.profile").unwrap();
-    assert_eq!(fp["data"]["events_lost"], 5);
+    assert_eq!(fp["data"]["events_lost"], 2);
     assert_eq!(fp["data"]["dropped_buffers"], 1);
+    assert_eq!(fp["data"]["cap_drops"], 3);
     assert!(fp["data"].get("etw_events_lost").is_none());
     assert!(res.lens_events.iter().any(|e| e["kind"] == "hang.stacks"));
     assert!(res.lens_events.iter().all(|e| e["kind"] != "hang.snapshot" && e["kind"] != "lens.drops"));

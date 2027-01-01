@@ -5,7 +5,7 @@
 
 use super::ask::MAX_MODULES;
 use super::correlate::{RawCapture, RawModule};
-use super::etw_events::{MAX_TID_MAP, Subscriber, Subscribers, spawn_consumer};
+use super::etw_events::{MAX_TID_MAP, Subscriber, Subscribers, read, spawn_consumer, write};
 use super::etw_parse::{
     SessionLostQuery, apply_gpu_filter_update, combine_session_lost, ensure_hub_unless_shutting_down,
     refresh_gpu_filter_serialized, shutting_down_error, snapshot_gpu_filter_targets, stop_leftovers_if_idle,
@@ -53,7 +53,8 @@ unsafe impl Send for SharedHub {}
 // - `GPU_FILTER` -> `subscribers` -> per-run `RawCapture` (all dropped before `HUB`);
 //   `GPU_FILTER` -> `HUB` (dropped before recording faults directly on snapshotted `RawCapture` handles);
 //   `GPU_FILTER` -> per-run `RawCapture`.
-// - ETW consumer callback threads only ever lock `subscribers` -> per-run `RawCapture`.
+// - ETW consumer callback threads only ever read-lock `subscribers`, and under it lock per-run `RawCapture` ->
+//   the run's `tid_to_pid` or `live_vram_handles`. Whoever holds one of those two locks nothing else.
 static SESSION_LIFECYCLE: Mutex<()> = Mutex::new(());
 static HUB: Mutex<Option<SharedHub>> = Mutex::new(None);
 static GPU_FILTER: Mutex<()> = Mutex::new(());
@@ -142,7 +143,7 @@ impl EtwLease {
             let mut raw = lock(&run.raw);
             raw.pids = pids.iter().copied().collect();
             if !pids.is_empty() {
-                seed_threads(&mut run.tid_to_pid, &raw.pids);
+                add_threads(&run.tid_to_pid, threads_of(&raw.pids));
             }
         }
         update_alive(&mut run.alive, pids);
@@ -203,7 +204,7 @@ impl EtwLease {
             }
         }
         {
-            let mut state = lock(&lease.subscribers);
+            let mut state = write(&lease.subscribers);
             if !state.faults.is_empty() {
                 let mut raw = lock(&run.raw);
                 for fault in &state.faults {
@@ -228,20 +229,26 @@ impl EtwLease {
 
     /// Takes in the processes the command has now.
     pub fn update_pids(&mut self, pids: &[u32]) {
-        let (mut new, mut unknown) = (HashSet::new(), Vec::new());
-        if let Some(run) = lock(&self.subscribers).runs.get_mut(&self.run_id) {
-            update_alive(&mut run.alive, pids);
-            let mut raw = lock(&run.raw);
-            new.extend(pids.iter().copied().filter(|&pid| raw.pids.insert(pid)));
-            unknown.extend(pids.iter().copied().filter(|pid| !run.has_modules_of.contains(pid)));
-            if !new.is_empty() {
-                seed_threads(&mut run.tid_to_pid, &new);
+        let new: HashSet<u32> = match read(&self.subscribers).runs.get(&self.run_id) {
+            Some(run) => {
+                let raw = lock(&run.raw);
+                pids.iter().copied().filter(|pid| !raw.pids.contains(pid)).collect()
             }
+            None => HashSet::new(),
+        };
+        // Windows takes a while for this and for the modules, so no event has to wait for it. The processes and
+        // their threads get known together, as a switch of threads only names the threads.
+        let threads = if new.is_empty() { Vec::new() } else { threads_of(&new) };
+        let mut unknown = Vec::new();
+        if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id) {
+            update_alive(&mut run.alive, pids);
+            unknown.extend(pids.iter().copied().filter(|pid| !run.has_modules_of.contains(pid)));
+            lock(&run.raw).pids.extend(new);
+            add_threads(&run.tid_to_pid, threads);
         }
         if !unknown.is_empty() {
-            // Windows takes a while for this, so no event has to wait for it.
             let looked = Looked::at(&unknown);
-            if let Some(run) = lock(&self.subscribers).runs.get_mut(&self.run_id) {
+            if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id) {
                 looked.add_to(run);
             }
         }
@@ -295,7 +302,7 @@ impl EtwLease {
         for thread in consumers {
             let _ = thread.join();
         }
-        let run = lock(&self.subscribers).runs.remove(&self.run_id);
+        let run = write(&self.subscribers).runs.remove(&self.run_id);
         if still_active {
             // The remaining active leases get the filter slots this run freed.
             watch_gpu_for(&self.subscribers);
@@ -331,7 +338,7 @@ fn watch_gpu_for(subscribers: &Arc<Subscribers>) {
     refresh_gpu_filter_serialized(
         &GPU_FILTER,
         || {
-            let state = lock(subscribers);
+            let state = read(subscribers);
             snapshot_gpu_filter_targets(
                 state.runs.values().map(|run| (run.alive.as_slice(), &run.raw)),
                 MAX_PIDS_FILTER,
@@ -485,11 +492,19 @@ impl Looked {
     }
 }
 
-/// Learns whose the threads are that were there before the capture, as Windows only says it of new ones.
-fn seed_threads(tid_to_pid: &mut HashMap<u32, u32>, pids: &HashSet<u32>) {
+/// The threads these processes have now, and whose each is, as Windows' events only say it of new ones.
+fn threads_of(pids: &HashSet<u32>) -> Vec<(u32, u32)> {
+    let mut threads = Vec::new();
     each_thread(|thread, process| {
-        if thread != 0 && pids.contains(&process) && tid_to_pid.len() < MAX_TID_MAP {
-            tid_to_pid.insert(thread, process);
+        if thread != 0 && pids.contains(&process) && threads.len() < MAX_TID_MAP {
+            threads.push((thread, process));
         }
     });
+    threads
+}
+
+fn add_threads(tid_to_pid: &Mutex<HashMap<u32, u32>>, threads: Vec<(u32, u32)>) {
+    let mut known = lock(tid_to_pid);
+    let room = MAX_TID_MAP.saturating_sub(known.len());
+    known.extend(threads.into_iter().take(room));
 }
