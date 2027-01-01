@@ -1,5 +1,4 @@
-//! Portable Windows ETW binary payload parsers, DxgKrnl allocation classification/deduplication,
-//! and `O(log N)` nearest-stack correlation.
+//! Portable Windows ETW binary payload parsers and DxgKrnl allocation classification/deduplication.
 //!
 //! Compiled unconditionally (including on Linux) so every binary decoder is unit-tested outside
 //! `#[cfg(windows)]`.
@@ -9,7 +8,7 @@ use super::correlate::RawCapture;
 use super::gpu_pids::choose;
 use crate::exec::control::lock;
 use guesthouse_guest_exec::ClockSync;
-use guesthouse_lens_capture::{FrameName, VramSummary, VramTracker};
+use guesthouse_lens_capture::{FrameName, Leaves, VramSummary, VramTracker};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -71,16 +70,27 @@ impl SessionBuffers {
 pub struct ParsedCSwitch {
     pub new_tid: u32,
     pub old_tid: u32,
+    /// What became of the old thread.
+    pub old_leaves: Leaves,
 }
 
-/// Parses a Windows kernel `Thread/CSwitch` (opcode 36) user-data payload (`NewThreadId`, `OldThreadId`).
+/// Parses a Windows kernel `Thread/CSwitch` (opcode 36) user-data payload: `NewThreadId` (`bytes[0..4]`),
+/// `OldThreadId` (`bytes[4..8]`) and `OldThreadState` (`bytes[14]`, after the priorities, `PreviousCState`,
+/// a spare byte, `OldThreadWaitReason` and `OldThreadWaitMode`). Without the state the thread counts as
+/// waiting, which is what most threads leave for.
 pub fn parse_cswitch_payload(bytes: &[u8]) -> Option<ParsedCSwitch> {
     if bytes.len() < 8 {
         return None;
     }
     let new_tid = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
     let old_tid = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    Some(ParsedCSwitch { new_tid, old_tid })
+    // The scheduler's `KTHREAD_STATE`, as `ThreadState` of the `CSwitch` class documents it.
+    let old_leaves = match bytes.get(14) {
+        Some(1 | 7) => Leaves::Ready, // Ready, DeferredReady
+        Some(4) => Leaves::Ends,      // Terminated
+        _ => Leaves::Waits,
+    };
+    Some(ParsedCSwitch { new_tid, old_tid, old_leaves })
 }
 
 /// Raw `Thread/Start`, `Thread/DCStart`, or `Thread/End` MOF header (`ProcessId`, `TThreadId`).
@@ -383,21 +393,6 @@ pub fn resolve_sample_profile_pid(
     (hdr_pid != u32::MAX && pids.contains(&hdr_pid)).then_some(hdr_pid)
 }
 
-/// Selects the callstack addresses for a `SampleProfile` event: prefers inline extended stacks,
-/// then correlated `StackWalk` frames, falling back to `[ip]` when `ip` is a user-mode PC so
-/// On-CPU samples resolve even if a `StackWalk` event dropped.
-pub fn select_sample_addrs(extended: &[u64], stackwalk: Option<&[u64]>, ip: u64) -> Vec<u64> {
-    if !extended.is_empty() {
-        return extended.to_vec();
-    }
-    if let Some(sw) = stackwalk
-        && !sw.is_empty()
-    {
-        return sw.to_vec();
-    }
-    if ip != 0 && ip < USER_MODE_ADDR_LIMIT { vec![ip] } else { Vec::new() }
-}
-
 /// The process and the thread a 64-bit `StackWalk` event is of. Most are of other programs, so this is looked at
 /// before [`parse_stackwalk_64`] makes a list of the addresses.
 pub fn stackwalk_ids(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -447,24 +442,6 @@ pub fn parse_extended_stack64_bytes(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// Binary-searches a timestamp-sorted per-thread stack table for the closest stack within
-/// `max_diff_ns` of `ts_ns` (`O(log N)`).
-pub fn find_nearest_stack(sorted: &[(u64, Vec<u64>)], ts_ns: u64, max_diff_ns: u64) -> Option<&[u64]> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let idx = sorted.partition_point(|(s_ts, _)| *s_ts < ts_ns);
-    let mut best: Option<(u64, &[u64])> = None;
-    for cand_idx in [idx.checked_sub(1), (idx < sorted.len()).then_some(idx)].into_iter().flatten() {
-        let (s_ts, addrs) = &sorted[cand_idx];
-        let diff = s_ts.abs_diff(ts_ns);
-        if diff <= max_diff_ns && best.is_none_or(|(b_diff, _)| diff < b_diff) {
-            best = Some((diff, addrs.as_slice()));
-        }
-    }
-    best.map(|(_, addrs)| addrs)
-}
-
 /// Windows `ERROR_SUCCESS` (0).
 pub const WIN_ERROR_SUCCESS: u32 = 0;
 
@@ -482,8 +459,7 @@ pub const WIN_EVENT_TRACE_FLAG_CSWITCH: u32 = 0x0000_0010;
 pub const WIN_EVENT_TRACE_FLAG_PROFILE: u32 = 0x0100_0000;
 
 /// Status note recorded when the kernel ETW session falls back to running without CPU sample profiling.
-pub const NO_CPU_PROFILING: &str =
-    "CPU sample profiling is not supported on this guest, so CPU hotspots are unavailable";
+pub const NO_CPU_PROFILING: &str = "this guest's processor can't sample, so on_ms is measured from thread switches and counts to the place where a thread stopped running";
 
 /// Returns the standard `Interrupted` I/O error used when ETW startup aborts due to agent shutdown.
 pub fn shutting_down_error() -> std::io::Error {
@@ -593,7 +569,7 @@ pub fn trace_stack_tracing_note(err: u32) -> Option<String> {
 }
 
 /// Applies shared kernel ETW session startup diagnostics to a capture's notes and blindness flag.
-/// Missing CPU sample profiling (`ERROR_NOT_SUPPORTED` fallback) degrades hotspots without making
+/// Missing CPU sample profiling (`ERROR_NOT_SUPPORTED` fallback) makes hotspots coarser without making
 /// the capture blind, whereas a `TraceSetInformation(TraceStackTracingInfo)` failure leaves both
 /// initial and later-joining captures blind (`is_blind = true`).
 pub fn apply_kernel_startup_status(
