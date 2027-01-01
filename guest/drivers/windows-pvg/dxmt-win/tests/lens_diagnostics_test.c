@@ -20,6 +20,9 @@ void lens_fault(unsigned kind, const void *place, const char *detail)
 	snprintf(text, sizeof(text), "%s", detail);
 }
 
+static unsigned forced;
+void umd_flush_faults(BOOL all) { forced += all; }
+
 #include "diagnostics.inc"
 
 static void expect(unsigned kind)
@@ -30,6 +33,17 @@ static void expect(unsigned kind)
 
 int main(void)
 {
+	lens_keywords = 0;
+	umd_lens_device(TRUE);
+	lens_keywords = LENS_LIGHT;
+	for (unsigned i = 0; i < 100; ++i) {
+		umd_lens_device(TRUE);
+		umd_lens_device(FALSE);
+	}
+	assert(!forced);
+	umd_lens_device(FALSE);
+	assert(forced == 1);
+
 	const HRESULT failed = (HRESULT)0x8007000e;
 	const char *const calls[] = {"CreateDevice", "OpenAdapter12", "OpenHeapAndResource", "MapHeap",
 		"ResetCommandList", "MakeResident", "SerializeLibrary", "inner device: DLLs not loaded"};

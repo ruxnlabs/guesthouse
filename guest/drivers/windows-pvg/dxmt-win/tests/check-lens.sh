@@ -14,6 +14,7 @@ mkdir -p "$out"
 {
 	sed -n '/^#define UMD_S(/p; /^#define umd_sformat(/p' "$here/../../ruxnwddm/umd.h"
 	sed -n '/^static void put_text(/,/^\/\/ A line of the log/p; /^void umd_lens_error(/,/^}/p' "$here/../../ruxnwddm/umd_log.c"
+	sed -n '/^static volatile LONG lens_devices;/,/^}/p' "$here/../../ruxnwddm/umd_device.c"
 	sed -n '/^HRESULT umd12_ret(/,/^}/p' "$here/../../ruxnwddm/umd12_diag.c"
 	sed -n '/^static const char \*const lost_work_lines/,/^}/p; /^static bool means_lost_work/,/^}/p; /^__declspec(dllexport) void RuxnLensFault/,/^}/p; /^static void lens_failed/,/^}/p' "$here/../winemetal_pvg.c"
 } > "$out/diagnostics.inc"

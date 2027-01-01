@@ -242,6 +242,17 @@ static void stats_start(UMD_DEVICE *dev, D3D10DDIARG_CREATEDEVICE *args)
 	umd11_stats_log(dev, "start");
 }
 
+// Fault counts belong to the whole process. Include devices created
+// before tracing started, whether Direct3D 11 or 12.
+static volatile LONG lens_devices;
+void umd_lens_device(BOOL opening)
+{
+	if (opening)
+		InterlockedIncrement(&lens_devices);
+	else if (InterlockedDecrement(&lens_devices) == 0)
+		umd_flush_faults(TRUE);
+}
+
 static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 {
 	UMD_DEVICE *dev = device_of(h);
@@ -253,8 +264,7 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 		umd11_stats_log(dev, "end");
 	if (dev->inner)
 		umd_inner_destroy(dev);
-	if (lens_enabled(LENS_LIGHT))
-		umd_flush_faults(TRUE);
+	umd_lens_device(FALSE);
 	umd_log("DestroyDevice draws", dev->draws);
 	umd_frame_cap_end(&dev->frame_cap);
 	umd_note(dev, UMD_NOTE_DRAW, dev->draws);
@@ -488,6 +498,7 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 
 	hr = umd_create_kernel_context(dev);
 	if (SUCCEEDED(hr)) {
+		umd_lens_device(TRUE);
 		stats_start(dev, args);
 		umd_monitor_device(KOSM_FEED_API_D3D11, args->Interface);
 	}

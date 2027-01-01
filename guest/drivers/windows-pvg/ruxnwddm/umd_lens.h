@@ -36,6 +36,7 @@ void lens_register(void);
 void lens_unregister(BOOL exiting);
 void lens_flush_faults(BOOL all);
 void umd_flush_faults(BOOL all);
+void umd_lens_device(BOOL opening);
 void lens_fault(unsigned kind, const void *place, const char *detail);
 #define LENS_FAULT(kind, text) do { \
 	static char site; \
