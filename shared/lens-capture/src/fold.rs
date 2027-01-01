@@ -700,7 +700,8 @@ impl FrameFolder {
         // Switch-free intervals with no observed running thread are unknown.
         let busiest_thread_ms = if durations.len() > count as usize / 2 {
             durations.sort_by(f64::total_cmp);
-            tenths(nearest_rank(&durations, 50))
+            // To a hundredth, as a program without a limit can draw a frame in a tenth of a millisecond.
+            Some((nearest_rank(&durations, 50) * 100.0).round() / 100.0)
         } else {
             None
         };

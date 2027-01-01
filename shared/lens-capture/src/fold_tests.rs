@@ -542,7 +542,7 @@ fn the_last_switch_in_covers_completed_frames_through_the_last_present() {
         (16 * MS + 123_456, FoldEvent::Present),
         (25 * MS, FoldEvent::Present),
     ]);
-    assert_eq!(r.busiest_thread_ms, Some(8.1));
+    assert_eq!(r.busiest_thread_ms, Some(8.12));
     let r = report([
         (0, FoldEvent::Present),
         (MS, comes(7)),
