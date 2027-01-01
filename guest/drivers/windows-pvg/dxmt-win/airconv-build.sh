@@ -19,6 +19,10 @@
 #   airconv_mac airconv_win airconv_win_ec cleanup
 #   ("standin" can be named instead of "helpers" to force the stand-in.)
 #
+#   RUXN_DEV_PDB=1 emits CodeView debug info (-g -gcodeview, keeping -O2)
+#   for Windows ARM64 and ARM64EC libairconv.a and writes a PDB for
+#   airconvtest.exe instead of stripping it. Off by default.
+#
 # Inputs
 #   LLVM 15.0.7 source, official release:
 #     https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-project-15.0.7.src.tar.xz
@@ -81,6 +85,10 @@ ECCC=$MINGW/arm64ec-w64-mingw32-clang
 ECCXX=$MINGW/arm64ec-w64-mingw32-clang++
 X86CC=$MINGW/i686-w64-mingw32-clang
 X86CXX=$MINGW/i686-w64-mingw32-clang++
+DEV_PDB=0
+if [ "${RUXN_DEV_PDB:-0}" = 1 ]; then DEV_PDB=1; fi
+WIN_PDB_CFLAGS=
+if [ "$DEV_PDB" = 1 ]; then WIN_PDB_CFLAGS="-g -gcodeview"; fi
 
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-project-15.0.7.src.tar.xz
 LLVM_SHA256=8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
@@ -110,6 +118,15 @@ LLVMBitstreamReader LLVMBinaryFormat LLVMSupport LLVMDemangle"
 WIN_SYSLIBS="-lpsapi -lshell32 -lole32 -luuid -ladvapi32 -lntdll"
 
 say() { printf '\n== %s\n' "$*"; }
+
+# Discard cached objects/archives when switching RUXN_DEV_PDB so modes never mix.
+sync_pdb_dir() {
+  prev_pdb=0
+  [ -f "$1/.ruxn_dev_pdb" ] && prev_pdb=1
+  if [ "$prev_pdb" != "$DEV_PDB" ]; then
+    rm -rf "$1"
+  fi
+}
 
 # ---------------------------------------------------------------- fetch
 step_fetch() {
@@ -365,25 +382,40 @@ step_airconv_mac() {
 step_airconv_win() {
   say "airconv for aarch64-w64-mingw32: libairconv.a, airconvtest.exe"
   out=$AIRCONV_WIN
-  incs="-DNOMINMAX -D_WIN32_WINNT=0xa00
+  sync_pdb_dir "$out"
+  mkdir -p "$out"
+  if [ "$DEV_PDB" = 1 ]; then touch "$out/.ruxn_dev_pdb"; fi
+  incs="-DNOMINMAX -D_WIN32_WINNT=0xa00 $WIN_PDB_CFLAGS
     -I$AIRCONV_SRC/include -I$AIRCONV_SRC/libs -I$AIRCONV_SRC/src/airconv
     -I$TOOLS/airconv-gen -I$LLVM_WIN/include"
   build_libairconv "$out" "$WINCXX" "$MINGW/llvm-ar" "$incs"
-  "$WINCC" -std=c11 -O2 -DAIRCONV_STATIC -I"$out/include" \
+  # shellcheck disable=SC2086
+  "$WINCC" -std=c11 -O2 $WIN_PDB_CFLAGS -DAIRCONV_STATIC -I"$out/include" \
     -c "$HERE/airconvtest.c" -o "$out/airconvtest.o"
-  # -static: libc++ and libunwind linked in; the C runtime is the UCRT.
-  # -s: no symbol table.
-  # shellcheck disable=SC2086,SC2046
-  "$WINCXX" -static -s -o "$out/bin/airconvtest.exe" "$out/airconvtest.o" \
-    -L"$out/lib" -lairconv -L"$LLVM_WIN/lib" \
-    $(for l in $LLVM_LIBS; do printf ' -l%s' "$l"; done) $WIN_SYSLIBS
+  if [ "$DEV_PDB" = 1 ]; then
+    # shellcheck disable=SC2086,SC2046
+    "$WINCXX" -static -Wl,--pdb="$out/bin/airconvtest.pdb" -Wl,--Xlink=/pdbaltpath:%_PDB% \
+      -o "$out/bin/airconvtest.exe" "$out/airconvtest.o" \
+      -L"$out/lib" -lairconv -L"$LLVM_WIN/lib" \
+      $(for l in $LLVM_LIBS; do printf ' -l%s' "$l"; done) $WIN_SYSLIBS
+  else
+    # -static: libc++ and libunwind linked in; the C runtime is the UCRT.
+    # -s: no symbol table.
+    # shellcheck disable=SC2086,SC2046
+    "$WINCXX" -static -s -o "$out/bin/airconvtest.exe" "$out/airconvtest.o" \
+      -L"$out/lib" -lairconv -L"$LLVM_WIN/lib" \
+      $(for l in $LLVM_LIBS; do printf ' -l%s' "$l"; done) $WIN_SYSLIBS
+  fi
 }
 
 # ---------------------------------------------------------------- airconv_win_ec
 step_airconv_win_ec() {
   say "airconv for arm64ec-w64-mingw32: libairconv.a"
   out=$AIRCONV_WIN_EC
-  incs="-DNOMINMAX -D_WIN32_WINNT=0xa00
+  sync_pdb_dir "$out"
+  mkdir -p "$out"
+  if [ "$DEV_PDB" = 1 ]; then touch "$out/.ruxn_dev_pdb"; fi
+  incs="-DNOMINMAX -D_WIN32_WINNT=0xa00 $WIN_PDB_CFLAGS
     -I$AIRCONV_SRC/include -I$AIRCONV_SRC/libs -I$AIRCONV_SRC/src/airconv
     -I$TOOLS/airconv-gen -I$LLVM_WIN_EC/include"
   build_libairconv "$out" "$ECCXX" "$MINGW/llvm-ar" "$incs"

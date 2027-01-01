@@ -15,6 +15,10 @@
 #   --miniport  build only the kernel driver and its wddmtool diagnostic
 # The output goes to ROOT/build/ruxnwddm/, the stick's files to
 # ROOT/build/ruxnwddm/stick/.
+# With RUXN_DEV_PDB=1, keep -O2, compile ARM64 and ARM64EC driver sources with
+# -g -gcodeview, and link ruxnwddm.sys and ruxnumd.dll with /DEBUG:FULL, /PDB,
+# /PDBALTPATH:%_PDB% and /OPT:REF,ICF (PDBs stay in ROOT/build/ruxnwddm/, never
+# copied to stick/).
 set -eu
 
 case "$#:${2:-}" in
@@ -22,9 +26,14 @@ case "$#:${2:-}" in
 	*) echo "usage: build.sh ROOT [--miniport]" >&2; exit 2 ;;
 esac
 root=$1
+miniport=${2:-}
 src=$(cd "$(dirname "$0")" && pwd)
 out=$root/build/ruxnwddm
 lld_link=${LLD_LINK:-/opt/homebrew/bin/lld-link}
+dev_pdb=0
+if [ "${RUXN_DEV_PDB:-0}" = 1 ]; then dev_pdb=1; fi
+pdb_cflags=
+if [ "$dev_pdb" = 1 ]; then pdb_cflags="-g -gcodeview"; fi
 
 wdk=$root/.tools/wdk/microsoft.windows.wdk.arm64/c
 sdk=$root/.tools/wdk/microsoft.windows.sdk.cpp/c
@@ -32,6 +41,13 @@ sdk_lib=$root/.tools/wdk/microsoft.windows.sdk.cpp.arm64/c/um/arm64
 version=10.0.28000.0
 
 mkdir -p "$out"
+prev_pdb=0
+[ -f "$out/.ruxn_dev_pdb" ] && prev_pdb=1
+if [ "$prev_pdb" != "$dev_pdb" ]; then
+	rm -f "$out"/*.o "$out/ruxnwddm.pdb" "$out/ruxnumd.pdb" "$out/.ruxn_dev_pdb"
+	rm -rf "$out/umd-arm64" "$out/umd-arm64ec"
+fi
+if [ "$dev_pdb" = 1 ]; then touch "$out/.ruxn_dev_pdb"; fi
 
 # Microsoft's C dialect for arm64. Their headers trip a few
 # warnings our own code does not, and only those are silenced.
@@ -48,7 +64,7 @@ base="--target=aarch64-pc-windows-msvc -fms-extensions -fms-compatibility
 # The driver: the kernel's headers, and the display headers, which are
 # split between the WDK's shared folder (d3dkmddi.h) and the SDK's
 # (d3dukmdt.h, d3dkmdt.h).
-kernel="$base -D_KERNEL_MODE -mgeneral-regs-only
+kernel="$base $pdb_cflags -D_KERNEL_MODE -mgeneral-regs-only
 	-isystem $wdk/Include/$version/km/crt
 	-isystem $wdk/Include/$version/km
 	-isystem $wdk/Include/$version/shared
@@ -87,9 +103,14 @@ done
 # GsDriverEntry, in Microsoft's buffer overrun library, sets the security
 # cookie the display library's code checks and then calls DriverEntry.
 km=$wdk/Lib/$version/km/ARM64
+if [ "$dev_pdb" = 1 ]; then
+	set -- /DEBUG:FULL "/PDB:$out/ruxnwddm.pdb" /PDBALTPATH:%_PDB% /OPT:REF,ICF
+else
+	set --
+fi
 # shellcheck disable=SC2086
 "$lld_link" /nologo /machine:arm64 /driver /subsystem:native,10.00 \
-	/osversion:10.0 /version:10.0 /nodefaultlib /release /tsaware:no \
+	/osversion:10.0 /version:10.0 /nodefaultlib /release /tsaware:no "$@" \
 	/entry:GsDriverEntry /map:"$out/ruxnwddm.map" /out:"$out/ruxnwddm-unsigned.sys" $objects \
 	"$km/displib.lib" "$km/ntoskrnl.lib" "$km/hal.lib" "$km/bufferoverflowfastfailk.lib" \
 	"$km/libcntpr.lib" "$km/cng.lib"
@@ -104,7 +125,7 @@ clang $user -c "$src/wddmtool.c" -o "$out/wddmtool.o"
 	"$sdk_lib/kernel32.Lib" "$sdk_lib/Gdi32.Lib"
 sign "$out/wddmtool-unsigned.exe" "$out/wddmtool.exe"
 
-if [ "${2:-}" = --miniport ]; then
+if [ "$miniport" = --miniport ]; then
 	exit 0
 fi
 
@@ -138,8 +159,8 @@ umd_common="-fms-extensions -fms-compatibility
 	-isystem $wdk/Include/$version/um
 	-isystem $wdk/Include/$version/shared
 	-I$feed_include"
-umd_arm64="$umd_common --target=aarch64-pc-windows-msvc -D_ARM64_ -DARM64 -D_WIN64"
-umd_arm64ec="$umd_common --target=arm64ec-pc-windows-msvc -D_ARM64EC_ -D_AMD64_ -D_WIN64"
+umd_arm64="$umd_common $pdb_cflags --target=aarch64-pc-windows-msvc -D_ARM64_ -DARM64 -D_WIN64"
+umd_arm64ec="$umd_common $pdb_cflags --target=arm64ec-pc-windows-msvc -D_ARM64EC_ -D_AMD64_ -D_WIN64"
 umd_x86="$umd_common --target=i686-pc-windows-msvc -D_X86_ -D_M_IX86=600"
 
 lab_log=
@@ -227,16 +248,21 @@ EOF_RC
 # Direct3D's headers define their numeric limits as plain const variables,
 # which C (unlike C++) gives external linkage, so every file holds a copy of
 # the same constants; /force:multiple keeps one.
+if [ "$dev_pdb" = 1 ]; then
+	set -- /DEBUG:FULL "/PDB:$out/ruxnumd.pdb" /PDBALTPATH:%_PDB% /OPT:REF,ICF
+else
+	set --
+fi
 if [ "$arm64x" = 1 ]; then
 	# shellcheck disable=SC2086
-	"$umd_link" /nologo /machine:arm64x /dll /subsystem:windows /nodefaultlib /release /force:multiple \
+	"$umd_link" /nologo /machine:arm64x /dll /subsystem:windows /nodefaultlib /release /force:multiple "$@" \
 		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects $umd_ec_objects "$out/ruxnumd.res" \
 		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a" \
 		"$mingw_lib/libuser32.a" "$mingw_lib/libgdi32.a" "$mingw_lib/libdwmapi.a"
 else
 	# shellcheck disable=SC2086
-	"$umd_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple \
+	"$umd_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple "$@" \
 		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects "$out/ruxnumd.res" \
 		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib" "$sdk_lib/User32.Lib" "$sdk_lib/Gdi32.Lib" "$sdk_lib/dwmapi.lib"
