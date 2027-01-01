@@ -86,32 +86,75 @@ fn faults_can_beat_the_job_notification_but_never_belong_to_another_command() {
     raw.driver_fault(77, 11, &fail);
     raw.driver_fault(GAME, 12, &fail);
     assert!(raw.faults.0.is_empty());
-    assert!(raw.admit(GAME, 60, 10));
-    assert!(!raw.admit(GAME, 61, 10));
-    assert!(raw.admit(77, 62, 10));
+    assert!(raw.admit(GAME, 0, 60, 10));
+    assert!(!raw.admit(GAME, 0, 61, 10));
+    assert!(raw.admit(77, 0, 62, 10));
     let f = &raw.faults.0["left_out"];
     assert_eq!((f.pid, f.first_qpc, f.count, f.detail.as_str()), (GAME, 10, 4, "A"));
     for _ in 0..1000 {
         raw.driver_fault(80, 90, &fail);
     }
     raw.driver_fault(80, 90, &[0; 65535]);
-    raw.admit(80, 90, 10);
-    assert_eq!(raw.faults.0["left_out"].count, 4 + 64 * 2);
+    raw.admit(80, 0, 90, 10);
+    assert_eq!(raw.faults.0["left_out"].count, 4 + 8 * 2);
 }
 
 #[test]
 fn a_pid_ends_at_exit_even_if_its_last_events_reach_us_afterwards() {
     let mut raw = RawCapture::default();
-    raw.admit(GAME, 1, 10);
+    raw.admit(GAME, 0, 1, 10);
     raw.retire(GAME, 40);
     raw.retire(GAME, 51);
     assert!(raw.owns(GAME, 40));
     assert!(!raw.owns(GAME, 41));
-    assert!(!raw.admit(GAME, 63, 10));
+    assert!(!raw.admit(GAME, 0, 63, 10));
     let fail = [0, 1, 1, 0, 0, 0];
     raw.driver_fault(GAME, 70, &fail);
     raw.driver_fault(GAME, 39, &fail);
     assert_eq!(raw.faults.0["left_out"].first_qpc, 39);
     assert_eq!(raw.faults.0["left_out"].count, 1);
     assert!(!raw.owns(GAME, 70));
+}
+
+#[test]
+fn the_job_and_the_process_must_both_have_started_before_a_fault() {
+    let mut raw = RawCapture { started: 100, ..RawCapture::default() };
+    let fail = [1, 1, 1, 0, 0, 0, 0];
+    for at in [99, 100, 101, 110, 111] {
+        raw.driver_fault(GAME, at, &fail);
+    }
+    raw.admit(GAME, 110, 112, 1000);
+    raw.driver_fault(GAME, 109, &fail);
+    raw.driver_fault(GAME, 113, &fail);
+    raw.driver_fault(77, 100, &fail);
+    raw.admit(77, 90, 114, 1000);
+    let f = &raw.faults.0["left_out"];
+    assert_eq!((f.count, f.first_qpc), (2, 111));
+}
+
+#[test]
+fn a_noisy_neighbor_cannot_evict_a_childs_only_fault() {
+    let mut raw = RawCapture::default();
+    let fail = [1, 1, 1, 0, 0, 0, 0];
+    raw.driver_fault(GAME, 10, &fail);
+    for pid in 100..=110 {
+        for _ in 0..100 {
+            raw.driver_fault(pid, 11, &fail);
+        }
+    }
+    assert_eq!(raw.early.len(), 64);
+    raw.admit(GAME, 9, 12, 1000);
+    assert_eq!(raw.faults.0["left_out"].count, 1);
+}
+
+#[test]
+fn a_second_process_with_the_same_pid_is_reported_instead_of_joining_timelines() {
+    let mut raw = RawCapture::default();
+    assert!(raw.admit(GAME, 4, 6, 1000));
+    raw.retire(GAME, 10);
+    assert!(!raw.admit(GAME, 4, 12, 1000));
+    assert!(raw.etw_errors.is_empty());
+    assert!(!raw.admit(GAME, 11, 14, 1000));
+    assert!(!raw.owns(GAME, 14));
+    assert!(raw.etw_errors.iter().any(|e| e.contains("reused")));
 }

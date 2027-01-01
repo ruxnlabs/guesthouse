@@ -27,6 +27,14 @@ pub fn qpc_to_unix_ns(qpc: u64, sync: &ClockSync) -> u64 {
     }
 }
 
+/// Latest possible QPC at process creation, using the QPC immediately
+/// after reading wall time. Round the elapsed interval down, so a fault
+/// on the uncertain boundary cannot be attributed to the new process.
+pub fn creation_qpc(created_ns: u64, wall_ns: u64, after: u64, freq: u64) -> Option<u64> {
+    let elapsed = u128::from(wall_ns.checked_sub(created_ns)?) * u128::from(freq) / 1_000_000_000;
+    Some(after.saturating_sub(u64::try_from(elapsed).ok()?))
+}
+
 /// Current guest wall-clock timestamp in Unix nanoseconds.
 #[cfg(windows)]
 pub fn guest_now_ns() -> u64 {
@@ -124,6 +132,11 @@ impl ClockBracket {
     #[cfg(windows)]
     pub fn start() -> Self {
         Self { freq: query_qpc_freq(), start: sample_bracketed() }
+    }
+
+    #[cfg(windows)]
+    pub fn start_qpc(&self) -> u64 {
+        self.start.qpc
     }
 
     #[cfg(windows)]

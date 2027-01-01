@@ -63,3 +63,10 @@ fn inverted_samples_and_counter_jumps_are_rejected() {
         guesthouse_lens_capture::EventPriority::Medium
     );
 }
+
+#[test]
+fn the_creation_boundary_rounds_towards_the_later_tick() {
+    assert_eq!(creation_qpc(300, 1499, 400, 10_000_000), Some(389));
+    assert_eq!(creation_qpc(300, 1500, 400, 10_000_000), Some(388));
+    assert_eq!(creation_qpc(300, 299, 400, 10_000_000), None);
+}

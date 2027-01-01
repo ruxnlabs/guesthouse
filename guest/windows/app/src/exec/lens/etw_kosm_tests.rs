@@ -210,7 +210,8 @@ fn pairs_create_and_free_handles_out_of_order_qpc_and_excludes_surfaces() {
 
 #[test]
 fn filters_by_payload_pid_and_tracks_live_handles_across_teardown() {
-    let mut tracked = HashSet::from([777u32]);
+    let mut tracked = RawCapture::default();
+    tracked.admit(777, 5, 6, 1000);
     let mut live = HashSet::new();
 
     let other_create = ParsedKosmRegionEvent {
@@ -223,8 +224,8 @@ fn filters_by_payload_pid_and_tracks_live_handles_across_teardown() {
         flags: 0,
     };
     let other_free = ParsedKosmRegionEvent { is_create: false, ..other_create };
-    assert!(!accept_kosm_region_event(&other_create, &tracked, &mut live, 1024));
-    assert!(!accept_kosm_region_event(&other_free, &tracked, &mut live, 1024));
+    assert!(!accept_kosm_region_event(&other_create, &tracked, 10, &mut live, 1024));
+    assert!(!accept_kosm_region_event(&other_free, &tracked, 10, &mut live, 1024));
     assert!(live.is_empty());
 
     // Surface regions are rejected even for a tracked PID.
@@ -237,7 +238,7 @@ fn filters_by_payload_pid_and_tracks_live_handles_across_teardown() {
         kind: KosmRegionKind::Surface,
         flags: 0,
     };
-    assert!(!accept_kosm_region_event(&surface_create, &tracked, &mut live, 1024));
+    assert!(!accept_kosm_region_event(&surface_create, &tracked, 10, &mut live, 1024));
     assert!(live.is_empty());
 
     // Tracked PID create is accepted and recorded in live_kosm_handles.
@@ -250,14 +251,16 @@ fn filters_by_payload_pid_and_tracks_live_handles_across_teardown() {
         kind: KosmRegionKind::Pages,
         flags: 0,
     };
-    assert!(accept_kosm_region_event(&own_create, &tracked, &mut live, 1024));
+    assert!(accept_kosm_region_event(&own_create, &tracked, 10, &mut live, 1024));
     assert!(live.contains(&kosm_region_key(2, 10)));
 
     // Free carrying owner PID 777 is accepted (even if the process is no longer in tracked or
     // the ETW header PID was System PID 4 during D3/teardown).
-    tracked.clear();
+    tracked.retire(777, 11);
     let own_free = ParsedKosmRegionEvent { is_create: false, ..own_create };
-    assert!(accept_kosm_region_event(&own_free, &tracked, &mut live, 1024));
+    let foreign = ParsedKosmRegionEvent { serial: 99, ..own_free };
+    assert!(!accept_kosm_region_event(&foreign, &tracked, 12, &mut live, 1024));
+    assert!(accept_kosm_region_event(&own_free, &tracked, 12, &mut live, 1024));
     assert!(live.is_empty());
 }
 

@@ -17,7 +17,7 @@ use super::etw_session::{
     start_render_session, stop_leftover, stop_session,
 };
 use super::gpu_pids::update_alive;
-use super::processes::{each_thread, image_path_of, modules_of};
+use super::processes::{birth_or_arrival, each_thread, image_path_of, modules_of};
 use super::symbols::normalize_local_pe_path;
 use crate::broker::windows::sys::join_within;
 use crate::exec::control::{lock, try_lock_until};
@@ -143,6 +143,7 @@ pub struct EtwLease {
 impl EtwLease {
     pub fn acquire(
         run_id: &str,
+        started: u64,
         slow_frame_ms: f64,
         track_vram: bool,
         deep: bool,
@@ -153,7 +154,10 @@ impl EtwLease {
         let mut run = Subscriber { track_vram, deep, ..Subscriber::default() };
         {
             let mut raw = lock(&run.raw);
-            raw.pids = pids.iter().copied().collect();
+            raw.started = started;
+            for &pid in pids {
+                raw.admit(pid, birth_or_arrival(pid), query_qpc(), query_qpc_freq());
+            }
             if !pids.is_empty() {
                 add_threads(&run.tid_to_pid, threads_of(&raw.pids));
             }
@@ -247,11 +251,11 @@ impl EtwLease {
     /// Records a newly arrived process PID immediately so consumer-filtered kernel providers
     /// (`Guesthouse.Ruxnwddm.Kosm`) can capture early startup regions before the first periodic
     /// `update_pids` poll.
-    pub fn note_new_pid(&mut self, pid: u32) {
+    pub fn note_new_pid(&mut self, pid: u32, born: u64) {
         // As in `update_pids`: no event waits for Windows, and the process gets known with its threads.
         let threads = threads_of(&HashSet::from([pid]));
         if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id)
-            && lock(&run.raw).admit(pid, query_qpc(), query_qpc_freq())
+            && lock(&run.raw).admit(pid, born, query_qpc(), query_qpc_freq())
         {
             add_threads(&run.tid_to_pid, threads);
             if !run.alive.contains(&pid) {
@@ -266,6 +270,7 @@ impl EtwLease {
             lock(&run.raw).retire(pid, at);
             run.alive.retain(|&p| p != pid);
         }
+        watch_gpu_for(&self.subscribers);
     }
 
     /// Takes in the processes the command has now.
@@ -273,12 +278,13 @@ impl EtwLease {
         let new: HashSet<u32> = match read(&self.subscribers).runs.get(&self.run_id) {
             Some(run) => {
                 let raw = lock(&run.raw);
-                pids.iter().copied().filter(|pid| !raw.pids.contains(pid)).collect()
+                pids.iter().copied().filter(|&pid| raw.needs_admission(pid)).collect()
             }
             None => HashSet::new(),
         };
         // Windows takes a while for this and for the modules, so no event has to wait for it. The processes and
         // their threads get known together, as a switch of threads only names the threads.
+        let births: Vec<_> = new.iter().map(|&pid| (pid, birth_or_arrival(pid))).collect();
         let threads = if new.is_empty() { Vec::new() } else { threads_of(&new) };
         let mut unknown = Vec::new();
         if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id) {
@@ -291,13 +297,16 @@ impl EtwLease {
                 raw.retire(pid, now);
             }
             run.polled.extend(pids);
-            for pid in new {
-                raw.admit(pid, now, freq);
+            for (pid, born) in births {
+                raw.admit(pid, born, now, freq);
             }
             update_alive(&mut run.alive, pids);
             run.alive.retain(|&pid| raw.owns(pid, now));
             unknown.extend(run.alive.iter().copied().filter(|pid| !run.has_modules_of.contains(pid)));
-            add_threads(&run.tid_to_pid, threads);
+            add_threads(
+                &run.tid_to_pid,
+                threads.into_iter().filter(|&(_, pid)| raw.owns(pid, now)).collect(),
+            );
         }
         if !unknown.is_empty() {
             let looked = Looked::at(&unknown);

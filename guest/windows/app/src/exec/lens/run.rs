@@ -97,7 +97,7 @@ pub enum Word {
     /// The command starts now, and has until then.
     Starts { time_up: Option<Instant> },
     /// Windows made this process in the command's job.
-    New { pid: u32 },
+    New { pid: u32, born: u64 },
     /// The job reported this process gone at this counter reading.
     #[cfg(windows)]
     Left { pid: u32, at: u64 },
@@ -218,8 +218,11 @@ impl LensRun {
     pub fn hears_of_changes(&self) -> impl Fn(u32, bool) + Send + 'static {
         let words = self.words.clone();
         move |pid, joined| {
-            let word =
-                if joined { Word::New { pid } } else { Word::Left { pid, at: super::clock::query_qpc() } };
+            let word = if joined {
+                Word::New { pid, born: super::processes::birth_or_arrival(pid) }
+            } else {
+                Word::Left { pid, at: super::clock::query_qpc() }
+            };
             drop(words.send(word));
         }
     }

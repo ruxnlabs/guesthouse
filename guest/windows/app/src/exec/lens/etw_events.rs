@@ -344,7 +344,7 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if guid_eq(provider, super::etw_render::GUID_RUXNUMD_LENS) {
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if opcode == super::etw_render::FRAME_READ && sub.deep {
+            if opcode == super::etw_render::FRAME_READ && sub.deep && qpc > raw.started {
                 raw.ways.read(pid, qpc, user_data);
             } else if opcode == super::etw_render::FAULT {
                 raw.driver_fault(pid, qpc, user_data);

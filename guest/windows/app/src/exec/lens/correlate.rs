@@ -61,6 +61,9 @@ impl Places {
 /// All that was kept of one run.
 #[derive(Debug, Default)]
 pub struct RawCapture {
+    /// Only events later than both the run and this PID's creation can belong to it.
+    pub started: u64,
+    born: HashMap<u32, u64>,
     /// Every process of the command that was seen.
     pub pids: HashSet<u32>,
     // ETW buffers can arrive after the job has reported the end of a process.
@@ -88,7 +91,10 @@ pub struct RawCapture {
 
 impl RawCapture {
     pub fn owns(&self, pid: u32, at: u64) -> bool {
-        self.pids.contains(&pid) && self.exited.get(&pid).is_none_or(|&end| at <= end)
+        at > self.started
+            && self.pids.contains(&pid)
+            && self.born.get(&pid).is_none_or(|&born| at > born)
+            && self.exited.get(&pid).is_none_or(|&end| at <= end)
     }
 
     pub fn retire(&mut self, pid: u32, at: u64) {
@@ -101,16 +107,27 @@ impl RawCapture {
         self.early.retain(|&(_, at, _)| now.saturating_sub(at) <= freq.saturating_mul(5));
     }
 
-    pub fn admit(&mut self, pid: u32, now: u64, freq: u64) -> bool {
+    pub fn needs_admission(&self, pid: u32) -> bool {
+        !self.pids.contains(&pid) || self.exited.contains_key(&pid)
+    }
+
+    pub fn admit(&mut self, pid: u32, born: u64, now: u64, freq: u64) -> bool {
         if !self.pids.insert(pid) {
+            if self.exited.get(&pid).is_some_and(|&end| born > end) {
+                // frame.times and frame.way share one timeline per PID.
+                self.record_etw_fault("Windows reused a process ID in the command. Lens could only follow the first process with that ID");
+            }
             return false;
         }
+        self.born.insert(pid, born);
         self.expire(now, freq);
         self.early.retain(|(source, at, bytes)| {
             if *source != pid {
                 return true;
             }
-            self.faults.driver_fault(pid, *at, bytes);
+            if *at > born && *at > self.started {
+                self.faults.driver_fault(pid, *at, bytes);
+            }
             false
         });
         true
@@ -119,9 +136,27 @@ impl RawCapture {
     pub fn driver_fault(&mut self, pid: u32, at: u64, bytes: &[u8]) {
         if self.owns(pid, at) {
             self.faults.driver_fault(pid, at, bytes);
-        } else if !self.pids.contains(&pid) && super::etw_render::Faults::decode_fault(bytes).is_some() {
-            if self.early.len() == 64 {
-                self.early.pop_front();
+        } else if at > self.started
+            && !self.pids.contains(&pid)
+            && super::etw_render::Faults::decode_fault(bytes).is_some()
+        {
+            // Reserve room for short-lived children even if another program
+            // produces more diagnostics than all the others combined.
+            let own = self.early.iter().filter(|e| e.0 == pid).count();
+            if own == 8 || self.early.len() == 64 {
+                let victim = if own == 8 {
+                    pid
+                } else {
+                    let mut counts = HashMap::new();
+                    for &(source, _, _) in &self.early {
+                        *counts.entry(source).or_insert(0u8) += 1;
+                    }
+                    // Oldest among the largest contributors.
+                    self.early.iter().rev().max_by_key(|e| counts[&e.0]).unwrap().0
+                };
+                if let Some(i) = self.early.iter().position(|e| e.0 == victim) {
+                    self.early.remove(i);
+                }
             }
             self.early.push_back((pid, at, bytes[..bytes.len().min(127)].to_vec()));
         }

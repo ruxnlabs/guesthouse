@@ -179,12 +179,14 @@ pub struct RawKosmRegionEvent {
     pub addrs: Vec<u64>,
 }
 
-/// Filters a parsed Kosmodrom region event against a capture's `tracked_pids` using the payload
+/// Check the process lifetime even for a free. A delayed cleanup can
+/// still be recognized by its live handle. Always use the payload
 /// `ev.pid` (not the ETW header PID, since kernel-mode providers are not filtered by
 /// `EVENT_FILTER_TYPE_PID` and teardown/D3 frees can run outside the owning process).
 pub fn accept_kosm_region_event(
     ev: &ParsedKosmRegionEvent,
-    tracked_pids: &HashSet<u32>,
+    raw: &super::correlate::RawCapture,
+    qpc: u64,
     live_kosm_handles: &mut HashSet<u64>,
     max_live: usize,
 ) -> bool {
@@ -192,7 +194,7 @@ pub fn accept_kosm_region_event(
         return false;
     }
     let key = kosm_region_key(ev.open_serial, ev.serial);
-    let pid_matches = tracked_pids.contains(&ev.pid);
+    let pid_matches = raw.owns(ev.pid, qpc);
     if ev.is_create {
         if !pid_matches {
             return false;
@@ -238,12 +240,9 @@ pub fn handle_kosm_region_event(
             continue;
         }
         let mut raw = lock(&sub.raw);
-        if ev.is_create && !raw.owns(ev.pid, qpc) {
-            continue;
-        }
         let accepted = {
             let mut live = lock(&sub.live_kosm_handles);
-            accept_kosm_region_event(&ev, &raw.pids, &mut live, MAX_RAW_SAMPLES)
+            accept_kosm_region_event(&ev, &raw, qpc, &mut live, MAX_RAW_SAMPLES)
         };
         if !accepted {
             continue;

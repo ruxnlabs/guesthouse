@@ -78,7 +78,7 @@ pub fn capture(
             let wait = hang_at.map_or(IDLE, |at| at.saturating_duration_since(now));
             match ears.words.recv_timeout(wait) {
                 Ok(Word::Starts { time_up }) => session.time_up = time_up,
-                Ok(Word::New { pid }) => session.on_new_pid(pid),
+                Ok(Word::New { pid, born }) => session.on_new_pid(pid, born),
                 Ok(Word::Left { pid, at }) => {
                     if let Some(etw) = &mut session.etw {
                         etw.note_exit(pid, at);
@@ -137,7 +137,14 @@ impl LensSession {
         if let (Ok(dumps), Some(program)) = (&mut dumps, program_of(command)) {
             dumps.watch(&program);
         }
-        let etw = EtwLease::acquire(&run_id, open.effective_slow_frame_ms(), track_vram, open.is_deep(), &[]);
+        let etw = EtwLease::acquire(
+            &run_id,
+            clock.start_qpc(),
+            open.effective_slow_frame_ms(),
+            track_vram,
+            open.is_deep(),
+            &[],
+        );
         let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
         let mut notes: Vec<String> = why_blind.into_iter().collect();
         let mut is_blind = !notes.is_empty();
@@ -206,12 +213,12 @@ impl LensSession {
         }
     }
 
-    fn on_new_pid(&mut self, pid: u32) {
+    fn on_new_pid(&mut self, pid: u32, born: u64) {
         let arrived = of_the_command(vec![pid], self.worker);
         if let Some(etw) = &mut self.etw
             && let Some(&(new_pid, _)) = arrived.first()
         {
-            etw.note_new_pid(new_pid);
+            etw.note_new_pid(new_pid, born);
         }
         self.meet(arrived);
     }
