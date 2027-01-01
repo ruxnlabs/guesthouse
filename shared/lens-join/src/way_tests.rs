@@ -398,6 +398,15 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
         op: 1 << 5,
         ..KosmLensRow::default()
     };
+    // Metal left out this one's first sample, so its place still had the time of a pass 11 s before.
+    let old_start = KosmLensRow {
+        t: [89 * S, 0, 100 * S + 9 * MS, 0, 0],
+        ctx: c1.ctx,
+        open_serial: c1.open_serial,
+        commit_no: c1.commit_no,
+        b: 2,
+        ..comp_a
+    };
     // Old PASS row from an earlier process that reused PID 42 30s ago -> MUST be ignored!
     let stale_pass = KosmLensRow {
         kind: KOSM_HOST_LENS_PASS,
@@ -416,6 +425,7 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
         rec_row(4, render_pass),
         rec_row(5, comp_a),
         rec_row(6, comp_b),
+        rec_row(7, old_start),
     ]);
     let out = join_gpu(&JoinInput {
         vm_name: "win11",
@@ -434,7 +444,8 @@ fn deep_gpu_passes_groups_by_hash_kind_size_allows_overlap_over_100pct_and_count
     assert_eq!(gp["data"]["mixed_groups"], 1);
     assert_eq!(gp["data"]["helper_groups"], 1);
     assert_eq!(gp["data"]["unknown_detail"], "0x20");
-    assert_eq!(gp["data"]["unmeasured"], 7);
+    // Those that the commit names, and the two dispatches with a time from before it.
+    assert_eq!(gp["data"]["unmeasured"], 7 + 2);
     let note = gp["data"]["note"].as_str().unwrap();
     assert!(
         note.contains("100 %") && note.contains("no time per draw") && note.contains("single dispatch"),

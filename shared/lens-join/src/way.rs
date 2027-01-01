@@ -15,8 +15,9 @@ pub use crate::way_decode::{
 };
 use crate::{CommitKey, is_valid_gpu_interval, make_host_event};
 use guesthouse_lens_l0::{
-    KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_SHOW,
-    KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_START_ESTIMATED, KOSM_HOST_LENS_WAIT, KosmLensRow,
+    KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS,
+    KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_START_ESTIMATED, KOSM_HOST_LENS_WAIT,
+    KosmLensRow,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -107,6 +108,7 @@ impl DeepIndex {
             unmeasured_commits_by_pid: BTreeMap::new(),
             passes_by_pid: BTreeMap::new(),
         };
+        let mut passes = Vec::new();
         for &(epoch, row) in rows {
             if !active_epochs.is_empty() && !active_epochs.contains(&epoch) {
                 continue;
@@ -166,12 +168,36 @@ impl DeepIndex {
                 KOSM_HOST_LENS_PASS
                     if row.t[0] > 0 && row.t[2] >= row.t[0] && (row.t[2] - row.t[0]) <= MAX_PASS_DUR_NS =>
                 {
-                    idx.passes_by_pid.entry(row.pid).or_default().push(row);
+                    passes.push((epoch, row));
                 }
                 _ => {}
             }
         }
+        for (epoch, pass) in passes {
+            match idx.commit_of_old_times(epoch, &pass) {
+                None => idx.passes_by_pid.entry(pass.pid).or_default().push(pass),
+                // Its time isn't known, and it isn't in `op` of the commit either.
+                Some((start, end)) => {
+                    let work = if pass.what & 0xff == KOSM_HOST_LENS_COMPUTE {
+                        (pass.b & 0xffff_ffff).max(1)
+                    } else {
+                        1
+                    };
+                    idx.unmeasured_commits_by_pid.entry(pass.pid).or_default().push((start, end, work));
+                }
+            }
+        }
         idx
+    }
+
+    /// When the commit of a pass ran, if the pass has a time from before Metal even had the commit. Metal leaves
+    /// out a sample now and then, and a place in a counter heap then still has the time of its last use.
+    fn commit_of_old_times(&self, epoch: u32, pass: &KosmLensRow) -> Option<(u64, u64)> {
+        let key = CommitKey::from_row(epoch, pass);
+        let UniqueLookup::Found(commit) = self.find_unique_commit_by_key(key) else { return None };
+        let parts = self.parts_by_key.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let given = parts.iter().chain([&commit]).map(|row| row.t[2]).filter(|&at| at > 0).min()?;
+        (pass.t[0] < given).then_some((commit.t[3].max(given), commit.t[4].max(given)))
     }
 
     /// Strict 5-tuple `(pid, ctx, queue, open_serial, commit_no)` commit lookup. Rejects
