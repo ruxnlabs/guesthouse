@@ -43,7 +43,7 @@ void lens_fault(unsigned kind, const void *place, const char *detail);
 } while (0)
 
 // Taken on the presenting thread. D3D11's encoder can still be working on
-// this frame when Present returns, so its completer carries these along.
+// this frame when Present returns, so winemetal takes a copy before Flush1.
 struct lens_present {
 	ULONG64 frame, token, qpc;
 	ULONG tid;
@@ -52,6 +52,9 @@ struct lens_present {
 void lens_begin(struct lens_present *p, ULONG64 token);
 void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit);
 void lens_present(const struct lens_present *p);
+void umd_arm_present(HANDLE handle, const struct lens_present *p);
+void lens_arm(HANDLE handle, const struct lens_present *p);
+void lens_sync(HANDLE handle, ULONG id, ULONG64 value);
 void lens_read(ULONG writer_ctx, ULONG writer_serial, ULONG writer_queue, ULONG64 writer_commit,
 	       ULONG reader_ctx, ULONG reader_serial, ULONG64 reader_commit);
 void umd_lens_error(const char *what, HRESULT hr);

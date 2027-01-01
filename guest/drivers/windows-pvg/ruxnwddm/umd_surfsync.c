@@ -90,6 +90,8 @@ static LONG sync_my_pid;
 static LONG sync_gpu_disabled;
 typedef void (*FLUSH_FAULTS)(BOOL all);
 static FLUSH_FAULTS flush_winemetal;
+typedef void (*ARM_PRESENT)(HANDLE, const struct lens_present *);
+static ARM_PRESENT arm_winemetal;
 static KOSM_GET_IDENTITY kosm_get_identity;
 static KOSM_LAST_COMMIT kosm_last_commit;
 static KOSM_QUEUE_WAIT_CTX kosm_queue_wait_ctx;
@@ -267,6 +269,7 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 		return;
 	__atomic_store_n(&flush_winemetal, (FLUSH_FAULTS)(void *)GetProcAddress(winemetal, "RuxnLensFlush"),
 			 __ATOMIC_RELEASE);
+	__atomic_store_n(&arm_winemetal, (ARM_PRESENT)(void *)GetProcAddress(winemetal, "RuxnLensArm"), __ATOMIC_RELEASE);
 	kosm_get_identity = (KOSM_GET_IDENTITY)(void *)GetProcAddress(winemetal, "RuxnKosmGetContextIdentity");
 	kosm_last_commit = (KOSM_LAST_COMMIT)(void *)GetProcAddress(winemetal, "RuxnKosmLastCommit");
 	kosm_queue_wait_ctx = (KOSM_QUEUE_WAIT_CTX)(void *)GetProcAddress(winemetal, "RuxnKosmQueueWaitCtx");
@@ -275,6 +278,13 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 		(KOSM_SET_SURFACE_COMMIT_NOTIFY)(void *)GetProcAddress(winemetal, "RuxnKosmSetSurfaceCommitNotify");
 	if (kosm_set_surface_commit_notify)
 		kosm_set_surface_commit_notify(surfsync_on_kosm_commit);
+}
+
+void umd_arm_present(HANDLE handle, const struct lens_present *p)
+{
+	ARM_PRESENT arm = __atomic_load_n(&arm_winemetal, __ATOMIC_ACQUIRE);
+	if (arm)
+		arm(handle, p);
 }
 
 // Each library owns its own registration and counts. Both inner device

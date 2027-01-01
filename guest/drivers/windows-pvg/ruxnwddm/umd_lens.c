@@ -118,6 +118,20 @@ struct writer {
 	ULONG ctx, serial;
 };
 static struct writer writers[128];
+// Only winemetal uses these. Each DXMT queue encodes its chunks in order.
+// A Flush1 can bind the Win32 event before or after its chunk was encoded.
+struct pending_frame {
+	HANDLE handle;
+	ULONG event;
+	ULONG64 value;
+	struct lens_present present;
+};
+static struct pending_frame pending_frames[64];
+struct signal {
+	ULONG event;
+	ULONG64 value;
+};
+static struct signal signals[128];
 static SRWLOCK writer_lock = SRWLOCK_INIT;
 static LONG64 frames;
 
@@ -140,6 +154,10 @@ static void NTAPI enabled(LPCGUID source, ULONG control, UCHAR level, ULONGLONG 
 		AcquireSRWLockExclusive(&writer_lock);
 		for (unsigned i = 0; i < ARRAYSIZE(writers); ++i)
 			writers[i].token = 0;
+		for (unsigned i = 0; i < ARRAYSIZE(pending_frames); ++i)
+			pending_frames[i].handle = NULL;
+		for (unsigned i = 0; i < ARRAYSIZE(signals); ++i)
+			signals[i].event = 0;
 		ReleaseSRWLockExclusive(&writer_lock);
 	}
 	if (!(bits & LENS_LIGHT)) {
@@ -307,11 +325,10 @@ void lens_begin(struct lens_present *p, ULONG64 token)
 	p->qpc = qpc.QuadPart;
 }
 
-void lens_present(const struct lens_present *p)
+static struct frame_data frame_locked(const struct lens_present *p)
 {
 	struct frame_data data = {1, p->frame, 0, 0, 0, 0, p->tid, p->qpc};
 
-	AcquireSRWLockShared(&writer_lock);
 	for (unsigned i = 0; i < ARRAYSIZE(writers); ++i) {
 		const struct writer *w = &writers[i];
 		if (p->token && w->token == p->token) {
@@ -321,8 +338,84 @@ void lens_present(const struct lens_present *p)
 			break;
 		}
 	}
+	return data;
+}
+
+static void emit_frame(const struct frame_data *data)
+{
+	write_event(11, LENS_DEEP, &frame_meta, sizeof(frame_meta) - 1, data, sizeof(*data));
+}
+
+void lens_present(const struct lens_present *p)
+{
+	AcquireSRWLockShared(&writer_lock);
+	struct frame_data data = frame_locked(p);
 	ReleaseSRWLockShared(&writer_lock);
-	write_event(11, LENS_DEEP, &frame_meta, sizeof(frame_meta) - 1, &data, sizeof(data));
+	emit_frame(&data);
+}
+
+void lens_arm(HANDLE handle, const struct lens_present *p)
+{
+	struct pending_frame *slot = NULL;
+
+	AcquireSRWLockExclusive(&writer_lock);
+	for (unsigned i = 0; i < ARRAYSIZE(pending_frames); ++i) {
+		struct pending_frame *f = &pending_frames[i];
+		if (f->handle == handle) {
+			slot = f;
+			break;
+		}
+		if (!f->handle)
+			slot = f;
+	}
+	if (slot && lens_enabled(LENS_DEEP)) {
+		if (p)
+			*slot = (struct pending_frame){handle, 0, 0, *p};
+		else
+			slot->handle = NULL;
+	}
+	ReleaseSRWLockExclusive(&writer_lock);
+}
+
+// With a handle, Flush1 is binding its event under the immediate context
+// lock. Otherwise this is the encoder, after publishing the chunk's writes
+// and before it can encode the next chunk. The second of the two snapshots
+// the writer. Waiting for the CPU wake could instead pick a later frame.
+void lens_sync(HANDLE handle, ULONG id, ULONG64 value)
+{
+	struct signal *s = &signals[id % ARRAYSIZE(signals)];
+	if (!id)
+		return;
+	AcquireSRWLockExclusive(&writer_lock);
+	if (!handle)
+		*s = (struct signal){id, value};
+	for (unsigned i = 0; i < ARRAYSIZE(pending_frames); ++i) {
+		struct pending_frame *f = &pending_frames[i];
+		if (!f->handle)
+			continue;
+		if (handle) {
+			if (f->handle != handle)
+				continue;
+			f->event = id;
+			f->value = value;
+		} else if (f->event != id) {
+			continue;
+		}
+		if (!value) {
+			f->handle = NULL; // a new event reused the id
+			continue;
+		}
+		if (s->event != id || s->value != f->value)
+			continue;
+		struct frame_data data = frame_locked(&f->present);
+		f->handle = NULL;
+		ReleaseSRWLockExclusive(&writer_lock);
+		emit_frame(&data);
+		if (handle)
+			return;
+		AcquireSRWLockExclusive(&writer_lock);
+	}
+	ReleaseSRWLockExclusive(&writer_lock);
 }
 
 // The reader's PID is in the ETW header. DXMT has one context per process

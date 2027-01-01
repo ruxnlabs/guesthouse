@@ -179,11 +179,35 @@ int main(void)
 	assert(!registered && !lens_keywords);
 	lens_register();
 	control(NULL, 1, 4, 3, 0, NULL, NULL);
+	// Both presents use the same surface. Flush1 can bind before or
+	// after the encoder publishes its signal. Delay the CPU wake until
+	// the next frame has overwritten that surface.
+	struct lens_present first, second;
+	HANDLE ev1 = &first, ev2 = &second;
+	lens_begin(&first, 17);
+	lens_arm(ev1, &first);
+	lens_sync(ev1, 23, 100);
+	lens_writer(17, 7, 3, 10);
+	lens_sync(NULL, 23, 100);
+	lens_begin(&second, 17);
+	lens_arm(ev2, &second);
+	lens_writer(17, 7, 3, 11);
+	lens_sync(NULL, 23, 101);
+	assert(events == 534 && payload[1] == first.frame && payload[17] == 10);
+	lens_sync(ev2, 23, 101);
+	assert(events == 535 && payload[1] == second.frame && payload[17] == 11);
+	lens_sync(NULL, 23, 0); // event id was reused
+	lens_arm(ev1, &first);
+	lens_sync(ev1, 23, 101);
+	assert(events == 535);
+	lens_writer(17, 7, 3, 12);
+	lens_sync(NULL, 23, 101);
+	assert(events == 536 && payload[17] == 12);
 	omitted("ending");
 	assert(due_ms);
 	lens_unregister(TRUE);
 	assert(registered && !lens_keywords);
 	omitted("process exit");
-	assert(events == 533);
+	assert(events == 536);
 	puts("Lens: schemas, keywords, fault rates, UTF-8, per-surface commits and reads passed");
 }

@@ -810,6 +810,8 @@ obj_handle_t wm_kosm_new_shared_event(void)
 	objects[h].u.kosm.owns_id = true;
 	objects[h].u.kosm.event_slot = slot;
 	objects[h].u.kosm.event_value = 0;
+	if (lens_enabled(LENS_DEEP))
+		lens_sync(NULL, id, 0);
 	return h;
 }
 
@@ -873,6 +875,8 @@ void wm_kosm_shared_event_bind_win32(obj_handle_t event, void *nt_event_handle, 
 
 	if (!e || e->u.kosm.subkind != WK_EVENT || !nt_event_handle)
 		return;
+	if (lens_enabled(LENS_DEEP))
+		lens_sync(nt_event_handle, e->u.kosm.id, at_value);
 	if (wm_kosm_shared_event_value(event) >= at_value) {
 		SetEvent((HANDLE)nt_event_handle);
 		return;

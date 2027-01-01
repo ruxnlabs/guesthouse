@@ -132,6 +132,34 @@ static obj_handle_t commit(uint64_t signal)
 	return cb;
 }
 
+static unsigned bound_event, encoded_event;
+static _Atomic int cpu_event;
+
+void lens_sync(HANDLE handle, ULONG id, ULONG64 value)
+{
+	check(id && value == 12, "exact queue signal");
+	if (handle) {
+		check(handle == &cpu_event, "the event given to Flush1");
+		bound_event = id;
+	} else {
+		encoded_event = id;
+	}
+}
+
+void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit_no)
+{
+	check(false, "unexpected surface");
+}
+
+static void flush_events(void)
+{
+	__atomic_store_n(&lens_keywords, LENS_DEEP, __ATOMIC_RELAXED);
+	MTLSharedEvent_setWin32EventAtValue(event, 0, (void *)&cpu_event, 12);
+	NSObject_release(commit(12));
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	check(bound_event && bound_event == encoded_event, "Flush1 and the encoder name the same event");
+}
+
 static pthread_t start(void *(*run)(void *), void *arg)
 {
 	pthread_t t;
@@ -858,6 +886,7 @@ int main(int argc, char **argv)
 		{ "the process ends during a build", process_that_ends, true },
 		{ "everything at once", everything_at_once },
 		{ "placeholder events outside the object lock", placeholders_bound },
+		{ "Flush1 names the encoder's signal", flush_events },
 	};
 	int failed = 0, only = argc > 1 ? atoi(argv[1]) : -1;
 

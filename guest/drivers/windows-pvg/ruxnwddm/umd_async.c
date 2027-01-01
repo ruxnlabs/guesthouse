@@ -42,7 +42,6 @@
 #define DOOR_SHUT	2	// the device goes: nobody gets in any more
 
 struct umd_async_sync {
-	struct lens_present present;
 	ULONG64 reads[UMD_SURFSYNC_FRAME_MAX];
 	UINT read_count;
 	ULONG64 writes[UMD_SURFSYNC_FRAME_MAX];
@@ -232,7 +231,6 @@ static void release_slot_sync(struct umd_async_sync *ss)
 {
 	UINT i;
 
-	ss->present.frame = 0;
 	for (i = 0; i < ss->read_count; i++)
 		umd_surfsync_read_end(ss->reads[i]);
 	for (i = 0; i < ss->write_count; i++)
@@ -281,9 +279,6 @@ static void complete(struct umd_async *a)
 		for (UINT64 s = signalled + 1; s <= next; s++) {
 			struct umd_async_sync *ss = &a->slot_sync[s & (UMD_ASYNC_SLOTS - 1)];
 
-			// Only the event proves Flush1's work has been committed.
-			if ((s != signalled + 1 || r == WAIT_OBJECT_0) && ss->present.frame && lens_enabled(LENS_DEEP))
-				lens_present(&ss->present);
 			release_slot_sync(ss);
 		}
 		while (!kernel_signal(a, next)) {
@@ -306,8 +301,11 @@ static void drop(struct umd_async *a)
 	far_close(a);
 	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
 		release_slot_sync(&a->slot_sync[i]);
-		if (a->slot_ev[i])
+		if (a->slot_ev[i]) {
+			if (lens_enabled(LENS_DEEP))
+				umd_arm_present(a->slot_ev[i], NULL);
 			CloseHandle(a->slot_ev[i]);
+		}
 	}
 	if (a->thread)
 		CloseHandle(a->thread);
@@ -508,9 +506,6 @@ BOOL umd_async_order_present(UMD_DEVICE *dev, const struct lens_present *present
 		struct umd_async_sync *ss = &a->slot_sync[v & (UMD_ASYNC_SLOTS - 1)];
 
 		umd_lock(dev);
-		ss->present.frame = 0;
-		if (present)
-			ss->present = *present;
 		ss->read_count = dev->sync_read_count;
 		if (ss->read_count)
 			umd_copy(ss->reads, dev->sync_reads, ss->read_count * sizeof(ss->reads[0]));
@@ -520,6 +515,8 @@ BOOL umd_async_order_present(UMD_DEVICE *dev, const struct lens_present *present
 		dev->sync_read_count = 0;
 		dev->sync_write_count = 0;
 		ResetEvent(ev);
+		if (present)
+			umd_arm_present(ev, present);
 		ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
 		umd_unlock(dev);
 	}
@@ -534,8 +531,7 @@ BOOL umd_async_order_present(UMD_DEVICE *dev, const struct lens_present *present
 	if (FAILED(hr)) {
 		if (!InterlockedExchange(&said, 1))
 			umd_logf("umd async: FAILED to order present (hr=%x); waited instead", (ULONG64)(ULONG)hr);
-		if (WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS) == WAIT_OBJECT_0 && present && lens_enabled(LENS_DEEP))
-			lens_present(present);
+		WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS);
 		release_slot_sync(&a->slot_sync[v & (UMD_ASYNC_SLOTS - 1)]);
 		return TRUE;
 	}

@@ -162,6 +162,9 @@ pub struct Ways {
 
 impl Ways {
     pub fn start(&mut self, pid: u32, tid: u32, start: u64) {
+        // A missing stop cannot leave an older call open across another
+        // present on this thread. Closed entries may still await a commit.
+        self.pending.retain(|p| p.pid != pid || p.tid != tid || p.end.is_some());
         if self.pending.len() >= 128 {
             self.pending.pop_front();
         }
@@ -378,6 +381,21 @@ mod tests {
         }
         let kept: Vec<_> = ways.rows[0].reads.iter().map(|r| r.row[7]).collect();
         assert_eq!(kept, [1, 2, 3, 1000]);
+    }
+
+    #[test]
+    fn a_new_start_expires_an_unclosed_call_only_on_its_own_thread() {
+        let mut ways = Ways::default();
+        ways.start(42, 4, 10);
+        ways.stop(42, 4, 11);
+        ways.start(42, 4, 12);
+        ways.start(42, 5, 13);
+        ways.start(43, 4, 14);
+        ways.start(42, 4, 15);
+        assert_eq!(ways.pending.iter().map(|p| p.start).collect::<Vec<_>>(), [10, 13, 14, 15]);
+        ways.stop(42, 4, 16);
+        ways.stop(42, 4, 20);
+        assert_eq!(ways.pending[0].end, Some(11));
     }
 
     #[test]

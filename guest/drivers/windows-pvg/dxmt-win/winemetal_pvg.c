@@ -86,6 +86,11 @@ __declspec(dllexport) unsigned WINAPI RuxnWorkLost(void)
 	return (unsigned)work_lost;
 }
 
+__declspec(dllexport) void RuxnLensArm(HANDLE handle, const struct lens_present *p)
+{
+	lens_arm(handle, p);
+}
+
 __declspec(dllexport) void RuxnLensFlush(BOOL all)
 {
 	lens_flush_faults(all);
