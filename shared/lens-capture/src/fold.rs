@@ -177,6 +177,10 @@ struct Timeline {
 struct Frames {
     // All processes share the same caps for frame history and completed work.
     timelines: BTreeMap<u32, Timeline>,
+    // Counts and last QPC need no timeline. Keep counting even after a
+    // timeline fills or the event arrives too late to fold.
+    activity: HashMap<u32, (u64, u64)>,
+    untracked_presents: u64,
     count: usize,
     presents_dropped: u64,
     open_places: usize,
@@ -234,6 +238,24 @@ impl Timeline {
 }
 
 impl Frames {
+    fn note_present(&mut self, pid: u32, at: u64) {
+        const MAX_COUNTS: usize = 65_536;
+        if self.activity.len() == MAX_COUNTS && !self.activity.contains_key(&pid) {
+            self.untracked_presents = self.untracked_presents.saturating_add(1);
+            return;
+        }
+        let (count, last) = self.activity.entry(pid).or_default();
+        *count = count.saturating_add(1);
+        *last = at.max(*last);
+    }
+
+    fn last_present_qpc(&self) -> Option<u64> {
+        // Break ties by the more recent present. If an untracked process
+        // could have drawn as many, we cannot rule out a hung main window.
+        let &(count, last) = self.activity.values().max()?;
+        (count > self.untracked_presents).then_some(last)
+    }
+
     fn present(&mut self, pid: u32, at: u64) -> bool {
         if self.count >= MAX_FRAMES
             || (self.timelines.len() >= MAX_PRESENTERS && !self.timelines.contains_key(&pid))
@@ -375,6 +397,9 @@ impl FrameFolder {
         if let FoldEvent::Switch { old: old @ Some(_), new: new @ Some(_) } = event {
             self.push_for(pid, at, FoldEvent::Switch { old, new: None }, place_of);
             return self.push_for(pid, at, FoldEvent::Switch { old: None, new }, place_of);
+        }
+        if matches!(event, FoldEvent::Present) {
+            self.frames.note_present(pid, at);
         }
         if self.counted.is_some_and(|counted| at < counted) {
             self.dropped = self.dropped.saturating_add(1);
@@ -646,6 +671,7 @@ impl FrameFolder {
                 normal_share: share(spent.total(), all),
             });
             return FrameProfileReport {
+                last_present_qpc: self.frames.last_present_qpc(),
                 presents_dropped: self.frames.presents_dropped,
                 hotspots: rank(hotspots.collect(), false),
                 ..FrameProfileReport::default()
@@ -697,7 +723,7 @@ impl FrameFolder {
             normal_share: share(normal.total(), all_normal),
         });
         FrameProfileReport {
-            last_present_qpc: self.frames.timelines.values().filter_map(|t| t.done.last().copied()).max(),
+            last_present_qpc: self.frames.last_present_qpc(),
             presents_dropped: self.frames.presents_dropped,
             hotspots: rank(hotspots.collect(), true),
             slow_frame_count: frames.spikes,

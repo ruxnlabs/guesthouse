@@ -78,11 +78,14 @@ fn a_game_that_drew_until_its_time_was_up_did_not_hang() {
         let lens = result.lens.unwrap();
         // The stacks are there in any case.
         assert!(lens.lens_events.iter().any(|event| event["kind"] == "hang.stacks"));
-        lens.lens_digest.unwrap().signal
+        let digest = lens.lens_digest.unwrap();
+        assert_eq!(digest.next.as_deref(), Some("inspect hang.stacks"));
+        digest.signal
     };
     assert_eq!(signal(Some(19_980), Missing::default()), LensSignal::Quiet);
-    assert_eq!(signal(Some(18_500), Missing::default()), LensSignal::Quiet);
-    assert_eq!(signal(Some(18_499), Missing::default()), LensSignal::Hang);
+    assert_eq!(signal(Some(19_500), Missing { notes: &["no vPMU"], is_blind: false }), LensSignal::Quiet);
+    assert_eq!(signal(Some(19_499), Missing::default()), LensSignal::Hang);
+    assert_eq!(signal(Some(20_001), Missing::default()), LensSignal::Hang);
     assert_eq!(signal(None, Missing::default()), LensSignal::Hang);
 }
 
@@ -702,6 +705,30 @@ fn frame_reads_follow_the_same_sample_even_under_the_wire_limit() {
             assert_eq!(matching.count(), 4);
         }
     }
+}
+
+#[test]
+fn an_unclear_fault_is_more_useful_than_the_note_about_missing_samples() {
+    let mut res = ExecResultPayload::default();
+    let mut g = Graphics::default();
+    g.faults.driver_fault(42, 100, &[1, 3, 1, 0, 0, 0, 0]);
+    finalize_capture(
+        "r",
+        "vm",
+        33.3,
+        ClockSync::default(),
+        &FrameProfileReport::default(),
+        None,
+        g,
+        None,
+        None,
+        EtwDropStats::default(),
+        Missing { notes: &["no vPMU"], is_blind: false },
+        &mut res,
+    );
+    let lens = res.lens.unwrap();
+    assert!(lens.lens_events.iter().any(|e| e["kind"] == STATUS_KIND));
+    assert_eq!(lens.lens_digest.unwrap().next.as_deref(), Some("inspect render.fault"));
 }
 
 #[test]

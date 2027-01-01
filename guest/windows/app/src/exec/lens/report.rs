@@ -65,15 +65,16 @@ pub struct Missing<'a> {
     pub is_blind: bool,
 }
 
-/// How long before the end of a command its last frame may be for it to have drawn until then. Its threads are
-/// held for a moment before, so that their stacks can be read.
-const DREW_LATELY_MS: u64 = 1_500;
+/// A short pause while taking stacks can interrupt a running game.
+const DREW_LATELY_MS: u64 = 500;
 
 /// Whether the command still drew when its time was up.
 fn drew_to_the_end(frames: &FrameProfileReport, clock: &ClockSync) -> bool {
     frames.last_present_qpc.is_some_and(|last| {
         let ticks = u128::from(clock.qpc_end.saturating_sub(last));
-        clock.qpc_freq > 0 && ticks * 1000 <= u128::from(DREW_LATELY_MS) * u128::from(clock.qpc_freq)
+        (clock.qpc_start..=clock.qpc_end).contains(&last)
+            && clock.qpc_freq > 0
+            && ticks * 1000 <= u128::from(DREW_LATELY_MS) * u128::from(clock.qpc_freq)
     })
 }
 
@@ -248,10 +249,11 @@ pub fn finalize_capture(
         ));
     }
 
-    // Threads that do nothing are no hang by themselves, only a command that didn't end in its time is.
-    // Nor is one that drew frames until it was ended, as a game does.
-    let hang_detected =
-        result.error == Some(ExecError::Timeout) && !drew_to_the_end(frame_report, &clock_sync);
+    // A game can keep drawing while its logic hangs. This looks just like
+    // a game running until timeout, so still point to the stacks when
+    // there is no other finding.
+    let timed_out = result.error == Some(ExecError::Timeout);
+    let hang_detected = timed_out && !drew_to_the_end(frame_report, &clock_sync);
     if let Some(hang) = hang_report {
         if hang_detected {
             primary_id.get_or_insert_with(|| hang.event_id.clone());
@@ -446,10 +448,12 @@ pub fn finalize_capture(
         Some("inspect vram.alloc".to_owned())
     } else if program_failed && packed.iter().any(|e| e["kind"] == "frame.profile") {
         Some("inspect frame.profile".to_owned())
-    } else if packed.iter().any(|e| e["kind"] == STATUS_KIND) {
-        Some(format!("inspect {STATUS_KIND}"))
     } else if !hang_detected && packed.iter().any(|e| e["kind"] == "render.fault") {
         Some("inspect render.fault".to_owned())
+    } else if timed_out && packed.iter().any(|e| e["kind"] == "hang.stacks") {
+        Some("inspect hang.stacks".to_owned())
+    } else if packed.iter().any(|e| e["kind"] == STATUS_KIND) {
+        Some(format!("inspect {STATUS_KIND}"))
     } else {
         None
     };

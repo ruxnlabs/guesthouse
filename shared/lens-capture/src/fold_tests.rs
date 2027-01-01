@@ -563,9 +563,34 @@ fn a_truncated_profile_reports_how_many_presents_were_omitted() {
         folder.push(MS * i, FoldEvent::Present, &mut innermost);
     }
     folder.finish(&mut innermost);
+    assert_eq!(folder.report(name_of).last_present_qpc, Some(6 * MS));
     let data = folder.report(name_of).to_event_data(33.3);
     assert_eq!(data["presents_dropped"], 5);
     assert_eq!(data["frames"]["count"], 1);
     let complete = report([(MS, FoldEvent::Present), (3 * MS, FoldEvent::Present)]);
     assert!(complete.to_event_data(33.3).get("presents_dropped").is_none());
+}
+
+#[test]
+fn the_busiest_presenter_can_stop_while_the_launcher_keeps_drawing() {
+    let mut folder = FrameFolder::default();
+    for (pid, at) in [(7, 1), (7, 2), (7, 3), (8, 4), (8, 6)] {
+        folder.push_for(pid, at * MS, FoldEvent::Present, &mut innermost);
+    }
+    folder.finish(&mut innermost);
+    assert_eq!(folder.report(name_of).last_present_qpc, Some(3 * MS));
+}
+
+#[test]
+fn the_main_presenter_can_arrive_after_all_the_timelines_filled() {
+    let mut folder = FrameFolder::default();
+    for pid in 1..=MAX_PRESENTERS as u32 {
+        folder.push_for(pid, MS, FoldEvent::Present, &mut innermost);
+    }
+    for i in [3, 2, 4] {
+        folder.push_for(999, MS * i, FoldEvent::Present, &mut innermost);
+    }
+    folder.finish(&mut innermost);
+    assert_eq!(folder.report(name_of).last_present_qpc, Some(4 * MS));
+    assert_eq!(report([(MS, FoldEvent::Present)]).last_present_qpc, Some(MS));
 }
