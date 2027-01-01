@@ -25,7 +25,7 @@ pub fn birth_or_arrival(pid: u32) -> u64 {
     creation(pid).unwrap_or(arrival)
 }
 
-fn creation(pid: u32) -> Option<u64> {
+pub fn creation(pid: u32) -> Option<u64> {
     use super::clock::{creation_qpc, filetime_ticks_to_unix_ns, guest_now_ns, query_qpc, query_qpc_freq};
     use windows_sys::Win32::Foundation::FILETIME;
     // SAFETY: this process handle is owned immediately and kept through GetProcessTimes.

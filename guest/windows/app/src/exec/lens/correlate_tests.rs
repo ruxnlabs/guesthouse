@@ -153,6 +153,7 @@ fn a_second_process_with_the_same_pid_is_reported_instead_of_joining_timelines()
     assert!(raw.admit(GAME, 4, 6, 1000));
     raw.retire(GAME, 10);
     assert!(!raw.admit(GAME, 4, 12, 1000));
+    raw.admit_snapshot(GAME, None, 12, 1000);
     assert!(raw.etw_errors.is_empty());
     assert!(!raw.admit(GAME, 11, 14, 1000));
     assert!(!raw.owns(GAME, 14));

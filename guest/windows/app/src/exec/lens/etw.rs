@@ -18,7 +18,7 @@ use super::etw_session::{
     start_kernel_session, start_render_session, stop_leftover, stop_session,
 };
 use super::gpu_pids::update_alive;
-use super::processes::{birth_or_arrival, each_thread, image_path_of, modules_of};
+use super::processes::{birth_or_arrival, creation, each_thread, image_path_of, modules_of};
 use super::symbols::normalize_local_pe_path;
 use crate::broker::windows::sys::join_within;
 use crate::exec::control::{lock, try_lock_until};
@@ -279,13 +279,16 @@ impl EtwLease {
         let new: HashSet<u32> = match read(&self.subscribers).runs.get(&self.run_id) {
             Some(run) => {
                 let raw = lock(&run.raw);
-                pids.iter().copied().filter(|&pid| raw.needs_admission(pid)).collect()
+                pids.iter()
+                    .copied()
+                    .filter(|&pid| raw.needs_admission(pid, run.polled.contains(&pid)))
+                    .collect()
             }
             None => HashSet::new(),
         };
         // Windows takes a while for this and for the modules, so no event has to wait for it. The processes and
         // their threads get known together, as a switch of threads only names the threads.
-        let births: Vec<_> = new.iter().map(|&pid| (pid, birth_or_arrival(pid))).collect();
+        let births: Vec<_> = new.iter().map(|&pid| (pid, creation(pid))).collect();
         let threads = if new.is_empty() { Vec::new() } else { threads_of(&new) };
         let mut unknown = Vec::new();
         if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id) {
@@ -299,7 +302,7 @@ impl EtwLease {
             }
             run.polled.extend(pids);
             for (pid, born) in births {
-                raw.admit(pid, born, now, freq);
+                raw.admit_snapshot(pid, born, now, freq);
             }
             update_alive(&mut run.alive, pids);
             run.alive.retain(|&pid| raw.owns(pid, now));

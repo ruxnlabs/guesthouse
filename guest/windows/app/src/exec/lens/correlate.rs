@@ -107,8 +107,16 @@ impl RawCapture {
         self.early.retain(|&(_, at, _)| now.saturating_sub(at) <= freq.saturating_mul(5));
     }
 
-    pub fn needs_admission(&self, pid: u32) -> bool {
-        !self.pids.contains(&pid) || self.exited.contains_key(&pid)
+    pub fn needs_admission(&self, pid: u32, polled: bool) -> bool {
+        !self.pids.contains(&pid) || (!polled && self.exited.contains_key(&pid))
+    }
+
+    pub fn admit_snapshot(&mut self, pid: u32, born: Option<u64>, now: u64, freq: u64) {
+        // An old poll can be consumed after the job reported the exit.
+        // Failure to open the process is no evidence for a new lifetime.
+        if born.is_some() || !self.pids.contains(&pid) {
+            self.admit(pid, born.unwrap_or(now), now, freq);
+        }
     }
 
     pub fn admit(&mut self, pid: u32, born: u64, now: u64, freq: u64) -> bool {
