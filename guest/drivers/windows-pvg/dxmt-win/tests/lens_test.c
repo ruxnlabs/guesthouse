@@ -171,9 +171,13 @@ int main(void)
 	omitted("first");
 	omitted("second");
 	omitted("third");
+	// Another Present is between slots in its scan. The zero deadline
+	// is only a hint, even when the last device or the DLL goes away.
+	__atomic_store_n(&due_ms, 0, __ATOMIC_RELAXED);
 	lens_flush_faults(TRUE);
 	assert(events == 532 && payload[2] == 2 && !due_ms);
 	omitted("on unload");
+	__atomic_store_n(&due_ms, 0, __ATOMIC_RELAXED);
 	lens_unregister(FALSE);
 	assert(events == 533 && payload[2] == 1 && !due_ms);
 	assert(!registered && !lens_keywords);

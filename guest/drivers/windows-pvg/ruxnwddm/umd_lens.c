@@ -75,7 +75,7 @@ _Static_assert(sizeof(struct read_data) == 33, "Lens FrameRead layout");
 _Static_assert(sizeof(struct frame_data) == 37, "Lens FrameCommit layout");
 _Static_assert(FIELD_OFFSET(struct fault_data, detail) == 6, "Lens Fault layout");
 
-static void write_event(UCHAR opcode, ULONG keyword, const void *meta, ULONG size, const void *data, ULONG bytes)
+static void write_locked(UCHAR opcode, ULONG keyword, const void *meta, ULONG size, const void *data, ULONG bytes)
 {
 	const EVENT_DESCRIPTOR event = {0, 0, 11, 4, opcode, 0, keyword};
 	EVENT_DATA_DESCRIPTOR d[3];
@@ -85,12 +85,17 @@ static void write_event(UCHAR opcode, ULONG keyword, const void *meta, ULONG siz
 	EventDataDescCreate(&d[1], meta, size);
 	d[1].Reserved = 1; // event metadata
 	EventDataDescCreate(&d[2], data, bytes);
-	if (exiting())
-		return;
-	AcquireSRWLockShared(&emit_lock);
 	REGHANDLE h = __atomic_load_n(&registration, __ATOMIC_ACQUIRE);
 	if (h)
 		EventWriteTransfer(h, &event, NULL, NULL, 3, d);
+}
+
+static void write_event(UCHAR opcode, ULONG keyword, const void *meta, ULONG size, const void *data, ULONG bytes)
+{
+	if (exiting())
+		return;
+	AcquireSRWLockShared(&emit_lock);
+	write_locked(opcode, keyword, meta, size, data, bytes);
 	ReleaseSRWLockShared(&emit_lock);
 }
 
@@ -183,16 +188,18 @@ void lens_register(void)
 	}
 }
 
+static void flush_locked(BOOL all);
+
 void lens_unregister(BOOL process_exit)
 {
 	// At process exit the owner of any of these locks may have been killed.
-	if (!process_exit)
-		lens_flush_faults(TRUE);
 	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
 	if (process_exit)
 		return;
-	// FreeLibrary must drain a writer which already has the old handle.
+	// Wait for any repeats already taken out of the table but not yet
+	// written. No other writer can slip between this scan and the swap.
 	AcquireSRWLockExclusive(&emit_lock);
+	flush_locked(TRUE);
 	REGHANDLE h = __atomic_exchange_n(&registration, 0, __ATOMIC_ACQ_REL);
 	ReleaseSRWLockExclusive(&emit_lock);
 	if (h)
@@ -230,12 +237,10 @@ static void schedule(ULONG64 when)
 		__atomic_store_n(&due_ms, when, __ATOMIC_RELAXED);
 }
 
-void lens_fault(unsigned kind, const void *place, const char *detail)
+static void fault_locked(unsigned kind, const void *place, const char *detail)
 {
 	struct fault_data data;
 	ULONG start = (ULONG)(((ULONG_PTR)place >> 3) ^ (kind * 131u));
-	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR || exiting())
-		return;
 	AcquireSRWLockExclusive(&rate_lock);
 	ULONG64 now = GetTickCount64();
 	struct rate *r = &rates[RATE_SITES + kind - 1];
@@ -264,14 +269,39 @@ void lens_fault(unsigned kind, const void *place, const char *detail)
 	r->pending.count = 0;
 	ReleaseSRWLockExclusive(&rate_lock);
 	ULONG bytes = fault_payload(&data, kind, detail, count == 0xffffffffu ? count : count + 1);
-	write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, bytes);
+	write_locked(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, bytes);
 }
 
+void lens_fault(unsigned kind, const void *place, const char *detail)
+{
+	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR || exiting())
+		return;
+	AcquireSRWLockShared(&emit_lock);
+	if (lens_enabled(LENS_LIGHT))
+		fault_locked(kind, place, detail);
+	ReleaseSRWLockShared(&emit_lock);
+}
+
+// due_ms can be zero while a Present is partway through its scan. Only
+// Present uses the hint. The final scan always waits for outstanding writes.
 void lens_flush_faults(BOOL all)
 {
 	ULONG64 due = __atomic_load_n(&due_ms, __ATOMIC_RELAXED);
-	if (!due || exiting() || (!all && GetTickCount64() < due))
+	if ((!all && !due) || exiting())
 		return;
+	if (all) {
+		AcquireSRWLockExclusive(&emit_lock);
+		flush_locked(TRUE);
+		ReleaseSRWLockExclusive(&emit_lock);
+	} else if (GetTickCount64() >= due) {
+		AcquireSRWLockShared(&emit_lock);
+		flush_locked(FALSE);
+		ReleaseSRWLockShared(&emit_lock);
+	}
+}
+
+static void flush_locked(BOOL all)
+{
 	AcquireSRWLockExclusive(&rate_lock);
 	__atomic_store_n(&due_ms, 0, __ATOMIC_RELAXED);
 	for (unsigned i = 0; i < ARRAYSIZE(rates); ++i) {
@@ -288,7 +318,7 @@ void lens_flush_faults(BOOL all)
 		r->last = now;
 		r->pending.count = 0;
 		ReleaseSRWLockExclusive(&rate_lock);
-		write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, bytes);
+		write_locked(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, bytes);
 		AcquireSRWLockExclusive(&rate_lock);
 	}
 	ReleaseSRWLockExclusive(&rate_lock);
