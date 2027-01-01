@@ -36,6 +36,7 @@ const GUID_STACKWALK: GUID = GUID::from_u128(0xDEF2FE46_7BD6_4B80_BD94_F57FE20D0
 #[derive(Default)]
 pub struct Subscriber {
     pub track_vram: bool,
+    pub deep: bool,
     pub raw: Arc<Mutex<RawCapture>>,
     /// The processes that run now, the one that was seen last at the end.
     pub alive: Vec<u32>,
@@ -317,20 +318,32 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
         return;
     }
 
-    // Only record DXGI Present_Start (event ID 42, NOT Present_Stop ID 43) so that
-    // these are true frame-to-frame intervals rather than half-frame start/stop pairs.
-    if guid_eq(provider, GUID_DXGI) && event_id == 42 {
+    if guid_eq(provider, GUID_DXGI) && matches!(event_id, 42 | 43) {
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if raw.pids.contains(&pid) {
+            if !raw.pids.contains(&pid) {
+                continue;
+            }
+            if event_id == 42 {
                 sub.add_thread(tid, pid);
                 raw.fold(pid, qpc, FoldEvent::Present);
+            } else {
+                raw.faults.present_stop(pid, qpc, user_data);
             }
         }
         return;
     }
 
-    // Allocations are only read from `GUID_DXGKRNL`, never from `GUID_D3D11`.
+    if guid_eq(provider, super::etw_render::GUID_RUXNUMD_LENS) {
+        for sub in runs.values() {
+            let mut raw = lock(&sub.raw);
+            if raw.pids.contains(&pid) && opcode == super::etw_render::FAULT {
+                raw.faults.driver_fault(pid, qpc, user_data);
+            }
+        }
+        return;
+    }
+
     if guid_eq(provider, GUID_DXGKRNL)
         && let Some(alloc) = decode_dxgkrnl_alloc(rec, event_id, version, user_data)
     {

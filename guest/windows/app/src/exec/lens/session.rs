@@ -132,7 +132,7 @@ impl LensSession {
         if let (Ok(dumps), Some(program)) = (&mut dumps, program_of(command)) {
             dumps.watch(&program);
         }
-        let etw = EtwLease::acquire(&run_id, open.effective_slow_frame_ms(), track_vram, &[]);
+        let etw = EtwLease::acquire(&run_id, open.effective_slow_frame_ms(), track_vram, open.is_deep(), &[]);
         let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
         let mut notes: Vec<String> = why_blind.into_iter().collect();
         let mut is_blind = !notes.is_empty();
@@ -343,6 +343,7 @@ impl LensSession {
             self.note(err);
         }
         let drops = raw.drops;
+        let faults = std::mem::take(&mut raw.faults);
         let kosm_events = std::mem::take(&mut raw.kosm_region_events);
         let kosm_regions = self.track_vram.then(|| KosmRegionsReport {
             allocs_without_stack: count_without_stack(&kosm_events),
@@ -359,7 +360,7 @@ impl LensSession {
             clock_sync,
             &frames,
             vram.as_ref(),
-            Graphics { kosm_regions: kosm_regions.as_ref(), counter_error_ns },
+            Graphics { faults, kosm_regions: kosm_regions.as_ref(), counter_error_ns },
             hang.as_ref(),
             crash.as_ref(),
             drops,

@@ -99,6 +99,7 @@ pub fn finalize_result(
 #[derive(Default)]
 pub struct Graphics<'a> {
     pub kosm_regions: Option<&'a KosmRegionsReport>,
+    pub faults: super::etw_render::Faults,
     pub counter_error_ns: Option<[u64; 2]>,
 }
 
@@ -185,6 +186,28 @@ pub fn finalize_capture(
     const HIGH_VRAM_PEAK_BYTES: u64 = 256 * 1024 * 1024;
     let vram_cap = vram_summary.is_some_and(|v| v.cap_exceeded);
 
+    let mut faults = 0u64;
+    let mut kinds: Vec<_> = graphics.faults.0.into_iter().collect();
+    kinds.sort_by_key(|(_, f)| f.first_qpc);
+    for (what, fault) in kinds {
+        faults = faults.saturating_add(fault.count);
+        let ts = super::clock::qpc_to_unix_ns(fault.first_qpc, &clock_sync);
+        let id = make_event_id();
+        if !vram_cap && !hang_detected {
+            primary_id.get_or_insert_with(|| id.clone());
+        }
+        events.push(make_v1_event(
+            id,
+            ts,
+            Some(ts),
+            "guest",
+            vm_label,
+            "render.fault",
+            Some(fault.pid),
+            None,
+            json!({"what": what, "count": fault.count, "first_ts_ns": ts, "detail": fault.detail}),
+        ));
+    }
     let frame_stall = frame_report.frames.as_ref().is_some_and(|f| f.spikes > 0);
     if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() {
         let id = make_event_id();
@@ -192,7 +215,7 @@ pub fn finalize_capture(
             primary_id = Some(id.clone());
         }
         // Without frames the hotspots are where the whole run spent its time, which explains no crash or hang.
-        if own_frame.is_none() && !vram_cap && frame_report.frames.is_some() {
+        if own_frame.is_none() && !vram_cap && faults == 0 && frame_report.frames.is_some() {
             own_frame = frame_report
                 .hotspots
                 .iter()
@@ -310,17 +333,23 @@ pub fn finalize_capture(
     let (packed, packed_dropped) = pack_events(events);
     let total_dropped = packed_dropped.unwrap_or(0).saturating_add(etw_drops.total());
 
+    let program_failed =
+        !crash_detected && result.error.is_none() && result.exit_code.is_some_and(|code| code != 0);
     let next = if crash_detected {
         Some("inspect crash.dump".to_owned())
     } else if vram_cap {
         Some("inspect vram.alloc".to_owned())
     } else if hang_detected && hang_report.is_some() {
         Some("inspect hang.stacks".to_owned())
+    } else if faults != 0 && !hang_detected {
+        Some("inspect render.fault".to_owned())
     } else if frame_stall {
         Some("inspect frame.profile".to_owned())
     } else if vram_notable {
         Some("inspect vram.alloc".to_owned())
-    } else if !missing.notes.is_empty() {
+    } else if program_failed && packed.iter().any(|e| e["kind"] == "frame.profile") {
+        Some("inspect frame.profile".to_owned())
+    } else if packed.iter().any(|e| e["kind"] == STATUS_KIND) {
         Some(format!("inspect {STATUS_KIND}"))
     } else {
         None
@@ -333,18 +362,20 @@ pub fn finalize_capture(
     } else {
         frame_report.to_digest_hotspots(4)
     };
+    let next = next.filter(|hint| {
+        let kind = hint.strip_prefix("inspect ").unwrap_or("");
+        packed.iter().any(|event| event["kind"] == kind)
+    });
     let digest = build_digest(DigestInput {
         run_id: run_id.to_owned(),
         crash: crash_detected,
         gpu_stall: false,
         vram_cap,
         hang: hang_detected,
-        faults: 0,
+        faults,
         frame_stall,
         // A crash and a command that was ended have a word of their own.
-        program_failed: !crash_detected
-            && result.error.is_none()
-            && result.exit_code.is_some_and(|code| code != 0),
+        program_failed,
         is_blind: missing.is_blind,
         primary_id,
         exception,

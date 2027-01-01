@@ -523,3 +523,82 @@ fn finalize_result_emits_separate_vram_kosm_regions_and_keeps_vram_alloc_dxgkrnl
     );
     assert!(none_res.lens.unwrap().lens_events.iter().all(|e| e["kind"] != KOSM_REGIONS_EVENT_KIND));
 }
+
+fn with_graphics(
+    code: i64,
+    error: Option<ExecError>,
+    graphics: Graphics,
+    frames: &FrameProfileReport,
+) -> LensResult {
+    let mut res = ExecResultPayload { exit_code: Some(code), error, ..Default::default() };
+    let sync = ClockSync { guest_start_ns: 500, qpc_freq: 1_000_000_000, ..ClockSync::default() };
+    finalize_capture(
+        "r",
+        "win11",
+        33.3,
+        sync,
+        frames,
+        None,
+        graphics,
+        None,
+        None,
+        EtwDropStats::default(),
+        Missing::default(),
+        &mut res,
+    );
+    *res.lens.unwrap()
+}
+
+#[test]
+fn a_program_can_say_it_failed_without_a_windows_crash_or_anything_to_inspect() {
+    let empty = FrameProfileReport::default();
+    let digest = |code, error, frames: &FrameProfileReport| {
+        with_graphics(code, error, Graphics::default(), frames).lens_digest.unwrap()
+    };
+    let failed = digest(1, None, &empty);
+    assert_eq!((failed.signal, failed.primary_id, failed.next), (LensSignal::ProgramFailed, None, None));
+    assert_eq!(digest(0, None, &empty).signal, LensSignal::Quiet);
+    assert_eq!(digest(1, Some(ExecError::Timeout), &empty).signal, LensSignal::Hang);
+    assert_eq!(digest(1, Some(ExecError::Cancelled), &empty).signal, LensSignal::Quiet);
+    assert_eq!(digest(0xC000_0005, None, &empty).signal, LensSignal::Crash);
+    assert_eq!(digest(1, None, &frames_report(&[0, 40], None)).signal, LensSignal::FrameStall);
+    let framed = digest(1, None, &frames_report(&[0, 16], None));
+    assert_eq!(
+        (framed.signal, framed.next.as_deref()),
+        (LensSignal::ProgramFailed, Some("inspect frame.profile"))
+    );
+}
+
+#[test]
+fn render_faults_are_counted_by_kind_and_point_at_the_first_one() {
+    use guesthouse_lens_capture::{EventPriority, event_priority};
+    let graphics = || {
+        let mut g = Graphics::default();
+        g.faults.driver_fault(42, 30, &[1, 1, 3, 0, 0, 0, b'x', 0]);
+        g.faults.present_stop(43, 20, &0x887a_0005u32.to_le_bytes());
+        g.faults.present_stop(43, 40, &0x887a_0006u32.to_le_bytes());
+        g
+    };
+    let frames = frames_report(&[0, 60], None);
+    let lens = with_graphics(1, None, graphics(), &frames);
+    let d = lens.lens_digest.unwrap();
+    assert_eq!(
+        (d.signal, d.faults, d.next.as_deref()),
+        (LensSignal::RenderFault, Some(5), Some("inspect render.fault"))
+    );
+    let mut faults = lens.lens_events.iter().filter(|e| e["kind"] == "render.fault");
+    let first = faults.next().unwrap();
+    assert_eq!(first["id"], d.primary_id.unwrap());
+    assert_eq!(first["pid"], 43);
+    assert_eq!(first["data"]["what"], "device_lost");
+    assert_eq!(first["data"]["count"], 2);
+    assert_eq!(first["data"]["first_ts_ns"], 520);
+    assert_eq!(event_priority(first), EventPriority::High);
+    assert_eq!(faults.next().unwrap()["data"]["what"], "left_out");
+    assert!(faults.next().is_none());
+    let crash = with_graphics(0xC000_0005, None, graphics(), &frames).lens_digest.unwrap();
+    assert_eq!(
+        (crash.signal, crash.faults, crash.next.as_deref()),
+        (LensSignal::Crash, Some(5), Some("inspect crash.dump"))
+    );
+}

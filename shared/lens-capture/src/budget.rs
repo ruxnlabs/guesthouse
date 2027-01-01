@@ -28,7 +28,9 @@ pub fn event_priority(event: &Value) -> EventPriority {
     match kind {
         // A game can have hundreds of them, and each only leaves something out of the picture.
         "gpu.fault" if event["data"]["reason"] == "kosm_pipeline_refused" => EventPriority::Medium,
-        "crash.dump" | "hang.stacks" | "gpu.fault" | "gpu.queue_stall" | "lens.status" => EventPriority::High,
+        "crash.dump" | "hang.stacks" | "render.fault" | "gpu.fault" | "gpu.queue_stall" | "lens.status" => {
+            EventPriority::High
+        }
         "gpu.vram" => {
             let cap_exceeded = event.get("data").and_then(|d| d.get("cap_exceeded")).and_then(Value::as_bool);
             if cap_exceeded == Some(true) { EventPriority::High } else { EventPriority::Medium }

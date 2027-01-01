@@ -25,6 +25,7 @@ mod etw;
 mod etw_events;
 mod etw_kosm;
 mod etw_parse;
+mod etw_render;
 #[cfg(windows)]
 mod etw_session;
 mod etw_tdh;

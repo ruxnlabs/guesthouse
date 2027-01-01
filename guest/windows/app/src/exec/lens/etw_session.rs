@@ -144,6 +144,25 @@ pub fn enable_kosm_provider(gpu_handle: CONTROLTRACE_HANDLE) -> Result<(), Strin
     }
 }
 
+/// Enable before the command starts. Even a process over before the first
+/// poll can have failed to create a device. Filter by owner in the consumer.
+pub fn enable_render_provider(gpu_handle: CONTROLTRACE_HANDLE, deep: bool) -> bool {
+    let keywords = if deep { 3 } else { 1 };
+    // SAFETY: the provider GUID is constant, and no filters or stack are requested.
+    unsafe {
+        EnableTraceEx2(
+            gpu_handle,
+            &super::etw_render::GUID_RUXNUMD_LENS,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            keywords,
+            0,
+            0,
+            std::ptr::null(),
+        ) == ERROR_SUCCESS
+    }
+}
+
 /// Defers `EnableTraceEx2` on the GPU session until at least one target PID is present, and
 /// enables only DXGI/DxgKrnl Present & Allocation keyword bitmasks (never `u64::MAX`).
 pub fn refresh_gpu_pid_filter(gpu_handle: CONTROLTRACE_HANDLE, pids: &[u32]) -> Result<(), String> {

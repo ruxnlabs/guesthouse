@@ -12,8 +12,8 @@ use super::etw_parse::{
     refresh_gpu_filter_serialized, shutting_down_error, snapshot_gpu_filter_targets, stop_leftovers_if_idle,
 };
 use super::etw_session::{
-    GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, enable_kosm_provider, lost_by,
-    refresh_gpu_pid_filter, start_gpu_session, start_kernel_session, stop_leftover, stop_session,
+    GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, enable_kosm_provider, enable_render_provider,
+    lost_by, refresh_gpu_pid_filter, start_gpu_session, start_kernel_session, stop_leftover, stop_session,
 };
 use super::gpu_pids::update_alive;
 use super::processes::{each_thread, image_path_of, modules_of};
@@ -44,6 +44,7 @@ struct SharedHub {
     active_leases: usize,
     /// The processes that graphics' events are captured of now (`None` forces a full re-apply).
     gpu_pids: Option<Vec<u32>>,
+    render_deep: Option<bool>,
 }
 
 // SAFETY: the handles are Windows' numbers for the sessions, which any thread may use.
@@ -138,10 +139,16 @@ pub struct EtwLease {
 }
 
 impl EtwLease {
-    pub fn acquire(run_id: &str, slow_frame_ms: f64, track_vram: bool, pids: &[u32]) -> io::Result<Self> {
+    pub fn acquire(
+        run_id: &str,
+        slow_frame_ms: f64,
+        track_vram: bool,
+        deep: bool,
+        pids: &[u32],
+    ) -> io::Result<Self> {
         // Prepare initial per-run state outside `SESSION_LIFECYCLE` and `HUB` so slow Win32 process
         // inspection never contends with lifecycle or shutdown paths.
-        let mut run = Subscriber { track_vram, ..Subscriber::default() };
+        let mut run = Subscriber { track_vram, deep, ..Subscriber::default() };
         {
             let mut raw = lock(&run.raw);
             raw.pids = pids.iter().copied().collect();
@@ -217,6 +224,7 @@ impl EtwLease {
             }
             state.runs.insert(lease.run_id.clone(), run);
         }
+        watch_render_for(&lease.subscribers);
         watch_gpu_for(&lease.subscribers);
         Ok(lease)
     }
@@ -241,7 +249,11 @@ impl EtwLease {
             && lock(&run.raw).pids.insert(pid)
         {
             add_threads(&run.tid_to_pid, threads);
+            if !run.alive.contains(&pid) {
+                run.alive.push(pid);
+            }
         }
+        watch_gpu_for(&self.subscribers);
     }
 
     /// Takes in the processes the command has now.
@@ -322,6 +334,7 @@ impl EtwLease {
         }
         let run = write(&self.subscribers).runs.remove(&self.run_id);
         if still_active {
+            watch_render_for(&self.subscribers);
             // The remaining active leases get the filter slots this run freed.
             watch_gpu_for(&self.subscribers);
         } else {
@@ -345,6 +358,20 @@ impl Drop for EtwLease {
         if !self.is_over {
             self.end();
         }
+    }
+}
+
+/// The sessions are shared. Turn the frame keyword off again as soon as the
+/// last deep run ends. An absent provider leaves DXGI and the kernel alone.
+fn watch_render_for(subscribers: &Arc<Subscribers>) {
+    let _filter = lock(&GPU_FILTER);
+    let deep = read(subscribers).runs.values().any(|run| run.deep);
+    if let Some(hub) = lock(&HUB).as_mut()
+        && Arc::ptr_eq(&hub.subscribers, subscribers)
+        && hub.render_deep != Some(deep)
+        && enable_render_provider(hub.gpu_handle, deep)
+    {
+        hub.render_deep = Some(deep);
     }
 }
 
@@ -467,6 +494,7 @@ fn start_hub() -> Result<SharedHub, (io::Error, Option<JoinHandle<()>>)> {
             subscribers,
             active_leases: 0,
             gpu_pids: None,
+            render_deep: None,
         }),
         Err(error) => {
             stopping.store(true, Ordering::SeqCst);
