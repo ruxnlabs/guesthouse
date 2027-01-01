@@ -197,7 +197,6 @@ struct History {
 pub struct Ways {
     hold: u64,
     newest: u64,
-    ordered_through: u64,
     endpoints: BinaryHeap<Reverse<Endpoint>>,
     reads: VecDeque<(u32, Commit, FrameRead)>,
     pending: VecDeque<Present>,
@@ -236,10 +235,6 @@ impl Ways {
         while self.endpoints.len() > 2 * PENDING || self.endpoints.peek().is_some_and(|e| e.0.qpc <= through)
         {
             let Reverse(e) = self.endpoints.pop().unwrap();
-            if e.qpc < self.ordered_through {
-                continue;
-            }
-            self.ordered_through = e.qpc;
             if e.stop {
                 self.finish_call(e.pid, e.tid, e.qpc);
             } else {
@@ -249,6 +244,11 @@ impl Ways {
     }
 
     fn open_call(&mut self, pid: u32, tid: u32, start: u64) {
+        // A buffer later than the reorder window cannot move this
+        // process's clock backwards or close a newer call.
+        if self.history.get(&pid).and_then(|h| h.last_start).is_some_and(|last| start < last) {
+            return;
+        }
         // A missing stop cannot leave an older call open across another
         // present on this thread. Closed entries may still await a commit.
         self.pending.retain(|p| p.pid != pid || p.tid != tid || p.end.is_some());
