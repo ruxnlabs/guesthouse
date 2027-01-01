@@ -110,6 +110,8 @@ fi
 cp "$src/pvg_texture_limits.hpp" "$out/src/src/d3d12/"
 # The part of a large buffer that 27-texel-buffer-window.diff makes a view of.
 cp "$src/pvg_texel_window.hpp" "$out/src/src/d3d12/"
+# The depth slices of a volume that 80-volume-views.diff shows.
+cp "$src/pvg_depth_range.hpp" "$out/src/src/d3d12/"
 
 # Source overlays for the native Windows sharing path in the patched DXMT.
 cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
