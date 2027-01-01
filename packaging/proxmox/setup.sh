@@ -31,6 +31,9 @@
 PROXMOX_REPO=https://pkg.ruxn.com/proxmox
 PROXMOX_REPO_PATTERN='pkg[.]ruxn[.]com/proxmox/?([[:space:]]|$)'
 GPUPV_SOURCES=/etc/apt/sources.list.d/guesthouse-gpupv.sources
+# The words after Enabled: that apt reads as no, in any case (StringToBool in its strutl.cc). Proxmox's web
+# interface writes false.
+APT_OFF='^(no|false|without|off|disable|0)$'
 PKG_KEY_URL=https://pkg.ruxn.com/ruxn-pkg.gpg
 PKG_KEY_FINGERPRINT=80BE19F31995110352B875E22425E7C41C3ACA45
 PKG_KEYRING=/etc/apt/keyrings/ruxn-pkg.gpg
@@ -82,7 +85,7 @@ sources_text() {
 }
 
 # The enabled sources whose URIs match the pattern, one "file suite..." for each. A .list file has a deb line
-# for each, and a .sources file stanzas split by blank lines, where Enabled: no turns one off.
+# for each, and a .sources file stanzas split by blank lines, where Enabled: with a word of APT_OFF turns one off.
 sources_of() {
     for list in "$(file /etc/apt/sources.list)" "$(file /etc/apt/sources.list.d)"/*.list; do
         [ -f "$list" ] || continue
@@ -95,9 +98,9 @@ sources_of() {
     done
     for sources in "$(file /etc/apt/sources.list.d)"/*.sources; do
         [ -f "$sources" ] || continue
-        awk -v name="${sources#"$ROOT"}" -v pattern="$1" '
+        awk -v name="${sources#"$ROOT"}" -v pattern="$1" -v off="$APT_OFF" '
             function stanza() {
-                if (uris ~ pattern && tolower(enabled) != "no")
+                if (uris ~ pattern && enabled !~ off)
                     print name, suites
                 uris = ""
                 suites = ""
@@ -107,7 +110,7 @@ sources_of() {
             /^#/ { next }
             tolower($1) == "uris:" { uris = $0 }
             tolower($1) == "suites:" { suites = $0; sub(/^[^:]*:[[:space:]]*/, "", suites) }
-            tolower($1) == "enabled:" { enabled = $2 }
+            tolower($0) ~ /^enabled:/ { enabled = tolower($0); gsub(/^[^:]*:[[:space:]]*|[[:space:]]+$/, "", enabled) }
             END { stanza() }
         ' "$sources"
     done

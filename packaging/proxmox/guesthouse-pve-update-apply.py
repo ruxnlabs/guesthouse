@@ -15,6 +15,8 @@ PROXMOX_REPO_RE = re.compile(r"pkg\.ruxn\.com/proxmox(?:/|$|\s)")
 OWN_REPO_RE = re.compile(r"pkg\.ruxn\.com/guesthouse/apt(?:/|$|\s)")
 GPUPV_SOURCES = "/etc/apt/sources.list.d/guesthouse-gpupv.sources"
 OWN_SOURCES = "/etc/apt/sources.list.d/guesthouse.sources"
+# What apt reads as no after Enabled:, the same as APT_OFF in guesthouse-pve.sh.
+APT_OFF = {"no", "false", "without", "off", "disable", "0"}
 PKG_KEYRING = "/etc/apt/keyrings/ruxn-pkg.gpg"
 PIN = "/etc/apt/preferences.d/guesthouse-gpupv"
 HOST_LOG = "/var/log/guesthouse-pve.log"
@@ -112,7 +114,7 @@ def scan_sources(core, pattern):
                         key, value = line.split(":", 1)
                         fields[key.strip().lower()] = value.strip()
                 uris = fields.get("uris", "")
-                if uris and fields.get("enabled", "").lower() != "no" and pattern.search(uris):
+                if uris and fields.get("enabled", "").lower() not in APT_OFF and pattern.search(uris):
                     entries.append((rel, fields.get("suites", "")))
     return entries
 
