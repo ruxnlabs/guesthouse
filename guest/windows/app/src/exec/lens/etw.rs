@@ -6,8 +6,9 @@
 use super::ask::MAX_MODULES;
 use super::clock::{query_qpc, query_qpc_freq};
 use super::correlate::{RawCapture, RawModule};
-use super::etw_drain::{Flush, drain};
+use super::etw_drain::{Drain, Stream};
 use super::etw_events::{Consumer, MAX_TID_MAP, Subscriber, Subscribers, read, spawn_consumer, write};
+use super::etw_marker::Marker;
 use super::etw_parse::{
     SessionLostQuery, apply_gpu_filter_update, combine_session_lost, ensure_hub_unless_shutting_down,
     refresh_gpu_filter_serialized, shutting_down_error, snapshot_gpu_filter_targets, stop_leftovers_if_idle,
@@ -48,6 +49,7 @@ struct SharedHub {
     gpu_pids: Option<Vec<u32>>,
     render: io::Result<(CONTROLTRACE_HANDLE, Consumer)>,
     render_deep: Option<bool>,
+    marker: Arc<Marker>,
 }
 
 // SAFETY: the handles are Windows' numbers for the sessions, which any thread may use.
@@ -337,8 +339,7 @@ impl EtwLease {
         // Decrement `active_leases` and stop sessions (if last) strictly under `SESSION_LIFECYCLE`
         // and `HUB`, never locking `subscribers`, so a stalled ETW callback holding `subscribers`
         // can never block lifecycle calls or shutdown fallback.
-        let mut flushes = Vec::new();
-        let (mut lost, consumers, deadline) = {
+        let (mut lost, consumers, drain) = {
             let _lifecycle = lock(&SESSION_LIFECYCLE);
             let mut hub_guard = lock(&HUB);
             let should_stop = match hub_guard.as_mut() {
@@ -357,9 +358,9 @@ impl EtwLease {
                     (lost, consumers, None)
                 }
                 Some(false) => {
-                    let deadline = Instant::now() + Duration::from_millis(250);
-                    let lost = hub_guard.as_ref().unwrap().flush(&mut flushes);
-                    (lost, Vec::new(), Some(deadline))
+                    let hub = hub_guard.as_ref().unwrap();
+                    let drain = hub.begin_drain();
+                    (hub.lost(), Vec::new(), Some((drain, hub.marker.clone())))
                 }
                 None => (SessionLostQuery::default(), Vec::new(), None),
             }
@@ -369,13 +370,29 @@ impl EtwLease {
         for thread in consumers {
             let _ = thread.join();
         }
-        // Leave this run subscribed until all three consumers acknowledge
-        // the flush. Hold no lifecycle, filter or subscriber lock while waiting.
-        if let Some(until) = deadline {
-            drain(flushes, until, &mut lost);
+        let still_active = drain.is_some();
+        if let Some((drain, marker)) = drain {
+            // No lifecycle, filter, hub or subscriber lock during the wait
+            // or while advancing the clocks on otherwise idle processors.
+            drain.wait(&mut lost, |pending, every_cpu| {
+                marker.write(pending, every_cpu);
+                // The last other lease may already have stopped the hub.
+                // Never use a saved handle against a successor session.
+                if let Ok(guard) = HUB.try_lock()
+                    && let Some(hub) = guard.as_ref()
+                    && Arc::ptr_eq(&hub.subscribers, &self.subscribers)
+                    && !SHUTTING_DOWN.load(Ordering::SeqCst)
+                {
+                    for &stream in pending {
+                        if let Some((handle, _)) = hub.session(stream) {
+                            let _ = flush_session(stream.name(), handle);
+                        }
+                    }
+                }
+            });
         }
         let run = write(&self.subscribers).runs.remove(&self.run_id);
-        if deadline.is_some() {
+        if still_active {
             watch_render_for(&self.subscribers);
             // The remaining active leases get the filter slots this run freed.
             watch_gpu_for(&self.subscribers);
@@ -462,30 +479,30 @@ fn watch_gpu_for(subscribers: &Arc<Subscribers>) {
 }
 
 impl SharedHub {
-    fn flush(&self, flushes: &mut Vec<Flush>) -> SessionLostQuery {
-        let mut lost = SessionLostQuery::default();
-        let mut flush = |name, handle, consumer: &Consumer, optional| {
-            let counts = flush_session(name, handle).map(|c| {
-                flushes.push(Flush {
-                    name,
-                    optional,
-                    written: c.written,
-                    progress: consumer.progress.clone(),
-                });
-                c.lost
-            });
-            if optional {
-                lost.include_optional(name, counts, "flush");
-            } else {
-                lost.include(name, counts, "flush");
-            }
-        };
-        flush(KERNEL_SESSION_NAME, self.kernel_handle, &self.kernel_consumer, false);
-        flush(GPU_SESSION_NAME, self.gpu_handle, &self.gpu_consumer, false);
-        if let Ok((handle, consumer)) = &self.render {
-            flush(RENDER_SESSION_NAME, *handle, consumer, true);
+    fn session(&self, stream: Stream) -> Option<(CONTROLTRACE_HANDLE, &Consumer)> {
+        match stream {
+            Stream::Render => self.render.as_ref().ok().map(|(h, c)| (*h, c)),
+            Stream::Gpu => Some((self.gpu_handle, &self.gpu_consumer)),
+            Stream::Kernel => Some((self.kernel_handle, &self.kernel_consumer)),
         }
-        lost
+    }
+
+    fn begin_drain(&self) -> Drain {
+        let mut drain = Drain::new();
+        for stream in [Stream::Render, Stream::Gpu, Stream::Kernel] {
+            let Some((handle, consumer)) = self.session(stream) else { continue };
+            // Move existing records to the consumer before stamping the
+            // boundary. A later callback confirms delivery, even if a flush
+            // has to be retried. The kernel supplies its own later events.
+            let _ = flush_session(stream.name(), handle);
+            let marked = self.marker.enabled(stream);
+            drain.watch(stream, &consumer.progress, query_qpc(), marked);
+            if marked {
+                self.marker.write(&[stream], false);
+            }
+            let _ = flush_session(stream.name(), handle);
+        }
+        drain
     }
 
     fn lost(&self) -> SessionLostQuery {
@@ -584,7 +601,9 @@ fn start_hub() -> Result<SharedHub, (io::Error, Option<JoinHandle<()>>)> {
                 threads.push(consumer.1);
                 Ok((handle, consumer.0))
             });
+            let marker = Arc::new(Marker::new(render.as_ref().ok().map(|(h, _)| *h), gpu_handle));
             Ok(SharedHub {
+                marker,
                 render,
                 kernel_handle,
                 gpu_handle,

@@ -29,9 +29,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::GUID;
 
-pub const KERNEL_SESSION_NAME: &str = "GuesthouseLensKernel";
-pub const GPU_SESSION_NAME: &str = "GuesthouseLensGpu";
-pub const RENDER_SESSION_NAME: &str = "GuesthouseLensRender";
+pub use super::etw_drain::{GPU_SESSION_NAME, KERNEL_SESSION_NAME, RENDER_SESSION_NAME};
 /// The most processes Windows filters a provider's events for.
 pub const MAX_PIDS_FILTER: usize = 8;
 
@@ -325,7 +323,7 @@ fn enable_system_profile_privilege() {
 
 /// Goes by the session's handle alone. With a name Windows would take whichever session has that now, and
 /// that can be another agent's.
-fn control_session(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> Result<Counts, u32> {
+fn control_session(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> Result<(u32, u32), u32> {
     let mut buf = props_buffer(&wide(name), 0, 0, None);
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
     // SAFETY: `buf` is 8-byte aligned and sized for `EVENT_TRACE_PROPERTIES` + trailing name.
@@ -335,32 +333,21 @@ fn control_session(name: &str, handle: CONTROLTRACE_HANDLE, code: u32) -> Result
     }
     // SAFETY: `ControlTraceW` populated `EVENT_TRACE_PROPERTIES`.
     let props = unsafe { &*buf.as_ptr().cast::<EVENT_TRACE_PROPERTIES>() };
-    Ok(Counts {
-        lost: (props.EventsLost, props.LogBuffersLost.saturating_add(props.RealTimeBuffersLost)),
-        written: props.BuffersWritten,
-    })
+    Ok((props.EventsLost, props.LogBuffersLost.saturating_add(props.RealTimeBuffersLost)))
 }
 
-pub struct Counts {
-    pub lost: (u32, u32),
-    pub written: u32,
-}
-
-pub fn flush_session(name: &str, session: CONTROLTRACE_HANDLE) -> Result<Counts, u32> {
-    control_session(name, session, EVENT_TRACE_CONTROL_FLUSH)?;
-    // Snapshot the controller's counters after the flush. A busy session
-    // may already have written another buffer by then.
-    control_session(name, session, EVENT_TRACE_CONTROL_QUERY)
+pub fn flush_session(name: &str, session: CONTROLTRACE_HANDLE) -> Result<(), u32> {
+    control_session(name, session, EVENT_TRACE_CONTROL_FLUSH).map(|_| ())
 }
 
 /// How many events and buffers the session lost so far, or the raw Win32 error from `ControlTraceW`.
 pub fn lost_by(name: &str, session: CONTROLTRACE_HANDLE) -> Result<(u32, u32), u32> {
-    control_session(name, session, EVENT_TRACE_CONTROL_QUERY).map(|c| c.lost)
+    control_session(name, session, EVENT_TRACE_CONTROL_QUERY)
 }
 
 /// Stops the session, and says what it lost in all, or the raw Win32 error from `ControlTraceW`.
 pub fn stop_session(name: &str, session: CONTROLTRACE_HANDLE) -> Result<(u32, u32), u32> {
-    control_session(name, session, EVENT_TRACE_CONTROL_STOP).map(|c| c.lost)
+    control_session(name, session, EVENT_TRACE_CONTROL_STOP)
 }
 
 /// Stops the session of this name that an agent left behind, if there is one.

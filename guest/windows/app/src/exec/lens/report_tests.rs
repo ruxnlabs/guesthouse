@@ -833,3 +833,15 @@ fn keep_eight_slowest_per_process_with_their_reads_in_time_order() {
     }
     assert_eq!(frames.len(), reads.len());
 }
+
+#[test]
+fn shared_session_timings_are_diagnostic_only() {
+    let timing = "ETW delivery after 2 retries, Render 17 ms (marker, seen)";
+    let graphics = Graphics { drain_timing: Some(timing), ..Graphics::default() };
+    let lens = with_graphics(0, None, graphics, &FrameProfileReport::default());
+    let digest = lens.lens_digest.unwrap();
+    assert_eq!((digest.signal, digest.next), (LensSignal::Quiet, None));
+    let status = lens.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
+    assert_eq!(status["data"]["complete"], true);
+    assert_eq!(status["data"]["notes"][0], timing);
+}

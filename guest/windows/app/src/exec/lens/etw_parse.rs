@@ -596,10 +596,14 @@ pub struct SessionLostQuery {
     pub buffers_lost: u32,
     pub errors: Vec<String>,
     pub notes: Vec<String>,
+    pub timing: Option<String>,
 }
 
 impl SessionLostQuery {
     pub fn report(&self, raw: &mut RawCapture) {
+        if let Some(timing) = &self.timing {
+            raw.drain_timing = Some(timing.clone());
+        }
         for error in &self.errors {
             raw.record_etw_fault(error);
         }

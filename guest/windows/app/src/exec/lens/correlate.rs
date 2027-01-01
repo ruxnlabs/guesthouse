@@ -87,6 +87,8 @@ pub struct RawCapture {
     pub etw_errors: Vec<String>,
     /// True when a runtime ETW failure left this capture blind to kernel or graphics events.
     pub etw_blind: bool,
+    /// Elapsed time until each overlapping session confirmed delivery.
+    pub drain_timing: Option<String>,
 }
 
 impl RawCapture {

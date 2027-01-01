@@ -363,6 +363,7 @@ impl LensSession {
             process: replay_kosm_region_events_named(kosm_events, &names, &clock_sync),
             adapter: self.kosm_adapter.summary(),
         });
+        let drain_timing = raw.drain_timing.take();
         let (frames, vram) = raw.reports(&names, &clock_sync, self.track_vram);
         let notes: Vec<&str> = self.notes.iter().map(String::as_str).collect();
         let mut data = Box::new(ExecResultPayload { exit_code, error, ..Default::default() });
@@ -373,7 +374,13 @@ impl LensSession {
             clock_sync,
             &frames,
             vram.as_ref(),
-            Graphics { faults, ways, kosm_regions: kosm_regions.as_ref(), counter_error_ns },
+            Graphics {
+                faults,
+                ways,
+                kosm_regions: kosm_regions.as_ref(),
+                counter_error_ns,
+                drain_timing: drain_timing.as_deref(),
+            },
             hang.as_ref(),
             crash.as_ref(),
             drops,

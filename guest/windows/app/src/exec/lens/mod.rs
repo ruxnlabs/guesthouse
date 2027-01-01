@@ -25,6 +25,8 @@ mod etw_drain;
 #[cfg(windows)]
 mod etw_events;
 mod etw_kosm;
+#[cfg(windows)]
+mod etw_marker;
 mod etw_parse;
 mod etw_render;
 #[cfg(windows)]

@@ -140,7 +140,6 @@ pub fn spawn_consumer(
     logfile.Anonymous1.ProcessTraceMode =
         PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     logfile.Anonymous2.EventRecordCallback = Some(on_event_record);
-    logfile.BufferCallback = Some(on_buffer);
     logfile.Context = Arc::as_ptr(&context).cast_mut().cast();
 
     // SAFETY: `logfile` points to live `name_w` and callback for `OpenTraceW`.
@@ -154,8 +153,9 @@ pub fn spawn_consumer(
         // SAFETY: the context stays alive on this thread until ProcessTrace
         // returns and both callbacks have stopped.
         let err = unsafe { ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null()) };
-        context.progress.ended();
-        if let Some(note) = classify_process_trace_exit(&session, err, stopping.load(Ordering::SeqCst)) {
+        let failure = classify_process_trace_exit(&session, err, stopping.load(Ordering::SeqCst));
+        context.progress.ended(failure.is_none());
+        if let Some(note) = failure {
             let mut state = write(&context.subscribers);
             if session == super::etw_session::RENDER_SESSION_NAME {
                 for run in state.runs.values() {
@@ -177,17 +177,6 @@ pub fn spawn_consumer(
     Ok((Consumer { handle: consumer, progress }, thread))
 }
 
-// ETW calls this only after delivering all the events in a buffer.
-unsafe extern "system" fn on_buffer(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
-    // SAFETY: ProcessTrace supplies the logfile and our context for this callback.
-    if let Some(log) = unsafe { logfile.as_ref() }
-        && let Some(ctx) = unsafe { log.Context.cast::<Context>().as_ref() }
-    {
-        ctx.progress.delivered(log.BuffersRead);
-    }
-    1 // continue processing
-}
-
 unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
@@ -199,14 +188,23 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     }
     // SAFETY: the consumer thread holds the context until ProcessTrace returns.
     let ctx = unsafe { &*rec.UserContext.cast::<Context>() };
+    let hdr = &rec.EventHeader;
+    let qpc = hdr.TimeStamp.max(0) as u64;
+    if guid_eq(hdr.ProviderId, super::etw_marker::PROVIDER) {
+        if hdr.ProcessId == std::process::id() && hdr.EventDescriptor.Id == super::etw_marker::ID {
+            ctx.progress.observe(qpc, true);
+        }
+        return;
+    }
+    // ProcessTrace calls us serially per consumer. Every preceding
+    // callback for this stream has already finished folding its event.
+    ctx.progress.observe(qpc, false);
     let state = read(&ctx.subscribers);
     if state.runs.is_empty() {
         return;
     }
     let runs = &state.runs;
 
-    let hdr = &rec.EventHeader;
-    let qpc = hdr.TimeStamp.max(0) as u64;
     let pid = hdr.ProcessId;
     let tid = hdr.ThreadId;
     let provider = hdr.ProviderId;

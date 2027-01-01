@@ -116,6 +116,7 @@ pub struct Graphics<'a> {
     pub faults: super::etw_render::Faults,
     pub ways: Vec<FrameWay>,
     pub counter_error_ns: Option<[u64; 2]>,
+    pub drain_timing: Option<&'a str>,
 }
 
 // Keep a frame and its readers together, including on the last thinning
@@ -414,7 +415,9 @@ pub fn finalize_capture(
         ));
     }
 
-    if !missing.notes.is_empty() {
+    if !missing.notes.is_empty() || graphics.drain_timing.is_some() {
+        let mut notes = missing.notes.to_vec();
+        notes.extend(graphics.drain_timing);
         events.push(make_v1_event(
             make_event_id(),
             clock_sync.guest_end_ns,
@@ -424,7 +427,7 @@ pub fn finalize_capture(
             STATUS_KIND,
             None,
             None,
-            json!({ "complete": false, "notes": missing.notes }),
+            json!({ "complete": missing.notes.is_empty() && !missing.is_blind, "notes": notes }),
         ));
     }
     let (mut packed, packed_dropped) = pack_events(events);
@@ -452,7 +455,7 @@ pub fn finalize_capture(
         Some("inspect render.fault".to_owned())
     } else if timed_out && packed.iter().any(|e| e["kind"] == "hang.stacks") {
         Some("inspect hang.stacks".to_owned())
-    } else if packed.iter().any(|e| e["kind"] == STATUS_KIND) {
+    } else if !missing.notes.is_empty() && packed.iter().any(|e| e["kind"] == STATUS_KIND) {
         Some(format!("inspect {STATUS_KIND}"))
     } else {
         None

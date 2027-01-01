@@ -126,8 +126,16 @@ the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
 Lens uses a separate `GuesthouseLensRender` ETW session for this provider so
 its system-wide traffic has its own per-processor buffers. If the session is
 unavailable, `lens.status` says so and DXGI and kernel capture continue.
-When a run ends while another continues, Lens flushes all active sessions
-and allows their consumers up to 250 ms in total to finish the buffers.
+When a run ends while another continues, Lens flushes the active sessions,
+starting with the driver. It sends its own empty marker to the driver and
+GPU sessions and waits for each consumer to see a marker beyond the flush.
+The kernel uses its next event's QPC, as does a session where Windows
+could not enable the marker. The three waits overlap and have one 500 ms
+deadline. The first retry also advances idle processors on guests with one
+processor group. The capture thread then restores its original affinity.
+In `lens.status`, the ETW delivery note gives elapsed milliseconds per
+session since the start of the drain. A timeout names the stream that did
+not confirm delivery. Data already received is kept.
 
 Early faults can precede a job notification. The agent holds up to 64 for
 five seconds, at most eight per PID. Events must follow both the start of
