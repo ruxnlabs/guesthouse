@@ -723,13 +723,17 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		break;
 	}
 	case WMTRenderCommandSetTessellationFactorBuffer:
+		note_enc_drop("dropped tessellation factors: Metal 4 has no command for them");
+		break;
 	case WMTRenderCommandDrawPatches:
 	case WMTRenderCommandDrawPatchesIndirect:
+		note_enc_drop("dropped draw of patches: Metal 4 has no command for it");
+		break;
 	case WMTRenderCommandDXMTGeometryDraw:
 	case WMTRenderCommandDXMTGeometryDrawIndexed:
 	case WMTRenderCommandDXMTGeometryDrawIndirect:
 	case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
-		note_enc_drop("dropped tessellation/mesh/geometry command on Metal 4");
+		note_enc_drop("dropped draw with a geometry shader: not done on Metal 4");
 		break;
 	default:
 		wm_kosm_fail_cb(cb, "unsupported render command");
