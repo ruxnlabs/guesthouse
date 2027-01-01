@@ -1,8 +1,26 @@
 use super::*;
 use guesthouse_guest_exec::LensSignal;
 use guesthouse_lens_capture::{
-    CpuSample, FrameCorrelator, FrameWindow, MAX_DIGEST_BYTES, MAX_LENS_EVENTS_BYTES, VramTracker,
+    CorrelatedHotspot, FoldEvent, FrameFolder, Leaves, MAX_DIGEST_BYTES, MAX_LENS_EVENTS_BYTES, VramTracker,
 };
+
+/// Frames that were done at these milliseconds, with one wait from 10 to 20 ms at the place of this name.
+fn frames_report(done_ms: &[u64], waited_at: Option<&str>) -> FrameProfileReport {
+    const MS: u64 = 1_000_000;
+    let mut folder = FrameFolder::default();
+    let mut first = |addrs: &[u64]| addrs[0];
+    for &at in done_ms {
+        folder.push(at * MS, FoldEvent::Present, &mut first);
+    }
+    if waited_at.is_some() {
+        let out = FoldEvent::Switch { old: Some((1, Leaves::Waits)), new: None };
+        folder.push(10 * MS, out, &mut first);
+        folder.push(20 * MS, FoldEvent::Switch { old: None, new: Some(1) }, &mut first);
+        folder.push(20 * MS, FoldEvent::Stack { tid: 1, of: 20 * MS, addrs: vec![1] }, &mut first);
+    }
+    folder.finish(&mut first);
+    folder.report(|_| waited_at.unwrap_or_default().into())
+}
 
 fn hang() -> HangReport {
     HangReport {
@@ -75,16 +93,7 @@ fn is_canonical_guest_event_id(id: &str) -> bool {
 #[test]
 fn the_finalizer_keeps_to_its_schema_and_budgets() {
     // Finalizer packs crash + hang + frames + VRAM within strict digest and event budgets.
-    let mut corr = FrameCorrelator::new(33.3);
-    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 50_000_000 });
-    corr.add_sample(CpuSample {
-        ts_ns: 10_000_000,
-        pid: 9,
-        tid: 1,
-        weight_ms: 1.0,
-        frame: "game.exe!Tick".into(),
-    });
-    let frame_report = corr.analyze();
+    let frame_report = frames_report(&[0, 50], Some("game.exe!Tick"));
     let mut vram = VramTracker::new(Some(256 << 20));
     vram.on_alloc(9, 1, 128 << 20, 100, "game.exe!CreateTex".into());
     let vram_summary = vram.summary();
@@ -146,8 +155,9 @@ fn the_finalizer_keeps_to_its_schema_and_budgets() {
     assert!(res.clock_sync.is_some());
     assert_eq!(res.lens_events_dropped, Some(6));
     let fp = res.lens_events.iter().find(|e| e["kind"] == "frame.profile").unwrap();
-    assert_eq!(fp["data"]["events_lost"], 5);
+    assert_eq!(fp["data"]["events_lost"], 2);
     assert_eq!(fp["data"]["dropped_buffers"], 1);
+    assert_eq!(fp["data"]["cap_drops"], 3);
     assert!(fp["data"].get("etw_events_lost").is_none());
     assert!(res.lens_events.iter().any(|e| e["kind"] == "hang.stacks"));
     assert!(res.lens_events.iter().all(|e| e["kind"] != "hang.snapshot" && e["kind"] != "lens.drops"));
@@ -212,16 +222,7 @@ fn a_crash_without_a_dump_has_the_same_schema() {
 
 #[test]
 fn finalize_result_ignores_system_frames_when_selecting_frame_own_frame() {
-    let mut corr = FrameCorrelator::new(33.3);
-    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 50_000_000 });
-    corr.add_sample(CpuSample {
-        ts_ns: 10_000_000,
-        pid: 9,
-        tid: 1,
-        weight_ms: 10.0,
-        frame: "ntdll.dll+0x160E44".into(),
-    });
-    let sys_only_report = corr.analyze();
+    let sys_only_report = frames_report(&[0, 50], Some("ntdll.dll+0x160E44"));
     let mut res = ExecResultPayload::default();
     finalize_result(
         "r-sys",
@@ -305,11 +306,8 @@ fn unsupported_cpu_profiling_notes_degradation_without_making_runs_unknown() {
     assert_eq!(status["data"]["complete"], false);
     assert_eq!(status["data"]["notes"], json!([NO_CPU_PROFILING]));
 
-    // Slow DXGI frames without CPU samples still report frame_stall and point to frame.profile.
-    let mut corr = FrameCorrelator::new(33.3);
-    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 16_000_000 });
-    corr.add_frame(FrameWindow { frame_id: 2, start_ns: 16_000_000, end_ns: 60_000_000 });
-    let frame_report = corr.analyze();
+    // Slow DXGI frames without any switches still report frame_stall and point to frame.profile.
+    let frame_report = frames_report(&[0, 16, 60], None);
     let mut res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
     finalize_result(
         "r-degraded-frames",
@@ -393,4 +391,37 @@ fn stack_tracing_and_control_trace_failures_report_unknown_not_quiet() {
     let ct_status = ct_res.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
     assert_eq!(ct_status["data"]["complete"], false);
     assert_eq!(ct_status["data"]["notes"], json!(raw.etw_errors));
+}
+
+#[test]
+fn a_program_without_frames_has_its_hotspots_but_they_explain_no_end() {
+    let hotspots = vec![CorrelatedHotspot {
+        frame: "rt.exe!WaitForGpu".into(),
+        on_ms: 0.0,
+        off_ms: 50.0,
+        ready_ms: 0.0,
+        slow_share: 0.0,
+        normal_share: 1.0,
+    }];
+    let report = FrameProfileReport { hotspots, ..FrameProfileReport::default() };
+    let finalized = |exit_code| {
+        let mut result = ExecResultPayload { exit_code: Some(exit_code), ..Default::default() };
+        let (sync, drops) = (ClockSync::default(), EtwDropStats::default());
+        let missing = Missing::default();
+        finalize_result("r", "win11", 33.3, sync, &report, None, None, None, drops, missing, &mut result);
+        *result.lens.unwrap()
+    };
+    let quiet = finalized(0);
+    let digest = quiet.lens_digest.unwrap();
+    assert_eq!((digest.signal, digest.frames), (LensSignal::Quiet, None));
+    assert_eq!(digest.hotspots[0].frame, "rt.exe!WaitForGpu");
+    assert_eq!((digest.own_frame, digest.primary_id, digest.next), (None, None, None));
+    let profile = quiet.lens_events.iter().find(|event| event["kind"] == "frame.profile").unwrap();
+    assert!(profile["data"]["frames"].is_null());
+    assert_eq!(profile["data"]["hotspots"][0]["off_ms"], 50.0);
+    assert!(profile["data"].get("cap_drops").is_none(), "nothing was lost");
+
+    let crash = finalized(0xC000_0005).lens_digest.unwrap();
+    assert_eq!((crash.signal, crash.own_frame), (LensSignal::Crash, None));
+    assert!(crash.hotspots.is_empty(), "they would look like the reason");
 }

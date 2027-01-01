@@ -15,6 +15,18 @@ fn etw_binary_payload_parsers_decode_cswitch_image_alloc_and_stackwalk() {
     cs.extend_from_slice(&99u32.to_le_bytes());
     let parsed_cs = parse_cswitch_payload(&cs).unwrap();
     assert_eq!((parsed_cs.new_tid, parsed_cs.old_tid), (42, 99));
+    assert_eq!(parsed_cs.old_leaves, Leaves::Waits, "without the state");
+    // The priorities, the C-state, a spare byte, the wait's reason and its mode come before the state.
+    cs.extend_from_slice(&[8, 9, 1, 0, 32, 1]);
+    for (state, leaves) in
+        [(1, Leaves::Ready), (7, Leaves::Ready), (4, Leaves::Ends), (5, Leaves::Waits), (0xFF, Leaves::Waits)]
+    {
+        let whole = [&cs[..], &[state, 3], &[0; 8]].concat();
+        assert_eq!(whole.len(), 24);
+        assert_eq!(parse_cswitch_payload(&whole).unwrap().old_leaves, leaves, "state {state}");
+    }
+    assert_eq!(parse_cswitch_payload(&cs).unwrap().old_leaves, Leaves::Waits, "cut off before the state");
+    assert!(parse_cswitch_payload(&cs[..7]).is_none());
 
     let mut img = vec![0u8; 56];
     img[0..8].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
@@ -90,6 +102,8 @@ fn etw_binary_payload_parsers_decode_cswitch_image_alloc_and_stackwalk() {
     sw.extend_from_slice(&0x7FF7_1000u64.to_le_bytes());
     sw.extend_from_slice(&0x7FF7_2000u64.to_le_bytes());
     let (qpc, pid, tid, addrs) = parse_stackwalk_64(&sw).unwrap();
+    assert_eq!(stackwalk_ids(&sw), Some((pid, tid)));
+    assert_eq!(stackwalk_ids(&sw[..15]), None);
     assert_eq!((qpc, pid, tid, addrs), (12345, 10, 20, vec![0x7FF7_1000, 0x7FF7_2000]));
 
     // Unaligned extended stack64 payload with leading kernel frames strips kernel PCs cleanly.
@@ -103,12 +117,6 @@ fn etw_binary_payload_parsers_decode_cswitch_image_alloc_and_stackwalk() {
     unaligned.extend_from_slice(&0x0000_8000_0000_0000u64.to_le_bytes());
     unaligned.extend_from_slice(&0x7FF7_4000u64.to_le_bytes());
     assert_eq!(parse_extended_stack64_bytes(&unaligned[1..]), vec![0x7FF7_3000, 0x7FF7_4000]);
-
-    // Binary-search nearest stack correlation.
-    let sorted = vec![(1_000_000, vec![1]), (5_000_000, vec![2]), (10_000_000, vec![3])];
-    assert_eq!(find_nearest_stack(&sorted, 5_500_000, 2_000_000), Some(&[2][..]));
-    assert_eq!(find_nearest_stack(&sorted, 9_000_000, 2_000_000), Some(&[3][..]));
-    assert_eq!(find_nearest_stack(&sorted, 50_000_000, 2_000_000), None);
 }
 
 #[test]
@@ -247,14 +255,6 @@ fn sample_profile_64_handles_sentinel_pid_tid_lookup_and_ip_fallback() {
     assert_eq!(resolve_sample_profile_pid(u32::MAX, 1234, &pids, &tid_to_pid), None);
     // Valid tracked header PID still succeeds even if TID is not yet in map.
     assert_eq!(resolve_sample_profile_pid(777, 1234, &pids, &tid_to_pid), Some(777));
-
-    // Stack selection prefers inline extended stack, then StackWalk, then user-mode [ip] fallback.
-    assert_eq!(select_sample_addrs(&[0x1000], Some(&[0x2000]), 0x3000), vec![0x1000]);
-    assert_eq!(select_sample_addrs(&[], Some(&[0x2000, 0x2010]), 0x3000), vec![0x2000, 0x2010]);
-    assert_eq!(select_sample_addrs(&[], None, 0x0000_7FF7_1234_5678), vec![0x0000_7FF7_1234_5678]);
-    assert_eq!(select_sample_addrs(&[], Some(&[]), 0x0000_7FF7_1234_5678), vec![0x0000_7FF7_1234_5678]);
-    assert_eq!(select_sample_addrs(&[], None, USER_MODE_ADDR_LIMIT), Vec::<u64>::new());
-    assert_eq!(select_sample_addrs(&[], None, 0), Vec::<u64>::new());
 }
 
 #[test]
@@ -959,4 +959,17 @@ fn stop_leftovers_completes_synchronously_under_guard_and_skips_active_or_shutti
     assert!(cleanup_thread.join().unwrap());
     assert_eq!(acquire_thread.join().unwrap().unwrap(), 99);
     assert_eq!(conc_order.lock().unwrap().as_slice(), &["leftover_start", "leftover_done", "hub_start"]);
+}
+
+#[test]
+fn the_kernels_session_has_two_buffers_for_each_processor_within_windows_limits() {
+    let at_least = |processors| SessionBuffers::kernel(processors).at_least;
+    assert_eq!([0, 1, 8, 12, 64, 128, 4096, usize::MAX].map(at_least), [16, 16, 16, 24, 128, 256, 256, 256]);
+    for processors in [1, 12, 4096] {
+        let kernel = SessionBuffers::kernel(processors);
+        assert!(kernel.at_least <= kernel.at_most, "{kernel:?}");
+        // Windows takes up to 1024 KB.
+        assert!(kernel.size_kb <= 1024, "{kernel:?}");
+        assert!(kernel.size_kb * kernel.at_most > SessionBuffers::GPU.size_kb * SessionBuffers::GPU.at_most);
+    }
 }

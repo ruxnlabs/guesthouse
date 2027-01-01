@@ -115,6 +115,8 @@ struct LensSession {
 
 impl LensSession {
     fn start(open: &LensOpen, command: &str, user: Arc<User>, worker: u32, timeout_ms: Option<u64>) -> Self {
+        // First of all, as the host takes this for the moment it sent the command.
+        let clock = ClockBracket::start();
         let (run_id, track_vram) = (make_run_id(), open.effective_track_vram());
         // Before all that takes time, as the command may not wait for it.
         let since_ms = unix_ms();
@@ -124,7 +126,7 @@ impl LensSession {
         if let (Ok(dumps), Some(program)) = (&mut dumps, program_of(command)) {
             dumps.watch(&program);
         }
-        let etw = EtwLease::acquire(&run_id, track_vram, &[]);
+        let etw = EtwLease::acquire(&run_id, open.effective_slow_frame_ms(), track_vram, &[]);
         let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
         let mut notes: Vec<String> = why_blind.into_iter().collect();
         let mut is_blind = !notes.is_empty();
@@ -148,7 +150,7 @@ impl LensSession {
             hang_lead: effective_hang_lead_ms(timeout_ms, open.effective_hang_lead_ms()),
             time_up: None,
             pdb_paths,
-            clock: ClockBracket::start(),
+            clock,
             etw: etw.ok(),
             dumps,
             run_id,
@@ -312,7 +314,7 @@ impl LensSession {
             self.note(err);
         }
         let drops = raw.drops;
-        let (frames, vram) = raw.reports(&names, &clock_sync, self.slow_frame_ms, self.track_vram);
+        let (frames, vram) = raw.reports(&names, &clock_sync, self.track_vram);
         let notes: Vec<&str> = self.notes.iter().map(String::as_str).collect();
         let mut data = Box::new(ExecResultPayload { exit_code, error, ..Default::default() });
         finalize_result(

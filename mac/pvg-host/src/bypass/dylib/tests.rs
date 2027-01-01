@@ -69,6 +69,8 @@ fn config_is_kosm_host_config() {
     assert_eq!(std::mem::offset_of!(Config, show), 128);
     assert_eq!(std::mem::offset_of!(Config, user), 48);
     assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
+    assert_eq!(std::mem::size_of::<HostPipelineCounts>(), 11 * 8);
+    assert_eq!(std::mem::offset_of!(HostPipelineCounts, archive_open_ns), 80);
 }
 
 #[test]

@@ -17,10 +17,9 @@ use crate::guest_exec::copy_mcp::{
     CopyLimits, LimitedCopy, run_cp_dir_get_mcp, run_cp_dir_put_mcp, run_cp_get_anchored, run_cp_put_opened,
 };
 use crate::guest_exec::{
-    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, Output, StdinSource, mark_guest_events,
-    run_exec_with_stdin,
+    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, Output, StdinSource, run_exec_with_lens,
 };
-use crate::store::{Machine, McpFolder};
+use crate::store::{self, Machine, McpFolder};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_basics::json_text::compact;
 use guesthouse_guest_exec::result::MCP_STREAM_LIMIT;
@@ -463,12 +462,12 @@ impl Work<'_> {
         }
         let vm_name = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() };
         let options = ExecOptions { cancel: self.cancel.clone(), ..ExecOptions::default() };
+        let run_dir = store::run_folder(self.machines, &machine.id);
         let connector = (self.connect)(machine, self.cancel.clone());
         let kept = Output::Kept { limit: MCP_STREAM_LIMIT };
         let (open, stdin) = ask.into_open_and_stdin();
-        let mut result = run_exec_with_stdin(connector.as_ref(), open, stdin, kept, &options);
-        mark_guest_events(&mut result, &vm_name);
-        exec_answer(&result)
+        let from = (&*run_dir, &*vm_name);
+        exec_answer(&run_exec_with_lens(connector.as_ref(), open, stdin, kept, &options, from))
     }
 
     fn copy(&self, machine: Machine, fields: Fields, direction: Direction) -> Answer {

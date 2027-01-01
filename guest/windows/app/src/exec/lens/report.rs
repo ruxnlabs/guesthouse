@@ -150,7 +150,8 @@ pub fn finalize_result(
         if primary_id.is_none() && frame_stall && !vram_cap {
             primary_id = Some(id.clone());
         }
-        if own_frame.is_none() && !vram_cap {
+        // Without frames the hotspots are where the whole run spent its time, which explains no crash or hang.
+        if own_frame.is_none() && !vram_cap && frame_report.frames.is_some() {
             own_frame = frame_report
                 .hotspots
                 .iter()
@@ -161,9 +162,10 @@ pub fn finalize_result(
         if etw_drops.total() > 0
             && let Some(obj) = data.as_object_mut()
         {
-            let events_lost = etw_drops.etw_events_lost.saturating_add(etw_drops.raw_cap_drops);
-            obj.insert("events_lost".into(), json!(events_lost));
+            // What Windows lost, and apart from that what came and went over the most that a run keeps.
+            obj.insert("events_lost".into(), json!(etw_drops.etw_events_lost));
             obj.insert("dropped_buffers".into(), json!(etw_drops.etw_buffers_lost));
+            obj.insert("cap_drops".into(), json!(etw_drops.raw_cap_drops));
         }
         events.push(make_v1_event(
             id,
@@ -240,6 +242,13 @@ pub fn finalize_result(
         None
     };
 
+    // Those of a whole run say nothing of a crash, a hang or video memory, and would take the room from what does.
+    let has_finding = crash_detected || hang_detected || vram_cap || primary_id.is_some();
+    let hotspots = if frame_report.frames.is_none() && has_finding {
+        Vec::new()
+    } else {
+        frame_report.to_digest_hotspots(4)
+    };
     let digest = build_digest(DigestInput {
         run_id: run_id.to_owned(),
         crash: crash_detected,
@@ -253,7 +262,7 @@ pub fn finalize_result(
         own_frame,
         threads,
         frames: frame_report.frames,
-        hotspots: frame_report.to_digest_hotspots(4),
+        hotspots,
         vram: vram_summary.map(VramSummary::to_digest_vram),
         alloc_hotspots: vram_summary.map_or_else(Vec::new, |v| v.to_digest_allocs(4)),
         next,

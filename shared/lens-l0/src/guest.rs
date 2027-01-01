@@ -46,7 +46,7 @@ pub fn digest_line(digest: &Value) -> Option<String> {
     let frames = &digest["frames"];
     if let Some(count) = frames["count"].as_u64() {
         let _ = write!(line, ", {count} frames");
-        for (field, name) in [("p95_ms", "p95"), ("max_ms", "slowest")] {
+        for (field, name) in [("p50_ms", "p50"), ("p95_ms", "p95"), ("max_ms", "slowest")] {
             if let Some(ms) = frames[field].as_f64() {
                 let _ = write!(line, ", {name} {ms:.1} ms");
             }
@@ -57,7 +57,10 @@ pub fn digest_line(digest: &Value) -> Option<String> {
     }
     let vram = &digest["vram"];
     if let Some(peak) = vram["peak_mb"].as_u64() {
-        let _ = write!(line, ", video memory up to {peak} MB");
+        // What the Mac measured is of all the machine does, not only of the command.
+        let whose =
+            if vram["source"] == "host_metal" { "the machine's video memory" } else { "video memory" };
+        let _ = write!(line, ", {whose} up to {peak} MB");
         if let Some(cap) = vram["cap_mb"].as_u64() {
             let _ = write!(line, " of {cap} MB");
         }

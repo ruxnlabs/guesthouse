@@ -6,7 +6,7 @@
 //! - It keeps to one thread, which is all the worker has.
 
 use super::super::pe_debug::{PdbOfImage, candidate_pdb_filenames, is_loaded_pdb_authorized, pdb_of_image};
-use super::super::symbols::{ModuleMap, module_basename};
+use super::super::symbols::{ModuleMap, is_in_symbol, module_basename};
 use super::files::{fixed_dos_devices, open_image, open_local_file};
 use crate::broker::windows::sys::{narrow, wide};
 use std::collections::HashSet;
@@ -323,6 +323,7 @@ impl<'a> Symbols<'a> {
             // captures the outer function symbol as fallback if no inline frame is present.
             let outer_hit = if (self.api.sym_from_addr_w)(self.process, addr, &mut disp, info) != FALSE
                 && (*info).NameLen > 0
+                && is_in_symbol((*info).Size, disp)
             {
                 let name_len = ((*info).NameLen as usize).min(MAX_NAME);
                 let name_slice = std::slice::from_raw_parts((*info).Name.as_ptr(), name_len);

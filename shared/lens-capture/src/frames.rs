@@ -20,6 +20,7 @@ const SYSTEM_MODULE_EXACT: &[&str] = &[
     "dxgmms2",
     "d3d11",
     "d3d12",
+    "d3d12core",
     "dxgi",
     "ucrtbase",
     "msvcrt",

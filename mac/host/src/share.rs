@@ -466,6 +466,7 @@ mod tests {
             tso_choice: None,
             system_disk_virtio: false,
             pause_on_sleep: true,
+            lens_events: false,
             on_close: Default::default(),
             idle_action: Default::default(),
             idle_minutes: crate::store::DEFAULT_IDLE_MINUTES,

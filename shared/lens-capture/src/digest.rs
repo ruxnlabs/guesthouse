@@ -54,6 +54,7 @@ pub fn classify_signal(input: &DigestInput) -> LensSignal {
 pub fn build_digest(input: DigestInput) -> LensDigest {
     let signal = classify_signal(&input);
     let frames = input.frames.map(|mut f| {
+        f.p50_ms = sanitize_opt_ms(f.p50_ms);
         f.p95_ms = sanitize_opt_ms(f.p95_ms);
         f.max_ms = sanitize_opt_ms(f.max_ms);
         f
@@ -91,6 +92,11 @@ pub fn build_digest(input: DigestInput) -> LensDigest {
     };
     trim_to_budget(&mut digest, MAX_DIGEST_BYTES);
     digest
+}
+
+/// Shortens a digest that was added to until it is within its limit again.
+pub fn fit_digest(digest: &mut LensDigest) {
+    trim_to_budget(digest, MAX_DIGEST_BYTES);
 }
 
 fn sanitize_opt_ms(value: Option<f64>) -> Option<f64> {
