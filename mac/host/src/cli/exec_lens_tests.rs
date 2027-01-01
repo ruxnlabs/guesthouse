@@ -32,3 +32,39 @@ fn a_guests_events_are_marked_as_its_own() {
     assert_eq!((&event["id"], &event["source"]), (&"g-h42-7".into(), &"guest".into()));
     assert_eq!(event["vm"], "Win11");
 }
+
+#[test]
+fn lens_depth_turns_lens_on_and_rejects_invalid_or_off_combinations() {
+    let words = |s: &[&str]| -> Vec<String> { s.iter().map(|w| (*w).to_owned()).collect() };
+
+    // `--lens-depth deep` turns `--lens` on by itself (auto) and sets LensOpen.depth = Deep.
+    let deep = parse(&words(&["vm", "--lens-depth", "deep", "--", "game.exe"])).unwrap();
+    assert_eq!(deep.lens, Some(LensMode::Auto));
+    assert_eq!(deep.lens_depth, Some(LensDepth::Deep));
+    let open = deep.to_open();
+    assert_eq!(open.lens.as_ref().unwrap().mode, LensMode::Auto);
+    assert_eq!(open.lens.as_ref().unwrap().depth, Some(LensDepth::Deep));
+
+    // `--lens-depth light` turns `--lens` on by itself too.
+    let light = parse(&words(&["vm", "--lens-depth", "light", "--", "game.exe"])).unwrap();
+    assert_eq!(light.lens, Some(LensMode::Auto));
+    assert_eq!(light.lens_depth, Some(LensDepth::Light));
+    assert_eq!(light.to_open().lens.as_ref().unwrap().depth, Some(LensDepth::Light));
+
+    // Plain `--lens` omits depth on the wire for older guests (defaults to light).
+    let plain = parse(&words(&["vm", "--lens", "--", "game.exe"])).unwrap();
+    assert_eq!(plain.lens, Some(LensMode::Auto));
+    assert_eq!(plain.lens_depth, None);
+    assert_eq!(plain.to_open().lens.as_ref().unwrap().depth, None);
+
+    // Invalid combinations are rejected as usage errors.
+    for bad in [
+        &["vm", "--lens", "off", "--lens-depth", "deep", "--", "game.exe"][..],
+        &["vm", "--lens-depth", "deep", "--lens-depth", "light", "--", "game.exe"][..],
+        &["vm", "--lens-depth=deep", "--", "game.exe"][..],
+        &["vm", "--lens-depth", "abyssal", "--", "game.exe"][..],
+        &["vm", "--lens-depth", "--", "game.exe"][..],
+    ] {
+        assert!(matches!(parse(&words(bad)), Err(Problem::Usage(_))), "{bad:?}");
+    }
+}

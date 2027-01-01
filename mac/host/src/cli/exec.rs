@@ -7,6 +7,7 @@ use crate::guest_exec::{
 };
 use crate::store;
 use guesthouse_basics::text::shown;
+use guesthouse_guest_exec::lens::LensDepth;
 use guesthouse_guest_exec::result::{CLI_OTHER_EXIT_CODE, DEFAULT_JSON_STREAM_LIMIT};
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, LensMode, LensOpen, map_cli_exit_code};
 use guesthouse_lens_capture::{MAX_PDB_PATHS, validate_pdb_path};
@@ -25,6 +26,7 @@ const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
 const STDIN: &str = "--stdin";
 const LENS: &str = "--lens";
+const LENS_DEPTH: &str = "--lens-depth";
 const LENS_PDB_PATH: &str = "--lens-pdb-path";
 const JSON: &str = "--json";
 const SEPARATOR: &str = "--";
@@ -43,6 +45,7 @@ pub struct ExecRequest {
     pub admin: bool,
     pub stdin: bool,
     pub lens: Option<LensMode>,
+    pub lens_depth: Option<LensDepth>,
     pub lens_pdb_paths: Vec<String>,
     pub json: bool,
     pub timeout_ms: Option<u64>,
@@ -60,6 +63,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("admin", &self.admin)
             .field("stdin", &self.stdin)
             .field("lens", &self.lens)
+            .field("lens_depth", &self.lens_depth)
             .field("lens_pdb_paths", &format_args!("<{} redacted>", self.lens_pdb_paths.len()))
             .field("json", &self.json)
             .field("timeout_ms", &self.timeout_ms)
@@ -71,9 +75,12 @@ impl ExecRequest {
     pub(crate) fn to_open(&self) -> ExecOpen {
         let lens = match self.lens {
             None | Some(LensMode::Off) => None,
-            Some(mode) => {
-                Some(LensOpen { mode, pdb_paths: self.lens_pdb_paths.clone(), ..LensOpen::default() })
-            }
+            Some(mode) => Some(LensOpen {
+                mode,
+                pdb_paths: self.lens_pdb_paths.clone(),
+                depth: self.lens_depth,
+                ..LensOpen::default()
+            }),
         };
         ExecOpen {
             command: self.command.clone(),
@@ -114,6 +121,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     let mut admin = false;
     let mut stdin = false;
     let mut lens: Option<LensMode> = None;
+    let mut lens_depth: Option<LensDepth> = None;
     let mut lens_pdb_paths: Vec<String> = Vec::new();
     let mut json = false;
     let mut command_words: Option<&[String]> = None;
@@ -142,6 +150,17 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     read_lens(rest.get(index + 1), machine.is_some()).map_err(Problem::Usage)?;
                 lens = Some(mode);
                 index += words;
+            }
+            LENS_DEPTH => {
+                if lens_depth.is_some() {
+                    return Err(Problem::Usage("Give --lens-depth only once.".into()));
+                }
+                let raw = take_value(rest, &mut index, LENS_DEPTH, "light or deep")?;
+                lens_depth = Some(match raw {
+                    "light" => LensDepth::Light,
+                    "deep" => LensDepth::Deep,
+                    _ => return Err(Problem::Usage("--lens-depth takes light or deep.".into())),
+                });
             }
             LENS_PDB_PATH => {
                 if lens_pdb_paths.len() >= MAX_PDB_PATHS {
@@ -192,6 +211,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     TIMEOUT => "exec takes --timeout DURATION, not --timeout=...".to_owned(),
                     CWD => "exec takes --cwd DIR, not --cwd=...".to_owned(),
                     LENS => "exec takes --lens or --lens auto|on|off, not --lens=...".to_owned(),
+                    LENS_DEPTH => "exec takes --lens-depth light|deep, not --lens-depth=...".to_owned(),
                     LENS_PDB_PATH => "exec takes --lens-pdb-path PATH, not --lens-pdb-path=...".to_owned(),
                     ADMIN | STDIN | JSON if other.contains('=') => format!("{option} takes no value."),
                     _ => format!("exec has no option {option}."),
@@ -230,6 +250,12 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
         }
         lens.get_or_insert(LensMode::Auto);
     }
+    if lens_depth.is_some() {
+        if lens == Some(LensMode::Off) {
+            return Err(Problem::Usage("--lens-depth cannot be combined with --lens off.".into()));
+        }
+        lens.get_or_insert(LensMode::Auto);
+    }
 
     Ok(ExecRequest {
         machine: machine.to_owned(),
@@ -240,6 +266,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
         admin,
         stdin,
         lens,
+        lens_depth,
         lens_pdb_paths,
         json,
         timeout_ms,

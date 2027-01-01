@@ -44,10 +44,11 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   shell MACHINE [--user U] [--port P] [-- ARGS...]
                              open an interactive shell in a running machine over SSH
   exec MACHINE [--timeout DUR] [--cwd DIR] [--env K=V]... [--admin] [--stdin]
-       [--lens [auto|on|off]] [--lens-pdb-path PATH]... [--json] -- CMD [ARGS...]
+       [--lens [auto|on|off]] [--lens-depth light|deep] [--lens-pdb-path PATH]... [--json] -- CMD [ARGS...]
                              run a command in a running guest over agent-v2.sock. --lens has a Windows
                              guest say why the command crashed, hung or drew slowly, with names from
-                             the .pdb files that --lens-pdb-path names
+                             the .pdb files that --lens-pdb-path names; --lens-depth deep adds per-frame
+                             station timings and per-pass GPU time
   lens compare BEFORE.json... --with AFTER.json... [--min-change PCT] [--json]
                              compare two sets of exec --lens --json runs statistically
   lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--force] [--json]
@@ -816,6 +817,8 @@ fn check_update(nightly: bool, out: &mut Output<'_>) -> Result<(), Problem> {
     Ok(())
 }
 
+#[cfg(test)]
+mod mcp_lens_tests;
 #[cfg(test)]
 mod mcp_stdin_folder_tests;
 #[cfg(test)]

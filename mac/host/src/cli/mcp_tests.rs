@@ -20,14 +20,19 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
-fn call_cli(machines: &Path, words: &[&str]) -> (u8, String, String) {
+pub(super) fn call_cli(machines: &Path, words: &[&str]) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_cli_with_io(machines, &argv(words), &mut out, &mut err, false);
     (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
 
-fn make_vm(dir: &Path, id: &str, kind: &str, extra: Value) -> (std::path::PathBuf, std::path::PathBuf) {
+pub(super) fn make_vm(
+    dir: &Path,
+    id: &str,
+    kind: &str,
+    extra: Value,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let machines = dir.join("Support/Machines");
     let vm = machines.join(id);
     fs::create_dir_all(&vm).unwrap();
@@ -54,7 +59,7 @@ fn make_vm(dir: &Path, id: &str, kind: &str, extra: Value) -> (std::path::PathBu
     (machines, run_dir)
 }
 
-fn mark_running(run_dir: &Path) {
+pub(super) fn mark_running(run_dir: &Path) {
     let me = crate::process::identify(std::process::id() as i32).unwrap();
     crate::process::write_file(&run_dir.join(crate::agent::PID_FILE), &me).unwrap();
 }
@@ -502,7 +507,12 @@ impl Read for PipeReader {
     }
 }
 
-fn run_agent_once(machines: &Path, vm: &str, request_line: &str, v2_sock: std::path::PathBuf) -> (u8, Value) {
+pub(super) fn run_agent_once(
+    machines: &Path,
+    vm: &str,
+    request_line: &str,
+    v2_sock: std::path::PathBuf,
+) -> (u8, Value) {
     let mut out = Vec::new();
     let cancel = Arc::new(AtomicBool::new(false));
     let connect = move |machine: store::Machine, cancel: Arc<AtomicBool>| -> Box<dyn GuestConnector> {
