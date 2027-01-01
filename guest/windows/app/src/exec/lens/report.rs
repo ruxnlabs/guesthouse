@@ -249,10 +249,16 @@ pub fn finalize_capture(
     let mut kinds: Vec<_> = graphics.faults.0.into_iter().collect();
     kinds.sort_by_key(|(_, f)| f.first_qpc);
     for (what, fault) in kinds {
-        faults = faults.saturating_add(fault.count);
+        // Creation can be a capability probe, and a generic error can be recovered.
+        let missing_work =
+            matches!(what, "left_out" | "stand_in" | "device_lost" | "pipeline_failed" | "unsupported");
+        let effect = if missing_work { "missing" } else { "unclear" };
+        if missing_work {
+            faults = faults.saturating_add(fault.count);
+        }
         let ts = super::clock::qpc_to_unix_ns(fault.first_qpc, &clock_sync);
         let id = make_event_id();
-        if !vram_cap && !hang_detected {
+        if missing_work && !vram_cap && !hang_detected {
             primary_id.get_or_insert_with(|| id.clone());
         }
         events.push(make_v1_event(
@@ -264,13 +270,13 @@ pub fn finalize_capture(
             "render.fault",
             Some(fault.pid),
             None,
-            json!({"what": what, "count": fault.count, "first_ts_ns": ts, "detail": fault.detail}),
+            json!({"what": what, "effect": effect, "count": fault.count, "first_ts_ns": ts, "detail": fault.detail}),
         ));
     }
     let frame_stall = frame_report.frames.as_ref().is_some_and(|f| f.spikes > 0);
     if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() {
         let id = make_event_id();
-        if primary_id.is_none() && frame_stall && !vram_cap {
+        if primary_id.is_none() && frame_stall && !vram_cap && !hang_detected {
             primary_id = Some(id.clone());
         }
         // Without frames the hotspots are where the whole run spent its time, which explains no crash or hang.
@@ -323,7 +329,7 @@ pub fn finalize_capture(
     {
         let id = make_event_id();
         let vram_significant = vram.peak_bytes >= HIGH_VRAM_PEAK_BYTES || vram.cap_exceeded;
-        if primary_id.is_none() && vram_significant {
+        if primary_id.is_none() && vram_significant && (!hang_detected || vram_cap) {
             primary_id = Some(id.clone());
             vram_notable = true;
             if own_frame.is_none() {
@@ -404,7 +410,7 @@ pub fn finalize_capture(
         Some("inspect hang.stacks".to_owned())
     } else if faults != 0 && !hang_detected {
         Some("inspect render.fault".to_owned())
-    } else if frame_stall {
+    } else if frame_stall && !hang_detected {
         Some("inspect frame.profile".to_owned())
     } else if vram_notable {
         Some("inspect vram.alloc".to_owned())
@@ -412,6 +418,8 @@ pub fn finalize_capture(
         Some("inspect frame.profile".to_owned())
     } else if packed.iter().any(|e| e["kind"] == STATUS_KIND) {
         Some(format!("inspect {STATUS_KIND}"))
+    } else if !hang_detected && packed.iter().any(|e| e["kind"] == "render.fault") {
+        Some("inspect render.fault".to_owned())
     } else {
         None
     };

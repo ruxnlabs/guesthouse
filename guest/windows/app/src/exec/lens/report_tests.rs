@@ -669,3 +669,40 @@ fn frame_reads_follow_the_same_sample_even_under_the_wire_limit() {
         }
     }
 }
+
+#[test]
+fn only_known_missing_work_raises_render_fault() {
+    let quiet = FrameProfileReport::default();
+    let graphics = |kinds: &[u8]| {
+        let mut g = Graphics::default();
+        for (i, &kind) in kinds.iter().enumerate() {
+            g.faults.driver_fault(42, 30 + i as u64, &[1, kind, 2, 0, 0, 0, b'x', 0]);
+        }
+        g
+    };
+    let lens = with_graphics(0, None, graphics(&[3, 7]), &quiet);
+    let digest = lens.lens_digest.unwrap();
+    assert_eq!((digest.signal, digest.faults, digest.primary_id), (LensSignal::Quiet, None, None));
+    assert_eq!(digest.next.as_deref(), Some("inspect render.fault"));
+    assert_eq!(lens.lens_events.len(), 2);
+    assert!(lens.lens_events.iter().all(|e| e["data"]["effect"] == "unclear"));
+    let failed = with_graphics(1, None, graphics(&[3]), &quiet).lens_digest.unwrap();
+    assert_eq!(failed.signal, LensSignal::ProgramFailed);
+    let lens = with_graphics(0, None, graphics(&[3, 7, 5, 4, 2, 6, 1]), &quiet);
+    let d = lens.lens_digest.unwrap();
+    assert_eq!((d.signal, d.faults), (LensSignal::RenderFault, Some(10)));
+    let first = &lens.lens_events[2];
+    assert_eq!(first["id"], d.primary_id.unwrap());
+    assert_eq!(first["data"]["what"], "pipeline_failed");
+    assert!(lens.lens_events[2..].iter().all(|e| e["data"]["effect"] == "missing"));
+}
+
+#[test]
+fn a_timeout_without_stacks_never_points_past_lost_work_to_a_slow_frame() {
+    let mut g = Graphics::default();
+    g.faults.driver_fault(42, 100, &[1, 1, 1, 0, 0, 0, 0]);
+    let lens = with_graphics(0, Some(ExecError::Timeout), g, &frames_report(&[0, 70], None));
+    let d = lens.lens_digest.unwrap();
+    assert_eq!((d.signal, d.faults), (LensSignal::Hang, Some(1)));
+    assert_eq!((d.primary_id, d.next), (None, None));
+}
