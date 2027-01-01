@@ -21,6 +21,7 @@ mod crash;
 mod dump_setting;
 #[cfg(windows)]
 mod etw;
+mod etw_drain;
 #[cfg(windows)]
 mod etw_events;
 mod etw_kosm;

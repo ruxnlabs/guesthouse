@@ -6,15 +6,16 @@
 use super::ask::MAX_MODULES;
 use super::clock::{query_qpc, query_qpc_freq};
 use super::correlate::{RawCapture, RawModule};
-use super::etw_events::{MAX_TID_MAP, Subscriber, Subscribers, read, spawn_consumer, write};
+use super::etw_drain::{Flush, drain};
+use super::etw_events::{Consumer, MAX_TID_MAP, Subscriber, Subscribers, read, spawn_consumer, write};
 use super::etw_parse::{
     SessionLostQuery, apply_gpu_filter_update, combine_session_lost, ensure_hub_unless_shutting_down,
     refresh_gpu_filter_serialized, shutting_down_error, snapshot_gpu_filter_targets, stop_leftovers_if_idle,
 };
 use super::etw_session::{
     GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, RENDER_SESSION_NAME, enable_kosm_provider,
-    enable_render_provider, lost_by, refresh_gpu_pid_filter, start_gpu_session, start_kernel_session,
-    start_render_session, stop_leftover, stop_session,
+    enable_render_provider, flush_session, lost_by, refresh_gpu_pid_filter, start_gpu_session,
+    start_kernel_session, start_render_session, stop_leftover, stop_session,
 };
 use super::gpu_pids::update_alive;
 use super::processes::{birth_or_arrival, each_thread, image_path_of, modules_of};
@@ -28,15 +29,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Diagnostics::Etw::{CONTROLTRACE_HANDLE, CloseTrace, PROCESSTRACE_HANDLE};
+use windows_sys::Win32::System::Diagnostics::Etw::{CONTROLTRACE_HANDLE, CloseTrace};
 
 struct SharedHub {
     kernel_handle: CONTROLTRACE_HANDLE,
     gpu_handle: CONTROLTRACE_HANDLE,
     cpu_profiling: bool,
     stack_tracing_note: Option<String>,
-    kernel_consumer: PROCESSTRACE_HANDLE,
-    gpu_consumer: PROCESSTRACE_HANDLE,
+    kernel_consumer: Consumer,
+    gpu_consumer: Consumer,
     stopping: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     subscribers: Arc<Subscribers>,
@@ -45,7 +46,7 @@ struct SharedHub {
     active_leases: usize,
     /// The processes that graphics' events are captured of now (`None` forces a full re-apply).
     gpu_pids: Option<Vec<u32>>,
-    render: io::Result<(CONTROLTRACE_HANDLE, PROCESSTRACE_HANDLE)>,
+    render: io::Result<(CONTROLTRACE_HANDLE, Consumer)>,
     render_deep: Option<bool>,
 }
 
@@ -333,7 +334,8 @@ impl EtwLease {
         // Decrement `active_leases` and stop sessions (if last) strictly under `SESSION_LIFECYCLE`
         // and `HUB`, never locking `subscribers`, so a stalled ETW callback holding `subscribers`
         // can never block lifecycle calls or shutdown fallback.
-        let (lost, consumers, still_active) = {
+        let mut flushes = Vec::new();
+        let (mut lost, consumers, deadline) = {
             let _lifecycle = lock(&SESSION_LIFECYCLE);
             let mut hub_guard = lock(&HUB);
             let should_stop = match hub_guard.as_mut() {
@@ -349,13 +351,14 @@ impl EtwLease {
                     drop(hub_guard);
                     let (lost, consumers) = hub
                         .map_or_else(|| (SessionLostQuery::default(), Vec::new()), SharedHub::stop_sessions);
-                    (lost, consumers, false)
+                    (lost, consumers, None)
                 }
                 Some(false) => {
-                    let lost = hub_guard.as_ref().map_or_else(SessionLostQuery::default, SharedHub::lost);
-                    (lost, Vec::new(), true)
+                    let deadline = Instant::now() + Duration::from_millis(250);
+                    let lost = hub_guard.as_ref().unwrap().flush(&mut flushes);
+                    (lost, Vec::new(), Some(deadline))
                 }
-                None => (SessionLostQuery::default(), Vec::new(), false),
+                None => (SessionLostQuery::default(), Vec::new(), None),
             }
         };
         // Join stopped consumer threads outside `SESSION_LIFECYCLE` before removing `self.run_id`
@@ -363,8 +366,13 @@ impl EtwLease {
         for thread in consumers {
             let _ = thread.join();
         }
+        // Leave this run subscribed until all three consumers acknowledge
+        // the flush. Hold no lifecycle, filter or subscriber lock while waiting.
+        if let Some(until) = deadline {
+            drain(flushes, until, &mut lost);
+        }
         let run = write(&self.subscribers).runs.remove(&self.run_id);
-        if still_active {
+        if deadline.is_some() {
             watch_render_for(&self.subscribers);
             // The remaining active leases get the filter slots this run freed.
             watch_gpu_for(&self.subscribers);
@@ -451,6 +459,32 @@ fn watch_gpu_for(subscribers: &Arc<Subscribers>) {
 }
 
 impl SharedHub {
+    fn flush(&self, flushes: &mut Vec<Flush>) -> SessionLostQuery {
+        let mut lost = SessionLostQuery::default();
+        let mut flush = |name, handle, consumer: &Consumer, optional| {
+            let counts = flush_session(name, handle).map(|c| {
+                flushes.push(Flush {
+                    name,
+                    optional,
+                    written: c.written,
+                    progress: consumer.progress.clone(),
+                });
+                c.lost
+            });
+            if optional {
+                lost.include_optional(name, counts, "flush");
+            } else {
+                lost.include(name, counts, "flush");
+            }
+        };
+        flush(KERNEL_SESSION_NAME, self.kernel_handle, &self.kernel_consumer, false);
+        flush(GPU_SESSION_NAME, self.gpu_handle, &self.gpu_consumer, false);
+        if let Ok((handle, consumer)) = &self.render {
+            flush(RENDER_SESSION_NAME, *handle, consumer, true);
+        }
+        lost
+    }
+
     fn lost(&self) -> SessionLostQuery {
         let mut lost = combine_session_lost(
             KERNEL_SESSION_NAME,
@@ -482,12 +516,12 @@ impl SharedHub {
         if let Ok((handle, consumer)) = self.render {
             lost.include_optional(RENDER_SESSION_NAME, stop_session(RENDER_SESSION_NAME, handle), "stop");
             // SAFETY: this is the only close of this session's consumer.
-            unsafe { CloseTrace(consumer) };
+            unsafe { CloseTrace(consumer.handle) };
         }
         // SAFETY: both were opened with the sessions and are closed once. That ends their threads.
         unsafe {
-            CloseTrace(self.kernel_consumer);
-            CloseTrace(self.gpu_consumer);
+            CloseTrace(self.kernel_consumer.handle);
+            CloseTrace(self.gpu_consumer.handle);
         }
         (lost, self.threads)
     }
@@ -532,7 +566,7 @@ fn start_hub() -> Result<SharedHub, (io::Error, Option<JoinHandle<()>>)> {
         stopping.store(true, Ordering::SeqCst);
         stop_both();
         // SAFETY: it was just opened, and is closed once. That ends its thread.
-        unsafe { CloseTrace(kernel_consumer) };
+        unsafe { CloseTrace(kernel_consumer.handle) };
         return Err((shutting_down_error(), Some(kernel_thread)));
     }
     match spawn_consumer(GPU_SESSION_NAME, Arc::clone(&subscribers), Arc::clone(&stopping)) {
@@ -567,7 +601,7 @@ fn start_hub() -> Result<SharedHub, (io::Error, Option<JoinHandle<()>>)> {
             stopping.store(true, Ordering::SeqCst);
             stop_both();
             // SAFETY: it was just opened, and is closed once. That ends its thread.
-            unsafe { CloseTrace(kernel_consumer) };
+            unsafe { CloseTrace(kernel_consumer.handle) };
             Err((error, Some(kernel_thread)))
         }
     }

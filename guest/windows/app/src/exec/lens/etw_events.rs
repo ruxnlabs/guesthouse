@@ -2,6 +2,7 @@
 
 use super::ask::MAX_MODULES;
 use super::correlate::{MAX_RAW_SAMPLES, RawCapture, RawModule};
+use super::etw_drain::Progress;
 use super::etw_kosm::{GUID_RUXNWDDM_KOSM, handle_kosm_region_event};
 use super::etw_parse::{
     MAX_STACK_FRAMES, RawVramEvent, USER_MODE_ADDR_LIMIT, classify_process_trace_exit, parse_cswitch_payload,
@@ -116,40 +117,46 @@ fn guid_eq(a: GUID, b: GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
+pub struct Consumer {
+    pub handle: PROCESSTRACE_HANDLE,
+    pub progress: Arc<Progress>,
+}
+
+struct Context {
+    subscribers: Arc<Subscribers>,
+    progress: Arc<Progress>,
+}
+
 pub fn spawn_consumer(
     session_name: &str,
     subscribers: Arc<Subscribers>,
     stopping: Arc<AtomicBool>,
-) -> io::Result<(PROCESSTRACE_HANDLE, JoinHandle<()>)> {
+) -> io::Result<(Consumer, JoinHandle<()>)> {
     let mut name_w = wide(session_name);
-    let ctx_ptr = Arc::into_raw(subscribers) as *mut core::ffi::c_void;
+    let progress = Arc::<Progress>::default();
+    let context = Arc::new(Context { subscribers, progress: progress.clone() });
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = name_w.as_mut_ptr();
     logfile.Anonymous1.ProcessTraceMode =
         PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     logfile.Anonymous2.EventRecordCallback = Some(on_event_record);
-    logfile.Context = ctx_ptr;
+    logfile.BufferCallback = Some(on_buffer);
+    logfile.Context = Arc::as_ptr(&context).cast_mut().cast();
 
     // SAFETY: `logfile` points to live `name_w` and callback for `OpenTraceW`.
     let consumer = unsafe { OpenTraceW(&mut logfile) };
     if consumer.Value == u64::MAX {
-        // SAFETY: reclaim leaked `Arc` on failure.
-        unsafe {
-            drop(Arc::from_raw(ctx_ptr.cast::<Subscribers>()));
-        }
         return Err(io::Error::last_os_error());
     }
-    let ctx_addr = ctx_ptr as usize;
     let session = session_name.to_owned();
     let thread = match thread::Builder::new().name(format!("lens-etw-{session_name}")).spawn(move || {
         let handle = consumer;
-        let reclaim = ctx_addr as *const Subscribers;
-        // SAFETY: `ProcessTrace` blocks until `CloseTrace` or session stop, after which
-        // no further callbacks can fire and `reclaim` uniquely owns this `Arc` reference.
+        // SAFETY: the context stays alive on this thread until ProcessTrace
+        // returns and both callbacks have stopped.
         let err = unsafe { ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null()) };
-        let subs = unsafe { Arc::from_raw(reclaim) };
+        context.progress.ended();
         if let Some(note) = classify_process_trace_exit(&session, err, stopping.load(Ordering::SeqCst)) {
-            let mut state = write(&subs);
+            let mut state = write(&context.subscribers);
             if session == super::etw_session::RENDER_SESSION_NAME {
                 for run in state.runs.values() {
                     lock(&run.raw).record_etw_note(&note);
@@ -162,16 +169,23 @@ pub fn spawn_consumer(
     }) {
         Ok(thread) => thread,
         Err(err) => {
-            // SAFETY: `consumer` was opened by `OpenTraceW` and `ctx_ptr` belongs to the
-            // thread that failed to start; close the trace handle and reclaim the `Arc`.
-            unsafe {
-                let _ = CloseTrace(consumer);
-                drop(Arc::from_raw(ctx_ptr.cast::<Subscribers>()));
-            }
+            // SAFETY: the handle was opened here. ProcessTrace never ran.
+            unsafe { CloseTrace(consumer) };
             return Err(err);
         }
     };
-    Ok((consumer, thread))
+    Ok((Consumer { handle: consumer, progress }, thread))
+}
+
+// ETW calls this only after delivering all the events in a buffer.
+unsafe extern "system" fn on_buffer(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+    // SAFETY: ProcessTrace supplies the logfile and our context for this callback.
+    if let Some(log) = unsafe { logfile.as_ref() }
+        && let Some(ctx) = unsafe { log.Context.cast::<Context>().as_ref() }
+    {
+        ctx.progress.delivered(log.BuffersRead);
+    }
+    1 // continue processing
 }
 
 unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
@@ -183,10 +197,9 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if rec.UserContext.is_null() {
         return;
     }
-    let subs_ptr = rec.UserContext.cast::<Subscribers>();
-    // SAFETY: `subs_ptr` stays alive until after `ProcessTrace` returns.
-    let subs = unsafe { &*subs_ptr };
-    let state = read(subs);
+    // SAFETY: the consumer thread holds the context until ProcessTrace returns.
+    let ctx = unsafe { &*rec.UserContext.cast::<Context>() };
+    let state = read(&ctx.subscribers);
     if state.runs.is_empty() {
         return;
     }
