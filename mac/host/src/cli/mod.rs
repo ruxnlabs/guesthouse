@@ -99,8 +99,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   set MACHINE nested on|off|default
   set MACHINE pause-on-sleep on|off
   set MACHINE lens-events on|off
-                             from its next start, have exec --lens also say what
-                             the Mac saw of the machine's graphics
+                             from its next start, keep the Mac's graphics log always on
+                             (exec --lens turns host telemetry on by need without it)
   set MACHINE on-close default|keep|pause|shutdown
   set MACHINE clipboard-to-guest off|command|automatic
   set MACHINE KEY on|off     clipboard, clipboard-to-mac, clipboard-plain-text,
