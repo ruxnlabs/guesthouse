@@ -2784,6 +2784,7 @@ dependencies = [
  "guesthouse-helper-mac",
  "guesthouse-idle-core",
  "guesthouse-lens-capture",
+ "guesthouse-lens-compare",
  "guesthouse-lens-l0",
  "guesthouse-mcp-core",
  "guesthouse-recipes-core",
@@ -2906,6 +2907,16 @@ name = "guesthouse-lens-capture"
 version = "0.28.0"
 dependencies = [
  "guesthouse-guest-exec",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "guesthouse-lens-compare"
+version = "0.28.0"
+dependencies = [
+ "base64",
+ "png 0.18.1",
  "serde",
  "serde_json",
 ]

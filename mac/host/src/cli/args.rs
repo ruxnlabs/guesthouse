@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Command-line argument parser for `guesthouse-vm`.
 
-use crate::cli::{Problem, cp, exec};
+use crate::cli::{Problem, cp, exec, lens_tool};
 use crate::extra_disks::DiskController;
 use crate::network::Protocol;
 
@@ -53,6 +53,7 @@ pub enum Command {
     },
     Exec(exec::ExecRequest),
     Cp(cp::CpRequest),
+    Lens(lens_tool::LensCommand),
     Screen(String),
     App {
         machine: String,
@@ -405,6 +406,7 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
         "shell" => parse_ssh(rest, true, cmd),
         "exec" => exec::parse(rest).map(Command::Exec),
         "cp" => cp::parse(rest).map(Command::Cp),
+        "lens" => lens_tool::parse(rest).map(Command::Lens),
         "app" => {
             let (json, tail) = take_json(rest, &[], &["--start-menu"])?;
             parse_app(&tail, json)

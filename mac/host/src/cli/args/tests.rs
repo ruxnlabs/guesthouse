@@ -278,4 +278,16 @@ fn parses_pause_continue_ssh_shell_screen_app_and_forward_list_auto() {
         parse(&s(&["forward", "vm", "auto"])).unwrap(),
         Command::Forward { machine: "vm".into(), action: ForwardAction::Auto, json: false }
     );
+    assert!(matches!(
+        parse(&s(&["lens", "compare", "a.json", "--with", "b.json", "--json"])).unwrap(),
+        Command::Lens(crate::cli::lens_tool::LensCommand::Compare(_))
+    ));
+    assert!(matches!(
+        parse(&s(&["lens", "image-diff", "ref.png", "act.png", "--tolerance", "4"])).unwrap(),
+        Command::Lens(crate::cli::lens_tool::LensCommand::ImageDiff(_))
+    ));
+    assert!(matches!(
+        parse(&s(&["lens", "picture", "vm", "shot.png"])).unwrap(),
+        Command::Lens(crate::cli::lens_tool::LensCommand::Picture(_))
+    ));
 }

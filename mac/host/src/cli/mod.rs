@@ -6,6 +6,7 @@ pub mod cp;
 pub mod exec;
 mod interact;
 mod json_out;
+pub mod lens_tool;
 mod mcp_agent;
 mod mcp_files;
 mod mcp_folder;
@@ -47,6 +48,12 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              run a command in a running guest over agent-v2.sock. --lens has a Windows
                              guest say why the command crashed, hung or drew slowly, with names from
                              the .pdb files that --lens-pdb-path names
+  lens compare BEFORE.json... --with AFTER.json... [--min-change PCT] [--json]
+                             compare two sets of exec --lens --json runs statistically
+  lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--json]
+                             compare two PNGs perceptually (8/16-bit, alpha reported separately)
+  lens picture MACHINE OUT.png [--json]
+                             save the current screen of a running machine as a PNG
   cp [-r|--recursive] SRC DST [--json]  copy a file or folder to or from a running guest (MACHINE:PATH <-> local)
   screen MACHINE             open or focus the screen viewer for a running machine
   app MACHINE PROGRAM [--start-menu] [--json]
@@ -168,6 +175,17 @@ pub fn report_missing_machines_folder(argv: &[String], out: &mut dyn Write, err:
     if matches!(parse(argv), Ok(Command::McpAgent(_))) {
         return mcp_agent::report_context_error(out);
     }
+    if let Ok(Command::Lens(req)) = parse(argv)
+        && !req.needs_machines_folder()
+    {
+        return match lens_tool::run(None, &req, out, err) {
+            Ok(code) => code,
+            Err(problem) => {
+                let _ = writeln!(err, "{problem}");
+                guesthouse_guest_exec::result::CLI_FAILED
+            }
+        };
+    }
     if wants_json_generic(argv) {
         let _ = writeln!(
             out,
@@ -268,6 +286,7 @@ fn command_wants_json(cmd: &Command) -> bool {
         | Command::CheckUpdate { json, .. } => *json,
         Command::Exec(req) => req.json,
         Command::Cp(req) => req.json,
+        Command::Lens(req) => req.wants_json(),
         Command::Help
         | Command::McpScreen(_)
         | Command::McpAgent(_)
@@ -290,6 +309,7 @@ pub fn run_with_exit(
     match &command {
         Command::Exec(req) => return exec::run(machines, req, out, err, live_stdio),
         Command::Cp(req) => return cp::run(machines, req, out, err, live_stdio),
+        Command::Lens(req) => return lens_tool::run(Some(machines), req, out, err),
         Command::McpAgent(name) => {
             mcp_agent::run(machines, name, out)?;
             return Ok(0);
@@ -307,7 +327,9 @@ pub fn run_with_exit(
 
 fn dispatch(machines: &Path, command: Command, out: &mut Output<'_>) -> Result<(), Problem> {
     match command {
-        Command::Exec(_) | Command::Cp(_) | Command::McpAgent(_) => unreachable!("handled above"),
+        Command::Exec(_) | Command::Cp(_) | Command::Lens(_) | Command::McpAgent(_) => {
+            unreachable!("handled above")
+        }
         Command::Help => writeln!(out.stdout(), "{USAGE}")?,
         Command::List { .. } => list_machines(machines, out)?,
         Command::McpScreen(name) => mcp_screen::run(machines, &find_machine(machines, &name)?)?,
