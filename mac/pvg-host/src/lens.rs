@@ -248,12 +248,80 @@ impl LensHandle {
         };
         inner.counter_offset.store(counter_offset, Ordering::Relaxed);
         inner.counter_offset_known.store(true, Ordering::Release);
+        inner.ask_wake.notify_all();
     }
 
     /// Whether a `lens-gpu.bin` ring writer was pre-opened for this session.
-    #[cfg(test)]
     pub(crate) fn has_gpu_ring(&self) -> bool {
         self.0.as_ref().is_some_and(|inner| inner.gpu_ring.is_some())
+    }
+
+    pub(crate) fn counter_offset(&self) -> Option<i64> {
+        self.0.as_ref().and_then(|inner| inner.counter_offset())
+    }
+
+    pub(crate) fn current_ask(&self) -> (u32, u32) {
+        let Some(inner) = &self.0 else {
+            return (0, 0);
+        };
+        let guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.depth.as_kosm_level(), guard.pid)
+    }
+
+    pub(crate) fn notify_ask_wake(&self) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let _guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.ask_wake.notify_all();
+    }
+
+    pub(crate) fn wait_ask_change(&self, stop: &AtomicBool, cur_level: u32, cur_pid: u32) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let mut guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !stop.load(Ordering::Acquire)
+            && (guard.depth.as_kosm_level(), guard.pid) == (cur_level, cur_pid)
+        {
+            guard = inner.ask_wake.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub(crate) fn wait_ask_timeout(
+        &self,
+        stop: &AtomicBool,
+        cur_level: u32,
+        cur_pid: u32,
+        timeout: Duration,
+    ) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if stop.load(Ordering::Acquire) || (guard.depth.as_kosm_level(), guard.pid) != (cur_level, cur_pid) {
+            return;
+        }
+        let _ = inner.ask_wake.wait_timeout(guard, timeout);
+    }
+
+    pub(crate) fn write_gpu_batch(
+        &self,
+        depth: u32,
+        lost_total: u64,
+        rows: &[guesthouse_helper_mac::lens_ask::KosmLensRow],
+    ) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        inner.write_gpu_batch(depth, lost_total, rows);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ask_for_test(&self, depth: AskDepth, pid: u32) {
+        if let Some(inner) = &self.0 {
+            inner.update_ask(false, depth, pid);
+        }
     }
 
     /// Attaches the Kosmodrom kernel block window for passive guest Metal fault monitoring.
@@ -539,6 +607,30 @@ impl LensSession {
         let log = LensLog::open(run_dir, vm_name, DEFAULT_MAX_FILE_BYTES)?;
         let ask = LensAskHost::open(run_dir, always_on)?;
         let gpu_ring = LensGpuWriter::open(run_dir)?;
+        let initial = ask.poll();
+        let inner = Arc::new(LensInner::new(initial.wants_events(), Some(gpu_ring)));
+        inner.update_ask(always_on, initial.depth, initial.pid);
+        Ok(Self {
+            inner,
+            log: Arc::new(Mutex::new(Some(log))),
+            ask: Arc::new(Mutex::new(Some(ask))),
+            always_on,
+            flusher: None,
+        })
+    }
+
+    /// Opens `<run_dir>/lens-events.jsonl`, `lens-events.1.jsonl`, `lens-ask`, and `lens-gpu.bin`
+    /// with an explicit `lens-gpu.bin` ring capacity (for tests).
+    #[cfg(test)]
+    pub(crate) fn open_for_gpu_ring_test(
+        run_dir: &Path,
+        vm_name: &str,
+        always_on: bool,
+        ring_capacity: u64,
+    ) -> io::Result<Self> {
+        let log = LensLog::open(run_dir, vm_name, DEFAULT_MAX_FILE_BYTES)?;
+        let ask = LensAskHost::open(run_dir, always_on)?;
+        let gpu_ring = LensGpuWriter::open_with_capacity(run_dir, ring_capacity)?;
         let initial = ask.poll();
         let inner = Arc::new(LensInner::new(initial.wants_events(), Some(gpu_ring)));
         inner.update_ask(always_on, initial.depth, initial.pid);

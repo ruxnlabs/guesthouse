@@ -16,6 +16,7 @@
 //! ([`memory::host_pointer`]) and one to raise vector 2. The dylib runs its own threads (one ring
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
+mod lens_rows;
 mod pipelines;
 mod stats;
 mod vk_sibling;
@@ -29,6 +30,7 @@ use crate::guest_memory::GuestMemory;
 use crate::guest_ram::HostMem;
 use crate::lens::LensHandle;
 use crate::own;
+use lens_rows::{LensDrainer, LensSymbols};
 #[cfg(test)]
 use pipelines::HostPipelineCounts;
 use pipelines::{PipelineCountsFn, pipelines_of};
@@ -247,6 +249,7 @@ pub struct Running {
     _doorbell: Option<OwnedFd>,
     _archive: Option<CString>,
     reporter: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    lens_drainer: Option<LensDrainer>,
     gate: Arc<Gate>,
 }
 
@@ -316,6 +319,7 @@ impl Running {
             _doorbell: None,
             _archive: None,
             reporter: None,
+            lens_drainer: None,
             gate,
         }
     }
@@ -326,6 +330,10 @@ impl Drop for Running {
         if let Some((stop, thread)) = self.reporter.take() {
             stop.store(true, Ordering::Relaxed);
             let _ = thread.join();
+        }
+        // Stop draining GPU Lens rows and switch the dylib back to OFF before kosm_host_stop.
+        if let Some(mut drainer) = self.lens_drainer.take() {
+            drainer.stop_and_join();
         }
         // No answer reaches the dylib from here on.
         *self.gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
@@ -752,6 +760,8 @@ struct Symbols {
     gpu_busy: Option<GpuBusyFn>,
     /// `kosm_host_pipeline_counts`: without it Lens doesn't hear of the guest's pipelines.
     pipeline_counts: Option<PipelineCountsFn>,
+    /// Optional Interface 1 Lens GPU row symbols (`kosm_host_lens_set` / `kosm_host_lens_read`).
+    lens_rows: Option<LensSymbols>,
     stats: StatsFn,
     /// `kosm_host_shown`, which a dylib has since protocol 1.7: without it there is no display.
     shown: Option<ShownFn>,
@@ -802,6 +812,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         stats: symbol(handle, c"kosm_host_stats")?,
         gpu_busy: symbol(handle, c"kosm_host_gpu_busy_percent").ok(),
         pipeline_counts: symbol(handle, c"kosm_host_pipeline_counts").ok(),
+        lens_rows: LensSymbols::load(handle),
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
@@ -863,6 +874,7 @@ pub fn start(
         stats,
         gpu_busy,
         pipeline_counts,
+        lens_rows,
         shown,
         modes,
         own_texture,
@@ -961,6 +973,7 @@ pub fn start(
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));
         (flag, thread)
     });
+    let lens_drainer = lens_rows.and_then(|syms| syms.start_drainer(Handle(host), &shared.lens));
     Ok(Running {
         host,
         stop,
@@ -971,6 +984,7 @@ pub fn start(
         _doorbell: doorbell,
         _archive: archive,
         reporter,
+        lens_drainer,
         gate,
     })
 }
