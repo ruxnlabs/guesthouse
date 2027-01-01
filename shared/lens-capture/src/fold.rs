@@ -96,7 +96,7 @@ struct Rest {
 
 #[derive(Debug)]
 enum Now {
-    Runs { since: u64 },
+    Runs { since: u64, switched_in: bool },
     Stands { on: Option<Span>, since: u64, is_ready: bool, addr: Option<u64> },
 }
 
@@ -398,12 +398,24 @@ impl FrameFolder {
     /// Counts what is left. Nothing may come after it.
     pub fn finish(&mut self, place_of: &mut impl FnMut(&[u64]) -> u64) {
         self.count_until(u64::MAX, place_of);
+        let mut full_from = BTreeMap::new();
         for ((pid, _), mut thread) in std::mem::take(&mut self.threads) {
             self.settle(pid, &mut thread);
-            // How long it stands there is not known, and most such threads have nothing to do. Nor is it how long
-            // one still runs that was not seen to stop, as it may be that this was missed long ago.
-            if let Now::Stands { on, addr, .. } = thread.now {
-                self.ran(pid, on, addr.unwrap_or(UNKNOWN_ADDR));
+            match thread.now {
+                // A captured switch-in covers the tail of completed frames. Never
+                // extend a lone profile sample or a wait to the end of the run.
+                Now::Runs { since, switched_in: true } => {
+                    if let Some(line) = self.frames.timelines.get_mut(&pid) {
+                        // Skip whole frames covered by an earlier switch-in.
+                        let end = full_from.entry(pid).or_insert_with(|| *line.done.last().unwrap());
+                        if since < *end {
+                            line.ran(&mut thread, since, *end);
+                            *end = line.done[line.done.partition_point(|&at| at < since)];
+                        }
+                    }
+                }
+                Now::Runs { .. } => {}
+                Now::Stands { on, addr, .. } => self.ran(pid, on, addr.unwrap_or(UNKNOWN_ADDR)),
             }
         }
     }
@@ -477,7 +489,12 @@ impl FrameFolder {
             self.dropped = self.dropped.saturating_add(1);
             return None;
         }
-        let new = || Thread { busy: (0, 0), now: Now::Runs { since: at }, rests: Vec::new(), sample: None };
+        let new = || Thread {
+            busy: (0, 0),
+            now: Now::Runs { since: at, switched_in: false },
+            rests: Vec::new(),
+            sample: None,
+        };
         Some(self.threads.entry(tid).or_insert_with(new))
     }
 
@@ -492,7 +509,7 @@ impl FrameFolder {
         let now = Now::Stands { on: None, since: at, is_ready, addr: None };
         match std::mem::replace(&mut thread.now, now) {
             // One that was not seen before counts as running since now.
-            Now::Runs { since } => {
+            Now::Runs { since, .. } => {
                 if let Now::Stands { on, .. } = &mut thread.now {
                     *on = (since < at).then_some((since, at));
                 }
@@ -510,7 +527,7 @@ impl FrameFolder {
         let Some(mut thread) = self.threads.remove(&tid) else { return };
         self.settle(pid, &mut thread);
         match thread.now {
-            Now::Runs { since } if is_now => {
+            Now::Runs { since, .. } if is_now => {
                 if let Some(line) = self.frames.timelines.get_mut(&pid) {
                     line.ran(&mut thread, since, at);
                 }
@@ -526,7 +543,7 @@ impl FrameFolder {
         let Some(thread) = self.thread(tid, at) else { return };
         // One that already runs was switched out unseen.
         let Now::Stands { on, since, is_ready, addr } =
-            std::mem::replace(&mut thread.now, Now::Runs { since: at })
+            std::mem::replace(&mut thread.now, Now::Runs { since: at, switched_in: true })
         else {
             return;
         };
@@ -649,11 +666,12 @@ impl FrameFolder {
         );
         durations.clear();
         for t in self.frames.timelines.values() {
-            durations.extend(t.busiest[..t.done.len() - 1].iter().copied().map(ms));
+            durations.extend(t.busiest[..t.done.len() - 1].iter().copied().filter(|&t| t > 0).map(ms));
         }
-        let busiest_thread_ms = if durations.iter().any(|&t| t > 0.0) {
+        // Switch-free intervals with no observed running thread are unknown.
+        let busiest_thread_ms = if durations.len() > count as usize / 2 {
             durations.sort_by(f64::total_cmp);
-            Some(nearest_rank(&durations, 50))
+            tenths(nearest_rank(&durations, 50))
         } else {
             None
         };

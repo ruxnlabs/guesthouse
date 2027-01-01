@@ -519,7 +519,38 @@ fn interleaved_processes_keep_their_own_presents_and_thread_time() {
 }
 
 #[test]
-fn no_switches_give_no_cpu_estimate_and_a_thread_that_never_stops_is_not_invented() {
-    let r = report([(0, FoldEvent::Present), (MS, comes(7)), (8 * MS, FoldEvent::Present)]);
+fn no_switches_or_too_few_measured_frames_give_no_cpu_estimate() {
+    let r = report([(0, FoldEvent::Present), (8 * MS, FoldEvent::Present)]);
     assert!(!r.to_event_data(33.3).as_object().unwrap().contains_key("busiest_thread_ms"));
+    let r = report([
+        (0, FoldEvent::Present),
+        (MS, comes(7)),
+        (2 * MS, leaves(7, Leaves::Ends)),
+        (8 * MS, FoldEvent::Present),
+        (16 * MS, FoldEvent::Present),
+        (24 * MS, FoldEvent::Present),
+    ]);
+    assert_eq!(r.busiest_thread_ms, None);
+}
+
+#[test]
+fn the_last_switch_in_covers_completed_frames_through_the_last_present() {
+    let r = report([
+        (0, FoldEvent::Present),
+        (MS, comes(7)),
+        (8 * MS, FoldEvent::Present),
+        (16 * MS + 123_456, FoldEvent::Present),
+        (25 * MS, FoldEvent::Present),
+    ]);
+    assert_eq!(r.busiest_thread_ms, Some(8.1));
+    let r = report([
+        (0, FoldEvent::Present),
+        (MS, comes(7)),
+        (3 * MS, leaves(7, Leaves::Ready)),
+        (8 * MS, FoldEvent::Present),
+        (16 * MS, FoldEvent::Present),
+        (17 * MS, comes(7)),
+        (24 * MS, FoldEvent::Present),
+    ]);
+    assert_eq!(r.busiest_thread_ms, Some(2.0));
 }
