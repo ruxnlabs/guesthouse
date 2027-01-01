@@ -209,7 +209,9 @@ impl EtwLease {
         };
         {
             let mut raw = lock(&run.raw);
-            raw.folder = FrameFolder::new(query_qpc_freq(), slow_frame_ms, !cpu_profiling);
+            let freq = query_qpc_freq();
+            raw.folder = FrameFolder::new(freq, slow_frame_ms, !cpu_profiling);
+            raw.ways = super::etw_render::Ways::new(freq);
             if let Some(note) = &lease.stack_tracing_note {
                 raw.record_etw_fault(note);
             }

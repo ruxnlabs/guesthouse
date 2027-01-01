@@ -1,7 +1,8 @@
 //! DXGI and Guesthouse.Ruxnumd.Lens. The driver's events carry their version in
 //! the first byte. New fields go after the known prefix. The PID comes from ETW.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 #[cfg(windows)]
 pub const GUID_RUXNUMD_LENS: windows_sys::core::GUID =
@@ -156,6 +157,29 @@ struct Present {
 // DXGI and the user-mode driver have separate ETW buffers. Either stream
 // can be ahead by a flush interval, even for calls that have already ended.
 const PENDING: usize = 2048;
+const EARLY_READS: usize = 256;
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Endpoint {
+    qpc: u64,
+    stop: bool,
+    pid: u32,
+    tid: u32,
+}
+
+impl Present {
+    fn add_read(&mut self, read: FrameRead) {
+        // A paused window can be composed indefinitely. Preserve its first
+        // few distinct readers, then the latest one.
+        if !self.reads.iter().any(|r| r.row == read.row) {
+            if self.reads.len() == 4 {
+                self.reads.pop();
+            }
+            self.reads.push(read);
+        }
+    }
+}
+
 pub const SLOWEST: usize = 8;
 const PRESENTERS: usize = 64;
 
@@ -171,9 +195,14 @@ struct History {
 /// gets long keep every second, then every fourth, etc., plus the last one.
 #[derive(Debug, Default)]
 pub struct Ways {
-    pending: std::collections::VecDeque<Present>,
+    hold: u64,
+    newest: u64,
+    ordered_through: u64,
+    endpoints: BinaryHeap<Reverse<Endpoint>>,
+    reads: VecDeque<(u32, Commit, FrameRead)>,
+    pending: VecDeque<Present>,
     // Until DXGI supplies both endpoints, start is the original DDI stamp.
-    early: std::collections::VecDeque<Present>,
+    early: VecDeque<Present>,
     history: BTreeMap<u32, History>,
     rows: Vec<Present>,
     last: Option<Present>,
@@ -182,7 +211,44 @@ pub struct Ways {
 }
 
 impl Ways {
-    pub fn start(&mut self, pid: u32, tid: u32, start: u64) {
+    pub fn new(freq: u64) -> Self {
+        Self { hold: freq.saturating_add(freq / 2), ..Self::default() }
+    }
+
+    pub fn start(&mut self, pid: u32, tid: u32, qpc: u64) {
+        self.endpoint(Endpoint { qpc, stop: false, pid, tid });
+    }
+
+    pub fn stop(&mut self, pid: u32, tid: u32, qpc: u64) {
+        self.endpoint(Endpoint { qpc, stop: true, pid, tid });
+    }
+
+    // A presenting thread can migrate between per-CPU ETW buffers. Give
+    // both endpoints a flush interval and a half before pairing calls or
+    // ranking durations. Under pressure close the oldest entries first.
+    fn endpoint(&mut self, e: Endpoint) {
+        self.newest = self.newest.max(e.qpc);
+        self.endpoints.push(Reverse(e));
+        self.drain(self.newest.saturating_sub(self.hold));
+    }
+
+    fn drain(&mut self, through: u64) {
+        while self.endpoints.len() > 2 * PENDING || self.endpoints.peek().is_some_and(|e| e.0.qpc <= through)
+        {
+            let Reverse(e) = self.endpoints.pop().unwrap();
+            if e.qpc < self.ordered_through {
+                continue;
+            }
+            self.ordered_through = e.qpc;
+            if e.stop {
+                self.finish_call(e.pid, e.tid, e.qpc);
+            } else {
+                self.open_call(e.pid, e.tid, e.qpc);
+            }
+        }
+    }
+
+    fn open_call(&mut self, pid: u32, tid: u32, start: u64) {
         // A missing stop cannot leave an older call open across another
         // present on this thread. Closed entries may still await a commit.
         self.pending.retain(|p| p.pid != pid || p.tid != tid || p.end.is_some());
@@ -209,7 +275,7 @@ impl Ways {
         });
     }
 
-    pub fn stop(&mut self, pid: u32, tid: u32, at: u64) {
+    fn finish_call(&mut self, pid: u32, tid: u32, at: u64) {
         if let Some(i) = self
             .pending
             .iter()
@@ -230,7 +296,7 @@ impl Ways {
 
     pub fn commit(&mut self, pid: u32, tid: u32, at: u64, bytes: &[u8]) {
         let Some((tid, stamp, commit)) = parse_commit(bytes, tid, at) else { return };
-        let frame = Present {
+        let mut frame = Present {
             pid,
             tid,
             start: stamp,
@@ -239,6 +305,18 @@ impl Ways {
             commit: Some(commit),
             reads: Vec::new(),
         };
+        self.reads.retain(|(reader_pid, producer, read)| {
+            if at.saturating_sub(read.qpc) > self.hold {
+                return false;
+            }
+            if *producer != commit {
+                return true;
+            }
+            if *reader_pid != pid && at.abs_diff(read.qpc) <= self.hold {
+                frame.add_read(read.clone());
+            }
+            false
+        });
         if let Some(i) = self.pending.iter().rposition(|p| {
             p.pid == pid && p.tid == tid && p.start <= stamp && p.end.is_some_and(|end| stamp <= end)
         }) {
@@ -253,7 +331,8 @@ impl Ways {
 
     /// DWM lies outside the command. Keep a read only against an exact
     /// FrameCommit from the command, even when Present_Stop hasn't arrived.
-    /// A read received before its producer is unknown and left out.
+    /// A compositor can observe the shared surface before the producer
+    /// reports its commit. Hold a few unmatched identities for one window.
     pub fn read(&mut self, reader_pid: u32, qpc: u64, bytes: &[u8]) {
         let Some((w, r)) = parse_read(bytes) else { return };
         let mut frames = self
@@ -263,7 +342,6 @@ impl Ways {
             .chain(&mut self.last)
             .chain(self.rows.iter_mut().rev())
             .chain(self.history.values_mut().flat_map(|h| &mut h.slowest));
-        let Some(p) = frames.find(|p| p.pid != reader_pid && p.commit == Some(w)) else { return };
         let row = [
             u64::from(w.ctx),
             u64::from(w.serial),
@@ -274,13 +352,14 @@ impl Ways {
             u64::from(r.queue),
             r.number,
         ];
-        // A paused window can be composed indefinitely. Preserve its first
-        // few distinct readers, then the latest one.
-        if !p.reads.iter().any(|read| read.row == row) {
-            if p.reads.len() == 4 {
-                p.reads.pop();
+        let read = FrameRead { qpc, row };
+        if let Some(p) = frames.find(|p| p.pid != reader_pid && p.commit == Some(w)) {
+            p.add_read(read);
+        } else {
+            if self.reads.len() == EARLY_READS {
+                self.reads.pop_front();
             }
-            p.reads.push(FrameRead { qpc, row });
+            self.reads.push_back((reader_pid, w, read));
         }
     }
 
@@ -321,7 +400,8 @@ impl Ways {
         self.seen = self.seen.saturating_add(1);
     }
 
-    pub fn rows(self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<FrameWay> {
+    pub fn rows(mut self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<FrameWay> {
+        self.drain(u64::MAX);
         let regular = self.rows.into_iter().chain(self.last).map(|p| (true, p));
         let extra = self.history.into_values().flat_map(|h| h.slowest).map(|p| (false, p));
         let mut candidates: Vec<_> = regular.chain(extra).collect();
@@ -436,6 +516,52 @@ mod tests {
         bytes[19] = 9;
         bytes[25] = 1;
         bytes
+    }
+
+    #[test]
+    fn two_cpu_buffers_can_deliver_the_second_present_before_the_first() {
+        let mut ways = Ways::new(1000);
+        let mut folder = guesthouse_lens_capture::FrameFolder::new(1000, 20.0, false);
+        let mut commit = [0; 25];
+        commit[1] = 1;
+        commit[13] = 7;
+        for start in [100, 110, 120] {
+            commit[17] = start as u8;
+            ways.commit(42, 4, start + 1, &commit);
+        }
+        for start in [110, 100, 120] {
+            ways.start(42, 4, start);
+            ways.stop(42, 4, start + 2);
+            folder.push_for(42, start, guesthouse_lens_capture::FoldEvent::Present, &mut |_| 0);
+        }
+        folder.finish(&mut |_| 0);
+        let rows = ways.rows(&folder);
+        assert_eq!(
+            rows.iter().map(|w| (w.row[7], w.slow_rank)).collect::<Vec<_>>(),
+            [(100, usize::MAX), (110, 2), (120, 1)]
+        );
+    }
+
+    #[test]
+    fn the_compositor_can_read_a_surface_before_the_driver_reports_its_present() {
+        let mut ways = Ways::new(1000);
+        let mut commit = [0; 25];
+        commit[1] = 1;
+        commit[13] = 7;
+        commit[17] = 2;
+        for i in 1..=1000 {
+            ways.read(44, 1, &read_event(100 + i));
+        }
+        assert_eq!(ways.reads.len(), EARLY_READS);
+        ways.read(44, 1, &read_event(2));
+        ways.read(42, 2000, &read_event(2));
+        ways.read(43, 2001, &read_event(2));
+        ways.start(42, 4, 2000);
+        ways.stop(42, 4, 2004);
+        ways.commit(42, 4, 2003, &commit);
+        ways.drain(u64::MAX);
+        let reads = &ways.rows[0].reads;
+        assert_eq!(reads.iter().map(|r| r.qpc).collect::<Vec<_>>(), [2001]);
     }
 
     #[test]
