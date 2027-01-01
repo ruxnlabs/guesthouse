@@ -18,7 +18,7 @@ use crate::guest_memory::GuestMemory;
 use crate::own::{self, MetalMemoryStats};
 use guesthouse_helper_mac::environment;
 use guesthouse_helper_mac::lens_log::{
-    DEFAULT_MAX_FILE_BYTES, LensEvent, LensLog, StampedEvent, monotonic_raw_ns,
+    DEFAULT_MAX_FILE_BYTES, LensEvent, LensLog, PipelineCounts, StampedEvent, monotonic_raw_ns,
 };
 pub(crate) use monitor::KOSM_CTX_HEADER_SIZE;
 use monitor::KosmFaultMonitor;
@@ -39,6 +39,16 @@ const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_millis(500);
 const KOSM_HOST_LOG_ERROR: i32 = 0;
 const KOSM_HOST_LOG_WARN: i32 = 1;
 
+/// Asks the Kosmodrom dylib what became of the guest's pipelines so far.
+type PipelineReader = Box<dyn Fn() -> PipelineCounts + Send>;
+
+/// What is known of the guest's pipelines, and who to ask while the dylib runs.
+#[derive(Default)]
+struct Pipelines {
+    reader: Option<PipelineReader>,
+    last: PipelineCounts,
+}
+
 struct RingState {
     queue: VecDeque<StampedEvent>,
     stop: bool,
@@ -51,6 +61,7 @@ struct LensInner {
     hostmem_bytes: AtomicU64,
     kosm_attached: AtomicBool,
     kosm_monitor: Mutex<KosmFaultMonitor>,
+    pipelines: Mutex<Pipelines>,
 }
 
 impl LensInner {
@@ -65,6 +76,7 @@ impl LensInner {
             hostmem_bytes: AtomicU64::new(0),
             kosm_attached: AtomicBool::new(false),
             kosm_monitor: Mutex::new(KosmFaultMonitor::new()),
+            pipelines: Mutex::new(Pipelines::default()),
         }
     }
 
@@ -95,6 +107,21 @@ impl LensInner {
         for event in events {
             self.push(StampedEvent::now(event));
         }
+    }
+
+    /// Records the guest's pipelines if anything became of one since the last time.
+    fn poll_pipelines(&self) {
+        let counts = {
+            let mut pipelines = self.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(reader) = &pipelines.reader else { return };
+            let counts = reader();
+            if counts == pipelines.last {
+                return;
+            }
+            pipelines.last = counts;
+            counts
+        };
+        self.push(StampedEvent::now(LensEvent::GpuPipelines(counts)));
     }
 }
 
@@ -157,6 +184,24 @@ impl LensHandle {
             return;
         };
         inner.poll_kosm_faults();
+    }
+
+    /// From now on `reader` is asked once a second. It may only be called until [`Self::detach_pipelines`].
+    pub(crate) fn attach_pipelines(&self, reader: impl Fn() -> PipelineCounts + Send + 'static) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let fresh = Pipelines { reader: Some(Box::new(reader)), last: PipelineCounts::default() };
+        *inner.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
+    }
+
+    /// Asks the reader once more and lets go of it, so the dylib may stop after this.
+    pub(crate) fn detach_pipelines(&self) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        inner.poll_pipelines();
+        inner.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).reader = None;
     }
 
     /// Detaches the Kosmodrom kernel block and drops all cached context-header windows.
@@ -300,6 +345,16 @@ impl LensHandle {
     /// Classifies and records actionable error/warning lines emitted by `libkosm_host.dylib`.
     pub fn record_kosm_log(&self, level: i32, line: &str) {
         if !self.is_enabled() {
+            return;
+        }
+        // First, as what follows is Metal's word on a shader, in which the guest can have any name.
+        if level == KOSM_HOST_LOG_WARN
+            && let Some((what, detail)) = parse_refused_pipeline(line)
+        {
+            self.record(|| LensEvent::GpuPipelineRefused {
+                what: what.to_owned(),
+                detail: detail.to_owned(),
+            });
             return;
         }
         let space = parse_ctx_id(line);
@@ -493,6 +548,7 @@ fn run_flusher(inner: Arc<LensInner>, mut log: LensLog, sample_interval: Duratio
             next_sample = now + sample_interval;
             log.flush_rollup_if_over(monotonic_raw_ns());
             inner.poll_kosm_faults();
+            inner.poll_pipelines();
             let was_active = inner.active.swap(false, Ordering::AcqRel);
             let hostmem_bytes = inner.hostmem_bytes.load(Ordering::Relaxed);
             sampler.sample(
@@ -585,6 +641,19 @@ fn parse_ctx_id(line: &str) -> Option<u64> {
         return None;
     }
     rest[..digits_end].parse().ok()
+}
+
+/// The kind of the pipeline and Metal's reason, in `mesh pipeline refused: Fragment input(s) ...`. A library is
+/// what its pipelines are made of, so it is one of the kinds: `library 7 (9 bytes, kind 1) refused: ...`.
+fn parse_refused_pipeline(line: &str) -> Option<(&str, &str)> {
+    const KINDS: &[&str] = &["render", "mesh", "compute", "logic render", "logic mesh"];
+    let (before, detail) = line.split_once(" refused: ")?;
+    let what = match before.strip_suffix(" pipeline") {
+        Some(what) => *KINDS.iter().find(|&&kind| kind == what)?,
+        None if before.starts_with("library ") && before.ends_with(')') => "library",
+        None => return None,
+    };
+    Some((what, detail.trim()))
 }
 
 fn parse_refused_error_code(line: &str) -> Option<i64> {
