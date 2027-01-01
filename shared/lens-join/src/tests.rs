@@ -759,4 +759,61 @@ fn real_captures_from_env_join_cleanly() {
         }
         assert_eq!(out.alignment, ClockAlignment::Exact, "{name}");
     }
+
+    // Also verify the `wicked-read.bin` captures (`wicked-read.json` + `guard_*.json`).
+    let read_ring_path = dir.join("wicked-read.bin");
+    if read_ring_path.is_file() {
+        let ring_bytes = std::fs::read(&read_ring_path).expect("read wicked-read.bin");
+        let ring = guesthouse_lens_l0::parse_ring_bytes(&ring_bytes).expect("parse wicked-read.bin");
+        for name in ["wicked-read.json", "guard_counts.json", "guard_x64.json", "guard_wait.json"] {
+            let raw = std::fs::read_to_string(dir.join(name)).expect(name);
+            let doc: Value = serde_json::from_str(&raw).expect(name);
+            let sync: ClockSync = serde_json::from_value(doc["clock_sync"].clone()).expect("clock_sync");
+            let guest_events: Vec<Value> = doc["lens_events"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e["source"].as_str() != Some("host"))
+                .collect();
+            let bracket = HostClockBracket {
+                from_wall_ns: sync.guest_start_ns,
+                to_wall_ns: sync.guest_end_ns,
+                from_mach_ns: None,
+                to_mach_ns: None,
+            };
+            let out = join_gpu(&JoinInput {
+                vm_name: "win11",
+                clock_sync: Some(&sync),
+                host_bracket: bracket,
+                guest_events: &guest_events,
+                ring: &ring,
+                refused_logs: &[],
+                deep: name == "wicked-read.json",
+            });
+            eprintln!(
+                "=== {name} === align={:?} digest_gpu={:?} faults={} rows_lost={} consumed_way={} consumed_read={}",
+                out.alignment,
+                out.digest_gpu,
+                out.host_faults,
+                out.rows_lost,
+                out.consumed_guest_frame_way,
+                out.consumed_guest_frame_read
+            );
+            for ev in &out.events {
+                let len = serde_json::to_vec(ev).unwrap().len();
+                eprintln!("  event {} ({len} B): {}", ev["kind"], ev["data"]);
+                assert!(len <= 4096, "{name} {} exceeded 4 KiB: {len}", ev["kind"]);
+            }
+            assert_eq!(out.alignment, ClockAlignment::Exact, "{name}");
+            if name == "wicked-read.json" {
+                assert!(out.consumed_guest_frame_way);
+                assert!(out.consumed_guest_frame_read);
+                let fw = out.events.iter().find(|e| e["kind"] == "frame.way").expect("frame.way");
+                let frames = fw["data"]["frames"].as_array().unwrap();
+                assert!(frames.iter().all(|f| f["stations"]["composition"]["pid"].as_u64() == Some(8564)));
+                assert!(frames.iter().all(|f| f["stations"]["shown"]["from_present_ms"].is_f64()));
+            }
+        }
+    }
 }

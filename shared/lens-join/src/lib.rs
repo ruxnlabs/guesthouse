@@ -15,17 +15,20 @@ pub mod clock;
 pub mod faults;
 pub mod guest_events;
 pub mod intervals;
+pub mod passes;
+pub mod way;
 
 pub use clock::{ClockAlignment, ClockModel, HostClockBracket, guest_ahead_ns};
 pub use faults::{HostFaultSummary, RefusedPipelineLog, pipe_kind_name};
 pub use guest_events::{
     GuestFrame, GuestProfileInfo, decode_base64, decode_frame_times, decode_profile_info,
-    decode_uleb128_list, encode_uleb128_base64, extract_frame_times_pids,
+    decode_uleb128_list, encode_uleb128_base64, extract_fallback_guest_pids, extract_frame_times_pids,
 };
 pub use intervals::{
     busy_pct, merge_intervals, percentile_sorted, round_hundredths_ms, round_hundredths_ms_signed,
     round_tenths_ms, share_tenths_pct, union_in_window,
 };
+pub use way::{GuestReadRow, GuestWayRow, ProducerId, decode_guest_frame_read, decode_guest_frame_way};
 
 use guesthouse_guest_exec::ClockSync;
 use guesthouse_guest_exec::lens::{DigestGpu, FrameBound};
@@ -73,6 +76,12 @@ pub struct JoinOutput {
     pub rows_lost: u64,
     /// Missing `PART` rows detected via `COMMIT.what` > observed `PART` count.
     pub parts_lost: u64,
+    /// True when guest `frame.way` events were parsed and replaced by host `frame.way` summaries,
+    /// allowing the caller to strip the raw guest `frame.way` arrays (~12 KB) from `lens_events`.
+    pub consumed_guest_frame_way: bool,
+    /// True when guest `frame.read` events were parsed and replaced by host `frame.way` summaries,
+    /// allowing the caller to strip the raw guest `frame.read` arrays from `lens_events`.
+    pub consumed_guest_frame_read: bool,
     /// Clock alignment mode achieved.
     pub alignment: ClockAlignment,
 }
@@ -238,8 +247,10 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
         raw_intervals_by_pid.into_iter().map(|(pid, v)| (pid, merge_intervals(v))).collect();
 
     let frame_times_pids = extract_frame_times_pids(input.guest_events);
+    let fallback_guest_pids = extract_fallback_guest_pids(input.guest_events);
     let frames_by_pid = decode_frame_times(input.guest_events, &clock);
     let profile_info = decode_profile_info(input.guest_events);
+    let fallback_pid = profile_info.primary_pid.or_else(|| fallback_guest_pids.first().copied());
 
     let command_pids: HashSet<u32> = frame_times_pids.iter().copied().collect();
 
@@ -252,6 +263,12 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
     };
 
     let mut primary: Option<PrimaryCandidate> = None;
+    let mut gpu_total_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
+    if let Some((win_start, win_end)) = cmd_window {
+        for (&pid, intervals) in &merged_by_pid {
+            gpu_total_by_pid.insert(pid, union_in_window(intervals, win_start, win_end));
+        }
+    }
 
     if !frames_by_pid.is_empty() {
         for (pid, frames) in &frames_by_pid {
@@ -261,6 +278,7 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
             let pid_intervals = merged_by_pid.get(pid).map(Vec::as_slice).unwrap_or(&[]);
             let pid_commits = commit_count_by_pid.get(pid).copied().unwrap_or(0);
             let pid_gpu_stretch_ns = union_in_window(pid_intervals, stretch_start, stretch_end);
+            gpu_total_by_pid.insert(*pid, pid_gpu_stretch_ns);
 
             // Native Vulkan over Split-ICD submits through a separate ICD and has no COMMIT/PART rows.
             // Never report 0 % busy or a bound without Kosmodrom commits; explain why in lens_events.
@@ -454,7 +472,7 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
     {
         // Older guest without `frame.times` or a zero-frame compute run: report busy_pct and totals
         // without a bound or per-frame GPU time.
-        let target_pid = profile_info.primary_pid.filter(|p| merged_by_pid.contains_key(p));
+        let target_pid = fallback_pid.filter(|p| merged_by_pid.contains_key(p));
         let (target_intervals, others_intervals, total_commits) = match target_pid {
             Some(pid) => (
                 merged_by_pid.get(&pid).cloned().unwrap_or_default(),
@@ -505,9 +523,9 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
 
     // Aggregate GPU faults belonging to the command's PIDs.
     let fault_pids: HashSet<u32> = if !command_pids.is_empty() {
-        command_pids
-    } else if let Some(pid) = profile_info.primary_pid {
-        HashSet::from([pid])
+        command_pids.clone()
+    } else if !fallback_guest_pids.is_empty() {
+        fallback_guest_pids.into_iter().collect()
     } else {
         HashSet::new()
     };
@@ -523,6 +541,26 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
     out.host_faults = fault_summary.total_faults;
     out.matched_refused_ids = fault_summary.matched_refused_ids;
     out.events.extend(fault_summary.events);
+
+    if input.deep {
+        let deep_ctx = way::DeepContext {
+            vm_name: input.vm_name,
+            clock: &clock,
+            cmd_window,
+            fallback_wall_ns: input.host_bracket.to_wall_ns,
+            guest_events: input.guest_events,
+            frames_by_pid: &frames_by_pid,
+            merged_by_pid: &merged_by_pid,
+            gpu_total_by_pid: &gpu_total_by_pid,
+            rows: &rows,
+            command_pids: &command_pids,
+            fallback_pid,
+        };
+        let deep_out = way::build_deep_events(&deep_ctx, &mut next_id);
+        out.consumed_guest_frame_way = deep_out.consumed_guest_frame_way;
+        out.consumed_guest_frame_read = deep_out.consumed_guest_frame_read;
+        out.events.extend(deep_out.events);
+    }
 
     if clock.has_offset_mismatch() {
         let ts_wall = input.host_bracket.to_wall_ns;
@@ -556,7 +594,6 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
         ));
     }
 
-    let _ = input.deep; // Used by Commit 5 (`frame.way` and `gpu.passes`).
     out
 }
 
@@ -608,7 +645,7 @@ fn compute_ring_lost(ring: &ParsedGpuRing, clock_lines: &[ClockLine], window: Op
     }
 }
 
-fn is_valid_gpu_interval(start: u64, end: u64) -> bool {
+pub(crate) fn is_valid_gpu_interval(start: u64, end: u64) -> bool {
     start > 0 && end > start && (end - start) <= MAX_GPU_INTERVAL_NS
 }
 
@@ -700,3 +737,5 @@ pub(crate) fn make_host_event(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod way_tests;

@@ -47,6 +47,12 @@ pub const KOSM_HOST_LENS_COMPUTE: u32 = 2;
 pub const KOSM_HOST_LENS_MESH: u32 = 3;
 pub const KOSM_HOST_LENS_PIPE_FAILED: u32 = 1 << 8;
 pub const KOSM_HOST_LENS_PIPE_WAIT: u32 = 1 << 9;
+/// `PASS.op` flag: dispatches in one compute encoder without an intervening barrier shared a start
+/// timestamp and may overlap.
+pub const KOSM_HOST_LENS_PASS_OVERLAP: u32 = 1 << 0;
+/// `PASS.op` flag: a compute dispatch group between two barriers ran more than one shader (`a`
+/// holds the hash of the biggest dispatch's shader).
+pub const KOSM_HOST_LENS_PASS_MIXED: u32 = 1 << 1;
 
 /// Exact C layout of `struct kosm_host_lens_row` in `kosm_host.h` (96 bytes).
 #[repr(C)]

@@ -62,6 +62,34 @@ pub fn extract_frame_times_pids(events: &[Value]) -> Vec<u32> {
     pids
 }
 
+/// Extracts fallback guest PIDs from non-`frame.times` diagnostic events (`render.fault`,
+/// `crash.dump`, `hang.stacks`, `frame.profile`) for zero-frame runs without `frame.times`.
+pub fn extract_fallback_guest_pids(events: &[Value]) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    let mut pids = Vec::new();
+    for event in events {
+        if event["source"].as_str() == Some("host") {
+            continue;
+        }
+        let kind = event["kind"].as_str().unwrap_or("");
+        if !matches!(kind, "render.fault" | "crash.dump" | "hang.stacks" | "frame.profile") {
+            continue;
+        }
+        let Some(pid) = event["pid"]
+            .as_u64()
+            .or_else(|| event["data"]["pid"].as_u64())
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        if seen.insert(pid) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 /// Decodes all guest `frame.times` events into per-PID sorted, deduplicated [`GuestFrame`] lists.
 pub fn decode_frame_times(events: &[Value], clock: &ClockModel) -> BTreeMap<u32, Vec<GuestFrame>> {
     let mut by_pid: BTreeMap<u32, Vec<GuestFrame>> = BTreeMap::new();

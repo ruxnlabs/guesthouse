@@ -36,6 +36,7 @@ const STALL_KIND: &str = "gpu.queue_stall";
 const RENDER_FAULT_KIND: &str = "render.fault";
 const GPU_FRAMES_KIND: &str = "gpu.frames";
 const FRAME_WAY_KIND: &str = "frame.way";
+const FRAME_READ_KIND: &str = "frame.read";
 const GPU_PASSES_KIND: &str = "gpu.passes";
 const STATUS_KIND: &str = "lens.status";
 
@@ -447,6 +448,21 @@ fn add_rows_with_gpu(
     left_out += too_long;
     if let Some(digest) = &mut lens.lens_digest {
         add_to_digest(digest, &events, vram.as_ref(), join.as_ref());
+    }
+    // Drop the guest's raw `frame.way` and `frame.read` rows once the joined host `frame.way`
+    // summary has been produced from them.
+    if events.iter().any(|e| e["kind"] == FRAME_WAY_KIND) {
+        let drop_way = join.as_ref().is_some_and(|j| j.consumed_guest_frame_way);
+        let drop_read = join.as_ref().is_some_and(|j| j.consumed_guest_frame_read);
+        if drop_way || drop_read {
+            lens.lens_events.retain(|e| {
+                if e["source"].as_str() == Some("host") {
+                    return true;
+                }
+                let kind = e["kind"].as_str().unwrap_or("");
+                !(drop_way && kind == FRAME_WAY_KIND) && !(drop_read && kind == FRAME_READ_KIND)
+            });
+        }
     }
     lens.lens_events.extend(events);
     if left_out > 0 {

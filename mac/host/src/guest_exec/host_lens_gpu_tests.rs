@@ -368,3 +368,97 @@ fn wrong_version_and_cut_off_gpu_ring_files_degrade_safely() {
     let dig3 = res3.lens.unwrap().lens_digest.unwrap();
     assert!(dig3.gpu.and_then(|g| g.busy_pct).is_some());
 }
+
+#[test]
+fn deep_mode_strips_raw_guest_frame_way_rows_once_host_frame_way_is_produced() {
+    use guesthouse_lens_l0::{KOSM_HOST_LENS_DEEP, KOSM_HOST_LENS_PASS};
+
+    let dir = TempDir::new("deep-strip");
+    let from_wall = now_ns().saturating_sub(500 * MS);
+    let from_mach = mach_now_ns().saturating_sub(500 * MS);
+    let guest_counter_start = mach_ns_to_ticks(10 * S);
+    let counter_offset = (mach_ns_to_ticks(from_mach) as i64) - (guest_counter_start as i64);
+
+    let sync = ClockSync {
+        guest_start_ns: from_wall,
+        guest_end_ns: from_wall + 100 * MS,
+        qpc_freq: 10_000_000,
+        qpc_start: 10_000_000,
+        qpc_end: 11_000_000,
+        counter_start: Some(guest_counter_start),
+        counter_end: Some(guest_counter_start + mach_ns_to_ticks(100 * MS)),
+        counter_freq: Some(FREQ_24M),
+    };
+
+    let mut writer = LensGpuWriter::open(&dir.0).unwrap();
+    let mut clock = sample_clock(from_mach, from_wall, counter_offset);
+    clock.depth = KOSM_HOST_LENS_DEEP;
+    let commit = KosmLensRow {
+        kind: KOSM_HOST_LENS_COMMIT,
+        pid: 420,
+        ctx: 8,
+        queue: 0,
+        open_serial: 20,
+        commit_no: 5,
+        t: [
+            from_mach + 19 * MS,
+            from_mach + 20 * MS,
+            from_mach + 20 * MS + 100_000,
+            from_mach + 21 * MS,
+            from_mach + 22 * MS,
+        ],
+        ..KosmLensRow::default()
+    };
+    let pass = KosmLensRow {
+        kind: KOSM_HOST_LENS_PASS,
+        pid: 420,
+        t: [from_mach + 21 * MS, from_mach + 21 * MS + 300_000, from_mach + 22 * MS, 0, 0],
+        a: 0x1234_5678,
+        b: (1280u64 << 48) | (720u64 << 32) | 10,
+        what: KOSM_HOST_LENS_RENDER,
+        ..KosmLensRow::default()
+    };
+    writer.write_batch(clock, &[commit, pass]).unwrap();
+
+    let guest_events = vec![
+        json!({
+            "id": "g-ft-1",
+            "source": "guest",
+            "kind": "frame.times",
+            "pid": 420,
+            "data": {
+                "pid": 420,
+                "from_qpc": sync.qpc_start,
+                "first": 1,
+                "count": 2,
+                "unit_ns": MS,
+                "deltas": encode_uleb128_base64(&[20]),
+            }
+        }),
+        json!({
+            "id": "g-fw-raw",
+            "source": "guest",
+            "kind": "frame.way",
+            "data": { "rows": [[420, 2, sync.qpc_start + 200_000, sync.qpc_start + 201_000, 8, 0, 20, 5]] }
+        }),
+        json!({
+            "id": "g-fr-raw",
+            "source": "guest",
+            "kind": "frame.read",
+            "data": { "rows": [[8, 20, 0, 5, 1, 16, 0, 99]] }
+        }),
+    ];
+    let mut res = make_exec_result(LensSignal::RenderFault, Some(2), sync, guest_events);
+    add_host_events(&mut res, &dir.0, "Win11", from_wall, from_mach, true);
+
+    let lens = res.lens.unwrap();
+    // Raw guest `frame.way` and `frame.read` must be gone, replaced by host `frame.way` + `gpu.passes`.
+    assert!(!lens.lens_events.iter().any(|e| e["kind"] == FRAME_WAY_KIND && e["source"] == "guest"));
+    assert!(!lens.lens_events.iter().any(|e| e["kind"] == FRAME_READ_KIND && e["source"] == "guest"));
+    assert!(lens.lens_events.iter().any(|e| e["kind"] == FRAME_WAY_KIND && e["source"] == "host"));
+    assert!(lens.lens_events.iter().any(|e| e["kind"] == GPU_PASSES_KIND && e["source"] == "host"));
+    // Guest RenderFault signal and fault count stay intact when host adds 0 faults.
+    let dig = lens.lens_digest.unwrap();
+    assert_eq!(dig.signal, LensSignal::RenderFault);
+    assert_eq!(dig.faults, Some(2));
+}
