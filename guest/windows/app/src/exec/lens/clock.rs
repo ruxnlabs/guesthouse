@@ -69,15 +69,17 @@ struct Sample {
 
 impl Sample {
     fn between(before: u64, wall: u64, counter: Option<(u64, u64)>, after: u64) -> Self {
-        let width = after.saturating_sub(before);
+        let Some(width) = after.checked_sub(before) else {
+            return Self { wall, qpc: before, width: u64::MAX, counter: None };
+        };
         Self { wall, qpc: before + width / 2, width, counter }
     }
 
-    /// The midpoint can be off by half the bracket, rounded up, plus one QPC tick for
-    /// quantization. This bounds the sampling error, not subsequent drift between clocks.
-    fn error_ns(self, freq: u64) -> u64 {
+    /// Allow half the bracket rounded up, plus one tick on each clock for quantization.
+    fn error_ns(self, freq: u64, counter_freq: u64) -> u64 {
         let ticks = self.width.div_ceil(2) + 1;
-        u64::try_from((u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(freq))).unwrap_or(u64::MAX)
+        let qpc = (u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(freq));
+        u64::try_from(qpc + 1_000_000_000u128.div_ceil(u128::from(counter_freq))).unwrap_or(u64::MAX)
     }
 }
 
@@ -146,10 +148,20 @@ impl ClockBracket {
             && self.freq != 0
             && end.qpc >= self.start.qpc
         {
+            let bounds = [self.start.error_ns(self.freq, freq), end.error_ns(self.freq, freq)];
+            let elapsed = |ticks: u64, hz: u64| u128::from(ticks) * 1_000_000_000 / u128::from(hz);
+            let qpc = elapsed(end.qpc - self.start.qpc, self.freq);
+            let counter = elapsed(b - a, freq);
+            // Both clocks should cover the same interval. Allow 10 ppm beyond
+            // sampling error, but omit a pair spanning a jump or a stopped clock.
+            let tolerance = u128::from(bounds[0]) + u128::from(bounds[1]) + qpc / 100_000;
+            if qpc.abs_diff(counter) > tolerance {
+                return (sync, None);
+            }
             sync.counter_start = Some(a);
             sync.counter_end = Some(b);
             sync.counter_freq = Some(freq);
-            error = Some([self.start.error_ns(self.freq), end.error_ns(self.freq)]);
+            error = Some(bounds);
         }
         (sync, error)
     }
