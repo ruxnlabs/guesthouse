@@ -1,0 +1,41 @@
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -112,6 +112,21 @@
+ 
+     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+ 
++    char cache_off[16];
++    if (!(GetEnvironmentVariableA("RUXN_AIR_CACHE", cache_off, sizeof(cache_off)) && !strcmp(cache_off, "0"))) {
++      char dir[MAX_PATH] = {};
++      DWORD n = GetEnvironmentVariableA("RUXN_AIR_CACHE_DIR", dir, sizeof(dir) - 32);
++      if (n > 0 && n < sizeof(dir) - 32) {
++        CreateDirectoryA(dir, nullptr);
++        ray_kernels_.loadRemembered(std::string(dir) + "\\dxr-launched.bin");
++      } else if ((n = GetEnvironmentVariableA("LOCALAPPDATA", dir, sizeof(dir) - 48)) > 0 && n < sizeof(dir) - 48) {
++        std::string base(dir, n);
++        CreateDirectoryA((base + "\\ruxn").c_str(), nullptr);
++        CreateDirectoryA((base + "\\ruxn\\air-cache").c_str(), nullptr);
++        ray_kernels_.loadRemembered(base + "\\ruxn\\air-cache\\dxr-launched.bin");
++      }
++    }
++
+     return S_OK;
+   };
+ 
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -606,8 +606,12 @@
+         return E_FAIL;
+     }
+     // The others wait for their first launch: a game's object can hold a
+-    // hundred that it never uses.
+-    return kernels.buildLaunched(all) ? S_OK : E_FAIL;
++    // hundred that it never uses. Shaders remembered from earlier runs are
++    // prewarmed asynchronously on worker threads without blocking creation.
++    if (!kernels.buildLaunched(all))
++      return E_FAIL;
++    kernels.prewarmRemembered(all);
++    return S_OK;
+   }
+ 
+   ID3D12RootSignature *ImplicitRoot() override { return implicit_root.ptr(); }
