@@ -14,7 +14,7 @@ pub use budget::{
     pack_events_with_limits,
 };
 pub use correlator::{CorrelatedHotspot, FrameProfileReport};
-pub use digest::{DigestInput, MAX_DIGEST_BYTES, build_digest, classify_signal, serialized_len};
+pub use digest::{DigestInput, MAX_DIGEST_BYTES, build_digest, classify_signal, fit_digest, serialized_len};
 pub use fold::{FoldEvent, FrameFolder, Leaves, UNKNOWN_ADDR};
 pub use frames::{
     FrameName, UNKNOWN_FRAME, first_own_frame, is_system_frame, representative_frame, strict_own_frame,

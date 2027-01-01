@@ -3,8 +3,8 @@
 //!
 //! Writes VM lifecycle (`vm.pause`) and graphics-helper exit (`gpu.fault`) rows into the shared
 //! `<run_dir>/lens-events.jsonl` log via `guesthouse_helper_mac::lens_log::LensLog`. All emit
-//! entry points check `environment::lens_events_enabled()` as a single fast branch so nothing is
-//! clocked, allocated, or opened when `GUESTHOUSE_LENS_EVENTS` is unset or not `"1"`.
+//! entry points check [`Agent::lens_enabled_for`] first, so nothing is clocked, allocated, or opened when
+//! neither `GUESTHOUSE_LENS_EVENTS` is `"1"` nor the machine was started with `lens-events` on.
 //!
 //! Writes run on a lazy per-run background thread (`"agent-lens-log"`) backed by a bounded queue
 //! so `reset_lens` and VM state transitions never block on disk I/O or `flock` while holding the
@@ -82,6 +82,9 @@ pub(super) struct SlotLens {
     writer: Option<Arc<AsyncLensWriter>>,
     file_gen: u64,
     file_binding: FileBinding,
+    /// Whether this run's events are written because the machine's own setting said so at its start. A change
+    /// of the setting counts from the next start, as the graphics helper hears of it only then.
+    is_wanted: bool,
     io_gate: Option<Arc<FileGenGate>>,
     retiring: Vec<Arc<AsyncLensWriter>>,
     #[cfg(test)]
@@ -97,6 +100,7 @@ impl Default for SlotLens {
             writer: None,
             file_gen: 1,
             file_binding: FileBinding::Unbound,
+            is_wanted: false,
             io_gate: None,
             retiring: Vec::new(),
             #[cfg(test)]
@@ -399,6 +403,7 @@ pub(super) fn bind_adopted_file_id(id: &str, run_dir: &Path) -> FileBinding {
 /// Binds an adopted VM run to a concrete `(st_dev, st_ino)` file identity (or denies writing if
 /// binding failed).
 pub(super) fn set_adopted_file_binding(slot: &mut Slot, binding: FileBinding) {
+    slot.lens.is_wanted = binding != FileBinding::Unbound;
     slot.lens.file_binding = binding;
 }
 
@@ -410,17 +415,26 @@ pub(super) fn current_lens_file_id(run_dir: &Path) -> Option<(u64, u64)> {
         .map(|meta| (meta.dev(), meta.ino()))
 }
 
+/// Whether the machine that runs in `run_dir` writes its events, as a start without them leaves no such file.
+pub(crate) fn writes_lens_events(run_dir: &Path) -> bool {
+    environment::lens_events_enabled() || current_lens_file_id(run_dir).is_some()
+}
+
+fn is_enabled(slot: &Slot) -> bool {
+    environment::lens_events_enabled() || slot.lens.is_wanted
+}
+
 /// Records the pause state for an already-paused VMM adopted after agent restart.
 /// Call `read_pause_stamp_if_enabled` outside `slots` before invoking this helper.
 pub(super) fn mark_adopted_paused(slot: &mut Slot, pause_stamp: Option<u64>) {
     let enabled = {
         #[cfg(test)]
         {
-            slot.lens.test_enabled.unwrap_or_else(environment::lens_events_enabled)
+            slot.lens.test_enabled.unwrap_or_else(|| is_enabled(slot))
         }
         #[cfg(not(test))]
         {
-            environment::lens_events_enabled()
+            is_enabled(slot)
         }
     };
     if !enabled {
@@ -589,15 +603,25 @@ fn ensure_writer(slot: &mut Slot, run_dir: &Path, vm_id: &str) -> Option<Arc<Asy
 impl Agent {
     #[cfg(test)]
     pub(super) fn lens_enabled_for(&self, id: &str) -> bool {
-        lock(&self.shared.slots)
-            .get(id)
-            .and_then(|slot| slot.lens.test_enabled)
-            .unwrap_or_else(environment::lens_events_enabled)
+        lock(&self.shared.slots).get(id).map_or_else(environment::lens_events_enabled, |slot| {
+            slot.lens.test_enabled.unwrap_or_else(|| is_enabled(slot))
+        })
     }
 
     #[cfg(not(test))]
-    pub(super) fn lens_enabled_for(&self, _id: &str) -> bool {
-        environment::lens_events_enabled()
+    pub(super) fn lens_enabled_for(&self, id: &str) -> bool {
+        environment::lens_events_enabled() || lock(&self.shared.slots).get(id).is_some_and(is_enabled)
+    }
+
+    /// Takes the machine's setting over for the run that starts now, and says whether its events are written.
+    pub(super) fn settle_lens_for_start(&self, id: &str, is_wanted: bool) -> bool {
+        lock(&self.shared.slots).entry(id.to_owned()).or_default().lens.is_wanted = is_wanted;
+        self.lens_enabled_for(id)
+    }
+
+    /// The same for a machine that runs already.
+    pub(super) fn lens_enabled_in(&self, id: &str, run_dir: &Path) -> bool {
+        self.lens_enabled_for(id) || writes_lens_events(run_dir)
     }
 
     #[cfg(test)]
@@ -611,7 +635,7 @@ impl Agent {
     }
 
     pub(super) fn read_pause_stamp_if_enabled(&self, id: &str, run_dir: &Path) -> Option<u64> {
-        self.lens_enabled_for(id).then(|| read_pause_stamp(run_dir)).flatten()
+        self.lens_enabled_in(id, run_dir).then(|| read_pause_stamp(run_dir)).flatten()
     }
 
     /// Serializes fresh-start log rotation with `io_gate.io` strictly outside `slots`.

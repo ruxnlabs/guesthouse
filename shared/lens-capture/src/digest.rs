@@ -94,6 +94,11 @@ pub fn build_digest(input: DigestInput) -> LensDigest {
     digest
 }
 
+/// Shortens a digest that was added to until it is within its limit again.
+pub fn fit_digest(digest: &mut LensDigest) {
+    trim_to_budget(digest, MAX_DIGEST_BYTES);
+}
+
 fn sanitize_opt_ms(value: Option<f64>) -> Option<f64> {
     value.and_then(|v| if v.is_finite() && v >= 0.0 { Some(if v == 0.0 { 0.0 } else { v }) } else { None })
 }

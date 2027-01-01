@@ -45,6 +45,7 @@ impl VramSummary {
             live_mb: Some(self.live_bytes / MIB),
             peak_mb: Some(self.peak_bytes / MIB),
             cap_mb: self.cap_bytes.map(|b| b / MIB),
+            source: None,
         }
     }
 

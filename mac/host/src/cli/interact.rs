@@ -72,7 +72,8 @@ fn fail(msg: impl Into<String>) -> Problem {
 
 /// Pauses a running machine (`guesthouse-vm pause MACHINE [--json]`).
 pub(super) fn pause(machines: &Path, machine: &Machine, out: &mut Output<'_>) -> Result<(), Problem> {
-    pause_with(machines, machine, out, crate::environment::lens_events_enabled())
+    let writes = lens::writes_lens_events(&store::run_folder(machines, &machine.id));
+    pause_with(machines, machine, out, writes)
 }
 
 fn pause_with(
@@ -147,7 +148,8 @@ fn pause_with(
 
 /// Resumes a paused machine (`guesthouse-vm continue MACHINE [--json]`).
 pub(super) fn cont(machines: &Path, machine: &Machine, out: &mut Output<'_>) -> Result<(), Problem> {
-    cont_with(machines, machine, out, crate::environment::lens_events_enabled())
+    let writes = lens::writes_lens_events(&store::run_folder(machines, &machine.id));
+    cont_with(machines, machine, out, writes)
 }
 
 fn cont_with(

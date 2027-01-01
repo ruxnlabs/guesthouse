@@ -31,7 +31,7 @@ pub use credit::{CreditError, CreditReturn, CreditWindow, INITIAL_CREDIT, MAX_OU
 pub use frame::{DecodeError, EncodeError, Frame, FrameDecoder, FrameType, MAX_PAYLOAD_LEN, encode_frame};
 pub use lens::{
     ClockSync, DigestAlloc, DigestFrames, DigestHotspot, DigestVram, FiniteMs, LensDigest, LensMode,
-    LensOpen, LensResult, LensSignal, lens_is_omitted,
+    LensOpen, LensResult, LensSignal, VramSource, lens_is_omitted,
 };
 pub use messages::{
     CpFailureKind, CpOpen, CpPutOpen, CpResultPayload, CreditPayload, DEFAULT_MAX_STREAMS, ExecOpen,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
+use crate::guest_exec::mark_guest_events;
 use guesthouse_guest_exec::v2::decode_exec_result_v2;
 
 #[test]

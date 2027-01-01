@@ -126,7 +126,12 @@ fn lens_result_round_trips_and_omits_empty_fields() {
                     on_ms: Some(28.1),
                     off_ms: Some(14.5),
                 }],
-                vram: Some(DigestVram { live_mb: Some(512), peak_mb: Some(768), cap_mb: Some(4096) }),
+                vram: Some(DigestVram {
+                    live_mb: Some(512),
+                    peak_mb: Some(768),
+                    cap_mb: Some(4096),
+                    source: None,
+                }),
                 alloc_hotspots: vec![DigestAlloc { frame: "game.exe!CreateTex".into(), mb: 256, count: 4 }],
                 next: Some("inspect frame.profile".into()),
             }),
@@ -201,7 +206,10 @@ fn lens_digest_deserializes_partial_specs_payloads_and_u64_counters() {
         parsed.hotspots,
         vec![DigestHotspot { frame: "game.exe!Tick".into(), on_ms: Some(30.0), off_ms: None }]
     );
-    assert_eq!(parsed.vram, Some(DigestVram { live_mb: Some(1024), peak_mb: None, cap_mb: None }));
+    assert_eq!(
+        parsed.vram,
+        Some(DigestVram { live_mb: Some(1024), peak_mb: None, cap_mb: None, source: None })
+    );
     assert_eq!(
         parsed.alloc_hotspots,
         vec![DigestAlloc { frame: "game.exe!CreateTex".into(), mb: 256, count: big }]
