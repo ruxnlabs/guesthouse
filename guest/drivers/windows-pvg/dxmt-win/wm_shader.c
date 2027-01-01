@@ -41,6 +41,8 @@
 
 void wm_aircache_note_store(const char *dir);
 void wm_aircache_touch_if_old(const char *path);
+void wm_aircache_touch_handle_if_old(HANDLE open_f, const char *path);
+bool wm_tracing(void);
 
 #include "triangle_dxbc.h"
 // Built without the stand-in (build.sh with RUXN_STANDIN=0), there are no
@@ -133,10 +135,12 @@ static volatile LONG cache_hits;
 static volatile LONG cache_misses;
 
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
+#define AIR_REFL_MAGIC		0x46525852u	// "RXRF"
 // Raise this when the key or the file's layout changes. A changed airconv has a
 // fingerprint of its own (helpers/compiler_id.py).
-#define AIR_CACHE_VERSION	7u
+#define AIR_CACHE_VERSION	8u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
+#define REFL_MEM_SLOTS		4096u
 
 static void ensure_cache_dir(void)
 {
@@ -202,6 +206,38 @@ static uint64_t fnv1a(const void *data, size_t length)
 
 	while (length--)
 		h = (h ^ *p++) * 0x100000001b3ull;
+	return h;
+}
+
+// Fast 64-bit word-at-a-time integrity checksum for .rxac / .rxrf cache blobs.
+// Avoids the serial 1-byte/3-cycle bottleneck of byte-by-byte FNV-1a on warm
+// shader loads while keeping full-payload corruption detection.
+static uint64_t cache_hash64(const void *data, size_t length)
+{
+	const uint8_t *p = data;
+	uint64_t h = 0x9e3779b97f4a7c15ull ^ (uint64_t)length;
+
+	while (length >= 8) {
+		uint64_t v;
+
+		memcpy(&v, p, sizeof(v));
+		v *= 0xbf58476d1ce4e5b9ull;
+		v ^= v >> 31;
+		h ^= v;
+		h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+		p += 8;
+		length -= 8;
+	}
+	if (length) {
+		uint64_t tail = 0;
+
+		memcpy(&tail, p, length);
+		tail *= 0xbf58476d1ce4e5b9ull;
+		tail ^= tail >> 31;
+		h ^= tail;
+		h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+	}
+	h ^= h >> 31;
 	return h;
 }
 
@@ -285,148 +321,20 @@ static int standin_initialize(const void *code, size_t size, sm50_shader_t *shad
 }
 
 // ---------------------------------------------------------------------
-// SHA-256 + persistent AIR bitcode cache.
+#include "wm_sha256.inc"
 
-struct wm_sha256 {
-	uint32_t state[8];
-	uint64_t total;
-	uint8_t buf[64];
-	size_t used;
-};
-
-static const uint32_t sha256_k[64] = {
-	0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-	0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-	0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-	0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-	0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-	0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-	0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-	0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-
-static inline uint32_t rotr32(uint32_t v, unsigned n)
-{
-	return (v >> n) | (v << (32 - n));
-}
-
-static void sha256_transform(struct wm_sha256 *ctx, const uint8_t block[64])
-{
-	uint32_t w[64], a, b, c, d, e, f, g, h, s0, s1, ch, maj, t1, t2;
-	int i;
-
-	for (i = 0; i < 16; i++) {
-		w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
-		       ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
-	}
-	for (i = 16; i < 64; i++) {
-		s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-		s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-	}
-	a = ctx->state[0];
-	b = ctx->state[1];
-	c = ctx->state[2];
-	d = ctx->state[3];
-	e = ctx->state[4];
-	f = ctx->state[5];
-	g = ctx->state[6];
-	h = ctx->state[7];
-	for (i = 0; i < 64; i++) {
-		s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-		ch = (e & f) ^ ((~e) & g);
-		t1 = h + s1 + ch + sha256_k[i] + w[i];
-		s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-		maj = (a & b) ^ (a & c) ^ (b & c);
-		t2 = s0 + maj;
-		h = g;
-		g = f;
-		f = e;
-		e = d + t1;
-		d = c;
-		c = b;
-		b = a;
-		a = t1 + t2;
-	}
-	ctx->state[0] += a;
-	ctx->state[1] += b;
-	ctx->state[2] += c;
-	ctx->state[3] += d;
-	ctx->state[4] += e;
-	ctx->state[5] += f;
-	ctx->state[6] += g;
-	ctx->state[7] += h;
-}
-
-static void sha256_init(struct wm_sha256 *ctx)
-{
-	static const uint32_t iv[8] = {
-		0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-		0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-	};
-	memcpy(ctx->state, iv, sizeof(iv));
-	ctx->total = 0;
-	ctx->used = 0;
-}
-
-static void sha256_update(struct wm_sha256 *ctx, const void *data, size_t len)
-{
-	const uint8_t *p = data;
-
-	if (!len)
-		return;
-	ctx->total += len;
-	while (len > 0) {
-		size_t take = 64 - ctx->used;
-		if (take > len)
-			take = len;
-		memcpy(ctx->buf + ctx->used, p, take);
-		ctx->used += take;
-		p += take;
-		len -= take;
-		if (ctx->used == 64) {
-			sha256_transform(ctx, ctx->buf);
-			ctx->used = 0;
-		}
-	}
-}
-
-static void sha256_final(struct wm_sha256 *ctx, uint8_t out[32])
-{
-	uint64_t bits = ctx->total * 8;
-	uint8_t pad[64] = { 0x80 };
-	uint8_t len_be[8];
-	size_t pad_len;
-	int i;
-
-	pad_len = (ctx->used < 56) ? (56 - ctx->used) : (120 - ctx->used);
-	sha256_update(ctx, pad, pad_len);
-	for (i = 0; i < 8; i++)
-		len_be[i] = (uint8_t)(bits >> (56 - 8 * i));
-	sha256_update(ctx, len_be, 8);
-	for (i = 0; i < 8; i++) {
-		out[i * 4] = (uint8_t)(ctx->state[i] >> 24);
-		out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
-		out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
-		out[i * 4 + 3] = (uint8_t)ctx->state[i];
-	}
-}
-
-static void sha256_bytes(const void *data, size_t len, uint8_t out[32])
-{
-	struct wm_sha256 ctx;
-
-	sha256_init(&ctx);
-	sha256_update(&ctx, data, len);
-	sha256_final(&ctx, out);
-}
+// ---------------------------------------------------------------------
+// Persistent AIR bitcode cache.
 
 #define HASH_U8(c, v)  do { uint8_t _x = (uint8_t)(v); sha256_update((c), &_x, 1); } while (0)
 #define HASH_U32(c, v) do { uint32_t _x = (uint32_t)(v); sha256_update((c), &_x, 4); } while (0)
 #define HASH_U64(c, v) do { uint64_t _x = (uint64_t)(v); sha256_update((c), &_x, 8); } while (0)
 
 struct wm_shader_wrap {
+	SRWLOCK init_lock;
+	volatile LONG inner_ready;
 	sm50_shader_t inner;
+	void *dxbc_copy;
 	uint8_t dxbc_sha[32];
 	size_t dxbc_size;
 };
@@ -637,13 +545,13 @@ static void *cache_load(const char *key_hex, size_t *size_out)
 		return NULL;
 	}
 	if (!ReadFile(f, buf, hdr.data_size, &got, NULL) || got != hdr.data_size ||
-	    fnv1a(buf, hdr.data_size) != hdr.data_fnv1a) {
+	    cache_hash64(buf, hdr.data_size) != hdr.data_fnv1a) {
 		free(buf);
 		CloseHandle(f);
 		return NULL;
 	}
+	wm_aircache_touch_handle_if_old(f, path);
 	CloseHandle(f);
-	wm_aircache_touch_if_old(path);
 	*size_out = hdr.data_size;
 	return buf;
 }
@@ -668,7 +576,7 @@ static void cache_store(const char *key_hex, const void *data, size_t size)
 	hdr.version = AIR_CACHE_VERSION;
 	hdr.data_size = (uint32_t)size;
 	hdr.reserved = 0;
-	hdr.data_fnv1a = fnv1a(data, size);
+	hdr.data_fnv1a = cache_hash64(data, size);
 	ok = WriteFile(f, &hdr, sizeof(hdr), &wrote, NULL) && wrote == sizeof(hdr) &&
 	     WriteFile(f, data, (DWORD)size, &wrote, NULL) && wrote == (DWORD)size;
 	CloseHandle(f);
@@ -678,34 +586,121 @@ static void cache_store(const char *key_hex, const void *data, size_t size)
 		wm_aircache_note_store(cache_dir);
 }
 
+#include "wm_shader_refl.inc"
+
+// Materialize airconv's parsed SM50ShaderInternal on demand when a lazily
+// initialized shader misses the .rxac bitcode cache or needs argument/layout
+// inspection. Thread-safe across concurrent compilations of the same shader.
+static int ensure_inner(struct wm_shader_wrap *w, sm50_error_t *ppError)
+{
+	sm50_shader_t inner = SM50_PTR64_NULL;
+	int failed = 0;
+
+	if (!w)
+		return 1;
+	if (__atomic_load_n(&w->inner_ready, __ATOMIC_ACQUIRE))
+		return 0;
+	AcquireSRWLockExclusive(&w->init_lock);
+	if (!__atomic_load_n(&w->inner_ready, __ATOMIC_RELAXED)) {
+		// Pass a non-NULL reflection struct: airconv's DXBC and DXIL
+		// hull-shader init clamps hull_maximum_threads_per_patch and
+		// max_tesselation_factor inside `if (pRefl)` to keep Metal's
+		// object-shader payload within the 16 KiB limit.
+		struct MTL_SHADER_REFLECTION dummy_refl;
+		memset(&dummy_refl, 0, sizeof(dummy_refl));
+		failed = airconv_SM50Initialize(w->dxbc_copy, w->dxbc_size, &inner, &dummy_refl, ppError);
+		if (!failed) {
+			w->inner = inner;
+			free(w->dxbc_copy);
+			w->dxbc_copy = NULL;
+			__atomic_store_n(&w->inner_ready, 1, __ATOMIC_RELEASE);
+		}
+	}
+	ReleaseSRWLockExclusive(&w->init_lock);
+	return failed;
+}
+
 // ---------------------------------------------------------------------
 // The exports.
 
 SHADER_API int SM50Initialize(const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
 			      struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError)
 {
-	uint64_t hash = fnv1a(pBytecode, BytecodeSize);
 	sm50_shader_t inner = SM50_PTR64_NULL;
+	struct MTL_SHADER_REFLECTION local_refl;
+	uint8_t dxbc_sha[32];
 	struct wm_shader_wrap *w;
 	int failed;
 
 	if (wm_shader_standin())
 		return standin_initialize(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
-	failed = airconv_SM50Initialize(pBytecode, BytecodeSize, &inner, pRefl, ppError);
-	pvg_log("SM50Initialize: %zu bytes of DXBC, FNV-1a %016llx: %s", BytecodeSize,
-		(unsigned long long)hash, failed ? "refused" : "taken");
+	if (!pBytecode || !BytecodeSize || !ppShader)
+		return airconv_SM50Initialize(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
+
+	sha256_bytes(pBytecode, BytecodeSize, dxbc_sha);
+	if (cache_enabled && refl_cache_load(dxbc_sha, BytecodeSize, &local_refl)) {
+		void *copy = malloc(BytecodeSize);
+
+		w = calloc(1, sizeof(*w));
+		if (w && copy) {
+			LONG hits = InterlockedIncrement(&refl_hits);
+
+			if (ppError) {
+				static const sm50_error_t err_null = SM50_PTR64_NULL;
+				*ppError = err_null;
+			}
+			memcpy(copy, pBytecode, BytecodeSize);
+			InitializeSRWLock(&w->init_lock);
+			w->inner = inner;
+			w->inner_ready = 0;
+			w->dxbc_copy = copy;
+			w->dxbc_size = BytecodeSize;
+			memcpy(w->dxbc_sha, dxbc_sha, sizeof(dxbc_sha));
+			if (pRefl)
+				*pRefl = local_refl;
+			*ppShader = to_sm50_ptr64(w);
+			if (dump_dir[0])
+				dump(fnv1a(pBytecode, BytecodeSize), ".dxbc", pBytecode, BytecodeSize);
+			if (wm_tracing())
+				pvg_log("SM50Initialize: %zu bytes: reflection HIT (hits=%ld misses=%ld)",
+					BytecodeSize, (long)hits, (long)refl_misses);
+			return 0;
+		}
+		free(copy);
+		free(w);
+	}
+
+	// Cold shader or invalid bytecode: run airconv synchronously so invalid
+	// bytecode errors are still returned immediately and never cached.
+	memset(&local_refl, 0, sizeof(local_refl));
+	failed = airconv_SM50Initialize(pBytecode, BytecodeSize, &inner, &local_refl, ppError);
+	if (failed || wm_tracing() || dump_dir[0]) {
+		uint64_t hash = fnv1a(pBytecode, BytecodeSize);
+		pvg_log("SM50Initialize: %zu bytes of DXBC, FNV-1a %016llx: %s", BytecodeSize,
+			(unsigned long long)hash, failed ? "refused" : "taken");
+		if (!failed && dump_dir[0])
+			dump(hash, ".dxbc", pBytecode, BytecodeSize);
+	}
 	if (failed)
 		return failed;
-	w = malloc(sizeof(*w));
+	if (pRefl)
+		*pRefl = local_refl;
+	if (cache_enabled) {
+		InterlockedIncrement(&refl_misses);
+		refl_cache_store(dxbc_sha, BytecodeSize, &local_refl);
+	}
+	w = calloc(1, sizeof(*w));
 	if (!w) {
 		airconv_SM50Destroy(inner);
 		return 1;
 	}
+	InitializeSRWLock(&w->init_lock);
 	w->inner = inner;
+	w->inner_ready = 1;
+	w->dxbc_copy = NULL;
 	w->dxbc_size = BytecodeSize;
-	sha256_bytes(pBytecode, BytecodeSize, w->dxbc_sha);
+	memcpy(w->dxbc_sha, dxbc_sha, sizeof(dxbc_sha));
 	*ppShader = to_sm50_ptr64(w);
-	dump(hash, ".dxbc", pBytecode, BytecodeSize);
 	return 0;
 }
 
@@ -735,12 +730,15 @@ SHADER_API int SM50InitializeFoldedVertexEx(const void *pVertex, size_t VertexSi
 		failed ? "refused" : "folded", n);
 	if (failed)
 		return failed;
-	w = malloc(sizeof(*w));
+	w = calloc(1, sizeof(*w));
 	if (!w) {
 		airconv_SM50Destroy(inner);
 		return 1;
 	}
+	InitializeSRWLock(&w->init_lock);
 	w->inner = inner;
+	w->inner_ready = 1;
+	w->dxbc_copy = NULL;
 	w->dxbc_size = VertexSize + GeometrySize;
 	sha256_bytes(pVertex, VertexSize, pair);
 	sha256_bytes(pGeometry, GeometrySize, pair + 32);
@@ -773,7 +771,9 @@ SHADER_API void SM50Destroy(sm50_shader_t pShader)
 	struct wm_shader_wrap *w = (struct wm_shader_wrap *)from_sm50_ptr64(pShader);
 
 	if (!wm_shader_standin() && w) {
-		airconv_SM50Destroy(w->inner);
+		if (w->inner_ready)
+			airconv_SM50Destroy(w->inner);
+		free(w->dxbc_copy);
 		free(w);
 	}
 }
@@ -816,16 +816,25 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 				bw->data = cached;
 				bw->size = cached_size;
 				*ppBitcode = to_sm50_ptr64(bw);
-				pvg_log("%s %s: cache HIT (%zu bytes, hits=%ld misses=%ld)", tag,
-					FunctionName ? FunctionName : "", cached_size, (long)hits,
-					(long)cache_misses);
-				dump(fnv1a(cached, cached_size), ".metallib", cached, cached_size);
+				if (wm_tracing() || dump_dir[0])
+					pvg_log("%s %s: cache HIT (%zu bytes, hits=%ld misses=%ld)", tag,
+						FunctionName ? FunctionName : "", cached_size, (long)hits,
+						(long)cache_misses);
+				if (dump_dir[0])
+					dump(fnv1a(cached, cached_size), ".metallib", cached, cached_size);
 				return 0;
 			}
 			free(cached);
 		}
 	}
 
+	failed = ensure_inner(w1, ppError);
+	if (!failed && compile2)
+		failed = ensure_inner(w2, ppError);
+	if (failed) {
+		pvg_log("FAILED: %s %s (lazy init)", tag, FunctionName ? FunctionName : "");
+		return failed;
+	}
 	failed = compile2 ? compile2(w1->inner, w2->inner, pArgs, FunctionName, &inner, ppError)
 			  : compile1(w1->inner, pArgs, FunctionName, &inner, ppError);
 	if (failed) {
@@ -852,12 +861,13 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 		pvg_log("%s %s: cache MISS -> %llu bytes (hits=%ld misses=%ld)", tag,
 			FunctionName ? FunctionName : "", (unsigned long long)out.Size,
 			(long)cache_hits, (long)misses);
-	} else {
+	} else if (wm_tracing() || dump_dir[0]) {
 		pvg_log("%s %s: a library of %llu bytes, FNV-1a %016llx", tag,
 			FunctionName ? FunctionName : "", (unsigned long long)out.Size,
 			(unsigned long long)fnv1a(out_data, (size_t)out.Size));
 	}
-	dump(fnv1a(out_data, (size_t)out.Size), ".metallib", out_data, (size_t)out.Size);
+	if (dump_dir[0])
+		dump(fnv1a(out_data, (size_t)out.Size), ".metallib", out_data, (size_t)out.Size);
 	return 0;
 }
 
@@ -960,7 +970,7 @@ SHADER_API void SM50GetArgumentsInfo(sm50_shader_t pShader, struct MTL_SM50_SHAD
 	struct wm_shader_wrap *w = (struct wm_shader_wrap *)from_sm50_ptr64(pShader);
 
 	// The stand-in's two shaders have no arguments: nothing to write.
-	if (!wm_shader_standin() && w)
+	if (!wm_shader_standin() && w && !ensure_inner(w, NULL))
 		airconv_SM50GetArgumentsInfo(w->inner, pConstantBuffers, pArguments);
 }
 

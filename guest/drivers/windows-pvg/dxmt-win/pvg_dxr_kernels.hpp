@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -21,6 +23,8 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/types.h>
+extern "C" pid_t getpid(void);
 #endif
 
 namespace dxmt {
@@ -396,8 +400,23 @@ public:
     if (k.launched.exchange(true))
       return;
     if (auto shader = generator(k.parts, k.only); shader.first) {
-      std::lock_guard guard(lock_);
-      launched_.insert(std::move(shader));
+      uint64_t key = shaderKey(shader);
+      bool need_save = false;
+      {
+        std::lock_guard guard(lock_);
+        launched_.insert(std::move(shader));
+        if (!remembered_path_.empty() && key && remembered_.insert(key).second) {
+          remembered_order_.push_back(key);
+          while (remembered_order_.size() > kMostRemembered) {
+            remembered_.erase(remembered_order_.front());
+            remembered_order_.pop_front();
+          }
+          ++remembered_gen_;
+          need_save = true;
+        }
+      }
+      if (need_save)
+        saveRemembered();
     }
   }
 
@@ -406,6 +425,57 @@ public:
     auto shader = generator(parts, only);
     std::lock_guard guard(lock_);
     return shader.first && launched_.count(shader);
+  }
+
+  // Loads the bounded set of ray generation shaders launched in earlier runs
+  // of this program so warm starts can prewarm only those on worker threads.
+  void
+  loadRemembered(std::string path) {
+    std::lock_guard save_guard(save_lock_);
+    std::vector<uint64_t> keys;
+    if (!path.empty()) {
+      if (FILE *f = std::fopen(path.c_str(), "rb")) {
+        RememberedHeader hdr{};
+        if (std::fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == kRememberedMagic &&
+            hdr.version == kRememberedVersion && hdr.count <= kMostRemembered) {
+          keys.resize(hdr.count);
+          if (hdr.count && std::fread(keys.data(), sizeof(uint64_t), hdr.count, f) != hdr.count)
+            keys.clear();
+        }
+        std::fclose(f);
+      }
+    }
+    std::lock_guard guard(lock_);
+    remembered_path_ = std::move(path);
+    remembered_.clear();
+    remembered_order_.clear();
+    for (uint64_t k : keys) {
+      if (k && remembered_.insert(k).second)
+        remembered_order_.push_back(k);
+    }
+    saved_gen_ = ++remembered_gen_;
+  }
+
+  // Schedules background builds (ahead) for kernels whose ray generation
+  // shader was launched in an earlier run of this program. Non-blocking;
+  // build failures remain deferred until an actual launch.
+  void
+  prewarmRemembered(const std::vector<Use> &all) {
+    std::vector<const Use *> warm;
+    {
+      std::lock_guard guard(lock_);
+      if (remembered_.empty())
+        return;
+      for (auto &use : all) {
+        auto shader = generator(use->parts, use->only);
+        if (!shader.first || launched_.count(shader))
+          continue;
+        if (remembered_.count(shaderKey(shader)))
+          warm.push_back(&use);
+      }
+    }
+    for (auto *use : warm)
+      ahead(*use);
   }
 
   // Those among a new object's kernels whose shader was launched before, on this
@@ -492,6 +562,81 @@ private:
       if (auto *f = parts.facts(e); f && f->stage == PVG_DXR_RAYGEN && (!only || e.selector == only))
         return {parts.libraries[e.library], e.source};
     return {};
+  }
+
+  static constexpr uint32_t kRememberedMagic = 0x4C525844u; // "DXRL"
+  static constexpr uint32_t kRememberedVersion = 1u;
+  static constexpr size_t kMostRemembered = 1024;
+  struct RememberedHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+  };
+
+  static uint64_t
+  shaderKey(const Shader &shader) {
+    if (!shader.first)
+      return 0;
+    uint64_t h = DXRHash(shader.first->bytes.data(), shader.first->bytes.size());
+    return DXRHash(&shader.second, sizeof(shader.second), h);
+  }
+
+  static unsigned long
+  processId() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+  }
+
+  // Serialized via save_lock_ (always acquired outside lock_) so concurrent
+  // threads neither collide on a shared .tmp path nor overwrite a newer
+  // snapshot with an older one. Unique per-(pid, seq) temp names also avoid
+  // collisions across separate instances or processes.
+  void
+  saveRemembered() {
+    std::lock_guard save_guard(save_lock_);
+    std::string path;
+    std::vector<uint64_t> keys;
+    uint64_t gen = 0;
+    {
+      std::lock_guard guard(lock_);
+      if (remembered_path_.empty() || saved_gen_ >= remembered_gen_)
+        return;
+      path = remembered_path_;
+      gen = remembered_gen_;
+      keys.assign(remembered_order_.begin(), remembered_order_.end());
+    }
+    static std::atomic<uint64_t> tmp_seq{0};
+    uint64_t seq = ++tmp_seq;
+    std::string tmp = path + "." + std::to_string(processId()) + "." + std::to_string(seq) + ".tmp";
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+      return;
+    RememberedHeader hdr{kRememberedMagic, kRememberedVersion, uint32_t(keys.size()), 0};
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+              (keys.empty() || std::fwrite(keys.data(), sizeof(uint64_t), keys.size(), f) == keys.size());
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) {
+      std::remove(tmp.c_str());
+      return;
+    }
+#ifdef _WIN32
+    bool moved = MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!moved)
+      DeleteFileA(tmp.c_str());
+#else
+    bool moved = std::rename(tmp.c_str(), path.c_str()) == 0;
+    if (!moved)
+      std::remove(tmp.c_str());
+#endif
+    if (moved) {
+      std::lock_guard guard(lock_);
+      if (saved_gen_ < gen)
+        saved_gen_ = gen;
+    }
   }
 
   // Whoever set it to Building.
@@ -581,10 +726,16 @@ private:
   Lost lost_;
   DXRShared<const DXRLibrary> libraries_;
   DXRShared<Kernel> kernels_;
+  std::mutex save_lock_; // acquired outside lock_ for serialized disk writes
   std::mutex lock_; // the rest
   std::condition_variable wake_;
   std::deque<std::weak_ptr<Kernel>> waiting_;
   std::set<Shader> launched_;
+  std::string remembered_path_;
+  std::set<uint64_t> remembered_;
+  std::deque<uint64_t> remembered_order_;
+  uint64_t remembered_gen_ = 0;
+  uint64_t saved_gen_ = 0;
   std::vector<thread_t> threads_;
   size_t free_ = 0;
   unsigned most_;

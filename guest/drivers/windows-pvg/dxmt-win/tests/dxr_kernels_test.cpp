@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 #include <atomic>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 
 using namespace dxmt;
@@ -463,6 +465,168 @@ end() {
   }
 }
 
+static void
+rememberedAcrossRuns() {
+  const char *dir = "/tmp/dxr_remembered_test_dir";
+  mkdir(dir, 0755);
+  auto clean_dir = [&]() {
+    if (DIR *d = opendir(dir)) {
+      while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.')
+          continue;
+        std::string p = std::string(dir) + "/" + e->d_name;
+        std::remove(p.c_str());
+      }
+      closedir(d);
+    }
+  };
+  auto count_tmp_files = [&]() {
+    int n = 0;
+    if (DIR *d = opendir(dir)) {
+      while (struct dirent *e = readdir(d)) {
+        std::string name(e->d_name);
+        if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0)
+          ++n;
+      }
+      closedir(d);
+    }
+    return n;
+  };
+  clean_dir();
+  const std::string path = std::string(dir) + "/dxr-launched.bin";
+
+  // Run 1: launch only raygen 1 out of {1, 2, 3}.
+  builds = 0;
+  {
+    Kernels k(build, read, lost, 2);
+    k.loadRemembered(path);
+    auto o = game(k);
+    auto k1 = k.kernel(o.parts, 1, "", 0);
+    CHECK(k.build(k1));
+    k.launched(*k1);
+    CHECK(builds == 1);
+  }
+  CHECK(!held && count_tmp_files() == 0);
+
+  // Run 2: fresh Kernels instance loads the persisted launched set and
+  // asynchronously prewarms only raygen 1, leaving 2 and 3 untouched.
+  builds = 0;
+  {
+    Kernels k(build, read, lost, 2);
+    k.loadRemembered(path);
+    auto o = game(k);
+    std::vector<Kernels::Use> all;
+    for (uint32_t only : {1u, 2u, 3u})
+      all.push_back(k.kernel(o.parts, only, "", 0));
+    CHECK(k.buildLaunched(all));
+    CHECK(builds == 0); // not launched in this process yet
+    k.prewarmRemembered(all);
+    for (int i = 0; i < 200 && !k.ready(all[0]); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(k.ready(all[0]));
+    CHECK(!k.ready(all[1]) && !k.ready(all[2]));
+    CHECK(builds == 1);
+  }
+  CHECK(!held);
+
+  // Concurrent launches from 8 threads on 64 distinct shaders must not race on
+  // temp filenames or let an older snapshot overwrite a newer one on disk.
+  std::remove(path.c_str());
+  constexpr int kThreads = 8;
+  constexpr int kPerThread = 8;
+  constexpr int kTotal = kThreads * kPerThread;
+  auto make_many = [&](Kernels &k) {
+    Object o;
+    o.parts.depth = 1;
+    std::vector<Kernels::Use> uses;
+    for (int i = 0; i < kTotal; ++i)
+      o.add(k, {{uint32_t(i + 1), PVG_DXR_RAYGEN, 0}});
+    for (int i = 0; i < kTotal; ++i)
+      uses.push_back(k.kernel(o.parts, uint32_t(i + 1), "", 0));
+    return uses;
+  };
+  builds = 0;
+  {
+    Kernels k(build, read, lost, 2);
+    k.loadRemembered(path);
+    auto uses = make_many(k);
+    std::atomic<int> ready_threads{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        ready_threads.fetch_add(1);
+        while (ready_threads.load() < kThreads)
+          std::this_thread::yield();
+        for (int j = 0; j < kPerThread; ++j)
+          k.launched(*uses[t * kPerThread + j]);
+      });
+    }
+    for (auto &w : workers)
+      w.join();
+  }
+  CHECK(!held && count_tmp_files() == 0);
+  // Every single one of the 64 concurrently launched shaders must be persisted.
+  builds = 0;
+  {
+    Kernels k(build, read, lost, 4);
+    k.loadRemembered(path);
+    auto uses = make_many(k);
+    k.prewarmRemembered(uses);
+    for (int i = 0; i < 1000; ++i) {
+      int done = 0;
+      for (auto &u : uses)
+        done += k.ready(u);
+      if (done == kTotal)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    int done = 0;
+    for (auto &u : uses)
+      done += k.ready(u);
+    CHECK(done == kTotal && builds == kTotal);
+  }
+  CHECK(!held && count_tmp_files() == 0);
+
+  // Two independent Kernels instances writing to the same path must never
+  // collide on temp filenames or leave a corrupt file or stale .tmp files.
+  std::remove(path.c_str());
+  {
+    Kernels k1(build, read, lost, 1), k2(build, read, lost, 1);
+    k1.loadRemembered(path);
+    k2.loadRemembered(path);
+    auto u1 = make_many(k1), u2 = make_many(k2);
+    std::thread t1([&]() {
+      for (int i = 0; i < 16; ++i)
+        k1.launched(*u1[i]);
+    });
+    std::thread t2([&]() {
+      for (int i = 16; i < 32; ++i)
+        k2.launched(*u2[i]);
+    });
+    t1.join();
+    t2.join();
+  }
+  CHECK(!held && count_tmp_files() == 0);
+
+  // Corrupt file is ignored cleanly.
+  if (FILE *f = std::fopen(path.c_str(), "wb")) {
+    const char junk[] = "BAD!";
+    std::fwrite(junk, 1, sizeof(junk), f);
+    std::fclose(f);
+  }
+  builds = 0;
+  {
+    Kernels k(build, read, lost, 2);
+    k.loadRemembered(path);
+    auto o = game(k);
+    std::vector<Kernels::Use> all{k.kernel(o.parts, 1, "", 0)};
+    k.prewarmRemembered(all);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(!k.ready(all[0]) && builds == 0);
+  }
+  clean_dir();
+}
+
 int
 main(int argc, char **argv) {
   if (argc == 5)
@@ -472,6 +636,7 @@ main(int argc, char **argv) {
   failures();
   threads();
   launchedBefore();
+  rememberedAcrossRuns();
   keeping();
   end();
   CHECK(!held && !misplaced);

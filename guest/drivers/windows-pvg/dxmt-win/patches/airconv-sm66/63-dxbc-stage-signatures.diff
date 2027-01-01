@@ -1,0 +1,616 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 32
++#define AIRCONV_VERSION 33
+ 
+ #ifdef __cplusplus
+ #include <string>
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -652,6 +652,13 @@
+   uint32_t DefineOutput(const FunctionOutput &output);
+   uint32_t DefineMeshVertexOutput(const MeshVertexOutput &output);
+   uint32_t DefineMeshPrimitiveOutput(const MeshPrimitiveOutput &output);
++  bool HasMeshVertexOutput(std::string_view user) const {
++    for (const auto &out : mesh_vertex_outputs) {
++      if (const auto *data = std::get_if<OutputMeshData>(&out); data && data->user == user)
++        return true;
++    }
++    return false;
++  }
+   const std::vector<FunctionInput> &Inputs() const { return inputs; }
+   void UseEarlyFragmentTests() { early_fragment_tests = true; }
+   void UseMaxWorkgroupSize(uint32_t size) { max_work_group_size = size; }
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -327,10 +327,14 @@
+ 
+   std::string fullSemanticString() const {
+     return semantic_name_ + std::to_string(semantic_index_);
++  }
++
++  static std::string consistentAttributeName(uint32_t reg, uint32_t mask) {
++    return "reg" + std::to_string(reg) + "_" + std::to_string(std::countr_zero(mask & 0xFu));
+   }
+ 
+   std::string consistentAttributeName() const {
+-    return "reg" + std::to_string(register_) + "_" + std::to_string(std::countr_zero(mask_ & 0xFu));
++    return consistentAttributeName(register_, mask_);
+   }
+ 
+   uint32_t stream() const { return stream_; }
+@@ -420,7 +424,7 @@
+   microsoft::CSignatureParser &inputParser,
+   microsoft::CSignatureParser5 &outputParser,
+   microsoft::D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
+-  uint32_t phase
++  uint32_t phase, uint32_t gs_stream = 0
+ );
+ 
+ std::vector<std::unique_ptr<BasicBlock>> read_control_flow(
+--- a/src/airconv/dxbc_converter_cfg.cpp
++++ b/src/airconv/dxbc_converter_cfg.cpp
+@@ -81,6 +81,7 @@
+ 
+   BasicBlock *bb_current;
+   uint32_t phase = ~0u;
++  uint32_t gs_stream = 0;
+   std::stack<BasicBlock *> bb_endif;
+   std::stack<BasicBlock *> bb_continue_target;
+   std::stack<BasicBlock *> bb_break_target;
+@@ -556,7 +557,7 @@
+     case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
+     case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
+     case D3D10_SB_OPCODE_DCL_OUTPUT: {
+-      handle_signature(inputParser, outputParser, Inst, sm50_shader, phase);
++      handle_signature(inputParser, outputParser, Inst, sm50_shader, phase, gs_stream);
+       break;
+     }
+     case D3D10_SB_OPCODE_CUSTOMDATA: {
+@@ -586,6 +587,8 @@
+       sm50_shader->gs_instance_count = Inst.m_GSInstanceCountDecl.InstanceCount;
+       break;
+     case D3D11_SB_OPCODE_DCL_STREAM:
++      gs_stream = Inst.m_Operands[0].m_Index[0].m_RegIndex;
++      break;
+     case D3D11_SB_OPCODE_DCL_INTERFACE:
+     case D3D11_SB_OPCODE_DCL_FUNCTION_TABLE:
+     case D3D11_SB_OPCODE_DCL_FUNCTION_BODY:
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -279,22 +279,33 @@
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
+       max_output_register = std::max(reg + 1, max_output_register);
+-      if (sig.mask() == 0) break;
+-      uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
+-        .user = sig.consistentAttributeName(),
+-        .type = to_msl_type(sig.componentType()),
+-      });
+-      signature_handlers.push_back([=](SignatureContext &ctx) {
+-        if (ctx.skip_vertex_output)
+-          return;
+-        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+-          return io.PopulateOutput(reg, mask, ret, assigned_index);
++      auto emit_vs_output = [&](const std::string &name, air::MSLScalerOrVectorType type, uint32_t elem_mask) {
++        uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
++          .user = name,
++          .type = type,
+         });
+-      });
++        signature_handlers.push_back([=](SignatureContext &ctx) {
++          if (ctx.skip_vertex_output)
++            return;
++          ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++            return io.PopulateOutput(reg, elem_mask, ret, assigned_index);
++          });
++        });
++      };
++      bool matched = false;
++      const D3D11_SIGNATURE_PARAMETER *parameters;
++      outputParser.GetParameters(&parameters);
++      for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
++        auto sig = Signature(parameters[i]);
++        if (sig.reg() == reg && (sig.mask() & mask) != 0) {
++          matched = true;
++          emit_vs_output(sig.consistentAttributeName(), to_msl_type(sig.componentType()), sig.mask());
++        }
++      }
++      if (!matched && outputParser.GetNumParameters() == 0 && mask != 0) {
++        emit_vs_output(Signature::consistentAttributeName(reg, mask), msl_float4, mask);
++      }
+       break;
+     }
+     default:
+@@ -470,43 +481,54 @@
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto interpolation =
+       to_air_interpolation(Inst.m_InputPSDecl.InterpolationMode);
+-    auto sig = findInputElement([=](Signature sig) {
+-      return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-    });
+     max_input_register = std::max(reg + 1, max_input_register);
+-    if (sig.mask() == 0) break;
+-    signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
+-    (SignatureContext &ctx) {
+-      bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
+-      auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
+-        .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
+-      });
+-      if (pull_mode) {
+-        assert(type == RegisterComponentType::Float && "otherwise the input register contains mixed data type");
+-        ctx.resource.interpolant_map[reg] = interpolant_descriptor{
+-          assigned_index,
+-          (interpolation == air::Interpolation::sample_perspective ||
+-           interpolation == air::Interpolation::center_perspective ||
+-           interpolation == air::Interpolation::centroid_perspective)
+-        };
+-        uint32_t sampleidx_at = ~0u;
+-        switch (interpolation) {
+-        case Interpolation::sample_perspective:
+-        case Interpolation::sample_no_perspective:
+-          sampleidx_at = ctx.func_signature.DefineInput(InputSampleIndex{});
+-          break;
+-        default:
+-          break;
+-        }
+-        ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+-          return io.InitializeInterpolatedInput(assigned_index, reg, mask, interpolation, sampleidx_at);
+-        });
+-      } else {
+-        ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+-          return io.InitializeInput(assigned_index, reg, mask);
+-        });
++    auto emit_ps_input = [&](const std::string &name, RegisterComponentType type, uint32_t elem_mask) {
++      signature_handlers.push_back([=, type = type, name = name]
++      (SignatureContext &ctx) {
++        bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
++        auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
++          .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
++        });
++        if (pull_mode) {
++          assert(type == RegisterComponentType::Float && "otherwise the input register contains mixed data type");
++          ctx.resource.interpolant_map[reg] = interpolant_descriptor{
++            assigned_index,
++            (interpolation == air::Interpolation::sample_perspective ||
++             interpolation == air::Interpolation::center_perspective ||
++             interpolation == air::Interpolation::centroid_perspective)
++          };
++          uint32_t sampleidx_at = ~0u;
++          switch (interpolation) {
++          case Interpolation::sample_perspective:
++          case Interpolation::sample_no_perspective:
++            sampleidx_at = ctx.func_signature.DefineInput(InputSampleIndex{});
++            break;
++          default:
++            break;
++          }
++          ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
++            return io.InitializeInterpolatedInput(assigned_index, reg, elem_mask, interpolation, sampleidx_at);
++          });
++        } else {
++          ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
++            return io.InitializeInput(assigned_index, reg, elem_mask);
++          });
++        }
++      });
++    };
++    bool matched = false;
++    const D3D11_SIGNATURE_PARAMETER *parameters;
++    inputParser.GetParameters(&parameters);
++    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
++      auto sig = Signature(parameters[i]);
++      if (sig.reg() == reg && (sig.mask() & mask) != 0) {
++        matched = true;
++        emit_ps_input(sig.consistentAttributeName(), sig.componentType(), mask & sig.mask());
+       }
+-    });
++    }
++    if (!matched && inputParser.GetNumParameters() == 0 && mask != 0) {
++      emit_ps_input(Signature::consistentAttributeName(reg, mask), RegisterComponentType::Float, mask);
++    }
+     break;
+   }
+   case D3D10_SB_OPCODE_DCL_OUTPUT_SGV: {
+@@ -888,6 +910,8 @@
+     auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
+     switch (siv) {
+     case D3D10_SB_NAME_CLIP_DISTANCE: {
++      uint32_t sem_idx = sig.mask() ? sig.semanticIndex() : (sm50_shader->clip_distance_scalars.empty() ? 0u : 1u);
++      auto attr = std::format("SV_ClipDistance{}", sem_idx);
+       for (unsigned i = 0; i < 4; i++) {
+         if (mask & (1 << i)) {
+           sm50_shader->clip_distance_scalars.push_back(
+@@ -897,18 +921,20 @@
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
++        .user = attr,
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
+-      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_ClipDistance{}", reg), .type = msl_float4}, reg, mask));
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = attr, .type = msl_float4}, reg, mask));
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+     case D3D10_SB_NAME_CULL_DISTANCE: {
++      uint32_t sem_idx = sig.mask() ? sig.semanticIndex() : (sm50_shader->cull_distance_scalars.empty() ? 0u : 1u);
++      auto attr = std::format("SV_CullDistance{}", sem_idx);
+       for (unsigned i = 0; i < 4; i++) {
+         if (mask & (1 << i)) {
+           sm50_shader->cull_distance_scalars.push_back(
+@@ -918,14 +944,14 @@
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
++        .user = attr,
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
+-      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_CullDistance{}", reg), .type = msl_float4}, reg, mask));
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = attr, .type = msl_float4}, reg, mask));
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -967,22 +993,34 @@
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
+       max_output_register = std::max(reg + 1, max_output_register);
+-      if (sig.mask() == 0) break;
+-      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+-      auto const type = to_msl_type(sig.componentType());
+-      func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = sig.consistentAttributeName(),
+-        .type = type,
+-        .index = mesh_vertex_data_index
+-      });
+-      mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+-        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+-      });
+-      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = sig.consistentAttributeName(), .type = type}, reg, mask));
++      auto emit_ds_output = [&](const std::string &name, air::MSLScalerOrVectorType type, uint32_t elem_mask) {
++        if (func_signature.HasMeshVertexOutput(name))
++          return;
++        auto const mesh_vertex_data_index = num_mesh_vertex_data++;
++        func_signature.DefineMeshVertexOutput(OutputMeshData{
++          .user = name,
++          .type = type,
++          .index = mesh_vertex_data_index
++        });
++        mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
++          io.PopulateMeshOutputVertexData(reg, elem_mask, mesh_vertex_data_index, output.vertex_id, type);
++        });
++        sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = name, .type = type}, reg, elem_mask));
++      };
++      bool matched = false;
++      const D3D11_SIGNATURE_PARAMETER *parameters;
++      outputParser.GetParameters(&parameters);
++      for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
++        auto sig = Signature(parameters[i]);
++        if (sig.reg() == reg && (sig.mask() & mask) != 0) {
++          matched = true;
++          emit_ds_output(sig.consistentAttributeName(), to_msl_type(sig.componentType()), sig.mask());
++        }
++      }
++      if (!matched && outputParser.GetNumParameters() == 0 && mask != 0) {
++        emit_ds_output(Signature::consistentAttributeName(reg, mask), msl_float4, mask);
++      }
+       break;
+     }
+     default:
+@@ -1069,7 +1107,7 @@
+ void
+ handle_signature_gs(
+     CSignatureParser &inputParser, const CSignatureParser &outputParser, D3D10ShaderBinary::CInstruction &Inst,
+-    SM50ShaderInternal *sm50_shader, uint32_t phase
++    SM50ShaderInternal *sm50_shader, uint32_t phase, uint32_t gs_stream
+ ) {
+   uint32_t &max_output_register = sm50_shader->max_output_register;
+   auto &func_signature = sm50_shader->func_signature;
+@@ -1135,6 +1173,9 @@
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto sgv = Inst.m_OutputDeclSGV.Name;
++    max_output_register = std::max(reg + 1, max_output_register);
++    if (gs_stream != 0)
++      break;
+     switch (sgv) {
+      case D3D10_SB_NAME_PRIMITIVE_ID: {
+       func_signature.DefineMeshPrimitiveOutput(OutputPrimitiveID{});
+@@ -1147,16 +1188,20 @@
+       assert(0 && "unhandled geometry shader output sgv");
+       break;
+     }
+-    max_output_register = std::max(reg + 1, max_output_register);
+     break;
+   }
+   case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto siv = Inst.m_OutputDeclSIV.Name;
++    max_output_register = std::max(reg + 1, max_output_register);
++    if (gs_stream != 0)
++      break;
+     auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
+     switch (siv) {
+     case D3D10_SB_NAME_CLIP_DISTANCE: {
++      uint32_t sem_idx = sig.mask() ? sig.semanticIndex() : (sm50_shader->clip_distance_scalars.empty() ? 0u : 1u);
++      auto attr = std::format("SV_ClipDistance{}", sem_idx);
+       for (unsigned i = 0; i < 4; i++) {
+         if (mask & (1 << i)) {
+           sm50_shader->clip_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
+@@ -1164,18 +1209,19 @@
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
++        .user = attr,
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
+-      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_ClipDistance{}", reg), .type = msl_float4}, reg, mask));
+-      max_output_register = std::max(reg + 1, max_output_register);
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = attr, .type = msl_float4}, reg, mask));
+       break;
+     }
+     case D3D10_SB_NAME_CULL_DISTANCE: {
++      uint32_t sem_idx = sig.mask() ? sig.semanticIndex() : (sm50_shader->cull_distance_scalars.empty() ? 0u : 1u);
++      auto attr = std::format("SV_CullDistance{}", sem_idx);
+       for (unsigned i = 0; i < 4; i++) {
+         if (mask & (1 << i)) {
+           sm50_shader->cull_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
+@@ -1183,15 +1229,14 @@
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
++        .user = attr,
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
+-      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_CullDistance{}", reg), .type = msl_float4}, reg, mask));
+-      max_output_register = std::max(reg + 1, max_output_register);
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = attr, .type = msl_float4}, reg, mask));
+       break;
+     }
+     case D3D10_SB_NAME_POSITION: {
+@@ -1222,7 +1267,6 @@
+       assert(0 && "Unexpected/unhandled geometry shader output siv");
+       break;
+     }
+-    max_output_register = std::max(reg + 1, max_output_register);
+     break;
+   }
+   case D3D10_SB_OPCODE_DCL_OUTPUT: {
+@@ -1232,22 +1276,36 @@
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
+       max_output_register = std::max(reg + 1, max_output_register);
+-      if (sig.mask() == 0) break;
+-      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+-      auto const type = to_msl_type(sig.componentType());
+-      func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = sig.consistentAttributeName(),
+-        .type = type,
+-        .index = mesh_vertex_data_index
+-      });
+-      mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+-        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+-      });
+-      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = sig.consistentAttributeName(), .type = type}, reg, mask));
++      if (gs_stream != 0)
++        break;
++      auto emit_gs_output = [&](const std::string &name, air::MSLScalerOrVectorType type, uint32_t elem_mask) {
++        if (func_signature.HasMeshVertexOutput(name))
++          return;
++        auto const mesh_vertex_data_index = num_mesh_vertex_data++;
++        func_signature.DefineMeshVertexOutput(OutputMeshData{
++          .user = name,
++          .type = type,
++          .index = mesh_vertex_data_index
++        });
++        mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
++          io.PopulateMeshOutputVertexData(reg, elem_mask, mesh_vertex_data_index, output.vertex_id, type);
++        });
++        sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = name, .type = type}, reg, elem_mask));
++      };
++      bool matched = false;
++      const D3D11_SIGNATURE_PARAMETER *parameters;
++      outputParser.GetParameters(&parameters);
++      for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
++        auto sig = Signature(parameters[i]);
++        if (sig.stream() == 0 && sig.reg() == reg && (sig.mask() & mask) != 0) {
++          matched = true;
++          emit_gs_output(sig.consistentAttributeName(), to_msl_type(sig.componentType()), sig.mask());
++        }
++      }
++      if (!matched && outputParser.GetNumParameters() == 0 && mask != 0) {
++        emit_gs_output(Signature::consistentAttributeName(reg, mask), msl_float4, mask);
++      }
+       break;
+     }
+     default:
+@@ -1266,7 +1324,7 @@
+   microsoft::CSignatureParser &inputParser,
+   microsoft::CSignatureParser5 &outputParser,
+   microsoft::D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *shader,
+-  uint32_t phase
++  uint32_t phase, uint32_t gs_stream
+ ) {
+   switch (shader->shader_type) {
+   case D3D10_SB_PIXEL_SHADER:
+@@ -1280,7 +1338,7 @@
+   case D3D11_SB_COMPUTE_SHADER:
+     return handle_signature_cs(inputParser, *outputParser.Signature(0), Inst, shader, phase);
+   case D3D10_SB_GEOMETRY_SHADER:
+-    return handle_signature_gs(inputParser, *outputParser.Signature(0), Inst, shader, phase);
++    return handle_signature_gs(inputParser, *outputParser.Signature(0), Inst, shader, phase, gs_stream);
+   default:
+     assert(0);
+     break;
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -135,6 +135,25 @@
+     }
+   }
+   auto& gs_output_handlers = pShaderInternal->mesh_output_handlers;
++  std::vector<std::pair<uint32_t, air::MSLScalerOrVectorType>> unwritten_mesh_outputs;
++  {
++    uint32_t num_mesh_vertex_data = pShaderInternal->num_mesh_vertex_data;
++    for (auto &out : pShaderInternal->output_signature) {
++      if (out.isSystemValue() || out.stream() != 0)
++        continue;
++      auto attr = out.consistentAttributeName();
++      if (func_signature.HasMeshVertexOutput(attr))
++        continue;
++      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
++      auto const type = to_msl_type(out.componentType());
++      func_signature.DefineMeshVertexOutput(air::OutputMeshData{
++          .user = std::move(attr),
++          .type = type,
++          .index = mesh_vertex_data_index
++      });
++      unwritten_mesh_outputs.emplace_back(mesh_vertex_data_index, type);
++    }
++  }
+ 
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_GEOMETRY_SHADER, rootsig->bytecode,
+@@ -216,6 +235,11 @@
+       );
+       air.CreateSetMeshClipDistance(vertex, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr));
+     }
++    for (auto &[idx, type] : unwritten_mesh_outputs) {
++      air.CreateSetMeshVertexData(
++          vertex, idx, llvm::Constant::getNullValue(air::get_llvm_type(type, context))
++      );
++    }
+   };
+ 
+   IOHelper io(air, function, types, resource_map);
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -933,10 +933,27 @@
+       p(sig_ctx);
+     }
+   }
+-
+-  // TESS TODO: 17e30e0855effcaa4da9a05c018a3ba7189d7653 changes
+ 
+   auto &ds_output_handlers = pShaderInternal->mesh_output_handlers;
++  std::vector<std::pair<uint32_t, air::MSLScalerOrVectorType>> unwritten_mesh_outputs;
++  {
++    uint32_t num_mesh_vertex_data = pShaderInternal->num_mesh_vertex_data;
++    for (auto &out : pShaderInternal->output_signature) {
++      if (out.isSystemValue())
++        continue;
++      auto attr = out.consistentAttributeName();
++      if (func_signature.HasMeshVertexOutput(attr))
++        continue;
++      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
++      auto const type = to_msl_type(out.componentType());
++      func_signature.DefineMeshVertexOutput(air::OutputMeshData{
++          .user = std::move(attr),
++          .type = type,
++          .index = mesh_vertex_data_index
++      });
++      unwritten_mesh_outputs.emplace_back(mesh_vertex_data_index, type);
++    }
++  }
+ 
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig->bytecode,
+@@ -1162,6 +1179,11 @@
+   for (auto &h : ds_output_handlers) {
+     h(gs_out_ctx, io);
+   }
++  for (auto &[idx, type] : unwritten_mesh_outputs) {
++    air.CreateSetMeshVertexData(
++        vertex_id, idx, llvm::Constant::getNullValue(air::get_llvm_type(type, context))
++    );
++  }
+ 
+   for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
+     if (x.value().reg >= max_output_register)
+--- a/src/airconv/dxbc_converter_gs_compute.cpp
++++ b/src/airconv/dxbc_converter_gs_compute.cpp
+@@ -536,6 +536,14 @@
+     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
+     for (auto &p : gs->gs_vertex_output_handlers)
+       p(sig_ctx);
++    for (auto &out : gs->output_signature) {
++      if (out.isSystemValue() || out.stream() != 0)
++        continue;
++      func_signature.DefineOutput(air::OutputVertex{
++          .user = out.consistentAttributeName(),
++          .type = to_msl_type(out.componentType()),
++      });
++    }
+   }
+   uint32_t vid_idx = func_signature.DefineInput(air::InputVertexID{});
+   uint32_t vtx_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_VERTICES, "gs_vertices", false));
+--- a/src/airconv/dxbc_converter_ts_native.cpp
++++ b/src/airconv/dxbc_converter_ts_native.cpp
+@@ -89,6 +89,14 @@
+       p(sig_ctx);
+     for (auto &p : ds->gs_vertex_output_handlers)
+       p(sig_ctx);
++    for (auto &out : ds->output_signature) {
++      if (out.isSystemValue())
++        continue;
++      func_signature.DefineOutput(air::OutputVertex{
++          .user = out.consistentAttributeName(),
++          .type = to_msl_type(out.componentType()),
++      });
++    }
+   }
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig->bytecode,
+--- a/src/airconv/dxbc_gs_fold.cpp
++++ b/src/airconv/dxbc_gs_fold.cpp
+@@ -206,6 +206,14 @@
+     SignatureContext out_ctx(prologue, epilogue, func_signature, resource_map);
+     for (auto &p : gs->gs_vertex_output_handlers)
+       p(out_ctx);
++    for (auto &out : gs->output_signature) {
++      if (out.isSystemValue() || out.stream() != 0)
++        continue;
++      func_signature.DefineOutput(air::OutputVertex{
++          .user = out.consistentAttributeName(),
++          .type = to_msl_type(out.componentType()),
++      });
++    }
+   }
+   auto binding_map = setup_binding_table2(shader_info, func_signature, module);
+   uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
