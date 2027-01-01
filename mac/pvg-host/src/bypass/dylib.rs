@@ -16,6 +16,7 @@
 //! ([`memory::host_pointer`]) and one to raise vector 2. The dylib runs its own threads (one ring
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
+mod pipelines;
 mod stats;
 mod vk_sibling;
 
@@ -28,7 +29,9 @@ use crate::guest_memory::GuestMemory;
 use crate::guest_ram::HostMem;
 use crate::lens::LensHandle;
 use crate::own;
-use guesthouse_helper_mac::lens_log::PipelineCounts;
+#[cfg(test)]
+use pipelines::HostPipelineCounts;
+use pipelines::{PipelineCountsFn, pipelines_of};
 #[cfg(test)]
 use stats::Stats;
 use stats::{StatsFn, report};
@@ -136,26 +139,8 @@ struct Config {
 }
 
 type AbiFn = unsafe extern "C" fn() -> u32;
-/// `struct kosm_host_pipeline_counts`.
-#[repr(C)]
-#[derive(Default)]
-struct HostPipelineCounts {
-    queued: u64,
-    built: u64,
-    refused: u64,
-    libraries_refused: u64,
-    archive_hits: u64,
-    build_ns: u64,
-    build_max_ns: u64,
-    waits: u64,
-    wait_ns: u64,
-    wait_max_ns: u64,
-    archive_open_ns: u64,
-}
-
 type StartFn = unsafe extern "C" fn(*const Config) -> *mut c_void;
 type StopFn = unsafe extern "C" fn(*mut c_void);
-type PipelineCountsFn = unsafe extern "C" fn(*mut c_void, *mut HostPipelineCounts);
 type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
@@ -544,26 +529,6 @@ unsafe extern "C" fn display(user: *mut c_void, event: *const DisplayEvent) {
         }
         DISPLAY_UNSHOW => tell(Shown::Forget(event.mapping_id)),
         _ => {}
-    }
-}
-
-/// The guest's pipelines so far. Only until the dylib stops, which [`LensHandle::detach_pipelines`] comes before.
-fn pipelines_of(host: &Handle, counts: PipelineCountsFn) -> PipelineCounts {
-    let mut of_host = HostPipelineCounts::default();
-    // SAFETY: `host` is the running dylib's, and `of_host` has the fields that kosm_host.h names.
-    unsafe { counts(host.0, &mut of_host) };
-    PipelineCounts {
-        queued: of_host.queued,
-        built: of_host.built,
-        refused: of_host.refused,
-        libraries_refused: of_host.libraries_refused,
-        archive_hits: of_host.archive_hits,
-        build_ns: of_host.build_ns,
-        build_max_ns: of_host.build_max_ns,
-        waits: of_host.waits,
-        wait_ns: of_host.wait_ns,
-        wait_max_ns: of_host.wait_max_ns,
-        archive_open_ns: of_host.archive_open_ns,
     }
 }
 

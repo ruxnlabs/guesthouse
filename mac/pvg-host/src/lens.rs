@@ -691,4 +691,6 @@ fn is_kosm_host_fault_error(line: &str) -> bool {
 }
 
 #[cfg(test)]
+mod pipeline_tests;
+#[cfg(test)]
 mod tests;
