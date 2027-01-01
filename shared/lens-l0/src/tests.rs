@@ -228,6 +228,27 @@ fn a_digest_is_one_line_with_what_it_has() {
         line(stall).unwrap(),
         "frame_stall, 120 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow, video memory up to 900 MB of 1024 MB"
     );
+    let gpu_bound = json!({
+        "signal": "quiet",
+        "frames": {"count": 120, "p50_ms": 16.6, "p95_ms": 16.9, "max_ms": 18.0, "spikes": 0},
+        "gpu": {"frame_ms": 14.2, "busy_pct": 86, "bound": "gpu"},
+    });
+    assert_eq!(
+        line(gpu_bound).unwrap(),
+        "quiet, 120 frames, p50 16.6 ms, p95 16.9 ms, slowest 18.0 ms, GPU 14.2 ms of 16.6 ms a frame, GPU-bound"
+    );
+    let compute_fault = json!({
+        "signal": "render_fault",
+        "gpu": {"busy_pct": 55},
+        "faults": 3,
+    });
+    assert_eq!(line(compute_fault).unwrap(), "render_fault, GPU 55% busy, 3 graphics faults");
+    let cpu_bound = json!({
+        "signal": "quiet",
+        "gpu": {"frame_ms": 4.1, "busy_pct": 25, "bound": "cpu"},
+        "faults": 1,
+    });
+    assert_eq!(line(cpu_bound).unwrap(), "quiet, GPU 4.1 ms a frame, CPU-bound, 1 graphics fault");
 }
 
 #[test]

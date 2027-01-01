@@ -17,6 +17,11 @@ fn what_lens_saw_is_one_line_that_a_terminal_obeys_nothing_of() {
         said(&format!(r#"{{"exit_code":7,"error":null,"duration_ms":1,"lens_digest":{digest}}}"#)),
         "guesthouse-vm: Lens: crash in game.exe!<1b>[2J<0a>Tick\n"
     );
+    let gpu_digest = r#"{"signal":"quiet","run_id":"r2","frames":{"count":60,"p50_ms":16.6,"p95_ms":16.8,"max_ms":17.5,"spikes":0},"gpu":{"frame_ms":14.2,"busy_pct":86,"bound":"gpu"}}"#;
+    assert_eq!(
+        said(&format!(r#"{{"exit_code":7,"error":null,"duration_ms":1,"lens_digest":{gpu_digest}}}"#)),
+        "guesthouse-vm: Lens: quiet, 60 frames, p50 16.6 ms, p95 16.8 ms, slowest 17.5 ms, GPU 14.2 ms of 16.6 ms a frame, GPU-bound\n"
+    );
 }
 
 #[test]

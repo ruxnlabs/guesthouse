@@ -55,6 +55,34 @@ pub fn digest_line(digest: &Value) -> Option<String> {
             let _ = write!(line, ", {slow} slow");
         }
     }
+    let gpu = &digest["gpu"];
+    if gpu.is_object() {
+        let bound_label = match gpu["bound"].as_str() {
+            Some("gpu") => Some("GPU-bound"),
+            Some("cpu") => Some("CPU-bound"),
+            Some("wait") => Some("wait-bound"),
+            _ => None,
+        };
+        if let Some(gpu_ms) = gpu["frame_ms"].as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+            if let Some(frame_p50) = frames["p50_ms"].as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+                let _ = write!(line, ", GPU {gpu_ms:.1} ms of {frame_p50:.1} ms a frame");
+            } else {
+                let _ = write!(line, ", GPU {gpu_ms:.1} ms a frame");
+            }
+            if let Some(label) = bound_label {
+                let _ = write!(line, ", {label}");
+            }
+        } else if let Some(busy) = gpu["busy_pct"].as_u64() {
+            let _ = write!(line, ", GPU {busy}% busy");
+            if let Some(label) = bound_label {
+                let _ = write!(line, ", {label}");
+            }
+        }
+    }
+    if let Some(faults @ 1..) = digest["faults"].as_u64() {
+        let noun = if faults == 1 { "graphics fault" } else { "graphics faults" };
+        let _ = write!(line, ", {faults} {noun}");
+    }
     let vram = &digest["vram"];
     if let Some(peak) = vram["peak_mb"].as_u64() {
         // What the Mac measured is of all the machine does, not only of the command.
