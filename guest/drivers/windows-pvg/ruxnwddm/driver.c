@@ -101,10 +101,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
 
 	ruxnwddm_record_ulong(L"Model", 2);
 	display_driver = driver;
+	ruxnwddm_kosm_etw_register();
 	status = initialize_full(driver, registry_path);
 	ruxnwddm_record_ulong(L"InitializeStatus", (ULONG)status);
-	if (!NT_SUCCESS(status))
+	if (!NT_SUCCESS(status)) {
+		ruxnwddm_kosm_etw_unregister();
 		ruxnwddm_record_free();
+	}
 	return status;
 }
 
@@ -126,6 +129,7 @@ PDEVICE_OBJECT ruxnwddm_reference_display(RUXNWDDM_ADAPTER *a)
 
 static void unload(void)
 {
+	ruxnwddm_kosm_etw_unregister();
 	ruxnwddm_record_free();
 }
 

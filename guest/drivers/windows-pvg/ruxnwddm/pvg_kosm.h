@@ -131,6 +131,7 @@ struct _RUXNWDDM_KOSM_CTX {
 	LIST_ENTRY waiter_list;
 	ULONG index;
 	ULONG open_serial;
+	ULONG owner_pid;
 	ULONG64 owner_id;
 	ULONG queues;
 	ULONG events_count;
@@ -357,5 +358,11 @@ NTSTATUS kosm_pages_alloc(ULONG64 size, MEMORY_CACHING_TYPE cache, PMDL *mdl_out
 NTSTATUS kosm_pages_map_user(PMDL mdl, MEMORY_CACHING_TYPE cache, PVOID *user_out);
 void kosm_pages_unmap_user(PMDL mdl, PVOID *user, PEPROCESS owner);
 void kosm_pages_free(PMDL *mdl, RUXNWDDM_PAGES *table, BOOLEAN mapped_still);
+
+// pvg_kosm_etw.c
+void kosm_etw_region_create(ULONG pid, ULONG open_serial, ULONG serial,
+			    ULONG64 size, ULONG kind, ULONG flags);
+void kosm_etw_region_free(ULONG pid, ULONG open_serial, ULONG serial,
+			  ULONG64 size, ULONG kind, ULONG flags);
 
 #endif
