@@ -26,6 +26,37 @@ static void check(bool ok, const char *what)
 		printf("     wrong: %s\n", what);
 }
 
+static const void *last_placeholder;
+static unsigned placeholders;
+
+void lens_fault(unsigned kind, const void *place, const char *detail)
+{
+	if (!TryAcquireSRWLockExclusive(&obj_lock)) {
+		check(false, "Lens called while holding the object table");
+		return;
+	}
+	ReleaseSRWLockExclusive(&obj_lock);
+	check(kind == LENS_STAND_IN && place != last_placeholder, "the placeholder's own site");
+	check(!strcmp(detail, placeholders ? "compute" : "render"), "the placeholder's name");
+	last_placeholder = place;
+	placeholders++;
+}
+
+static void placeholders_bound(void)
+{
+	obj_handle_t a = new_object(K_PLACEHOLDER), b = new_object(K_PLACEHOLDER);
+
+	strcpy(objects[a].u.placeholder_name, "render");
+	strcpy(objects[b].u.placeholder_name, "compute");
+	__atomic_store_n(&lens_keywords, LENS_LIGHT, __ATOMIC_RELAXED);
+	wm_kosm_lookup_render_pso(a, NULL, NULL, NULL);
+	wm_kosm_lookup_compute_pso(b, NULL, NULL);
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	check(placeholders == 2, "one event for each binding");
+	NSObject_release(a);
+	NSObject_release(b);
+}
+
 static uint64_t since;
 static void begin(void) { since = GetTickCount64(); }
 static void within(uint64_t most, const char *what)
@@ -826,6 +857,7 @@ int main(int argc, char **argv)
 		{ "a game that runs on", steady_game },
 		{ "the process ends during a build", process_that_ends, true },
 		{ "everything at once", everything_at_once },
+		{ "placeholder events outside the object lock", placeholders_bound },
 	};
 	int failed = 0, only = argc > 1 ? atoi(argv[1]) : -1;
 

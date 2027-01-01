@@ -139,23 +139,20 @@ static void lens_failed(const void *place, const char *line)
 	lens_fault(kind, place, line);
 }
 
-void pvg_log(const char *format, ...)
+static void log_message(const void *site, const char *format, va_list args)
 {
 	char line[512];
-	va_list args;
 	DWORD written;
 	int n;
 
 	bool lost = false;
 
-	va_start(args, format);
 	n = vsnprintf(line, sizeof(line) - 2, format, args);
-	va_end(args);
 	if (n < 0)
 		return;
 	if (!strncmp(format, "FAILED", 6)) {
 		if (lens_enabled(LENS_LIGHT))
-			lens_failed(__builtin_return_address(0), line);
+			lens_failed(site, line);
 		failures++;
 		lost = !creating && means_lost_work(line) && !strstr(line, "status 0xc000009c") &&
 		       InterlockedIncrement(&work_lost) == 1;
@@ -187,6 +184,22 @@ void pvg_log(const char *format, ...)
 		to_kernel = false;
 	if (lost)
 		pvg_log("work lost: the first in this process (the line above); the device is reported removed");
+}
+
+void pvg_log(const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	log_message(__builtin_return_address(0), format, args);
+	va_end(args);
+}
+
+void pvg_log_at(const void *site, const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	log_message(site, format, args);
+	va_end(args);
 }
 
 // Beside the DLL, or, when it is loaded from the driver store (inside

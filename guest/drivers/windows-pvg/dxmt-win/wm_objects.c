@@ -142,20 +142,13 @@ obj_handle_t new_string(const char *text)
 	return h;
 }
 
-static obj_handle_t new_error(const char *text)
+void set_error(obj_handle_t *out, const char *text)
 {
 	obj_handle_t h = new_string(text);
 
 	if (h)
 		objects[h].kind = K_ERROR;
-	pvg_log("FAILED: %s", text);
-	return h;
-}
-
-void set_error(obj_handle_t *out, const char *text)
-{
-	obj_handle_t h = new_error(text);
-
+	pvg_log_at(__builtin_return_address(0), "FAILED: %s", text);
 	if (out)
 		*out = h;
 }
@@ -493,24 +486,31 @@ bool wm_kosm_lookup_id_size(obj_handle_t h, enum kind kind, enum wm_kosm_subkind
 
 // The device creates helper pipelines at startup. Say which placeholder
 // was actually bound, never which ones happened to be built in.
-static void bound_placeholder(obj_handle_t h)
+// Copy under obj_lock. The slot's address is stable and only used as
+// an opaque rate-limit key after unlocking.
+static const void *bound_placeholder(obj_handle_t h, char *name)
 {
 	struct object *p = get(h, K_PLACEHOLDER);
-	if (p)
-		LENS_FAULT(LENS_STAND_IN, p->u.placeholder_name);
+	if (p) {
+		memcpy(name, p->u.placeholder_name, sizeof(p->u.placeholder_name));
+		name[sizeof(p->u.placeholder_name) - 1] = 0;
+	}
+	return p;
 }
 
 bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blending_out,
 			       bool *multi_draw_out)
 {
 	bool ok = false;
+	char name[sizeof(objects[0].u.placeholder_name)];
+	const void *site = NULL;
 
 	wm_obj_read_lock();
 	{
 		struct object *p = get(pso_h, K_RENDER_PIPELINE);
 
 		if (!p && lens_enabled(LENS_LIGHT))
-			bound_placeholder(pso_h);
+			site = bound_placeholder(pso_h, name);
 
 		if (p && p->u.kosm.subkind == WK_RENDER_PIPELINE) {
 			if (id_out)
@@ -523,19 +523,23 @@ bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blend
 		}
 	}
 	wm_obj_read_unlock();
+	if (site)
+		lens_fault(LENS_STAND_IN, site, name);
 	return ok;
 }
 
 bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *persistent_out)
 {
 	bool ok = false;
+	char name[sizeof(objects[0].u.placeholder_name)];
+	const void *site = NULL;
 
 	wm_obj_read_lock();
 	{
 		struct object *p = get(pso_h, K_COMPUTE_PIPELINE);
 
 		if (!p && lens_enabled(LENS_LIGHT))
-			bound_placeholder(pso_h);
+			site = bound_placeholder(pso_h, name);
 
 		if (p && p->u.kosm.subkind == WK_COMPUTE_PIPELINE) {
 			if (id_out)
@@ -546,6 +550,8 @@ bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *pers
 		}
 	}
 	wm_obj_read_unlock();
+	if (site)
+		lens_fault(LENS_STAND_IN, site, name);
 	return ok;
 }
 
