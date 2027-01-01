@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 
@@ -151,8 +152,12 @@ const SERIAL_STOP_EVENT: &str = r"Global\GuesthouseAgentV2Stop";
 /// Named manual-reset event signaled by `agent-v2` only after controller check, leftover cleanup,
 /// and serial listener startup have all completed.
 const SERIAL_READY_EVENT: &str = r"Global\GuesthouseAgentV2Ready";
-/// Explicit DACL allowing only SYSTEM (`SY`) and local Administrators (`BA`) on the named events.
+/// Explicit DACL allowing only SYSTEM (`SY`) and local Administrators (`BA`) on the named events. An event is
+/// there as long as anyone has it open, so nobody else may keep the guard from going away.
 const SERIAL_EVENT_RULES: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+/// The same for the ready event, which whoever is signed in (`AU`) may also wait for (`SYNCHRONIZE`), but not
+/// set or reset, so that `wait-agent-v2` needs no administrator.
+const SERIAL_READY_RULES: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)";
 
 /// Orderly shutdown timeouts for `agent-v2`: `leave` + bounded listener join + full 10 s Lens
 /// finish drain + bounded `LocalDumps` cleanup wait + bounded ETW consumer fallback join stay
@@ -210,17 +215,19 @@ pub fn run_serial_only(any_machine: bool) -> i32 {
             return CANT_LISTEN;
         }
     };
+    let ready_event = match Event::with_name_and_rules_or_there(SERIAL_READY_EVENT, SERIAL_READY_RULES) {
+        Ok(event) => event,
+        Err(why) => {
+            eprintln!("the serial-only agent can't create its readiness event: {why}");
+            return CANT_LISTEN;
+        }
+    };
+    // Somebody who waits may still have the last agent's open, and set if that was ended by force.
+    ready_event.reset();
     let stop_event = match create_serial_event_with_retry(SERIAL_STOP_EVENT) {
         Ok(event) => event,
         Err(why) => {
             eprintln!("the serial-only agent can't create its stop event: {why}");
-            return CANT_LISTEN;
-        }
-    };
-    let ready_event = match create_serial_event_with_retry(SERIAL_READY_EVENT) {
-        Ok(event) => event,
-        Err(why) => {
-            eprintln!("the serial-only agent can't create its readiness event: {why}");
             return CANT_LISTEN;
         }
     };
@@ -397,6 +404,8 @@ pub fn wait_serial_only(timeout: Duration) -> i32 {
     loop {
         let instance_exists = match Event::exists(SERIAL_INSTANCE_EVENT) {
             Ok(exists) => exists,
+            // Only what is there can be refused.
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => true,
             Err(err) => {
                 eprintln!("can't check serial-only agent status: {err}");
                 return CANT_LISTEN;

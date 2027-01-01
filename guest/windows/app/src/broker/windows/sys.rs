@@ -71,14 +71,24 @@ impl Event {
     /// Like [`with_name`](Self::with_name), but with explicit SDDL security rules so unprivileged
     /// accounts cannot open or signal the named event.
     pub fn with_name_and_rules(name: &str, rules: &str) -> Result<Self> {
+        let (event, was_there) = Self::named(name, rules)?;
+        if was_there { Err(Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32)) } else { Ok(event) }
+    }
+
+    /// The same, but one that is there already is as good, with the rules and the state it has.
+    pub fn with_name_and_rules_or_there(name: &str, rules: &str) -> Result<Self> {
+        Self::named(name, rules).map(|(event, _)| event)
+    }
+
+    /// The event, and whether it was there before.
+    fn named(name: &str, rules: &str) -> Result<(Self, bool)> {
         let name = wide(name);
         let rules = Rules::new(rules)?;
         let attributes = rules.attributes();
         // SAFETY: the name ends with a nul, and `rules` outlives `CreateEventW`.
         let event = Owned::new(unsafe { CreateEventW(&attributes, 1, 0, name.as_ptr()) });
-        let why = Error::last_os_error();
-        let event = event?;
-        if why.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) { Err(why) } else { Ok(Self(event)) }
+        let was_there = Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
+        event.map(|event| (Self(event), was_there))
     }
 
     /// Another process's, only to be set.
