@@ -1,5 +1,4 @@
-//! Windows' two sessions of events, one of the kernel's and one of the graphics': starting and stopping them,
-//! and what they are to say.
+//! Starting and stopping the kernel, graphics and user-mode driver sessions.
 
 use super::etw_kosm::{GUID_RUXNWDDM_KOSM, KOSM_ETW_KEYWORD_REGION};
 use super::etw_parse::{
@@ -23,14 +22,16 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_ENABLE_PROPERTY_STACK_TRACE,
     EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_PID, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
     EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_THREAD,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2,
-    StartTraceW, TRACE_LEVEL_INFORMATION, TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2, StartTraceW, TRACE_LEVEL_INFORMATION,
+    TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::GUID;
 
 pub const KERNEL_SESSION_NAME: &str = "GuesthouseLensKernel";
 pub const GPU_SESSION_NAME: &str = "GuesthouseLensGpu";
+pub const RENDER_SESSION_NAME: &str = "GuesthouseLensRender";
 /// The most processes Windows filters a provider's events for.
 pub const MAX_PIDS_FILTER: usize = 8;
 
@@ -144,15 +145,28 @@ pub fn enable_kosm_provider(gpu_handle: CONTROLTRACE_HANDLE) -> Result<(), Strin
     }
 }
 
+/// This provider sees other processes. Isolate its traffic from DXGI and
+/// DxgKrnl. A shared buffer preserves the order of writes from different CPUs.
+pub fn start_render_session(is_shutting_down: impl Fn() -> bool) -> io::Result<CONTROLTRACE_HANDLE> {
+    let buffers = SessionBuffers { size_kb: 64, at_least: 4, at_most: 16, flush_secs: 1 };
+    start_session(
+        RENDER_SESSION_NAME,
+        EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+        0,
+        buffers,
+        &is_shutting_down,
+    )
+}
+
 /// Enable before the command starts. Even a process over before the first
 /// poll can have failed to create a device. Filter by owner in the consumer.
 /// In deep mode FrameRead also comes from other processes, including dwm.exe.
-pub fn enable_render_provider(gpu_handle: CONTROLTRACE_HANDLE, deep: bool) -> bool {
+pub fn enable_render_provider(render_handle: CONTROLTRACE_HANDLE, deep: bool) -> bool {
     let keywords = if deep { 3 } else { 1 };
     // SAFETY: the provider GUID is constant, and no filters or stack are requested.
     unsafe {
         EnableTraceEx2(
-            gpu_handle,
+            render_handle,
             &super::etw_render::GUID_RUXNUMD_LENS,
             EVENT_CONTROL_CODE_ENABLE_PROVIDER,
             TRACE_LEVEL_INFORMATION as u8,
@@ -265,7 +279,7 @@ fn props_buffer(
         let props = base.cast::<EVENT_TRACE_PROPERTIES>();
         (*props).Wnode.BufferSize = total_bytes as u32;
         (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        // ClientContext = 1 selects QPC timestamps on both sessions for exact correlation.
+        // ClientContext = 1 selects QPC timestamps on all sessions for exact correlation.
         (*props).Wnode.ClientContext = 1;
         if let Some(buffers) = buffers {
             (*props).BufferSize = buffers.size_kb;

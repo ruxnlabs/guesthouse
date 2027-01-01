@@ -149,11 +149,17 @@ struct Present {
     reads: Vec<FrameRead>,
 }
 
+// DXGI and the user-mode driver have separate ETW buffers. Either stream
+// can be ahead by a flush interval, even for calls that have already ended.
+const PENDING: usize = 2048;
+
 /// Bound both incomplete calls and the rows sent to the host. When the run
 /// gets long keep every second, then every fourth, etc., plus the last one.
 #[derive(Debug, Default)]
 pub struct Ways {
     pending: std::collections::VecDeque<Present>,
+    // Until DXGI supplies both endpoints, start is the original DDI stamp.
+    early: std::collections::VecDeque<Present>,
     rows: Vec<Present>,
     last: Option<Present>,
     stride: usize,
@@ -165,7 +171,8 @@ impl Ways {
         // A missing stop cannot leave an older call open across another
         // present on this thread. Closed entries may still await a commit.
         self.pending.retain(|p| p.pid != pid || p.tid != tid || p.end.is_some());
-        if self.pending.len() >= 128 {
+        self.early.retain(|p| p.pid != pid || p.tid != tid || p.start >= start);
+        if self.pending.len() >= PENDING {
             self.pending.pop_front();
         }
         self.pending.push_back(Present { pid, tid, start, end: None, commit: None, reads: Vec::new() });
@@ -177,22 +184,31 @@ impl Ways {
             .iter()
             .rposition(|p| p.pid == pid && p.tid == tid && p.end.is_none() && p.start <= at)
         {
-            self.pending[i].end = Some(at);
-            self.take_ready(i);
+            let call = &mut self.pending[i];
+            call.end = Some(at);
+            if let Some(j) = self
+                .early
+                .iter()
+                .position(|p| p.pid == pid && p.tid == tid && (call.start..=at).contains(&p.start))
+            {
+                let frame = self.early.remove(j).unwrap();
+                self.take_ready(i, frame);
+            }
         }
     }
 
     pub fn commit(&mut self, pid: u32, tid: u32, at: u64, bytes: &[u8]) {
         let Some((tid, stamp, commit)) = parse_commit(bytes, tid, at) else { return };
+        let frame = Present { pid, tid, start: stamp, end: None, commit: Some(commit), reads: Vec::new() };
         if let Some(i) = self.pending.iter().rposition(|p| {
-            p.pid == pid && p.tid == tid && p.start <= stamp && p.end.is_none_or(|end| stamp <= end)
+            p.pid == pid && p.tid == tid && p.start <= stamp && p.end.is_some_and(|end| stamp <= end)
         }) {
-            let p = &mut self.pending[i];
-            if p.commit != Some(commit) {
-                p.reads.clear();
-                p.commit = Some(commit);
+            self.take_ready(i, frame);
+        } else {
+            if self.early.len() == PENDING {
+                self.early.pop_front();
             }
-            self.take_ready(i);
+            self.early.push_back(frame);
         }
     }
 
@@ -201,8 +217,7 @@ impl Ways {
     /// Both DDIs report the commit before letting the kernel show the surface.
     pub fn read(&mut self, reader_pid: u32, qpc: u64, bytes: &[u8]) {
         let Some((w, r)) = parse_read(bytes) else { return };
-        let mut frames =
-            self.pending.iter_mut().rev().chain(&mut self.last).chain(self.rows.iter_mut().rev());
+        let mut frames = self.early.iter_mut().rev().chain(&mut self.last).chain(self.rows.iter_mut().rev());
         let Some(p) = frames.find(|p| p.pid != reader_pid && p.commit == Some(w)) else { return };
         let row = [
             u64::from(w.ctx),
@@ -224,11 +239,10 @@ impl Ways {
         }
     }
 
-    fn take_ready(&mut self, i: usize) {
-        if self.pending[i].end.is_none() || self.pending[i].commit.is_none() {
-            return;
-        }
-        let p = self.pending.remove(i).unwrap();
+    fn take_ready(&mut self, i: usize, mut p: Present) {
+        let call = self.pending.remove(i).unwrap();
+        p.start = call.start;
+        p.end = call.end;
         self.stride = self.stride.max(1);
         if self.rows.len() == 300 {
             self.rows = std::mem::take(&mut self.rows).into_iter().step_by(2).collect();
@@ -399,13 +413,46 @@ mod tests {
     }
 
     #[test]
+    fn commits_and_reads_can_arrive_a_buffer_ahead_of_dxgi_or_behind_it() {
+        for first in [true, false] {
+            let mut ways = Ways::default();
+            let mut folder = guesthouse_lens_capture::FrameFolder::default();
+            let mut commit = [0; 25];
+            commit[1] = 1;
+            commit[13] = 7;
+            for dxgi in [first, !first] {
+                for n in 1u64..=1000 {
+                    let at = n * 10;
+                    if dxgi {
+                        ways.start(42, 4, at);
+                        ways.stop(42, 4, at + 3);
+                        folder.push_for(42, at, guesthouse_lens_capture::FoldEvent::Present, &mut |_| 0);
+                    } else {
+                        commit[17..25].copy_from_slice(&n.to_le_bytes());
+                        ways.commit(42, 4, at + 1, &commit);
+                        ways.read(44, at + 4, &read_event(n));
+                    }
+                }
+            }
+            folder.finish(&mut |_| 0);
+            let rows = ways.rows(&folder);
+            assert_eq!(rows.first().map(|w| w.row[1]), Some(1));
+            assert_eq!(rows.last().map(|w| w.row[1]), Some(1000));
+            for way in rows {
+                assert_eq!(way.row[7], way.row[1]);
+                assert_eq!(way.reads[0].row[3], way.row[1]);
+            }
+        }
+    }
+
+    #[test]
     fn long_runs_and_unmatched_presents_stay_bounded() {
         let mut ways = Ways::default();
         for start in 1..=5000 {
             ways.start(42, 4, start);
             ways.stop(42, 4, start);
         }
-        assert_eq!(ways.pending.len(), 128);
+        assert_eq!(ways.pending.len(), PENDING);
         for start in 5001..=25000 {
             ways.start(42, 4, start);
             // The old prefix alone. A missing writer must never get a row.

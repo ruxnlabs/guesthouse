@@ -976,3 +976,12 @@ fn the_kernels_session_has_two_buffers_for_each_processor_within_windows_limits(
         assert!(kernel.size_kb * kernel.at_most > SessionBuffers::GPU.size_kb * SessionBuffers::GPU.at_most);
     }
 }
+
+#[test]
+fn the_driver_sessions_losses_and_failures_count_alongside_dxgi() {
+    let mut lost = combine_session_lost("kernel", Ok((1, 2)), "gpu", Ok((3, 4)), "query");
+    lost.include("render", Ok((5, 6)), "query");
+    assert_eq!((lost.events_lost, lost.buffers_lost), (9, 12));
+    lost.include("render", Err(6), "stop");
+    assert_eq!(lost.errors, [control_trace_error_note("render", "stop", 6)]);
+}

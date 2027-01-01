@@ -98,8 +98,7 @@ impl SubscriberState {
     }
 }
 
-/// The runs there are, by their names. The two threads that take events share it with the runs, and only read
-/// it, so that neither has to wait for the other.
+/// The runs there are, by their names. All consumer threads take a shared read lock on it.
 pub type Subscribers = RwLock<SubscriberState>;
 
 /// As [`lock`], it stays good after a panic.

@@ -589,12 +589,24 @@ pub fn apply_kernel_startup_status(
     }
 }
 
-/// Aggregated result of querying or stopping both ETW sessions (`ControlTraceW`).
+/// Aggregated result of querying or stopping the ETW sessions (`ControlTraceW`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionLostQuery {
     pub events_lost: u32,
     pub buffers_lost: u32,
     pub errors: Vec<String>,
+}
+
+impl SessionLostQuery {
+    pub fn include(&mut self, name: &str, result: Result<(u32, u32), u32>, operation: &str) {
+        match result {
+            Ok((events, buffers)) => {
+                self.events_lost = self.events_lost.saturating_add(events);
+                self.buffers_lost = self.buffers_lost.saturating_add(buffers);
+            }
+            Err(err) => self.errors.push(control_trace_error_note(name, operation, err)),
+        }
+    }
 }
 
 /// Formats a `ControlTraceW` query/stop failure into a clear status note.
@@ -613,15 +625,8 @@ pub fn combine_session_lost(
     operation: &str,
 ) -> SessionLostQuery {
     let mut out = SessionLostQuery::default();
-    for (name, res) in [(kernel_name, kernel), (gpu_name, gpu)] {
-        match res {
-            Ok((events, buffers)) => {
-                out.events_lost = out.events_lost.saturating_add(events);
-                out.buffers_lost = out.buffers_lost.saturating_add(buffers);
-            }
-            Err(err) => out.errors.push(control_trace_error_note(name, operation, err)),
-        }
-    }
+    out.include(kernel_name, kernel, operation);
+    out.include(gpu_name, gpu, operation);
     out
 }
 

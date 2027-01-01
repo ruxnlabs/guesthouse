@@ -1,4 +1,4 @@
-//! The capture of Windows' events, which all runs with Lens share: the two sessions start with the first run and
+//! The capture of Windows' events, which all runs with Lens share: the sessions start with the first run and
 //! stop with the last, and each run holds a lease on them.
 //!
 //! What the events say is worked out in [`correlate`](super::correlate), and no file is opened here.
@@ -12,8 +12,9 @@ use super::etw_parse::{
     refresh_gpu_filter_serialized, shutting_down_error, snapshot_gpu_filter_targets, stop_leftovers_if_idle,
 };
 use super::etw_session::{
-    GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, enable_kosm_provider, enable_render_provider,
-    lost_by, refresh_gpu_pid_filter, start_gpu_session, start_kernel_session, stop_leftover, stop_session,
+    GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, RENDER_SESSION_NAME, enable_kosm_provider,
+    enable_render_provider, lost_by, refresh_gpu_pid_filter, start_gpu_session, start_kernel_session,
+    start_render_session, stop_leftover, stop_session,
 };
 use super::gpu_pids::update_alive;
 use super::processes::{each_thread, image_path_of, modules_of};
@@ -44,6 +45,7 @@ struct SharedHub {
     active_leases: usize,
     /// The processes that graphics' events are captured of now (`None` forces a full re-apply).
     gpu_pids: Option<Vec<u32>>,
+    render: io::Result<(CONTROLTRACE_HANDLE, PROCESSTRACE_HANDLE)>,
     render_deep: Option<bool>,
 }
 
@@ -68,7 +70,7 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 const ABORT_CONSUMER_JOIN_BUDGET: Duration = Duration::from_millis(500);
 
 fn stop_leftovers_by_name() {
-    [KERNEL_SESSION_NAME, GPU_SESSION_NAME].into_iter().for_each(stop_leftover);
+    [KERNEL_SESSION_NAME, GPU_SESSION_NAME, RENDER_SESSION_NAME].into_iter().for_each(stop_leftover);
 }
 
 /// Synchronously stops what an agent left running that was ended by force, as Windows keeps ETW
@@ -88,7 +90,7 @@ pub fn stop_leftovers() {
 /// and `HUB` so regular teardown and shutdown fallback never race on the same handles or session names.
 /// Starts a single shared deadline immediately for both lock acquisition and consumer thread joins;
 /// if `SESSION_LIFECYCLE` or `HUB` does not become free within `join_budget`, falls back directly to
-/// stopping both sessions by name so shutdown never exceeds the caller's budget.
+/// stopping all sessions by name so shutdown never exceeds the caller's budget.
 /// Caller must still hold the single-instance agent guard and retain it until process exit when
 /// drain timed out, so no stalled capture thread can outlive guard release and stop a successor's
 /// ETW sessions by name.
@@ -386,12 +388,18 @@ impl Drop for EtwLease {
 fn watch_render_for(subscribers: &Arc<Subscribers>) {
     let _filter = lock(&GPU_FILTER);
     let deep = read(subscribers).runs.values().any(|run| run.deep);
-    if let Some(hub) = lock(&HUB).as_mut()
+    let mut guard = lock(&HUB);
+    if let Some(hub) = guard.as_mut()
         && Arc::ptr_eq(&hub.subscribers, subscribers)
+        && let Ok((handle, _)) = &hub.render
         && hub.render_deep != Some(deep)
-        && enable_render_provider(hub.gpu_handle, deep)
     {
-        hub.render_deep = Some(deep);
+        if enable_render_provider(*handle, deep) {
+            hub.render_deep = Some(deep);
+        } else {
+            drop(guard);
+            write(subscribers).record_fault("Windows could not enable the user-mode driver events");
+        }
     }
 }
 
@@ -430,26 +438,38 @@ fn watch_gpu_for(subscribers: &Arc<Subscribers>) {
 
 impl SharedHub {
     fn lost(&self) -> SessionLostQuery {
-        combine_session_lost(
+        let mut lost = combine_session_lost(
             KERNEL_SESSION_NAME,
             lost_by(KERNEL_SESSION_NAME, self.kernel_handle),
             GPU_SESSION_NAME,
             lost_by(GPU_SESSION_NAME, self.gpu_handle),
             "query",
-        )
+        );
+        match &self.render {
+            Ok((handle, _)) => {
+                lost.include(RENDER_SESSION_NAME, lost_by(RENDER_SESSION_NAME, *handle), "query")
+            }
+            Err(e) => lost.errors.push(format!("Windows could not capture driver events ({e})")),
+        }
+        lost
     }
 
-    /// Stops both ETW sessions and closes their consumer trace handles without blocking on consumer
+    /// Stops the ETW sessions and closes their consumer trace handles without blocking on consumer
     /// thread teardown. Callers join the returned handles after releasing `SESSION_LIFECYCLE`.
     fn stop_sessions(self) -> (SessionLostQuery, Vec<JoinHandle<()>>) {
         self.stopping.store(true, Ordering::SeqCst);
-        let lost = combine_session_lost(
+        let mut lost = combine_session_lost(
             KERNEL_SESSION_NAME,
             stop_session(KERNEL_SESSION_NAME, self.kernel_handle),
             GPU_SESSION_NAME,
             stop_session(GPU_SESSION_NAME, self.gpu_handle),
             "stop",
         );
+        if let Ok((handle, consumer)) = self.render {
+            lost.include(RENDER_SESSION_NAME, stop_session(RENDER_SESSION_NAME, handle), "stop");
+            // SAFETY: this is the only close of this session's consumer.
+            unsafe { CloseTrace(consumer) };
+        }
         // SAFETY: both were opened with the sessions and are closed once. That ends their threads.
         unsafe {
             CloseTrace(self.kernel_consumer);
@@ -502,20 +522,33 @@ fn start_hub() -> Result<SharedHub, (io::Error, Option<JoinHandle<()>>)> {
         return Err((shutting_down_error(), Some(kernel_thread)));
     }
     match spawn_consumer(GPU_SESSION_NAME, Arc::clone(&subscribers), Arc::clone(&stopping)) {
-        Ok((gpu_consumer, gpu_thread)) => Ok(SharedHub {
-            kernel_handle,
-            gpu_handle,
-            cpu_profiling: kernel.cpu_profiling,
-            stack_tracing_note: kernel.stack_tracing_note,
-            kernel_consumer,
-            gpu_consumer,
-            stopping,
-            threads: vec![kernel_thread, gpu_thread],
-            subscribers,
-            active_leases: 0,
-            gpu_pids: None,
-            render_deep: None,
-        }),
+        Ok((gpu_consumer, gpu_thread)) => {
+            let mut threads = vec![kernel_thread, gpu_thread];
+            let render = start_render_session(is_shutting_down).and_then(|handle| {
+                let consumer =
+                    spawn_consumer(RENDER_SESSION_NAME, Arc::clone(&subscribers), Arc::clone(&stopping))
+                        .inspect_err(|_| {
+                            let _ = stop_session(RENDER_SESSION_NAME, handle);
+                        })?;
+                threads.push(consumer.1);
+                Ok((handle, consumer.0))
+            });
+            Ok(SharedHub {
+                render,
+                kernel_handle,
+                gpu_handle,
+                cpu_profiling: kernel.cpu_profiling,
+                stack_tracing_note: kernel.stack_tracing_note,
+                kernel_consumer,
+                gpu_consumer,
+                stopping,
+                threads,
+                subscribers,
+                active_leases: 0,
+                gpu_pids: None,
+                render_deep: None,
+            })
+        }
         Err(error) => {
             stopping.store(true, Ordering::SeqCst);
             stop_both();
