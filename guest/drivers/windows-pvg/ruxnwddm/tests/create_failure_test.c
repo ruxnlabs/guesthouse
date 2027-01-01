@@ -9,7 +9,7 @@
 #include "../umd_resource_inner.c"
 #include "../umd_util.c"
 void lens_register(void) {}
-void lens_unregister(void) {}
+void lens_unregister(BOOL exiting) {}
 
 static int held;		// textures not yet let go
 static int made, fail_at;	// the number of the texture that cannot be made, 0 for none

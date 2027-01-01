@@ -38,7 +38,7 @@ static ULONG EventRegister(LPCGUID guid, typeof(control) callback, void *ctx, RE
 	*out = ++registered;
 	return 0;
 }
-static void EventUnregister(REGHANDLE h) { assert(h == registered--); }
+static void EventUnregister(REGHANDLE h);
 static ULONG EventSetInformation(REGHANDLE h, EVENT_INFO_CLASS cls, void *data, ULONG n)
 {
 	assert(h == 1 && cls == 2 && n == *(USHORT *)data);
@@ -71,6 +71,14 @@ static void EventWriteTransfer(REGHANDLE h, const EVENT_DESCRIPTOR *e, LPCGUID a
 }
 
 #include "../../ruxnwddm/umd_lens.c"
+
+static void EventUnregister(REGHANDLE h)
+{
+	// A writer that passed its initial keyword check can still arrive.
+	assert(h == registered--);
+	assert(!__atomic_load_n(&registration, __ATOMIC_RELAXED));
+	lens_read(5, 6, 0, 7, 4, 6, 8);
+}
 
 static void omitted(const char *text) { LENS_FAULT(LENS_LEFT_OUT, text); }
 
@@ -128,7 +136,19 @@ int main(void)
 	assert(events == 9 && bytes == 33 && payload[0] == 1);
 	for (unsigned i = 1; i < bytes; ++i)
 		assert(payload[i] == ((i == 23 || i == 24) ? 0 : i));
-	lens_unregister();
+	memset(text, 'A', 120);
+	text[120] = (char)0x80;
+	text[121] = 0;
+	LENS_FAULT(LENS_CALL_FAILED, text);
+	assert(events == 10 && bytes == 127 && payload[125] == 'A' && !payload[126]);
+	lens_unregister(FALSE);
+	assert(events == 10);
 	assert(!registered && !lens_keywords);
+	lens_register();
+	control(NULL, 1, 4, 3, 0, NULL, NULL);
+	lens_unregister(TRUE);
+	assert(registered && !lens_keywords);
+	omitted("process exit");
+	assert(events == 10);
 	puts("Lens: schemas, keywords, fault rates, UTF-8, per-surface commits and reads passed");
 }

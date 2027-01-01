@@ -24,7 +24,7 @@ static inline BOOL lens_enabled(ULONG keyword)
 }
 
 void lens_register(void);
-void lens_unregister(void);
+void lens_unregister(BOOL exiting);
 void lens_fault(unsigned kind, const void *place, const char *detail);
 #define LENS_FAULT(kind, text) do { \
 	static char site; \

@@ -254,7 +254,6 @@ void wm_umd_line(const char *line)
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
-	(void)reserved;
 	if (reason == DLL_PROCESS_ATTACH) {
 		lens_register();
 		DisableThreadLibraryCalls(instance);
@@ -264,7 +263,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		pvg_log("winemetal over Kosmodrom: loaded");
 		__atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
 	} else if (reason == DLL_PROCESS_DETACH) {
-		lens_unregister();
+		lens_unregister(reserved != NULL);
+		if (reserved)
+			return TRUE;
 		__atomic_store_n(&log_ready, 0, __ATOMIC_RELEASE);
 		pvg_log("winemetal over Kosmodrom: unloaded");
 	}

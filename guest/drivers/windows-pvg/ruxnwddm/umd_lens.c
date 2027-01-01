@@ -11,7 +11,21 @@
 
 static const GUID provider_id =
 	{0x1ffd689b, 0x213c, 0x5548, {0xcb, 0xd8, 0x67, 0x1c, 0x03, 0xda, 0x8e, 0x7f}};
-static REGHANDLE registration;
+static _Alignas(8) REGHANDLE registration;
+static SRWLOCK emit_lock = SRWLOCK_INIT;
+#ifdef _WIN32
+static BOOLEAN (NTAPI *shutting_down)(void);
+#endif
+
+static BOOL exiting(void)
+{
+#ifdef _WIN32
+	return shutting_down && shutting_down();
+#else
+	return FALSE;
+#endif
+}
+
 ULONG lens_keywords;
 
 #pragma pack(push, 1)
@@ -71,7 +85,13 @@ static void write_event(UCHAR opcode, ULONG keyword, const void *meta, ULONG siz
 	EventDataDescCreate(&d[1], meta, size);
 	d[1].Reserved = 1; // event metadata
 	EventDataDescCreate(&d[2], data, bytes);
-	EventWriteTransfer(registration, &event, NULL, NULL, 3, d);
+	if (exiting())
+		return;
+	AcquireSRWLockShared(&emit_lock);
+	REGHANDLE h = __atomic_load_n(&registration, __ATOMIC_ACQUIRE);
+	if (h)
+		EventWriteTransfer(h, &event, NULL, NULL, 3, d);
+	ReleaseSRWLockShared(&emit_lock);
 }
 
 // A site is a static address in this DLL or DXMT, never the message's
@@ -126,17 +146,32 @@ static void NTAPI enabled(LPCGUID source, ULONG control, UCHAR level, ULONGLONG 
 
 void lens_register(void)
 {
-	if (!EventRegister(&provider_id, enabled, NULL, &registration) &&
-	    EventSetInformation(registration, (EVENT_INFO_CLASS)2, (void *)&traits, sizeof(traits)))
-		lens_unregister();
+	REGHANDLE h = 0;
+#ifdef _WIN32
+	shutting_down = (BOOLEAN (NTAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+								       "RtlDllShutdownInProgress");
+#endif
+	if (!EventRegister(&provider_id, enabled, NULL, &h)) {
+		__atomic_store_n(&registration, h, __ATOMIC_RELEASE);
+		if (EventSetInformation(h, (EVENT_INFO_CLASS)2, (void *)&traits, sizeof(traits)))
+			lens_unregister(FALSE);
+	}
 }
 
-void lens_unregister(void)
+void lens_unregister(BOOL process_exit)
 {
-	if (registration)
-		EventUnregister(registration);
+	// At process exit the owner of any of these locks may have been killed.
 	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
-	registration = 0;
+	if (process_exit)
+		return;
+	// FreeLibrary must drain a writer which already has the old handle.
+	AcquireSRWLockExclusive(&emit_lock);
+	REGHANDLE h = __atomic_exchange_n(&registration, 0, __ATOMIC_ACQ_REL);
+	ReleaseSRWLockExclusive(&emit_lock);
+	if (h)
+		EventUnregister(h);
+	// A last enable callback may have raced the first store.
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
 }
 
 void lens_fault(unsigned kind, const void *place, const char *detail)
@@ -145,7 +180,7 @@ void lens_fault(unsigned kind, const void *place, const char *detail)
 	ULONG i = 0;
 	ULONG start = (ULONG)(((ULONG_PTR)place >> 3) ^ (kind * 131u));
 	ULONG64 now;
-	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR)
+	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR || exiting())
 		return;
 	AcquireSRWLockExclusive(&rate_lock);
 	now = GetTickCount64();
@@ -174,8 +209,15 @@ void lens_fault(unsigned kind, const void *place, const char *detail)
 	data.kind = (UCHAR)kind;
 	for (i = 0; i < 120 && detail[i]; ++i)
 		data.detail[i] = detail[i];
-	while (i && (detail[i] & 0xc0) == 0x80)
-		--i;
+	if (i == 120 && (detail[i] & 0xc0) == 0x80) {
+		ULONG start = i - 1;
+		while (start && (detail[start] & 0xc0) == 0x80)
+			--start;
+		UCHAR lead = (UCHAR)detail[start];
+		unsigned width = lead < 0xc2 || lead > 0xf4 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+		if (start + width > i)
+			i = start;
+	}
 	data.detail[i] = 0;
 	write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, 6 + i + 1);
 }
