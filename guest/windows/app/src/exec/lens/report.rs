@@ -161,9 +161,10 @@ pub fn finalize_result(
         if etw_drops.total() > 0
             && let Some(obj) = data.as_object_mut()
         {
-            let events_lost = etw_drops.etw_events_lost.saturating_add(etw_drops.raw_cap_drops);
-            obj.insert("events_lost".into(), json!(events_lost));
+            // What Windows lost, and apart from that what came and went over the most that a run keeps.
+            obj.insert("events_lost".into(), json!(etw_drops.etw_events_lost));
             obj.insert("dropped_buffers".into(), json!(etw_drops.etw_buffers_lost));
+            obj.insert("cap_drops".into(), json!(etw_drops.raw_cap_drops));
         }
         events.push(make_v1_event(
             id,

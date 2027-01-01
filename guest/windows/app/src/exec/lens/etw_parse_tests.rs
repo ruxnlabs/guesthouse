@@ -90,6 +90,8 @@ fn etw_binary_payload_parsers_decode_cswitch_image_alloc_and_stackwalk() {
     sw.extend_from_slice(&0x7FF7_1000u64.to_le_bytes());
     sw.extend_from_slice(&0x7FF7_2000u64.to_le_bytes());
     let (qpc, pid, tid, addrs) = parse_stackwalk_64(&sw).unwrap();
+    assert_eq!(stackwalk_ids(&sw), Some((pid, tid)));
+    assert_eq!(stackwalk_ids(&sw[..15]), None);
     assert_eq!((qpc, pid, tid, addrs), (12345, 10, 20, vec![0x7FF7_1000, 0x7FF7_2000]));
 
     // Unaligned extended stack64 payload with leading kernel frames strips kernel PCs cleanly.
@@ -959,4 +961,17 @@ fn stop_leftovers_completes_synchronously_under_guard_and_skips_active_or_shutti
     assert!(cleanup_thread.join().unwrap());
     assert_eq!(acquire_thread.join().unwrap().unwrap(), 99);
     assert_eq!(conc_order.lock().unwrap().as_slice(), &["leftover_start", "leftover_done", "hub_start"]);
+}
+
+#[test]
+fn the_kernels_session_has_two_buffers_for_each_processor_within_windows_limits() {
+    let at_least = |processors| SessionBuffers::kernel(processors).at_least;
+    assert_eq!([0, 1, 8, 12, 64, 128, 4096, usize::MAX].map(at_least), [16, 16, 16, 24, 128, 256, 256, 256]);
+    for processors in [1, 12, 4096] {
+        let kernel = SessionBuffers::kernel(processors);
+        assert!(kernel.at_least <= kernel.at_most, "{kernel:?}");
+        // Windows takes up to 1024 KB.
+        assert!(kernel.size_kb <= 1024, "{kernel:?}");
+        assert!(kernel.size_kb * kernel.at_most > SessionBuffers::GPU.size_kb * SessionBuffers::GPU.at_most);
+    }
 }
