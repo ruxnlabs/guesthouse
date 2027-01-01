@@ -601,7 +601,10 @@ pub struct SessionLostQuery {
 
 impl SessionLostQuery {
     pub fn report(&self, raw: &mut RawCapture) {
-        if let Some(timing) = &self.timing {
+        // How long it took says something only if not all of it came. Else each run that shares a session with
+        // another would have a note on its data, as if they had a gap.
+        let is_short = !(self.errors.is_empty() && self.notes.is_empty());
+        if let Some(timing) = self.timing.as_ref().filter(|_| is_short) {
             raw.drain_timing = Some(timing.clone());
         }
         for error in &self.errors {

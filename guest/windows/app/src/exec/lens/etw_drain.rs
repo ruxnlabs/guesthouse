@@ -304,6 +304,19 @@ mod tests {
     }
 
     #[test]
+    fn a_run_whose_events_all_came_has_no_note_on_how_long_that_took() {
+        let (render, mut run) = (Progress::default(), Drain::new());
+        run.watch(Render, &render, 10, true);
+        render.ended(true);
+        let mut lost = SessionLostQuery::default();
+        run.wait(&mut lost, |_, _| panic!("it ended"));
+        assert!(lost.timing.is_some());
+        let mut raw = RawCapture::default();
+        lost.report(&mut raw);
+        assert!(raw.drain_timing.is_none() && raw.etw_errors.is_empty());
+    }
+
+    #[test]
     fn a_clean_stop_counts_and_only_an_unconfirmed_driver_is_optional() {
         let (render, gpu, kernel) = (Progress::default(), Progress::default(), Progress::default());
         let mut run = Drain::new();
