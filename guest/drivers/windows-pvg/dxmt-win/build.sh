@@ -106,6 +106,7 @@ fi
 	}
 )
 
+cp "$src/pvg_lens.hpp" "$out/src/src/util/log/"
 # The limits its 24-texture-limits.diff checks.
 cp "$src/pvg_texture_limits.hpp" "$out/src/src/d3d12/"
 # The part of a large buffer that 27-texel-buffer-window.diff makes a view of.
@@ -234,7 +235,7 @@ include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/src/src/winemetal -I$out/sr
 wm_objs=
 wm_ec_objs=
 wm_x86_objs=
-for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" \
+for file in "$src/../ruxnwddm/umd_lens.c" "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" \
 		"$src/wm_commands.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/pvg_kmt.c" "$src/wm_shader.c" \
 		"$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_trace.c" "$src/wm_kosm.c" "$src/wm_kosm_ids.c" "$src/wm_kosm_res.c" \
 		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$src/wm_kosm_as.c" \

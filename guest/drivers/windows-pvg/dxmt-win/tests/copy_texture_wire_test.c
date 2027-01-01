@@ -36,6 +36,8 @@ struct texture {
 };
 static struct texture src, dst, want;
 static uint8_t stream[1 << 20];
+static uint32_t left_out;
+#define LENS_FAULT(kind, text) (++left_out)
 static uint32_t used, failed, refused, fail_after = ~0u;
 
 static void *wm_kosm_stream_emit_fixed(struct wm_kosm_cb *cb, uint32_t bytes)
@@ -220,6 +222,7 @@ int main(void)
 	dst.info.height = src.info.height;
 	c.dst = 1;
 	result("a copy onto itself sends nothing", !encode(&c));
+	result("Lens counts each of those four copies", left_out == 4);
 	c.dst = 2;
 	fail_after = 2 * sizeof(struct kosm_s_copy_texture);
 	result("a full stream ends the copy", encode(&c) == 2);

@@ -612,6 +612,8 @@ static void WINAPI surfsync_on_kosm_commit(unsigned long long token, int is_writ
 	BOOL slot_unchanged;
 	UINT idx;
 
+	if (is_write && lens_enabled(LENS_DEEP))
+		lens_writer(token, ctx, serial, commit_no);
 	if (!token || !commit_no || !serial || __atomic_load_n(&sync_gpu_disabled, __ATOMIC_ACQUIRE))
 		return;
 	if (!(features & KOSM_FEATURE_QUEUE_WAIT_CTX))

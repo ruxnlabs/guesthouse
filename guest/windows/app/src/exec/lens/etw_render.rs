@@ -73,6 +73,132 @@ impl Faults {
     }
 }
 
+pub const FRAME_COMMIT: u8 = 11;
+
+#[derive(Clone, Copy, Debug)]
+struct Commit {
+    frame: u64,
+    ctx: u16,
+    queue: u16,
+    serial: u32,
+    number: u64,
+}
+
+fn parse_commit(bytes: &[u8], tid: u32, at: u64) -> Option<(u32, u64, Commit)> {
+    let c = Commit {
+        frame: u64::from_le_bytes(bytes.get(1..9)?.try_into().ok()?),
+        ctx: u16::from_le_bytes(bytes.get(9..11)?.try_into().ok()?),
+        queue: u16::from_le_bytes(bytes.get(11..13)?.try_into().ok()?),
+        serial: u32::from_le_bytes(bytes.get(13..17)?.try_into().ok()?),
+        number: u64::from_le_bytes(bytes.get(17..25)?.try_into().ok()?),
+    };
+    if c.frame == 0 || c.number == 0 || c.serial == 0 {
+        return None;
+    }
+    if bytes[0] == 0 {
+        return Some((tid, at, c));
+    }
+    // A D3D11 completer can say which commit only after Present_Stop.
+    let origin = u32::from_le_bytes(bytes.get(25..29)?.try_into().ok()?);
+    let stamp = u64::from_le_bytes(bytes.get(29..37)?.try_into().ok()?);
+    (origin != 0 && stamp <= at).then_some((origin, stamp, c))
+}
+
+#[derive(Debug)]
+struct Present {
+    pid: u32,
+    tid: u32,
+    start: u64,
+    end: Option<u64>,
+    commit: Option<Commit>,
+}
+
+/// Bound both incomplete calls and the rows sent to the host. When the run
+/// gets long keep every second, then every fourth, etc., plus the last one.
+#[derive(Debug, Default)]
+pub struct Ways {
+    pending: std::collections::VecDeque<Present>,
+    rows: Vec<Present>,
+    last: Option<Present>,
+    stride: usize,
+    seen: usize,
+}
+
+impl Ways {
+    pub fn start(&mut self, pid: u32, tid: u32, start: u64) {
+        if self.pending.len() >= 128 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(Present { pid, tid, start, end: None, commit: None });
+    }
+
+    pub fn stop(&mut self, pid: u32, tid: u32, at: u64) {
+        if let Some(i) = self
+            .pending
+            .iter()
+            .rposition(|p| p.pid == pid && p.tid == tid && p.end.is_none() && p.start <= at)
+        {
+            self.pending[i].end = Some(at);
+            self.take_ready(i);
+        }
+    }
+
+    pub fn commit(&mut self, pid: u32, tid: u32, at: u64, bytes: &[u8]) {
+        let Some((tid, stamp, commit)) = parse_commit(bytes, tid, at) else { return };
+        if let Some(i) = self.pending.iter().rposition(|p| {
+            p.pid == pid && p.tid == tid && p.start <= stamp && p.end.is_none_or(|end| stamp <= end)
+        }) {
+            self.pending[i].commit = Some(commit);
+            self.take_ready(i);
+        }
+    }
+
+    fn take_ready(&mut self, i: usize) {
+        if self.pending[i].end.is_none() || self.pending[i].commit.is_none() {
+            return;
+        }
+        let p = self.pending.remove(i).unwrap();
+        self.stride = self.stride.max(1);
+        if self.rows.len() == 300 {
+            self.rows = std::mem::take(&mut self.rows).into_iter().step_by(2).collect();
+            self.stride = self.stride.saturating_mul(2);
+        }
+        if self.seen.is_multiple_of(self.stride) {
+            self.rows.push(p);
+            self.last = None;
+        } else {
+            self.last = Some(p);
+        }
+        self.seen = self.seen.saturating_add(1);
+    }
+
+    pub fn rows(self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<[u64; 8]> {
+        let mut rows: Vec<_> = self
+            .rows
+            .into_iter()
+            .chain(self.last)
+            .filter_map(|p| {
+                let c = p.commit?;
+                // Present_Start also sees calls which never entered the driver. Number
+                // these exactly as frame.times did, even when the DDI count differs.
+                let frame = folder.present_number(p.pid, p.start)?;
+                Some([
+                    u64::from(p.pid),
+                    frame,
+                    p.start,
+                    p.end?,
+                    u64::from(c.ctx),
+                    u64::from(c.queue),
+                    u64::from(c.serial),
+                    c.number,
+                ])
+            })
+            .collect();
+        rows.sort_unstable_by_key(|r| r[2]);
+        rows
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +239,64 @@ mod tests {
         assert_eq!(faults.0["device_lost"].count, 4);
         assert!(faults.0["device_lost"].detail.contains("DXGI_ERROR_DEVICE_REMOVED"));
         assert_eq!(faults.0["call_failed"].count, 1);
+    }
+
+    #[test]
+    fn long_runs_and_unmatched_presents_stay_bounded() {
+        let mut ways = Ways::default();
+        for start in 1..=5000 {
+            ways.start(42, 4, start);
+            ways.stop(42, 4, start);
+        }
+        assert_eq!(ways.pending.len(), 128);
+        for start in 5001..=25000 {
+            ways.start(42, 4, start);
+            // The old prefix alone. A missing writer must never get a row.
+            let mut bytes = [0; 25];
+            bytes[1] = 1;
+            bytes[13] = 7;
+            ways.commit(42, 4, start, &bytes);
+            bytes[17] = 2;
+            ways.commit(42, 4, start, &bytes);
+            ways.stop(42, 4, start);
+        }
+        assert_eq!(ways.seen, 20_000);
+        assert!(ways.rows.len() <= 300);
+        assert_eq!(ways.rows.first().unwrap().start, 5001);
+        assert_eq!(ways.last.as_ref().or_else(|| ways.rows.last()).unwrap().start, 25000);
+    }
+
+    #[test]
+    fn only_a_commit_inside_its_own_present_matches_even_when_reported_late() {
+        use guesthouse_lens_capture::{FoldEvent, FrameFolder};
+        let mut folder = FrameFolder::default();
+        for start in [10, 20, 30] {
+            folder.push_for(42, start, FoldEvent::Present, &mut |_| 0);
+        }
+        folder.finish(&mut |_| 0);
+        let mut bytes = vec![0];
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(7u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(77u32.to_le_bytes());
+        bytes.extend(31u64.to_le_bytes());
+        let mut ways = Ways::default();
+        ways.start(42, 4, 20);
+        ways.commit(42, 5, 23, &bytes);
+        ways.commit(43, 4, 23, &bytes);
+        ways.stop(42, 4, 26);
+        ways.start(42, 4, 30);
+        ways.commit(42, 4, 32, &bytes);
+        ways.stop(42, 4, 35);
+        assert_eq!(ways.rows.len(), 1);
+        bytes[0] = 2;
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(23u64.to_le_bytes());
+        for len in 0..bytes.len() {
+            assert!(parse_commit(&bytes[..len], 9, 40).is_none());
+        }
+        bytes.push(222);
+        ways.commit(42, 9, 40, &bytes);
+        assert_eq!(ways.rows(&folder), [[42, 2, 20, 26, 7, 0, 77, 31], [42, 3, 30, 35, 7, 0, 77, 31]]);
     }
 }

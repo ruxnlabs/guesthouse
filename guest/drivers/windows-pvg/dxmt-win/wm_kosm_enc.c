@@ -8,6 +8,8 @@ static bool warned_patch_drop;
 
 static void note_enc_drop(const char *msg)
 {
+	if (lens_enabled(LENS_LIGHT))
+		lens_fault(LENS_LEFT_OUT, msg, msg);
 	if (!warned_patch_drop) {
 		warned_patch_drop = true;
 		pvg_log("kosm: %s", msg);
@@ -28,6 +30,7 @@ static bool no_pipeline(const struct wm_kosm_enc *e)
 {
 	if (e->has_pipeline)
 		return false;
+	LENS_FAULT(LENS_LEFT_OUT, "draw without a pipeline");
 	if (InterlockedIncrement(&draws_left_out) == 1)
 		pvg_log("kosm: a draw is left out, its pipeline was not made");
 	return true;

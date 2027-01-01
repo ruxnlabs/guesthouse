@@ -1,0 +1,110 @@
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -12,6 +12,7 @@
+ #include <utility>
+
+ #include "log.hpp"
++#include "pvg_lens.hpp"
+
+ #include "../util_env.hpp"
+ #include "util_string.hpp"
+@@ -36,14 +37,24 @@
+ }
+
+ void Logger::warn(const std::string &message) {
++#ifdef _WIN32
++  LensFault(LensDxmtError, __builtin_return_address(0), message.c_str());
++#endif
+   s_instance.emitMsg(LogLevel::Warn, message);
+ }
+
+ void Logger::err(const std::string &message) {
++#ifdef _WIN32
++  LensFault(LensDxmtError, __builtin_return_address(0), message.c_str());
++#endif
+   s_instance.emitMsg(LogLevel::Error, message);
+ }
+
+ void Logger::log(LogLevel level, const std::string &message) {
++#ifdef _WIN32
++  if (level == LogLevel::Warn || level == LogLevel::Error)
++    LensFault(LensDxmtError, __builtin_return_address(0), message.c_str());
++#endif
+   s_instance.emitMsg(level, message);
+ }
+
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+
++#include "../util/log/pvg_lens.hpp"
+ #include "d3d12_command_allocator.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "com/com_pointer.hpp"
+@@ -144,6 +145,7 @@
+            ". It runs, but may take the GPU long");
+     return;
+   }
++  PVG_LENS(dxmt::LensLeftOut, rays ? "DispatchRays over the limit" : "Dispatch over the group limit");
+   uint32_t n = ++times;
+   if (n & (n - 1))
+     return;
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+
++#include "../util/log/pvg_lens.hpp"
+ #include "d3d12_command_allocator.hpp"
+ #include "d3d12_dxr.hpp"
+ #include "d3d12_occlusion_query.hpp"
+@@ -689,8 +690,10 @@
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+     }
+
+-    if (!pso_graphics_)
++    if (!pso_graphics_) {
++      PVG_LENS(dxmt::LensLeftOut, "Draw without a graphics pipeline");
+       return DrawCallStatus::Invalid;
++    }
+
+     if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+@@ -700,8 +703,10 @@
+     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
+       auto &pass = *static_cast<RenderEncoderData *>(allocator_->encoder_current);
+       auto pipeline = pso_graphics_->ForPass(pso_graphics_->GetRenderPipelineVariant(topology_), pass);
+-      if (!pipeline)
++      if (!pipeline) {
++        PVG_LENS(dxmt::LensLeftOut, "Draw without a pipeline for the pass");
+         return DrawCallStatus::Invalid;
++      }
+       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd_setpso.type = WMTRenderCommandSetPSO;
+       cmd_setpso.pso = pipeline;
+@@ -1162,8 +1167,10 @@
+
+     // Of several ray generation shaders the kernel is known only later.
+     bool chosen_later = dispatch && ChosenLater();
+-    if (!pso_compute_ && !chosen_later)
+-        return false;
++    if (!pso_compute_ && !chosen_later) {
++      PVG_LENS(dxmt::LensLeftOut, "Dispatch without a compute pipeline");
++      return false;
++    }
+
+     auto *compute = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+     if (SkipResourceBinding || dispatch)
+--- a/src/d3d12/d3d12_command_list_conservative.inc
++++ b/src/d3d12/d3d12_command_list_conservative.inc
+@@ -26,6 +26,7 @@
+   template <typename... Args>
+   static void
+   SayLeftOut(std::atomic<uint32_t> &times, const Args &...what) {
++    PVG_LENS(dxmt::LensLeftOut, "Conservative draw not supported by this pipeline");
+     uint32_t n = ++times;
+     if (!(n & (n - 1)))
+       WARN("conservative rasterization: ", what..., "; left out (", n, n == 1 ? " time)" : " times)");

@@ -887,6 +887,7 @@ HRESULT umd_blt_resources(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT src_sub, cons
 		umd_unlock(dev);
 		return S_OK;
 	}
+	LENS_FAULT(LENS_LEFT_OUT, "DXGI Blt without a surface");
 	if (!logged_skip) {
 		logged_skip = TRUE;
 		umd_log("dxgi blt: skipped (no surface)", (ULONG64)src->format << 32 | dst->format);

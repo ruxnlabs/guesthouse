@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MIT
+//
+// Guesthouse.Ruxnumd.Lens. llvm-mingw has evntprov.h but no
+// TraceLoggingProvider.h. Use the same self-describing metadata on both
+// toolchains. ETW takes the traits and schema out of the binary payload.
+#ifndef WINVER
+#define WINVER 0x0a00
+#endif
+#include "umd_lens.h"
+#include <evntprov.h>
+
+static const GUID provider_id =
+	{0x1ffd689b, 0x213c, 0x5548, {0xcb, 0xd8, 0x67, 0x1c, 0x03, 0xda, 0x8e, 0x7f}};
+static REGHANDLE registration;
+ULONG lens_keywords;
+
+#pragma pack(push, 1)
+#define TRAITS(name) struct { USHORT size; char data[sizeof(name)]; }
+#define EVENT(schema) struct { USHORT size; char data[sizeof(schema)]; }
+#define PROVIDER "Guesthouse.Ruxnumd.Lens"
+static const TRAITS(PROVIDER) traits = {sizeof(traits), PROVIDER};
+// No tags, then the event name and pairs of field name and TlgIn type.
+// Detail is a nul-terminated string with TlgOutUTF8. Append new fields only.
+#define FAULT_SCHEMA "\0Fault\0version\0\004kind\0\004count\0\010detail\0\202\043"
+#define FRAME_SCHEMA "\0FrameCommit\0version\0\004frame\0\012ctx\0\006queue\0\006open_serial\0\010" \
+	"commit_no\0\012present_tid\0\010present_qpc\0\012"
+static const EVENT(FAULT_SCHEMA) fault_meta = {sizeof(fault_meta) - 1, FAULT_SCHEMA};
+static const EVENT(FRAME_SCHEMA) frame_meta = {sizeof(frame_meta) - 1, FRAME_SCHEMA};
+
+struct fault_data {
+	UCHAR version, kind;
+	ULONG count;
+	char detail[121];
+};
+
+struct frame_data {
+	UCHAR version;
+	ULONG64 frame;
+	USHORT ctx, queue;
+	ULONG open_serial;
+	ULONG64 commit_no;
+	ULONG present_tid;
+	ULONG64 present_qpc;
+};
+#pragma pack(pop)
+_Static_assert(sizeof(struct frame_data) == 37, "Lens FrameCommit layout");
+_Static_assert(FIELD_OFFSET(struct fault_data, detail) == 6, "Lens Fault layout");
+
+static void write_event(UCHAR opcode, ULONG keyword, const void *meta, ULONG size, const void *data, ULONG bytes)
+{
+	const EVENT_DESCRIPTOR event = {0, 0, 11, 4, opcode, 0, keyword};
+	EVENT_DATA_DESCRIPTOR d[3];
+
+	EventDataDescCreate(&d[0], &traits, sizeof(traits));
+	d[0].Reserved = 2; // provider metadata
+	EventDataDescCreate(&d[1], meta, size);
+	d[1].Reserved = 1; // event metadata
+	EventDataDescCreate(&d[2], data, bytes);
+	EventWriteTransfer(registration, &event, NULL, NULL, 3, d);
+}
+
+// A site is a static address in this DLL or DXMT, never the message's
+// variable contents. A storm of slightly different messages costs one slot.
+struct rate {
+	const void *place;
+	ULONG kind, count;
+	ULONG64 last;
+};
+static struct rate rates[512];
+static SRWLOCK rate_lock = SRWLOCK_INIT;
+
+// Last committed write to each surface in this process, even with display
+// synchronization turned off. A later commit on some other queue or surface
+// must never be substituted for it. DXMT uses Kosmodrom queue zero.
+struct writer {
+	ULONG64 token, commit;
+	ULONG ctx, serial;
+};
+static struct writer writers[128];
+static SRWLOCK writer_lock = SRWLOCK_INIT;
+static LONG64 frames;
+
+static void NTAPI enabled(LPCGUID source, ULONG control, UCHAR level, ULONGLONG any, ULONGLONG all,
+			  PEVENT_FILTER_DESCRIPTOR filter, void *context)
+{
+	ULONG bits = 0;
+	(void)source; (void)filter; (void)context;
+	if (control > 1)
+		return; // a request for the current state
+	if (control && (!level || level >= 4)) {
+		for (ULONG k = LENS_LIGHT; k <= LENS_DEEP; k <<= 1)
+			if ((!any || (any & k)) && (all & k) == all)
+				bits |= k;
+	}
+	__atomic_store_n(&lens_keywords, bits, __ATOMIC_RELAXED);
+	if (!(bits & LENS_DEEP)) {
+		// The same process may be traced again after its surfaces have
+		// changed hands. Never join a new frame to a previous run.
+		AcquireSRWLockExclusive(&writer_lock);
+		for (unsigned i = 0; i < ARRAYSIZE(writers); ++i)
+			writers[i].token = 0;
+		ReleaseSRWLockExclusive(&writer_lock);
+	}
+	if (!(bits & LENS_LIGHT)) {
+		AcquireSRWLockExclusive(&rate_lock);
+		for (unsigned i = 0; i < ARRAYSIZE(rates); ++i)
+			rates[i].place = NULL;
+		ReleaseSRWLockExclusive(&rate_lock);
+	}
+}
+
+void lens_register(void)
+{
+	if (!EventRegister(&provider_id, enabled, NULL, &registration) &&
+	    EventSetInformation(registration, (EVENT_INFO_CLASS)2, (void *)&traits, sizeof(traits)))
+		lens_unregister();
+}
+
+void lens_unregister(void)
+{
+	if (registration)
+		EventUnregister(registration);
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	registration = 0;
+}
+
+void lens_fault(unsigned kind, const void *place, const char *detail)
+{
+	struct fault_data data;
+	ULONG i = 0;
+	ULONG start = (ULONG)(((ULONG_PTR)place >> 3) ^ (kind * 131u));
+	ULONG64 now;
+	if (!place || !detail || !kind || kind > LENS_DXMT_ERROR)
+		return;
+	AcquireSRWLockExclusive(&rate_lock);
+	now = GetTickCount64();
+	for (; i < ARRAYSIZE(rates); ++i) {
+		struct rate *r = &rates[(start + i) % ARRAYSIZE(rates)];
+
+		if (r->place && (r->place != place || r->kind != kind))
+			continue;
+		if (r->place && now - r->last < 1000) {
+			if (r->count != 0xffffffffu)
+				r->count++;
+			ReleaseSRWLockExclusive(&rate_lock);
+			return;
+		}
+		data.count = !r->place ? 1 : r->count == 0xffffffffu ? 0xffffffffu : r->count + 1;
+		r->place = place;
+		r->kind = kind;
+		r->last = now;
+		r->count = 0;
+		break;
+	}
+	ReleaseSRWLockExclusive(&rate_lock);
+	if (i == ARRAYSIZE(rates))
+		return;
+	data.version = 1;
+	data.kind = (UCHAR)kind;
+	for (i = 0; i < 120 && detail[i]; ++i)
+		data.detail[i] = detail[i];
+	while (i && (detail[i] & 0xc0) == 0x80)
+		--i;
+	data.detail[i] = 0;
+	write_event(10, LENS_LIGHT, &fault_meta, sizeof(fault_meta) - 1, &data, 6 + i + 1);
+}
+
+void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit)
+{
+	unsigned slot = 0;
+	if (!token || !serial || !commit || ctx > 0xffffu)
+		return;
+	AcquireSRWLockExclusive(&writer_lock);
+	for (unsigned i = 0; i < ARRAYSIZE(writers); i++) {
+		if (writers[i].token == token || !writers[i].token) {
+			slot = i;
+			break;
+		}
+		if (writers[i].commit < writers[slot].commit)
+			slot = i;
+	}
+	struct writer *w = &writers[slot];
+	if (lens_enabled(LENS_DEEP) && (w->token != token || w->ctx != ctx || w->serial != serial || w->commit < commit))
+		*w = (struct writer){token, commit, ctx, serial};
+	ReleaseSRWLockExclusive(&writer_lock);
+}
+
+void lens_begin(struct lens_present *p, ULONG64 token)
+{
+	LARGE_INTEGER qpc;
+
+	p->frame = (ULONG64)InterlockedIncrement64(&frames);
+	p->token = token;
+	p->tid = GetCurrentThreadId();
+	QueryPerformanceCounter(&qpc);
+	p->qpc = qpc.QuadPart;
+}
+
+void lens_present(const struct lens_present *p)
+{
+	struct frame_data data = {1, p->frame, 0, 0, 0, 0, p->tid, p->qpc};
+
+	AcquireSRWLockShared(&writer_lock);
+	for (unsigned i = 0; i < ARRAYSIZE(writers); ++i) {
+		const struct writer *w = &writers[i];
+		if (p->token && w->token == p->token) {
+			data.ctx = (USHORT)w->ctx;
+			data.open_serial = w->serial;
+			data.commit_no = w->commit;
+			break;
+		}
+	}
+	ReleaseSRWLockShared(&writer_lock);
+	write_event(11, LENS_DEEP, &frame_meta, sizeof(frame_meta) - 1, &data, sizeof(data));
+}

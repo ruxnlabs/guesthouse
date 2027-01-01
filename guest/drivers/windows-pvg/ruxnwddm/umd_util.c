@@ -84,7 +84,10 @@ unsigned long long __stdcall ruxn_aulldiv(unsigned long long a, unsigned long lo
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
 	UNREFERENCED_PARAMETER(instance);
-	UNREFERENCED_PARAMETER(reason);
+	if (reason == DLL_PROCESS_ATTACH)
+		lens_register();
+	else if (reason == DLL_PROCESS_DETACH)
+		lens_unregister();
 	UNREFERENCED_PARAMETER(reserved);
 	return TRUE;
 }

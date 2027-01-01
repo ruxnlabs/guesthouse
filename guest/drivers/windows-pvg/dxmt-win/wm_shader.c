@@ -38,6 +38,7 @@
 #include "airconv_public.h"
 #include "air_compiler.h"
 #include "winemetal_pvg.h"
+#include "umd_lens.h"
 
 void wm_aircache_note_store(const char *dir);
 void wm_aircache_touch_if_old(const char *path);
@@ -876,6 +877,7 @@ SHADER_API int SM50Compile(sm50_shader_t pShader, struct SM50_SHADER_COMPILATION
 {
 	if (wm_shader_standin()) {
 		struct standin_shader *s = (struct standin_shader *)from_sm50_ptr64(pShader);
+		LENS_FAULT(LENS_STAND_IN, "SM50Compile: triangle stand-in");
 		*ppBitcode = to_sm50_ptr64(&s->bitcode);
 		return 0;
 	}

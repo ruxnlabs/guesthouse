@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <windows.h>
+
+#define NTAPI
+#define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define FIELD_OFFSET(t, f) offsetof(t, f)
+#define InterlockedIncrement64 InterlockedIncrement
+#define GetCurrentThreadId() 42
+typedef uint8_t UCHAR;
+typedef uint16_t USHORT;
+typedef int64_t LONG64;
+typedef uint64_t REGHANDLE, ULONGLONG;
+typedef unsigned EVENT_INFO_CLASS;
+typedef void *PEVENT_FILTER_DESCRIPTOR;
+typedef struct { ULONG a; USHORT b, c; UCHAR d[8]; } GUID;
+typedef const GUID *LPCGUID;
+typedef struct {
+	USHORT id;
+	UCHAR version, channel, level, opcode;
+	USHORT task;
+	ULONG64 keyword;
+} EVENT_DESCRIPTOR;
+typedef struct { const void *ptr; ULONG size, Reserved; } EVENT_DATA_DESCRIPTOR;
+static void (*control)(LPCGUID, ULONG, UCHAR, ULONGLONG, ULONGLONG, PEVENT_FILTER_DESCRIPTOR, void *);
+static uint64_t now;
+static unsigned events, registered;
+static UCHAR payload[128];
+static ULONG bytes;
+
+uint64_t GetTickCount64(void) { return now; }
+static ULONG EventRegister(LPCGUID guid, typeof(control) callback, void *ctx, REGHANDLE *out)
+{
+	assert(guid->a == 0x1ffd689b && !ctx && !registered);
+	control = callback;
+	*out = ++registered;
+	return 0;
+}
+static void EventUnregister(REGHANDLE h) { assert(h == registered--); }
+static ULONG EventSetInformation(REGHANDLE h, EVENT_INFO_CLASS cls, void *data, ULONG n)
+{
+	assert(h == 1 && cls == 2 && n == *(USHORT *)data);
+	assert(!strcmp((char *)data + 2, "Guesthouse.Ruxnumd.Lens"));
+	return 0;
+}
+static void EventDataDescCreate(EVENT_DATA_DESCRIPTOR *d, const void *ptr, ULONG size)
+{
+	*d = (EVENT_DATA_DESCRIPTOR){ptr, size, 0};
+}
+static void EventWriteTransfer(REGHANDLE h, const EVENT_DESCRIPTOR *e, LPCGUID a, LPCGUID b,
+			       ULONG n, EVENT_DATA_DESCRIPTOR *d)
+{
+	static const char fault[] = "\0Fault\0version\0\004kind\0\004count\0\010detail\0\202\043";
+	static const char frame[] = "\0FrameCommit\0version\0\004frame\0\012ctx\0\006queue\0\006open_serial\0\010"
+		"commit_no\0\012present_tid\0\010present_qpc\0\012";
+	assert(h == registered && h && !a && !b && n == 3 && e->channel == 11 && e->level == 4);
+	assert(d[0].Reserved == 2 && d[1].Reserved == 1 && !d[2].Reserved);
+	assert(d[1].size == *(const USHORT *)d[1].ptr);
+	assert((e->opcode == 10 && e->keyword == 1) || (e->opcode == 11 && e->keyword == 2));
+	assert(d[1].size == (e->opcode == 10 ? sizeof(fault) : sizeof(frame)) + 1);
+	assert(!memcmp((const char *)d[1].ptr + 2, e->opcode == 10 ? fault : frame, d[1].size - 2));
+	assert(d[2].size <= sizeof(payload));
+	memcpy(payload, d[2].ptr, bytes = d[2].size);
+	events++;
+}
+
+#include "../../ruxnwddm/umd_lens.c"
+
+static void omitted(const char *text) { LENS_FAULT(LENS_LEFT_OUT, text); }
+
+int main(void)
+{
+	struct lens_present present;
+	char text[126];
+	lens_register();
+	omitted("off");
+	assert(!events);
+	control(NULL, 1, 3, 3, 0, NULL, NULL);
+	assert(!lens_enabled(LENS_LIGHT | LENS_DEEP));
+	control(NULL, 1, 4, 1, 0, NULL, NULL);
+	assert(lens_enabled(LENS_LIGHT) && !lens_enabled(LENS_DEEP));
+	omitted("copy");
+	assert(events == 1 && bytes == 11 && !memcmp(payload, "\1\1\1\0\0\0copy", bytes));
+	now = 999;
+	for (unsigned i = 0; i < 9999; i++)
+		omitted("different text");
+	assert(events == 1);
+	now++;
+	omitted("last");
+	assert(events == 2 && !memcmp(payload, "\1\1\020\047\0\0last", 11));
+	memset(text, 'x', 119);
+	strcpy(text + 119, "\xe2\x82\xac");
+	LENS_FAULT(LENS_LEFT_OUT, text);
+	assert(events == 3 && bytes == 126 && !payload[125]);
+	lens_fault(LENS_LEFT_OUT, text, "one");
+	lens_fault(LENS_STAND_IN, text, "two");
+	assert(events == 5 && payload[1] == 2);
+	control(NULL, 1, 4, 2, 0, NULL, NULL);
+	omitted("deep alone");
+	assert(events == 5);
+	lens_begin(&present, 9);
+	lens_writer(9, 5, 6, 8);
+	lens_writer(9, 5, 6, 7);
+	lens_writer(10, 4, 77, 99);
+	lens_present(&present);
+	assert(events == 6 && bytes == 37 && payload[0] == 1 && payload[1] == 1);
+	assert(payload[9] == 5 && !payload[11] && payload[13] == 6 && payload[17] == 8);
+	assert(payload[25] == 42 && !memcmp(&present.qpc, payload + 29, 8));
+	control(NULL, 0, 0, 0, 0, NULL, NULL);
+	control(NULL, 1, 0, 0, 0, NULL, NULL);
+	omitted("new run");
+	assert(events == 7 && payload[2] == 1);
+	lens_present(&present);
+	assert(events == 8 && payload[17] == 0);
+	lens_unregister();
+	assert(!registered && !lens_keywords);
+	puts("Lens: schemas, keywords, fault rates, UTF-8 and per-surface commits passed");
+}

@@ -344,6 +344,7 @@ impl LensSession {
         }
         let drops = raw.drops;
         let faults = std::mem::take(&mut raw.faults);
+        let ways = std::mem::take(&mut raw.ways).rows(&raw.folder);
         let kosm_events = std::mem::take(&mut raw.kosm_region_events);
         let kosm_regions = self.track_vram.then(|| KosmRegionsReport {
             allocs_without_stack: count_without_stack(&kosm_events),
@@ -360,7 +361,7 @@ impl LensSession {
             clock_sync,
             &frames,
             vram.as_ref(),
-            Graphics { faults, kosm_regions: kosm_regions.as_ref(), counter_error_ns },
+            Graphics { faults, ways, kosm_regions: kosm_regions.as_ref(), counter_error_ns },
             hang.as_ref(),
             crash.as_ref(),
             drops,

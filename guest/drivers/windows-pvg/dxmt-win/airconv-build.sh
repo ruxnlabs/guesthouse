@@ -290,10 +290,12 @@ step_standin() {
   say "stand-in helper shader headers"
   gen=$TOOLS/airconv-gen
   mkdir -p "$gen"
+  cp "$HERE/pvg_lens.hpp" "$gen/"
   "$LLVM_MAC/bin/llvm-as" "$HERE/airconv-standin.ll" -o "$gen/standin.bc"
   for n in air_msad air_samplepos air_tessellation air_conservative; do
     (cd "$gen" && cp standin.bc "$n" && xxd -i "$n" > "$n.h" && rm "$n")
   done
+  echo '#define RUXN_AIR_STANDIN 1' >> "$gen/air_msad.h"
 }
 
 # Compile a list of sources in parallel into an object dir.

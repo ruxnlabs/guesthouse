@@ -74,6 +74,7 @@ static SIZE_T APIENTRY deferred_handle_size(D3D10DDI_HDEVICE h, D3D11DDI_HANDLET
 
 static void APIENTRY count_draw_auto(D3D10DDI_HDEVICE h)
 {
+	LENS_FAULT(LENS_LEFT_OUT, "D3D11 draw, dispatch or clear in counting mode");
 	device_of(h)->draws++;
 }
 
@@ -459,6 +460,7 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 		fill_device_funcs_wddm2_0(args->pWDDM2_0DeviceFuncs, dev->inner != NULL);
 		break;
 	default:
+		umd_lens_error("D3D11 CreateDevice interface", E_FAIL);
 		umd_log("CreateDevice refused interface", args->Interface);
 		umd_note(dev, UMD_NOTE_FAILED, args->Interface);
 		return E_FAIL;
@@ -489,6 +491,8 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 	}
 	if (SUCCEEDED(hr) && dev->inner && dev->context)
 		umd_async_start(dev);
+	if (FAILED(hr))
+		umd_lens_error("D3D11 CreateDevice", hr);
 	umd_log("CreateDevice kernel context", (ULONG)hr);
 	umd_note(dev, UMD_NOTE_CREATE_DEVICE, (unsigned int)hr);
 	return hr;

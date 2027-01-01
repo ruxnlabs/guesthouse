@@ -86,6 +86,48 @@ __declspec(dllexport) unsigned WINAPI RuxnWorkLost(void)
 	return (unsigned)work_lost;
 }
 
+// Optional entry point used by DXMT's logger and by checks before work is
+// dropped. The address identifies a site, never part of the text sent out.
+__declspec(dllexport) void RuxnLensFault(unsigned kind, const void *site, const char *line)
+{
+	if (!lens_enabled(LENS_LIGHT) || !line)
+		return;
+	if (kind == LENS_DXMT_ERROR) {
+		// Skip capability probes and messages already counted at the
+		// decision to omit a draw or dispatch, before DXMT samples its log.
+		if (strstr(line, "interface query") || strstr(line, "QueryInterface") ||
+		    strstr(line, "CheckFeatureSupport") || strstr(line, "groups left out, compute shader") ||
+		    strstr(line, "rays left out (") || strstr(line, "It runs, but may take the GPU long") ||
+		    (strstr(line, "conservative rasterization:") && strstr(line, "left out")))
+			return;
+		if (strstr(line, "CopyTextureRegion:") || strstr(line, "CopyResource: no copy") ||
+		    strstr(line, "ResolveSubresource: invalid") || strstr(line, ", skipped") ||
+		    strstr(line, "and did nothing"))
+			kind = LENS_LEFT_OUT;
+		else if (strstr(line, ": ignoring ") || strstr(line, " unsupported"))
+			kind = LENS_UNSUPPORTED;
+	}
+	lens_fault(kind, site, line);
+}
+
+// Report the failure before the log's own sampling. Recoverable allocation
+// probes are not evidence of a lost draw or an error returned to the caller.
+static void lens_failed(const void *place, const char *line)
+{
+	unsigned kind;
+	if (strstr(line, "no more work is handed over") || (!creating && means_lost_work(line) && !strstr(line, "status 0xc000009c")))
+		kind = LENS_DEVICE_LOST;
+	else if (strstr(line, "unsupported") || strstr(line, "rasterizer ordered views") || strstr(line, "out of range"))
+		kind = LENS_UNSUPPORTED;
+	else if (strstr(line, "PipelineState") || strstr(line, "newLibrary") || strstr(line, "SM50"))
+		kind = LENS_PIPELINE_FAILED;
+	else if (strstr(line, "kosm cb:") || strstr(line, "status 0xc000009c"))
+		kind = LENS_LEFT_OUT;
+	else
+		return;
+	lens_fault(kind, place, line);
+}
+
 void pvg_log(const char *format, ...)
 {
 	char line[512];
@@ -101,6 +143,8 @@ void pvg_log(const char *format, ...)
 	if (n < 0)
 		return;
 	if (!strncmp(format, "FAILED", 6)) {
+		if (lens_enabled(LENS_LIGHT))
+			lens_failed(__builtin_return_address(0), line);
 		failures++;
 		lost = !creating && means_lost_work(line) && !strstr(line, "status 0xc000009c") &&
 		       InterlockedIncrement(&work_lost) == 1;
@@ -212,6 +256,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
 	(void)reserved;
 	if (reason == DLL_PROCESS_ATTACH) {
+		lens_register();
 		DisableThreadLibraryCalls(instance);
 		InitializeCriticalSection(&lock);
 		wm_gaps_start();
@@ -219,6 +264,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		pvg_log("winemetal over Kosmodrom: loaded");
 		__atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
 	} else if (reason == DLL_PROCESS_DETACH) {
+		lens_unregister();
 		__atomic_store_n(&log_ready, 0, __ATOMIC_RELEASE);
 		pvg_log("winemetal over Kosmodrom: unloaded");
 	}

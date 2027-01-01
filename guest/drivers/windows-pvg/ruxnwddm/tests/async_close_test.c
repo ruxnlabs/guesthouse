@@ -261,7 +261,7 @@ static void present(UMD_DEVICE *dev)
 {
 	held_reads++;
 	dev->sync_reads[0] = 1, dev->sync_read_count = 1;
-	if (!umd_async_order_present(dev)) {
+	if (!umd_async_order_present(dev, NULL)) {
 		// umd_present.c waits then, and lets go of the surfaces.
 		dev->sync_read_count = 0;
 		held_reads--;

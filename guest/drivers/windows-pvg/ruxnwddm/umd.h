@@ -29,6 +29,7 @@ typedef LONG NTSTATUS;
 #include "ruxnwddm_escape.h"
 #include "umd_trim.h"
 #include "umd_surfsync.h"
+#include "umd_lens.h"
 #include "umd_framecap.h"
 
 // What the user-mode driver tells the kernel driver, through the

@@ -491,6 +491,15 @@ bool wm_kosm_lookup_id_size(obj_handle_t h, enum kind kind, enum wm_kosm_subkind
 	return ok;
 }
 
+// The device creates helper pipelines at startup. Say which placeholder
+// was actually bound, never which ones happened to be built in.
+static void bound_placeholder(obj_handle_t h)
+{
+	struct object *p = get(h, K_PLACEHOLDER);
+	if (p)
+		LENS_FAULT(LENS_STAND_IN, p->u.placeholder_name);
+}
+
 bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blending_out,
 			       bool *multi_draw_out)
 {
@@ -499,6 +508,9 @@ bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blend
 	wm_obj_read_lock();
 	{
 		struct object *p = get(pso_h, K_RENDER_PIPELINE);
+
+		if (!p && lens_enabled(LENS_LIGHT))
+			bound_placeholder(pso_h);
 
 		if (p && p->u.kosm.subkind == WK_RENDER_PIPELINE) {
 			if (id_out)
@@ -521,6 +533,9 @@ bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *pers
 	wm_obj_read_lock();
 	{
 		struct object *p = get(pso_h, K_COMPUTE_PIPELINE);
+
+		if (!p && lens_enabled(LENS_LIGHT))
+			bound_placeholder(pso_h);
 
 		if (p && p->u.kosm.subkind == WK_COMPUTE_PIPELINE) {
 			if (id_out)

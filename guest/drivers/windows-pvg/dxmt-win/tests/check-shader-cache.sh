@@ -12,6 +12,7 @@ out=$(cd "$2" && pwd)
 # The test has what it needs of these itself.
 : > "$out/windows.h"
 : > "$out/air_compiler.h"
+echo '#define LENS_FAULT(kind, text) ((void)0)' > "$out/umd_lens.h"
 echo 'static const unsigned char triangle_vs_dxbc[1], triangle_ps_dxbc[1];' > "$out/triangle_dxbc.h"
 for sanitizer in address,undefined thread; do
 	"${HOST_CC:-/usr/bin/clang}" -std=gnu11 -O1 -g -fsanitize="$sanitizer" -I"$out" -I"$include" \

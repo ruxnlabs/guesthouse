@@ -100,6 +100,7 @@ pub fn finalize_result(
 pub struct Graphics<'a> {
     pub kosm_regions: Option<&'a KosmRegionsReport>,
     pub faults: super::etw_render::Faults,
+    pub ways: Vec<[u64; 8]>,
     pub counter_error_ns: Option<[u64; 2]>,
 }
 
@@ -256,6 +257,22 @@ pub fn finalize_capture(
             Some(window.pid),
             None,
             json!(window),
+        ));
+    }
+    // Packed in interface order. Thirty rows fit even at the largest PID,
+    // frame, QPC and commit values Windows and the driver can report.
+    for rows in graphics.ways.chunks(30) {
+        let ts = super::clock::qpc_to_unix_ns(rows[0][2], &clock_sync);
+        events.push(make_v1_event(
+            make_event_id(),
+            ts,
+            Some(ts),
+            "guest",
+            vm_label,
+            "frame.way",
+            None,
+            None,
+            json!({"rows":rows}),
         ));
     }
     let mut vram_notable = false;

@@ -6,6 +6,7 @@
 // kernel, the root arguments and the samplers of its moment. Built by
 // ray-launch.py, which cuts the code out of the patched source.
 #include "../pvg_dispatch_guard.hpp"
+#include "../pvg_lens.hpp"
 #include "../pvg_dxr_kernels.hpp"
 #include "../pvg_ray_launch.hpp"
 #include "winemetal.h"

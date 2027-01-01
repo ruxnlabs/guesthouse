@@ -602,3 +602,21 @@ fn render_faults_are_counted_by_kind_and_point_at_the_first_one() {
         (LensSignal::Crash, Some(5), Some("inspect crash.dump"))
     );
 }
+
+#[test]
+fn the_way_to_a_frame_and_its_timing_survive_packing() {
+    use guesthouse_lens_capture::frame_times::FrameTimes;
+    let frames = frames_report(&[0, 16, 33], None);
+    let row = [42, 2, 16_000_000, 17_000_000, 17, 0, 3, 92];
+    let graphics = Graphics { ways: vec![row; 31], ..Graphics::default() };
+    let lens = with_graphics(0, None, graphics, &frames);
+    let event = lens.lens_events.iter().find(|e| e["kind"] == "frame.times").unwrap();
+    let times: FrameTimes = serde_json::from_value(event["data"].clone()).unwrap();
+    assert_eq!(times.offsets_ns().unwrap(), [0, 16_000_000, 33_000_000]);
+    let mut events = lens.lens_events.iter().filter(|e| e["kind"] == "frame.way");
+    let rows = events.next().unwrap()["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 30);
+    assert_eq!(rows[0], json!(row));
+    assert_eq!(events.next().unwrap()["data"]["rows"], json!([row]));
+    assert!(events.next().is_none());
+}

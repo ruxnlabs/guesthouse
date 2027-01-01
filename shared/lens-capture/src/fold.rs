@@ -593,6 +593,14 @@ impl FrameFolder {
         addrs.filter(|&addr| addr != UNKNOWN_ADDR).take(most).collect()
     }
 
+    /// One-based number in `frame.times` of a Present_Start counted by the fold.
+    /// No match for a dropped or ambiguous timestamp.
+    pub fn present_number(&self, pid: u32, at: u64) -> Option<u64> {
+        let done = &self.frames.timelines.get(&pid)?.done;
+        let i = done.partition_point(|&t| t < at);
+        (done.get(i) == Some(&at) && done.get(i + 1) != Some(&at)).then_some(i as u64 + 1)
+    }
+
     /// The report, with each place by its name. Places of one name count as one.
     pub fn report(&self, mut name_of: impl FnMut(u64) -> FrameName) -> FrameProfileReport {
         let ms = |ticks: u64| ticks as f64 / self.ticks_per_ms;

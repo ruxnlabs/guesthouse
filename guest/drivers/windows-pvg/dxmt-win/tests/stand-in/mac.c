@@ -9,6 +9,9 @@
 #include "ruxnwddm_escape.h"
 #include "mac.h"
 
+ULONG lens_keywords;
+void lens_fault(unsigned kind, const void *place, const char *detail) {}
+
 #define REGIONS 4096u
 #define MOST_IDS (1u << 20)
 #define WORK 65536u

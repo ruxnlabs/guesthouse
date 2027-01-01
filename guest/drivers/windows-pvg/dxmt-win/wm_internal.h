@@ -9,6 +9,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "umd_lens.h"
 #include <winioctl.h>
 #include <stdarg.h>
 #include <stdio.h>

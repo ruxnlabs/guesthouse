@@ -23,8 +23,16 @@
 // E_PENDING is MakeResident's "wait for the paging fence", not a failure.
 HRESULT umd12_ret(const char *ddi, HRESULT hr)
 {
-	if (FAILED(hr) && hr != E_PENDING)
+	if (FAILED(hr) && hr != E_PENDING) {
+		const char *create = "Create";
+		UINT i = 0;
+
+		while (create[i] && create[i] == ddi[i])
+			++i;
+		if (!create[i])
+			umd_lens_error(ddi, hr);
 		umd_logf("umd12 FAIL %s hr=%x", UMD_S(ddi), (ULONG64)(ULONG)hr);
+	}
 	return hr;
 }
 

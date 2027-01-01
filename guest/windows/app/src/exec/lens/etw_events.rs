@@ -327,8 +327,14 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             if event_id == 42 {
                 sub.add_thread(tid, pid);
                 raw.fold(pid, qpc, FoldEvent::Present);
+                if sub.deep {
+                    raw.ways.start(pid, tid, qpc);
+                }
             } else {
                 raw.faults.present_stop(pid, qpc, user_data);
+                if sub.deep {
+                    raw.ways.stop(pid, tid, qpc);
+                }
             }
         }
         return;
@@ -337,8 +343,12 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if guid_eq(provider, super::etw_render::GUID_RUXNUMD_LENS) {
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if raw.pids.contains(&pid) && opcode == super::etw_render::FAULT {
-                raw.faults.driver_fault(pid, qpc, user_data);
+            if raw.pids.contains(&pid) {
+                match opcode {
+                    super::etw_render::FAULT => raw.faults.driver_fault(pid, qpc, user_data),
+                    super::etw_render::FRAME_COMMIT if sub.deep => raw.ways.commit(pid, tid, qpc, user_data),
+                    _ => {}
+                }
             }
         }
         return;

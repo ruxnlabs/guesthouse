@@ -72,6 +72,7 @@ pub struct RawCapture {
     pub vram_events: Vec<RawVramEvent>,
     pub kosm_region_events: Vec<RawKosmRegionEvent>,
     pub faults: super::etw_render::Faults,
+    pub ways: super::etw_render::Ways,
     pub drops: EtwDropStats,
     /// At some time there were more processes than graphics' events can be captured of.
     pub has_unwatched: bool,

@@ -449,6 +449,8 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 
 		if (!cl)
 			continue;
+		if (cl->has_present && cl->lens.frame && lens_enabled(LENS_DEEP))
+			lens_present(&cl->lens);
 		for (j = 0; j < cl->release_token_count; j++)
 			umd12_q_write_release(q, cl->release_tokens[j], mark_v ? mark_v : q->internal_value);
 	}
