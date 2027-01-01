@@ -135,15 +135,15 @@ fn parses_real_sanitized_fixtures_and_detects_warnings() {
     assert_eq!(bmi[0].program.as_deref(), Some("BMIBenchMark-Win64-Shipping.exe"));
     assert_eq!(bmi[0].refused_pipelines, Some(2));
     assert_eq!(bmi[0].faults_total, 0);
-    assert!(bmi[0].status_incomplete);
+    assert!(!bmi[0].status_incomplete);
     assert_eq!(nolens.depth, LensDepth::None);
 
-    // Comparing presentq vs bmi11 warns about different programs, lost events, incomplete capture,
+    // Comparing presentq vs bmi11 warns about different programs, lost events,
     // blocked order, and bmi11's cold shader cache.
     let rep = compare_runs(&pq, &bmi, CompareOptions::default());
     assert!(rep.warnings.iter().any(|w| w.kind == WarningKind::DifferentProgram));
     assert!(rep.warnings.iter().any(|w| w.kind == WarningKind::EventsLost));
-    assert!(rep.warnings.iter().any(|w| w.kind == WarningKind::IncompleteCapture));
+    assert!(!rep.warnings.iter().any(|w| w.kind == WarningKind::IncompleteCapture));
     assert!(
         rep.warnings
             .iter()

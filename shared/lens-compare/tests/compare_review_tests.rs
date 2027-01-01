@@ -603,3 +603,18 @@ fn should_fix_6_timing_validation_frame_way_pid_isolation_and_hotspot_scope() {
         rep_hs.facts.new_hotspots
     );
 }
+
+#[test]
+fn a_guest_that_can_never_sample_is_no_gap_in_the_data() {
+    let run = |notes: &[&str]| {
+        let result = serde_json::json!({
+            "exit_code": 0, "duration_ms": 10,
+            "lens_digest": { "signal": "quiet", "run_id": "r1" },
+            "lens_events": [{ "kind": "lens.status", "data": { "complete": false, "notes": notes } }],
+        });
+        guesthouse_lens_compare::parse_run_json("a.json", &result.to_string()).unwrap()
+    };
+    const ALWAYS: &str = "this guest's processor can't sample, so on_ms is measured from thread switches";
+    assert!(!run(&[ALWAYS]).status_incomplete);
+    assert!(run(&[ALWAYS, "the capture took long to start"]).status_incomplete);
+}

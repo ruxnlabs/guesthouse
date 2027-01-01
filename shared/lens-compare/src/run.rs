@@ -7,6 +7,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// How the note of a guest begins whose processor can't sample.
+const NO_SAMPLING: &str = "this guest's processor can't sample";
+
 /// Upper bound on raw JSON bytes accepted for a single run (64 MiB).
 pub const MAX_RUN_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MIB_F64: f64 = 1024.0 * 1024.0;
@@ -443,8 +446,6 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
     let hotspots = extract_hotspots(frame_profile, digest, spikes);
     let program = extract_program(obj, digest, events);
 
-    let status_incomplete =
-        lens_status.and_then(|s| s.get("complete")).and_then(Value::as_bool) == Some(false);
     let status_notes: Vec<String> = lens_status
         .and_then(|s| s.get("notes"))
         .and_then(Value::as_array)
@@ -452,6 +453,10 @@ pub fn parse_run_json(label: impl Into<String>, json_text: &str) -> Result<RunRe
             arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect()
         })
         .unwrap_or_default();
+    // Every guest on a Mac says this of itself in every run, so it sets no two runs apart.
+    let status_incomplete = lens_status.and_then(|s| s.get("complete")).and_then(Value::as_bool)
+        == Some(false)
+        && !(status_notes.len() == 1 && status_notes[0].starts_with(NO_SAMPLING));
 
     Ok(RunRecord {
         label,
