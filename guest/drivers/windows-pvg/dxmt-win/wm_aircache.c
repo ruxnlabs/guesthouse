@@ -59,13 +59,30 @@ static bool read_max_bytes(uint64_t *bytes_out)
 	return true;
 }
 
-void wm_aircache_touch_if_old(const char *path)
+void wm_aircache_touch_handle_if_old(HANDLE open_f, const char *path)
 {
 	HANDLE f;
 	FILETIME wt, now;
 
 	if (!path || !path[0])
 		return;
+	if (open_f != INVALID_HANDLE_VALUE) {
+		if (!GetFileTime(open_f, NULL, NULL, &wt))
+			return;
+		GetSystemTimeAsFileTime(&now);
+		uint64_t wt_u = filetime_u64(wt);
+		uint64_t now_u = filetime_u64(now);
+		if (now_u <= wt_u || (now_u - wt_u) < TOUCH_AGE_100NS)
+			return;
+		f = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (f != INVALID_HANDLE_VALUE) {
+			SetFileTime(f, NULL, NULL, &now);
+			CloseHandle(f);
+		}
+		return;
+	}
 	f = CreateFileA(path, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
 			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 			NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -79,6 +96,11 @@ void wm_aircache_touch_if_old(const char *path)
 			SetFileTime(f, NULL, NULL, &now);
 	}
 	CloseHandle(f);
+}
+
+void wm_aircache_touch_if_old(const char *path)
+{
+	wm_aircache_touch_handle_if_old(INVALID_HANDLE_VALUE, path);
 }
 
 void wm_aircache_note_store(const char *dir)
@@ -99,12 +121,16 @@ void wm_aircache_note_store(const char *dir)
 	if (InterlockedCompareExchange(&pruning_now, 1, 0) != 0)
 		return;
 
-	snprintf(pattern, sizeof(pattern), "%s\\*.rxac", dir);
+	snprintf(pattern, sizeof(pattern), "%s\\*.rx*", dir);
 	find = FindFirstFileA(pattern, &fd);
 	if (find == INVALID_HANDLE_VALUE)
 		goto out;
 	do {
 		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			continue;
+		size_t nlen = strlen(fd.cFileName);
+		if (nlen < 5 || (strcmp(fd.cFileName + nlen - 5, ".rxac") != 0 &&
+				 strcmp(fd.cFileName + nlen - 5, ".rxrf") != 0))
 			continue;
 		uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
 		total += sz;

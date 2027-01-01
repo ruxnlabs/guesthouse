@@ -95,6 +95,30 @@ obj_handle_t new_object(enum kind kind)
 	return h;
 }
 
+obj_handle_t new_data_object(void *copy, uint64_t length)
+{
+	obj_handle_t h = 0;
+
+	AcquireSRWLockExclusive(&obj_lock);
+	if (free_handle_count) {
+		h = free_handles[--free_handle_count];
+	} else if (object_count == MOST_OBJECTS) {
+		ReleaseSRWLockExclusive(&obj_lock);
+		pvg_log("FAILED: out of object handles");
+		return 0;
+	} else {
+		h = object_count;
+		__atomic_store_n(&object_count, object_count + 1, __ATOMIC_RELEASE);
+	}
+	memset(&objects[h], 0, sizeof(objects[h]));
+	objects[h].kind = K_DATA;
+	objects[h].references = 1;
+	objects[h].u.data.data = copy;
+	objects[h].u.data.length = length;
+	ReleaseSRWLockExclusive(&obj_lock);
+	return h;
+}
+
 struct object *get(obj_handle_t handle, enum kind kind)
 {
 	if (!handle || handle >= __atomic_load_n(&object_count, __ATOMIC_ACQUIRE) ||

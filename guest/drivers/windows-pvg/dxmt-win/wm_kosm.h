@@ -268,7 +268,14 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 			      uint64_t bytes_per_row, uint64_t bytes_per_image, bool to_texture);
 obj_handle_t wm_kosm_new_sampler(struct WMTSamplerInfo *info);
 obj_handle_t wm_kosm_new_depth_stencil(const struct WMTDepthStencilInfo *info);
+struct wm_library_prep {
+	uint64_t hash;
+	bool persistent_compute;
+	bool pixel_order;
+};
+void wm_kosm_prep_library(const void *bytes, size_t size, struct wm_library_prep *out);
 obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out);
+obj_handle_t wm_kosm_new_library_prepped(obj_handle_t data, const struct wm_library_prep *prep, obj_handle_t *err_out);
 obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name);
 obj_handle_t wm_kosm_new_compute_pipeline(const struct WMTComputePipelineInfo *info, obj_handle_t *err_out);
 obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out);
