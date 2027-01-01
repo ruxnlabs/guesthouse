@@ -595,9 +595,27 @@ pub struct SessionLostQuery {
     pub events_lost: u32,
     pub buffers_lost: u32,
     pub errors: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 impl SessionLostQuery {
+    pub fn report(&self, raw: &mut RawCapture) {
+        for error in &self.errors {
+            raw.record_etw_fault(error);
+        }
+        for note in &self.notes {
+            raw.record_etw_note(note);
+        }
+    }
+
+    pub fn include_optional(&mut self, name: &str, result: Result<(u32, u32), u32>, operation: &str) {
+        if let Err(err) = result {
+            self.notes.push(control_trace_error_note(name, operation, err));
+        } else {
+            self.include(name, result, operation);
+        }
+    }
+
     pub fn include(&mut self, name: &str, result: Result<(u32, u32), u32>, operation: &str) {
         match result {
             Ok((events, buffers)) => {

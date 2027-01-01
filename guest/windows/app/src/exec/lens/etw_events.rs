@@ -84,6 +84,7 @@ fn count_drop(raw: &mut RawCapture) {
 pub struct SubscriberState {
     pub runs: HashMap<String, Subscriber>,
     pub faults: Vec<String>,
+    pub render_error: Option<String>,
 }
 
 impl SubscriberState {
@@ -148,7 +149,15 @@ pub fn spawn_consumer(
         let err = unsafe { ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null()) };
         let subs = unsafe { Arc::from_raw(reclaim) };
         if let Some(note) = classify_process_trace_exit(&session, err, stopping.load(Ordering::SeqCst)) {
-            write(&subs).record_fault(&note);
+            let mut state = write(&subs);
+            if session == super::etw_session::RENDER_SESSION_NAME {
+                for run in state.runs.values() {
+                    lock(&run.raw).record_etw_note(&note);
+                }
+                state.render_error = Some(note);
+            } else {
+                state.record_fault(&note);
+            }
         }
     }) {
         Ok(thread) => thread,

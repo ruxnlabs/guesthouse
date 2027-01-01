@@ -176,17 +176,16 @@ impl EtwLease {
                 start_hub,
                 |started| started.stop_sessions().1,
                 |hub| {
-                    let lost_before_query = hub.lost();
-                    let lost_before = (lost_before_query.events_lost, lost_before_query.buffers_lost);
+                    let lost_before = hub.lost();
                     let cpu_profiling = hub.cpu_profiling;
                     let stack_tracing_note = hub.stack_tracing_note.clone();
                     let subscribers = Arc::clone(&hub.subscribers);
                     hub.active_leases += 1;
-                    (subscribers, lost_before, lost_before_query.errors, cpu_profiling, stack_tracing_note)
+                    (subscribers, lost_before, cpu_profiling, stack_tracing_note)
                 },
             )
         };
-        let (subscribers, lost_before, lost_errors, cpu_profiling, stack_tracing_note) = match acquired {
+        let (subscribers, lost_before, cpu_profiling, stack_tracing_note) = match acquired {
             Ok(ready) => ready,
             Err((err, consumers, aborted_for_shutdown)) => {
                 if !consumers.is_empty() {
@@ -206,7 +205,7 @@ impl EtwLease {
         let lease = Self {
             run_id: run_id.to_owned(),
             subscribers,
-            lost_before,
+            lost_before: (lost_before.events_lost, lost_before.buffers_lost),
             cpu_profiling,
             stack_tracing_note,
             is_over: false,
@@ -219,9 +218,7 @@ impl EtwLease {
             if let Some(note) = &lease.stack_tracing_note {
                 raw.record_etw_fault(note);
             }
-            for err in &lost_errors {
-                raw.record_etw_fault(err);
-            }
+            lost_before.report(&mut raw);
         }
         {
             let mut state = write(&lease.subscribers);
@@ -230,6 +227,9 @@ impl EtwLease {
                 for fault in &state.faults {
                     raw.record_etw_fault(fault);
                 }
+            }
+            if let Some(error) = &state.render_error {
+                lock(&run.raw).record_etw_note(error);
             }
             state.runs.insert(lease.run_id.clone(), run);
         }
@@ -324,9 +324,7 @@ impl EtwLease {
         raw.finish();
         raw.drops.etw_events_lost = lost.events_lost.saturating_sub(self.lost_before.0);
         raw.drops.etw_buffers_lost = lost.buffers_lost.saturating_sub(self.lost_before.1);
-        for err in &lost.errors {
-            raw.record_etw_fault(err);
-        }
+        lost.report(&mut raw);
         raw
     }
 
@@ -400,7 +398,8 @@ fn watch_render_for(subscribers: &Arc<Subscribers>) {
     let _filter = lock(&GPU_FILTER);
     let deep = read(subscribers).runs.values().any(|run| run.deep);
     let mut guard = lock(&HUB);
-    if let Some(hub) = guard.as_mut()
+    if !SHUTTING_DOWN.load(Ordering::SeqCst)
+        && let Some(hub) = guard.as_mut()
         && Arc::ptr_eq(&hub.subscribers, subscribers)
         && let Ok((handle, _)) = &hub.render
         && hub.render_deep != Some(deep)
@@ -408,8 +407,12 @@ fn watch_render_for(subscribers: &Arc<Subscribers>) {
         if enable_render_provider(*handle, deep) {
             hub.render_deep = Some(deep);
         } else {
+            hub.render_deep = None;
             drop(guard);
-            write(subscribers).record_fault("Windows could not enable the user-mode driver events");
+            drop(_filter);
+            for run in read(subscribers).runs.values() {
+                lock(&run.raw).record_etw_note("Windows could not enable the user-mode driver events");
+            }
         }
     }
 }
@@ -458,9 +461,9 @@ impl SharedHub {
         );
         match &self.render {
             Ok((handle, _)) => {
-                lost.include(RENDER_SESSION_NAME, lost_by(RENDER_SESSION_NAME, *handle), "query")
+                lost.include_optional(RENDER_SESSION_NAME, lost_by(RENDER_SESSION_NAME, *handle), "query")
             }
-            Err(e) => lost.errors.push(format!("Windows could not capture driver events ({e})")),
+            Err(e) => lost.notes.push(format!("Windows could not capture driver events ({e})")),
         }
         lost
     }
@@ -477,7 +480,7 @@ impl SharedHub {
             "stop",
         );
         if let Ok((handle, consumer)) = self.render {
-            lost.include(RENDER_SESSION_NAME, stop_session(RENDER_SESSION_NAME, handle), "stop");
+            lost.include_optional(RENDER_SESSION_NAME, stop_session(RENDER_SESSION_NAME, handle), "stop");
             // SAFETY: this is the only close of this session's consumer.
             unsafe { CloseTrace(consumer) };
         }

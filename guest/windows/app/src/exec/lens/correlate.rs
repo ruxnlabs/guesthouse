@@ -165,6 +165,11 @@ impl RawCapture {
     /// Marks this capture blind due to a runtime ETW failure, keeping each distinct reason once.
     pub fn record_etw_fault(&mut self, note: &str) {
         self.etw_blind = true;
+        self.record_etw_note(note);
+    }
+
+    /// Missing optional driver events leave the kernel and DXGI usable.
+    pub fn record_etw_note(&mut self, note: &str) {
         if !self.etw_errors.iter().any(|existing| existing == note) {
             self.etw_errors.push(note.to_owned());
         }

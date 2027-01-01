@@ -508,7 +508,7 @@ fn stack_tracing_failure_and_control_trace_errors_surface_faults_for_all_capture
     // 3. ControlTraceW success sums both sessions with zero errors.
     let ok =
         combine_session_lost("GuesthouseLensKernel", Ok((3, 1)), "GuesthouseLensGpu", Ok((4, 2)), "query");
-    assert_eq!(ok, SessionLostQuery { events_lost: 7, buffers_lost: 3, errors: Vec::new() });
+    assert_eq!(ok, SessionLostQuery { events_lost: 7, buffers_lost: 3, ..Default::default() });
 
     // 4. ControlTraceW error on either or both sessions is never swallowed as (0, 0).
     let partial =
@@ -980,8 +980,11 @@ fn the_kernels_session_has_two_buffers_for_each_processor_within_windows_limits(
 #[test]
 fn the_driver_sessions_losses_and_failures_count_alongside_dxgi() {
     let mut lost = combine_session_lost("kernel", Ok((1, 2)), "gpu", Ok((3, 4)), "query");
-    lost.include("render", Ok((5, 6)), "query");
+    lost.include_optional("render", Ok((5, 6)), "query");
     assert_eq!((lost.events_lost, lost.buffers_lost), (9, 12));
-    lost.include("render", Err(6), "stop");
-    assert_eq!(lost.errors, [control_trace_error_note("render", "stop", 6)]);
+    lost.include_optional("render", Err(6), "stop");
+    let mut raw = RawCapture::default();
+    lost.report(&mut raw);
+    assert_eq!(raw.etw_errors, [control_trace_error_note("render", "stop", 6)]);
+    assert!(!raw.etw_blind);
 }
