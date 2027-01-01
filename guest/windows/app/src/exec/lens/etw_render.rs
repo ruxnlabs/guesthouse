@@ -228,12 +228,11 @@ impl Ways {
     fn endpoint(&mut self, e: Endpoint) {
         self.newest = self.newest.max(e.qpc);
         self.endpoints.push(Reverse(e));
-        self.drain(self.newest.saturating_sub(self.hold));
+        self.drain(self.newest.saturating_sub(self.hold), 2 * PENDING);
     }
 
-    fn drain(&mut self, through: u64) {
-        while self.endpoints.len() > 2 * PENDING || self.endpoints.peek().is_some_and(|e| e.0.qpc <= through)
-        {
+    fn drain(&mut self, through: u64, keep: usize) {
+        while self.endpoints.len() > keep || self.endpoints.peek().is_some_and(|e| e.0.qpc <= through) {
             let Reverse(e) = self.endpoints.pop().unwrap();
             if e.stop {
                 self.finish_call(e.pid, e.tid, e.qpc);
@@ -296,6 +295,11 @@ impl Ways {
 
     pub fn commit(&mut self, pid: u32, tid: u32, at: u64, bytes: &[u8]) {
         let Some((tid, stamp, commit)) = parse_commit(bytes, tid, at) else { return };
+        // Avoid evicting each producer just before we process its stop
+        // when both queues fill at once. Match the older half first.
+        if self.early.len() == PENDING {
+            self.drain(0, self.endpoints.len() / 2);
+        }
         let mut frame = Present {
             pid,
             tid,
@@ -401,7 +405,7 @@ impl Ways {
     }
 
     pub fn rows(mut self, folder: &guesthouse_lens_capture::FrameFolder) -> Vec<FrameWay> {
-        self.drain(u64::MAX);
+        self.drain(u64::MAX, 0);
         let regular = self.rows.into_iter().chain(self.last).map(|p| (true, p));
         let extra = self.history.into_values().flat_map(|h| h.slowest).map(|p| (false, p));
         let mut candidates: Vec<_> = regular.chain(extra).collect();
@@ -559,7 +563,7 @@ mod tests {
         ways.start(42, 4, 2000);
         ways.stop(42, 4, 2004);
         ways.commit(42, 4, 2003, &commit);
-        ways.drain(u64::MAX);
+        ways.drain(u64::MAX, 0);
         let reads = &ways.rows[0].reads;
         assert_eq!(reads.iter().map(|r| r.qpc).collect::<Vec<_>>(), [2001]);
     }
@@ -642,6 +646,24 @@ mod tests {
                 assert_eq!(way.reads[0].row[3], way.row[1]);
             }
         }
+    }
+
+    #[test]
+    fn a_full_reorder_window_does_not_evict_every_matching_commit() {
+        let mut ways = Ways::new(1_000_000);
+        let mut commit = [0; 25];
+        commit[1] = 1;
+        commit[13] = 7;
+        for i in 1..=3 * PENDING as u64 {
+            let at = i * 10;
+            ways.start(42, 4, at);
+            commit[17..25].copy_from_slice(&i.to_le_bytes());
+            ways.commit(42, 4, at + 1, &commit);
+            ways.stop(42, 4, at + 2);
+            assert!(ways.early.len() <= PENDING && ways.endpoints.len() <= 2 * PENDING);
+        }
+        ways.drain(u64::MAX, 0);
+        assert_eq!(ways.seen, 3 * PENDING);
     }
 
     #[test]
