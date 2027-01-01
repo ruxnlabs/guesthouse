@@ -13,17 +13,11 @@ static const GUID provider_id =
 	{0x1ffd689b, 0x213c, 0x5548, {0xcb, 0xd8, 0x67, 0x1c, 0x03, 0xda, 0x8e, 0x7f}};
 static _Alignas(8) REGHANDLE registration;
 static SRWLOCK emit_lock = SRWLOCK_INIT;
-#ifdef _WIN32
 static BOOLEAN (NTAPI *shutting_down)(void);
-#endif
 
 static BOOL exiting(void)
 {
-#ifdef _WIN32
 	return shutting_down && shutting_down();
-#else
-	return FALSE;
-#endif
 }
 
 ULONG lens_keywords;
@@ -145,6 +139,8 @@ static void NTAPI enabled(LPCGUID source, ULONG control, UCHAR level, ULONGLONG 
 {
 	ULONG bits = 0;
 	(void)source; (void)filter; (void)context;
+	if (exiting())
+		return;
 	if (control > 1)
 		return; // a request for the current state
 	if (control && (!level || level >= 4)) {
@@ -327,7 +323,7 @@ static void flush_locked(BOOL all)
 void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit)
 {
 	unsigned slot = 0;
-	if (!token || !serial || !commit || ctx > 0xffffu)
+	if (!token || !serial || !commit || ctx > 0xffffu || exiting())
 		return;
 	AcquireSRWLockExclusive(&writer_lock);
 	for (unsigned i = 0; i < ARRAYSIZE(writers); i++) {
@@ -378,6 +374,8 @@ static void emit_frame(const struct frame_data *data)
 
 void lens_present(const struct lens_present *p)
 {
+	if (exiting())
+		return;
 	AcquireSRWLockShared(&writer_lock);
 	struct frame_data data = frame_locked(p);
 	ReleaseSRWLockShared(&writer_lock);
@@ -388,6 +386,8 @@ void lens_arm(HANDLE handle, const struct lens_present *p)
 {
 	struct pending_frame *slot = NULL;
 
+	if (exiting())
+		return;
 	AcquireSRWLockExclusive(&writer_lock);
 	for (unsigned i = 0; i < ARRAYSIZE(pending_frames); ++i) {
 		struct pending_frame *f = &pending_frames[i];
@@ -398,7 +398,7 @@ void lens_arm(HANDLE handle, const struct lens_present *p)
 		if (!f->handle)
 			slot = f;
 	}
-	if (slot && lens_enabled(LENS_DEEP)) {
+	if (slot && (!p || lens_enabled(LENS_DEEP))) {
 		if (p)
 			*slot = (struct pending_frame){handle, 0, 0, *p};
 		else
@@ -414,7 +414,7 @@ void lens_arm(HANDLE handle, const struct lens_present *p)
 void lens_sync(HANDLE handle, ULONG id, ULONG64 value)
 {
 	struct signal *s = &signals[id % ARRAYSIZE(signals)];
-	if (!id)
+	if (!id || exiting())
 		return;
 	AcquireSRWLockExclusive(&writer_lock);
 	if (!handle)

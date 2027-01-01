@@ -302,8 +302,7 @@ static void drop(struct umd_async *a)
 	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
 		release_slot_sync(&a->slot_sync[i]);
 		if (a->slot_ev[i]) {
-			if (lens_enabled(LENS_DEEP))
-				umd_arm_present(a->slot_ev[i], NULL);
+			umd_arm_present(a->slot_ev[i], NULL);
 			CloseHandle(a->slot_ev[i]);
 		}
 	}

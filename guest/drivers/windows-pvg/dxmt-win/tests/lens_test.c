@@ -9,7 +9,7 @@
 #define FIELD_OFFSET(t, f) offsetof(t, f)
 #define InterlockedIncrement64 InterlockedIncrement
 #define GetCurrentThreadId() 42
-typedef uint8_t UCHAR;
+typedef uint8_t UCHAR, BOOLEAN;
 typedef uint16_t USHORT;
 typedef int64_t LONG64;
 typedef uint64_t REGHANDLE, ULONGLONG;
@@ -70,6 +70,12 @@ static void EventWriteTransfer(REGHANDLE h, const EVENT_DESCRIPTOR *e, LPCGUID a
 	events++;
 }
 
+static BOOLEAN ending;
+static BOOLEAN is_ending(void) { return ending; }
+#undef AcquireSRWLockExclusive
+#undef AcquireSRWLockShared
+#define AcquireSRWLockExclusive(l) (assert(!ending), (void)pthread_rwlock_wrlock(l))
+#define AcquireSRWLockShared(l) (assert(!ending), (void)pthread_rwlock_rdlock(l))
 #include "../../ruxnwddm/umd_lens.c"
 
 static void EventUnregister(REGHANDLE h)
@@ -207,8 +213,25 @@ int main(void)
 	lens_writer(17, 7, 3, 12);
 	lens_sync(NULL, 23, 101);
 	assert(events == 536 && payload[17] == 12);
+	// The UMD can close a handle while the two providers disagree
+	// about which keywords are enabled.
+	lens_arm(ev1, &first);
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	lens_arm(ev1, NULL);
+	__atomic_store_n(&lens_keywords, 3, __ATOMIC_RELAXED);
+	lens_sync(ev1, 23, 101);
+	assert(events == 536);
 	omitted("ending");
 	assert(due_ms);
+	// Another DLL can tear down a device during ExitProcess before
+	// this DLL's process detach. No owner remains to release its locks.
+	shutting_down = is_ending;
+	ending = TRUE;
+	lens_writer(17, 7, 3, 13);
+	lens_present(&first);
+	lens_arm(ev1, NULL);
+	lens_sync(NULL, 23, 102);
+	control(NULL, 0, 0, 0, 0, NULL, NULL);
 	lens_unregister(TRUE);
 	assert(registered && !lens_keywords);
 	omitted("process exit");
