@@ -53,14 +53,45 @@ pub(crate) fn run_exec_with_lens(
         _ => Some(guesthouse_helper_mac::lens_ask::AskDepth::Light),
     });
     let is_deep = ask_depth == Some(guesthouse_helper_mac::lens_ask::AskDepth::Deep);
-    let _lens_lease = ask_depth.and_then(|depth| {
-        guesthouse_helper_mac::lens_ask::LensAskLease::acquire(run_dir, depth, 0).ok().flatten()
-    });
+    let mut ask_error: Option<String> = None;
+    let lens_lease = match ask_depth {
+        Some(depth) => match guesthouse_helper_mac::lens_ask::LensAskLease::acquire(run_dir, depth, 0) {
+            Ok(lease) => lease,
+            Err(err) => {
+                ask_error = Some(err.to_string());
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(lease) = &lens_lease {
+        let _ = lease.wait_for_activation(run_dir, std::time::Duration::from_millis(200));
+    }
     let from_ns = host_lens::now_ns();
     let from_mach_ns = guesthouse_helper_mac::lens_ask::mach_now_ns();
     let mut result = run_exec_with_stdin(connector, command, stdin, output, options);
+    let to_ns = host_lens::now_ns();
+    let to_mach_ns = guesthouse_helper_mac::lens_ask::mach_now_ns();
+    // Keep the lease active while requesting and awaiting the helper's end-of-command flush.
+    if let Some(lease) = &lens_lease
+        && let Ok(Some(flush_seq)) = lease.request_flush()
+    {
+        let _ =
+            lease.wait_for_end_flush(run_dir, flush_seq, to_mach_ns, std::time::Duration::from_millis(300));
+    }
     mark_guest_events(&mut result, vm_name);
-    host_lens::add_host_events(&mut result, run_dir, vm_name, from_ns, from_mach_ns, is_deep);
+    host_lens::add_host_events_at(
+        &mut result,
+        run_dir,
+        vm_name,
+        from_ns,
+        to_ns,
+        from_mach_ns,
+        to_mach_ns,
+        is_deep,
+        ask_error.as_deref(),
+    );
+    drop(lens_lease);
     result
 }
 

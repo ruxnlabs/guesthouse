@@ -149,7 +149,8 @@ pub fn join_gpu(input: &JoinInput<'_>) -> JoinOutput {
 
     let dylib_lost = compute_dylib_lost(&epoch_clocks, cmd_window);
     let ring_lost = compute_ring_lost(input.ring, &clock_lines, cmd_window);
-    let rows_lost = dylib_lost.saturating_add(ring_lost).saturating_add(input.ring.torn_slots);
+    // `ring_lost` already includes `in_ring_missing` (torn slots and truncated tail slots counted once).
+    let rows_lost = dylib_lost.saturating_add(ring_lost);
 
     // Count expected vs observed PART rows per commit (COMMIT.what = number of PARTs).
     let mut expected_parts: HashMap<CommitKey, u32> = HashMap::new();
@@ -624,22 +625,17 @@ fn compute_dylib_lost(epoch_clocks: &BTreeMap<u32, Vec<ClockLine>>, window: Opti
 }
 
 fn compute_ring_lost(ring: &ParsedGpuRing, clock_lines: &[ClockLine], window: Option<(u64, u64)>) -> u64 {
-    if ring.ring_overwritten == 0 {
+    if ring.ring_overwritten == 0 && ring.in_ring_missing == 0 {
         return 0;
-    }
-    // Internal sequence gaps inside the surviving snapshot are always counted.
-    let mut internal_gaps = 0u64;
-    for pair in ring.records.windows(2) {
-        internal_gaps =
-            internal_gaps.saturating_add(pair[1].seq.saturating_sub(pair[0].seq).saturating_sub(1));
     }
     let Some((from, _)) = window else {
         return ring.ring_overwritten;
     };
     let earliest_clock = clock_lines.iter().filter(|c| c.mach_ns > 0).map(|c| c.mach_ns).min();
     if earliest_clock.is_some_and(|t| t <= from) {
-        // The ring still holds records from before this command started, so wrap-around happened earlier.
-        internal_gaps
+        // The ring still holds records from before this command started, so wrap-around happened earlier;
+        // count only gaps inside the surviving ring window (torn slots, truncated tails, overwrites).
+        ring.in_ring_missing
     } else {
         ring.ring_overwritten
     }

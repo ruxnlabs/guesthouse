@@ -41,8 +41,9 @@ const DRAIN_BATCH_CAP: usize = 512;
 /// Poll interval while active: 5 ms handles 5,000+ commits/s (25 rows/tick) with wide margin;
 /// full batches loop immediately without sleeping.
 const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
-/// Refresh the clock line even during idle stretches so wall/mach/counter_offset stays current.
-const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// Refresh the clock line during active idle stretches so end-of-command waits see a fresh
+/// timestamp promptly (< 50 ms) and `counter_offset` shifts are captured quickly.
+const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 /// Upper bound on final drain iterations when stopping so shutdown stays bounded.
 const MAX_FINAL_DRAIN_BATCHES: usize = 64;
 
@@ -58,11 +59,13 @@ impl LensDrainer {
         let stop = Arc::new(AtomicBool::new(false));
         let bg_stop = Arc::clone(&stop);
         let bg_lens = lens.clone();
+        lens.set_drainer_attached(true);
         match thread::Builder::new().name("kosm-lens-rows".to_owned()).spawn(move || {
             run_drainer(host, set, read, bg_lens, bg_stop);
         }) {
             Ok(thread) => Some(Self { stop, lens, thread: Some(thread) }),
             Err(why) => {
+                lens.set_drainer_attached(false);
                 eprintln!("pvg-host: lens: could not start GPU row drainer thread: {why}");
                 None
             }
@@ -84,39 +87,36 @@ impl Drop for LensDrainer {
     }
 }
 
-fn drain_once(
-    host: &Handle,
+struct DrainState {
+    host: Handle,
     read: LensReadFn,
-    lens: &LensHandle,
-    buf: &mut [KosmLensRow],
-    depth: u32,
-    last_lost: &mut u64,
-) -> usize {
-    let mut lost = *last_lost;
-    // SAFETY: `host.0` is live until this thread is joined before `kosm_host_stop`, `buf` is
-    // writable for `buf.len()` `KosmLensRow` elements, and `lost` is valid writable storage.
-    let raw_count = unsafe { read(host.0, buf.as_mut_ptr(), buf.len() as u32, &raw mut lost) };
-    let count = (raw_count as usize).min(buf.len());
-    let lost_changed = lost != *last_lost;
-    *last_lost = lost;
-    if count > 0 || lost_changed {
-        lens.write_gpu_batch(depth, lost, &buf[..count]);
-    }
-    count
+    lens: LensHandle,
+    buf: Vec<KosmLensRow>,
+    last_lost: u64,
 }
 
-fn drain_remaining(
-    host: &Handle,
-    read: LensReadFn,
-    lens: &LensHandle,
-    buf: &mut [KosmLensRow],
-    depth: u32,
-    last_lost: &mut u64,
-) {
-    for _ in 0..MAX_FINAL_DRAIN_BATCHES {
-        let count = drain_once(host, read, lens, buf, depth, last_lost);
-        if count < buf.len() {
-            break;
+impl DrainState {
+    fn drain_once(&mut self, depth: u32, ack_seq: u64, force_clock: bool) -> usize {
+        let mut lost = self.last_lost;
+        // SAFETY: `self.host.0` is live until this thread is joined before `kosm_host_stop`,
+        // `self.buf` is writable for `self.buf.len()` `KosmLensRow` elements, and `lost` is valid.
+        let raw_count =
+            unsafe { (self.read)(self.host.0, self.buf.as_mut_ptr(), self.buf.len() as u32, &raw mut lost) };
+        let count = (raw_count as usize).min(self.buf.len());
+        let lost_changed = lost != self.last_lost;
+        self.last_lost = lost;
+        if count > 0 || lost_changed || force_clock {
+            self.lens.write_gpu_batch_with_ack(depth, lost, &self.buf[..count], ack_seq);
+        }
+        count
+    }
+
+    fn drain_remaining(&mut self, depth: u32, ack_seq: u64) {
+        for i in 0..MAX_FINAL_DRAIN_BATCHES {
+            let count = self.drain_once(depth, ack_seq, i == 0);
+            if count < self.buf.len() {
+                break;
+            }
         }
     }
 }
@@ -128,42 +128,59 @@ fn run_drainer(host: Handle, set: LensSetFn, read: LensReadFn, lens: LensHandle,
     }
     let mut current_level = KOSM_HOST_LENS_OFF;
     let mut current_pid = 0u32;
-    let mut last_lost = 0u64;
+    let mut acked_seq = 0u64;
     let mut last_clock_write = Instant::now() - CLOCK_REFRESH_INTERVAL;
     let mut last_counter_offset = lens.counter_offset();
-    let mut buf = vec![KosmLensRow::default(); DRAIN_BATCH_CAP];
+    let mut drainer = DrainState {
+        host,
+        read,
+        lens: lens.clone(),
+        buf: vec![KosmLensRow::default(); DRAIN_BATCH_CAP],
+        last_lost: 0,
+    };
 
     loop {
         let stopping = stop.load(Ordering::Acquire);
-        let (target_level, target_pid) = if stopping { (KOSM_HOST_LENS_OFF, 0) } else { lens.current_ask() };
+        let (target_level, target_pid, target_seq) =
+            if stopping { (KOSM_HOST_LENS_OFF, 0, acked_seq) } else { lens.current_ask() };
 
         if (target_level, target_pid) != (current_level, current_pid) {
             let was_on = current_level != KOSM_HOST_LENS_OFF;
-            // SAFETY: `host.0` is live until this thread exits and is joined before `kosm_host_stop`.
-            unsafe { set(host.0, target_level, target_pid) };
+            // SAFETY: `drainer.host.0` is live until this thread exits and is joined before `kosm_host_stop`.
+            unsafe { set(drainer.host.0, target_level, target_pid) };
             current_level = target_level;
             current_pid = target_pid;
             if current_level != KOSM_HOST_LENS_OFF {
-                // Record an immediate clock calibration line at activation / depth change.
-                lens.write_gpu_batch(current_level, last_lost, &[]);
+                // Drain any pending rows and publish an immediate clock calibration + ack_ask_seq.
+                drainer.drain_once(current_level, target_seq, true);
+                acked_seq = target_seq;
                 last_clock_write = Instant::now();
                 last_counter_offset = lens.counter_offset();
             } else if was_on {
                 // Finish draining all rows produced before switching off or stopping.
-                drain_remaining(&host, read, &lens, &mut buf, KOSM_HOST_LENS_OFF, &mut last_lost);
+                drainer.drain_remaining(KOSM_HOST_LENS_OFF, target_seq);
+                acked_seq = target_seq;
             }
+        } else if target_seq != acked_seq && current_level != KOSM_HOST_LENS_OFF {
+            // End-of-command flush or new concurrent lease: drain all available rows now and
+            // publish a fresh clock line carrying `ack_ask_seq = target_seq`.
+            drainer.drain_remaining(current_level, target_seq);
+            acked_seq = target_seq;
+            last_clock_write = Instant::now();
+            last_counter_offset = lens.counter_offset();
         }
 
         if stopping {
+            lens.set_drainer_attached(false);
             return;
         }
 
         if current_level == KOSM_HOST_LENS_OFF {
-            lens.wait_ask_change(&stop, current_level, current_pid);
+            lens.wait_ask_change(&stop, current_level, current_pid, acked_seq);
             continue;
         }
 
-        let count = drain_once(&host, read, &lens, &mut buf, current_level, &mut last_lost);
+        let count = drainer.drain_once(current_level, acked_seq, false);
         let now = Instant::now();
         let cur_offset = lens.counter_offset();
         if count > 0 {
@@ -172,13 +189,13 @@ fn run_drainer(host: Handle, set: LensSetFn, read: LensReadFn, lens: LensHandle,
         } else if cur_offset != last_counter_offset
             || now.duration_since(last_clock_write) >= CLOCK_REFRESH_INTERVAL
         {
-            lens.write_gpu_batch(current_level, last_lost, &[]);
+            lens.write_gpu_batch_with_ack(current_level, drainer.last_lost, &[], acked_seq);
             last_clock_write = now;
             last_counter_offset = cur_offset;
         }
 
-        if count < buf.len() {
-            lens.wait_ask_timeout(&stop, current_level, current_pid, DRAIN_INTERVAL);
+        if count < drainer.buf.len() {
+            lens.wait_ask_timeout(&stop, current_level, current_pid, acked_seq, DRAIN_INTERVAL);
         }
     }
 }

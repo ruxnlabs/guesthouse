@@ -276,6 +276,13 @@ impl LensLog {
         self.flush_rollup_within(FLOCK_WAIT_LIMIT);
     }
 
+    /// Discards any partial pre-lease rollup state and resets frame-delta tracking so the first
+    /// present after activation starts a clean window.
+    pub fn reset_rollup(&mut self) {
+        let _ = self.rollup.flush();
+        self.rollup.on_resume();
+    }
+
     fn flush_rollup_within(&mut self, lock_budget: Duration) {
         if self.rollup_presents
             && let Some(row) = self.rollup.flush()

@@ -10,7 +10,9 @@
 use guesthouse_guest_exec::{
     ClockSync, DigestVram, ExecResult, LensDigest, LensResult, LensSignal, VramSource,
 };
-use guesthouse_helper_mac::lens_ask::{mach_now_ns, read_lens_gpu_ring};
+#[cfg(test)]
+use guesthouse_helper_mac::lens_ask::mach_now_ns;
+use guesthouse_helper_mac::lens_ask::read_lens_gpu_ring;
 use guesthouse_lens_capture::{fit_digest, pack_events_with_limits};
 use guesthouse_lens_join::{HostClockBracket, JoinInput, JoinOutput, RefusedPipelineLog, join_gpu};
 use guesthouse_lens_l0::{
@@ -74,18 +76,20 @@ pub(crate) fn now_ns() -> u64 {
     u64::try_from(now.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Adds what the Mac saw from `from_ns` until now to `result`, if the guest's Lens watched the command.
-pub(crate) fn add_host_events(
+/// Adds what the Mac saw from `from_ns` until `to_ns` to `result`, if the guest's Lens watched the command.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_host_events_at(
     result: &mut ExecResult,
     run_dir: &Path,
     vm_name: &str,
     from_ns: u64,
+    to_ns: u64,
     from_mach_ns: u64,
+    to_mach_ns: u64,
     is_deep: bool,
+    ask_error: Option<&str>,
 ) {
     let Some(lens) = &mut result.lens else { return };
-    let to_ns = now_ns();
-    let to_mach_ns = mach_now_ns();
     let time = CommandTime { from_ns, to_ns };
     let ahead = lens.clock_sync.as_ref().and_then(|sync| guest_ahead_ns(sync, time));
     let time = time.until_the_commands_end(lens.clock_sync.as_ref(), ahead);
@@ -99,11 +103,35 @@ pub(crate) fn add_host_events(
         rows,
         gpu_ring.as_ref(),
         ring_error,
+        ask_error,
         vm_name,
         time,
         Some((from_mach_ns, to_mach_ns)),
         ahead,
         is_deep,
+    );
+}
+
+/// Test convenience wrapper capturing current wall and mach timestamps as the command end.
+#[cfg(test)]
+pub(crate) fn add_host_events(
+    result: &mut ExecResult,
+    run_dir: &Path,
+    vm_name: &str,
+    from_ns: u64,
+    from_mach_ns: u64,
+    is_deep: bool,
+) {
+    add_host_events_at(
+        result,
+        run_dir,
+        vm_name,
+        from_ns,
+        now_ns(),
+        from_mach_ns,
+        mach_now_ns(),
+        is_deep,
+        None,
     );
 }
 
@@ -162,10 +190,14 @@ impl Rows {
             if ts_ns < earliest && has_before {
                 return true;
             }
-            let is_during = (from..=to).contains(&ts_ns);
-            let is_before = ts_ns < from
+            let is_baseline_kind =
+                (line.contains(VRAM_KIND) && !line.contains(CAP_EXCEEDED)) || line.contains(PIPELINES_KIND);
+            // Activation baselines written just before `time.from_ns` belong in `*_before`, not `during`.
+            let is_before = ((ts_ns < time.from_ns && is_baseline_kind) || ts_ns < from)
                 && ((self.vram_before.is_none() && line.contains(VRAM_KIND) && !line.contains(CAP_EXCEEDED))
                     || (self.pipelines_before.is_none() && line.contains(PIPELINES_KIND)));
+            let is_during =
+                if is_baseline_kind && ts_ns < time.from_ns { false } else { (from..=to).contains(&ts_ns) };
             if !is_during && !is_before {
                 continue;
             }
@@ -369,7 +401,7 @@ fn guest_ahead_ns(sync: &ClockSync, time: CommandTime) -> Option<i128> {
 
 #[cfg(test)]
 fn add_rows(lens: &mut LensResult, rows: Rows, vm_name: &str, time: CommandTime, ahead: Option<i128>) {
-    add_rows_with_gpu(lens, rows, None, None, vm_name, time, None, ahead, false);
+    add_rows_with_gpu(lens, rows, None, None, None, vm_name, time, None, ahead, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -378,6 +410,7 @@ fn add_rows_with_gpu(
     rows: Rows,
     gpu_ring: Option<&ParsedGpuRing>,
     ring_error: Option<GpuRingError>,
+    ask_error: Option<&str>,
     vm_name: &str,
     time: CommandTime,
     mach_bracket: Option<(u64, u64)>,
@@ -417,10 +450,40 @@ fn add_rows_with_gpu(
     }
 
     let mut events = log_events;
+    if let Some(why) = ask_error {
+        let guest_ts = ahead.and_then(|a| u64::try_from(i128::from(time.to_ns) + a).ok());
+        events.push(json!({
+            "id": "h-ask-err",
+            "ts_ns": time.to_ns,
+            "guest_ts_ns": guest_ts,
+            "source": "host",
+            "vm": vm_name,
+            "kind": STATUS_KIND,
+            "pid": Value::Null,
+            "proc": Value::Null,
+            "data": {
+                "reason": "lens_ask_failed",
+                "detail": why,
+            }
+        }));
+    }
     if let Some(j) = &join {
         events.extend(j.events.iter().cloned());
-    } else if let Some(GpuRingError::WrongVersion(found)) = ring_error {
+    } else if let Some(err) = ring_error.filter(|e| !matches!(e, GpuRingError::Empty)) {
         let guest_ts = ahead.and_then(|a| u64::try_from(i128::from(time.to_ns) + a).ok());
+        let data = match err {
+            GpuRingError::WrongVersion(found) => json!({
+                "reason": "gpu_ring_version_mismatch",
+                "found_version": found,
+                "expected_version": LENS_GPU_VERSION,
+                "detail": "Host helper wrote an incompatible lens-gpu.bin version; GPU row join was skipped.",
+            }),
+            other => json!({
+                "reason": "gpu_ring_unreadable",
+                "error": format!("{other:?}"),
+                "detail": "Could not decode lens-gpu.bin cleanly; GPU row join was skipped.",
+            }),
+        };
         events.push(json!({
             "id": "h-ring-ver",
             "ts_ns": time.to_ns,
@@ -430,12 +493,7 @@ fn add_rows_with_gpu(
             "kind": STATUS_KIND,
             "pid": Value::Null,
             "proc": Value::Null,
-            "data": {
-                "reason": "gpu_ring_version_mismatch",
-                "found_version": found,
-                "expected_version": LENS_GPU_VERSION,
-                "detail": "Host helper wrote an incompatible lens-gpu.bin version; GPU row join was skipped.",
-            }
+            "data": data,
         }));
     }
 

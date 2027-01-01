@@ -462,3 +462,70 @@ fn deep_mode_strips_raw_guest_frame_way_rows_once_host_frame_way_is_produced() {
     assert_eq!(dig.signal, LensSignal::RenderFault);
     assert_eq!(dig.faults, Some(2));
 }
+
+#[test]
+fn activation_baseline_pipelines_subtract_cleanly_and_ask_error_surfaces_in_status() {
+    let dir = TempDir::new("baseline-and-ask-err");
+    let from_wall = now_ns().saturating_sub(500 * MS);
+    let to_wall = from_wall + 100 * MS;
+    let from_mach = mach_now_ns().saturating_sub(500 * MS);
+    let to_mach = from_mach + 100 * MS;
+    let sync = ClockSync {
+        guest_start_ns: from_wall,
+        guest_end_ns: to_wall,
+        qpc_freq: 10_000_000,
+        qpc_start: 1,
+        qpc_end: 1_000_001,
+        ..ClockSync::default()
+    };
+
+    // Baseline gpu.pipelines written 5 ms before command start (activation baseline): built=500.
+    // End-of-command flush inside command window: built=503 -> delta must be 3, NOT 503.
+    let baseline = guesthouse_lens_l0::format_host_line(
+        7,
+        "win11",
+        1,
+        from_wall - 5 * MS,
+        PIPELINES_KIND,
+        &json!({ "built": 500, "queued": 500, "wait_ms": 100.0, "wait_max_ms": 40.0 }).to_string(),
+    );
+    let during = guesthouse_lens_l0::format_host_line(
+        7,
+        "win11",
+        2,
+        from_wall + 80 * MS,
+        PIPELINES_KIND,
+        &json!({ "built": 503, "queued": 503, "wait_ms": 112.5, "wait_max_ms": 40.0 }).to_string(),
+    );
+    fs::write(dir.0.join(LENS_EVENTS_FILE), format!("{baseline}{during}")).unwrap();
+
+    let mut res = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
+    add_host_events_at(
+        &mut res,
+        &dir.0,
+        "Win11",
+        from_wall,
+        to_wall,
+        from_mach,
+        to_mach,
+        false,
+        Some("lens-ask lease table is full"),
+    );
+    let lens = res.lens.unwrap();
+    let pipe = lens.lens_events.iter().find(|e| e["kind"] == PIPELINES_KIND).expect("pipelines event");
+    assert_eq!(pipe["data"]["built"], 3);
+    assert_eq!(pipe["data"]["wait_ms"], 12.5);
+    let ask_st = lens
+        .lens_events
+        .iter()
+        .find(|e| e["kind"] == STATUS_KIND && e["data"]["reason"] == "lens_ask_failed")
+        .expect("ask_error must surface in lens.status");
+    assert_eq!(ask_st["data"]["detail"], "lens-ask lease table is full");
+
+    // When no new pipelines were built after the activation baseline, no gpu.pipelines event is emitted.
+    fs::write(dir.0.join(LENS_EVENTS_FILE), &baseline).unwrap();
+    let mut res2 = make_exec_result(LensSignal::Quiet, None, sync, vec![]);
+    add_host_events_at(&mut res2, &dir.0, "Win11", from_wall, to_wall, from_mach, to_mach, false, None);
+    let lens2 = res2.lens.unwrap();
+    assert!(!lens2.lens_events.iter().any(|e| e["kind"] == PIPELINES_KIND));
+}

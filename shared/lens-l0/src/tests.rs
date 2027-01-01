@@ -323,7 +323,17 @@ fn lens_ask_roundtrip_leases_expiry_horizon_and_version_errors() {
 #[test]
 fn gpu_ring_handles_wrong_version_cutoff_torn_slots_and_unknown_row_kind() {
     assert_eq!(std::mem::size_of::<KosmLensRow>(), 96);
-    let hdr = GpuRingHeader { capacity: 4, write_seq: 3, helper_epoch: 1, helper_pid: 55, lost_total: 0 };
+    let hdr = GpuRingHeader {
+        capacity: 4,
+        write_seq: 3,
+        helper_epoch: 1,
+        helper_pid: 55,
+        lost_total: 0,
+        ack_ask_seq: 9,
+        last_clock_mach_ns: 500,
+        last_clock_depth: KOSM_HOST_LENS_LIGHT,
+        flags: GPU_HDR_FLAG_KOSM_READY,
+    };
     let clock = ClockLine {
         mach_ns: 500,
         wall_ns: 900,
@@ -370,15 +380,41 @@ fn gpu_ring_handles_wrong_version_cutoff_torn_slots_and_unknown_row_kind() {
     }));
 
     let parsed = parse_ring_bytes(&raw).unwrap();
+    assert_eq!(parsed.header, hdr);
     assert_eq!(parsed.records.len(), 3);
     assert_eq!(parsed.records[0].body, GpuRingBody::Clock(clock));
     assert_eq!(parsed.records[1].body, GpuRingBody::Row(commit));
     assert_eq!(parsed.records[2].body, GpuRingBody::Row(unknown_kind));
-    assert_eq!((parsed.ring_overwritten, parsed.torn_slots, parsed.truncated_tail_bytes), (0, 0, 0));
+    assert_eq!(
+        (parsed.ring_overwritten, parsed.in_ring_missing, parsed.torn_slots, parsed.truncated_tail_bytes),
+        (0, 0, 0, 0)
+    );
 
-    // Cut off mid-record never yields half a row.
+    // Unpublished slot ahead of `header.write_seq` must never be exposed.
+    let mut with_unpublished = raw.clone();
+    with_unpublished.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 4,
+        helper_epoch: 1,
+        body: GpuRingBody::Row(commit),
+    }));
+    let parsed_unpub = parse_ring_bytes(&with_unpublished).unwrap();
+    assert_eq!(parsed_unpub.records.len(), 3);
+    assert_eq!(parsed_unpub.in_ring_missing, 0);
+
+    // Torn slot 2 of 3 counts as 1 missing sequence (never doubled).
+    let mut torn_mid = raw.clone();
+    torn_mid[LENS_GPU_RECORD_BYTES * 2 + 10] ^= 0xff;
+    let parsed_torn = parse_ring_bytes(&torn_mid).unwrap();
+    assert_eq!(parsed_torn.records.len(), 2);
+    assert_eq!(parsed_torn.torn_slots, 1);
+    assert_eq!(parsed_torn.in_ring_missing, 1);
+    assert_eq!(parsed_torn.ring_overwritten, 1);
+
+    // Cut off mid-record never yields half a row AND counts the missing tail sequence.
     let cutoff = parse_ring_bytes(&raw[..raw.len() - 50]).unwrap();
     assert_eq!(cutoff.records.len(), 2);
+    assert_eq!(cutoff.in_ring_missing, 1);
+    assert_eq!(cutoff.ring_overwritten, 1);
     assert_eq!(cutoff.truncated_tail_bytes, LENS_GPU_RECORD_BYTES - 50);
 
     // Wrong version number returns WrongVersion.

@@ -46,9 +46,11 @@ fn make_ring(records: Vec<GpuRingRecord>) -> ParsedGpuRing {
             helper_epoch: records.last().map_or(1, |r| r.helper_epoch),
             helper_pid: 77,
             lost_total: 0,
+            ..GpuRingHeader::default()
         },
         records,
         ring_overwritten: 0,
+        in_ring_missing: 0,
         torn_slots: 0,
         truncated_tail_bytes: 0,
     }
@@ -567,7 +569,8 @@ fn helper_restart_mid_run_and_rows_lost_do_not_underflow_or_collide() {
         rec_row(16, 2, c2),
     ]);
     ring.ring_overwritten = 10; // 9 prefix before command + 1 internal gap (seq 14)
-    ring.torn_slots = 2;
+    ring.in_ring_missing = 1; // torn seq 14 counted once (not added again via torn_slots)
+    ring.torn_slots = 1;
 
     let guest_events = vec![frame_times_event(42, sync.qpc_start, 1, MS, &[20, 20, 20])];
     let out = join_gpu(&JoinInput {
@@ -579,11 +582,11 @@ fn helper_restart_mid_run_and_rows_lost_do_not_underflow_or_collide() {
         refused_logs: &[],
         deep: false,
     });
-    // dylib_lost = (107 - 100) + 4 = 11; internal gap = 1 (prefix wrap was before command); torn = 2 -> 14.
-    assert_eq!(out.rows_lost, 14);
+    // dylib_lost = (107 - 100) + 4 = 11; in_ring_missing = 1 (prefix wrap was before command) -> 12.
+    assert_eq!(out.rows_lost, 12);
     assert_eq!(out.parts_lost, 0, "epoch 2 commit_no=1 must not collide with epoch 1 commit_no=1");
     let gf = out.events.iter().find(|e| e["kind"] == "gpu.frames").unwrap();
-    assert_eq!(gf["data"]["rows_lost"], 14);
+    assert_eq!(gf["data"]["rows_lost"], 12);
     assert_eq!(gf["data"]["commits"], 2);
 }
 

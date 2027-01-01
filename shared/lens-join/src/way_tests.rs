@@ -63,9 +63,11 @@ fn make_ring(records: Vec<GpuRingRecord>) -> ParsedGpuRing {
             helper_epoch: 1,
             helper_pid: 88,
             lost_total: 0,
+            ..GpuRingHeader::default()
         },
         records,
         ring_overwritten: 0,
+        in_ring_missing: 0,
         torn_slots: 0,
         truncated_tail_bytes: 0,
     }

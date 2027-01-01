@@ -4,14 +4,15 @@
 
 use crate::lens_log::{monotonic_raw_ns, now_ns};
 pub use guesthouse_lens_l0::{
-    AskDepth, AskError, AskSummary, CLOCK_FLAG_HAS_COUNTER_OFFSET, ClockLine, GpuRingBody, GpuRingError,
-    GpuRingHeader, GpuRingRecord, KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_DEEP,
-    KOSM_HOST_LENS_LIGHT, KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_OFF, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS,
-    KOSM_HOST_LENS_PIPE, KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_PIPE_WAIT, KOSM_HOST_LENS_RENDER,
-    KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_SKIP, KOSM_HOST_LENS_SKIP_GROUP,
-    KOSM_HOST_LENS_SKIP_INSTANCE, KOSM_HOST_LENS_SKIP_LIBRARY, KOSM_HOST_LENS_SKIP_MULTI,
-    KOSM_HOST_LENS_SKIP_PIPELINE, KOSM_HOST_LENS_SKIP_RENDER, KOSM_HOST_LENS_WAIT, KosmLensRow,
-    LENS_ASK_FILE, LENS_GPU_DEFAULT_CAPACITY, LENS_GPU_FILE, ParsedGpuRing,
+    AskDepth, AskError, AskSummary, CLOCK_FLAG_HAS_COUNTER_OFFSET, ClockLine, GPU_HDR_FLAG_KOSM_READY,
+    GpuRingBody, GpuRingError, GpuRingHeader, GpuRingRecord, KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE,
+    KOSM_HOST_LENS_DEEP, KOSM_HOST_LENS_LIGHT, KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_OFF, KOSM_HOST_LENS_PART,
+    KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_PASS_HELPER, KOSM_HOST_LENS_PASS_MIXED, KOSM_HOST_LENS_PIPE,
+    KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_PIPE_WAIT, KOSM_HOST_LENS_RENDER, KOSM_HOST_LENS_SHOW,
+    KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_SKIP, KOSM_HOST_LENS_SKIP_GROUP, KOSM_HOST_LENS_SKIP_INSTANCE,
+    KOSM_HOST_LENS_SKIP_LIBRARY, KOSM_HOST_LENS_SKIP_MULTI, KOSM_HOST_LENS_SKIP_PIPELINE,
+    KOSM_HOST_LENS_SKIP_RENDER, KOSM_HOST_LENS_WAIT, KosmLensRow, LENS_ASK_FILE, LENS_GPU_DEFAULT_CAPACITY,
+    LENS_GPU_FILE, ParsedGpuRing,
 };
 use guesthouse_lens_l0::{
     AskSlot, AskState, FLOCK_WAIT_LIMIT, FlockGuard, LENS_ASK_BYTES, LENS_ASK_DEFAULT_TTL_NS,
@@ -20,17 +21,21 @@ use guesthouse_lens_l0::{
     truncate_raw,
 };
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often an active `LensAskLease` renews its slot while `exec --lens` runs.
 pub const LENS_ASK_RENEW_INTERVAL: Duration = Duration::from_millis(1500);
+/// Maximum retries when taking a lock-free snapshot of `lens-gpu.bin` while the helper writes.
+const MAX_SNAPSHOT_RETRIES: usize = 6;
+/// Poll interval when waiting for helper start/end handshake in `lens-gpu.bin`'s 128-byte header.
+const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -109,7 +114,13 @@ impl LensAskHost {
     pub fn poll(&self) -> AskSummary {
         let mut raw = [0u8; LENS_ASK_BYTES];
         let Ok(n) = pread_at_most(self.file.as_raw_fd(), 0, &mut raw) else {
-            return AskSummary { always_on: self.always_on, depth: AskDepth::Off, pid: 0, active_leases: 0 };
+            return AskSummary {
+                always_on: self.always_on,
+                depth: AskDepth::Off,
+                pid: 0,
+                active_leases: 0,
+                seq: 0,
+            };
         };
         let now_mono = monotonic_raw_ns();
         match decode_ask(&raw[..n]) {
@@ -118,9 +129,13 @@ impl LensAskHost {
                 summary.always_on |= self.always_on;
                 summary
             }
-            Err(_) => {
-                AskSummary { always_on: self.always_on, depth: AskDepth::Off, pid: 0, active_leases: 0 }
-            }
+            Err(_) => AskSummary {
+                always_on: self.always_on,
+                depth: AskDepth::Off,
+                pid: 0,
+                active_leases: 0,
+                seq: 0,
+            },
         }
     }
 }
@@ -132,14 +147,18 @@ impl LensAskHost {
 pub struct LensAskLease {
     file: Arc<File>,
     lease_id: u64,
+    initial_seq: u64,
+    depth: AskDepth,
+    pid: u32,
+    ttl_ns: u64,
     stop: Arc<(Mutex<bool>, Condvar)>,
     renewer: Option<JoinHandle<()>>,
 }
 
 impl LensAskLease {
     /// Registers a lease on an existing `<run_dir>/lens-ask` with the default TTL and renewal
-    /// cadence. Returns `Ok(None)` when `lens-ask` does not exist (older helper) or is not a
-    /// supported version.
+    /// cadence. Returns `Ok(None)` when `lens-ask` does not exist (older helper) or is an
+    /// unrecognized version; returns `Err` when `lens-ask` is unsafe, unreadable, or full.
     pub fn acquire(run_dir: &Path, depth: AskDepth, pid: u32) -> io::Result<Option<Self>> {
         Self::acquire_with_timing(run_dir, depth, pid, LENS_ASK_DEFAULT_TTL_NS, LENS_ASK_RENEW_INTERVAL)
     }
@@ -161,9 +180,13 @@ impl LensAskLease {
         let lease_id = next_lease_id();
         let client_pid = std::process::id();
         let ttl_ns = ttl_ns.max(1);
-        if !upsert_lease_file(&file, lease_id, depth, pid, client_pid, ttl_ns)? {
-            return Ok(None);
-        }
+        let initial_seq = match upsert_lease_file(&file, lease_id, depth, pid, client_pid, ttl_ns)? {
+            UpsertOutcome::Acquired(seq) => seq,
+            UpsertOutcome::UnsupportedVersion => return Ok(None),
+            UpsertOutcome::TableFull => {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "lens-ask lease table is full"));
+            }
+        };
 
         let file = Arc::new(file);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -188,11 +211,57 @@ impl LensAskLease {
             })
             .ok();
 
-        Ok(Some(Self { file, lease_id, stop, renewer }))
+        Ok(Some(Self { file, lease_id, initial_seq, depth, pid, ttl_ns, stop, renewer }))
     }
 
     pub fn lease_id(&self) -> u64 {
         self.lease_id
+    }
+
+    pub fn initial_seq(&self) -> u64 {
+        self.initial_seq
+    }
+
+    /// Renews this lease and bumps `lens-ask`'s sequence counter while keeping the lease active so
+    /// the helper flushes its logs and drains final GPU rows before the CLI reads them.
+    pub fn request_flush(&self) -> io::Result<Option<u64>> {
+        match upsert_lease_file(
+            &self.file,
+            self.lease_id,
+            self.depth,
+            self.pid,
+            std::process::id(),
+            self.ttl_ns,
+        )? {
+            UpsertOutcome::Acquired(seq) => Ok(Some(seq)),
+            UpsertOutcome::UnsupportedVersion | UpsertOutcome::TableFull => Ok(None),
+        }
+    }
+
+    /// Waits up to `timeout` for `guesthouse-pvg-host` to acknowledge this lease (and establish
+    /// baselines) in `lens-gpu.bin`'s header with at least the requested depth. Returns immediately
+    /// without sleeping when `lens-gpu.bin` is absent (older helper), the helper is gone, or no
+    /// Kosmodrom drainer is active (`GPU_HDR_FLAG_KOSM_READY` clear).
+    pub fn wait_for_activation(&self, run_dir: &Path, timeout: Duration) -> bool {
+        let wanted_level = self.depth.as_kosm_level();
+        wait_for_gpu_header(run_dir, timeout, |hdr| {
+            hdr.ack_ask_seq >= self.initial_seq && hdr.last_clock_depth >= wanted_level
+        })
+    }
+
+    /// Waits up to `timeout` for `guesthouse-pvg-host` to flush both `lens-events.jsonl` and
+    /// `lens-gpu.bin` with a clock line at or after `after_mach_ns` acknowledging `flush_seq`.
+    /// Returns immediately without sleeping if the helper is older or has no Kosmodrom running.
+    pub fn wait_for_end_flush(
+        &self,
+        run_dir: &Path,
+        flush_seq: u64,
+        after_mach_ns: u64,
+        timeout: Duration,
+    ) -> bool {
+        wait_for_gpu_header(run_dir, timeout, |hdr| {
+            hdr.ack_ask_seq >= flush_seq && hdr.last_clock_mach_ns >= after_mach_ns
+        })
     }
 }
 
@@ -253,6 +322,13 @@ fn open_existing_safe(path: &Path, writable: bool) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpsertOutcome {
+    Acquired(u64),
+    UnsupportedVersion,
+    TableFull,
+}
+
 fn upsert_lease_file(
     file: &File,
     lease_id: u64,
@@ -260,22 +336,24 @@ fn upsert_lease_file(
     pid: u32,
     client_pid: u32,
     ttl_ns: u64,
-) -> io::Result<bool> {
+) -> io::Result<UpsertOutcome> {
     let fd = file.as_raw_fd();
     let _lock = FlockGuard::acquire_bounded(fd, FLOCK_WAIT_LIMIT)?;
     let mut raw = [0u8; LENS_ASK_BYTES];
     let n = pread_at_most(fd, 0, &mut raw)?;
-    let Ok(mut state) = decode_ask(&raw[..n]) else {
-        return Ok(false);
+    let mut state = match decode_ask(&raw[..n]) {
+        Ok(state) => state,
+        Err(_) => return Ok(UpsertOutcome::UnsupportedVersion),
     };
     let now_mono = monotonic_raw_ns();
     let slot = AskSlot { lease_id, until_mono_ns: now_mono.saturating_add(ttl_ns), depth, pid, client_pid };
     if !state.upsert_lease(slot, now_mono) {
-        return Ok(false);
+        return Ok(UpsertOutcome::TableFull);
     }
+    let seq = state.seq;
     let encoded = encode_ask(&state);
     pwrite_all_raw(fd, 0, &encoded)?;
-    Ok(true)
+    Ok(UpsertOutcome::Acquired(seq))
 }
 
 fn remove_lease_file(file: &File, lease_id: u64) -> io::Result<()> {
@@ -298,6 +376,9 @@ fn remove_lease_file(file: &File, lease_id: u64) -> io::Result<()> {
 pub struct LensGpuWriter {
     file: File,
     header: GpuRingHeader,
+    /// Cumulative rows lost by the writer itself (single-batch overflow or failed `pwrite`),
+    /// added to `clock.lost_total` so write failures never cause silent drops.
+    writer_lost: u64,
     scratch: Vec<u8>,
 }
 
@@ -334,16 +415,30 @@ impl LensGpuWriter {
                 helper_epoch: prev.helper_epoch.saturating_add(1).max(1),
                 helper_pid,
                 lost_total: 0,
+                ack_ask_seq: prev.ack_ask_seq,
+                last_clock_mach_ns: prev.last_clock_mach_ns,
+                last_clock_depth: 0,
+                flags: 0,
             },
             None => {
                 if initial_len > 0 {
                     truncate_raw(fd, 0)?;
                 }
-                GpuRingHeader { capacity, write_seq: 0, helper_epoch: 1, helper_pid, lost_total: 0 }
+                GpuRingHeader {
+                    capacity,
+                    write_seq: 0,
+                    helper_epoch: 1,
+                    helper_pid,
+                    lost_total: 0,
+                    ack_ask_seq: 0,
+                    last_clock_mach_ns: 0,
+                    last_clock_depth: 0,
+                    flags: 0,
+                }
             }
         };
         pwrite_all_raw(fd, 0, &encode_header(&header))?;
-        Ok(Self { file, header, scratch: Vec::new() })
+        Ok(Self { file, header, writer_lost: 0, scratch: Vec::new() })
     }
 
     pub fn helper_epoch(&self) -> u32 {
@@ -354,11 +449,47 @@ impl LensGpuWriter {
         self.header.write_seq
     }
 
+    pub fn writer_lost(&self) -> u64 {
+        self.writer_lost
+    }
+
+    /// Updates [`GPU_HDR_FLAG_KOSM_READY`] in the ring header so the CLI knows whether a
+    /// Kosmodrom row drainer is active before deciding whether to wait on handshakes.
+    pub fn set_kosm_ready(&mut self, ready: bool) -> io::Result<()> {
+        if ready {
+            self.header.flags |= GPU_HDR_FLAG_KOSM_READY;
+        } else {
+            self.header.flags &= !GPU_HDR_FLAG_KOSM_READY;
+        }
+        pwrite_all_raw(self.file.as_raw_fd(), 0, &encode_header(&self.header))
+    }
+
     /// Writes a clock line followed by `rows` into the bounded ring using only `pwrite` syscalls.
     pub fn write_batch(&mut self, clock: ClockLine, rows: &[KosmLensRow]) -> io::Result<()> {
+        self.write_batch_with_ack(clock, rows, 0)
+    }
+
+    /// Like [`Self::write_batch`], also publishing `ack_ask_seq` and latest clock metadata in the
+    /// header, and accounting for any overflow or write errors into `lost_total`.
+    pub fn write_batch_with_ack(
+        &mut self,
+        mut clock: ClockLine,
+        rows: &[KosmLensRow],
+        ack_ask_seq: u64,
+    ) -> io::Result<()> {
         let cap = self.header.capacity as usize;
         // Always keep the clock line and at most `cap - 1` newest rows if a single batch exceeds capacity.
-        let keep_rows = if rows.len() + 1 > cap { &rows[rows.len() - (cap - 1)..] } else { rows };
+        let (keep_rows, overflow_dropped) = if rows.len() + 1 > cap {
+            let keep = cap.saturating_sub(1);
+            (&rows[rows.len() - keep..], (rows.len() - keep) as u64)
+        } else {
+            (rows, 0)
+        };
+        if overflow_dropped > 0 {
+            self.writer_lost = self.writer_lost.saturating_add(overflow_dropped);
+        }
+        clock.lost_total = clock.lost_total.saturating_add(self.writer_lost);
+
         let total = 1 + keep_rows.len();
         self.scratch.clear();
         self.scratch.reserve(total * LENS_GPU_RECORD_BYTES);
@@ -382,155 +513,184 @@ impl LensGpuWriter {
         let first_part = (self.header.capacity - start_slot).min(total as u64) as usize;
         let first_bytes = first_part * LENS_GPU_RECORD_BYTES;
         let first_offset = (1 + start_slot) * LENS_GPU_RECORD_BYTES as u64;
-        pwrite_all_raw(fd, first_offset, &self.scratch[..first_bytes])?;
-        if first_part < total {
-            pwrite_all_raw(fd, LENS_GPU_RECORD_BYTES as u64, &self.scratch[first_bytes..])?;
+        let write_result = pwrite_all_raw(fd, first_offset, &self.scratch[..first_bytes]).and_then(|()| {
+            if first_part < total {
+                pwrite_all_raw(fd, LENS_GPU_RECORD_BYTES as u64, &self.scratch[first_bytes..])
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = write_result {
+            self.writer_lost = self.writer_lost.saturating_add(keep_rows.len() as u64);
+            return Err(err);
         }
 
-        self.header.write_seq = seq;
-        self.header.lost_total = clock.lost_total;
-        pwrite_all_raw(fd, 0, &encode_header(&self.header))
+        let mut next_header = self.header;
+        next_header.write_seq = seq;
+        next_header.lost_total = clock.lost_total;
+        next_header.last_clock_mach_ns = clock.mach_ns;
+        next_header.last_clock_depth = clock.depth;
+        next_header.ack_ask_seq = next_header.ack_ask_seq.max(ack_ask_seq);
+        if let Err(err) = pwrite_all_raw(fd, 0, &encode_header(&next_header)) {
+            self.writer_lost = self.writer_lost.saturating_add(keep_rows.len() as u64);
+            return Err(err);
+        }
+        self.header = next_header;
+        Ok(())
     }
 }
 
+/// Reads the 128-byte header of `<run_dir>/lens-gpu.bin` via a single `pread`, retrying briefly on
+/// a torn concurrent header write. Returns `Ok(None)` when absent (older helper).
+pub fn read_gpu_ring_header(run_dir: &Path) -> Result<Option<GpuRingHeader>, GpuRingError> {
+    let file = match open_existing_safe(&run_dir.join(LENS_GPU_FILE), false) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(GpuRingError::BadMagic),
+    };
+    read_header_from_fd(file.as_raw_fd()).map(Some)
+}
+
+fn read_header_from_fd(fd: i32) -> Result<GpuRingHeader, GpuRingError> {
+    let mut last_err = GpuRingError::Empty;
+    for attempt in 0..MAX_SNAPSHOT_RETRIES {
+        let mut buf = [0u8; LENS_GPU_RECORD_BYTES];
+        let Ok(n) = pread_at_most(fd, 0, &mut buf) else {
+            return Err(GpuRingError::TruncatedHeader);
+        };
+        match decode_header(&buf[..n]) {
+            Ok(hdr) => return Ok(hdr),
+            Err(GpuRingError::BadChecksum) if attempt + 1 < MAX_SNAPSHOT_RETRIES => {
+                last_err = GpuRingError::BadChecksum;
+                thread::yield_now();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+fn helper_pid_is_gone(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn wait_for_gpu_header(run_dir: &Path, timeout: Duration, pred: impl Fn(&GpuRingHeader) -> bool) -> bool {
+    let Ok(Some(hdr)) = read_gpu_ring_header(run_dir) else {
+        return false;
+    };
+    if (hdr.flags & GPU_HDR_FLAG_KOSM_READY) == 0 || helper_pid_is_gone(hdr.helper_pid) {
+        return false;
+    }
+    if pred(&hdr) {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        thread::sleep(HANDSHAKE_POLL_INTERVAL);
+        let Ok(Some(cur)) = read_gpu_ring_header(run_dir) else {
+            return false;
+        };
+        if (cur.flags & GPU_HDR_FLAG_KOSM_READY) == 0 || helper_pid_is_gone(cur.helper_pid) {
+            return false;
+        }
+        if pred(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Safely reads and validates `<run_dir>/lens-gpu.bin` from another process without blocking the
-/// helper. Returns `Ok(None)` when absent (older helper).
+/// helper. Verifies header consistency before and after reading the slots, retrying up to
+/// [`MAX_SNAPSHOT_RETRIES`] times if the writer tore the header or lapped slots mid-snapshot.
+/// Returns `Ok(None)` when absent (older helper).
 pub fn read_lens_gpu_ring(run_dir: &Path) -> Result<Option<ParsedGpuRing>, GpuRingError> {
     let file = match open_existing_safe(&run_dir.join(LENS_GPU_FILE), false) {
         Ok(Some(file)) => file,
         Ok(None) => return Ok(None),
         Err(_) => return Err(GpuRingError::BadMagic),
     };
+    let fd = file.as_raw_fd();
     let max_bytes = (1 + LENS_GPU_MAX_CAPACITY) * LENS_GPU_RECORD_BYTES as u64;
-    let mut bytes = Vec::new();
-    if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
-        return Err(GpuRingError::TruncatedHeader);
+    let mut best: Option<ParsedGpuRing> = None;
+    let mut last_err: Option<GpuRingError> = None;
+
+    for attempt in 0..MAX_SNAPSHOT_RETRIES {
+        let hdr_before = match read_header_from_fd(fd) {
+            Ok(hdr) => hdr,
+            Err(err) => {
+                last_err = Some(err);
+                if matches!(err, GpuRingError::BadChecksum) && attempt + 1 < MAX_SNAPSHOT_RETRIES {
+                    thread::yield_now();
+                    continue;
+                }
+                break;
+            }
+        };
+        let mut bytes = Vec::new();
+        let read_len = ((1 + hdr_before.capacity) * LENS_GPU_RECORD_BYTES as u64).min(max_bytes);
+        // Read starting from offset 0 via a fresh pread loop so offset never drifts across retries.
+        let mut offset = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        while offset < read_len {
+            let want = chunk.len().min((read_len - offset) as usize);
+            match pread_at_most(fd, offset, &mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    offset += n as u64;
+                }
+                Err(_) => {
+                    last_err = Some(GpuRingError::TruncatedHeader);
+                    bytes.clear();
+                    break;
+                }
+            }
+        }
+        if bytes.is_empty() {
+            last_err = Some(GpuRingError::Empty);
+            break;
+        }
+        let parsed = match parse_ring_bytes(&bytes) {
+            Ok(p) => p,
+            Err(err) => {
+                last_err = Some(err);
+                if matches!(err, GpuRingError::BadChecksum) && attempt + 1 < MAX_SNAPSHOT_RETRIES {
+                    thread::yield_now();
+                    continue;
+                }
+                break;
+            }
+        };
+        let hdr_after = read_header_from_fd(fd).ok();
+        let lapped = hdr_after.is_some_and(|after| {
+            after.helper_epoch != parsed.header.helper_epoch
+                || after.write_seq.saturating_sub(parsed.header.write_seq) >= parsed.header.capacity
+        });
+        let consistent = !lapped && parsed.in_ring_missing == 0;
+        let is_better = best.as_ref().is_none_or(|prev| parsed.in_ring_missing < prev.in_ring_missing);
+        if is_better {
+            best = Some(parsed);
+        }
+        if consistent {
+            return Ok(best);
+        }
+        if attempt + 1 < MAX_SNAPSHOT_RETRIES {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
-    if bytes.is_empty() {
-        return Err(GpuRingError::Empty);
+
+    match best {
+        Some(parsed) => Ok(Some(parsed)),
+        None => Err(last_err.unwrap_or(GpuRingError::Empty)),
     }
-    parse_ring_bytes(&bytes).map(Some)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("gh-lens-ask-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn concurrent_leases_do_not_disable_each_other_and_killed_lease_expires() {
-        let dir = temp_dir("concurrent");
-        let host = LensAskHost::open(&dir, false).unwrap();
-        let mode = fs::metadata(dir.join(LENS_ASK_FILE)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(host.poll().depth, AskDepth::Off);
-        assert!(!host.poll().wants_events());
-
-        let lease_a = LensAskLease::acquire(&dir, AskDepth::Light, 0).unwrap().unwrap();
-        assert_eq!(host.poll().depth, AskDepth::Light);
-        assert_eq!(host.poll().active_leases, 1);
-
-        let lease_b = LensAskLease::acquire(&dir, AskDepth::Deep, 42).unwrap().unwrap();
-        let sum = host.poll();
-        assert_eq!((sum.depth, sum.pid, sum.active_leases), (AskDepth::Deep, 42, 2));
-
-        // Dropping A keeps B active.
-        drop(lease_a);
-        let sum = host.poll();
-        assert_eq!((sum.depth, sum.pid, sum.active_leases), (AskDepth::Deep, 42, 1));
-
-        // Dropping B returns host to Off.
-        drop(lease_b);
-        let sum = host.poll();
-        assert_eq!((sum.depth, sum.active_leases), (AskDepth::Off, 0));
-
-        // Simulate a killed CLI: write a short-lived slot directly without dropping cleanly.
-        let file = open_existing_safe(&dir.join(LENS_ASK_FILE), true).unwrap().unwrap();
-        assert!(upsert_lease_file(&file, 9999, AskDepth::Light, 0, 123, 80_000_000).unwrap());
-        assert_eq!(host.poll().depth, AskDepth::Light);
-        thread::sleep(Duration::from_millis(110));
-        assert_eq!(host.poll().depth, AskDepth::Off);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn older_helper_without_lens_ask_is_not_created_and_symlinks_are_refused() {
-        let dir = temp_dir("compat");
-        assert!(LensAskLease::acquire(&dir, AskDepth::Light, 0).unwrap().is_none());
-        assert!(!dir.join(LENS_ASK_FILE).exists());
-        assert_eq!(inspect_lens_ask(&dir), Ok(None));
-
-        let target = dir.join("outside");
-        fs::write(&target, b"keep").unwrap();
-        symlink(&target, dir.join(LENS_ASK_FILE)).unwrap();
-        assert!(LensAskHost::open(&dir, false).is_err());
-        assert!(LensAskLease::acquire(&dir, AskDepth::Light, 0).is_err());
-        assert_eq!(fs::read(&target).unwrap(), b"keep");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn gpu_ring_writer_wraps_resumes_epoch_and_rejects_torn_or_cutoff_records() {
-        let dir = temp_dir("gpu-ring");
-        let mut writer = LensGpuWriter::open_with_capacity(&dir, 8).unwrap();
-        assert_eq!(writer.helper_epoch(), 1);
-        let clock = ClockLine {
-            mach_ns: 1_000_000,
-            wall_ns: 2_000_000,
-            counter_offset: -42,
-            lost_total: 3,
-            helper_pid: std::process::id(),
-            timebase_numer: 125,
-            timebase_denom: 3,
-            depth: 1,
-            flags: guesthouse_lens_l0::CLOCK_FLAG_HAS_COUNTER_OFFSET,
-        };
-        let rows: Vec<KosmLensRow> = (1..=10)
-            .map(|i| KosmLensRow { kind: 1, pid: 77, commit_no: i, ..KosmLensRow::default() })
-            .collect();
-        // Write 3 batches so the 8-slot ring wraps around cleanly.
-        writer.write_batch(clock, &rows[0..3]).unwrap(); // seq 1..=4
-        writer.write_batch(clock, &rows[3..7]).unwrap(); // seq 5..=9 (wraps slot 0)
-        drop(writer);
-
-        // Resume helper: bumps epoch to 2 and preserves previous rows in ring.
-        let mut resumed = LensGpuWriter::open_with_capacity(&dir, 8).unwrap();
-        assert_eq!(resumed.helper_epoch(), 2);
-        resumed.write_batch(clock, &rows[7..9]).unwrap(); // seq 10..=12
-        drop(resumed);
-
-        let parsed = read_lens_gpu_ring(&dir).unwrap().unwrap();
-        assert_eq!(parsed.header.write_seq, 12);
-        assert_eq!(parsed.header.helper_epoch, 2);
-        assert_eq!(parsed.records.len(), 8);
-        assert_eq!(parsed.records.first().unwrap().seq, 5);
-        assert_eq!(parsed.records.last().unwrap().seq, 12);
-        assert_eq!(parsed.records.first().unwrap().helper_epoch, 1);
-        assert_eq!(parsed.records.last().unwrap().helper_epoch, 2);
-        assert_eq!(parsed.ring_overwritten, 4);
-        assert_eq!(parsed.torn_slots, 0);
-
-        // Corrupt one slot mid-record (torn write) and cut off trailing bytes.
-        let path = dir.join(LENS_GPU_FILE);
-        let mut raw = fs::read(&path).unwrap();
-        raw[LENS_GPU_RECORD_BYTES + 20] ^= 0xff; // slot 0 (seq 9) corrupted
-        raw.truncate(raw.len() - 40); // cut off last slot (slot 7 -> partial)
-        fs::write(&path, &raw).unwrap();
-        let parsed = read_lens_gpu_ring(&dir).unwrap().unwrap();
-        assert_eq!(parsed.torn_slots, 1);
-        assert_eq!(parsed.truncated_tail_bytes, LENS_GPU_RECORD_BYTES - 40);
-        assert_eq!(parsed.records.len(), 6);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-}
+#[path = "lens_ask_tests.rs"]
+mod tests;

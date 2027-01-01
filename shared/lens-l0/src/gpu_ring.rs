@@ -47,12 +47,16 @@ pub const KOSM_HOST_LENS_COMPUTE: u32 = 2;
 pub const KOSM_HOST_LENS_MESH: u32 = 3;
 pub const KOSM_HOST_LENS_PIPE_FAILED: u32 = 1 << 8;
 pub const KOSM_HOST_LENS_PIPE_WAIT: u32 = 1 << 9;
-/// `PASS.op` flag: dispatches in one compute encoder without an intervening barrier shared a start
-/// timestamp and may overlap.
+/// `PASS.op` flag (bit 0 unused in `kosm_host.h`; kept temporarily until passes.rs switches).
 pub const KOSM_HOST_LENS_PASS_OVERLAP: u32 = 1 << 0;
-/// `PASS.op` flag: a compute dispatch group between two barriers ran more than one shader (`a`
-/// holds the hash of the biggest dispatch's shader).
+/// `PASS.op` flag: a compute dispatch group between two barriers ran more than one shader.
 pub const KOSM_HOST_LENS_PASS_MIXED: u32 = 1 << 1;
+/// `PASS.op` flag: the group's time includes dispatches added by the helper (multi-draws, checks).
+pub const KOSM_HOST_LENS_PASS_HELPER: u32 = 1 << 2;
+
+/// `GpuRingHeader.flags` bit set while `libkosm_host`'s Lens row drainer is active in `pvg-host`.
+/// When clear, the CLI knows no Kosmodrom drainer is running and does not wait on handshakes.
+pub const GPU_HDR_FLAG_KOSM_READY: u32 = 1 << 0;
 
 /// Exact C layout of `struct kosm_host_lens_row` in `kosm_host.h` (96 bytes).
 #[repr(C)]
@@ -116,13 +120,21 @@ impl ClockLine {
 }
 
 /// 128-byte header at offset 0 of `lens-gpu.bin`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuRingHeader {
     pub capacity: u64,
     pub write_seq: u64,
     pub helper_epoch: u32,
     pub helper_pid: u32,
     pub lost_total: u64,
+    /// Highest `lens-ask` sequence counter acknowledged after flushing both logs and GPU rows.
+    pub ack_ask_seq: u64,
+    /// `mach_ns` of the latest `ClockLine` written to `lens-gpu.bin`.
+    pub last_clock_mach_ns: u64,
+    /// `KOSM_HOST_LENS_*` depth of the latest `ClockLine`.
+    pub last_clock_depth: u32,
+    /// [`GPU_HDR_FLAG_KOSM_READY`] while Kosmodrom's row drainer is attached.
+    pub flags: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,11 +165,14 @@ pub enum GpuRingError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedGpuRing {
     pub header: GpuRingHeader,
-    /// Valid records sorted by ascending `seq`.
+    /// Valid records within the published header sequence window, sorted by ascending `seq`.
     pub records: Vec<GpuRingRecord>,
-    /// Records lost due to ring wrap-around or missing sequence numbers.
+    /// Records lost due to ring wrap-around before the surviving window plus [`Self::in_ring_missing`].
     pub ring_overwritten: u64,
-    /// Slots present in the file that failed integrity checks (e.g. concurrent write or truncation).
+    /// Missing sequences inside the published ring window `[first_expected, header.write_seq]`
+    /// (covering torn slots, truncated tail slots, and concurrent overwrites — counted once).
+    pub in_ring_missing: u64,
+    /// Informational count of slots present in the file that failed checksum/geometry checks.
     pub torn_slots: u64,
     /// Trailing partial bytes past the last full 128-byte slot.
     pub truncated_tail_bytes: usize,
@@ -182,6 +197,10 @@ pub fn encode_header(header: &GpuRingHeader) -> [u8; LENS_GPU_RECORD_BYTES] {
     buf[32..36].copy_from_slice(&header.helper_epoch.to_le_bytes());
     buf[36..40].copy_from_slice(&header.helper_pid.to_le_bytes());
     buf[40..48].copy_from_slice(&header.lost_total.to_le_bytes());
+    buf[48..56].copy_from_slice(&header.ack_ask_seq.to_le_bytes());
+    buf[56..64].copy_from_slice(&header.last_clock_mach_ns.to_le_bytes());
+    buf[64..68].copy_from_slice(&header.last_clock_depth.to_le_bytes());
+    buf[68..72].copy_from_slice(&header.flags.to_le_bytes());
     let check = fnv1a64(&buf[0..120]);
     buf[120..128].copy_from_slice(&check.to_le_bytes());
     buf
@@ -216,6 +235,10 @@ pub fn decode_header(bytes: &[u8]) -> Result<GpuRingHeader, GpuRingError> {
         helper_epoch: u32::from_le_bytes(bytes[32..36].try_into().expect("4 bytes")),
         helper_pid: u32::from_le_bytes(bytes[36..40].try_into().expect("4 bytes")),
         lost_total: u64::from_le_bytes(bytes[40..48].try_into().expect("8 bytes")),
+        ack_ask_seq: u64::from_le_bytes(bytes[48..56].try_into().expect("8 bytes")),
+        last_clock_mach_ns: u64::from_le_bytes(bytes[56..64].try_into().expect("8 bytes")),
+        last_clock_depth: u32::from_le_bytes(bytes[64..68].try_into().expect("4 bytes")),
+        flags: u32::from_le_bytes(bytes[68..72].try_into().expect("4 bytes")),
     })
 }
 
@@ -318,6 +341,7 @@ pub fn encode_record(record: &GpuRingRecord) -> [u8; LENS_GPU_RECORD_BYTES] {
 enum SlotDecode {
     Empty,
     Torn,
+    UnknownKind(u64),
     Valid(GpuRingRecord),
 }
 
@@ -343,14 +367,15 @@ fn decode_slot(slot_bytes: &[u8], slot_index: u64, capacity: u64) -> SlotDecode 
     let body = match record_kind {
         GPU_RECORD_CLOCK => GpuRingBody::Clock(decode_clock_payload(payload)),
         GPU_RECORD_ROW => GpuRingBody::Row(decode_row_payload(payload)),
-        // Unknown record kind from a newer helper: skip without erroring or poisoning the ring.
-        _ => return SlotDecode::Empty,
+        // Unknown record kind from a newer helper: skip without erroring or counting as missing.
+        _ => return SlotDecode::UnknownKind(seq),
     };
     SlotDecode::Valid(GpuRingRecord { seq, helper_epoch, body })
 }
 
-/// Decodes an entire `lens-gpu.bin` byte snapshot safely, rejecting cut-off or torn slots and
-/// computing any sequence gaps caused by wrap-around or concurrent overwrites.
+/// Decodes an entire `lens-gpu.bin` byte snapshot safely, accepting only records inside the
+/// published header sequence window `[first_expected, header.write_seq]` and counting every
+/// missing sequence (torn slot, truncated tail, or concurrent overwrite) exactly once.
 pub fn parse_ring_bytes(bytes: &[u8]) -> Result<ParsedGpuRing, GpuRingError> {
     let header = decode_header(bytes)?;
     let body = &bytes[LENS_GPU_RECORD_BYTES..];
@@ -359,28 +384,55 @@ pub fn parse_ring_bytes(bytes: &[u8]) -> Result<ParsedGpuRing, GpuRingError> {
     let truncated_tail_bytes =
         if body.len() / LENS_GPU_RECORD_BYTES < max_slots { body.len() % LENS_GPU_RECORD_BYTES } else { 0 };
 
-    let mut records = Vec::with_capacity(present_slots);
+    if header.write_seq == 0 {
+        return Ok(ParsedGpuRing {
+            header,
+            records: Vec::new(),
+            ring_overwritten: 0,
+            in_ring_missing: 0,
+            torn_slots: 0,
+            truncated_tail_bytes,
+        });
+    }
+
+    let first_expected = header.write_seq.saturating_sub(header.capacity).saturating_add(1);
+    let expected_in_ring = header.write_seq - first_expected + 1;
+    let overwritten_prefix = first_expected.saturating_sub(1);
+    // Before the ring wraps, slots at or beyond `header.write_seq` are unpublished in-flight writes.
+    let active_slots = if header.write_seq < header.capacity {
+        present_slots.min(header.write_seq as usize)
+    } else {
+        present_slots
+    };
+
+    let mut records = Vec::with_capacity(active_slots.min(expected_in_ring as usize));
     let mut torn_slots = 0u64;
-    for slot_index in 0..present_slots {
+    let mut unknown_in_range = 0u64;
+    for slot_index in 0..active_slots {
         let base = slot_index * LENS_GPU_RECORD_BYTES;
         let slice = &body[base..base + LENS_GPU_RECORD_BYTES];
         match decode_slot(slice, slot_index as u64, header.capacity) {
             SlotDecode::Empty => {}
             SlotDecode::Torn => torn_slots = torn_slots.saturating_add(1),
-            SlotDecode::Valid(rec) => records.push(rec),
+            SlotDecode::UnknownKind(seq) => {
+                if seq >= first_expected && seq <= header.write_seq {
+                    unknown_in_range = unknown_in_range.saturating_add(1);
+                }
+            }
+            SlotDecode::Valid(rec) => {
+                // Only accept slots within the published header sequence range; ignore in-flight
+                // slots written ahead of `header.write_seq` or stale slots before `first_expected`.
+                if rec.seq >= first_expected && rec.seq <= header.write_seq {
+                    records.push(rec);
+                }
+            }
         }
     }
     records.sort_by_key(|r| r.seq);
+    records.dedup_by_key(|r| r.seq);
 
-    // Count internal sequence gaps (e.g. a torn slot or a concurrent wrap during reading).
-    let mut internal_gaps = 0u64;
-    for pair in records.windows(2) {
-        let gap = pair[1].seq.saturating_sub(pair[0].seq).saturating_sub(1);
-        internal_gaps = internal_gaps.saturating_add(gap);
-    }
-    // If the ring wrapped before the reader opened it, records before `first.seq` were overwritten.
-    let overwritten_prefix = records.first().map_or(0, |first| first.seq.saturating_sub(1));
-    let ring_overwritten = overwritten_prefix.saturating_add(internal_gaps);
+    let in_ring_missing = expected_in_ring.saturating_sub(records.len() as u64 + unknown_in_range);
+    let ring_overwritten = overwritten_prefix.saturating_add(in_ring_missing);
 
-    Ok(ParsedGpuRing { header, records, ring_overwritten, torn_slots, truncated_tail_bytes })
+    Ok(ParsedGpuRing { header, records, ring_overwritten, in_ring_missing, torn_slots, truncated_tail_bytes })
 }

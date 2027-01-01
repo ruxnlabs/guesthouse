@@ -9,6 +9,7 @@
 //! single relaxed atomic load with no clock read, lock, or allocation, and the flusher only polls
 //! `lens-ask` via one 544-byte `pread` every 100 ms.
 
+mod kosm_log;
 mod monitor;
 
 use crate::display::ShownSurface;
@@ -18,6 +19,10 @@ use guesthouse_helper_mac::environment;
 use guesthouse_helper_mac::lens_ask::{AskDepth, LensAskHost, LensGpuWriter};
 use guesthouse_helper_mac::lens_log::{
     DEFAULT_MAX_FILE_BYTES, LensEvent, LensLog, PipelineCounts, StampedEvent, monotonic_raw_ns,
+};
+use kosm_log::{
+    is_kosm_host_fault_error, parse_ctx_id, parse_paren_code, parse_refused_error_code,
+    parse_refused_pipeline,
 };
 pub(crate) use monitor::KOSM_CTX_HEADER_SIZE;
 use monitor::KosmFaultMonitor;
@@ -33,8 +38,10 @@ use std::time::{Duration, Instant};
 pub const LENS_EVENT_BUFFER_CAP: usize = 2048;
 
 const VRAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-/// Poll `<run_dir>/lens-ask` at most 10 times a second with one cheap `pread`.
+/// Poll `<run_dir>/lens-ask` at most 10 times a second while idle, and faster while a lease is
+/// active so end-of-command flush handshakes complete promptly.
 const ASK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ASK_POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(25);
 const FLUSH_BATCH_BUDGET: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_millis(500);
 const KOSM_HOST_LOG_ERROR: i32 = 0;
@@ -54,6 +61,7 @@ struct Pipelines {
 struct AskTarget {
     depth: AskDepth,
     pid: u32,
+    seq: u64,
 }
 
 struct RingState {
@@ -66,6 +74,8 @@ struct LensInner {
     wake: Condvar,
     /// True whenever events should be recorded (`always_on` or an active `lens-ask` lease).
     recording: AtomicBool,
+    /// True while Kosmodrom's `LensDrainer` owns GPU row draining and `ack_ask_seq` updates.
+    drainer_attached: AtomicBool,
     active: AtomicBool,
     hostmem_bytes: AtomicU64,
     counter_offset: AtomicI64,
@@ -87,6 +97,7 @@ impl LensInner {
             }),
             wake: Condvar::new(),
             recording: AtomicBool::new(always_on),
+            drainer_attached: AtomicBool::new(false),
             active: AtomicBool::new(false),
             hostmem_bytes: AtomicU64::new(0),
             counter_offset: AtomicI64::new(0),
@@ -108,11 +119,12 @@ impl LensInner {
         self.counter_offset_known.load(Ordering::Acquire).then(|| self.counter_offset.load(Ordering::Relaxed))
     }
 
-    fn write_gpu_batch(
+    fn write_gpu_batch_with_ack(
         &self,
         depth: u32,
         lost_total: u64,
         rows: &[guesthouse_helper_mac::lens_ask::KosmLensRow],
+        ack_ask_seq: u64,
     ) {
         let Some(ring) = &self.gpu_ring else { return };
         let (mach_ns, wall_ns) = guesthouse_helper_mac::lens_ask::mach_and_wall_now_ns();
@@ -133,19 +145,42 @@ impl LensInner {
             flags,
         };
         let mut writer = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = writer.write_batch(clock, rows);
+        let _ = writer.write_batch_with_ack(clock, rows, ack_ask_seq);
     }
 
-    fn update_ask(&self, always_on: bool, depth: AskDepth, pid: u32) -> (bool, bool) {
-        let want_recording = always_on || !matches!(depth, AskDepth::Off);
-        let was_recording = self.recording.swap(want_recording, Ordering::AcqRel);
-        let target = AskTarget { depth, pid };
+    fn set_drainer_attached(&self, ready: bool) {
+        self.drainer_attached.store(ready, Ordering::Release);
+        if let Some(ring) = &self.gpu_ring {
+            let mut writer = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = writer.set_kosm_ready(ready);
+        }
+    }
+
+    fn publish_ask_target(&self, depth: AskDepth, pid: u32, seq: u64) {
+        let target = AskTarget { depth, pid, seq };
         let mut guard = self.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if *guard != target {
             *guard = target;
             self.ask_wake.notify_all();
         }
-        (was_recording, want_recording)
+    }
+
+    fn sync_kosm_baseline(&self) {
+        if !self.kosm_attached.load(Ordering::Acquire) {
+            return;
+        }
+        let mut monitor = self.kosm_monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        monitor.sync_baseline();
+    }
+
+    /// Captures the current pipeline counts as the pre-command baseline (updating `last` so
+    /// subsequent polls emit only changes) and returns it for immediate baseline logging.
+    fn baseline_pipelines(&self) -> Option<PipelineCounts> {
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reader = pipelines.reader.as_ref()?;
+        let counts = reader();
+        pipelines.last = counts;
+        Some(counts)
     }
 
     fn push(&self, stamped: StampedEvent) {
@@ -260,12 +295,18 @@ impl LensHandle {
         self.0.as_ref().and_then(|inner| inner.counter_offset())
     }
 
-    pub(crate) fn current_ask(&self) -> (u32, u32) {
+    pub(crate) fn set_drainer_attached(&self, ready: bool) {
+        if let Some(inner) = &self.0 {
+            inner.set_drainer_attached(ready);
+        }
+    }
+
+    pub(crate) fn current_ask(&self) -> (u32, u32, u64) {
         let Some(inner) = &self.0 else {
-            return (0, 0);
+            return (0, 0, 0);
         };
         let guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.depth.as_kosm_level(), guard.pid)
+        (guard.depth.as_kosm_level(), guard.pid, guard.seq)
     }
 
     pub(crate) fn notify_ask_wake(&self) {
@@ -276,13 +317,13 @@ impl LensHandle {
         inner.ask_wake.notify_all();
     }
 
-    pub(crate) fn wait_ask_change(&self, stop: &AtomicBool, cur_level: u32, cur_pid: u32) {
+    pub(crate) fn wait_ask_change(&self, stop: &AtomicBool, cur_level: u32, cur_pid: u32, cur_seq: u64) {
         let Some(inner) = &self.0 else {
             return;
         };
         let mut guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while !stop.load(Ordering::Acquire)
-            && (guard.depth.as_kosm_level(), guard.pid) == (cur_level, cur_pid)
+            && (guard.depth.as_kosm_level(), guard.pid, guard.seq) == (cur_level, cur_pid, cur_seq)
         {
             guard = inner.ask_wake.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
@@ -293,34 +334,41 @@ impl LensHandle {
         stop: &AtomicBool,
         cur_level: u32,
         cur_pid: u32,
+        cur_seq: u64,
         timeout: Duration,
     ) {
         let Some(inner) = &self.0 else {
             return;
         };
         let guard = inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if stop.load(Ordering::Acquire) || (guard.depth.as_kosm_level(), guard.pid) != (cur_level, cur_pid) {
+        if stop.load(Ordering::Acquire)
+            || (guard.depth.as_kosm_level(), guard.pid, guard.seq) != (cur_level, cur_pid, cur_seq)
+        {
             return;
         }
         let _ = inner.ask_wake.wait_timeout(guard, timeout);
     }
 
-    pub(crate) fn write_gpu_batch(
+    pub(crate) fn write_gpu_batch_with_ack(
         &self,
         depth: u32,
         lost_total: u64,
         rows: &[guesthouse_helper_mac::lens_ask::KosmLensRow],
+        ack_ask_seq: u64,
     ) {
         let Some(inner) = &self.0 else {
             return;
         };
-        inner.write_gpu_batch(depth, lost_total, rows);
+        inner.write_gpu_batch_with_ack(depth, lost_total, rows, ack_ask_seq);
     }
 
     #[cfg(test)]
     pub(crate) fn set_ask_for_test(&self, depth: AskDepth, pid: u32) {
         if let Some(inner) = &self.0 {
-            inner.update_ask(false, depth, pid);
+            inner.recording.store(!matches!(depth, AskDepth::Off), Ordering::Release);
+            let next_seq =
+                inner.ask_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).seq.saturating_add(1);
+            inner.publish_ask_target(depth, pid, next_seq);
         }
     }
 
@@ -609,7 +657,7 @@ impl LensSession {
         let gpu_ring = LensGpuWriter::open(run_dir)?;
         let initial = ask.poll();
         let inner = Arc::new(LensInner::new(initial.wants_events(), Some(gpu_ring)));
-        inner.update_ask(always_on, initial.depth, initial.pid);
+        inner.publish_ask_target(initial.depth, initial.pid, initial.seq);
         Ok(Self {
             inner,
             log: Arc::new(Mutex::new(Some(log))),
@@ -633,7 +681,7 @@ impl LensSession {
         let gpu_ring = LensGpuWriter::open_with_capacity(run_dir, ring_capacity)?;
         let initial = ask.poll();
         let inner = Arc::new(LensInner::new(initial.wants_events(), Some(gpu_ring)));
-        inner.update_ask(always_on, initial.depth, initial.pid);
+        inner.publish_ask_target(initial.depth, initial.pid, initial.seq);
         Ok(Self {
             inner,
             log: Arc::new(Mutex::new(Some(log))),
@@ -743,6 +791,7 @@ fn run_flusher(
     let ask_interval = ASK_POLL_INTERVAL.min(sample_interval);
     let mut next_sample = Instant::now() + sample_interval;
     let mut next_ask = Instant::now() + ask_interval;
+    let mut last_ask_seq = 0u64;
 
     let sample_once = |sampler: &mut VramSampler, log: &mut LensLog| {
         log.flush_rollup_if_over(monotonic_raw_ns());
@@ -801,26 +850,67 @@ fn run_flusher(
         if let Some(ask_host) = &ask
             && now >= next_ask
         {
-            next_ask = now + ask_interval;
             let summary = ask_host.poll();
-            let (was_recording, is_recording) = inner.update_ask(always_on, summary.depth, summary.pid);
-            if !was_recording && is_recording {
-                // Capture an immediate clock line and VRAM/pipeline baseline at the start of an on-demand run.
-                inner.write_gpu_batch(summary.depth.as_kosm_level(), 0, &[]);
+            let want_recording = always_on || !matches!(summary.depth, AskDepth::Off);
+            let was_recording = inner.is_recording();
+            let poll_step =
+                if want_recording { ASK_POLL_INTERVAL_ACTIVE.min(ask_interval) } else { ask_interval };
+            next_ask = now + poll_step;
+
+            if !was_recording && want_recording {
+                // Establish clean baselines BEFORE enabling recording and before acknowledging
+                // activation so pre-lease lost contexts, lifetime pipeline totals, and stale
+                // present deltas are never blamed on the new command.
+                inner.sync_kosm_baseline();
+                log.reset_rollup();
+                if let Some(counts) = inner.baseline_pipelines() {
+                    let _ = log.write_event(StampedEvent::now(LensEvent::GpuPipelines(counts)));
+                }
                 sampler = VramSampler::new();
-                sample_once(&mut sampler, &mut log);
-                let flushed = inner.drain_all();
-                if !flushed.is_empty() {
-                    let _ = log.write_events_until(&flushed, Instant::now() + FLUSH_BATCH_BUDGET);
+                let hostmem_bytes = inner.hostmem_bytes.load(Ordering::Relaxed);
+                sampler.sample(
+                    true,
+                    hostmem_bytes,
+                    own::metal_memory_stats,
+                    process_phys_footprint,
+                    |event| {
+                        let _ = log.write_event(StampedEvent::now(event));
+                    },
+                );
+                inner.recording.store(true, Ordering::Release);
+                last_ask_seq = summary.seq;
+                inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
+                if !inner.drainer_attached.load(Ordering::Acquire) {
+                    inner.write_gpu_batch_with_ack(summary.depth.as_kosm_level(), 0, &[], summary.seq);
                 }
                 next_sample = now + sample_interval;
-            } else if was_recording && !is_recording {
-                // Drain final state before returning to quiet mode.
+            } else if was_recording && !want_recording {
+                // Stop recording and drain final state before returning to quiet mode.
+                inner.recording.store(false, Ordering::Release);
+                last_ask_seq = summary.seq;
+                inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
                 log.flush_rollup();
                 let flushed = inner.drain_all();
                 if !flushed.is_empty() {
                     let _ = log.write_events_until(&flushed, Instant::now() + FLUSH_BATCH_BUDGET);
                 }
+            } else if was_recording && want_recording && summary.seq != last_ask_seq {
+                // Explicit flush/renewal (e.g. end-of-command handshake or new concurrent lease):
+                // emit final faults, pipeline count deltas, VRAM, and present rollup BEFORE waking
+                // the GPU row drainer to publish `ack_ask_seq`.
+                last_ask_seq = summary.seq;
+                sample_once(&mut sampler, &mut log);
+                log.flush_rollup();
+                let flushed = inner.drain_all();
+                if !flushed.is_empty() {
+                    let _ = log.write_events_until(&flushed, Instant::now() + FLUSH_BATCH_BUDGET);
+                }
+                inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
+                if !inner.drainer_attached.load(Ordering::Acquire) {
+                    inner.write_gpu_batch_with_ack(summary.depth.as_kosm_level(), 0, &[], summary.seq);
+                }
+            } else {
+                inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
             }
         }
 
@@ -896,65 +986,6 @@ fn process_phys_footprint() -> Option<u64> {
         )
     };
     (rc == 0).then_some(info.ri_phys_footprint)
-}
-
-fn parse_ctx_id(line: &str) -> Option<u64> {
-    let rest = line.trim_start().strip_prefix("ctx ")?;
-    let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_end == 0 {
-        return None;
-    }
-    if rest.as_bytes().get(digits_end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-        return None;
-    }
-    rest[..digits_end].parse().ok()
-}
-
-/// The kind of the pipeline and Metal's reason, in `mesh pipeline refused: Fragment input(s) ...`. A library is
-/// what its pipelines are made of, so it is one of the kinds: `library 7 (9 bytes, kind 1) refused: ...`.
-fn parse_refused_pipeline(line: &str) -> Option<(&str, &str)> {
-    const KINDS: &[&str] = &["render", "mesh", "compute", "logic render", "logic mesh"];
-    let (before, detail) = line.split_once(" refused: ")?;
-    let what = match before.strip_suffix(" pipeline") {
-        Some(what) => *KINDS.iter().find(|&&kind| kind == what)?,
-        None if before.starts_with("library ") && before.ends_with(')') => "library",
-        None => return None,
-    };
-    Some((what, detail.trim()))
-}
-
-fn parse_refused_error_code(line: &str) -> Option<i64> {
-    let (_, after) = line.split_once("): refused, error ")?;
-    let digits_end = after.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_end == 0 {
-        return None;
-    }
-    after[..digits_end].parse::<u32>().ok().map(i64::from)
-}
-
-fn parse_paren_code(line: &str, marker: &str) -> Option<i64> {
-    let (_, after) = line.split_once(marker)?;
-    let (inside, _) = after.split_once(')')?;
-    inside.parse::<i64>().ok()
-}
-
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
-fn is_kosm_host_fault_error(line: &str) -> bool {
-    if contains_ignore_ascii_case(line, "dump:")
-        || contains_ignore_ascii_case(line, "archive")
-        || contains_ignore_ascii_case(line, "not offered")
-    {
-        return false;
-    }
-    const FAULT_PATTERNS: &[&str] =
-        &["cannot map or allocate", "command buffer", "command queue", "device lost", "metal", "failed"];
-    FAULT_PATTERNS.iter().any(|pat| contains_ignore_ascii_case(line, pat))
 }
 
 #[cfg(test)]

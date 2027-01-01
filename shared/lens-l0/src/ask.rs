@@ -82,6 +82,8 @@ pub struct AskSummary {
     /// Effective guest PID filter for deep mode (`0` = all processes).
     pub pid: u32,
     pub active_leases: usize,
+    /// Header sequence counter incremented on every lease change or explicit flush request.
+    pub seq: u64,
 }
 
 impl AskSummary {
@@ -135,7 +137,14 @@ impl AskState {
         }
 
         let pid = if depth == AskDepth::Deep { deep_pid.unwrap_or(0) } else { 0 };
-        AskSummary { always_on: self.is_always_on(), depth, pid, active_leases }
+        AskSummary { always_on: self.is_always_on(), depth, pid, active_leases, seq: self.seq }
+    }
+
+    /// Bumps the header sequence number without removing any lease (used to request an immediate
+    /// end-of-command flush while keeping the lease active).
+    pub fn bump_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
     }
 
     /// Inserts or renews `slot`, evicting expired slots first. Returns `false` if all slots are
