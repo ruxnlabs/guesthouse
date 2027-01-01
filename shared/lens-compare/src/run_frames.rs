@@ -18,10 +18,6 @@ const MAX_FRAME_WAY_EVENTS: usize = 64;
 const MAX_FRAME_WAY_ROWS_PER_EVENT: usize = 2048;
 const MAX_TOTAL_FRAME_WAY_ROWS: usize = 16_384;
 
-/// Minimum fraction of reported `frames.count` that `frame.times`/`frame.way` must span to serve
-/// as a representative active-frame denominator.
-const MIN_FULL_COVERAGE_FRAC: f64 = 0.95;
-
 /// Optional command clock bounds from `clock_sync`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ClockWindow {
@@ -86,7 +82,9 @@ fn check_span_bounds(span_frames: u64, total_frame_count: Option<u64>, label: &s
     if let Some(total) = total_frame_count
         && total > 0
     {
-        if (span_frames as f64) < (total as f64) * MIN_FULL_COVERAGE_FRAC {
+        // Not nearly all either: slow frames come close together, so two sides that are short of a few
+        // different ones don't compare the same work, and the same program looks faster or slower.
+        if span_frames < total {
             return Err(format!("{label} covers only {span_frames} of {total} frames"));
         }
         if span_frames > total.saturating_add(2) && (span_frames as f64) > (total as f64) * 1.05 {

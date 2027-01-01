@@ -83,13 +83,18 @@ fn finding_4_slow_frames_per_min_uses_same_stretch_and_never_mixes_whole_run_spi
     let b_t: Vec<_> = (0..6).map(|i| make_with_thresh(&format!("tb{i}"), 101, &d_b95, 33.3)).collect();
     let a_t: Vec<_> = (0..6).map(|i| make_with_thresh(&format!("ta{i}"), 96, &d95, 33.3)).collect();
     assert_eq!(b_t[0].interval_slow_count, Some(2));
-    assert_eq!(a_t[0].interval_slow_count, Some(0));
+    // AFTER is short of its last five frames, the slow ones among them. It did the same work, so neither its
+    // frames a second nor its slow frames may look better for that: both sides go by the whole run.
+    assert_eq!(a_t[0].interval_slow_count, None);
     let rep_t = compare_runs(&b_t, &a_t, CompareOptions::default());
+    assert_eq!((rep_t.verdict, rep_t.exit_code), (CompareVerdict::Same, 0), "{}", rep_t.summary);
     let slow_t = rep_t.metrics.iter().find(|m| m.metric == MetricId::SlowFramesPerMin).unwrap();
-    // BEFORE has 2 slow frames in 1.06 s = 113.2/min; AFTER has 0 slow frames in those 0.95 s = 0/min.
-    assert!((slow_t.before.median - (2.0 / (1.06 / 60.0))).abs() < 0.05);
-    assert!((slow_t.after.median - 0.0).abs() < 1e-6);
-    assert_ne!(rep_t.verdict, CompareVerdict::Slower);
+    assert!((slow_t.before.median - 60.0).abs() < 1e-6);
+    assert!((slow_t.after.median - 60.0).abs() < 1e-6);
+    // With all frames on both sides they count over the frames' own time: 2 in 1.06 s.
+    let rep_all = compare_runs(&b_t, &b_t, CompareOptions::default());
+    let slow_all = rep_all.metrics.iter().find(|m| m.metric == MetricId::SlowFramesPerMin).unwrap();
+    assert!((slow_all.before.median - (2.0 / (1.06 / 60.0))).abs() < 0.05);
 
     // 4. Mixed sides (BEFORE has `slow_frame_ms` + `frame.times`, AFTER lacks `slow_frame_ms`):
     //    both sides MUST fall back to whole-run `spikes / run_duration_s` and warn `MixedTimeBasis`.
