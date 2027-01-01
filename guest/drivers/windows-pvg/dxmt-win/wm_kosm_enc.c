@@ -723,7 +723,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		break;
 	}
 	case WMTRenderCommandSetTessellationFactorBuffer:
-		note_enc_drop("dropped tessellation factors: Metal 4 has no command for them");
+		// Count the omitted draw once, even if its factors were set repeatedly.
 		break;
 	case WMTRenderCommandDrawPatches:
 	case WMTRenderCommandDrawPatchesIndirect:

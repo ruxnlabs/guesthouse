@@ -27,7 +27,7 @@ static void check(bool ok, const char *what)
 }
 
 static const void *last_placeholder;
-static unsigned placeholders;
+static unsigned placeholders, omitted_patches;
 
 void lens_fault(unsigned kind, const void *place, const char *detail)
 {
@@ -36,10 +36,35 @@ void lens_fault(unsigned kind, const void *place, const char *detail)
 		return;
 	}
 	ReleaseSRWLockExclusive(&obj_lock);
+	if (kind == LENS_LEFT_OUT) {
+		check(strstr(detail, "draw of patches") != NULL, "only the draw lost work");
+		omitted_patches++;
+		return;
+	}
 	check(kind == LENS_STAND_IN && place != last_placeholder, "the placeholder's own site");
 	check(!strcmp(detail, placeholders ? "compute" : "render"), "the placeholder's name");
 	last_placeholder = place;
 	placeholders++;
+}
+
+static void patch_draws(void)
+{
+	obj_handle_t pool = NSAutoreleasePool_alloc_init();
+	obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+	struct WMTRenderPassInfo pass = {0};
+	obj_handle_t enc = MTLCommandBuffer_renderCommandEncoder(cb, &pass);
+	struct wmtcmd_base factors = {.type = WMTRenderCommandSetTessellationFactorBuffer};
+	struct wmtcmd_base draw = {.type = WMTRenderCommandDrawPatches};
+
+	__atomic_store_n(&lens_keywords, LENS_LIGHT, __ATOMIC_RELAXED);
+	MTLRenderCommandEncoder_encodeCommands(enc, &factors);
+	MTLRenderCommandEncoder_encodeCommands(enc, &draw);
+	draw.type = WMTRenderCommandDrawPatchesIndirect;
+	MTLRenderCommandEncoder_encodeCommands(enc, &draw);
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	check(omitted_patches == 2, "one omission for each tessellation draw");
+	MTLCommandEncoder_endEncoding(enc);
+	NSObject_release(pool);
 }
 
 static void placeholders_bound(void)
@@ -887,6 +912,7 @@ int main(int argc, char **argv)
 		{ "everything at once", everything_at_once },
 		{ "placeholder events outside the object lock", placeholders_bound },
 		{ "Flush1 names the encoder's signal", flush_events },
+		{ "only tessellation draws count as omissions", patch_draws },
 	};
 	int failed = 0, only = argc > 1 ? atoi(argv[1]) : -1;
 
