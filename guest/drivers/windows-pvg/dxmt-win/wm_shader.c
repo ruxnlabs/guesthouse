@@ -135,7 +135,7 @@ static volatile LONG cache_misses;
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
 // Raise this when the key or the file's layout changes. A changed airconv has a
 // fingerprint of its own (helpers/compiler_id.py).
-#define AIR_CACHE_VERSION	7u
+#define AIR_CACHE_VERSION	8u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
 
 static void ensure_cache_dir(void)
