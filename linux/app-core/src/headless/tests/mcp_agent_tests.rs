@@ -1,6 +1,7 @@
 //! `mcp-agent` with a pretend guest that speaks to it as the broker behind `agent.sock` does.
 
 use super::*;
+use crate::guest_exec::clock::UP_BEFORE_START;
 use crate::guest_exec::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 use crate::headless::mcp_agent::{MAX_STDIN_BYTES, serve};
 use crate::machine::{McpFolder, McpFolderMode};
@@ -102,7 +103,8 @@ impl Guest {
 
     pub(super) fn talk(&self, stream: UnixStream) {
         let mut peer = Peer::new(stream);
-        let mut open = peer.next().expect("an OPEN or a HELLO");
+        // Nothing comes if the time was up before there was anything to say.
+        let Some(mut open) = peer.next() else { return };
         let asked = open.kind == FrameType::Hello;
         if asked {
             let Some(features) = self.features else { return };
@@ -173,6 +175,21 @@ fn answer_to(context: &Context, line: &[u8], guest: &Guest, keep_open: bool) -> 
 /// What `mcp-agent` answers to `request`, with its input open until then.
 pub(super) fn ask(context: &Context, request: &Value, guest: &Guest) -> Value {
     answer_to(context, format!("{request}\n").as_bytes(), guest, true)
+}
+
+/// Asks for something whose time is to be up while the guest has it. On a busy PC a short time can be gone before
+/// that, and the guest never hears of it. So it is asked again with twice the time until the guest does.
+/// Says how long the answer took after the time was up, too.
+pub(super) fn ask_until_up(request: &mut Value, ask: impl Fn(&Value) -> Value) -> (Value, Duration) {
+    for ms in [100_u64, 200, 400, 800, 1600, 3200, 6400] {
+        request["timeout_ms"] = ms.into();
+        let asked = Instant::now();
+        let answer = ask(request);
+        if result(&answer)["message"] != UP_BEFORE_START {
+            return (answer, asked.elapsed().saturating_sub(Duration::from_millis(ms)));
+        }
+    }
+    panic!("the time was always up before the guest had anything");
 }
 
 /// The code of a refusal, which says why in words too.

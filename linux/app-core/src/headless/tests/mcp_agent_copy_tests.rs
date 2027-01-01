@@ -1,7 +1,7 @@
 //! `mcp-agent`'s copies: which folders they may use, that they never leave them, and how big and how
 //! long they may be.
 
-use super::mcp_agent_tests::{Guest, Peer, ask, code, machine, result};
+use super::mcp_agent_tests::{Guest, Peer, ask, ask_until_up, code, machine, result};
 use super::*;
 use crate::machine::{McpFolder, McpFolderMode};
 use guesthouse_guest_exec::{FrameType, OpenKind};
@@ -11,7 +11,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MIB: usize = 1024 * 1024;
 
@@ -304,11 +304,9 @@ fn a_copy_whose_time_is_up_is_cancelled_and_says_what_may_be_left() {
             told.send(peer.wait_for_cancel()).unwrap();
         });
         let mut request = copy(op, "a.txt");
-        request["timeout_ms"] = 100.into();
-        let at = Instant::now();
-        let answer = ask(&pc.context, &request, &guest);
-        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
-        assert!(cancelled.recv().unwrap());
+        let (answer, late) = ask_until_up(&mut request, |request| ask(&pc.context, request, &guest));
+        assert!(late < Duration::from_secs(3), "{late:?}");
+        assert!(cancelled.recv_timeout(Duration::from_secs(10)).unwrap());
         let result = result(&answer);
         assert_eq!((&result["error"], &result["bytes"]), (&json!("timeout"), &json!(0)));
         let message = result["message"].as_str().unwrap();

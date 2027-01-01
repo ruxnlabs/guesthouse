@@ -529,6 +529,8 @@ fn an_agent_that_is_to_go_starts_nothing_new_and_says_so() {
     let listener = Listener::new();
     let mut host = HostV2::on(listener.port.clone());
     assert_serves(&mut host);
+    // What ran for that counts itself out only after its RESULT.
+    wait_until(|| listener.running.load(Ordering::SeqCst) == 0);
     host.open(2, &exec("sleep", 0));
     wait_until(|| listener.running.load(Ordering::SeqCst) == 1);
     listener.served.refuse_new(true);

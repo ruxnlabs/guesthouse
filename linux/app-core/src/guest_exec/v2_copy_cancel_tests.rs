@@ -1,11 +1,23 @@
 //! What a copy that is cancelled still tells the guest, and what it says of how that ended.
 
 use super::*;
+use crate::guest_exec::mock::wait_until;
+use rustix::net::{RecvFlags, recv};
+
+/// As long as something that has to come may take on a busy PC.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// For a guest that answers a cancel, however long it takes to.
+fn patient_cp() -> CpOptions {
+    let mut options = quick_cp();
+    (options.put_cancel_wait, options.timing.after_cancel) = (Some(PATIENCE), PATIENCE);
+    options
+}
 
 #[test]
 fn v2_cp_in_cancelled_ends_as_the_guest_says_and_a_refusal_leaves_nothing_to_warn_of() {
     let run_after_cancel = |reply: Vec<u8>, close_after: bool| {
-        let opts = quick_cp();
+        let opts = patient_cp();
         let cancel = opts.cancel.clone();
         let (connector, mut broker) = MockV2BrokerEnd::pair();
         let (first_tx, first_rx) = mpsc::channel();
@@ -26,7 +38,7 @@ fn v2_cp_in_cancelled_ends_as_the_guest_says_and_a_refusal_leaves_nothing_to_war
             let reader = GateReader { release: Some(release_rx), sent_first: false };
             run_cp_put_from_reader(&connector, reader, "/guest/cancel-reply", Some(8192), &opts).0
         });
-        first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        first_rx.recv_timeout(PATIENCE).unwrap();
         cancel.store(true, Ordering::Release);
         let res = worker.join().unwrap();
         let _ = release_tx.send(());
@@ -42,7 +54,7 @@ fn v2_cp_in_cancelled_ends_as_the_guest_says_and_a_refusal_leaves_nothing_to_war
 
     // 2. DATA sent + concurrent cancel + refused before the CANCEL is read -> the same.
     {
-        let opts = quick_cp();
+        let opts = patient_cp();
         let cancel = opts.cancel.clone();
         let (connector, mut broker) = MockV2BrokerEnd::pair();
         let (release_tx, release_rx) = mpsc::channel();
@@ -94,7 +106,7 @@ fn v2_cp_in_cancelled_ends_as_the_guest_says_and_a_refusal_leaves_nothing_to_war
         let res = run_after_cancel(reply.clone(), false);
         assert_eq!(res.error, Some(ExecError::ConnectionLost), "{res:?}");
         assert_eq!(res.error.unwrap().cli_exit_code(), 125);
-        let opts = quick_cp();
+        let opts = patient_cp();
         let cancel = opts.cancel.clone();
         let (connector, mut broker) = MockV2BrokerEnd::pair();
         let server = thread::spawn(move || {
@@ -222,33 +234,28 @@ fn a_file_that_began_to_come_after_the_cancel_was_started_whatever_the_guest_say
 
 #[test]
 fn v2_cp_in_waits_for_writable_socket_so_cancel_sends_cleanly_on_backpressure() {
-    let mut opts = quick_cp();
-    opts.timing.write = Duration::from_secs(2);
+    let mut opts = patient_cp();
+    opts.timing.write = PATIENCE;
     opts.put_frame_wait = Some(Duration::from_millis(300));
-    opts.put_cancel_wait = Some(Duration::from_secs(5));
     let cancel = opts.cancel.clone();
     let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let filled = client_stream.try_clone().unwrap();
     let connector = V2Connector::new(client_stream);
     let mut broker = MockV2BrokerEnd::from_stream(server_stream);
 
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (cancelled_tx, cancelled_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let _ = broker.read_open();
-        // Wait deterministically until the client has queued at least one DATA frame into the socket,
-        // then give it a brief moment to hit backpressure (`!is_writable()`) without draining anything.
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while !broker.stream.has_readable() && Instant::now() < wait_deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(broker.stream.has_readable(), "client should write DATA after OPEN");
-        thread::sleep(Duration::from_millis(80));
-        let _ = ready_tx.send(());
-
-        // Wait until cancel has had time to write CANCEL into the free headroom of the socket
-        // without draining any DATA frames first.
-        cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        thread::sleep(Duration::from_millis(120));
+        // None of the DATA is taken, so it is cancelled while the client waits for room.
+        wait_until("the socket is full", || !filled.is_writable());
+        drop(filled);
+        cancel.store(true, Ordering::Release);
+        // The CANCEL goes into the headroom of the socket, still without any DATA taken out of it.
+        let sent = encode_frame(FrameType::Cancel, CLIENT_STREAM_ID, &[]).unwrap();
+        wait_until("the CANCEL is in the socket", || {
+            let mut waiting = vec![0; 1024 * 1024];
+            let (length, _) = recv(&broker.stream, &mut waiting[..], RecvFlags::PEEK).unwrap();
+            waiting[..length].ends_with(&sent)
+        });
 
         // Now read all bytes already buffered in the socket non-blocking and verify they end cleanly
         // with a complete FrameType::Cancel (no torn mid-frame DATA stall).
@@ -300,10 +307,6 @@ fn v2_cp_in_waits_for_writable_socket_so_cancel_sends_cleanly_on_backpressure() 
         let data = io::Cursor::new(vec![b'A'; 1024 * 1024]);
         run_cp_put_from_reader(&connector, data, "/guest/backpressure-cancel", Some(1024 * 1024), &opts).0
     });
-
-    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    cancel.store(true, Ordering::Release);
-    let _ = cancelled_tx.send(());
 
     let res = worker.join().unwrap();
     server.join().unwrap();

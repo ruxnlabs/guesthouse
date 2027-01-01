@@ -4,7 +4,7 @@
 //! full tree, symlink/overwrite/traversal refusal, byte and 10,000-entry caps, `cp_dir` feature
 //! negotiation, retry permission re-checks, and cancellation/timeout cleanup.
 
-use super::mcp_agent_tests::{code, machine, result};
+use super::mcp_agent_tests::{ask_until_up, code, machine, result};
 use super::*;
 use crate::guest_exec::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 use crate::headless::mcp_agent::serve;
@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MIB: usize = 1024 * 1024;
 
@@ -620,11 +620,9 @@ fn mcp_dir_copy_timeout_and_revoked_folder_permission_on_retry() {
         let _ = tx.send(peer.wait_for_cancel());
     });
     let mut req = dir_req("cp_out", "timed-out", "/guest/slow");
-    req["timeout_ms"] = 100.into();
-    let start = Instant::now();
-    let ans = ask_dir(&pc.context, &req, &slow);
-    assert!(start.elapsed() < Duration::from_secs(3));
-    assert!(rx.recv().unwrap());
+    let (ans, late) = ask_until_up(&mut req, |req| ask_dir(&pc.context, req, &slow));
+    assert!(late < Duration::from_secs(3), "{late:?}");
+    assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     let res = result(&ans);
     assert_eq!(res["error"], "timeout");
     assert!(res["message"].as_str().unwrap().starts_with("The time was up."));
