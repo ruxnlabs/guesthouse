@@ -3,6 +3,7 @@
 use super::crash::{
     build_crash_event_data, format_exception_code, format_exception_hex, is_windows_crash_exit_code,
 };
+use super::etw_kosm::{KOSM_REGIONS_EVENT_KIND, KosmRegionsReport};
 use super::etw_parse::EtwDropStats;
 use guesthouse_guest_exec::{ClockSync, ExecError, ExecResultPayload, LensResult};
 use guesthouse_lens_capture::{
@@ -73,6 +74,40 @@ pub fn finalize_result(
     clock_sync: ClockSync,
     frame_report: &FrameProfileReport,
     vram_summary: Option<&VramSummary>,
+    hang_report: Option<&HangReport>,
+    crash_report: Option<&CrashReport>,
+    etw_drops: EtwDropStats,
+    missing: Missing<'_>,
+    result: &mut ExecResultPayload,
+) {
+    finalize_result_with_kosm(
+        run_id,
+        vm_label,
+        slow_frame_ms,
+        clock_sync,
+        frame_report,
+        vram_summary,
+        None,
+        hang_report,
+        crash_report,
+        etw_drops,
+        missing,
+        result,
+    );
+}
+
+/// Like [`finalize_result`], additionally emitting a separate `vram.kosm_regions` event when
+/// Kosmodrom kernel-region ETW events or adapter-wide `KOSM_INFO` counters were observed.
+/// `vram.alloc` remains DxgKrnl-only.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_result_with_kosm(
+    run_id: &str,
+    vm_label: &str,
+    slow_frame_ms: f64,
+    clock_sync: ClockSync,
+    frame_report: &FrameProfileReport,
+    vram_summary: Option<&VramSummary>,
+    kosm_regions: Option<&KosmRegionsReport>,
     hang_report: Option<&HangReport>,
     crash_report: Option<&CrashReport>,
     etw_drops: EtwDropStats,
@@ -207,6 +242,22 @@ pub fn finalize_result(
             None,
             None,
             vram.to_event_data(),
+        ));
+    }
+
+    if let Some(kosm) = kosm_regions
+        && kosm.has_data()
+    {
+        events.push(make_v1_event(
+            make_event_id(),
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            KOSM_REGIONS_EVENT_KIND,
+            None,
+            None,
+            kosm.to_event_data(),
         ));
     }
 

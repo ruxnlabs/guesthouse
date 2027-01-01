@@ -1,5 +1,6 @@
 //! What a run's raw ETW events come to: slow frames and what took the time, and who holds video memory.
 
+use super::etw_kosm::RawKosmRegionEvent;
 use super::etw_parse::{EtwDropStats, RawVramEvent, replay_vram_events};
 use super::names::{Names, StackNames};
 use super::symbols::{ModuleMap, module_basename, normalize_local_pe_path};
@@ -69,6 +70,7 @@ pub struct RawCapture {
     pub folder: FrameFolder,
     places: Places,
     pub vram_events: Vec<RawVramEvent>,
+    pub kosm_region_events: Vec<RawKosmRegionEvent>,
     pub drops: EtwDropStats,
     /// At some time there were more processes than graphics' events can be captured of.
     pub has_unwatched: bool,
@@ -116,7 +118,9 @@ impl RawCapture {
     /// them at least are for the frames, if those have that many.
     pub fn addrs(&self, most: usize) -> Vec<u64> {
         let mut seen: HashMap<u64, u32> = HashMap::new();
-        for &addr in self.vram_events.iter().flat_map(|event| &event.addrs).filter(|&&addr| addr != 0) {
+        let allocated = self.vram_events.iter().flat_map(|event| &event.addrs);
+        let in_regions = self.kosm_region_events.iter().flat_map(|event| &event.addrs);
+        for &addr in allocated.chain(in_regions).filter(|&&addr| addr != 0) {
             if let Some(count) = seen.get_mut(&addr) {
                 *count = count.saturating_add(1);
             } else if seen.len() < MAX_COUNTED {

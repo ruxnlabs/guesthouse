@@ -12,8 +12,8 @@ use super::etw_parse::{
     refresh_gpu_filter_serialized, shutting_down_error, snapshot_gpu_filter_targets, stop_leftovers_if_idle,
 };
 use super::etw_session::{
-    GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, lost_by, refresh_gpu_pid_filter,
-    start_gpu_session, start_kernel_session, stop_leftover, stop_session,
+    GPU_SESSION_NAME, KERNEL_SESSION_NAME, MAX_PIDS_FILTER, enable_kosm_provider, lost_by,
+    refresh_gpu_pid_filter, start_gpu_session, start_kernel_session, stop_leftover, stop_session,
 };
 use super::gpu_pids::update_alive;
 use super::processes::{each_thread, image_path_of, modules_of};
@@ -56,7 +56,8 @@ unsafe impl Send for SharedHub {}
 //   `GPU_FILTER` -> `HUB` (dropped before recording faults directly on snapshotted `RawCapture` handles);
 //   `GPU_FILTER` -> per-run `RawCapture`.
 // - ETW consumer callback threads only ever read-lock `subscribers`, and under it lock per-run `RawCapture` ->
-//   the run's `tid_to_pid` or `live_vram_handles`. Whoever holds one of those two locks nothing else.
+//   the run's `tid_to_pid`, `live_vram_handles` or `live_kosm_handles`. Whoever holds one of those three locks
+//   nothing else.
 static SESSION_LIFECYCLE: Mutex<()> = Mutex::new(());
 static HUB: Mutex<Option<SharedHub>> = Mutex::new(None);
 static GPU_FILTER: Mutex<()> = Mutex::new(());
@@ -228,6 +229,19 @@ impl EtwLease {
     /// Optional note if `TraceSetInformation(TraceStackTracingInfo)` failed on session startup.
     pub fn stack_tracing_note(&self) -> Option<&str> {
         self.stack_tracing_note.as_deref()
+    }
+
+    /// Records a newly arrived process PID immediately so consumer-filtered kernel providers
+    /// (`Guesthouse.Ruxnwddm.Kosm`) can capture early startup regions before the first periodic
+    /// `update_pids` poll.
+    pub fn note_new_pid(&mut self, pid: u32) {
+        // As in `update_pids`: no event waits for Windows, and the process gets known with its threads.
+        let threads = threads_of(&HashSet::from([pid]));
+        if let Some(run) = write(&self.subscribers).runs.get_mut(&self.run_id)
+            && lock(&run.raw).pids.insert(pid)
+        {
+            add_threads(&run.tid_to_pid, threads);
+        }
     }
 
     /// Takes in the processes the command has now.
@@ -421,6 +435,9 @@ fn start_hub() -> Result<SharedHub, (io::Error, Option<JoinHandle<()>>)> {
         stop_both();
         return Err((shutting_down_error(), None));
     }
+    // Optional kernel provider for Kosmodrom shared regions; never fails or blinds a run when
+    // absent or on machines without `ruxnwddm.sys`.
+    let _ = enable_kosm_provider(gpu_handle);
     let subscribers = Arc::new(Subscribers::default());
     let stopping = Arc::new(AtomicBool::new(false));
     let (kernel_consumer, kernel_thread) =

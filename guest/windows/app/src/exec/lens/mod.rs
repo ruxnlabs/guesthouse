@@ -23,6 +23,7 @@ mod dump_setting;
 mod etw;
 #[cfg(windows)]
 mod etw_events;
+mod etw_kosm;
 mod etw_parse;
 #[cfg(windows)]
 mod etw_session;

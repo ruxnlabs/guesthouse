@@ -425,3 +425,98 @@ fn a_program_without_frames_has_its_hotspots_but_they_explain_no_end() {
     assert_eq!((crash.signal, crash.own_frame), (LensSignal::Crash, None));
     assert!(crash.hotspots.is_empty(), "they would look like the reason");
 }
+
+#[test]
+fn finalize_result_emits_separate_vram_kosm_regions_and_keeps_vram_alloc_dxgkrnl_only() {
+    use super::super::etw_kosm::{KosmAdapterAccumulator, KosmInfoSample, kosm_region_key};
+
+    let mib = 1024 * 1024;
+    let mut dxg = VramTracker::new(None);
+    dxg.on_alloc(42, 1, 16 * mib, 10, "game.exe!CreateSwapChain".into());
+    let dxg_summary = dxg.summary();
+
+    let mut kosm_tracker = VramTracker::new(None);
+    kosm_tracker.on_alloc(42, kosm_region_key(1, 1), 64 * mib, 20, "game.exe!GrowArena".into());
+    let mut acc = KosmAdapterAccumulator::default();
+    acc.record(KosmInfoSample { region_bytes: 128 * mib, pool_used_bytes: 0, region_fails: 0 });
+    let kosm_report = KosmRegionsReport {
+        process: kosm_tracker.summary(),
+        allocs_without_stack: 0,
+        adapter: acc.summary(),
+    };
+
+    let mut res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+    finalize_result_with_kosm(
+        "r-kosm",
+        "win11",
+        33.3,
+        ClockSync::default(),
+        &FrameProfileReport::default(),
+        Some(&dxg_summary),
+        Some(&kosm_report),
+        None,
+        None,
+        EtwDropStats::default(),
+        Missing::default(),
+        &mut res,
+    );
+    let lens = res.lens.unwrap();
+    let dxg_ev = lens.lens_events.iter().find(|e| e["kind"] == "vram.alloc").unwrap();
+    let kosm_ev = lens.lens_events.iter().find(|e| e["kind"] == KOSM_REGIONS_EVENT_KIND).unwrap();
+    assert_eq!(dxg_ev["data"]["live_bytes"], 16 * mib);
+    assert_eq!(kosm_ev["data"]["scope"], "process");
+    assert_eq!(kosm_ev["data"]["live_bytes"], 64 * mib);
+    assert_eq!(kosm_ev["data"]["hotspots"][0]["frame"], "game.exe!GrowArena");
+    assert_eq!(kosm_ev["data"]["adapter"]["scope"], "adapter");
+    assert_eq!(kosm_ev["data"]["adapter"]["region_bytes"], 128 * mib);
+
+    // Old driver + new agent: adapter-only KOSM_INFO still emits vram.kosm_regions.
+    let adapter_only = KosmRegionsReport {
+        process: VramTracker::new(None).summary(),
+        allocs_without_stack: 0,
+        adapter: acc.summary(),
+    };
+    let mut old_res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+    finalize_result_with_kosm(
+        "r-kosm-old-driver",
+        "win11",
+        33.3,
+        ClockSync::default(),
+        &FrameProfileReport::default(),
+        None,
+        Some(&adapter_only),
+        None,
+        None,
+        EtwDropStats::default(),
+        Missing::default(),
+        &mut old_res,
+    );
+    let old_lens = old_res.lens.unwrap();
+    let old_ev = old_lens.lens_events.iter().find(|e| e["kind"] == KOSM_REGIONS_EVENT_KIND).unwrap();
+    assert_eq!(old_ev["data"]["scope"], "adapter");
+    assert!(old_ev["data"].get("live_bytes").is_none(), "no process data is not zero bytes");
+    assert_eq!(old_ev["data"]["adapter"]["region_bytes"], 128 * mib);
+
+    // No adapter and no ETW events (non-Kosmodrom machine): event is omitted.
+    let empty = KosmRegionsReport {
+        process: VramTracker::new(None).summary(),
+        allocs_without_stack: 0,
+        adapter: None,
+    };
+    let mut none_res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+    finalize_result_with_kosm(
+        "r-no-kosm",
+        "win11",
+        33.3,
+        ClockSync::default(),
+        &FrameProfileReport::default(),
+        None,
+        Some(&empty),
+        None,
+        None,
+        EtwDropStats::default(),
+        Missing::default(),
+        &mut none_res,
+    );
+    assert!(none_res.lens.unwrap().lens_events.iter().all(|e| e["kind"] != KOSM_REGIONS_EVENT_KIND));
+}

@@ -33,7 +33,9 @@ pub fn event_priority(event: &Value) -> EventPriority {
             let cap_exceeded = event.get("data").and_then(|d| d.get("cap_exceeded")).and_then(Value::as_bool);
             if cap_exceeded == Some(true) { EventPriority::High } else { EventPriority::Medium }
         }
-        "frame.profile" | "vram.alloc" | "gpu.present" | "gpu.pipelines" => EventPriority::Medium,
+        "frame.profile" | "vram.alloc" | "vram.kosm_regions" | "gpu.present" | "gpu.pipelines" => {
+            EventPriority::Medium
+        }
         _ => EventPriority::Low,
     }
 }

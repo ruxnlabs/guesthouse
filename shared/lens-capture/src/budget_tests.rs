@@ -43,6 +43,17 @@ fn budget_packer_enforces_item_and_total_caps_and_priority_pruning() {
         Some("game.exe"),
         json!({ "live_bytes": 100 * MIB }),
     ));
+    events.push(make_v1_event(
+        "g1-kosm",
+        502,
+        Some(502),
+        "guest",
+        "win11",
+        "vram.kosm_regions",
+        None,
+        None,
+        json!({ "scope": "process", "live_bytes": 256 * MIB }),
+    ));
     // 2 high-priority events placed at the very end.
     events.push(make_v1_event(
         "g1-crash",
@@ -80,6 +91,7 @@ fn budget_packer_enforces_item_and_total_caps_and_priority_pruning() {
     assert!(kinds.contains(&"hang.stacks"), "hang.stacks must survive pruning");
     assert!(kinds.contains(&"frame.profile"), "frame.profile must survive pruning");
     assert!(kinds.contains(&"vram.alloc"), "vram.alloc must survive pruning");
+    assert!(kinds.contains(&"vram.kosm_regions"), "vram.kosm_regions must survive pruning");
     // Relative chronological order is preserved.
     let ts: Vec<u64> = kept.iter().filter_map(|e| e["ts_ns"].as_u64()).collect();
     assert!(ts.windows(2).all(|w| w[0] <= w[1]), "kept events must stay ordered: {ts:?}");

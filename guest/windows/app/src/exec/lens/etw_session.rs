@@ -1,6 +1,7 @@
 //! Windows' two sessions of events, one of the kernel's and one of the graphics': starting and stopping them,
 //! and what they are to say.
 
+use super::etw_kosm::{GUID_RUXNWDDM_KOSM, KOSM_ETW_KEYWORD_REGION};
 use super::etw_parse::{
     SessionBuffers, WIN_ERROR_CANCELLED, WIN_ERROR_NOT_SUPPORTED, WIN_ERROR_SUCCESS,
     WIN_EVENT_TRACE_FLAG_CSWITCH, WIN_EVENT_TRACE_FLAG_IMAGE_LOAD, WIN_EVENT_TRACE_FLAG_PROFILE,
@@ -106,6 +107,41 @@ pub fn start_kernel_session(is_shutting_down: impl Fn() -> bool) -> io::Result<K
 /// Starts the graphics' session, which says nothing before it has a process to say it of.
 pub fn start_gpu_session(is_shutting_down: impl Fn() -> bool) -> io::Result<CONTROLTRACE_HANDLE> {
     start_session(GPU_SESSION_NAME, EVENT_TRACE_REAL_TIME_MODE, 0, SessionBuffers::GPU, &is_shutting_down)
+}
+
+/// Enables the `Guesthouse.Ruxnwddm.Kosm` kernel TraceLogging provider on the GPU session with
+/// `EVENT_ENABLE_PROPERTY_STACK_TRACE` and no `EVENT_FILTER_TYPE_PID` scope filter.
+///
+/// Microsoft documents `EVENT_FILTER_TYPE_PID` for providers in user mode, and a region can be freed
+/// outside of its process (stop, D3). The consumer filters instead, by the owner's PID in the payload.
+/// `EnableTraceEx2` succeeds (`ERROR_SUCCESS`) even when `ruxnwddm.sys` is not installed.
+pub fn enable_kosm_provider(gpu_handle: CONTROLTRACE_HANDLE) -> Result<(), String> {
+    let params = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableProperty: EVENT_ENABLE_PROPERTY_STACK_TRACE,
+        ControlFlags: 0,
+        SourceId: GUID::from_u128(0),
+        EnableFilterDesc: std::ptr::null_mut(),
+        FilterDescCount: 0,
+    };
+    // SAFETY: `params` and `GUID_RUXNWDDM_KOSM` remain valid across `EnableTraceEx2`.
+    let err = unsafe {
+        EnableTraceEx2(
+            gpu_handle,
+            &GUID_RUXNWDDM_KOSM,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            KOSM_ETW_KEYWORD_REGION,
+            0,
+            0,
+            &params,
+        )
+    };
+    if err == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("RuxnwddmKosm: {}", io::Error::from_raw_os_error(err as i32)))
+    }
 }
 
 /// Defers `EnableTraceEx2` on the GPU session until at least one target PID is present, and

@@ -2,6 +2,7 @@
 
 use super::ask::MAX_MODULES;
 use super::correlate::{MAX_RAW_SAMPLES, RawCapture, RawModule};
+use super::etw_kosm::{GUID_RUXNWDDM_KOSM, handle_kosm_region_event};
 use super::etw_parse::{
     MAX_STACK_FRAMES, RawVramEvent, USER_MODE_ADDR_LIMIT, classify_process_trace_exit, parse_cswitch_payload,
     parse_extended_stack64_bytes, parse_image_load_64, parse_sample_profile_64, parse_stackwalk_64,
@@ -43,10 +44,11 @@ pub struct Subscriber {
     /// The threads of the run's processes, and which process each is of.
     pub tid_to_pid: Mutex<HashMap<u32, u32>>,
     pub live_vram_handles: Mutex<HashSet<u64>>,
+    pub live_kosm_handles: Mutex<HashSet<u64>>,
 }
 
 impl Subscriber {
-    fn add_thread(&self, tid: u32, pid: u32) {
+    pub fn add_thread(&self, tid: u32, pid: u32) {
         let mut threads = lock(&self.tid_to_pid);
         if threads.len() < MAX_TID_MAP {
             threads.insert(tid, pid);
@@ -368,6 +370,11 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                 }
             }
         }
+        return;
+    }
+
+    if guid_eq(provider, GUID_RUXNWDDM_KOSM) {
+        handle_kosm_region_event(opcode, qpc, pid, tid, user_data, || extract_extended_stack64(rec), runs);
     }
 }
 
