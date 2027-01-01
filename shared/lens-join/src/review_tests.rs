@@ -88,6 +88,7 @@ fn ring_from(
         records: recs,
         ring_overwritten,
         in_ring_missing,
+        missing_seq_ranges: Vec::new(),
         torn_slots: 0,
         truncated_tail_bytes: 0,
     }

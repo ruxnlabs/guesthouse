@@ -178,6 +178,9 @@ pub struct ParsedGpuRing {
     /// Missing sequences inside the published ring window `[first_expected, header.write_seq]`
     /// (covering torn slots, truncated tail slots, and concurrent overwrites — counted once).
     pub in_ring_missing: u64,
+    /// Inclusive missing sequence ranges `(lo, hi)` inside `[first_expected, header.write_seq]`,
+    /// excluding slots that decoded as forward-compatible unknown record kinds.
+    pub missing_seq_ranges: Vec<(u64, u64)>,
     /// Informational count of slots present in the file that failed checksum/geometry checks.
     pub torn_slots: u64,
     /// Trailing partial bytes past the last full 128-byte slot.
@@ -396,6 +399,7 @@ pub fn parse_ring_bytes(bytes: &[u8]) -> Result<ParsedGpuRing, GpuRingError> {
             records: Vec::new(),
             ring_overwritten: 0,
             in_ring_missing: 0,
+            missing_seq_ranges: Vec::new(),
             torn_slots: 0,
             truncated_tail_bytes,
         });
@@ -413,7 +417,7 @@ pub fn parse_ring_bytes(bytes: &[u8]) -> Result<ParsedGpuRing, GpuRingError> {
 
     let mut records = Vec::with_capacity(active_slots.min(expected_in_ring as usize));
     let mut torn_slots = 0u64;
-    let mut unknown_in_range = 0u64;
+    let mut unknown_seqs = Vec::new();
     for slot_index in 0..active_slots {
         let base = slot_index * LENS_GPU_RECORD_BYTES;
         let slice = &body[base..base + LENS_GPU_RECORD_BYTES];
@@ -422,7 +426,7 @@ pub fn parse_ring_bytes(bytes: &[u8]) -> Result<ParsedGpuRing, GpuRingError> {
             SlotDecode::Torn => torn_slots = torn_slots.saturating_add(1),
             SlotDecode::UnknownKind(seq) => {
                 if seq >= first_expected && seq <= header.write_seq {
-                    unknown_in_range = unknown_in_range.saturating_add(1);
+                    unknown_seqs.push(seq);
                 }
             }
             SlotDecode::Valid(rec) => {
@@ -436,9 +440,38 @@ pub fn parse_ring_bytes(bytes: &[u8]) -> Result<ParsedGpuRing, GpuRingError> {
     }
     records.sort_by_key(|r| r.seq);
     records.dedup_by_key(|r| r.seq);
+    unknown_seqs.sort_unstable();
+    unknown_seqs.dedup();
 
-    let in_ring_missing = expected_in_ring.saturating_sub(records.len() as u64 + unknown_in_range);
+    let in_ring_missing = expected_in_ring.saturating_sub(records.len() as u64 + unknown_seqs.len() as u64);
+    let missing_seq_ranges = if in_ring_missing == 0 {
+        Vec::new()
+    } else {
+        let mut present: Vec<u64> = records.iter().map(|r| r.seq).chain(unknown_seqs).collect();
+        present.sort_unstable();
+        present.dedup();
+        let mut ranges = Vec::new();
+        let mut cursor = first_expected;
+        for seq in present {
+            if seq > cursor {
+                ranges.push((cursor, seq - 1));
+            }
+            cursor = seq.saturating_add(1);
+        }
+        if cursor <= header.write_seq {
+            ranges.push((cursor, header.write_seq));
+        }
+        ranges
+    };
     let ring_overwritten = overwritten_prefix.saturating_add(in_ring_missing);
 
-    Ok(ParsedGpuRing { header, records, ring_overwritten, in_ring_missing, torn_slots, truncated_tail_bytes })
+    Ok(ParsedGpuRing {
+        header,
+        records,
+        ring_overwritten,
+        in_ring_missing,
+        missing_seq_ranges,
+        torn_slots,
+        truncated_tail_bytes,
+    })
 }

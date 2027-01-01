@@ -51,6 +51,41 @@ pub fn union_in_windows(merged: &[(u64, u64)], windows: &[(u64, u64)]) -> u64 {
     total
 }
 
+/// Subtracts sorted disjoint `remove` intervals from sorted disjoint `base` intervals, returning
+/// the remaining sorted disjoint half-open `[start, end)` stretches.
+pub fn subtract_intervals(base: &[(u64, u64)], remove: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if remove.is_empty() {
+        return base.to_vec();
+    }
+    let mut out = Vec::with_capacity(base.len());
+    let mut j = 0usize;
+    for &(b_start, b_end) in base {
+        if b_end <= b_start {
+            continue;
+        }
+        while j < remove.len() && remove[j].1 <= b_start {
+            j += 1;
+        }
+        let mut cur = b_start;
+        let mut k = j;
+        while k < remove.len() && remove[k].0 < b_end {
+            let (r_start, r_end) = remove[k];
+            if r_start > cur {
+                out.push((cur, r_start));
+            }
+            cur = cur.max(r_end);
+            if cur >= b_end {
+                break;
+            }
+            k += 1;
+        }
+        if cur < b_end {
+            out.push((cur, b_end));
+        }
+    }
+    out
+}
+
 /// Nearest-rank percentile on a pre-sorted non-empty slice (`pct` in `1..=100`).
 pub fn percentile_sorted(sorted: &[u64], pct: usize) -> Option<u64> {
     if sorted.is_empty() {
