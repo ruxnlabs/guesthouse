@@ -4,6 +4,7 @@
 //! What the events say is worked out in [`correlate`](super::correlate), and no file is opened here.
 
 use super::ask::MAX_MODULES;
+use super::clock::query_qpc_freq;
 use super::correlate::{RawCapture, RawModule};
 use super::etw_events::{MAX_TID_MAP, Subscriber, Subscribers, read, spawn_consumer, write};
 use super::etw_parse::{
@@ -19,6 +20,7 @@ use super::processes::{each_thread, image_path_of, modules_of};
 use super::symbols::normalize_local_pe_path;
 use crate::broker::windows::sys::join_within;
 use crate::exec::control::{lock, try_lock_until};
+use guesthouse_lens_capture::FrameFolder;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,7 +137,7 @@ pub struct EtwLease {
 }
 
 impl EtwLease {
-    pub fn acquire(run_id: &str, track_vram: bool, pids: &[u32]) -> io::Result<Self> {
+    pub fn acquire(run_id: &str, slow_frame_ms: f64, track_vram: bool, pids: &[u32]) -> io::Result<Self> {
         // Prepare initial per-run state outside `SESSION_LIFECYCLE` and `HUB` so slow Win32 process
         // inspection never contends with lifecycle or shutdown paths.
         let mut run = Subscriber { track_vram, ..Subscriber::default() };
@@ -196,6 +198,7 @@ impl EtwLease {
         };
         {
             let mut raw = lock(&run.raw);
+            raw.folder = FrameFolder::new(query_qpc_freq(), slow_frame_ms, !cpu_profiling);
             if let Some(note) = &lease.stack_tracing_note {
                 raw.record_etw_fault(note);
             }
@@ -259,6 +262,7 @@ impl EtwLease {
     pub fn finish(mut self) -> RawCapture {
         let (raw, lost) = self.end();
         let mut raw = raw.unwrap_or_default();
+        raw.finish();
         raw.drops.etw_events_lost = lost.events_lost.saturating_sub(self.lost_before.0);
         raw.drops.etw_buffers_lost = lost.buffers_lost.saturating_sub(self.lost_before.1);
         for err in &lost.errors {

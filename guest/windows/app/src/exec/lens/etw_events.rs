@@ -1,7 +1,7 @@
 //! Taking Windows' events as they come. Each run gets those of its own processes.
 
 use super::ask::MAX_MODULES;
-use super::correlate::{MAX_RAW_SAMPLES, RawCSwitch, RawCapture, RawModule, RawSample, RawStack};
+use super::correlate::{MAX_RAW_SAMPLES, RawCapture, RawModule};
 use super::etw_parse::{
     MAX_STACK_FRAMES, RawVramEvent, USER_MODE_ADDR_LIMIT, classify_process_trace_exit, parse_cswitch_payload,
     parse_extended_stack64_bytes, parse_image_load_64, parse_sample_profile_64, parse_stackwalk_64,
@@ -11,6 +11,7 @@ use super::etw_session::{GUID_DXGI, GUID_DXGKRNL, GUID_PERFINFO, GUID_THREAD};
 use super::etw_tdh::decode_dxgkrnl_alloc;
 use crate::broker::windows::sys::wide;
 use crate::exec::control::lock;
+use guesthouse_lens_capture::{FoldEvent, Leaves};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +24,6 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 };
 use windows_sys::core::GUID;
 
-/// 2 MiB of times, which is over half an hour at 120 frames a second.
-const MAX_RAW_FRAMES: usize = 262_144;
 pub const MAX_TID_MAP: usize = 16_384;
 
 // Kernel ImageLoad {2CB15D1D-5FC1-11D2-ABE1-00A0C911F518}
@@ -53,6 +52,22 @@ impl Subscriber {
             threads.insert(tid, pid);
         }
     }
+
+    /// Notes that a thread of this process is over. Whether it was one of the run's. Another processor's events
+    /// of it may come up to a second later, so it stays known until its number is given out again, or there are
+    /// too many.
+    fn thread_ends(&self, tid: u32, pid: u32) -> bool {
+        let mut threads = lock(&self.tid_to_pid);
+        let is_known = threads.get(&tid) == Some(&pid);
+        if is_known && threads.len() > MAX_TID_MAP / 2 {
+            threads.remove(&tid);
+        }
+        is_known
+    }
+}
+
+fn stops(tid: u32, leaves: Leaves) -> FoldEvent {
+    FoldEvent::Switch { old: Some((tid, leaves)), new: None }
 }
 
 fn count_drop(raw: &mut RawCapture) {
@@ -210,10 +225,11 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             if s_tid != 0 {
                 sub.add_thread(s_tid, s_pid);
             }
-            if raw.stacks.len() >= MAX_RAW_SAMPLES {
-                count_drop(&mut raw);
-            } else if let Some((qpc, _, tid, addrs)) = parse_stackwalk_64(user_data) {
-                raw.stacks.push(RawStack { qpc, tid, addrs });
+            // The kernel's part of a stack comes by itself, and nothing is left of it here.
+            if let Some((of, _, tid, addrs)) = parse_stackwalk_64(user_data)
+                && !addrs.is_empty()
+            {
+                raw.fold(qpc, FoldEvent::Stack { tid, of, addrs });
             }
         }
         return;
@@ -234,12 +250,12 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                 if s_tid != 0 && s_tid != u32::MAX {
                     sub.add_thread(s_tid, real_pid);
                 }
-                if raw.samples.len() < MAX_RAW_SAMPLES {
-                    let addrs = extract_extended_stack64(rec);
-                    raw.samples.push(RawSample { qpc, pid: real_pid, tid: s_tid, ip, addrs });
-                } else {
-                    count_drop(&mut raw);
+                let mut addrs = extract_extended_stack64(rec);
+                let is_whole = !addrs.is_empty();
+                if !is_whole && ip != 0 && ip < USER_MODE_ADDR_LIMIT {
+                    addrs.push(ip);
                 }
+                raw.fold(qpc, FoldEvent::Sample { tid: s_tid, addrs, is_whole });
             }
         }
         return;
@@ -248,11 +264,14 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if guid_eq(provider, GUID_THREAD) && matches!(opcode, 1 | 3) {
         if let Some(th) = parse_thread_lifecycle(user_data) {
             for sub in runs.values() {
-                if lock(&sub.raw).pids.contains(&th.pid) {
+                let mut raw = lock(&sub.raw);
+                let had_it = opcode == 1 && lock(&sub.tid_to_pid).remove(&th.tid).is_some();
+                if had_it {
+                    // The number was another thread's of the run.
+                    raw.fold(qpc, stops(th.tid, Leaves::Gone));
+                }
+                if raw.pids.contains(&th.pid) {
                     sub.add_thread(th.tid, th.pid);
-                } else {
-                    // The number may have been that of a thread of the run's, whose end was missed.
-                    lock(&sub.tid_to_pid).remove(&th.tid);
                 }
             }
         }
@@ -262,7 +281,10 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if guid_eq(provider, GUID_THREAD) && opcode == 2 {
         if let Some(th) = parse_thread_lifecycle(user_data) {
             for sub in runs.values() {
-                lock(&sub.tid_to_pid).remove(&th.tid);
+                let mut raw = lock(&sub.raw);
+                if sub.thread_ends(th.tid, th.pid) {
+                    raw.fold(qpc, stops(th.tid, Leaves::Ends));
+                }
             }
         }
         return;
@@ -281,36 +303,24 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                     continue;
                 }
                 let mut raw = lock(&sub.raw);
-                if raw.pids.contains(&old_pid) || raw.pids.contains(&new_pid) {
-                    if raw.cswitches.len() < MAX_RAW_SAMPLES {
-                        raw.cswitches.push(RawCSwitch {
-                            qpc,
-                            old_pid,
-                            old_tid: cs.old_tid,
-                            new_pid,
-                            new_tid: cs.new_tid,
-                        });
-                    } else {
-                        count_drop(&mut raw);
-                    }
+                let old = raw.pids.contains(&old_pid).then_some((cs.old_tid, cs.old_leaves));
+                let new = raw.pids.contains(&new_pid).then_some(cs.new_tid);
+                if old.is_some() || new.is_some() {
+                    raw.fold(qpc, FoldEvent::Switch { old, new });
                 }
             }
         }
         return;
     }
 
-    // Only record DXGI Present_Start (event ID 42, NOT Present_Stop ID 43) so `windows(2)`
-    // computes true frame-to-frame intervals rather than half-frame start/stop pairs.
+    // Only record DXGI Present_Start (event ID 42, NOT Present_Stop ID 43) so that
+    // these are true frame-to-frame intervals rather than half-frame start/stop pairs.
     if guid_eq(provider, GUID_DXGI) && event_id == 42 {
         for sub in runs.values() {
             let mut raw = lock(&sub.raw);
             if raw.pids.contains(&pid) {
                 sub.add_thread(tid, pid);
-                if raw.present_qpc.len() < MAX_RAW_FRAMES {
-                    raw.present_qpc.push(qpc);
-                } else {
-                    count_drop(&mut raw);
-                }
+                raw.fold(qpc, FoldEvent::Present);
             }
         }
         return;

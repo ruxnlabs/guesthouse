@@ -50,7 +50,7 @@ fn query_qpc() -> u64 {
 }
 
 #[cfg(windows)]
-fn query_qpc_freq() -> u64 {
+pub fn query_qpc_freq() -> u64 {
     let mut freq: i64 = 0;
     // SAFETY: `freq` is a valid out-pointer.
     unsafe {

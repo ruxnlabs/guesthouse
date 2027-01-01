@@ -1,9 +1,26 @@
 use super::*;
 use guesthouse_guest_exec::LensSignal;
 use guesthouse_lens_capture::{
-    CorrelatedHotspot, CpuSample, FrameCorrelator, FrameWindow, MAX_DIGEST_BYTES, MAX_LENS_EVENTS_BYTES,
-    VramTracker,
+    CorrelatedHotspot, FoldEvent, FrameFolder, Leaves, MAX_DIGEST_BYTES, MAX_LENS_EVENTS_BYTES, VramTracker,
 };
+
+/// Frames that were done at these milliseconds, with one wait from 10 to 20 ms at the place of this name.
+fn frames_report(done_ms: &[u64], waited_at: Option<&str>) -> FrameProfileReport {
+    const MS: u64 = 1_000_000;
+    let mut folder = FrameFolder::default();
+    let mut first = |addrs: &[u64]| addrs[0];
+    for &at in done_ms {
+        folder.push(at * MS, FoldEvent::Present, &mut first);
+    }
+    if waited_at.is_some() {
+        let out = FoldEvent::Switch { old: Some((1, Leaves::Waits)), new: None };
+        folder.push(10 * MS, out, &mut first);
+        folder.push(20 * MS, FoldEvent::Switch { old: None, new: Some(1) }, &mut first);
+        folder.push(20 * MS, FoldEvent::Stack { tid: 1, of: 20 * MS, addrs: vec![1] }, &mut first);
+    }
+    folder.finish(&mut first);
+    folder.report(|_| waited_at.unwrap_or_default().into())
+}
 
 fn hang() -> HangReport {
     HangReport {
@@ -76,16 +93,7 @@ fn is_canonical_guest_event_id(id: &str) -> bool {
 #[test]
 fn the_finalizer_keeps_to_its_schema_and_budgets() {
     // Finalizer packs crash + hang + frames + VRAM within strict digest and event budgets.
-    let mut corr = FrameCorrelator::new(33.3);
-    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 50_000_000 });
-    corr.add_sample(CpuSample {
-        ts_ns: 10_000_000,
-        pid: 9,
-        tid: 1,
-        weight_ms: 1.0,
-        frame: "game.exe!Tick".into(),
-    });
-    let frame_report = corr.analyze();
+    let frame_report = frames_report(&[0, 50], Some("game.exe!Tick"));
     let mut vram = VramTracker::new(Some(256 << 20));
     vram.on_alloc(9, 1, 128 << 20, 100, "game.exe!CreateTex".into());
     let vram_summary = vram.summary();
@@ -214,16 +222,7 @@ fn a_crash_without_a_dump_has_the_same_schema() {
 
 #[test]
 fn finalize_result_ignores_system_frames_when_selecting_frame_own_frame() {
-    let mut corr = FrameCorrelator::new(33.3);
-    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 50_000_000 });
-    corr.add_sample(CpuSample {
-        ts_ns: 10_000_000,
-        pid: 9,
-        tid: 1,
-        weight_ms: 10.0,
-        frame: "ntdll.dll+0x160E44".into(),
-    });
-    let sys_only_report = corr.analyze();
+    let sys_only_report = frames_report(&[0, 50], Some("ntdll.dll+0x160E44"));
     let mut res = ExecResultPayload::default();
     finalize_result(
         "r-sys",
@@ -307,11 +306,8 @@ fn unsupported_cpu_profiling_notes_degradation_without_making_runs_unknown() {
     assert_eq!(status["data"]["complete"], false);
     assert_eq!(status["data"]["notes"], json!([NO_CPU_PROFILING]));
 
-    // Slow DXGI frames without CPU samples still report frame_stall and point to frame.profile.
-    let mut corr = FrameCorrelator::new(33.3);
-    corr.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 16_000_000 });
-    corr.add_frame(FrameWindow { frame_id: 2, start_ns: 16_000_000, end_ns: 60_000_000 });
-    let frame_report = corr.analyze();
+    // Slow DXGI frames without any switches still report frame_stall and point to frame.profile.
+    let frame_report = frames_report(&[0, 16, 60], None);
     let mut res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
     finalize_result(
         "r-degraded-frames",
@@ -403,6 +399,7 @@ fn a_program_without_frames_has_its_hotspots_but_they_explain_no_end() {
         frame: "rt.exe!WaitForGpu".into(),
         on_ms: 0.0,
         off_ms: 50.0,
+        ready_ms: 0.0,
         slow_share: 0.0,
         normal_share: 1.0,
     }];

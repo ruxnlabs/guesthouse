@@ -15,6 +15,18 @@ fn etw_binary_payload_parsers_decode_cswitch_image_alloc_and_stackwalk() {
     cs.extend_from_slice(&99u32.to_le_bytes());
     let parsed_cs = parse_cswitch_payload(&cs).unwrap();
     assert_eq!((parsed_cs.new_tid, parsed_cs.old_tid), (42, 99));
+    assert_eq!(parsed_cs.old_leaves, Leaves::Waits, "without the state");
+    // The priorities, the C-state, a spare byte, the wait's reason and its mode come before the state.
+    cs.extend_from_slice(&[8, 9, 1, 0, 32, 1]);
+    for (state, leaves) in
+        [(1, Leaves::Ready), (7, Leaves::Ready), (4, Leaves::Ends), (5, Leaves::Waits), (0xFF, Leaves::Waits)]
+    {
+        let whole = [&cs[..], &[state, 3], &[0; 8]].concat();
+        assert_eq!(whole.len(), 24);
+        assert_eq!(parse_cswitch_payload(&whole).unwrap().old_leaves, leaves, "state {state}");
+    }
+    assert_eq!(parse_cswitch_payload(&cs).unwrap().old_leaves, Leaves::Waits, "cut off before the state");
+    assert!(parse_cswitch_payload(&cs[..7]).is_none());
 
     let mut img = vec![0u8; 56];
     img[0..8].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
@@ -105,12 +117,6 @@ fn etw_binary_payload_parsers_decode_cswitch_image_alloc_and_stackwalk() {
     unaligned.extend_from_slice(&0x0000_8000_0000_0000u64.to_le_bytes());
     unaligned.extend_from_slice(&0x7FF7_4000u64.to_le_bytes());
     assert_eq!(parse_extended_stack64_bytes(&unaligned[1..]), vec![0x7FF7_3000, 0x7FF7_4000]);
-
-    // Binary-search nearest stack correlation.
-    let sorted = vec![(1_000_000, vec![1]), (5_000_000, vec![2]), (10_000_000, vec![3])];
-    assert_eq!(find_nearest_stack(&sorted, 5_500_000, 2_000_000), Some(&[2][..]));
-    assert_eq!(find_nearest_stack(&sorted, 9_000_000, 2_000_000), Some(&[3][..]));
-    assert_eq!(find_nearest_stack(&sorted, 50_000_000, 2_000_000), None);
 }
 
 #[test]
@@ -249,14 +255,6 @@ fn sample_profile_64_handles_sentinel_pid_tid_lookup_and_ip_fallback() {
     assert_eq!(resolve_sample_profile_pid(u32::MAX, 1234, &pids, &tid_to_pid), None);
     // Valid tracked header PID still succeeds even if TID is not yet in map.
     assert_eq!(resolve_sample_profile_pid(777, 1234, &pids, &tid_to_pid), Some(777));
-
-    // Stack selection prefers inline extended stack, then StackWalk, then user-mode [ip] fallback.
-    assert_eq!(select_sample_addrs(&[0x1000], Some(&[0x2000]), 0x3000), vec![0x1000]);
-    assert_eq!(select_sample_addrs(&[], Some(&[0x2000, 0x2010]), 0x3000), vec![0x2000, 0x2010]);
-    assert_eq!(select_sample_addrs(&[], None, 0x0000_7FF7_1234_5678), vec![0x0000_7FF7_1234_5678]);
-    assert_eq!(select_sample_addrs(&[], Some(&[]), 0x0000_7FF7_1234_5678), vec![0x0000_7FF7_1234_5678]);
-    assert_eq!(select_sample_addrs(&[], None, USER_MODE_ADDR_LIMIT), Vec::<u64>::new());
-    assert_eq!(select_sample_addrs(&[], None, 0), Vec::<u64>::new());
 }
 
 #[test]
