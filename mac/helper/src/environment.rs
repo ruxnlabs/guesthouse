@@ -31,6 +31,8 @@ const AGENT: &[&str] = &[
 const GRAPHICS: &[&str] = &[
     "GUESTHOUSE_KOSM_HOST",
     "GUESTHOUSE_KOSM_ARCHIVE",
+    "GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX",
+    "GUESTHOUSE_KOSM_PIPELINE_TRACE",
     "GUESTHOUSE_KOSM_STATS_MS",
     "GUESTHOUSE_KOSM_SPIN_US",
     "GUESTHOUSE_KOSM_NAP_US",
@@ -263,6 +265,12 @@ mod tests {
         assert!(has(Child::Agent(dir), "GUESTHOUSE_DEBUG_PRESSURE"));
         assert!(!has(Child::Graphics, "GUESTHOUSE_DEBUG_PRESSURE"));
         assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_HOST"));
+        assert!(has(Child::Agent(dir), "GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX"));
+        assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX"));
+        assert!(!has(Child::Vmm, "GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX"));
+        assert!(has(Child::Agent(dir), "GUESTHOUSE_KOSM_PIPELINE_TRACE"));
+        assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_PIPELINE_TRACE"));
+        assert!(!has(Child::Vmm, "GUESTHOUSE_KOSM_PIPELINE_TRACE"));
         assert!(has(Child::Agent(dir), LENS_EVENTS));
         assert!(has(Child::Agent(dir), LENS_VM_NAME));
         assert!(has(Child::Graphics, LENS_EVENTS));
