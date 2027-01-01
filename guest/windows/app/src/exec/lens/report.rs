@@ -80,14 +80,14 @@ pub fn finalize_result(
     missing: Missing<'_>,
     result: &mut ExecResultPayload,
 ) {
-    finalize_result_with_kosm(
+    finalize_capture(
         run_id,
         vm_label,
         slow_frame_ms,
         clock_sync,
         frame_report,
         vram_summary,
-        None,
+        Graphics::default(),
         hang_report,
         crash_report,
         etw_drops,
@@ -96,18 +96,24 @@ pub fn finalize_result(
     );
 }
 
+#[derive(Default)]
+pub struct Graphics<'a> {
+    pub kosm_regions: Option<&'a KosmRegionsReport>,
+    pub counter_error_ns: Option<[u64; 2]>,
+}
+
 /// Like [`finalize_result`], additionally emitting a separate `vram.kosm_regions` event when
 /// Kosmodrom kernel-region ETW events or adapter-wide `KOSM_INFO` counters were observed.
 /// `vram.alloc` remains DxgKrnl-only.
 #[allow(clippy::too_many_arguments)]
-pub fn finalize_result_with_kosm(
+pub fn finalize_capture(
     run_id: &str,
     vm_label: &str,
     slow_frame_ms: f64,
     clock_sync: ClockSync,
     frame_report: &FrameProfileReport,
     vram_summary: Option<&VramSummary>,
-    kosm_regions: Option<&KosmRegionsReport>,
+    graphics: Graphics<'_>,
     hang_report: Option<&HangReport>,
     crash_report: Option<&CrashReport>,
     etw_drops: EtwDropStats,
@@ -245,7 +251,20 @@ pub fn finalize_result_with_kosm(
         ));
     }
 
-    if let Some(kosm) = kosm_regions
+    if let Some([start, end]) = graphics.counter_error_ns {
+        events.push(make_v1_event(
+            make_event_id(),
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            "clock.counter",
+            None,
+            None,
+            json!({"start_error_ns": start, "end_error_ns": end}),
+        ));
+    }
+    if let Some(kosm) = graphics.kosm_regions
         && kosm.has_data()
     {
         events.push(make_v1_event(

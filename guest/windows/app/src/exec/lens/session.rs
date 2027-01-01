@@ -14,7 +14,7 @@ use super::hang::{CapturedThread, Snapshots, StallDetector, Trigger, effective_h
 use super::helper::ask;
 use super::names::Names;
 use super::processes::of_the_command;
-use super::report::{Missing, VM_LABEL, finalize_result_with_kosm, make_run_id};
+use super::report::{Graphics, Missing, VM_LABEL, finalize_capture, make_run_id};
 use super::run::{Ears, NOT_STARTED, START_FOR, Word};
 use super::symbols::{module_basename, usable_pdb_paths};
 use crate::exec::token::User;
@@ -293,7 +293,7 @@ impl LensSession {
         ears: &Ears,
     ) -> Box<ExecResultPayload> {
         let worker_until = until.checked_sub(REPORT_FOR).unwrap_or(until);
-        let clock_sync = self.clock.finish();
+        let (clock_sync, counter_error_ns) = self.clock.finish();
         if self.track_vram
             && self.kosm_adapter.samples() == 0
             && let Some(sample) = self.kosm_poller.poll()
@@ -352,14 +352,14 @@ impl LensSession {
         let (frames, vram) = raw.reports(&names, &clock_sync, self.track_vram);
         let notes: Vec<&str> = self.notes.iter().map(String::as_str).collect();
         let mut data = Box::new(ExecResultPayload { exit_code, error, ..Default::default() });
-        finalize_result_with_kosm(
+        finalize_capture(
             &self.run_id,
             VM_LABEL,
             self.slow_frame_ms,
             clock_sync,
             &frames,
             vram.as_ref(),
-            kosm_regions.as_ref(),
+            Graphics { kosm_regions: kosm_regions.as_ref(), counter_error_ns },
             hang.as_ref(),
             crash.as_ref(),
             drops,

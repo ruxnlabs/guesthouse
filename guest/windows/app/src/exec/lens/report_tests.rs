@@ -449,14 +449,14 @@ fn finalize_result_emits_separate_vram_kosm_regions_and_keeps_vram_alloc_dxgkrnl
     };
 
     let mut res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
-    finalize_result_with_kosm(
+    finalize_capture(
         "r-kosm",
         "win11",
         33.3,
         ClockSync::default(),
         &FrameProfileReport::default(),
         Some(&dxg_summary),
-        Some(&kosm_report),
+        Graphics { kosm_regions: Some(&kosm_report), ..Graphics::default() },
         None,
         None,
         EtwDropStats::default(),
@@ -480,14 +480,14 @@ fn finalize_result_emits_separate_vram_kosm_regions_and_keeps_vram_alloc_dxgkrnl
         adapter: acc.summary(),
     };
     let mut old_res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
-    finalize_result_with_kosm(
+    finalize_capture(
         "r-kosm-old-driver",
         "win11",
         33.3,
         ClockSync::default(),
         &FrameProfileReport::default(),
         None,
-        Some(&adapter_only),
+        Graphics { kosm_regions: Some(&adapter_only), ..Graphics::default() },
         None,
         None,
         EtwDropStats::default(),
@@ -507,14 +507,14 @@ fn finalize_result_emits_separate_vram_kosm_regions_and_keeps_vram_alloc_dxgkrnl
         adapter: None,
     };
     let mut none_res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
-    finalize_result_with_kosm(
+    finalize_capture(
         "r-no-kosm",
         "win11",
         33.3,
         ClockSync::default(),
         &FrameProfileReport::default(),
         None,
-        Some(&empty),
+        Graphics { kosm_regions: Some(&empty), ..Graphics::default() },
         None,
         None,
         EtwDropStats::default(),

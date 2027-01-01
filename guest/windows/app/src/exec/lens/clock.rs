@@ -59,43 +59,99 @@ pub fn query_qpc_freq() -> u64 {
     freq.max(0) as u64
 }
 
-/// Captures a bracketed `(QPC, FILETIME)` pair by sampling QPC before and after FILETIME and
-/// taking the midpoint so scheduling jitter is bounded.
-#[cfg(windows)]
-fn sample_bracketed() -> (u64, u64) {
-    let q0 = query_qpc();
-    let wall = guest_now_ns();
-    let q1 = query_qpc();
-    let mid = q0.saturating_add(q1.saturating_sub(q0) / 2);
-    (wall, mid)
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    wall: u64,
+    qpc: u64,
+    width: u64,
+    counter: Option<(u64, u64)>,
 }
 
-/// RAII-friendly start/end clock bracket for one Lens capture run.
-#[cfg(windows)]
-pub struct ClockBracket {
-    guest_start_ns: u64,
-    qpc_freq: u64,
-    qpc_start: u64,
-}
-
-#[cfg(windows)]
-impl ClockBracket {
-    pub fn start() -> Self {
-        let qpc_freq = query_qpc_freq();
-        let (guest_start_ns, qpc_start) = sample_bracketed();
-        Self { guest_start_ns, qpc_freq, qpc_start }
+impl Sample {
+    fn between(before: u64, wall: u64, counter: Option<(u64, u64)>, after: u64) -> Self {
+        let width = after.saturating_sub(before);
+        Self { wall, qpc: before + width / 2, width, counter }
     }
 
-    pub fn finish(&self) -> ClockSync {
-        let (guest_end_ns, qpc_end) = sample_bracketed();
-        ClockSync {
-            guest_start_ns: self.guest_start_ns,
-            guest_end_ns: guest_end_ns.max(self.guest_start_ns),
-            qpc_freq: self.qpc_freq,
-            qpc_start: self.qpc_start,
-            qpc_end: qpc_end.max(self.qpc_start),
+    /// The midpoint can be off by half the bracket, rounded up, plus one QPC tick for
+    /// quantization. This bounds the sampling error, not subsequent drift between clocks.
+    fn error_ns(self, freq: u64) -> u64 {
+        let ticks = self.width.div_ceil(2) + 1;
+        u64::try_from((u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(freq))).unwrap_or(u64::MAX)
+    }
+}
+
+fn best_of_eight(mut read: impl FnMut() -> Sample) -> Sample {
+    (0..8).map(|_| read()).min_by_key(|s| s.width).unwrap()
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn counter() -> Option<(u64, u64)> {
+    let ticks: u64;
+    let freq: u64;
+    // SAFETY: Windows on Arm exposes the virtual timer to EL0. ISBs keep its read inside
+    // both QPC calls even on a core which can execute the reads out of order.
+    unsafe {
+        std::arch::asm!(
+            "isb", "mrs {ticks}, cntvct_el0", "mrs {freq}, cntfrq_el0", "isb",
+            ticks = out(reg) ticks, freq = out(reg) freq, options(nostack, preserves_flags)
+        );
+    }
+    (freq != 0).then_some((ticks, freq))
+}
+
+#[cfg(windows)]
+fn sample_bracketed() -> Sample {
+    best_of_eight(|| {
+        let before = query_qpc();
+        let wall = guest_now_ns();
+        #[cfg(target_arch = "aarch64")]
+        let counter = counter();
+        #[cfg(not(target_arch = "aarch64"))]
+        let counter = None;
+        Sample::between(before, wall, counter, query_qpc())
+    })
+}
+
+pub struct ClockBracket {
+    start: Sample,
+    freq: u64,
+}
+
+impl ClockBracket {
+    #[cfg(windows)]
+    pub fn start() -> Self {
+        Self { freq: query_qpc_freq(), start: sample_bracketed() }
+    }
+
+    #[cfg(windows)]
+    pub fn finish(&self) -> (ClockSync, Option<[u64; 2]>) {
+        self.finish_at(sample_bracketed())
+    }
+
+    fn finish_at(&self, end: Sample) -> (ClockSync, Option<[u64; 2]>) {
+        let mut sync = ClockSync {
+            guest_start_ns: self.start.wall,
+            guest_end_ns: end.wall.max(self.start.wall),
+            qpc_freq: self.freq,
+            qpc_start: self.start.qpc,
+            qpc_end: end.qpc.max(self.start.qpc),
             ..ClockSync::default()
+        };
+        let mut error = None;
+        if let (Some((a, freq)), Some((b, last_freq))) = (self.start.counter, end.counter)
+            && freq == last_freq
+            && freq != 0
+            && b >= a
+            && self.freq != 0
+            && end.qpc >= self.start.qpc
+        {
+            sync.counter_start = Some(a);
+            sync.counter_end = Some(b);
+            sync.counter_freq = Some(freq);
+            error = Some([self.start.error_ns(self.freq), end.error_ns(self.freq)]);
         }
+        (sync, error)
     }
 }
 
