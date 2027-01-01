@@ -1,7 +1,8 @@
 use super::*;
 use guesthouse_guest_exec::LensSignal;
 use guesthouse_lens_capture::{
-    CpuSample, FrameCorrelator, FrameWindow, MAX_DIGEST_BYTES, MAX_LENS_EVENTS_BYTES, VramTracker,
+    CorrelatedHotspot, CpuSample, FrameCorrelator, FrameWindow, MAX_DIGEST_BYTES, MAX_LENS_EVENTS_BYTES,
+    VramTracker,
 };
 
 fn hang() -> HangReport {
@@ -394,4 +395,36 @@ fn stack_tracing_and_control_trace_failures_report_unknown_not_quiet() {
     let ct_status = ct_res.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).unwrap();
     assert_eq!(ct_status["data"]["complete"], false);
     assert_eq!(ct_status["data"]["notes"], json!(raw.etw_errors));
+}
+
+#[test]
+fn a_program_without_frames_has_its_hotspots_but_they_explain_no_end() {
+    let hotspots = vec![CorrelatedHotspot {
+        frame: "rt.exe!WaitForGpu".into(),
+        on_ms: 0.0,
+        off_ms: 50.0,
+        slow_share: 0.0,
+        normal_share: 1.0,
+    }];
+    let report = FrameProfileReport { hotspots, ..FrameProfileReport::default() };
+    let finalized = |exit_code| {
+        let mut result = ExecResultPayload { exit_code: Some(exit_code), ..Default::default() };
+        let (sync, drops) = (ClockSync::default(), EtwDropStats::default());
+        let missing = Missing::default();
+        finalize_result("r", "win11", 33.3, sync, &report, None, None, None, drops, missing, &mut result);
+        *result.lens.unwrap()
+    };
+    let quiet = finalized(0);
+    let digest = quiet.lens_digest.unwrap();
+    assert_eq!((digest.signal, digest.frames), (LensSignal::Quiet, None));
+    assert_eq!(digest.hotspots[0].frame, "rt.exe!WaitForGpu");
+    assert_eq!((digest.own_frame, digest.primary_id, digest.next), (None, None, None));
+    let profile = quiet.lens_events.iter().find(|event| event["kind"] == "frame.profile").unwrap();
+    assert!(profile["data"]["frames"].is_null());
+    assert_eq!(profile["data"]["hotspots"][0]["off_ms"], 50.0);
+    assert!(profile["data"].get("cap_drops").is_none(), "nothing was lost");
+
+    let crash = finalized(0xC000_0005).lens_digest.unwrap();
+    assert_eq!((crash.signal, crash.own_frame), (LensSignal::Crash, None));
+    assert!(crash.hotspots.is_empty(), "they would look like the reason");
 }

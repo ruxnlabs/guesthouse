@@ -250,3 +250,64 @@ fn correlator_ranks_enriched_own_code_ahead_of_larger_system_worker_wait() {
     assert_eq!(report.hotspots[2].frame, "ntdll.dll+0x160E44");
     assert_eq!(report.hotspots[2].off_ms, 3093.0);
 }
+
+#[test]
+fn percentiles_are_of_all_frames_whatever_their_order() {
+    let report_of = |lengths: &[u64]| {
+        let mut c = FrameCorrelator::new(33.3);
+        let mut t = 0;
+        for (at, ms) in lengths.iter().enumerate() {
+            c.add_frame(FrameWindow { frame_id: at as u64, start_ns: t, end_ns: t + ms * MS });
+            t += ms * MS;
+        }
+        c.analyze().frames.unwrap()
+    };
+    let one = report_of(&[7]);
+    assert_eq!((one.p50_ms, one.p95_ms, one.max_ms), (Some(7.0), Some(7.0), Some(7.0)));
+    assert_eq!(report_of(&[9, 1]).p50_ms, Some(1.0));
+    assert_eq!(report_of(&[9, 1, 5]).p50_ms, Some(5.0));
+    let hundred: Vec<u64> = (1..=100).rev().collect();
+    let all = report_of(&hundred);
+    assert_eq!((all.p50_ms, all.p95_ms, all.max_ms), (Some(50.0), Some(95.0), Some(100.0)));
+
+    let mut c = FrameCorrelator::new(33.3);
+    c.add_frame(FrameWindow { frame_id: 1, start_ns: 0, end_ns: 16 * MS });
+    assert_eq!(c.analyze().to_event_data(33.3)["frames"]["p50_ms"], 16.0);
+}
+
+#[test]
+fn a_program_that_draws_no_frames_still_says_what_took_its_time() {
+    assert!(FrameCorrelator::new(33.3).analyze().hotspots.is_empty(), "nothing was captured");
+
+    let mut c = FrameCorrelator::new(33.3);
+    for at in 0..30u64 {
+        let frame = named(&["rt.exe!Trace"]);
+        c.add_sample(CpuSample { ts_ns: at * MS, pid: 1, tid: 1, weight_ms: 1.0, frame });
+    }
+    let waits = |start: u64, end: u64, frame: &str| OffCpuSpan {
+        start_ns: start * MS,
+        end_ns: end * MS,
+        pid: 1,
+        tid: 2,
+        frame: named(&[frame]),
+    };
+    c.add_off_cpu(waits(0, 50, "rt.exe!WaitForGpu"));
+    c.add_off_cpu(waits(60, 70, "rt.exe!Trace"));
+    c.add_off_cpu(waits(0, 110, "ntdll.dll+0x160E44"));
+    for other in 0..12u64 {
+        c.add_off_cpu(waits(0, 1, &format!("other{other}.dll!Wait")));
+    }
+    let report = c.analyze();
+    assert_eq!(report.frames, None);
+    assert_eq!((report.slow_frame_count, report.normal_frame_count), (0, 0));
+    assert_eq!(report.hotspots.len(), 10);
+    let (wait, trace) = (&report.hotspots[0], &report.hotspots[1]);
+    assert_eq!((wait.frame.as_str(), wait.on_ms, wait.off_ms), ("rt.exe!WaitForGpu", 0.0, 50.0));
+    assert_eq!((trace.frame.as_str(), trace.on_ms, trace.off_ms), ("rt.exe!Trace", 30.0, 10.0));
+    // 50 of 30 + 50 + 10 + 110 + 12 ms, none of it in a slow frame.
+    assert_eq!((wait.slow_share, wait.normal_share), (0.0, 0.236));
+    assert!(report.hotspots.iter().all(|hotspot| !hotspot.frame.starts_with("ntdll")), "own code goes first");
+    let data = report.to_event_data(33.3);
+    assert!(data["frames"].is_null());
+    assert_eq!(data["hotspots"].as_array().unwrap().len(), 10);
+}

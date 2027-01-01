@@ -46,7 +46,7 @@ pub fn digest_line(digest: &Value) -> Option<String> {
     let frames = &digest["frames"];
     if let Some(count) = frames["count"].as_u64() {
         let _ = write!(line, ", {count} frames");
-        for (field, name) in [("p95_ms", "p95"), ("max_ms", "slowest")] {
+        for (field, name) in [("p50_ms", "p50"), ("p95_ms", "p95"), ("max_ms", "slowest")] {
             if let Some(ms) = frames[field].as_f64() {
                 let _ = write!(line, ", {name} {ms:.1} ms");
             }

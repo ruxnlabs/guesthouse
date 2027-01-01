@@ -581,13 +581,15 @@ guesthouse-vm exec NAME --timeout 60s --lens --lens-pdb-path 'C:\game\pdb' -- 'C
 ```
 
 ```text
-guesthouse-vm: Lens: frame_stall in game.exe!Tick, 3480 frames, p95 16.9 ms, slowest 48.5 ms, 3 slow
+guesthouse-vm: Lens: frame_stall in game.exe!Tick, 3480 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow
 ```
 
 - `--lens` alone is `--lens auto`: a guest that can't do it, as a Linux one, runs the command without it. With `--lens on` nothing is started there, and the error is `start_failed`. Without the option, or with `--lens off`, nothing is watched.
 - The first word is what stood out most: `crash`, `gpu_stall`, `vram_cap`, `hang`, `frame_stall`, or `quiet` for none of them. It is `unknown` if nothing was seen but not everything could be watched.
 - `--lens-pdb-path` names a folder in the guest with the program's `.pdb` files, or one such file, so that functions have their names. It can be given up to 8 times, and turns `--lens` on by itself. It has to be a path on a drive of the guest, such as `C:\game\pdb`. Nothing is looked up over the network.
 - For a crash, Windows has to write a dump, which it doesn't by itself. While the command runs, the guest has Windows write a small one for programs with the names of the command's own, in `%LOCALAPPDATA%\CrashDumps` of the user. Windows keeps the last 10 of a program. If the command itself ends with the crash, `dump_path` in `--json` says which file it is. If `LocalDumps` is set up in the guest's registry already, that setting counts and stays as it is. Don't set it up with a command that runs with `--lens`, as it wouldn't outlast a restart of Windows.
+- A program that draws no frames on the screen, as one that only computes, has a `frame.profile` in `--json` too, if it ran long enough for one. Its `frames` is `null`, and its `hotspots` are what took the most time in the whole run.
+- `frame.profile` also says if its data has gaps: `events_lost` and `dropped_buffers` are what Windows lost as it was too busy, and `cap_drops` is what came after the run had as many events of a kind as the guest keeps. Times and hotspots are then of a part of the run. `lens_events_dropped` counts all three too.
 - With `--json` there is no such line, and the object has all of it: `lens_digest`, the events behind it in `lens_events`, how many of them were left out in `lens_events_dropped`, and the guest's clock in `clock_sync`. They hold names of programs and functions of the guest. All of it is the guest's word: each event has `source` as `guest`, and an `id` that no event of the host's own log has.
 
 On macOS, `exec` and `cp` use only the owner-only (`0600`) `<run_dir>/agent-v2.sock` served by `guesthouse-bus-helper agent-broker` from `guesthouse-vmm`'s `--virtio-serial-session-port com.ruxn.guesthouse.agent.v2=<run_dir>/agent-v2g.sock`, with no TCP or SSH fallback (exiting `125` when unavailable). Because it travels over virtio-serial rather than guest networking, it keeps working when the machine runs with `network none` / `off`.

@@ -221,11 +221,11 @@ fn a_digest_is_one_line_with_what_it_has() {
     assert_eq!(line(crash).unwrap(), "crash 0xC0000005 in game.exe!Tick");
     let stall = json!({
         "signal": "frame_stall",
-        "frames": {"count": 120, "p95_ms": 16.94, "max_ms": 48.5, "spikes": 3},
+        "frames": {"count": 120, "p50_ms": 16.62, "p95_ms": 16.94, "max_ms": 48.5, "spikes": 3},
         "vram": {"peak_mb": 900, "cap_mb": 1024},
     });
     assert_eq!(
         line(stall).unwrap(),
-        "frame_stall, 120 frames, p95 16.9 ms, slowest 48.5 ms, 3 slow, video memory up to 900 MB of 1024 MB"
+        "frame_stall, 120 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow, video memory up to 900 MB of 1024 MB"
     );
 }

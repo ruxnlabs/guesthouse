@@ -4,6 +4,7 @@
 //! (`duration_ms > slow_frame_ms`, default `33.3 ms`) vs normal frames, ranking own-code hotspots
 //! strictly ahead of system/`<unknown>` frames and ordering each tier by slow-frame excess
 //! (`(slow_share - normal_share).max(0.0)`), breaking ties by slow-frame total (`on_ms + off_ms`).
+//! Without any frame, as in a program that draws off-screen, they go by their time in the whole run.
 
 use crate::frames::{FrameName, UNKNOWN_FRAME, is_system_frame};
 use guesthouse_guest_exec::{DigestFrames, DigestHotspot};
@@ -12,6 +13,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub const DEFAULT_SLOW_FRAME_MS: f64 = 33.3;
+/// The most hotspots that are kept of a program that drew no frames.
+const MAX_HOTSPOTS_WITHOUT_FRAMES: usize = 10;
 
 /// One completed frame interval in guest QPC-normalized nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +164,7 @@ impl FrameProfileReport {
             "slow_frame_ms": round1(slow_frame_ms),
             "frames": self.frames.as_ref().map(|f| json!({
                 "count": f.count,
+                "p50_ms": f.p50_ms,
                 "p95_ms": f.p95_ms,
                 "max_ms": f.max_ms,
                 "spikes": f.spikes,
@@ -227,14 +231,14 @@ impl FrameCorrelator {
 
     pub fn analyze(&self) -> FrameProfileReport {
         if self.frames.is_empty() {
-            return FrameProfileReport::default();
+            return self.analyze_without_frames();
         }
         let mut durations_ms: Vec<f64> = self.frames.iter().map(|f| f.duration_ms()).collect();
         durations_ms.sort_by(f64::total_cmp);
         let count = durations_ms.len() as u64;
         let max_ms = round1(*durations_ms.last().unwrap_or(&0.0));
-        let p95_idx = ((durations_ms.len() as f64 * 0.95).ceil() as usize).saturating_sub(1);
-        let p95_ms = round1(durations_ms[p95_idx.min(durations_ms.len() - 1)]);
+        let p50_ms = round1(nearest_rank(&durations_ms, 50));
+        let p95_ms = round1(nearest_rank(&durations_ms, 95));
 
         let mut slow_windows = Vec::new();
         let mut normal_windows = Vec::new();
@@ -247,7 +251,8 @@ impl FrameCorrelator {
         }
         let spikes = slow_windows.len() as u64;
         let normal_count = normal_windows.len() as u64;
-        let frames_summary = DigestFrames { count, p95_ms: Some(p95_ms), max_ms: Some(max_ms), spikes };
+        let frames_summary =
+            DigestFrames { count, p50_ms: Some(p50_ms), p95_ms: Some(p95_ms), max_ms: Some(max_ms), spikes };
 
         let slow_index = WindowIndex::new(slow_windows);
         let normal_index = WindowIndex::new(normal_windows);
@@ -325,6 +330,44 @@ impl FrameCorrelator {
             normal_frame_count: normal_count,
         }
     }
+
+    /// A program that drew nothing has no slow frames to tell apart, so this is what took the most time in all.
+    /// All of that time counts as normal: `slow_share` is `0` and `normal_share` the part of the whole.
+    fn analyze_without_frames(&self) -> FrameProfileReport {
+        let mut buckets: HashMap<&str, (f64, f64)> = HashMap::new();
+        for sample in &self.samples {
+            buckets.entry(&*sample.frame).or_default().0 += sample.weight_ms;
+        }
+        for span in &self.off_cpu {
+            buckets.entry(&*span.frame).or_default().1 += (span.end_ns - span.start_ns) as f64 / 1_000_000.0;
+        }
+        let total_ms: f64 = buckets.values().map(|(on_ms, off_ms)| on_ms + off_ms).sum();
+        let mut hotspots: Vec<CorrelatedHotspot> = buckets
+            .into_iter()
+            .map(|(frame, (on_ms, off_ms))| CorrelatedHotspot {
+                frame: frame.to_owned(),
+                on_ms: round1(on_ms),
+                off_ms: round1(off_ms),
+                slow_share: 0.0,
+                normal_share: if total_ms > 0.0 { round3((on_ms + off_ms) / total_ms) } else { 0.0 },
+            })
+            .filter(|hotspot| hotspot.on_ms + hotspot.off_ms > 0.0)
+            .collect();
+        hotspots.sort_by(|a, b| {
+            is_own_hotspot(&b.frame)
+                .cmp(&is_own_hotspot(&a.frame))
+                .then_with(|| (b.on_ms + b.off_ms).total_cmp(&(a.on_ms + a.off_ms)))
+                .then_with(|| a.frame.cmp(&b.frame))
+        });
+        hotspots.truncate(MAX_HOTSPOTS_WITHOUT_FRAMES);
+        FrameProfileReport { hotspots, ..FrameProfileReport::default() }
+    }
+}
+
+/// The value at this percentile of `sorted`, which has at least one.
+fn nearest_rank(sorted: &[f64], percent: usize) -> f64 {
+    let rank = (sorted.len() * percent).div_ceil(100).max(1);
+    sorted[rank.min(sorted.len()) - 1]
 }
 
 /// Sorted frame-window index with prefix-maximum `end_ns` enabling `O(log W)` point queries and

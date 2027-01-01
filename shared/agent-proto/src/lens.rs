@@ -184,6 +184,12 @@ pub struct DigestFrames {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_finite_f64"
     )]
+    pub p50_ms: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
     pub p95_ms: Option<f64>,
     #[serde(
         default,
@@ -198,6 +204,7 @@ pub struct DigestFrames {
 impl PartialEq for DigestFrames {
     fn eq(&self, other: &Self) -> bool {
         self.count == other.count
+            && opt_canonical_f64_bits(self.p50_ms) == opt_canonical_f64_bits(other.p50_ms)
             && opt_canonical_f64_bits(self.p95_ms) == opt_canonical_f64_bits(other.p95_ms)
             && opt_canonical_f64_bits(self.max_ms) == opt_canonical_f64_bits(other.max_ms)
             && self.spikes == other.spikes
@@ -331,7 +338,7 @@ mod tests {
         let parsed: LensDigest = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             parsed.frames,
-            Some(DigestFrames { count: big, p95_ms: None, max_ms: Some(48.5), spikes: big })
+            Some(DigestFrames { count: big, p50_ms: None, p95_ms: None, max_ms: Some(48.5), spikes: big })
         );
         assert_eq!(
             parsed.hotspots,
@@ -343,6 +350,7 @@ mod tests {
             vec![DigestAlloc { frame: "game.exe!Alloc".into(), mb: 128, count: big }]
         );
         let encoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!encoded.contains("p50_ms"), "{encoded}");
         assert!(!encoded.contains("p95_ms"), "{encoded}");
         assert!(!encoded.contains("off_ms"), "{encoded}");
         assert!(!encoded.contains("peak_mb"), "{encoded}");
