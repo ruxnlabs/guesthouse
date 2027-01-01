@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 /// How long QEMU may take to take a connection. It takes one as soon as it sees it.
 const ACCEPT_PATIENCE: Duration = Duration::from_secs(2);
 const LOOK_AGAIN: Duration = Duration::from_millis(5);
+/// How long a socket that was just taken may be missing among the open files of who took it. The kernel puts
+/// it there last, and its table of sockets has it before.
+const OPEN_FILE_PATIENCE: Duration = Duration::from_millis(200);
 
 /// One port of one machine's guest, as this PC reaches it.
 #[derive(Debug, Clone)]
@@ -117,8 +120,12 @@ impl GuestEnd {
         let stream = TcpStream::connect_timeout(&address, patience)?;
         let local = stream.local_addr()?.port();
         let taken = self.taken_by(&stream, port, local)?;
-        if !self.holds(qemu, port, taken) {
-            return Err(refused("the port is not the machine's QEMU's"));
+        let end = Instant::now() + OPEN_FILE_PATIENCE;
+        while !self.holds(qemu, port, taken) {
+            if Instant::now() >= end {
+                return Err(refused("the port is not the machine's QEMU's"));
+            }
+            thread::sleep(LOOK_AGAIN);
         }
         Ok(stream)
     }
@@ -525,6 +532,32 @@ mod tests {
         stream.write_all(b"hello").unwrap();
         drop(stream);
         assert_eq!(guest.join().unwrap(), "hello");
+    }
+
+    /// As when the kernel is held up between the two.
+    #[test]
+    fn a_socket_that_was_just_taken_may_come_to_the_open_files_a_moment_later() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let vm = machine(&context, "vm");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _qemu = act_as_qemu(&context, &vm, None, &[(AGENT, port)]);
+        let files = context.processes.join(format!("{}/fd", std::process::id()));
+        fs::remove_file(&files).unwrap();
+        fs::create_dir(&files).unwrap();
+        let guest = thread::spawn(move || {
+            let taken = listener.accept().unwrap().0;
+            thread::sleep(Duration::from_millis(50));
+            let socket = fs::read_link(format!("/proc/self/fd/{}", taken.as_raw_fd())).unwrap();
+            symlink(socket, files.join("9")).unwrap();
+            taken
+        });
+        assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(1)).is_ok());
+        guest.join().unwrap();
     }
 
     #[test]
