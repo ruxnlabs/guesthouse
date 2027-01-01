@@ -5,11 +5,12 @@
 use crate::lens_log::{monotonic_raw_ns, now_ns};
 pub use guesthouse_lens_l0::{
     AskDepth, AskError, AskSummary, CLOCK_FLAG_HAS_COUNTER_OFFSET, ClockLine, GPU_HDR_FLAG_KOSM_READY,
-    GpuRingBody, GpuRingError, GpuRingHeader, GpuRingRecord, KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE,
-    KOSM_HOST_LENS_DEEP, KOSM_HOST_LENS_LIGHT, KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_OFF, KOSM_HOST_LENS_PART,
-    KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_PASS_HELPER, KOSM_HOST_LENS_PASS_MIXED, KOSM_HOST_LENS_PIPE,
-    KOSM_HOST_LENS_PIPE_FAILED, KOSM_HOST_LENS_PIPE_WAIT, KOSM_HOST_LENS_RENDER, KOSM_HOST_LENS_SHOW,
-    KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_SKIP, KOSM_HOST_LENS_SKIP_GROUP, KOSM_HOST_LENS_SKIP_INSTANCE,
+    GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE, GpuRingBody, GpuRingError, GpuRingHeader, GpuRingRecord,
+    KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_COMPUTE, KOSM_HOST_LENS_DEEP, KOSM_HOST_LENS_LIGHT,
+    KOSM_HOST_LENS_MESH, KOSM_HOST_LENS_OFF, KOSM_HOST_LENS_PART, KOSM_HOST_LENS_PASS,
+    KOSM_HOST_LENS_PASS_HELPER, KOSM_HOST_LENS_PASS_MIXED, KOSM_HOST_LENS_PIPE, KOSM_HOST_LENS_PIPE_FAILED,
+    KOSM_HOST_LENS_PIPE_WAIT, KOSM_HOST_LENS_RENDER, KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN,
+    KOSM_HOST_LENS_SKIP, KOSM_HOST_LENS_SKIP_GROUP, KOSM_HOST_LENS_SKIP_INSTANCE,
     KOSM_HOST_LENS_SKIP_LIBRARY, KOSM_HOST_LENS_SKIP_MULTI, KOSM_HOST_LENS_SKIP_PIPELINE,
     KOSM_HOST_LENS_SKIP_RENDER, KOSM_HOST_LENS_WAIT, KosmLensRow, LENS_ASK_FILE, LENS_GPU_DEFAULT_CAPACITY,
     LENS_GPU_FILE, ParsedGpuRing,
@@ -140,6 +141,37 @@ impl LensAskHost {
     }
 }
 
+/// Outcome of waiting for `guesthouse-pvg-host` to acknowledge an activation or end-of-command
+/// flush in `<run_dir>/lens-gpu.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeWait {
+    /// Helper acknowledged the requested sequence cleanly (and for end flush, emptied the queue).
+    Acknowledged,
+    /// Helper acknowledged the sequence, but the drain hit its batch cap or a write error before
+    /// emptying the dylib queue.
+    Incomplete,
+    /// Timed out waiting for the helper to publish the acknowledgment.
+    TimedOut,
+    /// Wait skipped immediately because `lens-gpu.bin` is absent (older helper), no Kosmodrom row
+    /// drainer is active (`GPU_HDR_FLAG_KOSM_READY` clear), or the helper process is gone.
+    Skipped,
+}
+
+impl HandshakeWait {
+    pub const fn is_acknowledged(self) -> bool {
+        matches!(self, Self::Acknowledged)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Incomplete => "incomplete",
+            Self::TimedOut => "timed_out",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 /// Active lease held by `guesthouse-vm exec --lens` or `mcp-agent` on `<run_dir>/lens-ask`.
 ///
 /// Renewed automatically while alive and removed cleanly on drop; if the CLI is killed with
@@ -148,6 +180,7 @@ pub struct LensAskLease {
     file: Arc<File>,
     lease_id: u64,
     initial_seq: u64,
+    always_on: bool,
     depth: AskDepth,
     pid: u32,
     ttl_ns: u64,
@@ -180,13 +213,14 @@ impl LensAskLease {
         let lease_id = next_lease_id();
         let client_pid = std::process::id();
         let ttl_ns = ttl_ns.max(1);
-        let initial_seq = match upsert_lease_file(&file, lease_id, depth, pid, client_pid, ttl_ns)? {
-            UpsertOutcome::Acquired(seq) => seq,
-            UpsertOutcome::UnsupportedVersion => return Ok(None),
-            UpsertOutcome::TableFull => {
-                return Err(io::Error::new(ErrorKind::WouldBlock, "lens-ask lease table is full"));
-            }
-        };
+        let (initial_seq, always_on) =
+            match upsert_lease_file(&file, lease_id, depth, pid, client_pid, ttl_ns)? {
+                UpsertOutcome::Acquired { seq, always_on } => (seq, always_on),
+                UpsertOutcome::UnsupportedVersion => return Ok(None),
+                UpsertOutcome::TableFull => {
+                    return Err(io::Error::new(ErrorKind::WouldBlock, "lens-ask lease table is full"));
+                }
+            };
 
         let file = Arc::new(file);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -211,7 +245,7 @@ impl LensAskLease {
             })
             .ok();
 
-        Ok(Some(Self { file, lease_id, initial_seq, depth, pid, ttl_ns, stop, renewer }))
+        Ok(Some(Self { file, lease_id, initial_seq, always_on, depth, pid, ttl_ns, stop, renewer }))
     }
 
     pub fn lease_id(&self) -> u64 {
@@ -220,6 +254,11 @@ impl LensAskLease {
 
     pub fn initial_seq(&self) -> u64 {
         self.initial_seq
+    }
+
+    /// True if `lens-ask` already had `lens-events on` (`always_on`) set when this lease was taken.
+    pub fn always_on(&self) -> bool {
+        self.always_on
     }
 
     /// Renews this lease and bumps `lens-ask`'s sequence counter while keeping the lease active so
@@ -233,16 +272,17 @@ impl LensAskLease {
             std::process::id(),
             self.ttl_ns,
         )? {
-            UpsertOutcome::Acquired(seq) => Ok(Some(seq)),
+            UpsertOutcome::Acquired { seq, .. } => Ok(Some(seq)),
             UpsertOutcome::UnsupportedVersion | UpsertOutcome::TableFull => Ok(None),
         }
     }
 
     /// Waits up to `timeout` for `guesthouse-pvg-host` to acknowledge this lease (and establish
-    /// baselines) in `lens-gpu.bin`'s header with at least the requested depth. Returns immediately
-    /// without sleeping when `lens-gpu.bin` is absent (older helper), the helper is gone, or no
-    /// Kosmodrom drainer is active (`GPU_HDR_FLAG_KOSM_READY` clear).
-    pub fn wait_for_activation(&self, run_dir: &Path, timeout: Duration) -> bool {
+    /// baselines) in `lens-gpu.bin`'s header with at least the requested depth. Returns
+    /// [`HandshakeWait::Skipped`] immediately without sleeping when `lens-gpu.bin` is absent
+    /// (older helper), the helper is gone, or no Kosmodrom drainer is active
+    /// (`GPU_HDR_FLAG_KOSM_READY` clear).
+    pub fn wait_for_activation(&self, run_dir: &Path, timeout: Duration) -> HandshakeWait {
         let wanted_level = self.depth.as_kosm_level();
         wait_for_gpu_header(run_dir, timeout, |hdr| {
             hdr.ack_ask_seq >= self.initial_seq && hdr.last_clock_depth >= wanted_level
@@ -251,14 +291,16 @@ impl LensAskLease {
 
     /// Waits up to `timeout` for `guesthouse-pvg-host` to flush both `lens-events.jsonl` and
     /// `lens-gpu.bin` with a clock line at or after `after_mach_ns` acknowledging `flush_seq`.
-    /// Returns immediately without sleeping if the helper is older or has no Kosmodrom running.
+    /// Returns [`HandshakeWait::Incomplete`] if the helper flagged the drain as capped or failed,
+    /// and [`HandshakeWait::Skipped`] immediately without sleeping if the helper is older or has
+    /// no Kosmodrom running.
     pub fn wait_for_end_flush(
         &self,
         run_dir: &Path,
         flush_seq: u64,
         after_mach_ns: u64,
         timeout: Duration,
-    ) -> bool {
+    ) -> HandshakeWait {
         wait_for_gpu_header(run_dir, timeout, |hdr| {
             hdr.ack_ask_seq >= flush_seq && hdr.last_clock_mach_ns >= after_mach_ns
         })
@@ -324,7 +366,7 @@ fn open_existing_safe(path: &Path, writable: bool) -> io::Result<Option<File>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpsertOutcome {
-    Acquired(u64),
+    Acquired { seq: u64, always_on: bool },
     UnsupportedVersion,
     TableFull,
 }
@@ -351,9 +393,10 @@ fn upsert_lease_file(
         return Ok(UpsertOutcome::TableFull);
     }
     let seq = state.seq;
+    let always_on = state.is_always_on();
     let encoded = encode_ask(&state);
     pwrite_all_raw(fd, 0, &encoded)?;
-    Ok(UpsertOutcome::Acquired(seq))
+    Ok(UpsertOutcome::Acquired { seq, always_on })
 }
 
 fn remove_lease_file(file: &File, lease_id: u64) -> io::Result<()> {
@@ -466,16 +509,29 @@ impl LensGpuWriter {
 
     /// Writes a clock line followed by `rows` into the bounded ring using only `pwrite` syscalls.
     pub fn write_batch(&mut self, clock: ClockLine, rows: &[KosmLensRow]) -> io::Result<()> {
-        self.write_batch_with_ack(clock, rows, 0)
+        self.write_batch_with_status(clock, rows, 0, false)
     }
 
     /// Like [`Self::write_batch`], also publishing `ack_ask_seq` and latest clock metadata in the
     /// header, and accounting for any overflow or write errors into `lost_total`.
     pub fn write_batch_with_ack(
         &mut self,
+        clock: ClockLine,
+        rows: &[KosmLensRow],
+        ack_ask_seq: u64,
+    ) -> io::Result<()> {
+        self.write_batch_with_status(clock, rows, ack_ask_seq, false)
+    }
+
+    /// Writes a batch and, when `ack_ask_seq` advances past the header's current `ack_ask_seq`,
+    /// updates both `ack_ask_seq` and [`GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE`]. Periodic writes
+    /// passing `ack_ask_seq == 0` never clear an incomplete drain flag set by an earlier ack.
+    pub fn write_batch_with_status(
+        &mut self,
         mut clock: ClockLine,
         rows: &[KosmLensRow],
         ack_ask_seq: u64,
+        drain_incomplete: bool,
     ) -> io::Result<()> {
         let cap = self.header.capacity as usize;
         // Always keep the clock line and at most `cap - 1` newest rows if a single batch exceeds capacity.
@@ -530,7 +586,17 @@ impl LensGpuWriter {
         next_header.lost_total = clock.lost_total;
         next_header.last_clock_mach_ns = clock.mach_ns;
         next_header.last_clock_depth = clock.depth;
-        next_header.ack_ask_seq = next_header.ack_ask_seq.max(ack_ask_seq);
+        let effective_incomplete = drain_incomplete || overflow_dropped > 0;
+        if ack_ask_seq > next_header.ack_ask_seq {
+            next_header.ack_ask_seq = ack_ask_seq;
+            if effective_incomplete {
+                next_header.flags |= GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE;
+            } else {
+                next_header.flags &= !GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE;
+            }
+        } else if ack_ask_seq > 0 && ack_ask_seq == next_header.ack_ask_seq && effective_incomplete {
+            next_header.flags |= GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE;
+        }
         if let Err(err) = pwrite_all_raw(fd, 0, &encode_header(&next_header)) {
             self.writer_lost = self.writer_lost.saturating_add(keep_rows.len() as u64);
             return Err(err);
@@ -579,30 +645,42 @@ fn helper_pid_is_gone(pid: u32) -> bool {
     rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-fn wait_for_gpu_header(run_dir: &Path, timeout: Duration, pred: impl Fn(&GpuRingHeader) -> bool) -> bool {
+fn classify_acked_header(hdr: &GpuRingHeader) -> HandshakeWait {
+    if (hdr.flags & GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE) != 0 {
+        HandshakeWait::Incomplete
+    } else {
+        HandshakeWait::Acknowledged
+    }
+}
+
+fn wait_for_gpu_header(
+    run_dir: &Path,
+    timeout: Duration,
+    pred: impl Fn(&GpuRingHeader) -> bool,
+) -> HandshakeWait {
     let Ok(Some(hdr)) = read_gpu_ring_header(run_dir) else {
-        return false;
+        return HandshakeWait::Skipped;
     };
     if (hdr.flags & GPU_HDR_FLAG_KOSM_READY) == 0 || helper_pid_is_gone(hdr.helper_pid) {
-        return false;
+        return HandshakeWait::Skipped;
     }
     if pred(&hdr) {
-        return true;
+        return classify_acked_header(&hdr);
     }
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         thread::sleep(HANDSHAKE_POLL_INTERVAL);
         let Ok(Some(cur)) = read_gpu_ring_header(run_dir) else {
-            return false;
+            return HandshakeWait::Skipped;
         };
         if (cur.flags & GPU_HDR_FLAG_KOSM_READY) == 0 || helper_pid_is_gone(cur.helper_pid) {
-            return false;
+            return HandshakeWait::Skipped;
         }
         if pred(&cur) {
-            return true;
+            return classify_acked_header(&cur);
         }
     }
-    false
+    HandshakeWait::TimedOut
 }
 
 /// Safely reads and validates `<run_dir>/lens-gpu.bin` from another process without blocking the

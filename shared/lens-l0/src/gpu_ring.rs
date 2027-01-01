@@ -60,6 +60,9 @@ pub const KOSM_HOST_LENS_PASS_HELPER: u32 = 1 << 2;
 /// `GpuRingHeader.flags` bit set while `libkosm_host`'s Lens row drainer is active in `pvg-host`.
 /// When clear, the CLI knows no Kosmodrom drainer is running and does not wait on handshakes.
 pub const GPU_HDR_FLAG_KOSM_READY: u32 = 1 << 0;
+/// `GpuRingHeader.flags` bit set when the most recently acknowledged drain (`ack_ask_seq`) hit the
+/// batch cap or a write error before emptying the host dylib queue.
+pub const GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE: u32 = 1 << 1;
 
 /// Exact C layout of `struct kosm_host_lens_row` in `kosm_host.h` (96 bytes).
 #[repr(C)]

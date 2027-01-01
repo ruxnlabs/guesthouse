@@ -6,6 +6,7 @@ use crate::lens::monitor::{
     KOSM_ERR_METAL, KOSM_ERR_NO_MEMORY, KOSM_ERR_TIMEOUT, KOSM_MAGIC, KOSM_STATE_CLOSED, KOSM_STATE_LOST,
     KOSM_STATE_OK,
 };
+use crate::own::MetalMemoryStats;
 use guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE;
 use guesthouse_helper_mac::ram::{Window, for_test};
 use std::fs;

@@ -11,10 +11,11 @@
 
 mod kosm_log;
 mod monitor;
+mod vram;
 
 use crate::display::ShownSurface;
 use crate::guest_memory::GuestMemory;
-use crate::own::{self, MetalMemoryStats};
+use crate::own;
 use guesthouse_helper_mac::environment;
 use guesthouse_helper_mac::lens_ask::{AskDepth, LensAskHost, LensGpuWriter};
 use guesthouse_helper_mac::lens_log::{
@@ -33,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use vram::{VramSampler, process_phys_footprint};
 
 /// Maximum buffered events retained in memory between flushes; oldest entries are dropped when full.
 pub const LENS_EVENT_BUFFER_CAP: usize = 2048;
@@ -86,6 +88,8 @@ struct LensInner {
     ask_state: Mutex<AskTarget>,
     ask_wake: Condvar,
     gpu_ring: Option<Arc<Mutex<LensGpuWriter>>>,
+    #[cfg(test)]
+    fail_next_gpu_write: AtomicBool,
 }
 
 impl LensInner {
@@ -108,6 +112,8 @@ impl LensInner {
             ask_state: Mutex::new(AskTarget::default()),
             ask_wake: Condvar::new(),
             gpu_ring: gpu_ring.map(|w| Arc::new(Mutex::new(w))),
+            #[cfg(test)]
+            fail_next_gpu_write: AtomicBool::new(false),
         }
     }
 
@@ -119,14 +125,19 @@ impl LensInner {
         self.counter_offset_known.load(Ordering::Acquire).then(|| self.counter_offset.load(Ordering::Relaxed))
     }
 
-    fn write_gpu_batch_with_ack(
+    fn write_gpu_batch_with_status(
         &self,
         depth: u32,
         lost_total: u64,
         rows: &[guesthouse_helper_mac::lens_ask::KosmLensRow],
         ack_ask_seq: u64,
-    ) {
-        let Some(ring) = &self.gpu_ring else { return };
+        drain_incomplete: bool,
+    ) -> io::Result<()> {
+        let Some(ring) = &self.gpu_ring else { return Ok(()) };
+        #[cfg(test)]
+        if self.fail_next_gpu_write.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("injected gpu ring write failure"));
+        }
         let (mach_ns, wall_ns) = guesthouse_helper_mac::lens_ask::mach_and_wall_now_ns();
         let (timebase_numer, timebase_denom) = guesthouse_helper_mac::lens_ask::mach_timebase();
         let (counter_offset, flags) = match self.counter_offset() {
@@ -145,7 +156,7 @@ impl LensInner {
             flags,
         };
         let mut writer = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = writer.write_batch_with_ack(clock, rows, ack_ask_seq);
+        writer.write_batch_with_status(clock, rows, ack_ask_seq, drain_incomplete)
     }
 
     fn set_drainer_attached(&self, ready: bool) {
@@ -349,17 +360,25 @@ impl LensHandle {
         let _ = inner.ask_wake.wait_timeout(guard, timeout);
     }
 
-    pub(crate) fn write_gpu_batch_with_ack(
+    pub(crate) fn write_gpu_batch_with_status(
         &self,
         depth: u32,
         lost_total: u64,
         rows: &[guesthouse_helper_mac::lens_ask::KosmLensRow],
         ack_ask_seq: u64,
-    ) {
+        drain_incomplete: bool,
+    ) -> io::Result<()> {
         let Some(inner) = &self.0 else {
-            return;
+            return Ok(());
         };
-        inner.write_gpu_batch_with_ack(depth, lost_total, rows, ack_ask_seq);
+        inner.write_gpu_batch_with_status(depth, lost_total, rows, ack_ask_seq, drain_incomplete)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_gpu_write_for_test(&self) {
+        if let Some(inner) = &self.0 {
+            inner.fail_next_gpu_write.store(true, Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -782,15 +801,11 @@ fn run_flusher(
     always_on: bool,
     sample_interval: Duration,
 ) {
-    // SAFETY: sets QoS class of this background telemetry thread only; no invariants affected.
-    unsafe {
-        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-    }
     let mut batch = Vec::new();
     let mut sampler = VramSampler::new();
     let ask_interval = ASK_POLL_INTERVAL.min(sample_interval);
     let mut next_sample = Instant::now() + sample_interval;
-    let mut next_ask = Instant::now() + ask_interval;
+    let mut next_ask = Instant::now();
     let mut last_ask_seq = 0u64;
 
     let sample_once = |sampler: &mut VramSampler, log: &mut LensLog| {
@@ -881,7 +896,13 @@ fn run_flusher(
                 last_ask_seq = summary.seq;
                 inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
                 if !inner.drainer_attached.load(Ordering::Acquire) {
-                    inner.write_gpu_batch_with_ack(summary.depth.as_kosm_level(), 0, &[], summary.seq);
+                    let _ = inner.write_gpu_batch_with_status(
+                        summary.depth.as_kosm_level(),
+                        0,
+                        &[],
+                        summary.seq,
+                        false,
+                    );
                 }
                 next_sample = now + sample_interval;
             } else if was_recording && !want_recording {
@@ -907,7 +928,13 @@ fn run_flusher(
                 }
                 inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
                 if !inner.drainer_attached.load(Ordering::Acquire) {
-                    inner.write_gpu_batch_with_ack(summary.depth.as_kosm_level(), 0, &[], summary.seq);
+                    let _ = inner.write_gpu_batch_with_status(
+                        summary.depth.as_kosm_level(),
+                        0,
+                        &[],
+                        summary.seq,
+                        false,
+                    );
                 }
             } else {
                 inner.publish_ask_target(summary.depth, summary.pid, summary.seq);
@@ -919,73 +946,6 @@ fn run_flusher(
             sample_once(&mut sampler, &mut log);
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct VramSample {
-    used_bytes: Option<u64>,
-    recommended_max_bytes: Option<u64>,
-    footprint_bytes: Option<u64>,
-    hostmem_bytes: u64,
-}
-
-struct VramSampler {
-    first_sample: bool,
-    last_sample: Option<VramSample>,
-}
-
-impl VramSampler {
-    fn new() -> Self {
-        Self { first_sample: true, last_sample: None }
-    }
-
-    fn sample(
-        &mut self,
-        was_active: bool,
-        hostmem_bytes: u64,
-        metal_stats: impl FnOnce() -> Option<MetalMemoryStats>,
-        phys_footprint: impl FnOnce() -> Option<u64>,
-        mut emit: impl FnMut(LensEvent),
-    ) {
-        let metal = metal_stats();
-        let used_bytes = metal.map(|m| m.current_allocated_bytes);
-        let recommended_max_bytes = metal.map(|m| m.recommended_max_working_set_bytes).filter(|&b| b > 0);
-        let metal_or_hostmem_changed = self.last_sample.is_none_or(|prev| {
-            prev.used_bytes != used_bytes
-                || prev.recommended_max_bytes != recommended_max_bytes
-                || prev.hostmem_bytes != hostmem_bytes
-        });
-        if !self.first_sample && !was_active && !metal_or_hostmem_changed {
-            return;
-        }
-        let footprint_bytes = phys_footprint();
-        let current = VramSample { used_bytes, recommended_max_bytes, footprint_bytes, hostmem_bytes };
-        if self.first_sample || self.last_sample != Some(current) {
-            emit(LensEvent::GpuVram {
-                used_bytes,
-                cap_bytes: None,
-                recommended_max_bytes,
-                footprint_bytes,
-                hostmem_bytes,
-            });
-            self.last_sample = Some(current);
-            self.first_sample = false;
-        }
-    }
-}
-
-fn process_phys_footprint() -> Option<u64> {
-    // SAFETY: `rusage_info_v2` is a plain C struct; zero-initialization is valid.
-    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is valid writable storage for `RUSAGE_INFO_V2` for our own PID.
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V2,
-            (&raw mut info).cast::<libc::rusage_info_t>(),
-        )
-    };
-    (rc == 0).then_some(info.ri_phys_footprint)
 }
 
 #[cfg(test)]

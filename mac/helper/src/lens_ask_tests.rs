@@ -42,7 +42,7 @@ fn concurrent_leases_do_not_disable_each_other_and_killed_lease_expires() {
     let file = open_existing_safe(&dir.join(LENS_ASK_FILE), true).unwrap().unwrap();
     assert!(matches!(
         upsert_lease_file(&file, 9999, AskDepth::Light, 0, 123, 80_000_000).unwrap(),
-        UpsertOutcome::Acquired(_)
+        UpsertOutcome::Acquired { .. }
     ));
     assert_eq!(host.poll().depth, AskDepth::Light);
     thread::sleep(Duration::from_millis(110));
@@ -128,16 +128,17 @@ fn handshake_skips_wait_without_kosm_and_writer_tracks_overflow_and_full_ask_tab
     let dir = temp_dir("handshake-and-loss");
     let _host = LensAskHost::open(&dir, false).unwrap();
 
-    // No lens-gpu.bin -> wait_for_activation returns immediately (0 ms wait).
+    // No lens-gpu.bin -> wait_for_activation returns Skipped immediately (0 ms wait).
     let lease = LensAskLease::acquire(&dir, AskDepth::Light, 0).unwrap().unwrap();
+    assert!(!lease.always_on());
     let t0 = Instant::now();
-    assert!(!lease.wait_for_activation(&dir, Duration::from_millis(200)));
+    assert_eq!(lease.wait_for_activation(&dir, Duration::from_millis(200)), HandshakeWait::Skipped);
     assert!(t0.elapsed() < Duration::from_millis(50));
 
     // lens-gpu.bin present WITHOUT GPU_HDR_FLAG_KOSM_READY -> still skips wait immediately.
     let mut writer = LensGpuWriter::open_with_capacity(&dir, 4).unwrap();
     let t1 = Instant::now();
-    assert!(!lease.wait_for_activation(&dir, Duration::from_millis(200)));
+    assert_eq!(lease.wait_for_activation(&dir, Duration::from_millis(200)), HandshakeWait::Skipped);
     assert!(t1.elapsed() < Duration::from_millis(50));
 
     // Once Kosmodrom marks ready and acknowledges `initial_seq`, handshake succeeds.
@@ -153,19 +154,36 @@ fn handshake_skips_wait_without_kosm_and_writer_tracks_overflow_and_full_ask_tab
         depth: KOSM_HOST_LENS_LIGHT,
         flags: 0,
     };
-    // Writing 6 rows into a 4-slot ring drops 3 rows from the batch and records them in lost_total.
+    // Writing 6 rows into a 4-slot ring drops 3 rows from the batch, records them in lost_total,
+    // and marks that ack incomplete so a caller never mistakes an overflowed flush for complete.
     let rows = vec![KosmLensRow { kind: 1, pid: 1, ..KosmLensRow::default() }; 6];
     writer.write_batch_with_ack(clock, &rows, lease.initial_seq()).unwrap();
     assert_eq!(writer.writer_lost(), 3);
-    assert!(lease.wait_for_activation(&dir, Duration::from_millis(200)));
+    assert_eq!(lease.wait_for_activation(&dir, Duration::from_millis(200)), HandshakeWait::Incomplete);
 
+    // Subsequent clean flush with a higher sequence clears the incomplete flag.
     let flush_seq = lease.request_flush().unwrap().unwrap();
     let mut end_clock = clock;
     end_clock.mach_ns = 9_000;
     writer.write_batch_with_ack(end_clock, &[], flush_seq).unwrap();
-    assert!(lease.wait_for_end_flush(&dir, flush_seq, 9_000, Duration::from_millis(200)));
+    assert_eq!(
+        lease.wait_for_end_flush(&dir, flush_seq, 9_000, Duration::from_millis(200)),
+        HandshakeWait::Acknowledged
+    );
+
+    // An explicitly flagged incomplete flush is NOT cleared by periodic ack_ask_seq == 0 writes.
+    let flush_seq2 = lease.request_flush().unwrap().unwrap();
+    end_clock.mach_ns = 12_000;
+    writer.write_batch_with_status(end_clock, &[], flush_seq2, true).unwrap();
+    end_clock.mach_ns = 13_000;
+    writer.write_batch(end_clock, &[]).unwrap();
+    assert_eq!(
+        lease.wait_for_end_flush(&dir, flush_seq2, 12_000, Duration::from_millis(200)),
+        HandshakeWait::Incomplete
+    );
     let parsed = read_lens_gpu_ring(&dir).unwrap().unwrap();
     assert_eq!(parsed.header.lost_total, 3);
+    assert_ne!(parsed.header.flags & GPU_HDR_FLAG_LAST_DRAIN_INCOMPLETE, 0);
 
     // Filling all 16 lease slots causes the 17th acquire to return Err(WouldBlock) (not silent None).
     let mut extra = Vec::new();
