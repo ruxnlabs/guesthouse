@@ -120,9 +120,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.gpu_addresses.guest_reach() / 4 * PROCESS_ADDRESS_QUARTERS
     }
 
-    /// Whether reserving `size` more bytes in a space would pass a process's share of addresses.
+    /// Whether reserving `size` more bytes in a space would pass a process's share of addresses. A range
+    /// it has for several adapters counts once.
     pub(crate) fn address_share_passed(&self, space: SpaceId, size: u64) -> bool {
-        let held = self.reserved_addresses.iter().filter(|range| range.space == space);
+        let held = self.reserved_addresses.iter().filter(|range| range.space == space && !range.again);
         let held = held.map(|range| range.size).fold(0, u64::saturating_add);
         held.saturating_add(size) > self.process_address_share()
     }

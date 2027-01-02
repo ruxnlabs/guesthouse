@@ -127,6 +127,8 @@ pub struct ReservedRange {
     pub space: SpaceId,
     /// At an address the guest asked for and not one handed out, so it goes back differently.
     pub placed: bool,
+    /// The space had this very range already, for another of the adapters the guest sees.
+    pub again: bool,
     /// What the guest said the range is for. Plain memory mapped here is used that way, whatever
     /// the heap it comes from was made as.
     pub view: RangeView,

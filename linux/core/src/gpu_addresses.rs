@@ -89,7 +89,8 @@ pub struct Window {
 impl Window {
     pub const ANYWHERE: Self = Self { from: 0, to: u64::MAX };
 
-    fn holds(&self, base: u64, size: u64) -> bool {
+    /// Whether all of `base..base + size` lies in it.
+    pub fn holds(&self, base: u64, size: u64) -> bool {
         base >= self.from && size <= self.to.saturating_sub(base)
     }
 

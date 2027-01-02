@@ -93,6 +93,22 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         None
     }
 
+    /// Whether the guest asks for a range it chose and already holds in `space`, for another of the
+    /// adapters it sees: see [`Backend::one_range_for_every_adapter`]. Only a compute runtime will have
+    /// that place and no other: it gives no window, or one the range isn't in. Direct3D's drivers give
+    /// the window the range lies in as well, and go on without it when they are refused.
+    fn reserved_for_another_adapter(&self, request: &ReserveRequest, space: SpaceId) -> bool {
+        let size = request.size.checked_next_multiple_of(PAGE_SIZE);
+        let no_window = (request.lowest, request.limit) == (0, 0);
+        self.backend.one_range_for_every_adapter()
+            && request.base != 0
+            && (no_window || !window_of(request).holds(request.base, request.size))
+            && self.reserved_addresses.iter().any(|range| {
+                let same = range.address == request.base && Some(range.size) == size;
+                range.space == space && range.placed && same
+            })
+    }
+
     fn place(&mut self, base: u64, size: u64) -> u64 {
         self.gpu_addresses.place(base, size);
         base
@@ -180,8 +196,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let (protection, driver_protection) = ReserveRequest::protections(message).unwrap_or_default();
         let view = RangeView { surface: self.described_surface(process, request.size), driver_protection };
         let align = if request.base == 0 { ALLOCATION_ALIGN } else { PAGE_SIZE };
+        // The same range again takes no more addresses.
+        let again = self.reserved_for_another_adapter(&request, space);
         let room = self.reserved_addresses.len() < super::limits::MOST_RESERVED_RANGES
-            && !self.address_share_passed(space, request.size);
+            && (again || !self.address_share_passed(space, request.size));
         let mut refused = None;
         let found = if !room {
             refused = Some("reservation limit reached");
@@ -199,6 +217,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     }
                     found
                 }
+                base if again => Some((self.place(base, size), true)),
                 base => match self.place_at_conflict(base, size, space) {
                     Some(why) => {
                         refused = Some(why);
@@ -207,7 +226,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     None => Some((self.place(base, size), true)),
                 },
             };
-            placed.map(|(address, placed)| ReservedRange { address, size, space, placed, view })
+            placed.map(|(address, placed)| ReservedRange { address, size, space, placed, again, view })
         };
         let address = found.map_or(NO_ADDRESS, |range| range.address);
         log::debug!(
@@ -234,7 +253,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let address = freed_address(message)?;
         let space = self.space_for(MessageHeader::process_of(message)?)?;
         let held = |range: &ReservedRange| range.address == address && range.space == space;
-        if let Some(index) = self.reserved_addresses.iter().position(held) {
+        // The last first, so the range counts for as long as any adapter has it.
+        if let Some(index) = self.reserved_addresses.iter().rposition(held) {
             let range = self.reserved_addresses.remove(index);
             self.defer(DeferredAction::GiveBackReserved(range));
         }

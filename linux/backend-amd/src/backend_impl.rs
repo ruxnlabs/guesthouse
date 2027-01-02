@@ -5,6 +5,13 @@ impl Backend for AmdBackend {
         card.vendor == AMD_VENDOR
     }
 
+    /// AMD's OpenCL driver sets a range aside for shared virtual memory on every adapter it finds, and
+    /// moves on through the address space until all of them take one. Refused each time, it came out
+    /// with no range and went on as if it had one: a program that used the memory crashed.
+    fn one_range_for_every_adapter(&self) -> bool {
+        true
+    }
+
     fn hold_freed_gpu_addresses(&self) -> Option<Duration> {
         self.hold_freed
     }
