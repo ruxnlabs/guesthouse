@@ -183,6 +183,14 @@ public static class Probe {
     // The kernel's items, and the buffer's ints: item i writes i + 1.
     const int Items = 64;
 
+    // CL_DEVICE_TYPE_GPU. A driver that runs its kernels on the processor says another type.
+    const ulong Gpu = 1 << 2;
+
+    // The device being tried, so how far it got can say whose it is. The platform's name is in it, as
+    // one that runs OpenCL on another API gives the vendor of the card below it.
+    static string device;
+    static void Reached(string layer) { Rep.Reached(layer + " on " + device); }
+
     // The first item whose value isn't what the kernel writes, or -1 if every one is.
     static int Wrong(byte[] data) {
         for (int i = 0; i < Items; i++) if (BitConverter.ToInt32(data, i * 4) != i + 1) return i;
@@ -203,10 +211,11 @@ public static class Probe {
         Rep.Line("   clGetDeviceInfo(" + label + ") = " + e + (e == 0 ? " \"" + text + "\"" : ""));
         return text;
     }
-    static void DeviceNumber(IntPtr device, uint what, string label) {
+    static ulong DeviceNumber(IntPtr device, uint what, string label) {
         byte[] b = new byte[8]; UIntPtr ret;
         int e = clGetDeviceInfo(device, what, (UIntPtr)8, b, out ret);
         Rep.Line("   clGetDeviceInfo(" + label + ") = " + e + (e == 0 ? " " + BitConverter.ToUInt64(b, 0) + " (" + ret + " bytes)" : ""));
+        return e == 0 ? BitConverter.ToUInt64(b, 0) : 0;
     }
 
     static void UseDevice(IntPtr device) {
@@ -216,7 +225,7 @@ public static class Probe {
         IntPtr context = clCreateContext(IntPtr.Zero, 1, list, IntPtr.Zero, IntPtr.Zero, out err);
         Rep.Line("   <- clCreateContext = " + err + (context != IntPtr.Zero ? " (context)" : " (null)"));
         if (context == IntPtr.Zero) return;
-        Rep.Reached("context");
+        Reached("context");
         Rep.Line("   -> clCreateCommandQueue");
         IntPtr queue = clCreateCommandQueue(context, device, 0, out err);
         Rep.Line("   <- clCreateCommandQueue = " + err + (queue != IntPtr.Zero ? " (queue)" : " (null)"));
@@ -230,7 +239,7 @@ public static class Probe {
             Rep.Line("   -> clBuildProgram");
             int built = clBuildProgram(program, 1, list, null, IntPtr.Zero, IntPtr.Zero);
             Rep.Line("   <- clBuildProgram = " + built);
-            if (built == 0) Rep.Reached("program built");
+            if (built == 0) Reached("program built");
             byte[] log = new byte[2048]; UIntPtr ret;
             int le = clGetProgramBuildInfo(program, device, 0x1183, (UIntPtr)2048, log, out ret);
             if (le == 0 && Rep.Ascii(log, 0, 2048).Length > 0) Rep.Line("      build log: " + Rep.Ascii(log, 0, 2048).Replace("\n", " "));
@@ -256,18 +265,18 @@ public static class Probe {
         e = clEnqueueNDRangeKernel(queue, kernel, 1, IntPtr.Zero, new UIntPtr[] { (UIntPtr)Items }, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero);
         Rep.Line("   <- clEnqueueNDRangeKernel = " + e);
         if (e != 0) { clReleaseKernel(kernel); return; }
-        Rep.Reached("kernel enqueued");
+        Reached("kernel enqueued");
         Rep.Line("   -> clFinish");
         e = clFinish(queue);
         Rep.Line("   <- clFinish = " + e);
         if (e != 0) { clReleaseKernel(kernel); return; }
-        Rep.Reached("clFinish returned");
+        Reached("clFinish returned");
         byte[] data = new byte[Items * 4];
         Rep.Line("   -> clEnqueueReadBuffer");
         e = clEnqueueReadBuffer(queue, buffer, 1, UIntPtr.Zero, (UIntPtr)data.Length, data, 0, IntPtr.Zero, IntPtr.Zero);
         Rep.Line("   <- clEnqueueReadBuffer = " + e + (e == 0 ? ", first values " + BitConverter.ToInt32(data, 0) + " " + BitConverter.ToInt32(data, 4)
             + " " + BitConverter.ToInt32(data, 8) + " " + BitConverter.ToInt32(data, 12) + " (1 2 3 4 if the kernel ran)" : ""));
-        if (e == 0) Rep.Reached(Wrong(data) < 0 ? "result right, all " + Items + " values" : "result WRONG from item " + Wrong(data));
+        if (e == 0) Reached(Wrong(data) < 0 ? "result right, all " + Items + " values" : "result WRONG from item " + Wrong(data));
         clReleaseKernel(kernel);
     }
 
@@ -288,7 +297,7 @@ public static class Probe {
             Rep.Line("<- clGetPlatformIDs(list) = " + e);
             for (int p = 0; p < platforms.Length; p++) {
                 Rep.Line("platform " + p);
-                PlatformText(platforms[p], 0x0902, "NAME");
+                string platform = PlatformText(platforms[p], 0x0902, "NAME");
                 PlatformText(platforms[p], 0x0903, "VENDOR");
                 PlatformText(platforms[p], 0x0901, "VERSION");
                 uint devices;
@@ -299,14 +308,17 @@ public static class Probe {
                 IntPtr[] list = new IntPtr[devices];
                 e = clGetDeviceIDs(platforms[p], 0xFFFFFFFFUL, devices, list, out devices);
                 Rep.Line("   <- clGetDeviceIDs(list) = " + e);
-                if (e == 0) Rep.Reached("device");
+                if (e != 0) continue;
                 for (int d = 0; d < list.Length; d++) {
                     Rep.Line("   device " + d);
                     DeviceText(list[d], 0x102B, "NAME");
                     DeviceText(list[d], 0x102C, "VENDOR");
                     DeviceText(list[d], 0x102F, "VERSION");
                     DeviceText(list[d], 0x102D, "DRIVER_VERSION");
-                    DeviceNumber(list[d], 0x1000, "TYPE");
+                    ulong vendor = DeviceNumber(list[d], 0x1001, "VENDOR_ID");
+                    ulong type = DeviceNumber(list[d], 0x1000, "TYPE");
+                    device = ((type & Gpu) != 0 ? "a GPU" : "no GPU") + " of vendor 0x" + vendor.ToString("X4") + ", platform \"" + platform + "\"";
+                    Reached("device");
                     DeviceNumber(list[d], 0x1002, "MAX_COMPUTE_UNITS");
                     DeviceNumber(list[d], 0x101F, "GLOBAL_MEM_SIZE");
                     UseDevice(list[d]);
@@ -685,20 +697,25 @@ foreach ($folder in 'System32', 'SysWOW64') {
 }
 
 # Each probe's furthest layer, for the summary at the end. Direct3D tries every adapter, so for it
-# only a layer reached on Intel's counts.
+# only a layer reached on a card counts, and not one on Microsoft's software adapter. OpenCL tries
+# every device, so each has its own there.
 $summary = New-Object System.Collections.Generic.List[string]
 $reachedMark = 'reached: '
-$intelVendor = 'vendor 0x8086'
+$onCard = ' on vendor 0x(?!1414$)[0-9A-F]+$'
 function Get-Furthest([string]$probe, [string[]]$lines) {
     $reached = @($lines | Where-Object { $_.StartsWith($reachedMark) } | ForEach-Object { $_.Substring($reachedMark.Length) })
     if ($probe -eq 'd3d') {
-        $reached = @($reached | Where-Object { $_.EndsWith($intelVendor) })
-        if ($reached.Count -eq 0) { return "no device on $intelVendor" }
+        $reached = @($reached | Where-Object { $_ -match $onCard })
+        if ($reached.Count -eq 0) { return 'no device on a card' }
         $twelve = @($reached | Where-Object { $_.StartsWith('D3D12') })
         $eleven = @($reached | Where-Object { $_.StartsWith('D3D11') })
         return (@(($twelve | Select-Object -Last 1), ($eleven | Select-Object -Last 1)) | Where-Object { $_ }) -join '; '
     }
     if ($reached.Count -eq 0) { return 'nothing' }
+    if ($probe -eq 'opencl') {
+        $devices = @($reached | Where-Object { $_ -match ' on ' } | Group-Object { ($_ -split ' on ', 2)[1] })
+        if ($devices.Count -gt 0) { return ($devices | ForEach-Object { $_.Group[-1] }) -join '; ' }
+    }
     return $reached[-1]
 }
 

@@ -42,7 +42,10 @@ pub fn amd_driver_version(context: &Context) -> Option<String> {
 pub fn complete_amd_driver(context: &Context) -> Option<String> {
     let folder = amd_driver_folder(context)?;
     if let Err(failure) = add_components(&folder) {
-        return Some(format!("AMD's Vulkan and OpenGL could not be added to its driver: {}", failure.0));
+        return Some(format!(
+            "AMD's Vulkan, OpenGL and OpenCL could not be added to its driver: {}",
+            failure.0
+        ));
     }
     let problem = folder_problem(&folder)?;
     let setup = amd_setup_file(context);
@@ -93,7 +96,7 @@ mod tests {
     }
 
     /// What 0.4.0 left for the newer cards: the user-mode driver's folder alone written down, with
-    /// Vulkan and OpenGL beside it.
+    /// Vulkan, OpenGL and OpenCL beside it.
     #[test]
     fn a_driver_unpacked_before_is_completed_once_and_then_only_looked_at() {
         let scratch = Scratch::new();
@@ -103,7 +106,9 @@ mod tests {
         write_amd_setup(&context, &folder, "32.0.32015.12012").unwrap();
         assert!(!folder.join("atio6axx.dll").exists());
         assert_eq!(complete_amd_driver(&context), None);
-        assert!(folder.join("atio6axx.dll").is_file() && folder.join("amd-vulkan64.json").is_file());
+        for name in ["atio6axx.dll", "amd-vulkan64.json", "amdocl64.dll"] {
+            assert!(folder.join(name).is_file(), "{name}");
+        }
         assert_eq!(complete_amd_driver(&context), None);
         fs::remove_dir_all(scratch.path("amd-driver/WT6A_INF/amdogl")).unwrap();
         fs::remove_file(folder.join("atioglxx.dll")).unwrap();

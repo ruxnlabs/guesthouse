@@ -54,8 +54,8 @@ pub fn write_name(query: &VendorQuery<'_>, out: &mut Vec<u8>) {
 /// "Unknown AMD GPU" when the lookup fails. Programs show that name, as Minecraft and Blender did.
 const CARD_NAME_VALUE: &str = "DriverDesc";
 
-/// The driver paths, the attribute list DXCore asks for, the card's name, and the values the Vulkan
-/// and OpenGL loaders look up. Any other registry name has no answer.
+/// The driver paths, the attribute list DXCore asks for, the card's name, and the values the Vulkan,
+/// OpenGL and OpenCL loaders look up. Any other registry name has no answer.
 pub fn registry(name: &RegistryName, card_name: &str) -> Option<RegistryValue> {
     match name {
         RegistryName::DriverStorePath => {

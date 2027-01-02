@@ -14,8 +14,8 @@ use crate::setup::guest_driver::guest_driver;
 /// The user-mode driver, which every guest set up for AMD got at install.
 const USER_DRIVER: &str = "amdxc64.dll";
 const PLACING: &str = "Giving Windows AMD's driver files it lacks";
-const NOT_PLACED: &str = "Some of AMD's driver files did not reach Windows, so Vulkan or OpenGL may not work. The \
-                          log says which, and the next start tries again.";
+const NOT_PLACED: &str = "Some of AMD's driver files did not reach Windows, so Vulkan, OpenGL or OpenCL may not \
+                          work. The log says which, and the next start tries again.";
 
 /// Any problem is said and doesn't stop the task: Direct3D works without what's missing.
 pub(super) fn complete_host_driver(task: &mut Task) -> Result<()> {
@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_set_up_on_0_4_gets_vulkan_and_opengl_and_nothing_it_has() {
+    fn a_guest_set_up_on_0_4_gets_vulkan_opengl_and_opencl_and_nothing_it_has() {
         let scratch = Scratch::new();
         let (context, guest, machine) = set_up_on_0_4(&scratch, listing);
         let host = RecordingHost::default();
@@ -125,6 +125,11 @@ mod tests {
         let wanted = [
             "\\amd-vulkan32.json",
             "\\amd-vulkan64.json",
+            "\\amd_comgr32.dll",
+            "\\amd_comgr_2.dll",
+            "\\amd_comgr_3.dll",
+            "\\amdocl32.dll",
+            "\\amdocl64.dll",
             "\\amdvlk32.dll",
             "\\amdvlk64.dll",
             "\\atio6axx.dll",

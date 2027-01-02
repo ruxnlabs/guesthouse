@@ -1,24 +1,39 @@
 //! The folder of AMD's driver that the guest gets. The AMD daemon tells Windows where each driver is
 //! by its file name in that one folder, so every file it names has to be in it.
 //!
-//! AMD's package for RDNA1 and RDNA2 keeps them all in the user-mode driver's folder. The package for
-//! RDNA3 and later keeps Vulkan and OpenGL as components of their own, each in a folder beside that
-//! one, which AMD's installer puts in place separately. Their files are added to the user-mode
-//! driver's folder here, so the guest gets one complete folder from either package.
+//! AMD's package for RDNA1 and RDNA2 keeps them in the user-mode driver's folder, all but OpenCL. The
+//! package for RDNA3 and later keeps Vulkan and OpenGL as components of their own too. A component is
+//! in a folder beside that one, which AMD's installer puts in place separately. Their files are added
+//! to the user-mode driver's folder here, so the guest gets one complete folder from either package.
 
 use crate::failure::Result;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-/// The components with folders of their own in the newer cards' package: Vulkan, then OpenGL.
-const COMPONENTS: [&str; 2] = ["amdvlk", "amdogl"];
-/// What a component has only for installing it, which nothing in the guest reads. The older cards'
-/// folder has none of these.
+/// A component with a folder of its own, and the starts of the names of its files the guest gets.
+struct Component {
+    folder: &'static str,
+    wanted: &'static [&'static str],
+}
+
+/// Every file of a component.
+const ALL: &[&str] = &[""];
+/// Vulkan, OpenGL and OpenCL. OpenCL's folder has HIP's runtime as well, which programs look for in
+/// Windows' system folders and would not find here. Of it the guest gets OpenCL's driver and the
+/// compilers the driver loads: `amd_comgr`, whose number in the name differs between the packages,
+/// and `amdhsail`, which only the older cards' has. AMD's installer puts `amd_comgr` in the system
+/// folders, but the driver finds it beside itself, so those stay as they are.
+const COMPONENTS: [Component; 3] = [
+    Component { folder: "amdvlk", wanted: ALL },
+    Component { folder: "amdogl", wanted: ALL },
+    Component { folder: "amdocl", wanted: &["amdocl", "amd_comgr", "amdhsail"] },
+];
+/// What a component has only for installing it, which nothing in the guest reads.
 const INSTALL_ONLY: [&str; 2] = ["inf", "cat"];
 /// Every file the AMD daemon names to Windows: the Direct3D drivers, the kernel driver the adapter is
-/// said to have, and the Vulkan and OpenGL drivers. A test holds the daemon to this list.
-pub const NAMED_FILES: [&str; 13] = [
+/// said to have, and the Vulkan, OpenGL and OpenCL drivers. A test holds the daemon to this list.
+pub const NAMED_FILES: [&str; 15] = [
     "amdxc64.dll",
     "amdxc32.dll",
     "amdxx64.dll",
@@ -32,6 +47,8 @@ pub const NAMED_FILES: [&str; 13] = [
     "atiglpxx.dll",
     "atio6axx.dll",
     "atioglxx.dll",
+    "amdocl64.dll",
+    "amdocl32.dll",
 ];
 /// Vulkan's manifests name the library the loader opens, beside them.
 const VULKAN_MANIFESTS: [&str; 2] = ["amd-vulkan64.json", "amd-vulkan32.json"];
@@ -39,19 +56,27 @@ const SAME_FOLDER: &str = ".\\";
 /// A copy is written under this name first, so a half-made one is never taken for the file.
 const PART: &str = ".part";
 
+impl Component {
+    /// Whether the guest gets the file `name` of this component. Windows' file names ignore case.
+    fn gives(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        let install_only =
+            name.rsplit_once('.').is_some_and(|(_, extension)| INSTALL_ONLY.contains(&extension));
+        !install_only && self.wanted.iter().any(|start| name.starts_with(start))
+    }
+}
+
 /// Adds the files of the components beside `user_driver` to it. A file already there stays, as the
 /// user-mode driver's own copy is the one it was built with. Doing it again changes nothing.
 pub fn add_components(user_driver: &Path) -> Result<()> {
     let Some(driver) = user_driver.parent() else { return Ok(()) };
     for component in COMPONENTS {
-        let Ok(entries) = fs::read_dir(driver.join(component)) else { continue };
+        let Ok(entries) = fs::read_dir(driver.join(component.folder)) else { continue };
         for entry in entries.flatten() {
             let from = entry.path();
-            let install_only = from.extension().is_some_and(|extension| {
-                INSTALL_ONLY.iter().any(|skipped| extension.eq_ignore_ascii_case(skipped))
-            });
             let to = user_driver.join(entry.file_name());
-            if from.is_file() && !install_only && !to.exists() {
+            let given = component.gives(&entry.file_name().to_string_lossy());
+            if given && from.is_file() && !to.exists() {
                 link_or_copy(&from, &to)?;
             }
         }
@@ -99,7 +124,8 @@ pub fn folder_problem(user_driver: &Path) -> Option<String> {
     let missing = missing_files(user_driver);
     (!missing.is_empty()).then(|| {
         format!(
-            "AMD's display driver lacks {}, which Windows is told to load, so Vulkan or OpenGL won't work.",
+            "AMD's display driver lacks {}, which Windows is told to load, so Vulkan, OpenGL or OpenCL \
+             won't work.",
             missing.join(", ")
         )
     })
@@ -119,8 +145,8 @@ pub mod stand_in {
     }
 
     /// The files of each kind, laid out as AMD's packages for 26.10.2 have them: the Direct3D and
-    /// kernel drivers and OpenGL's loaders in the user-mode driver's folder, and Vulkan and OpenGL with
-    /// their install files and a tool both carry.
+    /// kernel drivers and OpenGL's loaders in the user-mode driver's folder, and Vulkan, OpenGL and
+    /// OpenCL with their install files and a tool they all carry.
     const USER_DRIVER_FILES: [&str; 10] = [
         "amdxc64.dll",
         "amdxc32.dll",
@@ -137,9 +163,24 @@ pub mod stand_in {
         ["amdvlk64.dll", "amdvlk32.dll", "vulkan64.dll", "amdvlk.inf", "amdvlk.cat", "regamdcomp.exe"];
     const OPENGL_FILES: [&str; 5] =
         ["atio6axx.dll", "atioglxx.dll", "amdogl.inf", "amdogl.cat", "regamdcomp.exe"];
+    /// OpenCL's folder in either package, with HIP's runtime and a tool.
+    const OPENCL_FILES: [&str; 8] = [
+        "amdocl64.dll",
+        "amdocl32.dll",
+        "amd_comgr32.dll",
+        "amdhip64_6.dll",
+        "clinfo.exe",
+        "amdocl.inf",
+        "amdocl.cat",
+        "regamdcomp.exe",
+    ];
+    /// The compilers the newer cards' OpenCL folder has besides, and the older cards'.
+    const NEWER_COMPILERS: [&str; 2] = ["amd_comgr_2.dll", "amd_comgr_3.dll"];
+    const OLDER_COMPILERS: [&str; 3] = ["amd_comgr_2.dll", "amdhsail64.dll", "amdhsail32.dll"];
 
-    /// Writes the user-mode driver's folder `folder`, with its components beside it or inside it, in
-    /// the display driver's folder `driver` of `scratch`. Each file holds its own path.
+    /// Writes the user-mode driver's folder `folder`, with Vulkan and OpenGL beside it or inside it and
+    /// OpenCL beside it, in the display driver's folder `driver` of `scratch`. Each file holds its own
+    /// path.
     pub fn lay_out_driver(scratch: &Scratch, driver: &str, folder: &str, components_inside: bool) {
         let write = |path: String| {
             scratch.write(&path, &path);
@@ -162,8 +203,10 @@ pub mod stand_in {
         let vulkan = place("amdvlk");
         scratch.write(&format!("{vulkan}/amd-vulkan64.json"), manifest("amdvlk64.dll"));
         scratch.write(&format!("{vulkan}/amd-vulkan32.json"), manifest("amdvlk32.dll"));
-        // OpenCL is a component in both packages, and the daemon names none of its files.
-        write(format!("{driver}/amdocl/amdocl64.dll"));
+        let compilers = if components_inside { &OLDER_COMPILERS[..] } else { &NEWER_COMPILERS[..] };
+        for name in OPENCL_FILES.iter().chain(compilers) {
+            write(format!("{driver}/amdocl/{name}"));
+        }
     }
 }
 
@@ -184,12 +227,13 @@ mod tests {
     }
 
     #[test]
-    fn the_newer_cards_folder_lacks_vulkan_and_opengl_until_their_components_are_added() {
+    fn the_newer_cards_folder_lacks_vulkan_opengl_and_opencl_until_their_components_are_added() {
         let scratch = Scratch::new();
         lay_out_driver(&scratch, NEWER, "B026716", false);
         let folder = scratch.path(&format!("{NEWER}/B026716"));
         let missing = missing_files(&folder);
-        for name in ["amd-vulkan64.json", "amd-vulkan32.json", "atio6axx.dll", "atioglxx.dll"] {
+        for name in ["amd-vulkan64.json", "amd-vulkan32.json", "atio6axx.dll", "atioglxx.dll", "amdocl64.dll"]
+        {
             assert!(missing.contains(&name.to_owned()), "{name} in {missing:?}");
         }
         assert!(folder_problem(&folder).unwrap().contains("atio6axx.dll"));
@@ -197,22 +241,53 @@ mod tests {
         assert_eq!(missing_files(&folder), Vec::<String>::new());
         assert!(folder.join("amdvlk64.dll").is_file() && folder.join("amdvlk32.dll").is_file());
         assert!(folder.join("vulkan64.dll").is_file(), "all of a component, as the older folder has");
-        for left_out in ["amdvlk.inf", "amdvlk.cat", "amdogl.inf", "amdocl64.dll"] {
-            assert!(!folder.join(left_out).exists(), "{left_out}");
+        for name in ["amdocl64.dll", "amdocl32.dll", "amd_comgr_3.dll", "amd_comgr32.dll"] {
+            assert!(folder.join(name).is_file(), "{name}");
+        }
+        let left_out = [
+            "amdvlk.inf",
+            "amdvlk.cat",
+            "amdogl.inf",
+            "amdocl.inf",
+            "amdocl.cat",
+            "amdhip64_6.dll",
+            "clinfo.exe",
+        ];
+        for name in left_out {
+            assert!(!folder.join(name).exists(), "{name}");
         }
         let kept = fs::read_to_string(folder.join("regamdcomp.exe")).unwrap();
         assert!(kept.ends_with("B026716/regamdcomp.exe"), "the folder's own copy stays: {kept}");
     }
 
     #[test]
-    fn the_older_cards_folder_is_complete_as_it_comes_and_stays_as_it_is() {
+    fn the_older_cards_folder_lacks_only_opencl_and_its_compilers() {
         let scratch = Scratch::new();
         lay_out_driver(&scratch, OLDER, "B026715", true);
         let folder = scratch.path(&format!("{OLDER}/B026715"));
         let before = names(&folder);
-        assert_eq!(missing_files(&folder), Vec::<String>::new());
+        assert_eq!(missing_files(&folder), ["amdocl64.dll", "amdocl32.dll"]);
         add_components(&folder).unwrap();
-        assert_eq!(names(&folder), before);
+        assert_eq!(missing_files(&folder), Vec::<String>::new());
+        let added: Vec<String> = names(&folder).difference(&before).cloned().collect();
+        assert_eq!(
+            added,
+            [
+                "amd_comgr32.dll",
+                "amd_comgr_2.dll",
+                "amdhsail32.dll",
+                "amdhsail64.dll",
+                "amdocl32.dll",
+                "amdocl64.dll"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_component_s_file_is_known_in_any_case_of_its_name() {
+        let opencl = &COMPONENTS[2];
+        assert!(opencl.gives("AMDOCL64.DLL") && opencl.gives("amd_comgr_4.dll"));
+        assert!(!opencl.gives("AMDOCL.INF") && !opencl.gives("amd_opencl64.dll"));
     }
 
     #[test]
@@ -232,6 +307,7 @@ mod tests {
         let scratch = Scratch::new();
         lay_out_driver(&scratch, OLDER, "B026715", true);
         let folder = scratch.path(&format!("{OLDER}/B026715"));
+        add_components(&folder).unwrap();
         fs::remove_file(folder.join("amdvlk32.dll")).unwrap();
         assert_eq!(missing_files(&folder), ["amdvlk32.dll"]);
     }
