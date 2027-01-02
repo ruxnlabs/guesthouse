@@ -1,7 +1,7 @@
 //! Tests for guest-placed GPU address reservations.
 
 use super::*;
-use crate::{MemoryLimits, Session};
+use crate::{AddressUse, MemoryLimits, Session};
 use guesthouse_backend_standin::{SparseMemory, StandIn};
 use guesthouse_messages::wire::{set_u32, set_u64, u32_at, u64_at};
 use guesthouse_messages::{Command, HEADER_SIZE, Status};
@@ -256,4 +256,44 @@ fn only_a_range_the_backend_knows_as_a_runtime_s_is_had_again() {
     }
     assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), WANTED);
     assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), 0, "a resource's range, asked for twice");
+}
+
+/// A runtime's range stands in the way of new addresses while its program runs. Once it has ended the
+/// host's own surfaces and other programs' memory can lie there, and not before.
+#[test]
+fn an_ended_runtime_s_range_has_room_for_others_once_no_new_addresses_are_left() {
+    let mut session = session_of_several_adapters();
+    session.backend_mut().run_work = true;
+    let (queue, fence) = create_queue(&mut session);
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, RUNTIME_BASE, 0, 0, 2 * RUNTIME_RANGE), RUNTIME_BASE);
+    }
+    let runtimes = RUNTIME_BASE..RUNTIME_BASE + 2 * RUNTIME_RANGE;
+    // New addresses go past it, up to the last there are, and then whatever it leaves free is used up.
+    let size = 1 << 30;
+    let over = session.take_addresses(RUNTIME_RANGE, AddressUse::Host);
+    assert_eq!(over, Ok(runtimes.end));
+    while let Ok(address) = session.take_addresses(size, AddressUse::Host) {
+        assert!(!runtimes.contains(&address), "{address:#x}");
+    }
+
+    for value in 1..=2 {
+        assert!(session.take_addresses(size, AddressUse::Host).is_err(), "{value}: it is still held");
+        submit(&mut session, queue, value);
+        give_back(&mut session, RUNTIME_BASE, 2 * RUNTIME_RANGE);
+        assert!(session.take_addresses(size, AddressUse::Host).is_err(), "{value}: its work still runs");
+        session.memory_mut().write_u64(fence, value).unwrap();
+        session.run_deferred();
+    }
+
+    // The guest has pages of its own there by now, outside any reservation.
+    let (_, page) = allocate(&mut session, 0x1_0000);
+    assert_eq!(map_at(&mut session, page, RUNTIME_BASE), (RUNTIME_BASE, SUCCESS));
+    let own = session.take_addresses(size, AddressUse::Host).unwrap();
+    assert!(runtimes.contains(&own) && own > RUNTIME_BASE, "{own:#x}");
+    assert_eq!(reserve(&mut session, own, 0, 0, 0x1_0000), 0, "the host's own now");
+    let (_, theirs) = allocate(&mut session, size);
+    let (address, status) = map_at(&mut session, theirs, 0);
+    assert_eq!(status, SUCCESS);
+    assert!(runtimes.contains(&address) && address >= own + size, "{address:#x}");
 }

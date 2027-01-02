@@ -9,7 +9,7 @@ use super::{Handled, Session, answer_status};
 use crate::deferred::DeferredAction;
 use crate::gpu_addresses::{ALLOCATION_ALIGN, AddressUse, GPU_RANGES, Window};
 use crate::tables::{Mapping, ReservedRange};
-use guesthouse_backend::{Backend, GuestMemory, MemoryKind, RangeView, SpaceId};
+use guesthouse_backend::{Backend, BackendError, GuestMemory, MemoryKind, RangeView, SpaceId};
 use guesthouse_messages::address::{PAGE_SIZE, ReserveRequest, freed_address};
 use guesthouse_messages::wire::{align_up, put_u64};
 use guesthouse_messages::{MessageHeader, Status};
@@ -57,6 +57,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn mapped_anywhere(&self) -> Vec<(u64, u64)> {
         let mapped = self.mappings_held().filter(|mapping| mapping.length != 0);
         mapped.map(|mapping| (mapping.address, mapping.address + mapping.length)).collect()
+    }
+
+    /// Addresses the guest has no say in, as [`GpuAddresses::take`] gives them. Once none are new, they
+    /// are some that new ones stepped over, clear of what is mapped in any space.
+    pub(super) fn take_addresses(&mut self, size: u64, usage: AddressUse) -> Result<u64, BackendError> {
+        self.gpu_addresses.take(size, ALLOCATION_ALIGN, usage).or_else(|error| {
+            let mapped = self.mapped_anywhere();
+            self.gpu_addresses.take_skipped(size, ALLOCATION_ALIGN, usage, &mapped).ok_or(error)
+        })
     }
 
     /// Why `base..base + size` cannot be placed in `space`, if anything blocks it.
@@ -132,7 +141,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if !self.gpu_addresses.reaches(window) {
             // Some drivers ask for addresses past what any space here covers, and work anywhere.
             log::warn!("a reservation asked for {window:x?}, past every range, and gets another place");
-            return self.gpu_addresses.take(size, ALLOCATION_ALIGN, usage).ok().map(|base| (base, false));
+            return self.take_addresses(size, usage).ok().map(|base| (base, false));
         }
         let taken = self.taken_in(space);
         let base = self.gpu_addresses.find_gap(window, size, ALLOCATION_ALIGN, &taken)?;
