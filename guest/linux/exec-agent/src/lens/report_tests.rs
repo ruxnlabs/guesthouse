@@ -140,6 +140,78 @@ fn cross_pid_eviction_prefers_retained_presenter_for_digest() {
 }
 
 #[test]
+fn presenter_with_an_interval_leads_over_lone_presents_without_a_false_hang() {
+    const MS: u64 = 1_000_000;
+    let start = 1_000 * MS;
+    let finish = |feed: &FeedCollector| {
+        finalize_linux_result(
+            ReportInput {
+                run_id: "r-lone-presents",
+                depth: LensDepth::Light,
+                slow_frame_ms: 33.3,
+                clock_sync: base_clock(start, start + 10_000 * MS),
+                feed,
+                observed_pids: &[10, 20],
+                proc_names: &BTreeMap::new(),
+                main_pid: Some(10),
+                main_proc: Some("launcher"),
+                exit_code: None,
+                signal: None,
+                error: Some(ExecError::Timeout),
+                hang_sample: None,
+                extra_notes: &[],
+                capture_failed: false,
+                env_conflict: false,
+            },
+            &mut seq_ids(),
+        )
+    };
+    // PID 10 presents three times, each into a new feed file, so no two presents are in a row.
+    // PID 20 presents two in a row, 16 ms apart.
+    let collect = |lone_at: [u64; 3], pair_at: u64| {
+        let mut feed = FeedCollector::default();
+        for (ino, at) in (1u64..).zip(lone_at) {
+            let mut buf = make_feed_buf(10, 1);
+            write_entry(&mut buf, 0, &make_entry(1, start + at * MS, start + at * MS, 1));
+            assert!(feed.drain_buffer_with_identity(10, Some((1, ino)), &buf));
+        }
+        let mut buf = make_feed_buf(20, 2);
+        for n in 0..2u64 {
+            let at = start + (pair_at + n * 16) * MS;
+            write_entry(&mut buf, n as usize, &make_entry(n + 1, at, at, n + 1));
+        }
+        assert!(feed.drain_buffer(20, &buf));
+        assert_eq!(feed.pids[&10].total_presents, 3);
+        feed
+    };
+    let frames_of = |result: &guesthouse_guest_exec::LensResult| {
+        assert_eq!(event_of_kind(result, STATUS_KIND).expect("lens.status")["data"]["primary_pid"], 20);
+        assert_eq!(event_of_kind(result, "frame.times").expect("frame.times")["pid"], 20);
+        result.lens_digest.as_ref().and_then(|d| d.frames).expect("digest.frames")
+    };
+
+    // Either one drawing until the end is no hang, whichever of them leads.
+    for (lone_at, pair_at) in [([100, 5_000, 9_900], 200), ([100, 200, 300], 9_900)] {
+        let result = finish(&collect(lone_at, pair_at));
+        assert_eq!(frames_of(&result).count, 1);
+        assert_eq!(frames_of(&result).p50_ms, Some(16.0));
+        assert!(event_of_kind(&result, "hang.stacks").is_none(), "{lone_at:?} {pair_at}");
+    }
+    // Neither of them drew for the last 9 seconds.
+    let result = finish(&collect([100, 200, 300], 400));
+    assert_eq!(frames_of(&result).count, 1);
+    assert_eq!(result.lens_digest.as_ref().expect("digest").signal, LensSignal::Hang);
+    assert!(event_of_kind(&result, "hang.stacks").is_some());
+
+    // With lone presents only, the one that presented still leads, without frame times.
+    let mut lone = collect([100, 200, 300], 400);
+    lone.pids.remove(&20);
+    let result = finish(&lone);
+    assert_eq!(event_of_kind(&result, STATUS_KIND).expect("lens.status")["data"]["primary_pid"], 10);
+    assert!(result.lens_digest.as_ref().expect("digest").frames.is_none());
+}
+
+#[test]
 fn report_emits_frame_times_frame_way_status_and_digest_for_deep_stall() {
     let mut feed = FeedCollector::default();
     let pid = 500;

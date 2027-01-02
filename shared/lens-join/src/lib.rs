@@ -350,7 +350,14 @@ pub fn join_gpu_with_handshake(input: &JoinInput<'_>, handshake: Option<Handshak
     let frames_by_pid = decoded_frames.by_pid;
     let excluded_pause_by_pid = decoded_frames.excluded_pause_by_pid;
     let profile_info = decode_profile_info(input.guest_events);
-    let fallback_pid = profile_info.primary_pid.or_else(|| fallback_guest_pids.first().copied());
+    let fallback_pid = no_frames::select_fallback_pid(
+        profile_info.primary_pid,
+        &fallback_guest_pids,
+        cmd_window,
+        &merged_by_pid,
+        &valid_gpu_commits_by_pid,
+        &commit_count_by_pid,
+    );
 
     let command_pids: HashSet<u32> = frame_times_pids.iter().copied().collect();
 

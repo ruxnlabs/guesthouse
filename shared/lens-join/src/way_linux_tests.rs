@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for Linux guest surface lineage (`KOSM_HOST_LENS_SURF`) and `lens.status` PID fallback.
 
+use super::no_frames::select_fallback_pid;
 use super::way_tests::{
     FREQ_24M, MS, S, TB_DENOM, TB_NUMER, US, fixture, mach_ns_to_ticks, make_ring, rec_clock, rec_row,
 };
@@ -8,10 +9,12 @@ use super::*;
 use guesthouse_guest_exec::ClockSync;
 use guesthouse_lens_l0::{
     CLOCK_FLAG_HAS_COUNTER_OFFSET, ClockLine, KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_DEEP,
-    KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN, KOSM_HOST_LENS_SURF, KOSM_HOST_LENS_SURF_IMPORTED,
-    KOSM_HOST_LENS_SURF_INFERRED, KOSM_HOST_LENS_SURF_READ, KOSM_HOST_LENS_SURF_WRITE, KosmLensRow,
+    KOSM_HOST_LENS_PASS, KOSM_HOST_LENS_RENDER, KOSM_HOST_LENS_SHOW, KOSM_HOST_LENS_SHOWN,
+    KOSM_HOST_LENS_SURF, KOSM_HOST_LENS_SURF_IMPORTED, KOSM_HOST_LENS_SURF_INFERRED,
+    KOSM_HOST_LENS_SURF_READ, KOSM_HOST_LENS_SURF_WRITE, KosmLensRow,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[test]
 fn linux_surface_lineage_traces_composited_explicit_inferred_and_superseded_frames() {
@@ -750,4 +753,140 @@ fn fallback_guest_pids_prefers_primary_pid_caps_length_and_ignores_legacy_status
         })
         .collect();
     assert_eq!(extract_fallback_guest_pids(&flood).len(), 64);
+}
+
+const SHELL: u32 = 700;
+const CHILD: u32 = 701;
+const KWIN: u32 = 60;
+
+/// Deep join of a command whose `lens.status` names `SHELL` as primary and `SHELL` and `CHILD` as
+/// its PIDs. Each of `work` is `(pid, gpu_ms)` from the command's start: one commit and one render
+/// pass, or a commit without GPU timestamps for `None`.
+fn join_behind_shell(work: &[(u32, Option<u64>)]) -> JoinOutput {
+    let (sync, clock, bracket) = fixture();
+    let guest_events = vec![json!({
+        "id": "g-st-shell",
+        "ts_ns": 2_001 * S,
+        "source": "guest",
+        "kind": "lens.status",
+        "pid": SHELL,
+        "data": { "guest_os": "linux", "primary_pid": SHELL, "pids": [SHELL, CHILD] }
+    })];
+    let mut recs = vec![rec_clock(1, clock)];
+    for &(pid, gpu_ms) in work {
+        let start = 100 * S + 10 * MS;
+        let (gpu_start, gpu_end) = gpu_ms.map_or((0, 0), |ms| (start, start + ms * MS));
+        let commit = KosmLensRow {
+            kind: KOSM_HOST_LENS_COMMIT,
+            pid,
+            ctx: 2,
+            open_serial: 4,
+            commit_no: 1,
+            t: [start - 3 * US, start - 2 * US, start - US, gpu_start, gpu_end],
+            ..KosmLensRow::default()
+        };
+        recs.push(rec_row(recs.len() as u64 + 1, commit));
+        if gpu_ms.is_some() {
+            let pass = KosmLensRow {
+                kind: KOSM_HOST_LENS_PASS,
+                t: [gpu_start, 0, gpu_end, 0, 0],
+                a: u64::from(pid),
+                b: 3,
+                what: KOSM_HOST_LENS_RENDER,
+                ..commit
+            };
+            recs.push(rec_row(recs.len() as u64 + 1, pass));
+        }
+    }
+    let end = ClockLine { mach_ns: 101 * S, wall_ns: 2_001 * S, ..clock };
+    recs.push(rec_clock(recs.len() as u64 + 1, end));
+    join_gpu(&JoinInput {
+        vm_name: "fedora",
+        clock_sync: Some(&sync),
+        host_bracket: bracket,
+        guest_events: &guest_events,
+        ring: &make_ring(recs),
+        refused_logs: &[],
+        deep: true,
+    })
+}
+
+fn events_of<'a>(out: &'a JoinOutput, kind: &str) -> Vec<&'a Value> {
+    out.events.iter().filter(|e| e["kind"] == kind).collect()
+}
+
+#[test]
+fn zero_frame_child_behind_shell_gets_its_gpu_frames_digest_and_passes() {
+    let out = join_behind_shell(&[(KWIN, Some(800)), (CHILD, Some(500))]);
+
+    let frames = events_of(&out, "gpu.frames");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["pid"], CHILD);
+    assert_eq!(frames[0]["data"]["pid"], CHILD);
+    assert_eq!(frames[0]["data"]["scope"], "process");
+    assert_eq!(frames[0]["data"]["frames"], 0);
+    assert_eq!(frames[0]["data"]["busy_pct"], 50);
+    assert_eq!(frames[0]["data"]["others_busy_pct"], 80, "kwin is another process");
+    assert_eq!(frames[0]["data"]["gpu_total_ms"], 500.0);
+    assert_eq!(out.digest_gpu.as_ref().expect("digest.gpu").busy_pct, Some(50));
+
+    let passes = events_of(&out, "gpu.passes");
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0]["pid"], CHILD);
+    assert_eq!(passes[0]["data"]["gpu_union_ms"], 500.0);
+    assert_eq!(passes[0]["data"]["passes_measured"], 1);
+    assert_eq!(passes[0]["data"]["groups"][0]["hash"], format!("{CHILD:016x}"));
+    assert!(events_of(&out, "lens.status").is_empty());
+}
+
+#[test]
+fn zero_frame_shell_without_gpu_work_stays_primary_and_never_takes_kwins() {
+    let out = join_behind_shell(&[(KWIN, Some(800))]);
+
+    let status = events_of(&out, "lens.status");
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0]["pid"], SHELL);
+    assert_eq!(status[0]["data"]["reason"], "no_kosm_commits");
+    assert!(events_of(&out, "gpu.frames").is_empty());
+    assert!(events_of(&out, "gpu.passes").is_empty());
+    assert!(out.digest_gpu.is_none());
+    assert!(!out.events.iter().any(|e| e["pid"] == KWIN));
+}
+
+#[test]
+fn zero_frame_child_with_only_unstamped_commits_reports_missing_timestamps() {
+    let out = join_behind_shell(&[(KWIN, Some(800)), (CHILD, None)]);
+
+    let status = events_of(&out, "lens.status");
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0]["pid"], CHILD);
+    assert_eq!(status[0]["data"]["reason"], "no_gpu_timestamps");
+    assert!(events_of(&out, "gpu.frames").is_empty());
+    assert!(events_of(&out, "gpu.passes").is_empty());
+    assert!(out.digest_gpu.is_none());
+}
+
+#[test]
+fn fallback_pid_ranks_named_pids_by_gpu_work_then_guest_order_and_keeps_profiled_pid() {
+    // (pid, GPU time in the window, valid commits, commits)
+    let pick = |profile: Option<u32>, guest: &[u32], work: &[(u32, u64, u64, u64)]| {
+        let merged: BTreeMap<_, _> = work.iter().map(|w| (w.0, vec![(1_000, 1_000 + w.1)])).collect();
+        let valid: BTreeMap<_, _> = work.iter().map(|w| (w.0, w.2)).collect();
+        let commits: BTreeMap<_, _> = work.iter().map(|w| (w.0, w.3)).collect();
+        select_fallback_pid(profile, guest, Some((1_000, 2_000)), &merged, &valid, &commits)
+    };
+    // GPU time first, then valid commits, then all commits, then the guest's order.
+    assert_eq!(pick(None, &[1, 2, 3], &[(1, 10, 9, 9), (2, 50, 1, 1), (9, 900, 9, 9)]), Some(2));
+    assert_eq!(pick(None, &[1, 2, 3], &[(1, 50, 1, 9), (2, 50, 2, 2)]), Some(2));
+    assert_eq!(pick(None, &[1, 2, 3], &[(2, 0, 0, 1), (3, 0, 0, 4)]), Some(3));
+    assert_eq!(pick(None, &[3, 1, 2], &[(1, 50, 1, 1), (2, 50, 1, 1)]), Some(1));
+    // Time outside the command's window doesn't count: PID 1 has 1,000 of its 5,000 in it.
+    assert_eq!(pick(None, &[2, 1], &[(1, 5_000, 1, 1), (2, 1_000, 1, 1)]), Some(2));
+    // A profiled PID with GPU work stays, and gives way only if it has none and another one does.
+    assert_eq!(pick(Some(1), &[1, 2], &[(1, 10, 1, 1), (2, 50, 5, 5)]), Some(1));
+    assert_eq!(pick(Some(1), &[1, 2], &[(2, 50, 5, 5)]), Some(2));
+    assert_eq!(pick(Some(1), &[2], &[(9, 900, 9, 9)]), Some(1));
+    // Nobody named, or none with work: the first one or none, never PID 9.
+    assert_eq!(pick(None, &[], &[(9, 900, 9, 9)]), None);
+    assert_eq!(pick(None, &[3, 1], &[(9, 900, 9, 9)]), Some(3));
 }

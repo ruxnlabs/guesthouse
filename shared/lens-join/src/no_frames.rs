@@ -8,7 +8,51 @@ use crate::{HandshakeInfo, MIN_VERDICT_COVERAGE_PCT, make_host_event, merge_othe
 use guesthouse_guest_exec::lens::DigestGpu;
 use guesthouse_lens_l0::KosmLensRow;
 use serde_json::{Map, Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+
+/// Picks the command PID that a run without `frame.times` has its GPU work reported under.
+///
+/// A shell or launcher is often the first PID the guest names and does no GPU work itself. So the
+/// PID with the most GPU time in `cmd_window` wins, then the one with more valid commits, then the
+/// one with more commits at all, then the guest's order. A PID from `frame.profile` with GPU work
+/// of its own is always kept. Only PIDs the guest named can be picked, never another busy process:
+/// if none of them has a commit, it is the first one.
+pub(crate) fn select_fallback_pid(
+    profile_pid: Option<u32>,
+    guest_pids: &[u32],
+    cmd_window: Option<(u64, u64)>,
+    merged_by_pid: &BTreeMap<u32, Vec<(u64, u64)>>,
+    valid_gpu_commits_by_pid: &BTreeMap<u32, u64>,
+    commit_count_by_pid: &BTreeMap<u32, u64>,
+) -> Option<u32> {
+    let first = profile_pid.or_else(|| guest_pids.first().copied());
+    let Some((win_start, win_end)) = cmd_window else {
+        return first;
+    };
+    let work_of = |pid: u32| {
+        (
+            merged_by_pid.get(&pid).map_or(0, |merged| union_in_window(merged, win_start, win_end)),
+            valid_gpu_commits_by_pid.get(&pid).copied().unwrap_or(0),
+            commit_count_by_pid.get(&pid).copied().unwrap_or(0),
+        )
+    };
+    if let Some(pid) = profile_pid {
+        let (gpu_ns, valid_commits, _) = work_of(pid);
+        if gpu_ns > 0 || valid_commits > 0 {
+            return Some(pid);
+        }
+    }
+    profile_pid
+        .into_iter()
+        .chain(guest_pids.iter().copied())
+        .enumerate()
+        .map(|(order, pid)| (work_of(pid), Reverse(order), pid))
+        .filter(|&(work, _, _)| work != (0, 0, 0))
+        .max()
+        .map(|(_, _, pid)| pid)
+        .or(first)
+}
 
 pub(crate) struct NoFramesContext<'a> {
     pub vm_name: &'a str,

@@ -506,29 +506,6 @@ fn add_frame_way_events(
 
 /// Assembles `clock_sync`, bounded guest events, and compacted `lens_digest` into a [`LensResult`].
 pub fn finalize_linux_result(input: ReportInput<'_>, next_id: &mut impl FnMut() -> String) -> LensResult {
-    let leading_presenter_pid = input
-        .feed
-        .pids
-        .values()
-        .filter(|feed| feed.total_presents > 0)
-        .max_by_key(|feed| {
-            (
-                !feed.entries.is_empty(),
-                feed.total_presents,
-                feed.last_present_ns.unwrap_or(0),
-                std::cmp::Reverse(feed.pid),
-            )
-        })
-        .map(|feed| feed.pid);
-    let primary_pid = leading_presenter_pid.or(input.main_pid);
-    let proc_of = |pid: u32| -> Option<&str> {
-        input
-            .proc_names
-            .get(&pid)
-            .map(String::as_str)
-            .or_else(|| if Some(pid) == input.main_pid { input.main_proc } else { None })
-    };
-
     let mut ranked_pids: Vec<u32> =
         input.feed.pids.values().filter(|feed| !feed.entries.is_empty()).map(|feed| feed.pid).collect();
     ranked_pids.sort_by_key(|pid| {
@@ -544,6 +521,24 @@ pub fn finalize_linux_result(input: ReportInput<'_>, next_id: &mut impl FnMut() 
         }
     }
 
+    // `segments_by_pid` starts with the process that presented the most. One without two presents in a
+    // row left has no frame time to report, so the first one that has some goes before it.
+    let most_presents_pid = segments_by_pid.first().map(|(pid, _)| *pid);
+    let leading_presenter_pid = segments_by_pid
+        .iter()
+        .find(|(_, segments)| segments.iter().any(|seg| seg.len() >= 2))
+        .map(|(pid, _)| *pid)
+        .or(most_presents_pid);
+    let primary_pid = leading_presenter_pid.or(input.main_pid);
+
+    let proc_of = |pid: u32| -> Option<&str> {
+        input
+            .proc_names
+            .get(&pid)
+            .map(String::as_str)
+            .or_else(|| if Some(pid) == input.main_pid { input.main_proc } else { None })
+    };
+
     let slow_from_ns = effective_slow_threshold_ns(input.slow_frame_ms);
     let digest_frames = leading_presenter_pid.and_then(|lead_pid| {
         segments_by_pid
@@ -551,8 +546,12 @@ pub fn finalize_linux_result(input: ReportInput<'_>, next_id: &mut impl FnMut() 
             .find(|(pid, _)| *pid == lead_pid)
             .and_then(|(_, segments)| compute_digest_frames(segments, slow_from_ns))
     });
-    let last_present_ns =
-        leading_presenter_pid.and_then(|pid| input.feed.pids.get(&pid)).and_then(|f| f.last_present_ns);
+    // A present of either one shows that the command was still drawing.
+    let last_present_ns = [leading_presenter_pid, most_presents_pid]
+        .into_iter()
+        .flatten()
+        .filter_map(|pid| input.feed.pids.get(&pid)?.last_present_ns)
+        .max();
 
     let crash_sig = input.signal.and_then(|sig| crash_signal_name(sig).map(|name| (sig, name)));
     let crash = crash_sig.is_some();
