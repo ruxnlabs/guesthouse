@@ -8,6 +8,8 @@ static bool warned_patch_drop;
 
 static void note_enc_drop(const char *msg)
 {
+	if (lens_enabled(LENS_LIGHT))
+		lens_fault(LENS_LEFT_OUT, msg, msg);
 	if (!warned_patch_drop) {
 		warned_patch_drop = true;
 		pvg_log("kosm: %s", msg);
@@ -28,6 +30,7 @@ static bool no_pipeline(const struct wm_kosm_enc *e)
 {
 	if (e->has_pipeline)
 		return false;
+	LENS_FAULT(LENS_LEFT_OUT, "draw without a pipeline");
 	if (InterlockedIncrement(&draws_left_out) == 1)
 		pvg_log("kosm: a draw is left out, its pipeline was not made");
 	return true;
@@ -720,13 +723,17 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		break;
 	}
 	case WMTRenderCommandSetTessellationFactorBuffer:
+		// Count the omitted draw once, even if its factors were set repeatedly.
+		break;
 	case WMTRenderCommandDrawPatches:
 	case WMTRenderCommandDrawPatchesIndirect:
+		note_enc_drop("dropped draw of patches: Metal 4 has no command for it");
+		break;
 	case WMTRenderCommandDXMTGeometryDraw:
 	case WMTRenderCommandDXMTGeometryDrawIndexed:
 	case WMTRenderCommandDXMTGeometryDrawIndirect:
 	case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
-		note_enc_drop("dropped tessellation/mesh/geometry command on Metal 4");
+		note_enc_drop("dropped draw with a geometry shader: not done on Metal 4");
 		break;
 	default:
 		wm_kosm_fail_cb(cb, "unsupported render command");

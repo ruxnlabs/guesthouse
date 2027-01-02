@@ -125,6 +125,12 @@ impl KosmFaultMonitor {
         true
     }
 
+    /// Absorbs any pre-existing lost/timeout context state into the monitor's baseline without
+    /// emitting events, so on-demand Lens activation never reports faults from before the lease.
+    pub(crate) fn sync_baseline(&mut self) {
+        self.poll(|_| {});
+    }
+
     /// Scans all `kosm_kernel_ctx` entries in the attached kernel block and mapped context headers,
     /// invoking `emit` at most once per open context on loss or guest fence timeout.
     pub(crate) fn poll(&mut self, mut emit: impl FnMut(LensEvent)) {

@@ -16,6 +16,8 @@
 //! ([`memory::host_pointer`]) and one to raise vector 2. The dylib runs its own threads (one ring
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
+mod lens_rows;
+mod pipelines;
 mod stats;
 mod vk_sibling;
 
@@ -28,6 +30,10 @@ use crate::guest_memory::GuestMemory;
 use crate::guest_ram::HostMem;
 use crate::lens::LensHandle;
 use crate::own;
+use lens_rows::{LensDrainer, LensSymbols};
+#[cfg(test)]
+use pipelines::HostPipelineCounts;
+use pipelines::{PipelineCountsFn, pipelines_of};
 #[cfg(test)]
 use stats::Stats;
 use stats::{StatsFn, report};
@@ -243,11 +249,12 @@ pub struct Running {
     _doorbell: Option<OwnedFd>,
     _archive: Option<CString>,
     reporter: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    lens_drainer: Option<LensDrainer>,
     gate: Arc<Gate>,
 }
 
 /// The host handle for another thread: the reporter's, joined before the dylib stops, and the
-/// gate's, shut before it does.
+/// gate's, shut before it does, and Lens's, which it lets go of before it does.
 struct Handle(*mut c_void);
 // SAFETY: kosm_host_stats and kosm_host_shown may be called from any thread while the host runs.
 unsafe impl Send for Handle {}
@@ -312,6 +319,7 @@ impl Running {
             _doorbell: None,
             _archive: None,
             reporter: None,
+            lens_drainer: None,
             gate,
         }
     }
@@ -323,8 +331,14 @@ impl Drop for Running {
             stop.store(true, Ordering::Relaxed);
             let _ = thread.join();
         }
+        // Stop draining GPU Lens rows and switch the dylib back to OFF before kosm_host_stop.
+        if let Some(mut drainer) = self.lens_drainer.take() {
+            drainer.stop_and_join();
+        }
         // No answer reaches the dylib from here on.
         *self.gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        // Nor does Lens ask it for its counts.
+        self._shared.lens.detach_pipelines();
         // SAFETY: `host` came from kosm_host_start and is stopped once; after it returns the
         // dylib calls none of the callbacks, so `_shared` may go.
         unsafe { (self.stop)(self.host) }
@@ -351,7 +365,7 @@ unsafe extern "C" fn map(
             let mapped = memory::host_pointer(&shared.memory, at, size)
                 .or_else(|| shared.hostmem.as_ref().and_then(|hm| hm.guest_pointer(at, size)));
             if mapped.is_some()
-                && shared.lens.is_enabled()
+                && shared.lens.has_session()
                 && region == 0
                 && size >= crate::lens::KOSM_CTX_HEADER_SIZE as u64
             {
@@ -744,6 +758,10 @@ struct Symbols {
     start: StartFn,
     stop: StopFn,
     gpu_busy: Option<GpuBusyFn>,
+    /// `kosm_host_pipeline_counts`: without it Lens doesn't hear of the guest's pipelines.
+    pipeline_counts: Option<PipelineCountsFn>,
+    /// Optional Interface 1 Lens GPU row symbols (`kosm_host_lens_set` / `kosm_host_lens_read`).
+    lens_rows: Option<LensSymbols>,
     stats: StatsFn,
     /// `kosm_host_shown`, which a dylib has since protocol 1.7: without it there is no display.
     shown: Option<ShownFn>,
@@ -793,6 +811,8 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
         gpu_busy: symbol(handle, c"kosm_host_gpu_busy_percent").ok(),
+        pipeline_counts: symbol(handle, c"kosm_host_pipeline_counts").ok(),
+        lens_rows: LensSymbols::load(handle),
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
@@ -848,8 +868,20 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture, own_iosurface, set_clock, .. } =
-        load(path)?;
+    let Symbols {
+        start,
+        stop,
+        stats,
+        gpu_busy,
+        pipeline_counts,
+        lens_rows,
+        shown,
+        modes,
+        own_texture,
+        own_iosurface,
+        set_clock,
+        ..
+    } = load(path)?;
     let gate = Arc::new(Gate::default());
     let told = gate_told(&gate);
     let zero_copy_enabled = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
@@ -860,7 +892,7 @@ pub fn start(
     // thread can hear that the guest took it.
     let modes = modes.filter(|_| shows && taken.heard());
     let hostmem_bytes = hostmem.as_ref().map_or(0, HostMem::len);
-    if lens.is_enabled() {
+    if lens.has_session() {
         lens.attach_kosm_kernel_block(memory, setup.kernel_block, setup.kernel_block_bytes);
     }
     let memory = memory.clone();
@@ -919,6 +951,10 @@ pub fn start(
         shared.lens.detach_kosm();
         return Err("kosm_host_start refused (its log says why)".into());
     }
+    if let Some(counts) = pipeline_counts.filter(|_| shared.lens.has_session()) {
+        let host = Handle(host);
+        shared.lens.attach_pipelines(move || pipelines_of(&host, counts));
+    }
     if let Some(shown) = shown.filter(|_| shows) {
         *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(OpenGate {
             told: shown,
@@ -937,6 +973,7 @@ pub fn start(
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));
         (flag, thread)
     });
+    let lens_drainer = lens_rows.and_then(|syms| syms.start_drainer(Handle(host), &shared.lens));
     Ok(Running {
         host,
         stop,
@@ -947,6 +984,7 @@ pub fn start(
         _doorbell: doorbell,
         _archive: archive,
         reporter,
+        lens_drainer,
         gate,
     })
 }

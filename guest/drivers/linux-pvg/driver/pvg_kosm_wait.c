@@ -66,85 +66,148 @@ enum kosm_fence_extract_result {
 };
 
 /*
- * Unwrap dma_fence_chain / dma_fence_array containers and extract a single
- * unsignaled Kosmodrom producer queue commit from the current helper epoch.
- * Runs the iterator to completion so cursor reference handling stays balanced
- * across all kernel versions.
+ * A wait only depends on the unsignaled components. For an already signaled
+ * fence, require every component to identify the same successful producer.
+ * Always finish the iterator to release the cursor's chain reference.
  */
-static enum kosm_fence_extract_result
-kosm_fence_extract_raw(struct pvg_kosm *kosm, struct dma_fence *fence,
-		       struct pvg_show_wait *out)
+static bool kosm_fence_collect(struct dma_fence *fence, u32 epoch, bool signaled,
+			       struct pvg_show_wait *out)
 {
 	struct dma_fence_unwrap iter;
 	struct dma_fence *cur;
 	struct pvg_show_wait found = {};
-	bool have = false;
-	bool fallback = false;
-	u32 epoch;
-
-	if (!kosm || !fence)
-		return KOSM_FENCE_NONE;
-	if (dma_fence_is_signaled(fence))
-		return KOSM_FENCE_SIGNALED;
-	if (kosm_helper_gone(kosm))
-		return KOSM_FENCE_NONE;
-	epoch = READ_ONCE(kosm->helper_epoch);
+	bool valid = true;
 
 	dma_fence_unwrap_for_each(cur, &iter, fence) {
 		struct pvg_kosm_fence *f;
 
-		if (fallback || dma_fence_is_signaled(cur))
+		if (!valid || (!signaled && dma_fence_is_signaled(cur)))
 			continue;
-		if (cur->ops != &kosm_fence_ops) {
-			fallback = true;
+		if (cur->ops != &kosm_fence_ops ||
+		    (signaled && dma_fence_get_status(cur) <= 0)) {
+			valid = false;
 			continue;
 		}
 		f = container_of(cur, struct pvg_kosm_fence, base);
 		if (f->epoch != epoch || !f->base.seqno) {
-			fallback = true;
+			valid = false;
 			continue;
 		}
-		if (!have) {
+		if (!found.commit_no) {
 			found.ctx_index = f->ctx_index;
 			found.open_serial = f->open_serial;
 			found.epoch = f->epoch;
 			found.queue = f->queue;
 			found.commit_no = f->base.seqno;
-			have = true;
 		} else if (f->ctx_index == found.ctx_index &&
 			   f->open_serial == found.open_serial &&
-			   f->epoch == found.epoch &&
 			   f->queue == found.queue) {
-			if (f->base.seqno > found.commit_no)
-				found.commit_no = f->base.seqno;
+			found.commit_no = max(found.commit_no, f->base.seqno);
 		} else {
-			fallback = true;
+			valid = false;
 		}
 	}
+	if (valid)
+		*out = found;
+	return valid;
+}
 
-	if (fallback)
+static enum kosm_fence_extract_result
+kosm_fence_extract_raw(struct pvg_kosm *kosm, struct dma_fence *fence,
+		       struct pvg_show_wait *out)
+{
+	if (!kosm || !fence)
 		return KOSM_FENCE_NONE;
-	if (!have)
+	if (dma_fence_is_signaled(fence))
 		return KOSM_FENCE_SIGNALED;
-	*out = found;
-	return KOSM_FENCE_CTX_WAIT;
+	if (kosm_helper_gone(kosm) ||
+	    !kosm_fence_collect(fence, READ_ONCE(kosm->helper_epoch), false, out))
+		return KOSM_FENCE_NONE;
+	return out->commit_no ? KOSM_FENCE_CTX_WAIT : KOSM_FENCE_SIGNALED;
+}
+
+/* A sync_file or surface may outlive its context, even across index reuse. */
+bool kosm_producer_live(struct pvg_kosm *kosm, const struct pvg_show_wait *w)
+{
+	struct pvg_kosm_ctx *producer;
+	unsigned long flags;
+	bool live;
+
+	if (!w->commit_no || w->ctx_index >= ARRAY_SIZE(kosm->ctx) || kosm_helper_gone(kosm))
+		return false;
+	spin_lock_irqsave(&kosm->ctx_lock, flags);
+	producer = kosm->ctx[w->ctx_index];
+	live = producer && producer->open_serial == w->open_serial &&
+	       producer->epoch == w->epoch && w->epoch == READ_ONCE(kosm->helper_epoch) &&
+	       w->queue < producer->queues;
+	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+	return live;
+}
+
+static enum kosm_fence_extract_result
+kosm_fence_extract_producer(struct pvg_kosm *kosm, struct dma_fence *fence,
+			    struct pvg_show_wait *out)
+{
+	enum kosm_fence_extract_result res;
+	struct pvg_show_wait found = {};
+
+	*out = (struct pvg_show_wait){};
+	res = kosm_fence_extract_raw(kosm, fence, &found);
+	if (res == KOSM_FENCE_NONE)
+		return res;
+	if (res == KOSM_FENCE_SIGNALED &&
+	    (dma_fence_get_status(fence) < 0 ||
+	     !kosm_fence_collect(fence, READ_ONCE(kosm->helper_epoch), true, &found)))
+		return res;
+	if (kosm_producer_live(kosm, &found))
+		*out = found;
+	else if (res == KOSM_FENCE_CTX_WAIT)
+		return KOSM_FENCE_NONE;
+	return res;
+}
+
+/* A delayed stamp or an older flip must not roll back a queue's timeline. */
+void kosm_surface_set_writer(struct pvg_surface *surface, const struct pvg_show_wait *writer)
+{
+	struct pvg_show_wait *last = &surface->writer;
+
+	spin_lock(&surface->writer_lock);
+	if (last->epoch != writer->epoch || last->ctx_index != writer->ctx_index ||
+	    last->open_serial != writer->open_serial || last->queue != writer->queue ||
+	    last->commit_no < writer->commit_no)
+		*last = *writer;
+	spin_unlock(&surface->writer_lock);
 }
 
 /*
- * If fence (or its unwrapped components) reduces to a single unsignaled
- * BYPASS_FENCE producer queue from the current helper epoch and the helper
- * advertises KOSM_FEATURE_SHOW_WAIT, extract the producer queue commit so
- * K_SHOW can order the display read on the Mac GPU instead of stalling the
- * guest CPU on the completion IRQ.
+ * A present in-fence is authoritative, even if its producer is unknown.
+ * Only a missing fence can use the surface's last writer for attribution.
  */
-bool pvg_kosm_fence_extract(struct pvg_device *pvg, struct dma_fence *fence,
-			    struct pvg_show_wait *out)
+bool pvg_kosm_surface_wait(struct pvg_device *pvg, struct pvg_surface *surface,
+			   struct dma_fence *fence, struct pvg_show_wait *out)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
+	enum kosm_fence_extract_result res;
 
+	*out = (struct pvg_show_wait){};
 	if (!kosm || !READ_ONCE(kosm->show_wait))
 		return false;
-	return kosm_fence_extract_raw(kosm, fence, out) == KOSM_FENCE_CTX_WAIT;
+	if (!fence) {
+		struct pvg_show_wait writer;
+
+		spin_lock(&surface->writer_lock);
+		writer = surface->writer;
+		spin_unlock(&surface->writer_lock);
+		if (kosm_producer_live(kosm, &writer))
+			*out = writer;
+		return false;
+	}
+	res = kosm_fence_extract_producer(kosm, fence, out);
+	if (out->commit_no)
+		kosm_surface_set_writer(surface, out);
+	/* This flag belongs to the flip only. Never cache it on the surface. */
+	out->replaces_fence = res == KOSM_FENCE_CTX_WAIT;
+	return out->replaces_fence;
 }
 
 /*
@@ -573,7 +636,7 @@ int pvg_kosm_fence_info_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
 	struct pvg_kosm *kosm;
 	struct dma_fence *fence;
-	struct pvg_show_wait wait = {};
+	struct pvg_show_wait wait;
 	enum kosm_fence_extract_result res;
 	s32 fd = args->fd;
 
@@ -589,21 +652,23 @@ int pvg_kosm_fence_info_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	memset(args, 0, sizeof(*args));
 	args->fd = fd;
 
-	res = kosm_fence_extract_raw(kosm, fence, &wait);
+	res = kosm_fence_extract_producer(kosm, fence, &wait);
 	dma_fence_put(fence);
 
-	if (res == KOSM_FENCE_SIGNALED) {
+	if (res == KOSM_FENCE_SIGNALED)
 		args->flags = PVG_KOSM_FENCE_SIGNALED;
-	} else if (res == KOSM_FENCE_CTX_WAIT &&
-		   !kosm_ctx_gone(ctx) &&
-		   wait.epoch == ctx->epoch &&
-		   READ_ONCE(kosm->queue_wait_ctx)) {
+	if (!wait.commit_no || wait.epoch != ctx->epoch || kosm_ctx_gone(ctx))
+		return 0;
+	if (res == KOSM_FENCE_CTX_WAIT) {
+		if (!READ_ONCE(kosm->queue_wait_ctx))
+			return 0;
 		args->flags = PVG_KOSM_FENCE_CTX_WAIT;
-		args->ctx_index = wait.ctx_index;
-		args->queue = wait.queue;
-		args->open_serial = wait.open_serial;
-		args->commit_no = wait.commit_no;
 		kosm_count(kosm, &kosm->counts.ctx_waits, 1);
 	}
+	args->flags |= PVG_KOSM_FENCE_HAS_PRODUCER;
+	args->ctx_index = wait.ctx_index;
+	args->queue = wait.queue;
+	args->open_serial = wait.open_serial;
+	args->commit_no = wait.commit_no;
 	return 0;
 }

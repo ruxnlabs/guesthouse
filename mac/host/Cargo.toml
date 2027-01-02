@@ -59,8 +59,12 @@ guesthouse-mcp-core.workspace = true
 guesthouse-guest-exec.workspace = true
 # Portable Lens capture policy and correlation primitives (PDB path validation).
 guesthouse-lens-capture.workspace = true
+# Statistical comparison of Lens runs and perceptual PNG diffing.
+guesthouse-lens-compare.workspace = true
 # Marks a guest's Lens events as the guest's, and says its digest in a line.
 guesthouse-lens-l0.workspace = true
+# Pure guest + Mac Metal GPU row join for Lens.
+guesthouse-lens-join = { path = "../../shared/lens-join" }
 # POSIX signal watcher shared across hosts.
 guesthouse-relay.workspace = true
 # What a host asks of a running VM, whatever runs it.

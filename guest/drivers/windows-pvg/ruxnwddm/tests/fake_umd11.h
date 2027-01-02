@@ -126,6 +126,10 @@ void ID3D11DeviceContext3_Release(ID3D11DeviceContext3 *c);
 void ID3D11DeviceContext3_Flush1(ID3D11DeviceContext3 *c, int type, HANDLE event);
 
 #define UMD_SURFSYNC_FRAME_MAX 32
+struct lens_present { ULONG64 frame; };
+#define LENS_DEEP 2
+#define lens_enabled(keyword) 0
+#define umd_arm_present(ev, p) ((void)0)
 struct umd_async;
 typedef struct {
 	const D3DDDI_DEVICECALLBACKS *kt;

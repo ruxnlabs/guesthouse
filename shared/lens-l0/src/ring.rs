@@ -213,6 +213,52 @@ mod unix_impl {
         if pos < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
+    pub fn pread_at_most(fd: libc::c_int, mut offset: u64, mut buf: &mut [u8]) -> io::Result<usize> {
+        let mut total = 0usize;
+        while !buf.is_empty() {
+            let off = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "offset exceeds off_t"))?;
+            // SAFETY: `buf` points to `buf.len()` writable bytes for the duration of `pread`.
+            let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), off) };
+            if n > 0 {
+                let read = n as usize;
+                total += read;
+                offset = offset.saturating_add(read as u64);
+                buf = &mut buf[read..];
+            } else if n == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn pwrite_all_raw(fd: libc::c_int, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let off = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "offset exceeds off_t"))?;
+            // SAFETY: `buf` points to `buf.len()` readable bytes for the duration of `pwrite`.
+            let n = unsafe { libc::pwrite(fd, buf.as_ptr().cast(), buf.len(), off) };
+            if n > 0 {
+                let written = n as usize;
+                offset = offset.saturating_add(written as u64);
+                buf = &buf[written..];
+            } else if n == 0 {
+                return Err(io::Error::new(ErrorKind::WriteZero, "pwrite returned 0 bytes"));
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn pread_exact(fd: libc::c_int, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
             let off = libc::off_t::try_from(offset)
@@ -360,7 +406,7 @@ mod unix_impl {
 #[cfg(unix)]
 pub use unix_impl::{
     FLOCK_WAIT_LIMIT, FlockGuard, TAIL_INSPECT_BYTES, clear_nonblock, file_marker_flags,
-    is_unsafe_path_error, open_fresh_ring2_slots, open_safe_slot, pread_exact, range_contains_needle,
-    rotate_own_slots, rotate_slots_in_place, seek_end_raw, seek_start_raw, truncate_raw,
-    verify_or_repair_tail_locked, write_all_raw,
+    is_unsafe_path_error, open_fresh_ring2_slots, open_safe_slot, pread_at_most, pread_exact, pwrite_all_raw,
+    range_contains_needle, rotate_own_slots, rotate_slots_in_place, seek_end_raw, seek_start_raw,
+    truncate_raw, verify_or_repair_tail_locked, write_all_raw,
 };

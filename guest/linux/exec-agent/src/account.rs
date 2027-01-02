@@ -44,6 +44,10 @@ impl Account {
         self.user.uid
     }
 
+    pub fn gid(&self) -> u32 {
+        self.user.gid
+    }
+
     /// To say in a message.
     pub fn name(&self) -> String {
         self.user.name.display().to_string()

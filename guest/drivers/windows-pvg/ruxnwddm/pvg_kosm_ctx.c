@@ -227,6 +227,12 @@ static NTSTATUS region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGIO
 	if (!NT_SUCCESS(st) && !ctx->closed && !kosm_helper_gone(ctx->kosm))
 		return st;	// Still in ctx->regions, so the caller can retry.
 	ctx->regions[region->id] = NULL;
+	// Emit here rather than in kosm_region_drop: every region installed in
+	// ctx->regions[] passes through this point once under ctx->lock (no spin
+	// lock held), and carrying ctx->owner_pid preserves attribution when
+	// teardown or D3/stop quiesce runs outside the owning process.
+	kosm_etw_region_free(ctx->owner_pid, ctx->open_serial, region->serial,
+			     region->size, region->kind, region->flags);
 	if (region->kind == KOSM_REGION_GUEST || region->kind == KOSM_REGION_WINDOW)
 		unmap_user(&region->mdl, &region->user_va, ctx->process);
 	else if (region->kind == KOSM_REGION_PAGES)
@@ -292,6 +298,7 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	ctx->queues = queues;
 	ctx->events_count = events;
 	ctx->process = PsGetCurrentProcess();
+	ctx->owner_pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
 	ObReferenceObject(ctx->process);
 
 	off = sizeof(struct kosm_ctx_header);
@@ -375,7 +382,7 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		rec.gpa = kosm_u64_make((ULONG64)ctx->block.phys.QuadPart);
 	}
 	rec.size = total;
-	rec.pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+	rec.pid = ctx->owner_pid;
 	rec.open_serial = ctx->open_serial;
 	rec.queues = queues;
 	rec.ring_offset = ring_off;
@@ -529,6 +536,8 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		return st;
 	}
 	ctx->regions[id] = region;
+	kosm_etw_region_create(ctx->owner_pid, ctx->open_serial, region->serial,
+			       region->size, region->kind, region->flags);
 
 	kosm_count_add(kosm, &kosm->counts.regions, 1);
 	kosm_count_add(kosm, &kosm->counts.owned_regions, 1);
@@ -703,6 +712,8 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		return st;
 	}
 	ctx->regions[id] = region;
+	kosm_etw_region_create(ctx->owner_pid, ctx->open_serial, region->serial,
+			       region->size, region->kind, region->flags);
 	ruxnwddm_unlock(&ctx->lock);
 
 	kosm_count_add(kosm, &kosm->counts.regions, 1);

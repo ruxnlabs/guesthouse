@@ -138,8 +138,12 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface,
 		kosm->shows_refused++;
 	}
 
+	/* A producer remembered for attribution can close between prepare_fb
+	 * and this flush. A fence already handed to K_SHOW still needs its wait.
+	 */
 	use_wait = wait && wait->commit_no && READ_ONCE(kosm->show_wait) &&
-		   wait->epoch == READ_ONCE(kosm->helper_epoch);
+		   wait->epoch == READ_ONCE(kosm->helper_epoch) &&
+		   (wait->replaces_fence || kosm_producer_live(kosm, wait));
 	seq = kosm->show_seq + 1;
 	record.show.seq = kosm_u64_make(seq);
 	if (use_wait) {
@@ -180,7 +184,7 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface,
 		return ret;
 	}
 	kosm->shows++;
-	if (use_wait)
+	if (use_wait && wait->replaces_fence)
 		kosm->shows_wait++;
 	return 0;
 }

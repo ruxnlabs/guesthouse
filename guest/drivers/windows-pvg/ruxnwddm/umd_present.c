@@ -183,6 +183,8 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	BOOL fill_cpu = FALSE, to_window, wait;
 	HRESULT hr;
 
+	if (lens_enabled(LENS_LIGHT))
+		umd_flush_faults(FALSE);
 	if (umd_inner_work_lost(dev))
 		return D3DDDIERR_DEVICEREMOVED;
 
@@ -198,8 +200,15 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 			umd_blt_convert_primary(dev, shown);
 		if (blt && !dev->presents)
 			umd_log("first blt: before inner wait, draws", dev->draws);
-		if (wait || (blt && !umd_async_blt(dev)) || !umd_async_order_present(dev)) {
+		struct lens_present pending, *present = NULL;
+		if (lens_enabled(LENS_DEEP)) {
+			lens_begin(&pending, dst && dst->surface_token ? dst->surface_token : src ? src->surface_token : 0);
+			present = &pending;
+		}
+		if (wait || (blt && !umd_async_blt(dev)) || !umd_async_order_present(dev, present)) {
 			umd_inner_wait(dev);
+			if (present)
+				lens_present(present);
 			umd_sync_release_all(dev);
 		}
 	}

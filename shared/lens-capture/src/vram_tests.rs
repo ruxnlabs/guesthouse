@@ -40,7 +40,10 @@ fn vram_tracker_distinguishes_steady_state_churn_from_leaks() {
     assert_eq!(l.live_bytes, 640 * MIB);
     assert_eq!(l.peak_bytes, 768 * MIB);
     assert!(l.cap_exceeded);
-    assert_eq!(l.to_digest_vram(), DigestVram { live_mb: Some(640), peak_mb: Some(768), cap_mb: Some(512) });
+    assert_eq!(
+        l.to_digest_vram(),
+        DigestVram { live_mb: Some(640), peak_mb: Some(768), cap_mb: Some(512), source: None }
+    );
     assert_eq!(
         l.to_digest_allocs(3),
         vec![DigestAlloc { frame: "game.exe!CreateTexture2D".into(), mb: 640, count: 10 }]
@@ -72,7 +75,10 @@ fn vram_tracker_peak_live_snapshot_survives_process_exit_lifo_teardown() {
     assert_eq!(summary.live_allocs, 0);
     assert_eq!(summary.live_bytes, 0);
     assert_eq!(summary.peak_bytes, 256 * MIB);
-    assert_eq!(summary.to_digest_vram(), DigestVram { live_mb: Some(0), peak_mb: Some(256), cap_mb: None });
+    assert_eq!(
+        summary.to_digest_vram(),
+        DigestVram { live_mb: Some(0), peak_mb: Some(256), cap_mb: None, source: None }
+    );
     assert_eq!(
         summary.to_digest_allocs(4),
         vec![DigestAlloc {

@@ -28,7 +28,7 @@ guesthouse-vm launcher NAME add PROGRAM [--json]
 guesthouse-vm launcher NAME remove PROGRAM [--json]
 guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
-guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--lens [auto|on|off]] [--lens-pdb-path PATH]... [--wait [DUR]] [--json] -- CMD [ARGS...]
+guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--lens [auto|on|off]] [--lens-depth light|deep] [--lens-pdb-path PATH]... [--wait [DUR]] [--json] -- CMD [ARGS...]
 guesthouse-vm cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]
 guesthouse-vm mcp-agent NAME
 guesthouse-vm mcp-folder NAME list [--json]
@@ -574,23 +574,164 @@ A command in a Linux guest has the user's rights, but none of what a program of 
 
 ### Why a program crashed, hung or drew slowly
 
-With `--lens`, a Windows guest watches the command while it runs: a crash, a hang before its `--timeout`, slow frames, and the video memory it takes. When it ends, `exec` prints one line about it on stderr, after the command's own output:
+With `--lens`, a Windows or Linux guest watches the command while it runs: a crash, a hang before its `--timeout`, slow frames, and the video memory it takes. On Linux, combine `--desktop` with `--lens` for graphical programs so they find the active Wayland/X11 session. When it ends, `exec` prints one line about it on stderr, after the command's own output:
 
 ```sh
 guesthouse-vm exec NAME --timeout 60s --lens --lens-pdb-path 'C:\game\pdb' -- 'C:\game\game.exe'
+guesthouse-vm exec NAME --desktop --timeout 60s --lens --lens-depth deep -- vkcube
 ```
 
 ```text
-guesthouse-vm: Lens: frame_stall in game.exe!Tick, 3480 frames, p95 16.9 ms, slowest 48.5 ms, 3 slow
+guesthouse-vm: Lens: frame_stall in game.exe!Tick, 3480 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow, GPU 14.2 ms of 16.6 ms a frame, GPU-bound
 ```
 
-- `--lens` alone is `--lens auto`: a guest that can't do it, as a Linux one, runs the command without it. With `--lens on` nothing is started there, and the error is `start_failed`. Without the option, or with `--lens off`, nothing is watched.
-- The first word is what stood out most: `crash`, `gpu_stall`, `vram_cap`, `hang`, `frame_stall`, or `quiet` for none of them. It is `unknown` if nothing was seen but not everything could be watched.
+- `--lens` alone is `--lens auto`: a guest whose agent does not support Lens runs the command without it. With `--lens on` nothing is started there, and the error is `start_failed`. Without the option, or with `--lens off`, nothing is watched.
+- On Linux guests with an up-to-date `guesthouse-exec-agent`, `pvg` driver, and KosmicKrisp Vulkan driver, `--lens` records Vulkan swapchain presents (`frame.times`, and `frame.way` with `deep`), exact `CNTVCT_EL0` clock alignment, fatal-signal crashes (`crash.dump` — only for the command's own first process, so a crash inside a shell wrapper such as `sh -c game` reports `program_failed`), and pre-kill `/proc` wait channels on timeouts (`hang.stacks`). CPU profiling, user stack unwinding, and `.pdb` symbol resolution are Windows-only today (`lens.status` notes `cpu_profile: "unavailable"`, and `bound` cannot distinguish `cpu` from `wait` without a thread profile). OpenGL programs, which run through Zink, give no times of their presents, so they have `frames: 0`. Lens still says how long the Mac's GPU worked for them (`gpu.frames`) and, with `deep`, on which passes (`gpu.passes`), also if a shell or launcher started them. If several programs of such a command used the GPU, Lens tells of the one that used it the longest.
+- The first word is what stood out most, in priority order: `crash`, `gpu_stall`, `vram_cap`, `hang`, `render_fault`, `frame_stall`, `program_failed`, or `quiet` for none of them. It is `unknown` if nothing was seen but not everything could be watched. A timeout counts as a hang unless the process that presented the most frames presented one within the last 500 ms. A game can keep drawing while its logic hangs, so in an otherwise quiet run Lens still suggests `inspect hang.stacks` when stacks are available.
+- The line ends with the GPU's part if it is known: how much of a typical frame the GPU worked for the program, and what held the frames up. In a very long run that can be of its last part only, and then the line says `in the last 73 s`.
+- `--lens-depth light|deep` chooses how closely Lens looks, and turns `--lens` on by itself. It can't be given with `--lens off`.
+  - `light` is what `--lens` does without it. It changes nothing that the GPU is given to do.
+  - `deep` also follows some frames from the program to the screen and measures how long the GPU took for each step. For that it has the GPU write down the time at the steps' borders, which makes long rows of very short steps up to several times slower. Take it to find out where the time goes, and not to measure how fast a program is.
+- What `--lens` costs, measured on an M6 in a Windows guest with programs that draw as fast as they can: about 5 % fewer frames a second with either depth, at 300 frames a second as at 10,000. A typical frame took about 1 % longer. Compare runs with the same depth only.
 - `--lens-pdb-path` names a folder in the guest with the program's `.pdb` files, or one such file, so that functions have their names. It can be given up to 8 times, and turns `--lens` on by itself. It has to be a path on a drive of the guest, such as `C:\game\pdb`. Nothing is looked up over the network.
 - For a crash, Windows has to write a dump, which it doesn't by itself. While the command runs, the guest has Windows write a small one for programs with the names of the command's own, in `%LOCALAPPDATA%\CrashDumps` of the user. Windows keeps the last 10 of a program. If the command itself ends with the crash, `dump_path` in `--json` says which file it is. If `LocalDumps` is set up in the guest's registry already, that setting counts and stays as it is. Don't set it up with a command that runs with `--lens`, as it wouldn't outlast a restart of Windows.
-- With `--json` there is no such line, and the object has all of it: `lens_digest`, the events behind it in `lens_events`, how many of them were left out in `lens_events_dropped`, and the guest's clock in `clock_sync`. They hold names of programs and functions of the guest. All of it is the guest's word: each event has `source` as `guest`, and an `id` that no event of the host's own log has.
+- A program that draws no frames on the screen, as one that only computes, has a `frame.profile` in `--json` too, if it ran long enough for one. Its `frames` is `null`, and its `hotspots` are what took the most time in the whole run.
+- `frame.profile` also says if its data has gaps: `events_lost` and `dropped_buffers` are what Windows lost as it was too busy, and `cap_drops` is what the guest had to leave out, as it came far too late or there was too much of it. Times and hotspots are then of a part of the run. `lens_events_dropped` counts all three too.
+- In a hotspot, `on_ms` is how long threads ran in slow frames, and `off_ms` how long they stood still. `ready_ms` is the part of `off_ms` in which a thread could have run on, but other threads had all the processors. A guest whose processor can't sample, as on a Mac, measures this from the switches of threads, and says so in `lens.status`. A time then counts to the place where the thread stopped: for one that Windows took the processor from, that is a sample of what it ran, and for one that waits, the wait its work led to.
+- With `--json` there is no such line, and the object has all of it: `lens_digest`, the events behind it in `lens_events`, how many of them were left out in `lens_events_dropped`, and the guest's clock in `clock_sync`. They hold names of programs and functions of the guest. All of it is the guest's word, apart from what a Mac adds: each event of the guest's has `source` as `guest`, and an `id` that no event of the host's own log has.
+
+On a Mac, the graphics helper measures the GPU for as long as a command with `--lens` runs, and nothing at other times. It needs no setting and no restart of the machine. If `guesthouse-vm` is killed, the helper stops by itself after a few seconds. Two commands with `--lens` at once don't turn each other off, but if one of them asks for `deep`, the other one's times can suffer from it.
+
+`guesthouse-vm set NAME lens-events on` has the helper also write its text log, `lens-events.jsonl`, all the time, from the machine's next start.
+
+`lens_events` then also has events with `source` as `host`:
+
+- `gpu.frames` is the GPU's part in the frames of each program that drew some, and the digest has the most important of it in `gpu`:
+  - `gpu_ms` is how long the GPU worked for the program between two of its frames, and `busy_pct` how much of the time that was. Work that overlaps counts once. The work in a frame's time can belong to the picture before or after it.
+  - `bound` is what held the frames up. It is `gpu` if the GPU worked for at least 85 % of a typical frame, else `cpu` if one of the program's threads ran for that long, and else `wait`. It is left out if that isn't known.
+  - `wait` can be the display's rate, a limit on frames, a lock, or work spread over many threads. And `gpu` isn't always a GPU at its limit: one with little to do runs at a lower clock and takes longer, so it looks busier than it is.
+  - `covered_pct` is how much of the frames' time was measured without a gap. Below 95 % there is no `bound` and nothing in the digest, and `incomplete_reason` says why. The one exception is a run so long that its start was overwritten: if its last part has no gap and is at least 5 seconds and 300 frames long, that part is judged, and `stretch` says which it is.
+  - `slowest` has the slowest frames, with the pipelines that work had to wait for in them.
+  - `starts_estimated` counts work that Metal gave no start for, as some of ray tracing. Its time is then counted from when Metal got it or the work before it ended, whichever was later.
+  - `others_busy_pct` is the GPU's work for other programs, such as Windows' own desktop.
+- `render.fault` is a fault of the graphics that Windows or the program may not tell of, with how often it came and when first. The guest sends such events too. With `effect` as `missing`, something was surely left out, lost or replaced, so a picture can be wrong. These are counted in the digest's `faults` and make the signal `render_fault`. With `unclear` it is an error that may mean nothing, as when a program only tries if something works. What happens after the command's end doesn't count, as ending a program interrupts its work.
+- `frame.way`, with `deep`, follows a typical frame and up to five of the slowest from the program to the screen. Its `stations` are `game` (since the frame before), `present` (the call), `handed_to_kosm`, `encoding`, `gpu_wait`, `gpu`, `composition` (Windows DWM or the Linux compositor draws the desktop with it; direct scanout uses `direct_flip`) and `shown`. A station that isn't known says so and is never guessed. A frame that the guest kept no record of has `not_traced`. Which picture the compositor took for the desktop is the newest one at that moment (marked `inferred: true` when linked through host surface-generation tracking on bindless compositors), which is no proof of what the GPU read.
+- `gpu.passes`, with `deep`, has the steps that took the GPU the most time: render passes and groups of compute dispatches, by shader, kind and size. `mixed` groups have several shaders, and the one named is that of the biggest dispatch. `unmeasured` is how many have no time. Steps can overlap, so the shares can add up to over 100 %.
+- `gpu.vram`, `gpu.pipelines`, `gpu.present`, `gpu.fault` and `gpu.queue_stall` are of the whole machine and not only of the command: the video memory that Metal has for it, how many of the guest's pipelines were built and how long its work waited for them, the frames the Mac showed, and faults and stalls. Windows only sees a small part of the video memory there, so where the Mac measured more, `vram` in the digest has that, with `source` as `host_metal`.
+
+If the helper didn't answer in time at the command's start or end, `lens.status` says what is missing. The wait for it is at most 0.2 seconds before the command and 0.3 seconds after it, and isn't part of `duration_ms`.
+
+#### What faults Lens can and cannot tell
+
+| Fault | How Lens knows | What it says |
+|---|---|---|
+| Metal refused a pipeline or a library | The Mac's helper | `render_fault`, or a `gpu.fault` if it can't be told whose it was |
+| A draw or dispatch was left out for that | The Mac's helper | `render_fault` |
+| Metal reported an error for the program's work, or a context was lost | The Mac's helper | `render_fault` or `gpu_stall` |
+| The driver left something out or doesn't know how to do it | The Windows driver, from the version after 0.4.9.0 | `render_fault` |
+| A stand-in was used in place of a real shader of the driver's | The Windows driver, from the same version | `render_fault` |
+| A call of Direct3D returned an error | The Windows driver, and DXGI for `Present` | `render.fault` with `unclear`, or `render_fault` if the device was lost |
+| The result is wrong, and nobody noticed an error | Nobody | Only `program_failed` if the program checks itself, or [a picture against a reference](#comparing-lens-runs-and-pictures) |
+
+An example of the last kind is the driver 0.4.9.0, which ignored which slices of a 3D texture a program wanted to write. All calls went well, and the picture was wrong.
+
+#### Limits
+
+- Lens measures a render pass as a whole, and not each draw in it: an Apple GPU only has one time for all of them. Of dispatches that run at the same time it measures the group, as measuring each would make them run one after the other.
+- A program that draws with Vulkan through Guesthouse's native driver for it has no GPU times, as that driver gets none from Metal. `lens.status` says so.
+- A GPU has a small number of places for timestamps. With `deep`, many pieces of work at once leave some `unmeasured`. In the rare case that a program asks for the very last of these places while Lens has some in use, it is refused and loses its connection to the GPU. That can't happen with `light`.
+- The helper keeps the last 524,288 entries, which is about 10 minutes of a game with `light` and 40 seconds with `deep`. They are in `lens-gpu.bin` in the machine's run folder, which takes up to 64 MB and is made anew when the machine starts.
+- On Linux, `guesthouse-exec-agent` retains the newest 65,536 presents per process (131,072 across all processes in a command) so long runs keep overlapping the helper's trailing GPU ring.
+- The digest has at most 600 bytes, the guest's events 48 KB and the Mac's 24 KB. What doesn't fit is left out, the least important first, and counted in `lens_events_dropped`.
+- An older guest or an older helper goes on working. What it doesn't know is then missing: without the guest's frame times there is only how busy the GPU was, without `bound`.
 
 On macOS, `exec` and `cp` use only the owner-only (`0600`) `<run_dir>/agent-v2.sock` served by `guesthouse-bus-helper agent-broker` from `guesthouse-vmm`'s `--virtio-serial-session-port com.ruxn.guesthouse.agent.v2=<run_dir>/agent-v2g.sock`, with no TCP or SSH fallback (exiting `125` when unavailable). Because it travels over virtio-serial rather than guest networking, it keeps working when the machine runs with `network none` / `off`.
+
+### Comparing Lens runs and pictures
+
+`guesthouse-vm lens` compares saved `exec --lens --json` runs statistically and checks rendered PNGs against a reference:
+
+```sh
+guesthouse-vm lens compare BEFORE.json... --with AFTER.json... [--min-change PCT] [--json]
+guesthouse-vm lens image-diff REFERENCE.png ACTUAL.png [--tolerance N] [--ignore X,Y,W,H]... [--out DIFF.png] [--force] [--json]
+guesthouse-vm lens picture MACHINE OUT.png [--force] [--json]
+```
+
+#### Comparing runs (`lens compare`)
+
+**How to take valid runs (read first):** discard 1–2 warm-up runs before measuring (cold shader caches, JIT, and disk caches skew the first run), and run BEFORE and AFTER **in interleaved order (`A B B A A B B A ...`)** rather than all of one side before all of the other. If all BEFORE runs ran before all AFTER runs, machine drift (heat, caches, background load) looks identical to a real change and causes 50–100 % false alarms even at 1 % drift per run. `lens compare` checks `clock_sync.guest_start_ns` and warns in the first lines whenever run order is blocked (omitting the warning when timestamps are mixed). Passing the same file twice (including symlinks/hardlinks) or two copies sharing `run_id` and `guest_start_ns` is rejected as an error (`125`).
+
+```sh
+guesthouse-vm lens compare before-1.json before-2.json before-3.json before-4.json before-5.json before-6.json \
+  --with after-1.json after-2.json after-3.json after-4.json after-5.json after-6.json
+```
+
+It compares what the runs have of these: frame p50, p95 and the slowest frame, frames a second, slow frames a minute, GPU ms a frame, the busiest thread's ms a frame, how long work waited for pipelines and how long they took to build, peak video memory, and `duration_ms`.
+
+- Frames a second and slow frames a minute count over the frames' own time only if every run has the times of all its frames. Otherwise they count over the whole run on both sides, and a warning says so. A run that is short of a few frames would look faster or slower than it was.
+- GPU times of a run that Lens measured less than 95 % of are left out, with a warning.
+- Beside the numbers it compares the signal, the exit code, faults of the graphics, refused pipelines, what held the frames up, and which functions took more time. Faults with `effect` as `unclear` are shown, and are no reason to call a side worse.
+
+The statistics assume no noise distribution:
+
+- **Frames inside one run are not independent runs.** A run with 3,000 frames still counts as `n = 1`.
+- Each side reports median and IQR (plus MAD, min, max in `--json`). Each metric uses an exact two-sided midrank Mann-Whitney U test (exact DP up to `m + n <= 60`; normal approximation above 60, marked `approximate` / `[approx]`) and an exact bootstrap-free Hodges-Lehmann interval inverted from the same midrank test when ties exist so p-value and interval never contradict each other. Text output shows closed/open interval endpoints explicitly (`[lo..hi]` vs `(lo..hi]` / `[lo..hi)` / `(lo..hi)`), and `--json` exposes `hl_diff_ci_open` and `pct_ci_open`.
+- **Family rule (decided beforehand by the smaller side's run count):**
+  - **Fewer than 4 runs a side:** every numeric metric stays `unclear` (never `slower`, `faster`, or `same`).
+  - **4 or 5 runs a side:** only the primary metric (`frame p50` for rendering runs, or `duration_ms` for a program without frames) is judged alone at `alpha = 0.05`. Other metrics are shown with their change and interval as `not judged` (`needs 6 runs a side`). Rendering runs missing `frame p50` on either side stay `unclear` (never `same` from `duration_ms`).
+  - **6 or more runs a side:** Holm step-down at `alpha = 0.05` across all eligible metrics (excluding pooled constants and metrics that cannot reject individually for their own run count).
+- **Verdicts:**
+  - `slower` / `faster` on a judged metric: adjusted `p <= 0.05`, the interval excludes 0, and the shift reaches `--min-change` (default `3` %). Lower is better except frames a second.
+  - `same` on a judged metric: `--min-change > 0`, at least 4 runs on both sides, CI coverage `>= 90 %`, and the interval lies strictly inside `(-min-change, +min-change)`. Overall `same` (exit `0`) requires every judged metric to be `same`, no metric missing on one side, and no rendering side missing `frame p50`; otherwise `unclear` (exit `2`) names what is still open (with a runs-needed estimate strictly above the current run count).
+  - **Hard failure facts (`worse_by: "facts"`):** facts alone give exit `1` only for hard failures a good run never has: `crash`, `hang`, `gpu_stall`, `render_fault` (excluding `effect: "unclear"`), `refused_pipeline`, `program_failed` or a non-zero/different exit code or exec error, and `frames_lost` (frames gone). Both the summary sentence and JSON (`worse_by`: `"metrics"` | `"facts"`) state which caused exit `1`, with `in N of M runs`, and note that chance can do that too when fewer than half of AFTER runs were affected.
+
+`lens compare` warns without dropping runs for blocked run order, different programs, different Lens depths, one-sided host Lens, mixed or partial `frame.times`, `gpu.frames` below 95 % coverage or with `starts_estimated > 0`, lost events, any `lens.status` reporting an incomplete capture (joining notes across multiple `lens.status` events), cold starts (naming the file), monotonic time drift, and one-sided or partial metrics.
+
+In a 2,000-pair Monte Carlo simulation with 9 correlated metrics (`0.8` shared + `0.6` independent log-normal factor per run, real-run CVs: `p50` 1.0 %, `p95` 2.5 %, `slowest` 25 %, `fps` 2.0 % inverted, `VRAM` 2.0 %, `duration` 1.3 %, `GPU` 1.5 %, `busiest thread` 2.0 %, `pipeline build` 15 %, frame summaries rounded to 0.1 ms):
+
+| Runs/side | Policy | Correlated null (0 %) | 1 % drift/run, blocked (warned 100 %) | 1 % drift/run, `A B B A` | +5 % `p50` (all / solo) | +5 % `p95` (all / solo) | +10 % `p50` / `p95` (solo) | +20 % `p50` / `p95` (solo) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 | Primary only | 0.00 % | 49.85 % | 0.00 % | 98.3 / 98.2 % | not judged | 100.0 % / not judged | 100.0 % / not judged |
+| 5 | Primary only | 0.00 % | 97.85 % | 0.00 % | 100.0 / 100.0 % | not judged | 100.0 % / not judged | 100.0 % / not judged |
+| 6 | Holm (all) | 0.90 % | 93.40 % | 0.45 % | 99.3 / 99.2 % | 54.0 / 30.2 % | 100.0 / 99.5 % (95.7 %) | 100.0 / 100.0 % (100.0 %) |
+| 8 | Holm (all) | 1.10 % | 100.00 % | 0.70 % | 100.0 / 100.0 % | 80.3 / 66.0 % | 100.0 / 100.0 % (100.0 %) | 100.0 / 100.0 % (100.0 %) |
+
+With `--json`, `lens compare` prints one line (`schema_version: 1`):
+`{schema_version, verdict, worse_by, exit_code, summary, family_policy, min_change_pct, alpha, before_runs, after_runs, before_files, after_files, active_metrics_tested, metrics: [{metric, label, unit, lower_is_better, before, after, hl_diff, hl_diff_ci, hl_diff_ci_open, pct_change, pct_ci, pct_ci_open, ci_level, p_value, p_adjusted, verdict, not_judged_reason, runs_needed_per_side, approximate}], missing_metrics: [{metric, label, present_on, present_runs, total_runs}], facts: {before, after, signal_changed, signal_worse, exit_changed, exit_worse, faults_changed, faults_worse, unclear_faults_changed, refused_pipelines_changed, refused_pipelines_worse, frames_lost, bound_changed, regressions: [{kind, before_affected, before_runs, after_affected, after_runs, less_than_half_after, summary}], new_hotspots, notes}, warnings: [{kind, side, files, message}]}`.
+
+#### Comparing rendered pictures (`lens image-diff` and `lens picture`)
+
+A shader or driver bug can draw the wrong picture while exiting 0 and raising no Lens fault. `lens image-diff` compares an actual 8-bit or 16-bit PNG against a same-size reference PNG:
+
+- RGB differences are measured in `oklab_100` (`0` identical, `100` black to white; default `--tolerance` `3.0`).
+- When `--tolerance > 0`, a coherent 1-pixel edge shift (one uniform 1-pixel displacement across the unmasked 3×3 block, only where both images have an edge) and low-amplitude zero-mean dithering (unmasked 3×3 local mean within half the tolerance, amplitude-capped) are forgiven. Masked `--ignore` pixels never act as neighbors.
+- Small-object limit at default tolerance (`> 0`): on images with at least 1,600 compared pixels, isolated differing clusters smaller than 16 pixels (4×4) whose total differing share stays at or below 0.1 % are ignored — so a missing 3×3 object at 1080p is not flagged at default tolerance. Pass `--tolerance 0` to catch single pixels or 3×3 objects.
+- **Strict mode (`--tolerance 0`):** compares exact canonical 16-bit integer samples (8-bit widened by `v * 257`) across all four channels including fully transparent pixels, with no edge-shift, dithering, or cluster-size slack.
+- Alpha is reported separately on a `0..100` % scale (`alpha` in `--json`) and has **no** 1-pixel edge-shift tolerance (shifting a sharp opacity edge by 1 px returns `different` with `alpha_differs`).
+- **Colour metadata and stream validation:** PNGs with incompatible `gAMA`, `sRGB`, `iCCP`, `cHRM`, or `cICP` metadata fail cleanly (`colour_mismatch`, exit `125`) because they are marked differently and cannot be compared as-is. Truncated `IEND` chunks or `IDAT` streams with fewer or extra scanline rows beyond `IHDR` fail with exit `125`. Inputs are bounded (64 MiB compressed, 16 MP, 160 MiB decoded).
+- When `different`, `reason` names `black_image`, `single_colour`, `upside_down`, `swapped_channels`, `garbled_blocks`, `wrong_colours`, `missing_object`, `old_frame`, or `alpha_differs`, with differing share, mean/max diff, and up to 5 largest bounding boxes.
+- **Output file safety (`--out` and `lens picture`):** never follows a symlink, never overwrites an existing file unless `--force` is passed for a regular file, and never overwrites either input (even via another path or hardlink); writes via a sibling temporary file and atomic link/rename.
+
+To capture a running guest's screen on macOS, `guesthouse-vm lens picture MACHINE OUT.png [--force] [--json]` grabs the full display via `guesthouse-frame-snap` over `rmframes` (without needing `allow-mcp on`). Through `ruxn-mcp` (or on Linux), `guesthouse-vm mcp-screen MACHINE` handles `{"id":1,"op":"screenshot","format":"png","out_path":"OUT.png"}`. Both use the screenshot encoder, which converts frames (including HDR half-float) to 8-bit sRGB RGB PNG — it does not preserve HDR precision or source alpha. Both capture the whole guest screen; mask taskbars or HUDs with `--ignore X,Y,W,H`, or save a PNG inside the guest and fetch it with `guesthouse-vm cp`:
+
+```sh
+guesthouse-vm lens picture win11 actual.png
+guesthouse-vm lens image-diff ref.png actual.png --ignore 0,1040,1920,40 --out diff.png
+```
+
+With `--json`, `lens image-diff` prints (`schema_version: 1`):
+`{schema_version, verdict, exit_code, reason, reason_text, color_space, tolerance, width, height, reference_bit_depth, actual_bit_depth, compared_pixels, ignored_pixels, differing_pixels, differing_share, mean_diff, max_diff, alpha: {present_in_reference, present_in_actual, differing_pixels, differing_share, mean_diff_pct, max_diff_pct}, regions: [{x, y, width, height, differing_pixels, share, max_diff}], diff_out}`.
+
+#### Exit codes for `lens compare` and `lens image-diff`
+
+| Code | Meaning |
+|---|---|
+| `0` | Nothing got worse (`same` or `faster` for `compare`; `same` for `image-diff`) |
+| `1` | Something got worse (`slower` or a hard regressed fact for `compare`; `different` for `image-diff`) |
+| `2` | Cannot be told (`unclear`), or CLI usage error (usage errors print to stderr with empty stdout) |
+| `125` | Operational error (unreadable/duplicate file, invalid JSON or PNG, mismatched size or colour metadata, output-file refusal, closed stdout pipe) |
+
+`lens picture` uses regular machine exit codes (`0` saved, `1` failure, `2` usage error).
 
 ## Commands and files for ruxn-mcp
 
@@ -622,7 +763,7 @@ Any part of `host_path` that starts with `.` (such as `.env` or `.git/config`) i
 - A command without `admin` never has administrator rights. If the guest's user has nothing less, as in a Windows with UAC off or signed in as the built-in Administrator, it is refused with `permission_denied` before it starts. The guest has to promise that, which needs `agent.sock` or a Linux guest over SSH and up-to-date Guesthouse Tools. If the guest or the broker beside its VM is from an older Guesthouse, nothing is sent to it, and the message says what to update or restart. Your own `guesthouse-vm exec` without `--admin` runs with the rights that the guest's user has.
 - What the machine allows counts when the request comes and again each time that it is sent to the guest, as it may wait for the guest's agent in between. A permission or a folder that you take back meanwhile ends it with `permission_denied`, and nothing is sent.
 - `timeout_ms` is at most 600000. Without it a command has 600 seconds and a copy 120. It counts from when the request comes, and the answer is there at most 8 seconds after it is up. With `wait_ms` it counts from when the agent is there.
-- `lens`, for `exec`, is `--lens` with `auto`, `on` or `off`, and `lens_pdb_paths` a list of what `--lens-pdb-path` takes. The result then has what [`--json` has for them](#why-a-program-crashed-hung-or-drew-slowly).
+- `lens`, for `exec`, is `--lens` with `auto`, `on` or `off`, `lens_depth` is `--lens-depth` with `light` or `deep` (turning `lens` on as `auto` by itself, and rejected together with `"lens": "off"`), and `lens_pdb_paths` a list of what `--lens-pdb-path` takes. The result then has what [`--json` has for them](#why-a-program-crashed-hung-or-drew-slowly).
 - `desktop` is `--desktop`, and not to be had together with `admin`. `wait_ms`, for commands and copies, is `--wait`, at most 600000, and without it there is no such wait. An `mcp-agent` from before them refuses a request that has one, as any field that it doesn't know, with `invalid_argument` and before it does anything.
 - `{"ok": true, "result": {...}}` says it was allowed and tried. The result is what `--json` prints for `exec` and `cp`, without a `message` when there is none, and with at most 32 KiB each of `stdout` and `stderr`. Its `error` is `null` if it went well, and with an error there is no `exit_code`.
 - `{"ok": false, "code": "...", "message": "..."}` says it was not. The code is `permission_denied`, `invalid_argument`, `not_found`, `size_limit_exceeded`, `cancelled` or `error`.

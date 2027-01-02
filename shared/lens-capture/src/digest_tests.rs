@@ -38,7 +38,13 @@ fn digest_precedence_and_600_byte_hard_cap_with_zero_possible_causes() {
         exception: Some(format!("0xC0000005 Bearer supersecret {}", "X".repeat(200))),
         own_frame: Some(format!("game.exe!{}::Tick", "Ä".repeat(120))),
         threads: Some(64),
-        frames: Some(DigestFrames { count: 10_000, p95_ms: Some(18.4), max_ms: Some(210.5), spikes: 42 }),
+        frames: Some(DigestFrames {
+            count: 10_000,
+            p50_ms: Some(16.7),
+            p95_ms: Some(18.4),
+            max_ms: Some(210.5),
+            spikes: 42,
+        }),
         hotspots: (0..8)
             .map(|i| DigestHotspot {
                 frame: format!("module{i}.dll!LongSymbolName_{}", "Ö".repeat(80)),
@@ -46,7 +52,7 @@ fn digest_precedence_and_600_byte_hard_cap_with_zero_possible_causes() {
                 off_ms: Some(45.2),
             })
             .collect(),
-        vram: Some(DigestVram { live_mb: Some(7800), peak_mb: Some(8192), cap_mb: Some(8192) }),
+        vram: Some(DigestVram { live_mb: Some(7800), peak_mb: Some(8192), cap_mb: Some(8192), source: None }),
         alloc_hotspots: (0..8)
             .map(|i| DigestAlloc { frame: format!("alloc{i}!{}", "ß".repeat(80)), mb: 512, count: 12 })
             .collect(),
@@ -70,6 +76,7 @@ fn numbers_that_are_none_are_left_out() {
         frame_stall: true,
         frames: Some(DigestFrames {
             count: 10,
+            p50_ms: Some(f64::INFINITY),
             p95_ms: Some(f64::NAN),
             max_ms: Some(f64::INFINITY),
             spikes: 1,
@@ -82,6 +89,7 @@ fn numbers_that_are_none_are_left_out() {
         ..DigestInput::default()
     };
     let digest = build_digest(bad_floats);
+    assert_eq!(digest.frames.unwrap().p50_ms, None);
     assert_eq!(digest.frames.unwrap().p95_ms, None);
     assert_eq!(digest.frames.unwrap().max_ms, None);
     assert_eq!(digest.hotspots[0].on_ms, None);
@@ -103,7 +111,13 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
         frame_stall: true,
         primary_id: Some("g4272-2".into()),
         own_frame: Some(stall_top.into()),
-        frames: Some(DigestFrames { count: 179, p95_ms: Some(18.0), max_ms: Some(38.9), spikes: 6 }),
+        frames: Some(DigestFrames {
+            count: 179,
+            p50_ms: Some(16.7),
+            p95_ms: Some(18.0),
+            max_ms: Some(38.9),
+            spikes: 6,
+        }),
         hotspots: vec![
             DigestHotspot { frame: stall_top.into(), on_ms: Some(3.0), off_ms: Some(88.1) },
             DigestHotspot { frame: stall_2nd.into(), on_ms: Some(9.0), off_ms: Some(74.4) },
@@ -118,7 +132,7 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
                 off_ms: Some(1.0),
             },
         ],
-        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(61), cap_mb: None }),
+        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(61), cap_mb: None, source: None }),
         alloc_hotspots: vec![
             DigestAlloc {
                 frame: "nuklear_hud_sim.exe!create_staging_tex (viewport_win32_d3d11.c:88)".into(),
@@ -153,7 +167,7 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
         run_id: "r-4332-2".into(),
         primary_id: Some("g4332-2".into()),
         own_frame: Some(vram_top.into()),
-        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(3906), cap_mb: None }),
+        vram: Some(DigestVram { live_mb: Some(0), peak_mb: Some(3906), cap_mb: None, source: None }),
         alloc_hotspots: vec![
             DigestAlloc { frame: vram_top.into(), mb: 3897, count: 1042 },
             DigestAlloc {
@@ -180,4 +194,18 @@ fn digest_trim_drops_lower_entries_before_truncating_top_hotspot_names() {
     assert!(vram_digest.alloc_hotspots.len() >= 2);
     assert_eq!(vram_digest.alloc_hotspots[0].frame, vram_top);
     assert!(vram_digest.alloc_hotspots[0].frame.len() > 24);
+}
+
+#[test]
+fn a_fault_of_the_graphics_and_a_programs_own_word_are_no_quiet_run() {
+    let base = DigestInput { run_id: "r-1".into(), ..Default::default() };
+    let signal = |input: DigestInput| classify_signal(&input);
+    assert_eq!(signal(DigestInput { faults: 1, frame_stall: true, ..base.clone() }), LensSignal::RenderFault);
+    assert_eq!(signal(DigestInput { faults: 1, hang: true, ..base.clone() }), LensSignal::Hang);
+    assert_eq!(
+        signal(DigestInput { program_failed: true, is_blind: true, ..base.clone() }),
+        LensSignal::ProgramFailed
+    );
+    let digest = build_digest(DigestInput { faults: 3, ..base });
+    assert_eq!(digest.faults, Some(3));
 }

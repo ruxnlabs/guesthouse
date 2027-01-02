@@ -9,6 +9,8 @@
 #define INITGUID
 #include "../umd12_resource.c"
 #include "../umd_util.c"
+void lens_register(void) {}
+void lens_unregister(BOOL exiting) {}
 
 static int held, made, deallocated;
 static HRESULT result;

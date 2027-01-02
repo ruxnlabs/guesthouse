@@ -380,6 +380,26 @@ fn pause_on_sleep_defaults_on_and_keeps_other_settings() {
 }
 
 #[test]
+fn lens_events_are_off_until_they_are_turned_on() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    let folder = machines.join("vm");
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(store::MACHINE_FILE);
+    fs::write(&file, r#"{"name":"Work","kind":"windows","disk":"main.img","cores":2,"memory_mb":2048}"#)
+        .unwrap();
+    let set = |value| run_str(&machines, &["set", "vm", "lens-events", value]);
+    let show = || run_str(&machines, &["show", "vm"]).unwrap();
+    assert!(show().contains("Lens events:     off"));
+    set("on").unwrap();
+    assert!(set("sometimes").is_err());
+    assert!(show().contains("Lens events:     on"));
+    assert!(store::find(&machines, "vm").unwrap().lens_events);
+    set("off").unwrap();
+    assert!(!store::find(&machines, "vm").unwrap().lens_events);
+}
+
+#[test]
 fn disk_flush_is_saved_per_machine_and_only_applied_to_writable_disks() {
     let dir = scratch();
     let machines = dir.0.join("Machines");

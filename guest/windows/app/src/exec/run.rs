@@ -95,7 +95,7 @@ fn serve_command(ticket: Ticket, open: ExecOpen) {
     let arrivals = lens
         .as_ref()
         .filter(|lens| lens.is_active())
-        .map(|lens| Arrivals::of(&running.job, lens.hears_of_new()));
+        .map(|lens| Arrivals::of(&running.job, lens.hears_of_changes()));
     let outcome = running.talk(&ticket, open, started, lens.as_mut());
     drop(arrivals);
     if let Some(lens) = &mut lens {

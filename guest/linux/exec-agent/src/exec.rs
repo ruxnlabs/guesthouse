@@ -12,10 +12,13 @@ use crate::cgroup::{Group, Root};
 use crate::child::{Child, Environment, State};
 use crate::copy;
 use crate::desktop::Desktop;
+use crate::lens::clock::ClockBracket;
+use crate::lens::session::LinuxLensSession;
 use crate::link::{Control, Input, Stop, Ticket};
 use crate::sys::{self, For};
 use guesthouse_guest_exec::{
-    CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN, OpenKind, ResultPayload,
+    CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, LensMode, MAX_PAYLOAD_LEN, OpenKind,
+    ResultPayload,
 };
 use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
@@ -135,16 +138,22 @@ impl Runner {
         group: Group,
         started: Instant,
     ) -> Result<Running<'a>, NotStarted> {
+        let lens_cfg = open.lens.as_ref().filter(|cfg| cfg.mode != LensMode::Off);
+        // Capture the start clock bracket before account lookup, desktop lookup, and directory creation.
+        let lens_clock = lens_cfg.map(|_| ClockBracket::start());
         let account = self.account_for(open)?;
         // A limit further off than the clock goes is none.
         let limit = open.timeout_ms.map(Duration::from_millis);
         let time_up = limit.and_then(|limit| started.checked_add(limit));
         let control = ticket.control().clone();
-        let session = if open.desktop {
+        let mut session = if open.desktop {
             self.desktop.environment(&account, &group, &control, time_up)?
         } else {
             Environment::new()
         };
+        let lens = lens_cfg.zip(lens_clock).map(|(cfg, clock)| {
+            LinuxLensSession::start(ticket.stream_id(), open, cfg, &account, &mut session, clock)
+        });
         let (child, stdin, stdout, stderr) =
             Child::start(open, &account, &session, &group, control, time_up)?;
         let stdin = stdin.map(|pipe| Stdin::new(pipe, ticket.window()));
@@ -155,6 +164,7 @@ impl Runner {
             child,
             stdin,
             outputs,
+            lens,
             started,
             time_up,
             piece: vec![0; MAX_PAYLOAD_LEN],
@@ -280,7 +290,7 @@ impl Stdin {
 
 /// How a command's first process came to its end.
 enum End {
-    Exited { exit_code: i64, at: Instant },
+    Exited { exit_code: i64, signal: Option<i32>, at: Instant },
     Failed(ExecError, String),
     Stopped(ExecError),
 }
@@ -294,6 +304,8 @@ struct Running<'a> {
     stdin: Option<Stdin>,
     /// Those that can still bring something.
     outputs: Vec<Output>,
+    /// Active when the host requested Lens capture for this command.
+    lens: Option<LinuxLensSession>,
     started: Instant,
     time_up: Option<Instant>,
     piece: Vec<u8>,
@@ -304,26 +316,70 @@ impl Running<'_> {
     fn see_through(mut self) -> (ExecResultPayload, Option<Self>) {
         let mut result = ExecResultPayload::default();
         let mut at = None;
+        let mut exit_signal = None;
+        let mut hang_sample = None;
         let end = self.wait_for_end();
         // Close stdin before ending leftovers and draining output so any child still reading fd 0 sees EOF.
         self.stdin = None;
+        let first = self.child.first_process();
         let all_ended = match end {
             End::Failed(error, why) => {
                 (result.error, result.message) = (Some(error), Some(why));
+                if let Some(lens) = self.lens.as_mut() {
+                    lens.stop_clock();
+                }
                 self.outputs.clear();
-                self.group.end_all(|| false)
+                let ended_all = self.group.end_all(|| false);
+                if first.is_some()
+                    && let Some(lens) = self.lens.as_mut()
+                {
+                    if ended_all {
+                        lens.final_drain(&self.group, first);
+                        lens.cleanup();
+                    }
+                } else if let Some(mut lens) = self.lens.take() {
+                    lens.cleanup();
+                }
+                ended_all
             }
-            End::Exited { exit_code, at: ended } => {
-                (result.exit_code, at) = (Some(exit_code), Some(ended));
-                result.killed_children = self.group.has_leftovers(self.child.first_process());
-                !result.killed_children || self.group.end_all(|| false)
+            End::Exited { exit_code, signal, at: ended } => {
+                (result.exit_code, exit_signal, at) = (Some(exit_code), signal, Some(ended));
+                result.killed_children = self.group.has_leftovers(first);
+                if let Some(lens) = self.lens.as_mut() {
+                    lens.stop_clock();
+                    lens.poll(&self.group, first);
+                }
+                let ended_all = !result.killed_children || self.group.end_all(|| false);
+                if ended_all && let Some(lens) = self.lens.as_mut() {
+                    if result.killed_children {
+                        lens.final_drain(&self.group, first);
+                    }
+                    lens.cleanup();
+                }
+                ended_all
             }
             End::Stopped(error) => {
-                let first = self.child.first_process();
                 // Before its number is known, only that process itself can be in there.
                 result.killed_children = first.is_some() && self.group.holds_others(first);
                 result.error = Some(error);
-                self.group.end_all(|| self.child.is_alive())
+                if let Some(lens) = self.lens.as_mut() {
+                    if first.is_some() && error == ExecError::Timeout {
+                        hang_sample = Some(lens.sample_hang(&self.group, first));
+                    }
+                    lens.stop_clock();
+                }
+                let ended_all = self.group.end_all(|| self.child.is_alive());
+                if first.is_some()
+                    && let Some(lens) = self.lens.as_mut()
+                {
+                    if ended_all {
+                        lens.final_drain(&self.group, first);
+                        lens.cleanup();
+                    }
+                } else if let Some(mut lens) = self.lens.take() {
+                    lens.cleanup();
+                }
+                ended_all
             }
         };
         result.duration_ms = milliseconds(self.started, at.unwrap_or_else(Instant::now));
@@ -338,6 +394,10 @@ impl Running<'_> {
         if !all_ended {
             (result.exit_code, result.error) = (None, Some(ExecError::ConnectionLost));
         }
+        if let Some(lens) = self.lens.take() {
+            result.lens =
+                Some(Box::new(lens.build_result(&result, exit_signal, first, hang_sample.as_ref())));
+        }
         let notes = [(all_ended, NOT_ALL_ENDED), (all_sent, OUTPUT_LEFT_OUT)];
         let notes = notes.iter().filter(|(fine, _)| !fine).map(|(_, note)| (*note).to_owned());
         let said: Vec<_> = result.message.into_iter().chain(notes).collect();
@@ -350,16 +410,28 @@ impl Running<'_> {
         loop {
             // Before the look at what changed, so a change right after it ends the wait below.
             self.ticket.control().wake.clear();
+            let mut first = None;
+            if let Some(lens) = &mut self.lens {
+                first = self.child.first_process();
+                if first.is_some() {
+                    lens.poll_if_due(&self.group, first);
+                }
+            }
             match self.child.state() {
                 State::Starting | State::Running => {}
-                State::Ended { exit_code, at } => return End::Exited { exit_code, at },
+                State::Ended { exit_code, signal, at } => return End::Exited { exit_code, signal, at },
                 State::Failed(error, why) => return End::Failed(error, why),
             }
             if let Some(error) = self.ticket.control().has_to_end(self.time_up) {
                 return End::Stopped(error);
             }
             self.feed_stdin();
-            self.pass_on(self.time_up);
+            let until = match (self.lens.as_ref().filter(|_| first.is_some()), self.time_up) {
+                (Some(lens), Some(time_up)) => Some(time_up.min(lens.next_poll())),
+                (Some(lens), None) => Some(lens.next_poll()),
+                (None, time_up) => time_up,
+            };
+            self.pass_on(until);
         }
     }
 

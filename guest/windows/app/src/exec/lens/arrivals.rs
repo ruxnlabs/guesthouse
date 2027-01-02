@@ -14,19 +14,20 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
-/// What Windows says of a job when a process is new in it, from winnt.h.
+/// JOB_OBJECT_MSG_* from winnt.h.
 const NEW_PROCESS: u32 = 6;
+const EXIT_PROCESS: u32 = 7;
+const ABNORMAL_EXIT_PROCESS: u32 = 8;
 /// Whose word it is that comes out of the port, the job's or the one to stop.
 const OF_THE_JOB: usize = 1;
 const STOP: usize = 0;
 
-/// Says each new process until it is dropped.
+/// Reports job membership changes until dropped.
 pub struct Arrivals(Arc<Owned>);
 
 impl Arrivals {
-    /// Calls `say` in a thread of its own with the number of each process that the job gets, and of those that
-    /// are in it by now.
-    pub fn of(job: &Job, say: impl Fn(u32) + Send + 'static) -> Result<Self> {
+    /// Calls `say` with each PID and whether it joined the job, including current members.
+    pub fn of(job: &Job, say: impl Fn(u32, bool) + Send + 'static) -> Result<Self> {
         // SAFETY: a plain call that makes a new port, whose handle is owned right away.
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
         let port = Arc::new(Owned::new(port)?);
@@ -46,10 +47,11 @@ impl Drop for Arrivals {
     }
 }
 
-fn listen(port: &Owned, say: &impl Fn(u32)) {
+fn listen(port: &Owned, say: &impl Fn(u32, bool)) {
     while let Ok((message, whose, about)) = next(port) {
         match whose {
-            OF_THE_JOB if message == NEW_PROCESS => say(about as u32),
+            OF_THE_JOB if message == NEW_PROCESS => say(about as u32, true),
+            OF_THE_JOB if matches!(message, EXIT_PROCESS | ABNORMAL_EXIT_PROCESS) => say(about as u32, false),
             OF_THE_JOB => {}
             _ => return,
         }

@@ -196,16 +196,23 @@ fn a_guests_events_cannot_pass_for_the_hosts() {
         json!({"id": "g8-1", "vm": "windows-guest", "source": "guest", "kind": "frame.profile"}),
         json!({"id": host["id"], "vm": "other", "source": "host", "kind": "gpu.fault"}),
         json!({"id": "host-1", "kind": "x"}),
+        json!({"id": "h555-rf-1", "kind": "other"}),
+        json!({"id": "h77-gf-1", "kind": "other"}),
+        json!({"id": "h-ring-ver", "kind": "other"}),
+        json!({"id": "h-ask-err", "kind": "other"}),
         json!("not an event"),
     ];
     let mut primary_id = host["id"].as_str().unwrap().to_owned();
     mark_guest_events(&mut events, Some(&mut primary_id), "Win11");
-    let of = |field: &str| events[..3].iter().map(|event| event[field].clone()).collect::<Vec<_>>();
-    assert_eq!(of("id"), ["g8-1", "g-h42-7", "host-1"]);
+    let of = |field: &str| events[..7].iter().map(|event| event[field].clone()).collect::<Vec<_>>();
+    assert_eq!(
+        of("id"),
+        ["g8-1", "g-h42-7", "host-1", "g-h555-rf-1", "g-h77-gf-1", "g-h-ring-ver", "g-h-ask-err"]
+    );
     assert_eq!(primary_id, "g-h42-7", "it still names the same event");
-    assert_eq!(of("source"), ["guest"; 3]);
-    assert_eq!(of("vm"), ["Win11"; 3]);
-    assert_eq!(events[3], "not an event");
+    assert_eq!(of("source"), ["guest"; 7]);
+    assert_eq!(of("vm"), ["Win11"; 7]);
+    assert_eq!(events[7], "not an event");
 
     mark_guest_events(&mut events, None, "");
     assert_eq!(events[0]["vm"], "Win11");
@@ -221,11 +228,221 @@ fn a_digest_is_one_line_with_what_it_has() {
     assert_eq!(line(crash).unwrap(), "crash 0xC0000005 in game.exe!Tick");
     let stall = json!({
         "signal": "frame_stall",
-        "frames": {"count": 120, "p95_ms": 16.94, "max_ms": 48.5, "spikes": 3},
+        "frames": {"count": 120, "p50_ms": 16.62, "p95_ms": 16.94, "max_ms": 48.5, "spikes": 3},
         "vram": {"peak_mb": 900, "cap_mb": 1024},
     });
     assert_eq!(
         line(stall).unwrap(),
-        "frame_stall, 120 frames, p95 16.9 ms, slowest 48.5 ms, 3 slow, video memory up to 900 MB of 1024 MB"
+        "frame_stall, 120 frames, p50 16.6 ms, p95 16.9 ms, slowest 48.5 ms, 3 slow, video memory up to 900 MB of 1024 MB"
     );
+    let gpu_bound = json!({
+        "signal": "quiet",
+        "frames": {"count": 120, "p50_ms": 16.6, "p95_ms": 16.9, "max_ms": 18.0, "spikes": 0},
+        "gpu": {"frame_ms": 14.2, "busy_pct": 86, "bound": "gpu"},
+    });
+    assert_eq!(
+        line(gpu_bound).unwrap(),
+        "quiet, 120 frames, p50 16.6 ms, p95 16.9 ms, slowest 18.0 ms, GPU 14.2 ms of 16.6 ms a frame, GPU-bound"
+    );
+    let compute_fault = json!({
+        "signal": "render_fault",
+        "gpu": {"busy_pct": 55},
+        "faults": 3,
+    });
+    assert_eq!(line(compute_fault).unwrap(), "render_fault, GPU 55% busy, 3 graphics faults");
+    let cpu_bound = json!({
+        "signal": "quiet",
+        "gpu": {"frame_ms": 4.1, "busy_pct": 25, "bound": "cpu"},
+        "faults": 1,
+    });
+    assert_eq!(line(cpu_bound).unwrap(), "quiet, GPU 4.1 ms a frame, CPU-bound, 1 graphics fault");
+
+    // Multi-process pooled digest: digest_line_with_events uses primary gpu.frames's own frame_p50_ms
+    // (and stretch suffix when present), never mixing populations even when gpu_ms < pooled p50.
+    let pooled = json!({
+        "signal": "quiet",
+        "frames": {"count": 5, "p50_ms": 10.0, "p95_ms": 30.0, "max_ms": 30.0, "spikes": 0},
+        "gpu": {"frame_ms": 5.0, "busy_pct": 17, "bound": "wait"},
+    });
+    let events = vec![
+        json!({"source": "host", "kind": "gpu.frames", "data": {"pid": 10, "frames": 3, "frame_p50_ms": 10.0}}),
+        json!({"source": "host", "kind": "gpu.frames", "data": {"pid": 11, "frames": 2, "frame_p50_ms": 30.0, "primary": true, "stretch": {"from_ms": 77_000.0, "to_ms": 150_000.0}}}),
+    ];
+    assert_eq!(
+        digest_line_with_events(&pooled, &events).unwrap(),
+        "quiet, 5 frames, p50 10.0 ms, p95 30.0 ms, slowest 30.0 ms, GPU 5.0 ms of 30.0 ms a frame, wait-bound, in the last 73 s"
+    );
+}
+
+#[test]
+fn lens_ask_roundtrip_leases_expiry_horizon_and_version_errors() {
+    let mut state = AskState { helper_pid: 4242, ..AskState::default() };
+    state.set_always_on(false);
+    let now = 10_000_000_000u64;
+    assert_eq!(state.effective(now), AskSummary::default());
+
+    assert!(state.upsert_lease(
+        AskSlot {
+            lease_id: 1,
+            until_mono_ns: now + 5_000_000_000,
+            depth: AskDepth::Light,
+            pid: 0,
+            client_pid: 10
+        },
+        now
+    ));
+    assert!(state.upsert_lease(
+        AskSlot {
+            lease_id: 2,
+            until_mono_ns: now + 4_000_000_000,
+            depth: AskDepth::Deep,
+            pid: 777,
+            client_pid: 11
+        },
+        now
+    ));
+    let sum = state.effective(now);
+    assert_eq!((sum.always_on, sum.depth, sum.pid, sum.active_leases), (false, AskDepth::Deep, 777, 2));
+
+    // A second deep lease for a different pid widens deep pid to 0 (all).
+    assert!(state.upsert_lease(
+        AskSlot {
+            lease_id: 3,
+            until_mono_ns: now + 4_000_000_000,
+            depth: AskDepth::Deep,
+            pid: 888,
+            client_pid: 12
+        },
+        now
+    ));
+    assert_eq!(state.effective(now).pid, 0);
+
+    // Corrupted/hostile far-future expiry beyond LENS_ASK_MAX_HORIZON_NS is ignored.
+    let mut bad_horizon = AskState::default();
+    bad_horizon.slots[0] = Some(AskSlot {
+        lease_id: 9,
+        until_mono_ns: now + LENS_ASK_MAX_HORIZON_NS + 1,
+        depth: AskDepth::Deep,
+        pid: 0,
+        client_pid: 1,
+    });
+    assert_eq!(bad_horizon.effective(now).depth, AskDepth::Off);
+
+    // Encode -> decode round-trip and torn-slot rejection.
+    let mut encoded = encode_ask(&state);
+    assert_eq!(decode_ask(&encoded).unwrap(), state);
+    encoded[LENS_ASK_HEADER_BYTES + 10] ^= 0xff; // corrupt slot 0
+    let torn = decode_ask(&encoded).unwrap();
+    assert!(torn.slots[0].is_none());
+    assert!(torn.slots[1].is_some());
+
+    // Wrong version and truncated header return explicit errors.
+    let mut wrong_ver = encode_ask(&state);
+    wrong_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    assert_eq!(decode_ask(&wrong_ver), Err(AskError::WrongVersion(99)));
+    assert_eq!(decode_ask(&wrong_ver[..16]), Err(AskError::Truncated));
+}
+
+#[test]
+fn gpu_ring_handles_wrong_version_cutoff_torn_slots_and_unknown_row_kind() {
+    assert_eq!(std::mem::size_of::<KosmLensRow>(), 96);
+    let hdr = GpuRingHeader {
+        capacity: 4,
+        write_seq: 3,
+        helper_epoch: 1,
+        helper_pid: 55,
+        lost_total: 0,
+        ack_ask_seq: 9,
+        last_clock_mach_ns: 500,
+        last_clock_depth: KOSM_HOST_LENS_LIGHT,
+        flags: GPU_HDR_FLAG_KOSM_READY,
+    };
+    let clock = ClockLine {
+        mach_ns: 500,
+        wall_ns: 900,
+        counter_offset: -7,
+        lost_total: 0,
+        helper_pid: 55,
+        timebase_numer: 125,
+        timebase_denom: 3,
+        depth: KOSM_HOST_LENS_LIGHT,
+        flags: CLOCK_FLAG_HAS_COUNTER_OFFSET,
+    };
+    let commit = KosmLensRow {
+        kind: KOSM_HOST_LENS_COMMIT,
+        pid: 123,
+        ctx: 2,
+        queue: 1,
+        open_serial: 9,
+        commit_no: 44,
+        t: [10, 20, 30, 40, 50],
+        a: 0,
+        b: (2u64 << 32) | 5,
+        what: 1,
+        op: 0,
+        pad: [0, 0],
+    };
+    let unknown_kind = KosmLensRow { kind: 99, pid: 123, ..KosmLensRow::default() };
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&encode_header(&hdr));
+    raw.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 1,
+        helper_epoch: 1,
+        body: GpuRingBody::Clock(clock),
+    }));
+    raw.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 2,
+        helper_epoch: 1,
+        body: GpuRingBody::Row(commit),
+    }));
+    raw.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 3,
+        helper_epoch: 1,
+        body: GpuRingBody::Row(unknown_kind),
+    }));
+
+    let parsed = parse_ring_bytes(&raw).unwrap();
+    assert_eq!(parsed.header, hdr);
+    assert_eq!(parsed.records.len(), 3);
+    assert_eq!(parsed.records[0].body, GpuRingBody::Clock(clock));
+    assert_eq!(parsed.records[1].body, GpuRingBody::Row(commit));
+    assert_eq!(parsed.records[2].body, GpuRingBody::Row(unknown_kind));
+    assert_eq!(
+        (parsed.ring_overwritten, parsed.in_ring_missing, parsed.torn_slots, parsed.truncated_tail_bytes),
+        (0, 0, 0, 0)
+    );
+
+    // Unpublished slot ahead of `header.write_seq` must never be exposed.
+    let mut with_unpublished = raw.clone();
+    with_unpublished.extend_from_slice(&encode_record(&GpuRingRecord {
+        seq: 4,
+        helper_epoch: 1,
+        body: GpuRingBody::Row(commit),
+    }));
+    let parsed_unpub = parse_ring_bytes(&with_unpublished).unwrap();
+    assert_eq!(parsed_unpub.records.len(), 3);
+    assert_eq!(parsed_unpub.in_ring_missing, 0);
+
+    // Torn slot 2 of 3 counts as 1 missing sequence (never doubled).
+    let mut torn_mid = raw.clone();
+    torn_mid[LENS_GPU_RECORD_BYTES * 2 + 10] ^= 0xff;
+    let parsed_torn = parse_ring_bytes(&torn_mid).unwrap();
+    assert_eq!(parsed_torn.records.len(), 2);
+    assert_eq!(parsed_torn.torn_slots, 1);
+    assert_eq!(parsed_torn.in_ring_missing, 1);
+    assert_eq!(parsed_torn.ring_overwritten, 1);
+
+    // Cut off mid-record never yields half a row AND counts the missing tail sequence.
+    let cutoff = parse_ring_bytes(&raw[..raw.len() - 50]).unwrap();
+    assert_eq!(cutoff.records.len(), 2);
+    assert_eq!(cutoff.in_ring_missing, 1);
+    assert_eq!(cutoff.ring_overwritten, 1);
+    assert_eq!(cutoff.truncated_tail_bytes, LENS_GPU_RECORD_BYTES - 50);
+
+    // Wrong version number returns WrongVersion.
+    let mut wrong_ver = raw.clone();
+    wrong_ver[8..12].copy_from_slice(&42u32.to_le_bytes());
+    assert_eq!(parse_ring_bytes(&wrong_ver), Err(GpuRingError::WrongVersion(42)));
+    assert_eq!(parse_ring_bytes(&raw[..64]), Err(GpuRingError::TruncatedHeader));
 }

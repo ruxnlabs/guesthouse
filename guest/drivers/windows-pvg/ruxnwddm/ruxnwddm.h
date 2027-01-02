@@ -259,4 +259,8 @@ NTSTATUS ruxnwddm_klog_line(struct ruxnwddm_escape_log *line);
 NTSTATUS ruxnwddm_klog_read(struct ruxnwddm_escape_log_read *read);
 void ruxnwddm_klog_event(const char *what, ULONG64 a, ULONG64 b, ULONG64 c, LONG status);
 
+// pvg_kosm_etw.c: TraceLogging provider for Kosmodrom kernel regions.
+void ruxnwddm_kosm_etw_register(void);
+void ruxnwddm_kosm_etw_unregister(void);
+
 #endif

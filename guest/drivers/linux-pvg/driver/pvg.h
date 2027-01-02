@@ -132,6 +132,7 @@ struct pvg_show_wait {
 	u32 epoch;
 	u32 queue;
 	u64 commit_no;
+	bool replaces_fence;	/* this flip handed a pending in-fence to K_SHOW */
 };
 
 /*
@@ -313,6 +314,8 @@ bool pvg_flip_commit_waits(struct pvg_device *pvg, const struct drm_crtc_state *
  * (pvg_kosm_surface.c): pages of 16 KiB that need not lie together.
  */
 struct pvg_surface {
+	spinlock_t writer_lock;
+	struct pvg_show_wait writer;	/* last producer, valid only in its epoch */
 	u32 width;
 	u32 height;
 	u32 pitch;
@@ -382,7 +385,7 @@ struct pvg_file {
 #endif
 };
 
-#define PVG_IOCTL_COUNT	(DRM_PVG_KOSM_FENCE_INFO + 1)
+#define PVG_IOCTL_COUNT	(DRM_PVG_KOSM_SURFACE_COMMIT + 1)
 extern const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT];
 int pvg_file_open(struct drm_device *drm, struct drm_file *file);
 void pvg_file_postclose(struct drm_device *drm, struct drm_file *file);
@@ -406,8 +409,8 @@ void pvg_kosm_display_detach(struct pvg_device *pvg);
 bool pvg_kosm_display_all(struct pvg_device *pvg);
 int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface,
 			  const struct pvg_show_wait *wait);
-bool pvg_kosm_fence_extract(struct pvg_device *pvg, struct dma_fence *fence,
-			    struct pvg_show_wait *out);
+bool pvg_kosm_surface_wait(struct pvg_device *pvg, struct pvg_surface *surface,
+			   struct dma_fence *fence, struct pvg_show_wait *out);
 int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 			    const void *pixels, unsigned int pitch, u32 width,
 			    u32 height, u32 hot_x, u32 hot_y);
@@ -425,6 +428,8 @@ int pvg_kosm_wait_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_fence_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_ctx_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_surface_commit_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 
 /*
  * Notes an event, see pvg_events.h: in the ring, and for a fault in the

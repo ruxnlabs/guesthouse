@@ -256,6 +256,7 @@ HRESULT umd12_error(UMD12_DEVICE *dev, HRESULT hr, const char *what)
 		;
 	else
 		hr = E_FAIL;
+	umd_lens_error(what, inner == DXGI_ERROR_DEVICE_REMOVED ? inner : hr);
 	umd_logf("umd12 FAIL %s inner hr=%x, runtime told %x", UMD_S(what ? what : "(unnamed)"),
 		 (ULONG64)(ULONG)inner, (ULONG64)(ULONG)hr);
 	if (dev && dev->core && dev->core->pfnSetErrorCb) {

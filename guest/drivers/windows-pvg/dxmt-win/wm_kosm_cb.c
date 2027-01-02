@@ -759,8 +759,9 @@ void wm_kosm_cb_signal_event(obj_handle_t cmdbuf, obj_handle_t event, uint64_t v
 	if (!wm_kosm_pin_cb(cmdbuf, &cb))
 		return;
 	EnterCriticalSection(&cb->cb_lock);
-	append_sync(&cb->signals, &cb->first_signal, &cb->signal_count,
-		    &cb->signal_cap, event, value);
+	if (!cb->committed)
+		append_sync(&cb->signals, &cb->first_signal, &cb->signal_count,
+			    &cb->signal_cap, event, value);
 	LeaveCriticalSection(&cb->cb_lock);
 	NSObject_release(cmdbuf);
 }
@@ -786,6 +787,7 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 	uint64_t notify_writes[WM_KOSM_CB_MAX_SURFACES];
 	unsigned n_reads = 0, n_writes = 0;
 	uint64_t committed_cno = 0;
+	unsigned published = 0;
 
 	if (!wm_kosm_pin_cb(cmdbuf, &cb))
 		return;
@@ -857,6 +859,8 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 		wm_kosm_ring_write(&r, sizeof(r));
 	}
 	cb->committed = true;
+	if (!cb->failed)
+		published = cb->signal_count;
 	wm_kosm_publish();
 	retire_cb_allocations(cb, cb->commit_no ? cb->commit_no : wm_kosm_last_commit());
 	wm_kosm_reap();
@@ -877,6 +881,11 @@ out:
 		for (unsigned i = 0; i < n_writes; i++)
 			wm_kosm_notify_surface_commit(notify_writes[i], true, committed_cno);
 	}
+	// Signal records are immutable after commit and the command buffer
+	// remains pinned until all notifications have returned.
+	if (published && lens_enabled(LENS_DEEP))
+		for (unsigned i = 0; i < published; ++i)
+			lens_sync(NULL, cb->signals[i].event_id, cb->signals[i].value);
 	if (open_enc)
 		NSObject_release(open_enc);
 	NSObject_release(cmdbuf);

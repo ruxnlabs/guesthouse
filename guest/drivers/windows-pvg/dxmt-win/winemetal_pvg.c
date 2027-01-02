@@ -86,21 +86,83 @@ __declspec(dllexport) unsigned WINAPI RuxnWorkLost(void)
 	return (unsigned)work_lost;
 }
 
-void pvg_log(const char *format, ...)
+__declspec(dllexport) void RuxnLensArm(HANDLE handle, const struct lens_present *p)
+{
+	lens_arm(handle, p);
+}
+
+__declspec(dllexport) void RuxnLensFlush(BOOL all)
+{
+	lens_flush_faults(all);
+}
+
+// Optional entry point used by DXMT's logger and by checks before work is
+// dropped. The address identifies a site, never part of the text sent out.
+__declspec(dllexport) void RuxnLensFault(unsigned kind, const void *site, const char *line)
+{
+	if (!lens_enabled(LENS_LIGHT) || !line)
+		return;
+	if (kind == LENS_DXMT_ERROR) {
+		// Skip capability probes and messages already counted at the
+		// decision to omit a draw or dispatch, before DXMT samples its log.
+		if (strstr(line, "interface query") || strstr(line, "QueryInterface") ||
+		    strstr(line, "CheckFeatureSupport") || strstr(line, "CheckMultisampleQualityLevels") ||
+		    strstr(line, "the geometry shader does not fold") ||
+		    strstr(line, "the compute path for geometry shaders is needed") ||
+		    strstr(line, "groups left out, compute shader") ||
+		    strstr(line, "rays left out (") || strstr(line, "It runs, but may take the GPU long") ||
+		    (strstr(line, "conservative rasterization:") && strstr(line, "left out")))
+			return;
+		if (strstr(line, "left out") || strstr(line, "LEFT OUT") || strstr(line, ", skipped") ||
+		    strstr(line, "and did nothing") || strstr(line, ": no copy") ||
+		    strstr(line, "ResolveSubresource: invalid"))
+			kind = LENS_LEFT_OUT;
+		else if (strstr(line, "Failed to create ") && (strstr(line, "PSO:") || strstr(line, "compute library:")))
+			kind = LENS_PIPELINE_FAILED;
+		// A rejected descriptor can be a probe. These messages say the
+		// call continued without honoring the argument.
+		else if (strstr(line, ": ignoring ") || strstr(line, "3D UAV with WSlice unsupported") ||
+			 strstr(line, "unsupported, ignoring") || strstr(line, "unsupported; ignoring"))
+			kind = LENS_UNSUPPORTED;
+	}
+	lens_fault(kind, site, line);
+}
+
+// Report the failure before the log's own sampling. Keep recoverable
+// errors separate from actual loss of work.
+static void lens_failed(const void *place, const char *line)
+{
+	unsigned kind;
+	if (strstr(line, "no more work is handed over") || strstr(line, "status 0xc00000a3") ||
+	    (!creating && means_lost_work(line) && !strstr(line, "status 0xc000009c")))
+		kind = LENS_DEVICE_LOST;
+	else if (strstr(line, "unsupported pipeline logic operation") || strstr(line, "rasterizer ordered views"))
+		kind = LENS_UNSUPPORTED;
+	else if (strstr(line, "PipelineState") || strstr(line, "newLibrary") || strstr(line, "SM50"))
+		kind = LENS_PIPELINE_FAILED;
+	else if (strstr(line, "kosm cb:") || strstr(line, "status 0xc000009c"))
+		kind = LENS_LEFT_OUT;
+	else
+		// Waiting for a value or region, opening a surface, creating
+		// a heap etc. failed. The caller may have recovered.
+		kind = LENS_CALL_FAILED;
+	lens_fault(kind, place, line);
+}
+
+static void log_message(const void *site, const char *format, va_list args)
 {
 	char line[512];
-	va_list args;
 	DWORD written;
 	int n;
 
 	bool lost = false;
 
-	va_start(args, format);
 	n = vsnprintf(line, sizeof(line) - 2, format, args);
-	va_end(args);
 	if (n < 0)
 		return;
 	if (!strncmp(format, "FAILED", 6)) {
+		if (lens_enabled(LENS_LIGHT))
+			lens_failed(site, line);
 		failures++;
 		lost = !creating && means_lost_work(line) && !strstr(line, "status 0xc000009c") &&
 		       InterlockedIncrement(&work_lost) == 1;
@@ -132,6 +194,22 @@ void pvg_log(const char *format, ...)
 		to_kernel = false;
 	if (lost)
 		pvg_log("work lost: the first in this process (the line above); the device is reported removed");
+}
+
+void pvg_log(const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	log_message(__builtin_return_address(0), format, args);
+	va_end(args);
+}
+
+void pvg_log_at(const void *site, const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	log_message(site, format, args);
+	va_end(args);
 }
 
 // Beside the DLL, or, when it is loaded from the driver store (inside
@@ -210,8 +288,8 @@ void wm_umd_line(const char *line)
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
-	(void)reserved;
 	if (reason == DLL_PROCESS_ATTACH) {
+		lens_register();
 		DisableThreadLibraryCalls(instance);
 		InitializeCriticalSection(&lock);
 		wm_gaps_start();
@@ -219,6 +297,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		pvg_log("winemetal over Kosmodrom: loaded");
 		__atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
 	} else if (reason == DLL_PROCESS_DETACH) {
+		lens_unregister(reserved != NULL);
+		if (reserved)
+			return TRUE;
 		__atomic_store_n(&log_ready, 0, __ATOMIC_RELEASE);
 		pvg_log("winemetal over Kosmodrom: unloaded");
 	}

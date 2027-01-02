@@ -8,8 +8,8 @@ use crate::guest_exec::connect::GuestStream;
 use crate::guest_exec::v2_client::{BoundedWrite, FrameWriteError, READ_PIECE, Timing, write_all_bounded};
 use guesthouse_guest_exec::frame::CONNECTION_STREAM;
 use guesthouse_guest_exec::v2::{
-    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_STDIN, FEATURE_LENS_CAPTURE, HelloV2,
-    V2FrameDecoder, decode_exec_result_v2,
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_LENS_CAPTURE,
+    HelloV2, V2FrameDecoder, decode_exec_result_v2,
 };
 use guesthouse_guest_exec::{
     CpResult, ExecError, ExecOpen, ExecResult, FrameType, LensMode, LensOpen, encode_frame,
@@ -17,6 +17,8 @@ use guesthouse_guest_exec::{
 
 pub(crate) const NO_STDIN_MESSAGE: &str =
     "This guest can't take standard input for a command yet, so update Guesthouse Tools in the guest.";
+pub(crate) const NO_DESKTOP_MESSAGE: &str =
+    "This guest can't run a command in its desktop session yet, so update Guesthouse Tools in the guest.";
 pub(crate) const NO_CP_DIR_MESSAGE: &str =
     "This guest doesn't support folder copy yet, so update Guesthouse Tools in the guest.";
 pub(crate) const NO_LENS_MESSAGE: &str =
@@ -154,7 +156,7 @@ pub(crate) fn negotiate_feature(
     Ok(agreed)
 }
 
-/// Negotiates `exec_stdin` and `lens_capture` in a single client `HELLO` roundtrip.
+/// Negotiates `exec_desktop`, `exec_stdin`, and `lens_capture` in a single client `HELLO` roundtrip.
 pub(crate) fn negotiate_exec_features(
     stream: &mut dyn GuestStream,
     command: &mut ExecOpen,
@@ -166,7 +168,7 @@ pub(crate) fn negotiate_exec_features(
     }
     let lens_on = matches!(command.lens, Some(LensOpen { mode: LensMode::On, .. }));
     let lens_auto = matches!(command.lens, Some(LensOpen { mode: LensMode::Auto, .. }));
-    if !command.stdin && !lens_on && !lens_auto {
+    if !command.desktop && !command.stdin && !lens_on && !lens_auto {
         return Ok(ExecNegotiation::Proceed);
     }
     let agreed = match probe_broker_hello(stream, cancel, timing) {
@@ -174,11 +176,14 @@ pub(crate) fn negotiate_exec_features(
         Err(BrokerFeatureError::Cancelled) => {
             return Err(ExecResult::failed(ExecError::Cancelled, "Nothing was started."));
         }
-        Err(BrokerFeatureError::OldBroker) if lens_auto && !command.stdin && !lens_on => {
+        Err(BrokerFeatureError::OldBroker) if lens_auto && !command.desktop && !command.stdin && !lens_on => {
             command.lens = None;
             return Ok(ExecNegotiation::OldBrokerDropLens);
         }
         Err(BrokerFeatureError::OldBroker | BrokerFeatureError::Unsupported) => {
+            if command.desktop {
+                return Err(exec_no_desktop_result());
+            }
             if command.stdin {
                 return Err(exec_no_stdin_result());
             }
@@ -189,6 +194,9 @@ pub(crate) fn negotiate_exec_features(
             return Err(ExecResult::failed(ExecError::AgentUnreachable, msg));
         }
     };
+    if command.desktop && !agreed.has(FEATURE_EXEC_DESKTOP) {
+        return Err(exec_no_desktop_result());
+    }
     if command.stdin && !agreed.has(FEATURE_EXEC_STDIN) {
         return Err(exec_no_stdin_result());
     }
@@ -211,6 +219,10 @@ pub(crate) fn negotiate_exec_features(
 
 pub(crate) fn exec_no_stdin_result() -> ExecResult {
     ExecResult::failed(ExecError::StartFailed, NO_STDIN_MESSAGE)
+}
+
+pub(crate) fn exec_no_desktop_result() -> ExecResult {
+    ExecResult::failed(ExecError::StartFailed, NO_DESKTOP_MESSAGE)
 }
 
 pub(crate) fn exec_no_lens_result() -> ExecResult {

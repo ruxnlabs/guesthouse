@@ -20,6 +20,8 @@ constexpr HRESULT S_OK = 0, E_NOTIMPL = (HRESULT)0x80004001;
 #define FAILED(hr) ((hr) < 0)
 static int warnings;
 #define WARN(...) warnings++
+#define PVG_LENS(kind, detail) ++left_out
+static unsigned left_out;
 
 static unsigned
 GetEnvironmentVariableA(const char *name, char *value, unsigned size) {
@@ -137,6 +139,8 @@ main(int, char **argv) {
   const int before = warnings;
   for (int i = 0; i < 2; i++)
     check("with both", {code, none, code, code, code, {}, {}}, on ? "plain" : nullptr, !on);
+  if (left_out != (on ? 2u : 0u))
+    puts("FAIL Lens counts every omission"), bad = 1;
   if (warnings - before != on)
     puts("FAIL the log says it once"), bad = 1;
   return bad;

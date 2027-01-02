@@ -276,8 +276,11 @@ static void complete(struct umd_async *a)
 		while (next < issued &&
 		       WaitForSingleObject(a->slot_ev[(next + 1) & (UMD_ASYNC_SLOTS - 1)], 0) == WAIT_OBJECT_0)
 			next++;
-		for (UINT64 s = signalled + 1; s <= next; s++)
-			release_slot_sync(&a->slot_sync[s & (UMD_ASYNC_SLOTS - 1)]);
+		for (UINT64 s = signalled + 1; s <= next; s++) {
+			struct umd_async_sync *ss = &a->slot_sync[s & (UMD_ASYNC_SLOTS - 1)];
+
+			release_slot_sync(ss);
+		}
 		while (!kernel_signal(a, next)) {
 			if (stopped(a))
 				return;
@@ -298,8 +301,10 @@ static void drop(struct umd_async *a)
 	far_close(a);
 	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
 		release_slot_sync(&a->slot_sync[i]);
-		if (a->slot_ev[i])
+		if (a->slot_ev[i]) {
+			umd_arm_present(a->slot_ev[i], NULL);
 			CloseHandle(a->slot_ev[i]);
+		}
 	}
 	if (a->thread)
 		CloseHandle(a->thread);
@@ -477,7 +482,7 @@ BOOL umd_async_wait_idle(UMD_DEVICE *dev)
 	return result == WAIT_OBJECT_0;
 }
 
-BOOL umd_async_order_present(UMD_DEVICE *dev)
+BOOL umd_async_order_present(UMD_DEVICE *dev, const struct lens_present *present)
 {
 	static volatile LONG said;
 	struct umd_async *a = dev ? dev->async : NULL;
@@ -509,6 +514,8 @@ BOOL umd_async_order_present(UMD_DEVICE *dev)
 		dev->sync_read_count = 0;
 		dev->sync_write_count = 0;
 		ResetEvent(ev);
+		if (present)
+			umd_arm_present(ev, present);
 		ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
 		umd_unlock(dev);
 	}

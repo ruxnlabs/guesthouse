@@ -26,6 +26,62 @@ static void check(bool ok, const char *what)
 		printf("     wrong: %s\n", what);
 }
 
+static const void *last_placeholder;
+static unsigned placeholders, omitted_patches;
+
+void lens_fault(unsigned kind, const void *place, const char *detail)
+{
+	if (!TryAcquireSRWLockExclusive(&obj_lock)) {
+		check(false, "Lens called while holding the object table");
+		return;
+	}
+	ReleaseSRWLockExclusive(&obj_lock);
+	if (kind == LENS_LEFT_OUT) {
+		check(strstr(detail, "draw of patches") != NULL, "only the draw lost work");
+		omitted_patches++;
+		return;
+	}
+	check(kind == LENS_STAND_IN && place != last_placeholder, "the placeholder's own site");
+	check(!strcmp(detail, placeholders ? "compute" : "render"), "the placeholder's name");
+	last_placeholder = place;
+	placeholders++;
+}
+
+static void patch_draws(void)
+{
+	obj_handle_t pool = NSAutoreleasePool_alloc_init();
+	obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+	struct WMTRenderPassInfo pass = {0};
+	obj_handle_t enc = MTLCommandBuffer_renderCommandEncoder(cb, &pass);
+	struct wmtcmd_base factors = {.type = WMTRenderCommandSetTessellationFactorBuffer};
+	struct wmtcmd_base draw = {.type = WMTRenderCommandDrawPatches};
+
+	__atomic_store_n(&lens_keywords, LENS_LIGHT, __ATOMIC_RELAXED);
+	MTLRenderCommandEncoder_encodeCommands(enc, &factors);
+	MTLRenderCommandEncoder_encodeCommands(enc, &draw);
+	draw.type = WMTRenderCommandDrawPatchesIndirect;
+	MTLRenderCommandEncoder_encodeCommands(enc, &draw);
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	check(omitted_patches == 2, "one omission for each tessellation draw");
+	MTLCommandEncoder_endEncoding(enc);
+	NSObject_release(pool);
+}
+
+static void placeholders_bound(void)
+{
+	obj_handle_t a = new_object(K_PLACEHOLDER), b = new_object(K_PLACEHOLDER);
+
+	strcpy(objects[a].u.placeholder_name, "render");
+	strcpy(objects[b].u.placeholder_name, "compute");
+	__atomic_store_n(&lens_keywords, LENS_LIGHT, __ATOMIC_RELAXED);
+	wm_kosm_lookup_render_pso(a, NULL, NULL, NULL);
+	wm_kosm_lookup_compute_pso(b, NULL, NULL);
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	check(placeholders == 2, "one event for each binding");
+	NSObject_release(a);
+	NSObject_release(b);
+}
+
 static uint64_t since;
 static void begin(void) { since = GetTickCount64(); }
 static void within(uint64_t most, const char *what)
@@ -99,6 +155,34 @@ static obj_handle_t commit(uint64_t signal)
 	MTLCommandBuffer_commit(cb);
 	NSObject_release(pool);
 	return cb;
+}
+
+static unsigned bound_event, encoded_event;
+static _Atomic int cpu_event;
+
+void lens_sync(HANDLE handle, ULONG id, ULONG64 value)
+{
+	check(id && value == 12, "exact queue signal");
+	if (handle) {
+		check(handle == &cpu_event, "the event given to Flush1");
+		bound_event = id;
+	} else {
+		encoded_event = id;
+	}
+}
+
+void lens_writer(ULONG64 token, ULONG ctx, ULONG serial, ULONG64 commit_no)
+{
+	check(false, "unexpected surface");
+}
+
+static void flush_events(void)
+{
+	__atomic_store_n(&lens_keywords, LENS_DEEP, __ATOMIC_RELAXED);
+	MTLSharedEvent_setWin32EventAtValue(event, 0, (void *)&cpu_event, 12);
+	NSObject_release(commit(12));
+	__atomic_store_n(&lens_keywords, 0, __ATOMIC_RELAXED);
+	check(bound_event && bound_event == encoded_event, "Flush1 and the encoder name the same event");
 }
 
 static pthread_t start(void *(*run)(void *), void *arg)
@@ -826,6 +910,9 @@ int main(int argc, char **argv)
 		{ "a game that runs on", steady_game },
 		{ "the process ends during a build", process_that_ends, true },
 		{ "everything at once", everything_at_once },
+		{ "placeholder events outside the object lock", placeholders_bound },
+		{ "Flush1 names the encoder's signal", flush_events },
+		{ "only tessellation draws count as omissions", patch_draws },
 	};
 	int failed = 0, only = argc > 1 ? atoi(argv[1]) : -1;
 

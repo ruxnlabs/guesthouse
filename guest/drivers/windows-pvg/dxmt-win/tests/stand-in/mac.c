@@ -9,6 +9,8 @@
 #include "ruxnwddm_escape.h"
 #include "mac.h"
 
+ULONG lens_keywords;
+
 #define REGIONS 4096u
 #define MOST_IDS (1u << 20)
 #define WORK 65536u
@@ -41,6 +43,13 @@ void pvg_log(const char *format, ...)
 		if (atomic_fetch_add(&log_failed, 1) < 6)
 			printf("     log: %s\n", line);
 	}
+}
+void pvg_log_at(const void *site, const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	pvg_log(format, va_arg(args, const char *));
+	va_end(args);
 }
 void wm_umd_line(const char *line) { (void)line; }
 _Atomic bool process_ends;

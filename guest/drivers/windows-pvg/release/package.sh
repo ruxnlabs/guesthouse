@@ -21,6 +21,8 @@
 #               manifest guesthouse-windows-driver-latest.json, ready to be published flat at
 #               https://files.ruxn.com/p/guesthouse/ by whoever publishes releases.
 #   VERSION     three numbers; without it, the first three of the INF's DriverVer.
+#   RUXN_PDB_ROOT  optional build root of these same ARM64X binaries. Keep a
+#                  private zip beside OUT_DIR, outside the files to publish.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -86,3 +88,21 @@ printf ']}\n' >>"$manifest"
 # The "latest" file is the one a release replaces (files-publish.sh --replace); every other file
 # is published once and never changes, which is why each has the version in its name.
 echo "package.sh: wrote $manifest and $(printf '%s\n' "$names" | wc -w | tr -d ' ') files for $version in $out"
+
+# Ask for this separately. PDBs may give away source names and paths.
+if [ -n "${RUXN_PDB_ROOT:-}" ]; then
+	(
+		umask 077
+		symbols=$(cd "$out/.." && pwd)/guesthouse-windows-driver-$version-symbols.zip
+		build=$RUXN_PDB_ROOT/build
+		set -- "$build/ruxnwddm/ruxnwddm.pdb" "$build/ruxnwddm/ruxnumd.pdb" "$build/dxmt-win/obj/winemetal.pdb" \
+			"$build/dxmt-win/arm64x/ruxndxgi.pdb" "$build/dxmt-win/arm64x/ruxnd3d11.pdb" "$build/dxmt-win/arm64x/ruxnd3d12.pdb"
+		vk=$build/vk-win/full/arm64x/ruxnvk.pdb
+		if [ -f "$vk" ]; then set -- "$@" "$vk"; fi
+		tmp=$(mktemp "$symbols.XXXXXX")
+		trap 'rm -f "$tmp"' EXIT
+		zip -jqMM - "$@" > "$tmp"
+		mv "$tmp" "$symbols"
+		echo "package.sh: kept $symbols"
+	)
+fi

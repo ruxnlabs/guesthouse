@@ -1,0 +1,41 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -31,6 +31,13 @@
+ #include "air_tessellation.h"
+ #include "air_conservative.h"
+
++#if defined(_WIN32) && defined(RUXN_AIR_STANDIN)
++#include "pvg_lens.hpp"
++#define AIR_HELPER(name) PVG_LENS(2, name)
++#else
++#define AIR_HELPER(name) ((void)0)
++#endif
++
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
+
+@@ -188,20 +195,24 @@
+
+ void
+ linkMSAD(llvm::Module &M) {
++  AIR_HELPER("airconv: air_msad");
+   linkShader(M, air_msad);
+ }
+
+ void
+ linkSamplePos(llvm::Module &M) {
++  AIR_HELPER("airconv: air_samplepos");
+   linkShader(M, air_samplepos);
+ }
+
+ void
+ linkTessellation(llvm::Module &M) {
++  AIR_HELPER("airconv: air_tessellation");
+   linkShader(M, air_tessellation);
+ }
+
+ void
+ linkConservativeRaster(llvm::Module &M) {
++  AIR_HELPER("airconv: air_conservative");
+   linkShader(M, air_conservative);
+ }

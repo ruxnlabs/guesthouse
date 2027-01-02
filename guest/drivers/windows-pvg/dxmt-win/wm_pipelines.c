@@ -45,13 +45,9 @@ obj_handle_t DispatchData_alloc_init(uint64_t native_ptr, uint64_t length)
 		return 0;
 	if (length)
 		memcpy(copy, (const void *)(ULONG_PTR)native_ptr, length);
-	EnterCriticalSection(&lock);
-	h = new_object(K_DATA);
-	if (h) {
-		objects[h].u.data.data = copy;
-		objects[h].u.data.length = length;
-	}
-	LeaveCriticalSection(&lock);
+	// K_DATA never touches Kosmodrom state; new_data_object populates the
+	// handle atomically under the leaf obj_lock without taking global lock.
+	h = new_data_object(copy, length);
 	if (!h)
 		free(copy);
 	return h;
@@ -86,13 +82,25 @@ uint32_t wm_persistent_max_groups(void)
 
 obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handle_t *err_out)
 {
+	struct wm_library_prep prep;
+	const struct wm_library_prep *prepped = NULL;
+	struct object *pinned;
 	obj_handle_t h;
 
 	CALLED();
 	(void)dev;
+	// Pin the immutable K_DATA buffer so hashing and metadata scanning run
+	// outside global lock without racing against concurrent release.
+	pinned = wm_obj_pin(data, K_DATA);
+	if (pinned && pinned->u.data.length > 0 && pinned->u.data.length <= WM_MOST_LIBRARY) {
+		wm_kosm_prep_library(pinned->u.data.data, (size_t)pinned->u.data.length, &prep);
+		prepped = &prep;
+	}
 	wm_kosm_lock();
-	h = wm_kosm_new_library(data, err_out);
+	h = wm_kosm_new_library_prepped(data, prepped, err_out);
 	LeaveCriticalSection(&lock);
+	if (pinned)
+		NSObject_release(data);
 	return h;
 }
 

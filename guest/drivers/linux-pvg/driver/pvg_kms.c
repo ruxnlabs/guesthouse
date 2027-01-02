@@ -203,7 +203,9 @@ pvg_plane_duplicate_state(struct drm_plane *plane)
  * KOSM_FEATURE_SHOW_WAIT and the direct-scanout plane's in-fence is an
  * unsignaled Kosmodrom BYPASS_FENCE, hand the dependency to K_SHOW and clear
  * plane_state->fence so drm_atomic_helper_wait_for_fences() does not stall
- * the guest CPU on the render completion IRQ.
+ * the guest CPU on the render completion IRQ. A completed producer, or the
+ * last writer of a surface with no in-fence, still identifies the
+ * commit being shown.
  */
 static int pvg_plane_prepare_fb(struct drm_plane *plane,
 				struct drm_plane_state *plane_state)
@@ -226,8 +228,8 @@ static int pvg_plane_prepare_fb(struct drm_plane *plane,
 	drm_dev_exit(idx);
 	if (ret)
 		return ret;
-	if (plane_state->fence &&
-	    pvg_kosm_fence_extract(pvg, plane_state->fence, &pstate->wait)) {
+	/* Only a live, unsignaled GPU dependency replaces DRM's fence. */
+	if (pvg_kosm_surface_wait(pvg, surface, plane_state->fence, &pstate->wait)) {
 		dma_fence_put(plane_state->fence);
 		plane_state->fence = NULL;
 	}
@@ -328,7 +330,7 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 	 * queued draw into it is ordered before display scanout. Count what
 	 * would go out undrawn otherwise.
 	 */
-	if (surface && !pstate->wait.commit_no &&
+	if (surface && !pstate->wait.replaces_fence &&
 	    !dma_resv_test_signaled(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE))
 		pvg->frames.undrawn++;
 	pvg->frame_surface = surface;

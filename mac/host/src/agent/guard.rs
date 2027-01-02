@@ -83,9 +83,7 @@ impl Agent {
     }
 
     fn apply_lens_env(&self, id: &str, cmd: &mut std::process::Command) {
-        if crate::environment::lens_events_enabled() {
-            super::lens::apply_lens_env_for(cmd, true, id);
-        }
+        super::lens::apply_lens_env_for(cmd, self.lens_enabled_for(id), id);
     }
 
     /// Starts the graphics process and waits for its socket. If it ends first, the start
@@ -363,6 +361,46 @@ mod tests {
     use crate::agent::pause;
     use crate::store;
     use guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE;
+
+    #[test]
+    fn a_machine_can_have_its_events_written_by_itself() {
+        if crate::environment::lens_events_enabled() {
+            return; // It is on for all machines here.
+        }
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let run_dir = store::run_folder(&machines, "gfx");
+        fs::create_dir_all(&run_dir).unwrap();
+        let agent = Agent::new(pause::tests::config(machines));
+        let is_helper_told = || {
+            let mut cmd = std::process::Command::new("/usr/bin/true");
+            agent.apply_lens_env("gfx", &mut cmd);
+            cmd.get_envs().any(|(name, _)| name == crate::environment::LENS_EVENTS)
+        };
+        // Started without, and not by what was set since.
+        assert!(!agent.settle_lens_for_start("gfx", false));
+        assert!(!is_helper_told() && !agent.lens_enabled_in("gfx", &run_dir));
+
+        assert!(agent.settle_lens_for_start("gfx", true));
+        assert!(is_helper_told());
+        agent.prepare_fresh_lens_log("gfx", &run_dir, true).unwrap();
+        {
+            let mut slots = lock(&agent.shared.slots);
+            let slot = slots.get_mut("gfx").unwrap();
+            slot.run = 1;
+            slot.status = Some(Status::Running);
+            slot.pid = Some(process::identify(std::process::id() as i32).unwrap());
+        }
+        // The agent's own rows are in the log too, so that a pause is no slow frame there.
+        agent.lens_note_paused("gfx", 1);
+        agent.flush_lens_for_test("gfx");
+        let rows = fs::read_to_string(run_dir.join(LENS_EVENTS_FILE)).unwrap();
+        assert!(rows.contains("vm.pause"), "{rows}");
+
+        // An agent that finds the machine running goes by its log.
+        let next = Agent::new(pause::tests::config(dir.path().join("Machines")));
+        assert!(!next.lens_enabled_for("gfx") && next.lens_enabled_in("gfx", &run_dir));
+    }
 
     #[test]
     fn stale_host_ended_writes_nothing_into_a_replacement_run() {

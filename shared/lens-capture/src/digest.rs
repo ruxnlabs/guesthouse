@@ -1,6 +1,6 @@
 //! Compact [`LensDigest`] builder with strict signal precedence and `<= 600` UTF-8 byte guarantee.
 //!
-//! Precedence: `crash > gpu_stall > vram_cap > hang > frame_stall > unknown > quiet`.
+//! Precedence: `crash > gpu_stall > vram_cap > hang > render_fault > frame_stall > program_failed > unknown > quiet`.
 //! Contains zero `possible_causes` heuristics.
 
 use crate::scrub::scrub_str;
@@ -16,7 +16,11 @@ pub struct DigestInput {
     pub gpu_stall: bool,
     pub vram_cap: bool,
     pub hang: bool,
+    /// How many faults of the graphics the events tell of. One is enough for the signal.
+    pub faults: u64,
     pub frame_stall: bool,
+    /// The program's exit code says that it failed.
+    pub program_failed: bool,
     /// Nothing or not all was captured, so that nothing was seen doesn't mean that it was quiet.
     pub is_blind: bool,
     pub primary_id: Option<String>,
@@ -31,7 +35,7 @@ pub struct DigestInput {
 }
 
 /// Determines the primary diagnostic signal using strict precedence:
-/// `crash > gpu_stall > vram_cap > hang > frame_stall > unknown > quiet`.
+/// `crash > gpu_stall > vram_cap > hang > render_fault > frame_stall > program_failed > unknown > quiet`.
 pub fn classify_signal(input: &DigestInput) -> LensSignal {
     if input.crash {
         LensSignal::Crash
@@ -41,8 +45,12 @@ pub fn classify_signal(input: &DigestInput) -> LensSignal {
         LensSignal::VramCap
     } else if input.hang {
         LensSignal::Hang
+    } else if input.faults > 0 {
+        LensSignal::RenderFault
     } else if input.frame_stall || input.frames.as_ref().is_some_and(|f| f.spikes > 0) {
         LensSignal::FrameStall
+    } else if input.program_failed {
+        LensSignal::ProgramFailed
     } else if input.is_blind {
         LensSignal::Unknown
     } else {
@@ -54,6 +62,7 @@ pub fn classify_signal(input: &DigestInput) -> LensSignal {
 pub fn build_digest(input: DigestInput) -> LensDigest {
     let signal = classify_signal(&input);
     let frames = input.frames.map(|mut f| {
+        f.p50_ms = sanitize_opt_ms(f.p50_ms);
         f.p95_ms = sanitize_opt_ms(f.p95_ms);
         f.max_ms = sanitize_opt_ms(f.max_ms);
         f
@@ -66,6 +75,8 @@ pub fn build_digest(input: DigestInput) -> LensDigest {
         own_frame: input.own_frame.map(|s| scrub_str(&s)),
         threads: input.threads,
         frames,
+        gpu: None,
+        faults: (input.faults > 0).then_some(input.faults),
         hotspots: input
             .hotspots
             .into_iter()
@@ -91,6 +102,11 @@ pub fn build_digest(input: DigestInput) -> LensDigest {
     };
     trim_to_budget(&mut digest, MAX_DIGEST_BYTES);
     digest
+}
+
+/// Shortens a digest that was added to until it is within its limit again.
+pub fn fit_digest(digest: &mut LensDigest) {
+    trim_to_budget(digest, MAX_DIGEST_BYTES);
 }
 
 fn sanitize_opt_ms(value: Option<f64>) -> Option<f64> {
@@ -197,6 +213,7 @@ fn trim_to_budget(digest: &mut LensDigest, limit: usize) {
     for clear in [
         (|d: &mut LensDigest| d.vram = None) as fn(&mut LensDigest),
         |d| d.frames = None,
+        |d| d.gpu = None,
         |d| d.threads = None,
         |d| d.own_frame = None,
         |d| d.exception = None,

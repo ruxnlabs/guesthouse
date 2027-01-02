@@ -3,7 +3,9 @@
 use super::crash::{
     build_crash_event_data, format_exception_code, format_exception_hex, is_windows_crash_exit_code,
 };
+use super::etw_kosm::{KOSM_REGIONS_EVENT_KIND, KosmRegionsReport};
 use super::etw_parse::EtwDropStats;
+use super::etw_render::FrameWay;
 use guesthouse_guest_exec::{ClockSync, ExecError, ExecResultPayload, LensResult};
 use guesthouse_lens_capture::{
     DigestInput, FrameProfileReport, VramSummary, build_digest, is_system_frame, make_v1_event, pack_events,
@@ -63,6 +65,19 @@ pub struct Missing<'a> {
     pub is_blind: bool,
 }
 
+/// A short pause while taking stacks can interrupt a running game.
+const DREW_LATELY_MS: u64 = 500;
+
+/// Whether the command still drew when its time was up.
+fn drew_to_the_end(frames: &FrameProfileReport, clock: &ClockSync) -> bool {
+    frames.last_present_qpc.is_some_and(|last| {
+        let ticks = u128::from(clock.qpc_end.saturating_sub(last));
+        (clock.qpc_start..=clock.qpc_end).contains(&last)
+            && clock.qpc_freq > 0
+            && ticks * 1000 <= u128::from(DREW_LATELY_MS) * u128::from(clock.qpc_freq)
+    })
+}
+
 /// Portable finalizer that builds `lens_digest` (`<= 600` B), packs `lens_events` (`<= 49_152` B),
 /// and attaches `clock_sync` + `lens_events_dropped` (including ETW session/raw-cap drops) to `result`.
 #[allow(clippy::too_many_arguments)]
@@ -73,6 +88,121 @@ pub fn finalize_result(
     clock_sync: ClockSync,
     frame_report: &FrameProfileReport,
     vram_summary: Option<&VramSummary>,
+    hang_report: Option<&HangReport>,
+    crash_report: Option<&CrashReport>,
+    etw_drops: EtwDropStats,
+    missing: Missing<'_>,
+    result: &mut ExecResultPayload,
+) {
+    finalize_capture(
+        run_id,
+        vm_label,
+        slow_frame_ms,
+        clock_sync,
+        frame_report,
+        vram_summary,
+        Graphics::default(),
+        hang_report,
+        crash_report,
+        etw_drops,
+        missing,
+        result,
+    );
+}
+
+#[derive(Default)]
+pub struct Graphics<'a> {
+    pub kosm_regions: Option<&'a KosmRegionsReport>,
+    pub faults: super::etw_render::Faults,
+    pub ways: Vec<FrameWay>,
+    pub counter_error_ns: Option<[u64; 2]>,
+    pub drain_timing: Option<&'a str>,
+}
+
+// Keep a frame and its readers together, including on the last thinning
+// for the wire. Packing them independently could leave a reader with no
+// matching frame. The other events have first claim on the guest's budget.
+fn add_frame_events(events: &mut Vec<Value>, ways: &[FrameWay], clock: &ClockSync, vm: &str) -> u32 {
+    use guesthouse_lens_capture::{MAX_EVENT_LINE_BYTES, MAX_LENS_EVENTS_BYTES};
+
+    if ways.is_empty() {
+        return 0;
+    }
+    let used = serde_json::to_vec(events).map_or(MAX_LENS_EVENTS_BYTES, |b| b.len());
+    let limit = MAX_LENS_EVENTS_BYTES.saturating_sub(used).min(16 * 1024);
+    let mut stride = 1;
+    let mut slowest = super::etw_render::SLOWEST;
+    let mut readers = 4;
+    'fit: loop {
+        let mut frames = Vec::new();
+        let mut reads = Vec::new();
+        let mut ordinal = 0usize;
+        for (i, way) in ways.iter().enumerate() {
+            let even = way.sampled && ordinal.is_multiple_of(stride);
+            ordinal += usize::from(way.sampled);
+            if even || way.slow_rank <= slowest || i == 0 || i + 1 == ways.len() {
+                frames.push((way.row[2], way.row));
+                reads.extend(way.reads.iter().take(readers).map(|r| (r.qpc, r.row)));
+            }
+        }
+        reads.sort_unstable_by_key(|r| r.0);
+        let mut seen = std::collections::HashSet::new();
+        reads.retain(|(_, row)| seen.insert(*row));
+        let mut sample = Vec::new();
+        // Include both array brackets and the separators between events.
+        let mut bytes = 1;
+        for (kind, group) in [("frame.way", &frames), ("frame.read", &reads)] {
+            for chunk in group.chunks(30) {
+                let ts = super::clock::qpc_to_unix_ns(chunk[0].0, clock);
+                let rows: Vec<_> = chunk.iter().map(|r| &r.1).collect();
+                let event = make_v1_event(
+                    make_event_id(),
+                    ts,
+                    Some(ts),
+                    "guest",
+                    vm,
+                    kind,
+                    None,
+                    None,
+                    json!({"rows":rows}),
+                );
+                let len = serde_json::to_vec(&event).map_or(MAX_EVENT_LINE_BYTES + 1, |b| b.len());
+                bytes += len + 1;
+                if len > MAX_EVENT_LINE_BYTES || bytes > limit {
+                    // Protect each process's eight longest intervals through
+                    // every sampling pass. If these alone exceed the budget,
+                    // trim repeated composition first, then reduce ranks fairly.
+                    if stride < ordinal {
+                        stride *= 2;
+                    } else if readers > 1 {
+                        readers /= 2;
+                    } else if slowest > 0 {
+                        slowest -= 1;
+                    } else {
+                        return (frames.len().div_ceil(30) + reads.len().div_ceil(30)) as u32;
+                    }
+                    continue 'fit;
+                }
+                sample.push(event);
+            }
+        }
+        events.extend(sample);
+        return 0;
+    }
+}
+
+/// Like [`finalize_result`], additionally emitting a separate `vram.kosm_regions` event when
+/// Kosmodrom kernel-region ETW events or adapter-wide `KOSM_INFO` counters were observed.
+/// `vram.alloc` remains DxgKrnl-only.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_capture(
+    run_id: &str,
+    vm_label: &str,
+    slow_frame_ms: f64,
+    clock_sync: ClockSync,
+    frame_report: &FrameProfileReport,
+    vram_summary: Option<&VramSummary>,
+    graphics: Graphics<'_>,
     hang_report: Option<&HangReport>,
     crash_report: Option<&CrashReport>,
     etw_drops: EtwDropStats,
@@ -120,8 +250,11 @@ pub fn finalize_result(
         ));
     }
 
-    // Threads that do nothing are no hang by themselves, only a command that didn't end in its time is.
-    let hang_detected = result.error == Some(ExecError::Timeout);
+    // A game can keep drawing while its logic hangs. This looks just like
+    // a game running until timeout, so still point to the stacks when
+    // there is no other finding.
+    let timed_out = result.error == Some(ExecError::Timeout);
+    let hang_detected = timed_out && !drew_to_the_end(frame_report, &clock_sync);
     if let Some(hang) = hang_report {
         if hang_detected {
             primary_id.get_or_insert_with(|| hang.event_id.clone());
@@ -144,13 +277,43 @@ pub fn finalize_result(
     const HIGH_VRAM_PEAK_BYTES: u64 = 256 * 1024 * 1024;
     let vram_cap = vram_summary.is_some_and(|v| v.cap_exceeded);
 
-    let frame_stall = frame_report.frames.as_ref().is_some_and(|f| f.spikes > 0);
-    if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() {
+    let mut faults = 0u64;
+    let mut kinds: Vec<_> = graphics.faults.0.into_iter().collect();
+    kinds.sort_by_key(|(_, f)| f.first_qpc);
+    for (what, fault) in kinds {
+        // Creation can be a capability probe, and a generic error can be recovered.
+        let missing_work =
+            matches!(what, "left_out" | "stand_in" | "device_lost" | "pipeline_failed" | "unsupported");
+        let effect = if missing_work { "missing" } else { "unclear" };
+        if missing_work {
+            faults = faults.saturating_add(fault.count);
+        }
+        let ts = super::clock::qpc_to_unix_ns(fault.first_qpc, &clock_sync);
         let id = make_event_id();
-        if primary_id.is_none() && frame_stall && !vram_cap {
+        if missing_work && !vram_cap && !hang_detected {
+            primary_id.get_or_insert_with(|| id.clone());
+        }
+        events.push(make_v1_event(
+            id,
+            ts,
+            Some(ts),
+            "guest",
+            vm_label,
+            "render.fault",
+            Some(fault.pid),
+            None,
+            json!({"what": what, "effect": effect, "count": fault.count, "first_ts_ns": ts, "detail": fault.detail}),
+        ));
+    }
+    let frame_stall = frame_report.frames.as_ref().is_some_and(|f| f.spikes > 0);
+    if frame_report.frames.is_some() || !frame_report.hotspots.is_empty() || frame_report.presents_dropped > 0
+    {
+        let id = make_event_id();
+        if primary_id.is_none() && frame_stall && !vram_cap && !hang_detected {
             primary_id = Some(id.clone());
         }
-        if own_frame.is_none() && !vram_cap {
+        // Without frames the hotspots are where the whole run spent its time, which explains no crash or hang.
+        if own_frame.is_none() && !vram_cap && faults == 0 && frame_report.frames.is_some() {
             own_frame = frame_report
                 .hotspots
                 .iter()
@@ -161,9 +324,10 @@ pub fn finalize_result(
         if etw_drops.total() > 0
             && let Some(obj) = data.as_object_mut()
         {
-            let events_lost = etw_drops.etw_events_lost.saturating_add(etw_drops.raw_cap_drops);
-            obj.insert("events_lost".into(), json!(events_lost));
+            // What Windows lost, and apart from that what came and went over the most that a run keeps.
+            obj.insert("events_lost".into(), json!(etw_drops.etw_events_lost));
             obj.insert("dropped_buffers".into(), json!(etw_drops.etw_buffers_lost));
+            obj.insert("cap_drops".into(), json!(etw_drops.raw_cap_drops));
         }
         events.push(make_v1_event(
             id,
@@ -178,13 +342,27 @@ pub fn finalize_result(
         ));
     }
 
+    for window in &frame_report.times {
+        let ts = super::clock::qpc_to_unix_ns(window.from_qpc, &clock_sync);
+        events.push(make_v1_event(
+            make_event_id(),
+            ts,
+            Some(ts),
+            "guest",
+            vm_label,
+            "frame.times",
+            Some(window.pid),
+            None,
+            json!(window),
+        ));
+    }
     let mut vram_notable = false;
     if let Some(vram) = vram_summary
         && (vram.peak_bytes > 0 || vram.total_allocs > 0 || vram.live_bytes > 0)
     {
         let id = make_event_id();
         let vram_significant = vram.peak_bytes >= HIGH_VRAM_PEAK_BYTES || vram.cap_exceeded;
-        if primary_id.is_none() && vram_significant {
+        if primary_id.is_none() && vram_significant && (!hang_detected || vram_cap) {
             primary_id = Some(id.clone());
             vram_notable = true;
             if own_frame.is_none() {
@@ -208,7 +386,38 @@ pub fn finalize_result(
         ));
     }
 
-    if !missing.notes.is_empty() {
+    if let Some([start, end]) = graphics.counter_error_ns {
+        events.push(make_v1_event(
+            make_event_id(),
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            "clock.counter",
+            None,
+            None,
+            json!({"start_error_ns": start, "end_error_ns": end}),
+        ));
+    }
+    if let Some(kosm) = graphics.kosm_regions
+        && kosm.has_data()
+    {
+        events.push(make_v1_event(
+            make_event_id(),
+            clock_sync.guest_end_ns,
+            Some(clock_sync.guest_end_ns),
+            "guest",
+            vm_label,
+            KOSM_REGIONS_EVENT_KIND,
+            None,
+            None,
+            kosm.to_event_data(),
+        ));
+    }
+
+    if !missing.notes.is_empty() || graphics.drain_timing.is_some() {
+        let mut notes = missing.notes.to_vec();
+        notes.extend(graphics.drain_timing);
         events.push(make_v1_event(
             make_event_id(),
             clock_sync.guest_end_ns,
@@ -218,42 +427,68 @@ pub fn finalize_result(
             STATUS_KIND,
             None,
             None,
-            json!({ "complete": false, "notes": missing.notes }),
+            json!({ "complete": missing.notes.is_empty() && !missing.is_blind, "notes": notes }),
         ));
     }
-    let (packed, packed_dropped) = pack_events(events);
-    let total_dropped = packed_dropped.unwrap_or(0).saturating_add(etw_drops.total());
+    let (mut packed, packed_dropped) = pack_events(events);
+    let frame_drops = add_frame_events(&mut packed, &graphics.ways, &clock_sync, vm_label);
+    let total_dropped =
+        packed_dropped.unwrap_or(0).saturating_add(etw_drops.total()).saturating_add(frame_drops);
 
+    let program_failed =
+        !crash_detected && result.error.is_none() && result.exit_code.is_some_and(|code| code != 0);
     let next = if crash_detected {
         Some("inspect crash.dump".to_owned())
     } else if vram_cap {
         Some("inspect vram.alloc".to_owned())
     } else if hang_detected && hang_report.is_some() {
         Some("inspect hang.stacks".to_owned())
-    } else if frame_stall {
+    } else if faults != 0 && !hang_detected {
+        Some("inspect render.fault".to_owned())
+    } else if frame_stall && !hang_detected {
         Some("inspect frame.profile".to_owned())
     } else if vram_notable {
         Some("inspect vram.alloc".to_owned())
-    } else if !missing.notes.is_empty() {
+    } else if program_failed && packed.iter().any(|e| e["kind"] == "frame.profile") {
+        Some("inspect frame.profile".to_owned())
+    } else if !hang_detected && packed.iter().any(|e| e["kind"] == "render.fault") {
+        Some("inspect render.fault".to_owned())
+    } else if timed_out && packed.iter().any(|e| e["kind"] == "hang.stacks") {
+        Some("inspect hang.stacks".to_owned())
+    } else if !missing.notes.is_empty() && packed.iter().any(|e| e["kind"] == STATUS_KIND) {
         Some(format!("inspect {STATUS_KIND}"))
     } else {
         None
     };
 
+    // Those of a whole run say nothing of a crash, a hang or video memory, and would take the room from what does.
+    let has_finding = crash_detected || hang_detected || vram_cap || primary_id.is_some();
+    let hotspots = if frame_report.frames.is_none() && has_finding {
+        Vec::new()
+    } else {
+        frame_report.to_digest_hotspots(4)
+    };
+    let next = next.filter(|hint| {
+        let kind = hint.strip_prefix("inspect ").unwrap_or("");
+        packed.iter().any(|event| event["kind"] == kind)
+    });
     let digest = build_digest(DigestInput {
         run_id: run_id.to_owned(),
         crash: crash_detected,
         gpu_stall: false,
         vram_cap,
         hang: hang_detected,
+        faults,
         frame_stall,
+        // A crash and a command that was ended have a word of their own.
+        program_failed,
         is_blind: missing.is_blind,
         primary_id,
         exception,
         own_frame,
         threads,
         frames: frame_report.frames,
-        hotspots: frame_report.to_digest_hotspots(4),
+        hotspots,
         vram: vram_summary.map(VramSummary::to_digest_vram),
         alloc_hotspots: vram_summary.map_or_else(Vec::new, |v| v.to_digest_allocs(4)),
         next,

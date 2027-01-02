@@ -3,6 +3,8 @@
 pub mod budget;
 pub mod correlator;
 pub mod digest;
+pub mod fold;
+pub mod frame_times;
 pub mod frames;
 pub mod pdb_policy;
 pub mod scrub;
@@ -12,11 +14,9 @@ pub use budget::{
     EventPriority, MAX_EVENT_LINE_BYTES, MAX_LENS_EVENTS_BYTES, event_priority, make_v1_event, pack_events,
     pack_events_with_limits,
 };
-pub use correlator::{
-    CSwitchRecord, CSwitchTracker, CorrelatedHotspot, CpuSample, DEFAULT_SLOW_FRAME_MS, FrameCorrelator,
-    FrameProfileReport, FrameWindow, OffCpuSpan,
-};
-pub use digest::{DigestInput, MAX_DIGEST_BYTES, build_digest, classify_signal, serialized_len};
+pub use correlator::{CorrelatedHotspot, FrameProfileReport};
+pub use digest::{DigestInput, MAX_DIGEST_BYTES, build_digest, classify_signal, fit_digest, serialized_len};
+pub use fold::{FoldEvent, FrameFolder, Leaves, UNKNOWN_ADDR};
 pub use frames::{
     FrameName, UNKNOWN_FRAME, first_own_frame, is_system_frame, representative_frame, strict_own_frame,
 };

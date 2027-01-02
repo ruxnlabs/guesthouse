@@ -146,6 +146,8 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 	BOOL said;
 	LONG frame;
 
+	if (lens_enabled(LENS_LIGHT))
+		umd_flush_faults(FALSE);
 	if (!out)
 		return;
 	umd_zero(out, sizeof(*out));
@@ -183,10 +185,19 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		if (src->surface_token)
 			umd12_cl_note_release(cl, src->surface_token);
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
+		// The copy is not submitted until ExecuteCommandLists.
+		cl->lens.frame = 0;
+		if (lens_enabled(LENS_DEEP))
+			lens_begin(&cl->lens, dst->surface_token);
 		cl->has_present = TRUE;
 		out->AddedGpuWork = TRUE;
 	} else {
 		present_ready(cl ? cl->dev : NULL, q);
+		if (lens_enabled(LENS_DEEP)) {
+			struct lens_present pending;
+			lens_begin(&pending, src ? src->surface_token : 0);
+			lens_present(&pending);
+		}
 		if (q && src && src->surface_token)
 			umd12_q_write_release(q, src->surface_token, q->internal_value);
 		if (!dst && src && src->surface_token && args && args->Flags.Blt)

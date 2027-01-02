@@ -133,8 +133,10 @@ fn parses_exec_cp_and_rejects_json_on_exceptions_and_valued_flags() {
             cwd: Some("/tmp".into()),
             env: vec![("A".into(), "1".into())],
             admin: true,
+            desktop: false,
             stdin: false,
             lens: None,
+            lens_depth: None,
             lens_pdb_paths: vec![],
             json: true,
             timeout_ms: Some(120_000),
@@ -149,8 +151,10 @@ fn parses_exec_cp_and_rejects_json_on_exceptions_and_valued_flags() {
             cwd: None,
             env: vec![],
             admin: false,
+            desktop: false,
             stdin: false,
             lens: Some(guesthouse_guest_exec::LensMode::Auto),
+            lens_depth: None,
             lens_pdb_paths: vec![r"C:\game\pdb".into()],
             json: false,
             timeout_ms: None,
@@ -278,4 +282,27 @@ fn parses_pause_continue_ssh_shell_screen_app_and_forward_list_auto() {
         parse(&s(&["forward", "vm", "auto"])).unwrap(),
         Command::Forward { machine: "vm".into(), action: ForwardAction::Auto, json: false }
     );
+    assert!(matches!(
+        parse(&s(&["lens", "compare", "a.json", "--with", "b.json", "--json"])).unwrap(),
+        Command::Lens(crate::cli::lens_tool::LensCommand::Compare(_))
+    ));
+    assert!(matches!(
+        parse(&s(&[
+            "lens",
+            "image-diff",
+            "ref.png",
+            "act.png",
+            "--tolerance",
+            "4",
+            "--out",
+            "d.png",
+            "--force"
+        ]))
+        .unwrap(),
+        Command::Lens(crate::cli::lens_tool::LensCommand::ImageDiff(_))
+    ));
+    assert!(matches!(
+        parse(&s(&["lens", "picture", "vm", "shot.png", "--force"])).unwrap(),
+        Command::Lens(crate::cli::lens_tool::LensCommand::Picture(_))
+    ));
 }

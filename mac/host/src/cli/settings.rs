@@ -106,6 +106,7 @@ pub(super) fn show(machine: &Machine, out: &mut Output<'_>) -> Result<(), Proble
         body.insert("start_with_pc".into(), json!(machine.start_with_pc));
         body.insert("on_close".into(), json!(machine.on_close.name()));
         body.insert("pause_on_sleep".into(), json!(machine.pause_on_sleep));
+        body.insert("lens_events".into(), json!(machine.lens_events));
         body.insert("idle_action".into(), json!(machine.idle_action.name()));
         body.insert("idle_minutes".into(), json!(machine.idle_minutes));
         body.insert("travel_mode".into(), json!(machine.travel_mode));
@@ -185,6 +186,7 @@ pub(super) fn show(machine: &Machine, out: &mut Output<'_>) -> Result<(), Proble
     writeln!(out.stdout(), "Start with Mac:  {}", on_off(machine.start_with_pc))?;
     writeln!(out.stdout(), "On close:        {}", machine.on_close.name())?;
     writeln!(out.stdout(), "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
+    writeln!(out.stdout(), "Lens events:     {}", on_off(machine.lens_events))?;
     writeln!(out.stdout(), "Idle action:     {}", machine.idle_action.name())?;
     writeln!(out.stdout(), "Idle minutes:    {}", machine.idle_minutes)?;
     writeln!(out.stdout(), "Travel mode:     {}", on_off(machine.travel_mode))?;
@@ -336,6 +338,7 @@ pub(super) fn set(
             store::set_on_close(machines, id, action).map_err(fail)?;
         }
         "pause-on-sleep" => store::set_pause_on_sleep(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "lens-events" => store::set_lens_events(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "idle-action" => {
             let action = store::IdleAction::parse(value).map_err(Problem::Usage)?;
             store::set_idle_action(machines, id, action).map_err(fail)?;

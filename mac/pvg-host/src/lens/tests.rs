@@ -6,13 +6,14 @@ use crate::lens::monitor::{
     KOSM_ERR_METAL, KOSM_ERR_NO_MEMORY, KOSM_ERR_TIMEOUT, KOSM_MAGIC, KOSM_STATE_CLOSED, KOSM_STATE_LOST,
     KOSM_STATE_OK,
 };
+use crate::own::MetalMemoryStats;
 use guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE;
 use guesthouse_helper_mac::ram::{Window, for_test};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(super) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("guesthouse-pvg-lens-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -58,6 +59,8 @@ fn disabled_handle_never_invokes_closures_or_allocates() {
     handle.observe_kosm_ctx_map(&mem, 0, 0x1_0000_0000, 0x4000);
     handle.poll_kosm_faults();
     handle.detach_kosm();
+    handle.attach_pipelines(|| unreachable!("nobody asks"));
+    handle.detach_pipelines();
     assert_eq!(called.load(Ordering::Relaxed), 0);
 }
 
@@ -586,7 +589,7 @@ fn kosm_fault_monitor_classifies_all_guest_metal_and_timeout_errors() {
 
     let mut got = Vec::new();
     monitor.poll(|ev| got.push(ev));
-    let expected: Vec<LensEvent> = cases.iter().map(|&(_, _, _, ev)| ev).collect();
+    let expected: Vec<LensEvent> = cases.iter().map(|(_, _, _, ev)| ev.clone()).collect();
     assert_eq!(got, expected);
 
     // Polling again without a new context open must never double-emit.

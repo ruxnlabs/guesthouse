@@ -545,6 +545,54 @@ void pvg_kosm_file_close(struct drm_file *file)
 }
 
 /* ------------------------------------------------------------------------ */
+/* Identify a producer by the context incarnation, not just its reusable index. */
+int pvg_kosm_ctx_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_pvg_kosm_ctx_info *args = data;
+	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
+
+	if (!ctx || kosm_ctx_gone(ctx))
+		return -ENODEV;
+	if (args->flags)
+		return -EINVAL;
+	args->ctx_index = ctx->index;
+	args->open_serial = ctx->open_serial;
+	args->helper_epoch = ctx->epoch;
+	return 0;
+}
+
+int pvg_kosm_surface_commit_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_pvg_kosm_surface_commit *args = data;
+	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
+	struct drm_gem_object *obj;
+	struct pvg_surface *surface;
+	int ret = 0;
+
+	if (!ctx || kosm_ctx_gone(ctx))
+		return -ENODEV;
+	if (args->flags || args->pad || args->queue >= ctx->queues || !args->commit_no)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	surface = pvg_gem_surface(obj);
+	if (!surface) {
+		ret = -EINVAL;
+		goto out;
+	}
+	kosm_surface_set_writer(surface, &(struct pvg_show_wait) {
+		.ctx_index = ctx->index,
+		.open_serial = ctx->open_serial,
+		.epoch = ctx->epoch,
+		.queue = args->queue,
+		.commit_no = args->commit_no,
+	});
+out:
+	drm_gem_object_put(obj);
+	return ret;
+}
+
 /* Regions. */
 
 /*

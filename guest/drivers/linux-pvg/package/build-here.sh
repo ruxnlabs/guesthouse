@@ -27,6 +27,9 @@
 #   PVG_KOSM_PANEL   Kosmodrom's window, guesthouse-kosm-panel, built elsewhere
 #                    for this system: it goes into kosm-mesa and cargo builds
 #                    none (vm-panel.sh does otherwise, from this tree)
+#   PVG_EXEC_AGENT   guesthouse-exec-agent built elsewhere for this system: it
+#                    goes into the package and cargo builds none (vm-exec-agent.sh
+#                    does otherwise, from this tree)
 #   PVG_WORK         where the build happens (target/linux-pvg/here); Mesa's
 #                    build folders stay there, so a second run is quicker
 #   PVG_KERNEL       the kernel whose headers the DKMS check builds against
@@ -117,6 +120,13 @@ if [ ! -f "$panel" ]; then
 	panel=$HOME/panel-out/guesthouse-kosm-panel
 fi
 echo "build-here: Kosmodrom's window after $(($(date +%s) - start)) s"
+# v2 exec/copy agent, from this tree as it is, unless one is handed in.
+exec_agent=${PVG_EXEC_AGENT:-}
+if [ ! -f "$exec_agent" ]; then
+	sh "$here/vm-exec-agent.sh" "$root"
+	exec_agent=$HOME/exec-agent-out/guesthouse-exec-agent
+fi
+echo "build-here: guest exec agent after $(($(date +%s) - start)) s"
 
 rm -rf "$HOME/pkg-in"
 pvg_stage_inputs "$HOME/pkg-in" "$here" "$root/guest/drivers/linux-pvg" "$HOME/mesa-stage" "$mesa_tree" "$mesa_commit" \
@@ -181,6 +191,7 @@ if [ -n "$pvg_rpm_release" ]; then cp "$HOME"/pkg-out/*.rpm "$out/"; else cp "$H
 sed -e "s|@VERSION@|$version|" -e "s|@SYSTEM@|$system|" "$here/install.sh" > "$out/install.sh"
 chmod 755 "$out/install.sh"
 pvg_copy_helper "$root" "$out"
+pvg_copy_exec_agent "$root" "$out" "$exec_agent"
 pvg_write_manifest "$out" "$version"
 ls -l "$out"
 cat "$out/$pvg_manifest_name"

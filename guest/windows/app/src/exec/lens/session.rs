@@ -5,12 +5,16 @@ use super::clock::{ClockBracket, guest_now_ns, unix_ms};
 use super::crash::{crash_report, is_windows_crash_exit_code, program_of};
 use super::dump_setting::{self, DumpLease};
 use super::etw::{self, EtwLease};
+use super::etw_kosm::{
+    KosmAdapterAccumulator, KosmInfoPoller, KosmRegionsReport, count_without_stack, new_kosm_info_poller,
+    replay_kosm_region_events_named,
+};
 use super::etw_parse::apply_kernel_startup_status;
 use super::hang::{CapturedThread, Snapshots, StallDetector, Trigger, effective_hang_lead_ms};
 use super::helper::ask;
 use super::names::Names;
 use super::processes::of_the_command;
-use super::report::{Missing, VM_LABEL, finalize_result, make_run_id};
+use super::report::{Graphics, Missing, VM_LABEL, finalize_capture, make_run_id};
 use super::run::{Ears, NOT_STARTED, START_FOR, Word};
 use super::symbols::{module_basename, usable_pdb_paths};
 use crate::exec::token::User;
@@ -74,7 +78,12 @@ pub fn capture(
             let wait = hang_at.map_or(IDLE, |at| at.saturating_duration_since(now));
             match ears.words.recv_timeout(wait) {
                 Ok(Word::Starts { time_up }) => session.time_up = time_up,
-                Ok(Word::New { pid }) => session.meet(of_the_command(vec![pid], worker)),
+                Ok(Word::New { pid, born }) => session.on_new_pid(pid, born),
+                Ok(Word::Left { pid, at }) => {
+                    if let Some(etw) = &mut session.etw {
+                        etw.note_exit(pid, at);
+                    }
+                }
                 Ok(Word::Seen { pids, cpu_100ns }) => session.see(pids, cpu_100ns, ears),
                 Ok(Word::Stacks { trigger, threads }) => session.take_stacks(trigger, threads),
                 Ok(Word::Over { exit_code, error, until }) => {
@@ -104,6 +113,8 @@ struct LensSession {
     alive: Vec<u32>,
     clock: ClockBracket,
     etw: Option<EtwLease>,
+    kosm_poller: KosmInfoPoller,
+    kosm_adapter: KosmAdapterAccumulator,
     /// Without it there may be no dump of a crash, for this reason.
     dumps: Result<DumpLease, String>,
     stall: StallDetector,
@@ -115,6 +126,8 @@ struct LensSession {
 
 impl LensSession {
     fn start(open: &LensOpen, command: &str, user: Arc<User>, worker: u32, timeout_ms: Option<u64>) -> Self {
+        // First of all, as the host takes this for the moment it sent the command.
+        let clock = ClockBracket::start();
         let (run_id, track_vram) = (make_run_id(), open.effective_track_vram());
         // Before all that takes time, as the command may not wait for it.
         let since_ms = unix_ms();
@@ -124,7 +137,14 @@ impl LensSession {
         if let (Ok(dumps), Some(program)) = (&mut dumps, program_of(command)) {
             dumps.watch(&program);
         }
-        let etw = EtwLease::acquire(&run_id, track_vram, &[]);
+        let etw = EtwLease::acquire(
+            &run_id,
+            clock.start_qpc(),
+            open.effective_slow_frame_ms(),
+            track_vram,
+            open.is_deep(),
+            &[],
+        );
         let why_blind = etw.as_ref().err().map(|why| format!("Windows' events can't be captured: {why}"));
         let mut notes: Vec<String> = why_blind.into_iter().collect();
         let mut is_blind = !notes.is_empty();
@@ -148,8 +168,10 @@ impl LensSession {
             hang_lead: effective_hang_lead_ms(timeout_ms, open.effective_hang_lead_ms()),
             time_up: None,
             pdb_paths,
-            clock: ClockBracket::start(),
+            clock,
             etw: etw.ok(),
+            kosm_poller: new_kosm_info_poller(),
+            kosm_adapter: KosmAdapterAccumulator::default(),
             dumps,
             run_id,
             seen: Vec::new(),
@@ -181,9 +203,24 @@ impl LensSession {
         if let Some(etw) = &mut self.etw {
             etw.update_pids(&self.alive);
         }
+        if self.track_vram
+            && let Some(sample) = self.kosm_poller.poll()
+        {
+            self.kosm_adapter.record(sample);
+        }
         if self.stall.observe(Instant::now(), cpu_100ns, !self.alive.is_empty()) {
             self.ask_for_stacks(Trigger::Stall, ears);
         }
+    }
+
+    fn on_new_pid(&mut self, pid: u32, born: u64) {
+        let arrived = of_the_command(vec![pid], self.worker);
+        if let Some(etw) = &mut self.etw
+            && let Some(&(new_pid, _)) = arrived.first()
+        {
+            etw.note_new_pid(new_pid, born);
+        }
+        self.meet(arrived);
     }
 
     /// Takes these processes of the command in, and has Windows write a dump of their programs should they crash.
@@ -268,8 +305,14 @@ impl LensSession {
         ears: &Ears,
     ) -> Box<ExecResultPayload> {
         let worker_until = until.checked_sub(REPORT_FOR).unwrap_or(until);
-        let clock_sync = self.clock.finish();
-        let raw = self.etw.take().map(EtwLease::finish).unwrap_or_default();
+        let (clock_sync, counter_error_ns) = self.clock.finish();
+        if self.track_vram
+            && self.kosm_adapter.samples() == 0
+            && let Some(sample) = self.kosm_poller.poll()
+        {
+            self.kosm_adapter.record(sample);
+        }
+        let mut raw = self.etw.take().map(EtwLease::finish).unwrap_or_default();
         let crash = exit_code.filter(|&code| is_windows_crash_exit_code(code)).map(|code| {
             let (pids, pdb_paths) = (self.seen.clone(), self.pdb_paths.clone());
             // The other half of the time is for the names.
@@ -312,16 +355,32 @@ impl LensSession {
             self.note(err);
         }
         let drops = raw.drops;
-        let (frames, vram) = raw.reports(&names, &clock_sync, self.slow_frame_ms, self.track_vram);
+        let faults = std::mem::take(&mut raw.faults);
+        let ways = std::mem::take(&mut raw.ways).rows(&raw.folder);
+        let kosm_events = std::mem::take(&mut raw.kosm_region_events);
+        let kosm_regions = self.track_vram.then(|| KosmRegionsReport {
+            allocs_without_stack: count_without_stack(&kosm_events),
+            process: replay_kosm_region_events_named(kosm_events, &names, &clock_sync),
+            adapter: self.kosm_adapter.summary(),
+        });
+        let drain_timing = raw.drain_timing.take();
+        let (frames, vram) = raw.reports(&names, &clock_sync, self.track_vram);
         let notes: Vec<&str> = self.notes.iter().map(String::as_str).collect();
         let mut data = Box::new(ExecResultPayload { exit_code, error, ..Default::default() });
-        finalize_result(
+        finalize_capture(
             &self.run_id,
             VM_LABEL,
             self.slow_frame_ms,
             clock_sync,
             &frames,
             vram.as_ref(),
+            Graphics {
+                faults,
+                ways,
+                kosm_regions: kosm_regions.as_ref(),
+                counter_error_ns,
+                drain_timing: drain_timing.as_deref(),
+            },
             hang.as_ref(),
             crash.as_ref(),
             drops,

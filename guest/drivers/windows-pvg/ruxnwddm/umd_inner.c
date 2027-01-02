@@ -282,6 +282,7 @@ BOOL umd_inner_work_lost(UMD_DEVICE *dev)
 		return FALSE;
 	if (!dev->removed) {
 		dev->removed = TRUE;
+		umd_lens_error("D3D11 work lost in winemetal", D3DDDIERR_DEVICEREMOVED);
 		umd_log("work lost in winemetal: the device is reported removed", work_lost());
 	}
 	if (dev->core && dev->core->pfnSetErrorCb)
@@ -314,6 +315,7 @@ HRESULT umd_runtime_error(HRESULT hr)
 // A call that returns nothing reports its failure through the runtime.
 void umd_error(UMD_DEVICE *dev, HRESULT hr, const char *what)
 {
+	umd_lens_error(what, hr);
 	if (dev->stats.id)
 		umd_logf("umd11 FAIL %s hr=%x runtime=%x", UMD_S(what), (ULONG)hr, (ULONG)umd_runtime_error(hr));
 	else

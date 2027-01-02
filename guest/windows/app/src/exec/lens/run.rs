@@ -97,7 +97,10 @@ pub enum Word {
     /// The command starts now, and has until then.
     Starts { time_up: Option<Instant> },
     /// Windows made this process in the command's job.
-    New { pid: u32 },
+    New { pid: u32, born: u64 },
+    /// The job reported this process gone at this counter reading.
+    #[cfg(windows)]
+    Left { pid: u32, at: u64 },
     /// The processes in the command's job, and the processor time that all of them took so far, in 100 ns.
     Seen { pids: Vec<u32>, cpu_100ns: u64 },
     /// What the worker said of the command's threads, or why it said nothing. The capture asked for it.
@@ -210,10 +213,18 @@ impl LensRun {
         self.say(Word::Starts { time_up });
     }
 
-    /// What to call with each process that is new in the command's job.
-    pub fn hears_of_new(&self) -> impl Fn(u32) + Send + 'static {
+    /// Record the time at the completion port, before any delays on the capture thread.
+    #[cfg(windows)]
+    pub fn hears_of_changes(&self) -> impl Fn(u32, bool) + Send + 'static {
         let words = self.words.clone();
-        move |pid| drop(words.send(Word::New { pid }))
+        move |pid, joined| {
+            let word = if joined {
+                Word::New { pid, born: super::processes::birth_or_arrival(pid) }
+            } else {
+                Word::Left { pid, at: super::clock::query_qpc() }
+            };
+            drop(words.send(word));
+        }
     }
 
     pub fn next_look(&self) -> Instant {

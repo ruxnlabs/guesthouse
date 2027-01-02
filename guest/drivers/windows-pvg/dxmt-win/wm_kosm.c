@@ -324,6 +324,8 @@ void wm_kosm_notify_surface_commit(uint64_t surface_token, bool is_write, uint64
 		return;
 	if (!wm_kosm_context_identity(&ctx, &serial, &epoch, &features))
 		return;
+	if (is_write && lens_enabled(LENS_DEEP))
+		lens_writer(surface_token, ctx, serial, commit_no);
 	fn(surface_token, is_write ? 1 : 0, ctx, serial, epoch, features, commit_no);
 }
 

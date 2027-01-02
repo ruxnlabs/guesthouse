@@ -1,0 +1,457 @@
+use crate::lens::clock::{CLOCK_HZ, ClockBracket, Sample, best_of_eight, qpc_to_unix_ns};
+use crate::lens::feed::{
+    FEED_CLOCK_HZ, FEED_ENTRY_SIZE, FEED_HEADER_SIZE, FEED_MAGIC, FEED_RING_LEN, FEED_TOTAL_SIZE,
+    FEED_VERSION, FeedCollector, FeedEntry, MAX_ENTRIES_PER_PID, parse_entry, parse_feed_filename,
+    parse_header, validate_header,
+};
+use crate::lens::report::{ReportInput, STATUS_KIND, finalize_linux_result};
+use guesthouse_guest_exec::lens::LensDepth;
+use guesthouse_guest_exec::v2::{
+    DEFAULT_INITIAL_WINDOW, FEATURE_LENS_CAPTURE, HelloV2, NO_SESSION, V2GuestEvent, V2GuestSession,
+};
+use guesthouse_guest_exec::{ClockSync, Frame, FrameType, LensResult, LensSignal};
+use guesthouse_lens_capture::frame_times::FrameTimes;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub(super) fn make_feed_buf(pid: u32, write_count: u64) -> Vec<u8> {
+    let mut buf = vec![0u8; FEED_TOTAL_SIZE];
+    buf[0..4].copy_from_slice(&FEED_MAGIC.to_le_bytes());
+    buf[4..8].copy_from_slice(&FEED_VERSION.to_le_bytes());
+    buf[8..12].copy_from_slice(&(FEED_TOTAL_SIZE as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&(FEED_RING_LEN as u32).to_le_bytes());
+    buf[16..20].copy_from_slice(&pid.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // arm64
+    buf[24..32].copy_from_slice(&FEED_CLOCK_HZ.to_le_bytes());
+    buf[32..40].copy_from_slice(&write_count.to_le_bytes());
+    buf
+}
+
+pub(super) fn write_entry(buf: &mut [u8], slot: usize, entry: &FeedEntry) {
+    let off = FEED_HEADER_SIZE + slot * FEED_ENTRY_SIZE;
+    buf[off..off + 8].copy_from_slice(&entry.frame_no.to_le_bytes());
+    buf[off + 8..off + 16].copy_from_slice(&entry.present_start_ns.to_le_bytes());
+    buf[off + 16..off + 24].copy_from_slice(&entry.present_end_ns.to_le_bytes());
+    buf[off + 24..off + 32].copy_from_slice(&entry.commit_no.to_le_bytes());
+    buf[off + 32..off + 36].copy_from_slice(&entry.open_serial.to_le_bytes());
+    buf[off + 36..off + 38].copy_from_slice(&entry.ctx_index.to_le_bytes());
+    buf[off + 38..off + 40].copy_from_slice(&entry.queue_index.to_le_bytes());
+    buf[off + 40..off + 44].copy_from_slice(&entry.width.to_le_bytes());
+    buf[off + 44..off + 48].copy_from_slice(&entry.height.to_le_bytes());
+}
+
+pub(super) fn set_write_count(buf: &mut [u8], write_count: u64) {
+    buf[32..40].copy_from_slice(&write_count.to_le_bytes());
+}
+
+pub(super) fn make_entry(frame_no: u64, start_ns: u64, end_ns: u64, commit_no: u64) -> FeedEntry {
+    FeedEntry {
+        frame_no,
+        present_start_ns: start_ns,
+        present_end_ns: end_ns,
+        commit_no,
+        open_serial: 7,
+        ctx_index: 3,
+        queue_index: 1,
+        width: 1920,
+        height: 1080,
+    }
+}
+
+pub(super) fn base_clock(start_mono: u64, end_mono: u64) -> ClockSync {
+    ClockSync {
+        guest_start_ns: 1_700_000_000_000_000_000,
+        guest_end_ns: 1_700_000_000_000_000_000 + end_mono.saturating_sub(start_mono),
+        qpc_freq: CLOCK_HZ,
+        qpc_start: start_mono,
+        qpc_end: end_mono,
+        counter_start: Some(24_000_000),
+        counter_end: Some(24_000_000 + end_mono.saturating_sub(start_mono) * 24 / 1000),
+        counter_freq: Some(24_000_000),
+    }
+}
+
+pub(super) fn seq_ids() -> impl FnMut() -> String {
+    let mut seq = 0u64;
+    move || {
+        seq += 1;
+        format!("g99-{seq}")
+    }
+}
+
+pub(super) fn event_of_kind<'a>(result: &'a LensResult, kind: &str) -> Option<&'a Value> {
+    result.lens_events.iter().find(|ev| ev["kind"] == kind)
+}
+
+#[test]
+fn v2_protocol_contract_advertises_lens_capture() {
+    // Mirrors `wire::Wire::new` and `wire::Protocol::no_session` on portable targets.
+    let no_sess = HelloV2::new(32, DEFAULT_INITIAL_WINDOW)
+        .with_feature(FEATURE_LENS_CAPTURE)
+        .of_session(Some(NO_SESSION));
+    assert!(no_sess.has(FEATURE_LENS_CAPTURE));
+
+    let host_hello =
+        HelloV2::new(32, DEFAULT_INITIAL_WINDOW).with_feature(FEATURE_LENS_CAPTURE).of_session(Some(1));
+    let mut guest = V2GuestSession::new(32, DEFAULT_INITIAL_WINDOW).with_feature(FEATURE_LENS_CAPTURE);
+    let V2GuestEvent::Connected { reply, .. } = guest
+        .receive(Frame { kind: FrameType::Hello, stream_id: 0, payload: host_hello.encode().unwrap() })
+        .unwrap()
+    else {
+        panic!("expected Connected");
+    };
+    assert!(reply.has(FEATURE_LENS_CAPTURE));
+}
+
+#[test]
+fn feed_header_and_entry_layout_match_kosm_lens_feed() {
+    assert_eq!(FEED_MAGIC.to_le_bytes(), *b"1DFL");
+    assert_eq!(FEED_TOTAL_SIZE, 196_672);
+
+    let mut buf = make_feed_buf(4242, 1);
+    buf[40..44].copy_from_slice(&9u32.to_le_bytes());
+    buf[44..48].copy_from_slice(&0u32.to_le_bytes());
+    buf[48..56].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    buf[56..64].copy_from_slice(&0x99aa_bbcc_ddee_ff00u64.to_le_bytes());
+    let sample = FeedEntry {
+        frame_no: 17,
+        present_start_ns: 1_000_000,
+        present_end_ns: 1_250_000,
+        commit_no: 999,
+        open_serial: 0x1234_5678,
+        ctx_index: 0x0201,
+        queue_index: 0x0403,
+        width: 2560,
+        height: 1440,
+    };
+    write_entry(&mut buf, 0, &sample);
+
+    let header = parse_header(&buf).unwrap();
+    assert!(validate_header(&header, 4242));
+    assert!(!validate_header(&header, 4243));
+    assert_eq!(header.pid, 4242);
+    assert_eq!(header.arch, 1);
+    assert_eq!(header.clock_hz, 1_000_000_000);
+    assert_eq!(header.write_count, 1);
+    assert_eq!(header.writer_lock, 9);
+    assert_eq!(header.reserved, [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00]);
+
+    let decoded = parse_entry(&buf[FEED_HEADER_SIZE..FEED_HEADER_SIZE + FEED_ENTRY_SIZE]).unwrap();
+    assert_eq!(decoded, sample);
+
+    // Reject bad magic, version, size, ring_len, clock_hz, or zero PID.
+    for mutate in [
+        (|b: &mut [u8]| b[0..4].copy_from_slice(b"BAD!")) as fn(&mut [u8]),
+        |b| b[4..8].copy_from_slice(&2u32.to_le_bytes()),
+        |b| b[8..12].copy_from_slice(&128u32.to_le_bytes()),
+        |b| b[12..16].copy_from_slice(&16u32.to_le_bytes()),
+        |b| b[24..32].copy_from_slice(&10_000_000u64.to_le_bytes()),
+        |b| b[16..20].copy_from_slice(&0u32.to_le_bytes()),
+    ] {
+        let mut bad = buf.clone();
+        mutate(&mut bad);
+        let h = parse_header(&bad).unwrap();
+        assert!(!validate_header(&h, h.pid));
+    }
+    assert!(parse_header(&buf[..63]).is_none());
+    assert!(parse_entry(&buf[FEED_HEADER_SIZE..FEED_HEADER_SIZE + 47]).is_none());
+}
+
+#[test]
+fn feed_filename_parser_accepts_only_canonical_pids() {
+    assert_eq!(parse_feed_filename("present-1.bin"), Some(1));
+    assert_eq!(parse_feed_filename("present-4242.bin"), Some(4242));
+    for bad in [
+        "present-.bin",
+        "present-0.bin",
+        "present-012.bin",
+        "present-+12.bin",
+        "present-12a.bin",
+        "present-99999999999.bin",
+        "other-12.bin",
+        "present-12.bin.tmp",
+    ] {
+        assert_eq!(parse_feed_filename(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn feed_collector_handles_wrap_torn_reads_and_invalid_entries() {
+    let mut collector = FeedCollector::default();
+    let pid = 100;
+    let mut buf = make_feed_buf(pid, 3);
+    write_entry(&mut buf, 0, &make_entry(1, 100, 110, 10));
+    write_entry(&mut buf, 1, &make_entry(2, 200, 190, 11)); // invalid: end < start
+    write_entry(&mut buf, 2, &make_entry(0, 300, 310, 12)); // invalid: frame_no == 0
+    assert!(collector.drain_buffer(pid, &buf));
+    assert_eq!(collector.pids[&pid].entries.len(), 1);
+    assert_eq!(collector.pids[&pid].total_presents, 1);
+    assert_eq!(collector.dropped, 2);
+
+    // Advance past ring wrap so ring_len=4096 overflows next=3 -> skips (5000-4096)-3 = 901 slots.
+    let w1 = 5000u64;
+    set_write_count(&mut buf, w1);
+    for n in 904..w1 {
+        let slot = (n % FEED_RING_LEN as u64) as usize;
+        write_entry(&mut buf, slot, &make_entry(n + 1, 1_000 + n * 10, 1_005 + n * 10, n + 1));
+    }
+    let before_dropped = collector.dropped;
+    assert!(collector.drain_buffer(pid, &buf));
+    // 901 skipped before oldest_live (904) + 1 conservative boundary slot where n + ring_len == w2 (904).
+    assert_eq!(collector.dropped - before_dropped, 902);
+    assert_eq!(collector.pids[&pid].next, w1);
+    assert_eq!(collector.pids[&pid].entries.len(), 1 + (FEED_RING_LEN - 1));
+
+    // Simulate concurrent writer advancing w2 by 5 slots during read -> discards those 5 slots.
+    let mut collector2 = FeedCollector::default();
+    let mut buf2 = make_feed_buf(pid, w1);
+    for n in 904..w1 {
+        let slot = (n % FEED_RING_LEN as u64) as usize;
+        write_entry(&mut buf2, slot, &make_entry(n + 1, 1_000 + n * 10, 1_005 + n * 10, n + 1));
+    }
+    let header = parse_header(&buf2).unwrap();
+    let mut scratch = Vec::new();
+    collector2.drain_with(
+        pid,
+        Some((1, 1)),
+        &header,
+        &mut scratch,
+        |slot, dst| {
+            let off = FEED_HEADER_SIZE + slot * FEED_ENTRY_SIZE;
+            dst.copy_from_slice(&buf2[off..off + dst.len()]);
+            true
+        },
+        || Some(w1 + 5),
+    );
+    // 904 skipped before oldest_live + 6 torn slots (904..910 satisfy n + 4096 <= w1 + 5).
+    assert_eq!(collector2.dropped, 904 + 6);
+    assert_eq!(collector2.pids[&pid].entries.len(), FEED_RING_LEN - 6);
+    assert_eq!(collector2.pids[&pid].entries[0].entry.frame_no, 911);
+
+    // 1. Replacement feed with a different (dev, ino) under the same PID starts a new generation.
+    let mut replacement = make_feed_buf(pid, 1);
+    write_entry(&mut replacement, 0, &make_entry(1, 50_000, 50_010, 1));
+    assert!(collector2.drain_buffer_with_identity(pid, Some((99, 99)), &replacement));
+    assert_eq!(collector2.pids[&pid].identity, Some((99, 99)));
+    assert_eq!(collector2.pids[&pid].generation, 1);
+    assert_eq!(collector2.pids[&pid].resets, 1);
+    assert_eq!(collector2.resets, 1);
+    assert_eq!(collector2.pids[&pid].next, 1);
+    assert_eq!(collector2.pids[&pid].entries.len(), FEED_RING_LEN - 5);
+    assert_eq!(collector2.pids[&pid].entries.back().unwrap().generation, 1);
+    assert_eq!(collector2.pids[&pid].entries.back().unwrap().entry.frame_no, 1);
+}
+
+#[test]
+fn feed_collector_rejects_frame_no_mismatch_against_slot_index() {
+    let mut collector = FeedCollector::default();
+    let pid = 222;
+    let mut buf = make_feed_buf(pid, 3);
+    write_entry(&mut buf, 0, &make_entry(1, 100, 110, 1)); // n=0 -> frame_no 1 (valid)
+    write_entry(&mut buf, 1, &make_entry(5, 200, 210, 2)); // n=1 -> expected 2, got 5 (torn/invalid)
+    write_entry(&mut buf, 2, &make_entry(3, 300, 310, 3)); // n=2 -> frame_no 3 (valid)
+    assert!(collector.drain_buffer(pid, &buf));
+    assert_eq!(collector.dropped, 1);
+    let entries = &collector.pids[&pid].entries;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].entry.frame_no, 1);
+    assert_eq!(entries[1].entry.frame_no, 3);
+}
+
+#[test]
+fn feed_collector_handles_inode_replacement_counter_reset_and_same_inode_reopen() {
+    let pid = 333;
+    let id_a = Some((10, 100));
+    let id_b = Some((10, 200));
+
+    // 1. Valid same-inode reopen with continued write_count preserves generation and resets == 0.
+    let mut collector = FeedCollector::default();
+    let mut buf = make_feed_buf(pid, 2);
+    write_entry(&mut buf, 0, &make_entry(1, 1_000_000, 1_001_000, 1));
+    write_entry(&mut buf, 1, &make_entry(2, 17_000_000, 17_001_000, 2));
+    assert!(collector.drain_buffer_with_identity(pid, id_a, &buf));
+    set_write_count(&mut buf, 4);
+    write_entry(&mut buf, 2, &make_entry(3, 33_000_000, 33_001_000, 3));
+    write_entry(&mut buf, 3, &make_entry(4, 49_000_000, 49_001_000, 4));
+    assert!(collector.drain_buffer_with_identity(pid, id_a, &buf));
+    assert_eq!(collector.resets, 0);
+    assert_eq!(collector.dropped, 0);
+    assert_eq!(collector.pids[&pid].generation, 0);
+    assert_eq!(collector.pids[&pid].entries.len(), 4);
+    assert!(collector.pids[&pid].entries.iter().all(|e| e.generation == 0));
+
+    // 2. Counter reset on same inode (write_count < feed.next) starts generation 1 and drains from 0.
+    let mut reset_buf = make_feed_buf(pid, 2);
+    write_entry(&mut reset_buf, 0, &make_entry(1, 100_000_000, 101_000_000, 10));
+    write_entry(&mut reset_buf, 1, &make_entry(2, 116_000_000, 117_000_000, 11));
+    assert!(collector.drain_buffer_with_identity(pid, id_a, &reset_buf));
+    assert_eq!(collector.resets, 1);
+    assert_eq!(collector.pids[&pid].generation, 1);
+    assert_eq!(collector.pids[&pid].next, 2);
+    assert_eq!(collector.pids[&pid].entries.len(), 6);
+    assert_eq!(collector.pids[&pid].entries[4].generation, 1);
+    assert_eq!(collector.pids[&pid].entries[4].entry.frame_no, 1);
+    assert_eq!(collector.pids[&pid].entries[5].entry.frame_no, 2);
+
+    // 3. Inode replacement (even with higher write_count) starts generation 2 and drains from 0.
+    let mut rep_buf = make_feed_buf(pid, 3);
+    write_entry(&mut rep_buf, 0, &make_entry(1, 200_000_000, 201_000_000, 20));
+    write_entry(&mut rep_buf, 1, &make_entry(2, 216_000_000, 217_000_000, 21));
+    write_entry(&mut rep_buf, 2, &make_entry(3, 232_000_000, 233_000_000, 22));
+    assert!(collector.drain_buffer_with_identity(pid, id_b, &rep_buf));
+    assert_eq!(collector.resets, 2);
+    assert_eq!(collector.pids[&pid].identity, id_b);
+    assert_eq!(collector.pids[&pid].generation, 2);
+    assert_eq!(collector.pids[&pid].entries.len(), 9);
+    assert_eq!(collector.pids[&pid].entries[6].generation, 2);
+    assert_eq!(collector.pids[&pid].entries[6].entry.frame_no, 1);
+
+    // Report keeps generations in separate non-overlapping segments with no fake cross-gen stall.
+    let clock = base_clock(0, 300_000_000);
+    let result = finalize_linux_result(
+        ReportInput {
+            run_id: "r-gen",
+            depth: LensDepth::Deep,
+            slow_frame_ms: 33.3,
+            clock_sync: clock,
+            feed: &collector,
+            observed_pids: &[pid],
+            proc_names: &BTreeMap::new(),
+            main_pid: Some(pid),
+            main_proc: Some("reused"),
+            exit_code: Some(0),
+            signal: None,
+            error: None,
+            hang_sample: None,
+            capture_failed: false,
+            env_conflict: false,
+            extra_notes: &[],
+        },
+        &mut seq_ids(),
+    );
+    let digest = result.lens_digest.as_ref().unwrap();
+    assert_eq!(digest.signal, LensSignal::Quiet);
+    let frames = digest.frames.unwrap();
+    assert_eq!(frames.count, 6); // (4-1) + (2-1) + (3-1)
+    assert_eq!(frames.spikes, 0);
+    assert_eq!(frames.max_ms, Some(16.0));
+    let ft_events: Vec<FrameTimes> = result
+        .lens_events
+        .iter()
+        .filter(|e| e["kind"] == "frame.times")
+        .map(|e| serde_json::from_value(e["data"].clone()).unwrap())
+        .collect();
+    assert_eq!(ft_events.len(), 3);
+    assert_eq!((ft_events[0].first, ft_events[0].count), (1, 4));
+    assert_eq!((ft_events[1].first, ft_events[1].count), (5, 2));
+    assert_eq!((ft_events[2].first, ft_events[2].count), (7, 3));
+    let way_rows: Vec<&Value> = result
+        .lens_events
+        .iter()
+        .filter(|e| e["kind"] == "frame.way")
+        .flat_map(|e| e["data"]["rows"].as_array().unwrap().iter())
+        .collect();
+    let way_frame_nos: Vec<u64> = way_rows.iter().map(|r| r[1].as_u64().unwrap()).collect();
+    assert_eq!(way_frame_nos, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let status = event_of_kind(&result, STATUS_KIND).unwrap();
+    assert_eq!(status["data"]["complete"], false);
+
+    // 4. Concurrent reset during read (w2 < w1) advances generation and resets cursor to 0.
+    let mut concurrent = FeedCollector::default();
+    let mut cbuf = make_feed_buf(pid, 2);
+    write_entry(&mut cbuf, 0, &make_entry(1, 1_000, 2_000, 1));
+    write_entry(&mut cbuf, 1, &make_entry(2, 17_000, 18_000, 2));
+    let hdr = parse_header(&cbuf).unwrap();
+    let mut scratch = Vec::new();
+    concurrent.drain_with(
+        pid,
+        id_a,
+        &hdr,
+        &mut scratch,
+        |slot, dst| {
+            let off = FEED_HEADER_SIZE + slot * FEED_ENTRY_SIZE;
+            dst.copy_from_slice(&cbuf[off..off + dst.len()]);
+            true
+        },
+        || Some(1), // w2 < w1 (2)
+    );
+    assert_eq!(concurrent.dropped, 2);
+    assert_eq!(concurrent.resets, 1);
+    assert_eq!(concurrent.pids[&pid].generation, 1);
+    assert_eq!(concurrent.pids[&pid].next, 0);
+}
+
+#[test]
+fn feed_collector_caps_retained_entries_keeping_newest_tail() {
+    let mut collector = FeedCollector::default();
+    let pid = 7;
+    let mut buf = make_feed_buf(pid, 0);
+    let mut written = 0u64;
+    let batches = 45; // 45 * 2000 = 90,000 presents (> MAX_ENTRIES_PER_PID = 65,536)
+    for _ in 0..batches {
+        for _ in 0..2000 {
+            let n = written;
+            let slot = (n % FEED_RING_LEN as u64) as usize;
+            let start = 10_000 + n * 1_000;
+            write_entry(&mut buf, slot, &make_entry(n + 1, start, start + 500, n + 1));
+            written += 1;
+        }
+        set_write_count(&mut buf, written);
+        assert!(collector.drain_buffer(pid, &buf));
+    }
+    let feed = &collector.pids[&pid];
+    assert_eq!(written, 90_000);
+    assert_eq!(feed.entries.len(), MAX_ENTRIES_PER_PID);
+    assert_eq!(collector.total_retained, MAX_ENTRIES_PER_PID);
+    assert_eq!(feed.total_presents, written);
+    assert_eq!(feed.last_present_ns, Some(10_000 + (written - 1) * 1_000));
+    assert_eq!(collector.dropped, written - MAX_ENTRIES_PER_PID as u64);
+    // Newest tail is kept (24,465..=90,000), not the oldest prefix (1..=65,536).
+    assert_eq!(feed.entries.front().unwrap().entry.frame_no, written - MAX_ENTRIES_PER_PID as u64 + 1);
+    assert_eq!(feed.entries.back().unwrap().entry.frame_no, written);
+}
+
+#[test]
+fn clock_bracket_aligns_cntvct_and_drops_mismatched_counter() {
+    let samples = [
+        Sample::between(1000, 5_000, Some((240, 24_000_000)), 1100),
+        Sample::between(2000, 6_000, Some((264, 24_000_000)), 2020),
+        Sample::between(3000, 7_000, Some((288, 24_000_000)), 3200),
+        Sample::between(4000, 8_000, Some((312, 24_000_000)), 4100),
+        Sample::between(5000, 9_000, Some((336, 24_000_000)), 5080),
+        Sample::between(6000, 10_000, Some((360, 24_000_000)), 6050),
+        Sample::between(7000, 11_000, Some((384, 24_000_000)), 7090),
+        Sample::between(8000, 12_000, Some((408, 24_000_000)), 8070),
+    ];
+    let mut idx = 0;
+    let picked = best_of_eight(|| {
+        let s = samples[idx];
+        idx += 1;
+        s
+    });
+    assert_eq!(picked, samples[1]);
+
+    // 1 second elapsed on both CLOCK_MONOTONIC (ns) and 24 MHz CNTVCT_EL0.
+    let start = Sample::between(1_000_000_000, 100_000_000_000, Some((100_000, 24_000_000)), 1_000_000_100);
+    let end = Sample::between(2_000_000_000, 101_000_000_000, Some((24_100_000, 24_000_000)), 2_000_000_100);
+    let sync = ClockBracket::from_start(start, CLOCK_HZ).finish_at(end);
+    assert_eq!(sync.qpc_freq, CLOCK_HZ);
+    assert_eq!(sync.counter_start, Some(100_000));
+    assert_eq!(sync.counter_end, Some(24_100_000));
+    assert_eq!(sync.counter_freq, Some(24_000_000));
+    assert_eq!(qpc_to_unix_ns(start.qpc + 500_000_000, &sync), start.wall + 500_000_000);
+
+    // Normal Linux NTP/chrony slew (~50 ppm over 2 s) preserves exact CNTVCT_EL0 alignment.
+    let slewed_end =
+        Sample::between(3_000_100_000, 102_000_100_000, Some((48_100_000, 24_000_000)), 3_000_100_100);
+    let sync_slewed = ClockBracket::from_start(start, CLOCK_HZ).finish_at(slewed_end);
+    assert_eq!(sync_slewed.counter_start, Some(100_000));
+    assert_eq!(sync_slewed.counter_end, Some(48_100_000));
+    assert_eq!(sync_slewed.counter_freq, Some(24_000_000));
+
+    // Mismatched counter jump omits counter_* while preserving monotonic/wall sync.
+    let bad_end =
+        Sample::between(2_000_000_000, 101_000_000_000, Some((48_100_000, 24_000_000)), 2_000_000_100);
+    let sync_bad = ClockBracket::from_start(start, CLOCK_HZ).finish_at(bad_end);
+    assert_eq!((sync_bad.counter_start, sync_bad.counter_end, sync_bad.counter_freq), (None, None, None));
+}

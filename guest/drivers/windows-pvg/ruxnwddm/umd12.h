@@ -153,6 +153,7 @@ typedef struct umd12_command_list {
 	D3D12_COMMAND_LIST_TYPE type;
 	UINT node_mask;
 	BOOL has_present;
+	struct lens_present lens;
 	BOOL closed;
 	struct umd12_tr_list *trace;	// its record and targets (umd12_trace_rec.c)
 	ID3D12GraphicsCommandList4 *inner4;	// DXR, owned until list destruction

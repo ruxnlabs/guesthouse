@@ -1,0 +1,217 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index a8ea010..81022c5 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2051,6 +2051,8 @@ public:
+     }
+     case ShaderVisibleDescriptorType::UAVTexture: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVTexture.texture, Descriptor.UAVTexture.view);
++      if (Descriptor.UAVTexture.texture->textureType(Descriptor.UAVTexture.view) == WMTTextureType3D)
++        allocator_->clear_uav_.slices(Descriptor.UAVTexture.range.first, Descriptor.UAVTexture.range.count);
+       full_rect = {
+           0, 0, (LONG)Descriptor.UAVTexture.texture->width(Descriptor.UAVTexture.view),
+           (LONG)Descriptor.UAVTexture.texture->height(Descriptor.UAVTexture.view)
+@@ -2106,6 +2108,8 @@ public:
+     }
+     case ShaderVisibleDescriptorType::UAVTexture: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVTexture.texture, Descriptor.UAVTexture.view);
++      if (Descriptor.UAVTexture.texture->textureType(Descriptor.UAVTexture.view) == WMTTextureType3D)
++        allocator_->clear_uav_.slices(Descriptor.UAVTexture.range.first, Descriptor.UAVTexture.range.count);
+       full_rect = {
+           0, 0, (LONG)Descriptor.UAVTexture.texture->width(Descriptor.UAVTexture.view),
+           (LONG)Descriptor.UAVTexture.texture->height(Descriptor.UAVTexture.view)
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index cb58296..39a7b48 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -292,20 +292,23 @@ public:
+   }
+ 
+   virtual HRESULT
+-  AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) {
++  AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View, DepthRange Range) {
+     if (Index >= descriptors_.size())
+       return E_INVALIDARG;
+     auto &cpu_storage = descriptors_[Index];
+     cpu_storage.type = ShaderVisibleDescriptorType::UAVTexture;
+     cpu_storage.UAVTexture.texture = Texture; // 
+     cpu_storage.UAVTexture.view = View;
++    cpu_storage.UAVTexture.range = Range;
+     residency_[Index] = {Texture ? Texture->view(View).texture.handle : 0, 0, 0};
+     ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+-      gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
++      gpu_storage.UAVTexture.metadata = Texture->textureType(View) == WMTTextureType3D
++                                            ? DepthRangeMetadata(Range)
++                                            : TextureMetadata(Texture->arrayLength(View), 0);
+     }
+     return S_OK;
+   }
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index 1877fcf..d34f31b 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -20,6 +20,7 @@
+ #include "d3d12.h"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_texture.hpp"
++#include "pvg_depth_range.hpp"
+ #include <cstdint>
+ 
+ // Over pvg a CPU descriptor handle names its heap by a registered id, on
+@@ -123,7 +124,11 @@ struct SRVTextureCPUStorage {
+   TextureViewKey view{};
+ };
+ 
+-using UAVTextureCPUStorage = SRVTextureCPUStorage;
++struct UAVTextureCPUStorage {
++  Texture *texture = nullptr;
++  TextureViewKey view{};
++  DepthRange range{}; // of a volume
++};
+ 
+ struct UAVTexelBufferCPUStorage {
+   Buffer *buffer = nullptr;
+@@ -173,7 +178,8 @@ public:
+ 
+   virtual HRESULT AddConstantBufferView(UINT Index, UINT64 VA, UINT32 SizeInBytes) = 0;
+ 
+-  virtual HRESULT AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) = 0;
++  // Range: the depth slices that a view of a volume shows.
++  virtual HRESULT AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View, DepthRange Range) = 0;
+ 
+   virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice, bool RGB32) = 0;
+ 
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 157ecb7..595646a 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -557,6 +557,7 @@ public:
+ 
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+     TextureViewKey View = texture->fullView;
++    DepthRange Range{};
+ 
+     TextureViewDescriptor view_descriptor;
+     MTL_DXGI_FORMAT_DESC metal_format;
+@@ -616,16 +617,16 @@ public:
+       view_descriptor.firstArraySlice = 0;
+       view_descriptor.arraySize = 1;
+       View = texture->createView(view_descriptor);
+-      if (ViewDesc.Texture3D.FirstWSlice > 0) {
+-        ERR("3D UAV with WSlice unsupported");
+-      }
++      Range = DepthRangeOfView(
++          texture->depth(), ViewDesc.Texture3D.MipSlice, ViewDesc.Texture3D.FirstWSlice, ViewDesc.Texture3D.WSize
++      );
+       break;
+     }
+     default:
+       return E_INVALIDARG;
+     }
+ 
+-    return Heap->AddUnorderedAccessView(Index, texture.ptr(), View);
++    return Heap->AddUnorderedAccessView(Index, texture.ptr(), View, Range);
+   };
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index c52a949..e09798f 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -537,12 +537,14 @@ struct DXMTClearFloatMetadata {
+   float4 value;
+   uint2 offset;
+   uint2 size;
++  uint first_slice;
+ };
+ 
+ struct DXMTClearUintMetadata {
+   uint4 value;
+   uint2 offset;
+   uint2 size;
++  uint first_slice;
+ };
+ 
+ [[kernel]] void cs_clear_texture2d_float(
+@@ -567,7 +569,7 @@ struct DXMTClearUintMetadata {
+     uint3 pos [[thread_position_in_grid]]
+ ) {
+   uint2 final_pos = meta.offset + pos.xy;
+-  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
++  tex.write(meta.value, uint3(final_pos.x, final_pos.y, meta.first_slice + pos.z));
+ }
+ 
+ [[kernel]] void cs_clear_texture2d_uint(
+@@ -592,7 +594,7 @@ struct DXMTClearUintMetadata {
+     uint3 pos [[thread_position_in_grid]]
+ ) {
+   uint2 final_pos = meta.offset + pos.xy;
+-  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
++  tex.write(meta.value, uint3(final_pos.x, final_pos.y, meta.first_slice + pos.z));
+ }
+ 
+ [[kernel]] void cs_clear_tbuffer_float(
+diff --git a/src/dxmt/dxmt_command_clear.hpp b/src/dxmt/dxmt_command_clear.hpp
+index 1492c20..3ef23d5 100644
+--- a/src/dxmt/dxmt_command_clear.hpp
++++ b/src/dxmt/dxmt_command_clear.hpp
+@@ -180,8 +180,17 @@ public:
+     ctx_.setComputePSO(cs_clear_buffer_uint_, {32, 1, 1});
+   }
+ 
++  // After begin, for a view of a volume that does not show all its depth slices.
++  void
++  slices(uint32_t first, uint32_t count) {
++    meta_temp_.first_slice = first;
++    dispatch_depth_ = count;
++  }
++
+   void
+   clear(uint32_t offset_x, uint32_t offset_y, uint32_t width, uint32_t height) {
++    if (!dispatch_depth_)
++      return;
+     meta_temp_.offset[0] = offset_x;
+     meta_temp_.offset[1] = offset_y;
+     meta_temp_.size[0] = width;
+@@ -221,6 +230,7 @@ public:
+     clearing_buffer_ = nullptr;
+     clearing_view_ = 0;
+     dispatch_depth_ = 1;
++    meta_temp_.first_slice = 0;
+   };
+ 
+ private:
+@@ -349,8 +359,10 @@ private:
+     };
+     uint32_t offset[2];
+     uint32_t size[2];
++    uint32_t first_slice; // of a volume
++    uint32_t padding[3];
+   };
+-  DXMTClearMetadata meta_temp_;
++  DXMTClearMetadata meta_temp_{};
+ };
+ 
+ template <typename Context> class ClearRTV {
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index a61bdcf..42350a9 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -399,7 +399,12 @@ ArgumentEncodingContext::encodeShaderResources(
+           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+           auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+           encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
+-          encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
++          // For a volume: all its depth slices, from the first on (airconv, nt/volume_view.hpp).
++          encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(
++              uav.texture->textureType(viewIdChecked) == WMTTextureType3D ? uav.texture->depth(viewIdChecked)
++                                                                          : uav.texture->arrayLength(viewIdChecked),
++              0
++          );
+           makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
+         } else {
+           encoded_buffer[arg.StructurePtrOffset] = 0;

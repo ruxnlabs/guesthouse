@@ -231,24 +231,12 @@ static uint64_t fnv1a_64(const void *data, size_t len)
 	return h;
 }
 
-static bool has_bytes(const void *hay, size_t hay_len, const char *needle)
-{
-	size_t nlen = strlen(needle);
-	const unsigned char *p = hay;
+#include "wm_library_prep.inc"
 
-	if (!nlen || hay_len < nlen)
-		return false;
-	for (size_t i = 0; i <= hay_len - nlen; i++)
-		if (p[i] == (unsigned char)needle[0] && memcmp(p + i, needle, nlen) == 0)
-			return true;
-	return false;
-}
-
-static bool send_create_library(const void *bytes, uint32_t size, uint32_t *id_out)
+static bool send_create_library_hashed(const void *bytes, uint32_t size, uint64_t hash, uint32_t *id_out)
 {
 	uint32_t id = wm_kosm_alloc_id(false);
 	uint32_t reg = 0, off = 0;
-	uint64_t hash = fnv1a_64(bytes, size);
 	struct kosm_create_library r;
 
 	if (!id)
@@ -275,6 +263,11 @@ static bool send_create_library(const void *bytes, uint32_t size, uint32_t *id_o
 	}
 	*id_out = id;
 	return true;
+}
+
+static bool send_create_library(const void *bytes, uint32_t size, uint32_t *id_out)
+{
+	return send_create_library_hashed(bytes, size, fnv1a_64(bytes, size), id_out);
 }
 
 static bool send_create_function(uint32_t lib_id, const char *name, uint32_t *id_out)
@@ -306,9 +299,10 @@ static bool send_create_function(uint32_t lib_id, const char *name, uint32_t *id
 	return true;
 }
 
-obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
+obj_handle_t wm_kosm_new_library_prepped(obj_handle_t data, const struct wm_library_prep *prep, obj_handle_t *err_out)
 {
 	struct object *d = get(data, K_DATA);
+	struct wm_library_prep local;
 	obj_handle_t h = 0;
 
 	if (!d) {
@@ -326,7 +320,11 @@ obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
 	uint32_t lid = 0;
 	bool fits = d->u.data.length <= WM_MOST_LIBRARY;
 
-	if (!fits || !send_create_library(d->u.data.data, (uint32_t)d->u.data.length, &lid)) {
+	if (fits && !prep) {
+		wm_kosm_prep_library(d->u.data.data, (size_t)d->u.data.length, &local);
+		prep = &local;
+	}
+	if (!fits || !send_create_library_hashed(d->u.data.data, (uint32_t)d->u.data.length, prep->hash, &lid)) {
 		char why[120];
 
 		snprintf(why, sizeof(why), "newLibrary: %llu bytes %s", (unsigned long long)d->u.data.length,
@@ -342,14 +340,14 @@ obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
 	objects[h].u.kosm.subkind = WK_LIBRARY;
 	objects[h].u.kosm.id = lid;
 	objects[h].u.kosm.owns_id = true;
-	objects[h].u.kosm.persistent_compute =
-		has_bytes(d->u.data.data, (size_t)d->u.data.length, "air.load.device_coherent") &&
-		has_bytes(d->u.data.data, (size_t)d->u.data.length, "air.wg.barrier") &&
-		!has_bytes(d->u.data.data, (size_t)d->u.data.length, "threadgroup_position_in_grid") &&
-		!has_bytes(d->u.data.data, (size_t)d->u.data.length, "thread_position_in_grid");
-	objects[h].u.kosm.pixel_order =
-		has_bytes(d->u.data.data, (size_t)d->u.data.length, "dxmt.rov.per_pixel");
+	objects[h].u.kosm.persistent_compute = prep->persistent_compute;
+	objects[h].u.kosm.pixel_order = prep->pixel_order;
 	return h;
+}
+
+obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
+{
+	return wm_kosm_new_library_prepped(data, NULL, err_out);
 }
 
 uint32_t wm_kosm_helper_function(const char *name)
@@ -812,6 +810,8 @@ obj_handle_t wm_kosm_new_shared_event(void)
 	objects[h].u.kosm.owns_id = true;
 	objects[h].u.kosm.event_slot = slot;
 	objects[h].u.kosm.event_value = 0;
+	if (lens_enabled(LENS_DEEP))
+		lens_sync(NULL, id, 0);
 	return h;
 }
 
@@ -875,6 +875,8 @@ void wm_kosm_shared_event_bind_win32(obj_handle_t event, void *nt_event_handle, 
 
 	if (!e || e->u.kosm.subkind != WK_EVENT || !nt_event_handle)
 		return;
+	if (lens_enabled(LENS_DEEP))
+		lens_sync(nt_event_handle, e->u.kosm.id, at_value);
 	if (wm_kosm_shared_event_value(event) >= at_value) {
 		SetEvent((HANDLE)nt_event_handle);
 		return;

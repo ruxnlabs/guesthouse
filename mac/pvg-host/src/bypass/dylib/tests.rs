@@ -69,6 +69,18 @@ fn config_is_kosm_host_config() {
     assert_eq!(std::mem::offset_of!(Config, show), 128);
     assert_eq!(std::mem::offset_of!(Config, user), 48);
     assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
+    assert_eq!(std::mem::size_of::<HostPipelineCounts>(), 11 * 8);
+    assert_eq!(std::mem::offset_of!(HostPipelineCounts, archive_open_ns), 80);
+    use guesthouse_helper_mac::lens_ask::KosmLensRow;
+    assert_eq!(std::mem::size_of::<KosmLensRow>(), 96);
+    assert_eq!(std::mem::align_of::<KosmLensRow>(), 8);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, commit_no), 16);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, t), 24);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, a), 64);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, b), 72);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, what), 80);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, op), 84);
+    assert_eq!(std::mem::offset_of!(KosmLensRow, pad), 88);
 }
 
 #[test]
@@ -179,6 +191,7 @@ fn running_set_clock_calls_optional_symbol_and_handles_absence() {
             _doorbell: None,
             _archive: None,
             reporter: None,
+            lens_drainer: None,
             gate,
         }
     };
@@ -494,6 +507,7 @@ fn running_drop_polls_final_kosm_fault_and_detaches_monitor() {
             _doorbell: None,
             _archive: None,
             reporter: None,
+            lens_drainer: None,
             gate,
         };
         // Fault occurs with no IRQ before `Running` drops.
@@ -541,4 +555,226 @@ fn sibling_vk_dylib_path_matches_host_loader_resolution() {
         resolve_sibling_vk_path(None, None, Path::new("libkosm_host.dylib")),
         Some(PathBuf::from(SIBLING_VK))
     );
+}
+
+#[test]
+fn lens_drainer_keeps_up_past_5000_commits_per_sec_and_stops_before_kosm_host_stop() {
+    use crate::lens::LensSession;
+    use guesthouse_helper_mac::lens_ask::{
+        AskDepth, GpuRingBody, KOSM_HOST_LENS_COMMIT, KOSM_HOST_LENS_DEEP, KOSM_HOST_LENS_LIGHT,
+        KOSM_HOST_LENS_OFF, KosmLensRow, read_lens_gpu_ring,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    struct FakeKosmHost {
+        level: AtomicUsize,
+        pid: AtomicUsize,
+        stopped_host: AtomicBool,
+        drainer_saw_stopped_host: AtomicBool,
+        queue: Mutex<VecDeque<KosmLensRow>>,
+        lost: AtomicUsize,
+        set_history: Mutex<Vec<(u32, u32)>>,
+    }
+
+    unsafe extern "C" fn fake_lens_set(host: *mut c_void, level: u32, pid: u32) {
+        // SAFETY: `host` points to `FakeKosmHost` until after `Running` stops the drainer.
+        let fake = unsafe { &*(host as *const FakeKosmHost) };
+        if fake.stopped_host.load(Ordering::Acquire) {
+            fake.drainer_saw_stopped_host.store(true, Ordering::Release);
+        }
+        fake.level.store(level as usize, Ordering::Release);
+        fake.pid.store(pid as usize, Ordering::Release);
+        fake.set_history.lock().unwrap().push((level, pid));
+    }
+
+    unsafe extern "C" fn fake_lens_read(
+        host: *mut c_void,
+        rows: *mut KosmLensRow,
+        most: u32,
+        lost: *mut u64,
+    ) -> u32 {
+        // SAFETY: `host` points to `FakeKosmHost` and `rows` has space for `most` elements.
+        let fake = unsafe { &*(host as *const FakeKosmHost) };
+        if fake.stopped_host.load(Ordering::Acquire) {
+            fake.drainer_saw_stopped_host.store(true, Ordering::Release);
+        }
+        let mut q = fake.queue.lock().unwrap();
+        let take = q.len().min(most as usize);
+        for i in 0..take {
+            let row = q.pop_front().unwrap();
+            // SAFETY: `i < most`, so `rows.add(i)` is within the caller's buffer.
+            unsafe { rows.add(i).write(row) };
+        }
+        if !lost.is_null() {
+            // SAFETY: `lost` is valid writable storage when non-null.
+            unsafe { *lost = fake.lost.load(Ordering::Acquire) as u64 };
+        }
+        take as u32
+    }
+
+    unsafe extern "C" fn fake_stop(host: *mut c_void) {
+        // SAFETY: `host` points to `FakeKosmHost`.
+        let fake = unsafe { &*(host as *const FakeKosmHost) };
+        fake.stopped_host.store(true, Ordering::Release);
+    }
+
+    let dir = std::env::temp_dir().join(format!("gh-pvg-lens-drainer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let fake = Box::new(FakeKosmHost {
+        level: AtomicUsize::new(0),
+        pid: AtomicUsize::new(0),
+        stopped_host: AtomicBool::new(false),
+        drainer_saw_stopped_host: AtomicBool::new(false),
+        queue: Mutex::new(VecDeque::with_capacity(4096)),
+        lost: AtomicUsize::new(0),
+        set_history: Mutex::new(Vec::new()),
+    });
+    let host_ptr = &*fake as *const FakeKosmHost as *mut c_void;
+
+    let session = LensSession::open_for_gpu_ring_test(&dir, "vm", false, 8192).unwrap();
+    let lens = session.handle();
+    lens.set_counter_offset(-123_456);
+
+    let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, HOST_PAGE);
+    let gate = Arc::new(Gate::default());
+    let shared = Box::new(Shared {
+        memory,
+        hostmem: None,
+        raise: Arc::new(|| {}),
+        export: None,
+        told: gate_told(&gate),
+        gate: Arc::clone(&gate),
+        zero_copy_enabled: false,
+        taken: Arc::new(Taken::new()),
+        lens: lens.clone(),
+    });
+    let drainer = LensDrainer::start(Handle(host_ptr), fake_lens_set, fake_lens_read, lens.clone());
+    assert!(drainer.is_some());
+    let running = Running {
+        host: host_ptr,
+        stop: fake_stop,
+        gpu_busy: None,
+        modes: None,
+        set_clock: None,
+        _shared: shared,
+        _doorbell: None,
+        _archive: None,
+        reporter: None,
+        lens_drainer: drainer,
+        gate,
+    };
+
+    // Turn on Light, then push 1,500 commits in ~150 ms (~10,000 commits/sec) while a concurrent
+    // reader continuously parses `lens-gpu.bin` from another thread.
+    lens.set_ask_for_test(AskDepth::Light, 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fake.level.load(Ordering::Acquire) != KOSM_HOST_LENS_LIGHT as usize {
+        assert!(Instant::now() < deadline, "drainer did not call kosm_host_lens_set(LIGHT)");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let reader_stop_bg = Arc::clone(&reader_stop);
+    let reader_dir = dir.clone();
+    let reader = std::thread::spawn(move || {
+        let mut checks = 0usize;
+        while !reader_stop_bg.load(Ordering::Acquire) {
+            if let Ok(Some(parsed)) = read_lens_gpu_ring(&reader_dir) {
+                for rec in &parsed.records {
+                    if let GpuRingBody::Row(row) = rec.body {
+                        assert_eq!(row.kind, KOSM_HOST_LENS_COMMIT);
+                        assert_eq!(row.pid, 4242);
+                        assert!((1..=1500).contains(&row.commit_no));
+                    }
+                }
+                checks += 1;
+            }
+            std::thread::yield_now();
+        }
+        checks
+    });
+
+    const TOTAL_COMMITS: u64 = 1500;
+    for batch in 0..30u64 {
+        {
+            let mut q = fake.queue.lock().unwrap();
+            for j in 1..=50u64 {
+                let commit_no = batch * 50 + j;
+                q.push_back(KosmLensRow {
+                    kind: KOSM_HOST_LENS_COMMIT,
+                    pid: 4242,
+                    ctx: 1,
+                    queue: 0,
+                    open_serial: 7,
+                    commit_no,
+                    t: [
+                        commit_no * 10,
+                        commit_no * 10 + 1,
+                        commit_no * 10 + 2,
+                        commit_no * 10 + 3,
+                        commit_no * 10 + 5,
+                    ],
+                    ..KosmLensRow::default()
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Upgrade to Deep with pid filter, verify level update and lost count reporting.
+    lens.set_ask_for_test(AskDepth::Deep, 4242);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fake.level.load(Ordering::Acquire) != KOSM_HOST_LENS_DEEP as usize {
+        assert!(Instant::now() < deadline, "drainer did not switch to DEEP");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fake.pid.load(Ordering::Acquire), 4242);
+    fake.lost.store(7, Ordering::Release);
+
+    // Wait until the drainer has emptied the fake dylib queue.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fake.queue.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "drainer did not empty queue");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Drop Running: drainer must finish and set OFF strictly before fake_stop runs.
+    drop(running);
+    reader_stop.store(true, Ordering::Release);
+    assert!(reader.join().unwrap() > 0);
+    assert!(fake.stopped_host.load(Ordering::Acquire));
+    assert!(!fake.drainer_saw_stopped_host.load(Ordering::Acquire));
+    let history = fake.set_history.lock().unwrap().clone();
+    assert_eq!(
+        history,
+        vec![(KOSM_HOST_LENS_LIGHT, 0), (KOSM_HOST_LENS_DEEP, 4242), (KOSM_HOST_LENS_OFF, 0)]
+    );
+
+    let parsed = read_lens_gpu_ring(&dir).unwrap().unwrap();
+    let mut seen_commits = Vec::new();
+    let mut saw_clock_with_offset = false;
+    let mut max_lost = 0u64;
+    for rec in &parsed.records {
+        match rec.body {
+            GpuRingBody::Row(row) => seen_commits.push(row.commit_no),
+            GpuRingBody::Clock(clock) => {
+                assert!(clock.mach_ns > 0 && clock.wall_ns > 0);
+                if clock.has_counter_offset() && clock.counter_offset == -123_456 {
+                    saw_clock_with_offset = true;
+                }
+                max_lost = max_lost.max(clock.lost_total);
+            }
+        }
+    }
+    let expected: Vec<u64> = (1..=TOTAL_COMMITS).collect();
+    assert_eq!(seen_commits, expected);
+    assert!(saw_clock_with_offset);
+    assert_eq!(max_lost, 7);
+    assert_eq!(parsed.torn_slots, 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

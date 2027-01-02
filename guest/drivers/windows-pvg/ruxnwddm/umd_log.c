@@ -262,6 +262,25 @@ void umd_log_args(const char *format, const ULONG64 *args)
 	WriteFile(f, line, n, &written, NULL);
 }
 
+// Only errors passed to the runtime come here. Capability questions and
+// failed attempts which were retried inside the driver are not failures.
+void umd_lens_error(const char *what, HRESULT hr)
+{
+	char text[121];
+	unsigned kind = LENS_CALL_FAILED;
+
+	if (!lens_enabled(LENS_LIGHT) || !what || !FAILED(hr))
+		return;
+	if ((ULONG)hr == 0x887a0005 || (ULONG)hr == 0x887a0006 || (ULONG)hr == 0x887a0007 ||
+	    (ULONG)hr == 0x887a0020 || hr == D3DDDIERR_DEVICEREMOVED)
+		kind = LENS_DEVICE_LOST;
+	// A rejected mesh feature probe has its own longer diagnostic.
+	else if (lens_starts(what, "CreatePipelineState") && !what[sizeof("CreatePipelineState") - 1])
+		kind = LENS_PIPELINE_FAILED;
+	umd_sformat(text, sizeof(text), "%s hr=%x", UMD_S(what), (ULONG)hr);
+	lens_fault(kind, what, text);
+}
+
 // A line from winemetal (refused commands, dropped state), written to this
 // log too; winemetal finds this by name in ruxnumd.dll or ruxnumd32.dll.
 __declspec(dllexport) void WINAPI RuxnUmdLogLine(const char *line)

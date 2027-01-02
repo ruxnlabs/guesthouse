@@ -120,8 +120,10 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		struct kosm_s_copy_buffer *cp;
 		struct kosm_ref sref = {0}, dref = {0};
 		if (!wm_kosm_buf_info(c->src, c->src_offset, &sref, NULL, NULL, NULL) ||
-		    !wm_kosm_buf_info(c->dst, c->dst_offset, &dref, NULL, NULL, NULL))
+		    !wm_kosm_buf_info(c->dst, c->dst_offset, &dref, NULL, NULL, NULL)) {
+			LENS_FAULT(LENS_LEFT_OUT, "copy without buffers");
 			break;
+		}
 		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 		cp = wm_kosm_stream_emit_fixed(cb, sizeof(*cp));
@@ -199,8 +201,10 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		struct kosm_ref bref = {0};
 		uint32_t tid = 0;
 		if (!wm_kosm_lookup_tex_meta(tex_h, &tid, NULL, NULL) ||
-		    !wm_kosm_buf_info(buf_h, boff, &bref, NULL, NULL, NULL))
+		    !wm_kosm_buf_info(buf_h, boff, &bref, NULL, NULL, NULL)) {
+			LENS_FAULT(LENS_LEFT_OUT, "copy between buffer and texture without both resources");
 			break;
+		}
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(tex_h), to_tex);
 		wm_kosm_barrier_before_op(e);
 		blit_hazard_sync(e, to_tex ? (uint32_t)buf_h : (uint32_t)tex_h,
@@ -216,16 +220,24 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		uint32_t sid = 0, did = 0, s_levels = 0, d_levels = 0;
 		struct WMTTextureInfo sinfo, dinfo;
 		if (!wm_kosm_lookup_tex_meta(c->src, &sid, &s_levels, &sinfo) ||
-		    !wm_kosm_lookup_tex_meta(c->dst, &did, &d_levels, &dinfo))
+		    !wm_kosm_lookup_tex_meta(c->dst, &did, &d_levels, &dinfo)) {
+			LENS_FAULT(LENS_LEFT_OUT, "copy without both textures");
 			break;
+		}
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->src), false);
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->dst), true);
 		uint32_t sw = (uint32_t)c->src_size.width, sh = (uint32_t)c->src_size.height;
 		uint32_t sd = c->src_size.depth ? (uint32_t)c->src_size.depth : 1u;
-		if (!sw || !sh || c->src_level >= s_levels || c->dst_level >= d_levels)
+		if (!sw || !sh)
 			break;
-		if (sinfo.sample_count > 1 || dinfo.sample_count > 1)
+		if (c->src_level >= s_levels || c->dst_level >= d_levels) {
+			LENS_FAULT(LENS_LEFT_OUT, "copy with mip level out of range");
 			break;
+		}
+		if (sinfo.sample_count > 1 || dinfo.sample_count > 1) {
+			LENS_FAULT(LENS_LEFT_OUT, "multisampled texture copy");
+			break;
+		}
 		uint32_t s_slice = sinfo.type == WMTTextureType3D ? 0u : (uint32_t)c->src_slice;
 		uint32_t d_slice = dinfo.type == WMTTextureType3D ? 0u : (uint32_t)c->dst_slice;
 		uint32_t s_bc = wm_kosm_bc_bytes(sinfo.pixel_format);
@@ -258,12 +270,15 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 				row_bytes = (dw * d_bpp + 255u) & ~255u;
 				img_bytes = (uint64_t)row_bytes * dh;
 			} else {
+				LENS_FAULT(LENS_LEFT_OUT, "texture copy with incompatible block sizes");
 				break;
 			}
 			total = img_bytes * sd;
 			if (!img_bytes || total > 0xffffffffULL ||
-			    !wm_kosm_alloc_temp_ref(cb, (uint32_t)total, &tmp))
+			    !wm_kosm_alloc_temp_ref(cb, (uint32_t)total, &tmp)) {
+				LENS_FAULT(LENS_LEFT_OUT, "texture copy without staging space");
 				break;
+			}
 			wm_kosm_barrier_before_op(e);
 			blit_hazard_sync(e, (uint32_t)c->src, (uint32_t)c->dst);
 			uint32_t sorg[3] = { (uint32_t)c->src_origin.x, (uint32_t)c->src_origin.y, (uint32_t)c->src_origin.z };
@@ -307,13 +322,17 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		uint32_t sid = 0, did = 0, s_levels = 0, d_levels = 0;
 		struct WMTTextureInfo sinfo, dinfo;
 		if (!wm_kosm_lookup_tex_meta(c->src, &sid, &s_levels, &sinfo) ||
-		    !wm_kosm_lookup_tex_meta(c->dst, &did, &d_levels, &dinfo))
+		    !wm_kosm_lookup_tex_meta(c->dst, &did, &d_levels, &dinfo)) {
+			LENS_FAULT(LENS_LEFT_OUT, "copy without both textures");
 			break;
+		}
 		// What Direct3D does not allow, and several samples. The helper would
 		// refuse the record, and with it the context.
 		if (sid == did || sinfo.width != dinfo.width || sinfo.height != dinfo.height ||
-		    sinfo.sample_count > 1 || dinfo.sample_count > 1)
+		    sinfo.sample_count > 1 || dinfo.sample_count > 1) {
+			LENS_FAULT(LENS_LEFT_OUT, "whole texture copy with incompatible resources or samples");
 			break;
+		}
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->src), false);
 		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(c->dst), true);
 		wm_kosm_barrier_before_op(e);
@@ -645,8 +664,12 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 	case WMTComputeCommandDispatch:
 	case WMTComputeCommandDispatchThreads: {
 		const struct wmtcmd_compute_dispatch *c = (const void *)cmd;
-		if (!e->has_pipeline || !c->size.width || !c->size.height || !c->size.depth)
+		if (!c->size.width || !c->size.height || !c->size.depth)
 			break;
+		if (!e->has_pipeline) {
+			LENS_FAULT(LENS_LEFT_OUT, "dispatch without a pipeline");
+			break;
+		}
 		if (cmd->type != PVG_RT_PARALLEL && !e->concurrent &&
 		    (cb->barrier_mode == WM_BARRIER_MODE_OPT ? e->gpu_ops > 0 : e->sub_ops > 0) &&
 		    !e->compute_had_barrier)
@@ -682,8 +705,10 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		const struct wmtcmd_compute_dispatch_indirect *c = (const void *)cmd;
 		uint64_t ind_gpu = 0;
 		if (!e->has_pipeline ||
-		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL))
+		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL)) {
+			LENS_FAULT(LENS_LEFT_OUT, "indirect dispatch without a pipeline or arguments");
 			break;
+		}
 		if (!e->concurrent &&
 		    (cb->barrier_mode == WM_BARRIER_MODE_OPT ? e->gpu_ops > 0 : e->sub_ops > 0) &&
 		    !e->compute_had_barrier)

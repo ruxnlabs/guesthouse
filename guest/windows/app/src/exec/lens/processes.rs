@@ -11,11 +11,33 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPMODULE32, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 
 /// The longest path of a program that is asked for, in UTF-16 units.
 const MAX_IMAGE_PATH: usize = 1024;
+
+/// Ask as soon as the job reports a child. If it has already gone,
+/// there is no evidence for attributing earlier faults to this PID.
+pub fn birth_or_arrival(pid: u32) -> u64 {
+    let arrival = super::clock::query_qpc();
+    creation(pid).unwrap_or(arrival)
+}
+
+pub fn creation(pid: u32) -> Option<u64> {
+    use super::clock::{creation_qpc, filetime_ticks_to_unix_ns, guest_now_ns, query_qpc, query_qpc_freq};
+    use windows_sys::Win32::Foundation::FILETIME;
+    // SAFETY: this process handle is owned immediately and kept through GetProcessTimes.
+    let process = Owned::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: all four outputs point to distinct, writable timestamps.
+    if unsafe { GetProcessTimes(process.raw(), &mut start, &mut end, &mut kernel, &mut user) } == FALSE {
+        return None;
+    }
+    let ticks = (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime);
+    creation_qpc(filetime_ticks_to_unix_ns(ticks), guest_now_ns(), query_qpc(), query_qpc_freq())
+}
 
 /// The path of the program a process runs.
 pub fn image_path_of(pid: u32) -> Option<String> {

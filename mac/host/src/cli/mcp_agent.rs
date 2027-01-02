@@ -17,12 +17,12 @@ use crate::guest_exec::copy_mcp::{
     CopyLimits, LimitedCopy, run_cp_dir_get_mcp, run_cp_dir_put_mcp, run_cp_get_anchored, run_cp_put_opened,
 };
 use crate::guest_exec::{
-    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, Output, StdinSource, mark_guest_events,
-    run_exec_with_stdin,
+    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, Output, StdinSource, run_exec_with_lens,
 };
-use crate::store::{Machine, McpFolder};
+use crate::store::{self, Machine, McpFolder};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_basics::json_text::compact;
+use guesthouse_guest_exec::lens::LensDepth;
 use guesthouse_guest_exec::result::MCP_STREAM_LIMIT;
 use guesthouse_guest_exec::{CpResult, ExecError, ExecOpen, ExecResult, LensMode, LensOpen};
 use guesthouse_lens_capture::validate_pdb_paths;
@@ -297,6 +297,15 @@ impl Fields {
         }
     }
 
+    fn lens_depth(&mut self) -> Result<Option<LensDepth>, Refusal> {
+        let Some(raw) = self.text_if_any("lens_depth")? else { return Ok(None) };
+        match raw.as_str() {
+            "light" => Ok(Some(LensDepth::Light)),
+            "deep" => Ok(Some(LensDepth::Deep)),
+            _ => Err(wrong("lens_depth", "light or deep")),
+        }
+    }
+
     fn lens_pdb_paths(&mut self) -> Result<Vec<String>, Refusal> {
         let raw = self.texts("lens_pdb_paths")?;
         if raw.is_empty() {
@@ -323,6 +332,7 @@ struct ExecAsk {
     admin: bool,
     stdin_base64: Option<RedactedStdin>,
     lens: Option<LensMode>,
+    lens_depth: Option<LensDepth>,
     lens_pdb_paths: Vec<String>,
     timeout_ms: u64,
 }
@@ -338,6 +348,7 @@ impl fmt::Debug for ExecAsk {
             .field("admin", &self.admin)
             .field("stdin_base64", &self.stdin_base64)
             .field("lens", &self.lens)
+            .field("lens_depth", &self.lens_depth)
             .field("lens_pdb_paths", &format_args!("<{} redacted>", self.lens_pdb_paths.len()))
             .field("timeout_ms", &self.timeout_ms)
             .finish()
@@ -347,10 +358,17 @@ impl fmt::Debug for ExecAsk {
 impl ExecAsk {
     fn of(mut fields: Fields) -> Result<Self, Refusal> {
         let mut lens = fields.lens_mode()?;
+        let lens_depth = fields.lens_depth()?;
         let lens_pdb_paths = fields.lens_pdb_paths()?;
         if !lens_pdb_paths.is_empty() {
             if lens == Some(LensMode::Off) {
                 return Err(Refusal::invalid("lens_pdb_paths cannot be used when lens is off."));
+            }
+            lens.get_or_insert(LensMode::Auto);
+        }
+        if lens_depth.is_some() {
+            if lens == Some(LensMode::Off) {
+                return Err(Refusal::invalid("lens_depth cannot be used when lens is off."));
             }
             lens.get_or_insert(LensMode::Auto);
         }
@@ -362,6 +380,7 @@ impl ExecAsk {
             admin: fields.flag("admin")?,
             stdin_base64: fields.stdin_base64()?,
             lens,
+            lens_depth,
             lens_pdb_paths,
             timeout_ms: fields.timeout_ms(EXEC_TIMEOUT_MS)?,
         };
@@ -370,7 +389,18 @@ impl ExecAsk {
     }
 
     fn into_open_and_stdin(self) -> (ExecOpen, StdinSource) {
-        let Self { command, args, cwd, env, admin, stdin_base64, lens, lens_pdb_paths, timeout_ms } = self;
+        let Self {
+            command,
+            args,
+            cwd,
+            env,
+            admin,
+            stdin_base64,
+            lens,
+            lens_depth,
+            lens_pdb_paths,
+            timeout_ms,
+        } = self;
         let has_stdin = stdin_base64.is_some();
         let stdin = match stdin_base64 {
             Some(bytes) => StdinSource::Bytes(bytes.into_bytes()),
@@ -378,7 +408,9 @@ impl ExecAsk {
         };
         let lens = match lens {
             None | Some(LensMode::Off) => None,
-            Some(mode) => Some(LensOpen { mode, pdb_paths: lens_pdb_paths, ..LensOpen::default() }),
+            Some(mode) => {
+                Some(LensOpen { mode, pdb_paths: lens_pdb_paths, depth: lens_depth, ..LensOpen::default() })
+            }
         };
         (
             ExecOpen {
@@ -463,12 +495,12 @@ impl Work<'_> {
         }
         let vm_name = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() };
         let options = ExecOptions { cancel: self.cancel.clone(), ..ExecOptions::default() };
+        let run_dir = store::run_folder(self.machines, &machine.id);
         let connector = (self.connect)(machine, self.cancel.clone());
         let kept = Output::Kept { limit: MCP_STREAM_LIMIT };
         let (open, stdin) = ask.into_open_and_stdin();
-        let mut result = run_exec_with_stdin(connector.as_ref(), open, stdin, kept, &options);
-        mark_guest_events(&mut result, &vm_name);
-        exec_answer(&result)
+        let from = (&*run_dir, &*vm_name);
+        exec_answer(&run_exec_with_lens(connector.as_ref(), open, stdin, kept, &options, from))
     }
 
     fn copy(&self, machine: Machine, fields: Fields, direction: Direction) -> Answer {

@@ -347,14 +347,34 @@ mod binary_host_tests {
     }
 
     #[test]
-    fn pvg_host_binary_off_by_default_creates_no_lens_log() {
+    fn pvg_host_binary_off_by_default_is_quiet_and_wakes_on_lens_ask_under_seatbelt() {
+        use guesthouse_helper_mac::lens_ask::{AskDepth, LENS_ASK_FILE, LENS_GPU_FILE, LensAskLease};
         for (name, vars) in [("unset", &[][..]), ("zero", &[("GUESTHOUSE_LENS_EVENTS", "0")][..])] {
             let root = Root::new(name);
             let mut host = Host::start(&root.0, vars);
             host.assert_serving_confined();
-            assert!(!root.0.join(LENS_EVENTS_FILE).exists(), "{name}: log made while serving");
+
+            // Pre-opened files exist (0600) before Seatbelt, but the log stays empty while quiet.
+            for file in [LENS_EVENTS_FILE, LENS_ASK_FILE, LENS_GPU_FILE] {
+                let meta = fs::symlink_metadata(root.0.join(file)).unwrap();
+                assert!(meta.file_type().is_file(), "{name}: {file} missing");
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}: {file} mode");
+            }
+            thread::sleep(Duration::from_millis(250));
+            assert_eq!(
+                fs::metadata(root.0.join(LENS_EVENTS_FILE)).unwrap().len(),
+                0,
+                "{name}: quiet helper must write nothing to lens-events.jsonl"
+            );
+
+            // Asking through `lens-ask` wakes the already-sandboxed helper without a restart.
+            let lease = LensAskLease::acquire(&root.0, AskDepth::Light, 0).unwrap().unwrap();
+            wait_for("on-demand gpu.vram sample", || {
+                fs::read_to_string(root.0.join(LENS_EVENTS_FILE))
+                    .is_ok_and(|text| text.contains("\"kind\":\"gpu.vram\""))
+            });
+            drop(lease);
             host.finish();
-            assert!(!root.0.join(LENS_EVENTS_FILE).exists(), "{name}: log made at the end");
         }
     }
 
@@ -411,20 +431,27 @@ mod binary_host_tests {
 
     #[test]
     fn pvg_host_binary_refuses_preplaced_symlink_fail_closed() {
-        let root = Root::new("link");
-        let outside = root.0.join("outside.jsonl");
-        fs::write(&outside, "untouched\n").unwrap();
-        symlink(&outside, root.0.join(LENS_EVENTS_FILE)).unwrap();
+        use guesthouse_helper_mac::lens_ask::{LENS_ASK_FILE, LENS_GPU_FILE};
+        for (tag, file, vars) in [
+            ("link-log", LENS_EVENTS_FILE, &[("GUESTHOUSE_LENS_EVENTS", "1")][..]),
+            ("link-ask", LENS_ASK_FILE, &[][..]),
+            ("link-gpu", LENS_GPU_FILE, &[][..]),
+        ] {
+            let root = Root::new(tag);
+            let outside = root.0.join("outside.dat");
+            fs::write(&outside, "untouched\n").unwrap();
+            symlink(&outside, root.0.join(file)).unwrap();
 
-        let mut host = Host::start(&root.0, &[("GUESTHOUSE_LENS_EVENTS", "1")]);
-        // QEMU's end stays open: the process has to end for the symlink, not because QEMU went.
-        let status = host.wait();
-        let stderr = host.stderr();
-        assert_eq!(status.code(), Some(1), "must fail closed:\n{stderr}");
-        let why = std::io::Error::from_raw_os_error(libc::ELOOP).to_string();
-        assert!(stderr.contains(&why), "expected {why:?} in:\n{stderr}");
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched\n");
-        assert!(fs::symlink_metadata(root.0.join(LENS_EVENTS_FILE)).unwrap().is_symlink());
+            let mut host = Host::start(&root.0, vars);
+            // QEMU's end stays open: the process has to end for the symlink, not because QEMU went.
+            let status = host.wait();
+            let stderr = host.stderr();
+            assert_eq!(status.code(), Some(1), "{tag}: must fail closed:\n{stderr}");
+            let why = std::io::Error::from_raw_os_error(libc::ELOOP).to_string();
+            assert!(stderr.contains(&why), "{tag}: expected {why:?} in:\n{stderr}");
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched\n");
+            assert!(fs::symlink_metadata(root.0.join(file)).unwrap().is_symlink());
+        }
     }
 }
 

@@ -172,7 +172,7 @@ impl Agent {
         run_dir: &Path,
         expected_pid: &Pid,
     ) -> Option<super::lens::FileBinding> {
-        if !self.lens_enabled_for(id) {
+        if !self.lens_always_on_in(id, run_dir) {
             return Some(super::lens::FileBinding::Unbound);
         }
         let binding = super::lens::bind_adopted_file_id(id, run_dir);

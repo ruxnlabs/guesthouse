@@ -82,6 +82,17 @@ pub enum LensMode {
     Off,
 }
 
+/// How closely Lens looks. An older guest doesn't know of it and looks as it always did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensDepth {
+    /// What every run with Lens can afford.
+    #[default]
+    Light,
+    /// Each frame's way and the GPU time of each of its steps. It makes the program slower.
+    Deep,
+}
+
 /// Additive `OPEN` (`op: "exec"`) parameters enabling guest-side Lens capture.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LensOpen {
@@ -97,6 +108,8 @@ pub struct LensOpen {
     pub hang_lead_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_t0_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "depth_or_light")]
+    pub depth: Option<LensDepth>,
 }
 
 impl LensOpen {
@@ -110,6 +123,10 @@ impl LensOpen {
 
     pub fn effective_track_vram(&self) -> bool {
         self.track_vram.unwrap_or(Self::DEFAULT_TRACK_VRAM)
+    }
+
+    pub fn is_deep(&self) -> bool {
+        self.depth == Some(LensDepth::Deep)
     }
 
     pub fn effective_hang_lead_ms(&self) -> u64 {
@@ -126,8 +143,14 @@ impl fmt::Debug for LensOpen {
             .field("track_vram", &self.track_vram)
             .field("hang_lead_ms", &self.hang_lead_ms)
             .field("host_t0_ns", &self.host_t0_ns)
+            .field("depth", &self.depth)
             .finish()
     }
+}
+
+/// A depth that only a newer host knows is none that this guest can look with.
+fn depth_or_light<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LensDepth>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
 /// Returns `true` when `lens` should be omitted on the wire for V1 byte-compatibility.
@@ -143,10 +166,19 @@ pub struct ClockSync {
     pub qpc_freq: u64,
     pub qpc_start: u64,
     pub qpc_end: u64,
+    /// The processor's own counter (`CNTVCT_EL0`) at `qpc_start` and `qpc_end`, and its ticks a second. The Mac
+    /// knows how far its counter is ahead of it, so with these an event's time is the same on both sides to a few
+    /// microseconds. An older guest doesn't have them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_freq: Option<u64>,
 }
 
 /// Primary diagnostic classification for a Lens capture run.
-/// Precedence: `crash > gpu_stall > vram_cap > hang > frame_stall > unknown > quiet`.
+/// Precedence: `crash > gpu_stall > vram_cap > hang > render_fault > frame_stall > program_failed > unknown > quiet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LensSignal {
@@ -154,7 +186,11 @@ pub enum LensSignal {
     GpuStall,
     VramCap,
     Hang,
+    /// Something of the program's graphics was refused, left out or done by a stand-in, so a picture can be wrong.
+    RenderFault,
     FrameStall,
+    /// The program said itself that it failed, by its exit code, and Lens saw no reason for it.
+    ProgramFailed,
     Quiet,
     /// Nothing was seen, but not all was looked at. A signal that only a newer guest knows reads as this too.
     #[serde(other)]
@@ -165,11 +201,13 @@ impl LensSignal {
     /// Higher value indicates higher diagnostic precedence.
     pub const fn precedence(self) -> u8 {
         match self {
-            Self::Crash => 7,
-            Self::GpuStall => 6,
-            Self::VramCap => 5,
-            Self::Hang => 4,
-            Self::FrameStall => 3,
+            Self::Crash => 9,
+            Self::GpuStall => 8,
+            Self::VramCap => 7,
+            Self::Hang => 6,
+            Self::RenderFault => 5,
+            Self::FrameStall => 4,
+            Self::ProgramFailed => 3,
             Self::Unknown => 2,
             Self::Quiet => 1,
         }
@@ -179,6 +217,12 @@ impl LensSignal {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DigestFrames {
     pub count: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
+    pub p50_ms: Option<f64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -198,6 +242,7 @@ pub struct DigestFrames {
 impl PartialEq for DigestFrames {
     fn eq(&self, other: &Self) -> bool {
         self.count == other.count
+            && opt_canonical_f64_bits(self.p50_ms) == opt_canonical_f64_bits(other.p50_ms)
             && opt_canonical_f64_bits(self.p95_ms) == opt_canonical_f64_bits(other.p95_ms)
             && opt_canonical_f64_bits(self.max_ms) == opt_canonical_f64_bits(other.max_ms)
             && self.spikes == other.spikes
@@ -205,6 +250,48 @@ impl PartialEq for DigestFrames {
 }
 
 impl Eq for DigestFrames {}
+
+/// What held the frames up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameBound {
+    /// The GPU worked for most of the frame's time.
+    Gpu,
+    /// One of the program's threads ran for most of it, and the GPU didn't.
+    Cpu,
+    /// Neither did: the program waited, as for the display or a limit of its own.
+    Wait,
+    /// A newer one that this end doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The GPU's part in a program's frames, as Metal measured it on the Mac.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DigestGpu {
+    /// The GPU time of the program's own work for a typical frame.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
+    pub frame_ms: Option<f64>,
+    /// How much of the time from its first frame to its last the GPU worked for the program, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<FrameBound>,
+}
+
+impl PartialEq for DigestGpu {
+    fn eq(&self, other: &Self) -> bool {
+        opt_canonical_f64_bits(self.frame_ms) == opt_canonical_f64_bits(other.frame_ms)
+            && self.busy_pct == other.busy_pct
+            && self.bound == other.bound
+    }
+}
+
+impl Eq for DigestGpu {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigestHotspot {
@@ -265,6 +352,11 @@ pub struct LensDigest {
     pub threads: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<DigestFrames>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<DigestGpu>,
+    /// How many faults of the graphics `render.fault` and `gpu.fault` events tell of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faults: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hotspots: Vec<DigestHotspot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,7 +423,7 @@ mod tests {
         let parsed: LensDigest = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             parsed.frames,
-            Some(DigestFrames { count: big, p95_ms: None, max_ms: Some(48.5), spikes: big })
+            Some(DigestFrames { count: big, p50_ms: None, p95_ms: None, max_ms: Some(48.5), spikes: big })
         );
         assert_eq!(
             parsed.hotspots,
@@ -343,6 +435,7 @@ mod tests {
             vec![DigestAlloc { frame: "game.exe!Alloc".into(), mb: 128, count: big }]
         );
         let encoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!encoded.contains("p50_ms"), "{encoded}");
         assert!(!encoded.contains("p95_ms"), "{encoded}");
         assert!(!encoded.contains("off_ms"), "{encoded}");
         assert!(!encoded.contains("peak_mb"), "{encoded}");

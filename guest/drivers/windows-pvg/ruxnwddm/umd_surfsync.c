@@ -88,6 +88,10 @@ static LONG64 sync_spin_ticks;		// ~1 ms of Yield/SwitchToThread
 static LONG64 sync_timeout_ticks;	// ~62 ms bounded wait
 static LONG sync_my_pid;
 static LONG sync_gpu_disabled;
+typedef void (*FLUSH_FAULTS)(BOOL all);
+static FLUSH_FAULTS flush_winemetal;
+typedef void (*ARM_PRESENT)(HANDLE, const struct lens_present *);
+static ARM_PRESENT arm_winemetal;
 static KOSM_GET_IDENTITY kosm_get_identity;
 static KOSM_LAST_COMMIT kosm_last_commit;
 static KOSM_QUEUE_WAIT_CTX kosm_queue_wait_ctx;
@@ -263,6 +267,9 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 {
 	if (!winemetal)
 		return;
+	__atomic_store_n(&flush_winemetal, (FLUSH_FAULTS)(void *)GetProcAddress(winemetal, "RuxnLensFlush"),
+			 __ATOMIC_RELEASE);
+	__atomic_store_n(&arm_winemetal, (ARM_PRESENT)(void *)GetProcAddress(winemetal, "RuxnLensArm"), __ATOMIC_RELEASE);
 	kosm_get_identity = (KOSM_GET_IDENTITY)(void *)GetProcAddress(winemetal, "RuxnKosmGetContextIdentity");
 	kosm_last_commit = (KOSM_LAST_COMMIT)(void *)GetProcAddress(winemetal, "RuxnKosmLastCommit");
 	kosm_queue_wait_ctx = (KOSM_QUEUE_WAIT_CTX)(void *)GetProcAddress(winemetal, "RuxnKosmQueueWaitCtx");
@@ -271,6 +278,23 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 		(KOSM_SET_SURFACE_COMMIT_NOTIFY)(void *)GetProcAddress(winemetal, "RuxnKosmSetSurfaceCommitNotify");
 	if (kosm_set_surface_commit_notify)
 		kosm_set_surface_commit_notify(surfsync_on_kosm_commit);
+}
+
+void umd_arm_present(HANDLE handle, const struct lens_present *p)
+{
+	ARM_PRESENT arm = __atomic_load_n(&arm_winemetal, __ATOMIC_ACQUIRE);
+	if (arm)
+		arm(handle, p);
+}
+
+// Each library owns its own registration and counts. Both inner device
+// loaders retain the winemetal module for the lifetime of the process.
+void umd_flush_faults(BOOL all)
+{
+	FLUSH_FAULTS flush = __atomic_load_n(&flush_winemetal, __ATOMIC_ACQUIRE);
+	lens_flush_faults(all);
+	if (flush)
+		flush(all);
 }
 
 static BOOL gpu_sync_identity(unsigned int *ctx, unsigned int *serial,
@@ -612,6 +636,8 @@ static void WINAPI surfsync_on_kosm_commit(unsigned long long token, int is_writ
 	BOOL slot_unchanged;
 	UINT idx;
 
+	if (is_write && lens_enabled(LENS_DEEP))
+		lens_writer(token, ctx, serial, commit_no);
 	if (!token || !commit_no || !serial || __atomic_load_n(&sync_gpu_disabled, __ATOMIC_ACQUIRE))
 		return;
 	if (!(features & KOSM_FEATURE_QUEUE_WAIT_CTX))
@@ -623,6 +649,19 @@ static void WINAPI surfsync_on_kosm_commit(unsigned long long token, int is_writ
 	if (!s)
 		return;
 	idx = (UINT)(s - t->slots);
+	// Winemetal has committed a buffer which names this surface for reading.
+	// Take the writer before releasing any pending read hold. It may have
+	// changed since encoding. write_pid names the last write_begin, so only
+	// the tuple protected by gpu_seq can identify the published write.
+	if (!is_write && lens_enabled(LENS_DEEP)) {
+		ULONG wctx, wqueue, wserial, wepoch;
+		ULONG64 wcno;
+
+		if (surfsync_load64(&s->token) == token &&
+		    slot_read_tuple(s, TRUE, &wctx, &wqueue, &wserial, &wepoch, &wcno) &&
+		    wepoch == epoch && surfsync_load64(&s->token) == token)
+			lens_read(wctx, wserial, wqueue, wcno, ctx, serial, commit_no);
+	}
 	slot_unchanged = publish_tuple(t, s, is_write != 0, ctx, 0, serial, epoch, commit_no);
 	if (is_write && (features & KOSM_FEATURE_SHOW_WAIT) &&
 	    mark_surface_commit_dedup(idx, token, serial, epoch, commit_no, slot_unchanged))

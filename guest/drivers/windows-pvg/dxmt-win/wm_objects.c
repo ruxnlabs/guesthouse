@@ -95,6 +95,30 @@ obj_handle_t new_object(enum kind kind)
 	return h;
 }
 
+obj_handle_t new_data_object(void *copy, uint64_t length)
+{
+	obj_handle_t h = 0;
+
+	AcquireSRWLockExclusive(&obj_lock);
+	if (free_handle_count) {
+		h = free_handles[--free_handle_count];
+	} else if (object_count == MOST_OBJECTS) {
+		ReleaseSRWLockExclusive(&obj_lock);
+		pvg_log("FAILED: out of object handles");
+		return 0;
+	} else {
+		h = object_count;
+		__atomic_store_n(&object_count, object_count + 1, __ATOMIC_RELEASE);
+	}
+	memset(&objects[h], 0, sizeof(objects[h]));
+	objects[h].kind = K_DATA;
+	objects[h].references = 1;
+	objects[h].u.data.data = copy;
+	objects[h].u.data.length = length;
+	ReleaseSRWLockExclusive(&obj_lock);
+	return h;
+}
+
 struct object *get(obj_handle_t handle, enum kind kind)
 {
 	if (!handle || handle >= __atomic_load_n(&object_count, __ATOMIC_ACQUIRE) ||
@@ -118,20 +142,13 @@ obj_handle_t new_string(const char *text)
 	return h;
 }
 
-static obj_handle_t new_error(const char *text)
+void set_error(obj_handle_t *out, const char *text)
 {
 	obj_handle_t h = new_string(text);
 
 	if (h)
 		objects[h].kind = K_ERROR;
-	pvg_log("FAILED: %s", text);
-	return h;
-}
-
-void set_error(obj_handle_t *out, const char *text)
-{
-	obj_handle_t h = new_error(text);
-
+	pvg_log_at(__builtin_return_address(0), "FAILED: %s", text);
 	if (out)
 		*out = h;
 }
@@ -467,14 +484,33 @@ bool wm_kosm_lookup_id_size(obj_handle_t h, enum kind kind, enum wm_kosm_subkind
 	return ok;
 }
 
+// The device creates helper pipelines at startup. Say which placeholder
+// was actually bound, never which ones happened to be built in.
+// Copy under obj_lock. The slot's address is stable and only used as
+// an opaque rate-limit key after unlocking.
+static const void *bound_placeholder(obj_handle_t h, char *name)
+{
+	struct object *p = get(h, K_PLACEHOLDER);
+	if (p) {
+		memcpy(name, p->u.placeholder_name, sizeof(p->u.placeholder_name));
+		name[sizeof(p->u.placeholder_name) - 1] = 0;
+	}
+	return p;
+}
+
 bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blending_out,
 			       bool *multi_draw_out)
 {
 	bool ok = false;
+	char name[sizeof(objects[0].u.placeholder_name)];
+	const void *site = NULL;
 
 	wm_obj_read_lock();
 	{
 		struct object *p = get(pso_h, K_RENDER_PIPELINE);
+
+		if (!p && lens_enabled(LENS_LIGHT))
+			site = bound_placeholder(pso_h, name);
 
 		if (p && p->u.kosm.subkind == WK_RENDER_PIPELINE) {
 			if (id_out)
@@ -487,16 +523,23 @@ bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blend
 		}
 	}
 	wm_obj_read_unlock();
+	if (site)
+		lens_fault(LENS_STAND_IN, site, name);
 	return ok;
 }
 
 bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *persistent_out)
 {
 	bool ok = false;
+	char name[sizeof(objects[0].u.placeholder_name)];
+	const void *site = NULL;
 
 	wm_obj_read_lock();
 	{
 		struct object *p = get(pso_h, K_COMPUTE_PIPELINE);
+
+		if (!p && lens_enabled(LENS_LIGHT))
+			site = bound_placeholder(pso_h, name);
 
 		if (p && p->u.kosm.subkind == WK_COMPUTE_PIPELINE) {
 			if (id_out)
@@ -507,6 +550,8 @@ bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *pers
 		}
 	}
 	wm_obj_read_unlock();
+	if (site)
+		lens_fault(LENS_STAND_IN, site, name);
 	return ok;
 }
 

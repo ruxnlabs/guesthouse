@@ -50,6 +50,138 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
 The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
 
+### Developer debug symbols (`RUXN_DEV_PDB=1`)
+
+Set `RUXN_DEV_PDB=1` on `dxmt-win/airconv-build.sh`, `ruxnwddm/build.sh`, `dxmt-win/build.sh`, and `vk-win/build.sh` to emit matching CodeView PDB files while keeping release optimization (`-O2` / `--buildtype=release`). The scripts compile ARM64, ARM64EC, and x64 targets with `-g -gcodeview`, replace `-s` with `-Wl,--pdb=<path>` on llvm-mingw links, and add `/DEBUG:FULL /PDB:<path> /OPT:REF,ICF` on `lld-link` links. The embedded CodeView record stores only the bare PDB filename (`/PDBALTPATH:%_PDB%` / `-Wl,--Xlink=/pdbaltpath:%_PDB%`) so host paths are not written into binaries while Lens still matches by GUID and age.
+
+Build `dxmt-win/airconv-build.sh` with `RUXN_DEV_PDB=1` as well if you want shader-compiler line info inside `winemetal.pdb`. On ARM64EC, `dxmt-win/build.sh` defines `-DDECLSPEC_CHPE_PATCHABLE=` under `RUXN_DEV_PDB=1` to avoid an LLVM 23 CodeView `.debug$S` associative-section error on `DXMT_HOTPATCHABLE` COMDAT methods (release builds leave `DECLSPEC_CHPE_PATCHABLE` enabled). PDBs stay beside the build outputs (`ROOT/build/ruxnwddm/*.pdb`, `ROOT/build/dxmt-win/obj/*.pdb`, `ROOT/build/dxmt-win/arm64x/*.pdb`, `ROOT/build/vk-win/*/arm64x/*.pdb`, or `meson/` / `arm64/` when `RUXN_ARM64X=0`) and are never copied to `stick/` or put in the installer or release manifest. Switching `RUXN_DEV_PDB` between `0` (or unset) and `1` automatically discards cached objects and Meson build directories from the opposite mode.
+
+`RUXN_DEV_PDB=1` changes the binaries, even with release optimization. Symbols
+fit only the build they came from. For a release, keep the PDBs from the build
+that supplied the files for signing. A rebuild from the same commit can have
+different IDs. With the default
+ARM64X build, set `RUXN_PDB_ROOT` to that same build folder when packaging the signed files.
+
+    RUXN_PDB_ROOT=ROOT sh release/package.sh SIGNED_DIR OUT_DIR
+
+This writes a private `guesthouse-windows-driver-VERSION-symbols.zip` beside `OUT_DIR`.
+It holds the kernel, user-mode driver, winemetal, DXGI, D3D11 and D3D12 PDBs, plus the
+full Vulkan ICD's PDB when present. OpenGL and the x86 companions are outside
+this archive. Keep the zip outside the upload. The installer and the manifest
+stay the same. Without `RUXN_PDB_ROOT` no archive is made.
+
+## Seeing a frame and a fault in Lens
+
+The user-mode driver and winemetal register the TraceLogging provider
+`Guesthouse.Ruxnumd.Lens`. Lens enables faults with `--lens` and also records which
+commit wrote the presented image with `--lens-depth deep`. Neither needs a driver log
+or a manifest. To look at the raw events in Windows, start a trace in an elevated
+command prompt, run the program, then stop the trace.
+
+    logman start GuesthouseRender -ets -o "%TEMP%\guesthouse-render.etl" -p "{1ffd689b-213c-5548-cbd8-671c03da8e7f}" 0x3 4
+    logman stop GuesthouseRender -ets
+
+Open the ETL in Windows Performance Analyzer under Generic Events. Filter by provider
+and process. Use mask `0x1` for faults alone. The payloads are little-endian, packed,
+and begin with a version byte. Append fields at the end so readers can keep using
+the prefix. The writer is in `ruxnwddm/umd_lens.c`, the guest reader in
+`guest/windows/app/src/exec/lens/etw_render.rs`.
+
+* `Fault` (opcode 10, keyword 1) has `version:u8`, `kind:u8`, `count:u32`, and in v1
+  a zero-terminated UTF-8 detail of up to 120 bytes. Kinds 1 through 7 are
+  `left_out`, `stand_in`, `call_failed`, `device_lost`, `pipeline_failed`, `unsupported`
+  and `dxmt_error`. Each site reports immediately, then at most once per second
+  for that kind. Further occurrences or a Present after the deadline report
+  the accumulated repeats. The last Direct3D device to close in the process
+  and FreeLibrary flush pending counts early. Closing a probe device leaves
+  the other devices' counts alone. Process termination can still lose repeats.
+  After 512 sites each kind
+  gets its own overflow counter. Lens also checks DXGI Present results and keeps
+  the first example and total reported count per kind in `render.fault`.
+  Several layers can report the same failure.
+* `FrameCommit` (opcode 11, keyword 2) has `version:u8`, `frame:u64`, `ctx:u16`,
+  `queue:u16`, `open_serial:u32`, `commit_no:u64`, and in v1 `present_tid:u32` and
+  `present_qpc:u64`. For asynchronous D3D11, winemetal matches the Win32
+  event passed to Flush1 with the queue event ID and value signalled by the
+  encoder. This can be after Present returns. Winemetal keeps the last 256
+  signals by full event ID. A higher value suffices when the history shows
+  where the queue crossed the requested value. A later write to the surface
+  before the match, or an uncertain crossing, leaves the frame without a row.
+  Lens matches the original thread and timestamp inside a DXGI Present of the
+  same process and uses its one-based Present_Start number in `frame.way`.
+  Each packed row lists PID, frame, start and end QPC, context, queue, open serial
+  and commit number. A zero commit means no writer was identified. Such frames
+  and unmatched events have no row. Long runs retain a sample.
+* `FrameRead` (opcode 12, keyword 2) has `version:u8`, then two groups of
+  `ctx:u16`, `open_serial:u32`, `queue:u16`, `commit_no:u64`, producer first and
+  reader second. The ETW header gives the reader's PID. Include `dwm.exe` when
+  viewing the trace. Winemetal has committed a buffer which lists the surface
+  for reading. At that point the driver takes the latest writer published for
+  the same surface token and helper epoch in the shared GPU synchronization
+  table, before releasing the read hold. This works even when no queue wait
+  was sent. The picture may have changed since encoding or change again before
+  the GPU samples it. A binding alone cannot tell which pixels were used or
+  whether the compositor's result reached the display.
+
+Lens uses a separate `GuesthouseLensRender` ETW session for this provider so
+its system-wide traffic has its own per-processor buffers. If the session is
+unavailable, `lens.status` says so and DXGI and kernel capture continue.
+When a run ends while another continues, Lens flushes the active sessions,
+starting with the driver. It sends its own empty marker to the driver and
+GPU sessions and waits for each consumer to see a marker beyond the flush.
+The kernel uses its next event's QPC, as does a session where Windows
+could not enable the marker. The three waits overlap and have one 500 ms
+deadline. The first retry also advances idle processors on guests with one
+processor group. The capture thread then restores its original affinity.
+In `lens.status`, the ETW delivery note gives elapsed milliseconds per
+session since the start of the drain. A timeout names the stream that did
+not confirm delivery. Data already received is kept.
+
+Early faults can precede a job notification. The agent holds up to 64 for
+five seconds, at most eight per PID. Events must follow both the start of
+the run and process creation and fall no later than the reported exit. When
+Windows cannot give the creation time, the agent uses the first observation
+instead. If the job reuses a retired process number, `lens.status` reports
+the gap. The frame timeline can describe only the first process with that PID.
+
+Readers such as `dwm.exe` are outside the command. A deep capture keeps a read
+only when its producer matches all four fields of a `FrameCommit` for a different
+PID in the command. The agent can match up to 256 reads that arrived first,
+within 1.5 s of the corresponding commit. Missing shared GPU synchronization,
+a missing or late producer event, or an unstable entry can leave a frame
+without a read.
+Each `frame.read` row has the eight numbers above in that order. Repeated
+composition keeps the first three distinct reader commits and the latest one.
+Lens samples `frame.way` and its matching reads together. It adds the eight
+longest intervals per process, measured from the preceding Present_Start,
+to the regular sample. The rows are in time order. Both events together get
+up to 16 KiB including envelopes. Under pressure Lens thins the regular
+sample first, then repeated reads, then the number of long intervals per
+process. A shortfall of available DXGI or matching driver events can leave
+gaps. The two streams can arrive in either order. The agent holds at most
+2,048 unmatched records from each. To allow for a presenting thread moving
+between processors, it orders up to 4,096 DXGI start and stop records by QPC
+over a window of 1.5 s. A full queue can shorten this window.
+
+In `render.fault`, `effect` is `missing` for `left_out`, `stand_in`, `device_lost`,
+`pipeline_failed` and `unsupported`. Only these kinds count towards the digest's
+`faults` and can raise `render_fault`. For `call_failed` and `dxmt_error` the
+effect is `unclear`. A program might be probing a feature or recover from a
+failed call. Inspect these events with `inspect render.fault`. General DXMT
+warnings and a geometry shader's retry in compute are omitted.
+
+The optional `frame.profile.presents_dropped` counts presents beyond the
+1,048,576-present or 64-presenter history limit. `busiest_thread_ms` is the
+median of the longest measured thread times per frame, rounded to 0.1 ms.
+It is omitted unless a majority of frames have measured CPU time.
+
+A program can get wrong pixels with every call succeeding. Check its exit code
+(`program_failed`) or compare the image to a reference. Older drivers still
+give Lens DXGI results but have no events from this provider.
+
+On the Mac, `sh dxmt-win/tests/check-lens.sh OUT` runs the writer against stand-ins
+for ETW, checks the layouts and keywords, and exercises repeats and surface matching.
+
 ## Check the Vulkan ICDs
 
 The native tools build checks that all six acceleration structure kernels
@@ -290,6 +422,49 @@ rasterizer through the same check. On Windows 11 build 26100 that one doesn't
 pass: it leaves out triangles smaller than a pixel behind a geometry shader and
 doesn't keep the order of ordered views everywhere.
 
+## Check views of some of a volume's depth slices
+
+Metal has no view of part of a volume's planes. The second word of such a
+view's descriptor holds the first slice and their number. The shader adds the
+one and compares with the other, for reads, writes and atomics, and reports the
+number as the depth. A clear goes by the same range. A slice outside the view
+reads 0 and is not written, which Metal's language promises for a coordinate
+outside the texture. It promises nothing for atomics, so the shader leaves
+those out.
+
+The test takes the code for the descriptor and the clear from the patched DXMT,
+converts shaders in DXIL and in SM5 bytecode, and runs all of it on a volume in
+memory. It needs native airconv, no GPU and no Windows.
+
+    python3 dxmt-win/tests/check-volumes.py ROOT OUT
+
+`dxmt_command.metal` has changed with this: a library compiled from an older
+source clears the wrong slices. Direct3D 11 binds the whole depth, as before.
+
+## Copies and volume views in Windows
+
+`slices.exe` copies whole arrays, cubes, volumes and block formats, copies
+between depth and colour, and reads, writes, adds to, exchanges, measures and
+clears some of a volume's depth slices. It compares each byte with what
+Direct3D asks for. The largest texture has 64 texels
+a side and no shader has a loop.
+
+The last two cases read a volume right after a clear or a shader's writes, and
+again after a copy. Wrong only the first time, a write was not visible yet;
+wrong each time, the read goes to the wrong place.
+
+These two pass on Windows 11 build 26300, with `system` and with `warp`. The three
+before them, which also measure a view and use atomics, don't yet. With `system`
+each has 3 wrong values: a read right after the clear gives 0 instead of 9 for
+all but the view's first slice, though the volume holds 9 in the end. With `warp`
+they have 10, 10 and 6, as WARP goes by the whole depth in places. So compare
+what each one prints there, not only the last line.
+
+    aarch64-w64-mingw32-clang -std=c11 -O2 -Wall -Wextra -Werror \
+        dxmt-win/tests/slices.c -o slices.exe -ld3d12 -ld3dcompiler -ldxgi -ldxguid
+    slices.exe warp
+    slices.exe system
+
 ## Check texture copies between formats
 
 Metal has no copy between a depth format and a colour one. `CopyResource` and
@@ -418,6 +593,17 @@ verifier looks at what comes out. Metal's own compiler has no part in it.
 
 It uses the shaders in `sm6/`. SHADERS is a folder of a program's instead, as
 `RUXNUMD_SHADER_DUMP` writes them, its root signatures too.
+
+What one shader writes and the next one reads have to go by the same names,
+also in shaders whose signatures were stripped. This asks Metal itself for such
+pairs, so it needs a Mac with Metal 4:
+
+    python3 dxmt-win/tests/check-stage-signatures.py ROOT OUT
+
+The caches of `wm_shader.c`, in memory and on the disk, run under the sanitizers
+with a stand-in for Windows:
+
+    sh dxmt-win/tests/check-shader-cache.sh ROOT OUT
 
 ## Check the experimental Direct3D ray tracing path
 

@@ -14,11 +14,15 @@ fn a_process_is_said_that_is_there_and_one_that_it_starts_and_is_over_at_once() 
     let mut child = command.args(["/c", line]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     job.assign(child.as_raw_handle()).unwrap();
     let (say, said) = channel();
-    let arrivals = Arrivals::of(&job, move |pid| _ = say.send(pid)).unwrap();
+    let arrivals = Arrivals::of(&job, move |pid, joined| _ = say.send((pid, joined))).unwrap();
     let next = || said.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert_eq!(next(), child.id());
+    assert_eq!(next(), (child.id(), true));
     drop(child.stdin.take());
-    assert_ne!(next(), child.id());
+    let (grandchild, joined) = next();
+    assert!(joined);
+    assert_ne!(grandchild, child.id());
+    assert_eq!(next(), (grandchild, false));
+    assert_eq!(next(), (child.id(), false));
     child.wait().unwrap();
     drop(arrivals);
     while said.recv_timeout(Duration::from_secs(20)).is_ok() {}

@@ -52,6 +52,7 @@ HRESULT APIENTRY umd12_create_device(D3D12DDI_HADAPTER adapter,
 		dev->lock_ready = FALSE;
 		return umd12_ret("CreateDevice", hr);
 	}
+	umd_lens_device(TRUE);
 	umd_monitor_device(KOSM_FEED_API_D3D12, args->Interface);
 	return S_OK;
 }
@@ -69,6 +70,7 @@ void APIENTRY umd12_destroy_device(D3D12DDI_HDEVICE h)
 		ID3D12Device_Release(dev->inner);
 		dev->inner = NULL;
 	}
+	umd_lens_device(FALSE);
 	if (dev->lock_ready) {
 		DeleteCriticalSection(&dev->lock);
 		dev->lock_ready = FALSE;

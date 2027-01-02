@@ -302,6 +302,9 @@ mod tests {
                     qpc_freq: 10_000_000,
                     qpc_start: 100,
                     qpc_end: 200,
+                    counter_start: None,
+                    counter_end: None,
+                    counter_freq: None,
                 }),
                 lens_digest: Some(LensDigest {
                     signal: LensSignal::Crash,
@@ -310,6 +313,8 @@ mod tests {
                     exception: Some("0xC0000005".into()),
                     own_frame: Some("game.exe+0x1234".into()),
                     threads: None,
+                    gpu: None,
+                    faults: None,
                     frames: None,
                     hotspots: vec![],
                     vram: None,

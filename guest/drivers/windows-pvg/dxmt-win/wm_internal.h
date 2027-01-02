@@ -9,6 +9,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "umd_lens.h"
 #include <winioctl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -107,11 +108,13 @@ void wm_trace_say(const char *kind, const char *what);
 extern struct object objects[MOST_OBJECTS];
 extern unsigned object_count;
 obj_handle_t new_object(enum kind kind);
+obj_handle_t new_data_object(void *copy, uint64_t length);
 struct object *get(obj_handle_t handle, enum kind kind);
 void wm_obj_read_lock(void);
 void wm_obj_read_unlock(void);
 struct object *wm_obj_pin(obj_handle_t handle, enum kind kind);
 obj_handle_t new_string(const char *text);
+void pvg_log_at(const void *site, const char *format, ...);
 void set_error(obj_handle_t *out, const char *text);
 void autorelease(obj_handle_t h);
 // wm_pipelines.c: a persistent compute dispatch's thread groups are held to

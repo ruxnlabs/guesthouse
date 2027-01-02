@@ -3,10 +3,11 @@
 
 use crate::cli::{Problem, find_machine};
 use crate::guest_exec::{
-    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, lens_line, mark_guest_events,
-    run_exec_with_stdin,
+    AgentSockConnector, ExecOptions, LiveWriter, Output, StdinSource, lens_line, run_exec_with_lens,
 };
+use crate::store;
 use guesthouse_basics::text::shown;
+use guesthouse_guest_exec::lens::LensDepth;
 use guesthouse_guest_exec::result::{CLI_OTHER_EXIT_CODE, DEFAULT_JSON_STREAM_LIMIT};
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, LensMode, LensOpen, map_cli_exit_code};
 use guesthouse_lens_capture::{MAX_PDB_PATHS, validate_pdb_path};
@@ -23,8 +24,10 @@ const TIMEOUT: &str = "--timeout";
 const CWD: &str = "--cwd";
 const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
+const DESKTOP: &str = "--desktop";
 const STDIN: &str = "--stdin";
 const LENS: &str = "--lens";
+const LENS_DEPTH: &str = "--lens-depth";
 const LENS_PDB_PATH: &str = "--lens-pdb-path";
 const JSON: &str = "--json";
 const SEPARATOR: &str = "--";
@@ -41,8 +44,10 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub admin: bool,
+    pub desktop: bool,
     pub stdin: bool,
     pub lens: Option<LensMode>,
+    pub lens_depth: Option<LensDepth>,
     pub lens_pdb_paths: Vec<String>,
     pub json: bool,
     pub timeout_ms: Option<u64>,
@@ -58,8 +63,10 @@ impl std::fmt::Debug for ExecRequest {
             .field("cwd", &self.cwd)
             .field("env", &env)
             .field("admin", &self.admin)
+            .field("desktop", &self.desktop)
             .field("stdin", &self.stdin)
             .field("lens", &self.lens)
+            .field("lens_depth", &self.lens_depth)
             .field("lens_pdb_paths", &format_args!("<{} redacted>", self.lens_pdb_paths.len()))
             .field("json", &self.json)
             .field("timeout_ms", &self.timeout_ms)
@@ -71,9 +78,12 @@ impl ExecRequest {
     pub(crate) fn to_open(&self) -> ExecOpen {
         let lens = match self.lens {
             None | Some(LensMode::Off) => None,
-            Some(mode) => {
-                Some(LensOpen { mode, pdb_paths: self.lens_pdb_paths.clone(), ..LensOpen::default() })
-            }
+            Some(mode) => Some(LensOpen {
+                mode,
+                pdb_paths: self.lens_pdb_paths.clone(),
+                depth: self.lens_depth,
+                ..LensOpen::default()
+            }),
         };
         ExecOpen {
             command: self.command.clone(),
@@ -82,7 +92,7 @@ impl ExecRequest {
             env: self.env.clone(),
             admin: self.admin,
             unprivileged: false,
-            desktop: false,
+            desktop: self.desktop,
             stdin: false,
             timeout_ms: self.timeout_ms,
             lens,
@@ -112,8 +122,10 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     let mut cwd: Option<&str> = None;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut admin = false;
+    let mut desktop = false;
     let mut stdin = false;
     let mut lens: Option<LensMode> = None;
+    let mut lens_depth: Option<LensDepth> = None;
     let mut lens_pdb_paths: Vec<String> = Vec::new();
     let mut json = false;
     let mut command_words: Option<&[String]> = None;
@@ -130,6 +142,10 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                 admin = true;
                 index += 1;
             }
+            DESKTOP => {
+                desktop = true;
+                index += 1;
+            }
             STDIN => {
                 stdin = true;
                 index += 1;
@@ -142,6 +158,17 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     read_lens(rest.get(index + 1), machine.is_some()).map_err(Problem::Usage)?;
                 lens = Some(mode);
                 index += words;
+            }
+            LENS_DEPTH => {
+                if lens_depth.is_some() {
+                    return Err(Problem::Usage("Give --lens-depth only once.".into()));
+                }
+                let raw = take_value(rest, &mut index, LENS_DEPTH, "light or deep")?;
+                lens_depth = Some(match raw {
+                    "light" => LensDepth::Light,
+                    "deep" => LensDepth::Deep,
+                    _ => return Err(Problem::Usage("--lens-depth takes light or deep.".into())),
+                });
             }
             LENS_PDB_PATH => {
                 if lens_pdb_paths.len() >= MAX_PDB_PATHS {
@@ -192,8 +219,11 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
                     TIMEOUT => "exec takes --timeout DURATION, not --timeout=...".to_owned(),
                     CWD => "exec takes --cwd DIR, not --cwd=...".to_owned(),
                     LENS => "exec takes --lens or --lens auto|on|off, not --lens=...".to_owned(),
+                    LENS_DEPTH => "exec takes --lens-depth light|deep, not --lens-depth=...".to_owned(),
                     LENS_PDB_PATH => "exec takes --lens-pdb-path PATH, not --lens-pdb-path=...".to_owned(),
-                    ADMIN | STDIN | JSON if other.contains('=') => format!("{option} takes no value."),
+                    ADMIN | DESKTOP | STDIN | JSON if other.contains('=') => {
+                        format!("{option} takes no value.")
+                    }
                     _ => format!("exec has no option {option}."),
                 };
                 return Err(Problem::Usage(message));
@@ -224,9 +254,18 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
     if command.is_empty() {
         return Err(Problem::Usage("exec needs a non-empty command after --.".into()));
     }
+    if admin && desktop {
+        return Err(Problem::Usage("--admin and --desktop cannot be combined.".into()));
+    }
     if !lens_pdb_paths.is_empty() {
         if lens == Some(LensMode::Off) {
             return Err(Problem::Usage("--lens-pdb-path cannot be combined with --lens off.".into()));
+        }
+        lens.get_or_insert(LensMode::Auto);
+    }
+    if lens_depth.is_some() {
+        if lens == Some(LensMode::Off) {
+            return Err(Problem::Usage("--lens-depth cannot be combined with --lens off.".into()));
         }
         lens.get_or_insert(LensMode::Auto);
     }
@@ -238,8 +277,10 @@ pub(crate) fn parse(rest: &[String]) -> Result<ExecRequest, Problem> {
         cwd: cwd.map(str::to_owned),
         env,
         admin,
+        desktop,
         stdin,
         lens,
+        lens_depth,
         lens_pdb_paths,
         json,
         timeout_ms,
@@ -360,17 +401,19 @@ pub(super) fn run(
     };
     let options = ExecOptions::default();
     let _signals = SignalRelay::start(options.cancel.clone());
+    let run_dir = store::run_folder(machines, &machine.id);
+    let from = (&*run_dir, &*vm_name);
     let connector =
         AgentSockConnector::new(machines.to_path_buf(), machine).with_cancel(options.cancel.clone());
     if request.json {
-        let mut result = run_exec_with_stdin(
+        let result = run_exec_with_lens(
             &connector,
             request.to_open(),
             stdin,
             Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
             &options,
+            from,
         );
-        mark_guest_events(&mut result, &vm_name);
         return finish_json(&result, out);
     }
     if live_stdio {
@@ -386,24 +429,24 @@ pub(super) fn run(
             Ok(writer) => writer,
             Err(error) => return report_early_failure(error.to_string(), false, true, out, err),
         };
-        let mut result = run_exec_with_stdin(
+        let result = run_exec_with_lens(
             &connector,
             request.to_open(),
             stdin,
             Output::Live { stdout, stderr },
             &options,
+            from,
         );
-        mark_guest_events(&mut result, &vm_name);
         return Ok(finish_live(&result, &mut diagnostics));
     }
-    let mut result = run_exec_with_stdin(
+    let result = run_exec_with_lens(
         &connector,
         request.to_open(),
         stdin,
         Output::Kept { limit: DEFAULT_JSON_STREAM_LIMIT },
         &options,
+        from,
     );
-    mark_guest_events(&mut result, &vm_name);
     if !result.stdout.is_empty() {
         out.write_all(result.stdout.as_bytes())?;
         out.flush()?;

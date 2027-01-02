@@ -2,13 +2,13 @@
 //! What the Mac host's event log says, and each event's `kind` and `data` in it.
 
 use super::now_ns;
-use guesthouse_lens_l0::{PRESENT_KIND, escape_json};
+use guesthouse_lens_l0::{PRESENT_KIND, escape_json, format_tenths_ms};
 
 /// Real, schema-conformant V1 host GPU and VM lifecycle events observed on macOS.
 ///
-/// Every numeric payload is an integer or boolean, guaranteeing valid JSON without `NaN` or
-/// `Infinity` and without V1-prohibited `possible_causes` heuristics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Every numeric payload is an integer, a boolean or a fixed-1-decimal of one, guaranteeing valid JSON
+/// without `NaN` or `Infinity` and without V1-prohibited `possible_causes` heuristics.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LensEvent {
     GpuPresent {
         seq: u64,
@@ -43,6 +43,15 @@ pub enum LensEvent {
         reason: &'static str,
         code: Option<i64>,
     },
+    /// Metal refused a pipeline of the guest's, so its draws are left out. The guest hears nothing of it.
+    GpuPipelineRefused {
+        /// The pipeline's kind, such as `render`, `mesh` or `compute`, or `library` for a library they are made of.
+        what: String,
+        /// Metal's reason.
+        detail: String,
+    },
+    /// What became of the guest's pipelines since the graphics helper started.
+    GpuPipelines(PipelineCounts),
     GpuQueueStall {
         /// Guest context index when context-scoped, or `None` for host-wide export queues.
         space: Option<u64>,
@@ -61,7 +70,28 @@ pub enum LensEvent {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Counts that only go up as long as one graphics helper runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineCounts {
+    pub queued: u64,
+    pub built: u64,
+    pub refused: u64,
+    /// Libraries, which the pipelines are made of, that Metal refused.
+    pub libraries_refused: u64,
+    /// Those of them that an archive of an earlier run had.
+    pub archive_hits: u64,
+    /// How long all builds took together, and the longest one.
+    pub build_ns: u64,
+    pub build_max_ns: u64,
+    /// How often the guest's work had to wait for a build, for how long in all, and at most.
+    pub waits: u64,
+    pub wait_ns: u64,
+    pub wait_max_ns: u64,
+    /// How long it took to open the archives.
+    pub archive_open_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StampedEvent {
     pub ts_ns: u64,
     pub event: LensEvent,
@@ -133,6 +163,33 @@ pub(super) fn format_event(event: LensEvent) -> (&'static str, String) {
             };
             ("gpu.fault", data)
         }
+        LensEvent::GpuPipelineRefused { what, detail } => (
+            "gpu.fault",
+            format!(
+                "{{\"space\":null,\"stopped\":false,\"reason\":\"kosm_pipeline_refused\",\
+                 \"what\":\"{}\",\"detail\":\"{}\"}}",
+                escape_json(&what),
+                escape_json(&detail)
+            ),
+        ),
+        LensEvent::GpuPipelines(counts) => (
+            "gpu.pipelines",
+            format!(
+                "{{\"queued\":{},\"built\":{},\"refused\":{},\"libraries_refused\":{},\"archive_hits\":{},\"build_ms\":{},\
+                 \"build_max_ms\":{},\"waits\":{},\"wait_ms\":{},\"wait_max_ms\":{},\"archive_open_ms\":{}}}",
+                counts.queued,
+                counts.built,
+                counts.refused,
+                counts.libraries_refused,
+                counts.archive_hits,
+                format_tenths_ms(counts.build_ns),
+                format_tenths_ms(counts.build_max_ns),
+                counts.waits,
+                format_tenths_ms(counts.wait_ns),
+                format_tenths_ms(counts.wait_max_ns),
+                format_tenths_ms(counts.archive_open_ns),
+            ),
+        ),
         LensEvent::GpuQueueStall { space, queue, fence_value, reason, slot, timeout_ms } => {
             let queue_json = queue.map_or_else(|| "null".to_owned(), |q| q.to_string());
             let fence_json = opt_u64(fence_value);

@@ -67,6 +67,7 @@ struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 	surface = kzalloc(sizeof(*surface), GFP_KERNEL);
 	if (!surface)
 		return ERR_PTR(-ENOMEM);
+	spin_lock_init(&surface->writer_lock);
 	surface->width = width;
 	surface->height = height;
 	surface->pitch = pitch;

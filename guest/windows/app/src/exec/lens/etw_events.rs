@@ -1,20 +1,23 @@
 //! Taking Windows' events as they come. Each run gets those of its own processes.
 
 use super::ask::MAX_MODULES;
-use super::correlate::{MAX_RAW_SAMPLES, RawCSwitch, RawCapture, RawModule, RawSample, RawStack};
+use super::correlate::{MAX_RAW_SAMPLES, RawCapture, RawModule};
+use super::etw_drain::Progress;
+use super::etw_kosm::{GUID_RUXNWDDM_KOSM, handle_kosm_region_event};
 use super::etw_parse::{
     MAX_STACK_FRAMES, RawVramEvent, USER_MODE_ADDR_LIMIT, classify_process_trace_exit, parse_cswitch_payload,
     parse_extended_stack64_bytes, parse_image_load_64, parse_sample_profile_64, parse_stackwalk_64,
-    parse_thread_lifecycle, resolve_sample_profile_pid,
+    parse_thread_lifecycle, resolve_sample_profile_pid, stackwalk_ids,
 };
 use super::etw_session::{GUID_DXGI, GUID_DXGKRNL, GUID_PERFINFO, GUID_THREAD};
 use super::etw_tdh::decode_dxgkrnl_alloc;
 use crate::broker::windows::sys::wide;
 use crate::exec::control::lock;
+use guesthouse_lens_capture::{FoldEvent, Leaves};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, EVENT_HEADER_EXT_TYPE_STACK_TRACE64, EVENT_RECORD, EVENT_TRACE_LOGFILEW, OpenTraceW,
@@ -23,7 +26,6 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 };
 use windows_sys::core::GUID;
 
-const MAX_RAW_FRAMES: usize = 8_192;
 pub const MAX_TID_MAP: usize = 16_384;
 
 // Kernel ImageLoad {2CB15D1D-5FC1-11D2-ABE1-00A0C911F518}
@@ -35,13 +37,43 @@ const GUID_STACKWALK: GUID = GUID::from_u128(0xDEF2FE46_7BD6_4B80_BD94_F57FE20D0
 #[derive(Default)]
 pub struct Subscriber {
     pub track_vram: bool,
+    pub deep: bool,
     pub raw: Arc<Mutex<RawCapture>>,
     /// The processes that run now, the one that was seen last at the end.
     pub alive: Vec<u32>,
+    /// Only a PID in an earlier snapshot can be retired by the next snapshot.
+    pub polled: HashSet<u32>,
     /// Which processes' modules were asked for already.
     pub has_modules_of: HashSet<u32>,
-    pub tid_to_pid: HashMap<u32, u32>,
-    pub live_vram_handles: HashSet<u64>,
+    /// The threads of the run's processes, and which process each is of.
+    pub tid_to_pid: Mutex<HashMap<u32, u32>>,
+    pub live_vram_handles: Mutex<HashSet<u64>>,
+    pub live_kosm_handles: Mutex<HashSet<u64>>,
+}
+
+impl Subscriber {
+    pub fn add_thread(&self, tid: u32, pid: u32) {
+        let mut threads = lock(&self.tid_to_pid);
+        if threads.len() < MAX_TID_MAP {
+            threads.insert(tid, pid);
+        }
+    }
+
+    /// Notes that a thread of this process is over. Whether it was one of the run's. Another processor's events
+    /// of it may come up to a second later, so it stays known until its number is given out again, or there are
+    /// too many.
+    fn thread_ends(&self, tid: u32, pid: u32) -> bool {
+        let mut threads = lock(&self.tid_to_pid);
+        let is_known = threads.get(&tid) == Some(&pid);
+        if is_known && threads.len() > MAX_TID_MAP / 2 {
+            threads.remove(&tid);
+        }
+        is_known
+    }
+}
+
+fn stops(tid: u32, leaves: Leaves) -> FoldEvent {
+    FoldEvent::Switch { old: Some((tid, leaves)), new: None }
 }
 
 fn count_drop(raw: &mut RawCapture) {
@@ -53,6 +85,7 @@ fn count_drop(raw: &mut RawCapture) {
 pub struct SubscriberState {
     pub runs: HashMap<String, Subscriber>,
     pub faults: Vec<String>,
+    pub render_error: Option<String>,
 }
 
 impl SubscriberState {
@@ -67,62 +100,81 @@ impl SubscriberState {
     }
 }
 
-/// The runs there are, by their names. The two threads that take events share it with the runs.
-pub type Subscribers = Mutex<SubscriberState>;
+/// The runs there are, by their names. All consumer threads take a shared read lock on it.
+pub type Subscribers = RwLock<SubscriberState>;
+
+/// As [`lock`], it stays good after a panic.
+pub fn read(subscribers: &Subscribers) -> RwLockReadGuard<'_, SubscriberState> {
+    subscribers.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn write(subscribers: &Subscribers) -> RwLockWriteGuard<'_, SubscriberState> {
+    subscribers.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[inline]
 fn guid_eq(a: GUID, b: GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
+pub struct Consumer {
+    pub handle: PROCESSTRACE_HANDLE,
+    pub progress: Arc<Progress>,
+}
+
+struct Context {
+    subscribers: Arc<Subscribers>,
+    progress: Arc<Progress>,
+}
+
 pub fn spawn_consumer(
     session_name: &str,
     subscribers: Arc<Subscribers>,
     stopping: Arc<AtomicBool>,
-) -> io::Result<(PROCESSTRACE_HANDLE, JoinHandle<()>)> {
+) -> io::Result<(Consumer, JoinHandle<()>)> {
     let mut name_w = wide(session_name);
-    let ctx_ptr = Arc::into_raw(subscribers) as *mut core::ffi::c_void;
+    let progress = Arc::<Progress>::default();
+    let context = Arc::new(Context { subscribers, progress: progress.clone() });
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = name_w.as_mut_ptr();
     logfile.Anonymous1.ProcessTraceMode =
         PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     logfile.Anonymous2.EventRecordCallback = Some(on_event_record);
-    logfile.Context = ctx_ptr;
+    logfile.Context = Arc::as_ptr(&context).cast_mut().cast();
 
     // SAFETY: `logfile` points to live `name_w` and callback for `OpenTraceW`.
     let consumer = unsafe { OpenTraceW(&mut logfile) };
     if consumer.Value == u64::MAX {
-        // SAFETY: reclaim leaked `Arc` on failure.
-        unsafe {
-            drop(Arc::from_raw(ctx_ptr.cast::<Subscribers>()));
-        }
         return Err(io::Error::last_os_error());
     }
-    let ctx_addr = ctx_ptr as usize;
     let session = session_name.to_owned();
     let thread = match thread::Builder::new().name(format!("lens-etw-{session_name}")).spawn(move || {
         let handle = consumer;
-        let reclaim = ctx_addr as *const Subscribers;
-        // SAFETY: `ProcessTrace` blocks until `CloseTrace` or session stop, after which
-        // no further callbacks can fire and `reclaim` uniquely owns this `Arc` reference.
+        // SAFETY: the context stays alive on this thread until ProcessTrace
+        // returns and both callbacks have stopped.
         let err = unsafe { ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null()) };
-        let subs = unsafe { Arc::from_raw(reclaim) };
-        if let Some(note) = classify_process_trace_exit(&session, err, stopping.load(Ordering::SeqCst)) {
-            lock(&subs).record_fault(&note);
+        let failure = classify_process_trace_exit(&session, err, stopping.load(Ordering::SeqCst));
+        context.progress.ended(failure.is_none());
+        if let Some(note) = failure {
+            let mut state = write(&context.subscribers);
+            if session == super::etw_session::RENDER_SESSION_NAME {
+                for run in state.runs.values() {
+                    lock(&run.raw).record_etw_note(&note);
+                }
+                state.render_error = Some(note);
+            } else {
+                state.record_fault(&note);
+            }
         }
     }) {
         Ok(thread) => thread,
         Err(err) => {
-            // SAFETY: `consumer` was opened by `OpenTraceW` and `ctx_ptr` belongs to the
-            // thread that failed to start; close the trace handle and reclaim the `Arc`.
-            unsafe {
-                let _ = CloseTrace(consumer);
-                drop(Arc::from_raw(ctx_ptr.cast::<Subscribers>()));
-            }
+            // SAFETY: the handle was opened here. ProcessTrace never ran.
+            unsafe { CloseTrace(consumer) };
             return Err(err);
         }
     };
-    Ok((consumer, thread))
+    Ok((Consumer { handle: consumer, progress }, thread))
 }
 
 unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
@@ -134,17 +186,25 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if rec.UserContext.is_null() {
         return;
     }
-    let subs_ptr = rec.UserContext.cast::<Subscribers>();
-    // SAFETY: `subs_ptr` stays alive until after `ProcessTrace` returns.
-    let subs = unsafe { &*subs_ptr };
-    let Ok(mut state) = subs.lock() else { return };
+    // SAFETY: the consumer thread holds the context until ProcessTrace returns.
+    let ctx = unsafe { &*rec.UserContext.cast::<Context>() };
+    let hdr = &rec.EventHeader;
+    let qpc = hdr.TimeStamp.max(0) as u64;
+    if guid_eq(hdr.ProviderId, super::etw_marker::PROVIDER) {
+        if hdr.ProcessId == std::process::id() && hdr.EventDescriptor.Id == super::etw_marker::ID {
+            ctx.progress.observe(qpc, true);
+        }
+        return;
+    }
+    // ProcessTrace calls us serially per consumer. Every preceding
+    // callback for this stream has already finished folding its event.
+    ctx.progress.observe(qpc, false);
+    let state = read(&ctx.subscribers);
     if state.runs.is_empty() {
         return;
     }
-    let map = &mut state.runs;
+    let runs = &state.runs;
 
-    let hdr = &rec.EventHeader;
-    let qpc = hdr.TimeStamp.max(0) as u64;
     let pid = hdr.ProcessId;
     let tid = hdr.ThreadId;
     let provider = hdr.ProviderId;
@@ -160,9 +220,9 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
 
     if guid_eq(provider, GUID_IMAGE) && matches!(opcode, 10 | 3 | 4) {
         if let Some(img) = parse_image_load_64(user_data) {
-            for sub in map.values_mut() {
+            for sub in runs.values() {
                 let mut raw = lock(&sub.raw);
-                if raw.pids.contains(&img.pid) || img.pid == 0 {
+                if raw.owns(img.pid, qpc) || img.pid == 0 {
                     if raw.modules.len() < MAX_MODULES {
                         raw.modules.push(RawModule {
                             pid: img.pid,
@@ -180,19 +240,20 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     }
 
     if guid_eq(provider, GUID_STACKWALK) {
-        if let Some((ev_qpc, s_pid, s_tid, addrs)) = parse_stackwalk_64(user_data) {
-            for sub in map.values_mut() {
-                let mut raw = lock(&sub.raw);
-                if raw.pids.contains(&s_pid) {
-                    if s_tid != 0 && sub.tid_to_pid.len() < MAX_TID_MAP {
-                        sub.tid_to_pid.insert(s_tid, s_pid);
-                    }
-                    if raw.stacks.len() < MAX_RAW_SAMPLES {
-                        raw.stacks.push(RawStack { qpc: ev_qpc, tid: s_tid, addrs: addrs.clone() });
-                    } else {
-                        count_drop(&mut raw);
-                    }
-                }
+        let Some((s_pid, s_tid)) = stackwalk_ids(user_data) else { return };
+        for sub in runs.values() {
+            let mut raw = lock(&sub.raw);
+            if !raw.owns(s_pid, qpc) {
+                continue;
+            }
+            if s_tid != 0 {
+                sub.add_thread(s_tid, s_pid);
+            }
+            // The kernel's part of a stack comes by itself, and nothing is left of it here.
+            if let Some((of, _, tid, addrs)) = parse_stackwalk_64(user_data)
+                && !addrs.is_empty()
+            {
+                raw.fold(s_pid, qpc, FoldEvent::Stack { tid, of, addrs });
             }
         }
         return;
@@ -206,18 +267,19 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
             }
             None => (0, tid),
         };
-        let addrs = extract_extended_stack64(rec);
-        for sub in map.values_mut() {
+        for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if let Some(real_pid) = resolve_sample_profile_pid(pid, s_tid, &raw.pids, &sub.tid_to_pid) {
-                if s_tid != 0 && s_tid != u32::MAX && sub.tid_to_pid.len() < MAX_TID_MAP {
-                    sub.tid_to_pid.insert(s_tid, real_pid);
+            let real_pid = resolve_sample_profile_pid(pid, s_tid, &raw.pids, &lock(&sub.tid_to_pid));
+            if let Some(real_pid) = real_pid.filter(|&pid| raw.owns(pid, qpc)) {
+                if s_tid != 0 && s_tid != u32::MAX {
+                    sub.add_thread(s_tid, real_pid);
                 }
-                if raw.samples.len() < MAX_RAW_SAMPLES {
-                    raw.samples.push(RawSample { qpc, pid: real_pid, tid: s_tid, ip, addrs: addrs.clone() });
-                } else {
-                    count_drop(&mut raw);
+                let mut addrs = extract_extended_stack64(rec);
+                let is_whole = !addrs.is_empty();
+                if !is_whole && ip != 0 && ip < USER_MODE_ADDR_LIMIT {
+                    addrs.push(ip);
                 }
+                raw.fold(real_pid, qpc, FoldEvent::Sample { tid: s_tid, addrs, is_whole });
             }
         }
         return;
@@ -225,9 +287,16 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
 
     if guid_eq(provider, GUID_THREAD) && matches!(opcode, 1 | 3) {
         if let Some(th) = parse_thread_lifecycle(user_data) {
-            for sub in map.values_mut() {
-                if sub.tid_to_pid.len() < MAX_TID_MAP && lock(&sub.raw).pids.contains(&th.pid) {
-                    sub.tid_to_pid.insert(th.tid, th.pid);
+            for sub in runs.values() {
+                let mut raw = lock(&sub.raw);
+                if opcode == 1
+                    && let Some(old_pid) = lock(&sub.tid_to_pid).remove(&th.tid)
+                {
+                    // The number was another thread's of the run.
+                    raw.fold(old_pid, qpc, stops(th.tid, Leaves::Gone));
+                }
+                if raw.owns(th.pid, qpc) {
+                    sub.add_thread(th.tid, th.pid);
                 }
             }
         }
@@ -236,8 +305,11 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
 
     if guid_eq(provider, GUID_THREAD) && opcode == 2 {
         if let Some(th) = parse_thread_lifecycle(user_data) {
-            for sub in map.values_mut() {
-                sub.tid_to_pid.remove(&th.tid);
+            for sub in runs.values() {
+                let mut raw = lock(&sub.raw);
+                if sub.thread_ends(th.tid, th.pid) && raw.owns(th.pid, qpc) {
+                    raw.fold(th.pid, qpc, stops(th.tid, Leaves::Ends));
+                }
             }
         }
         return;
@@ -245,69 +317,88 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
 
     if guid_eq(provider, GUID_THREAD) && opcode == 36 {
         if let Some(cs) = parse_cswitch_payload(user_data) {
-            for sub in map.values_mut() {
-                let old_pid = sub.tid_to_pid.get(&cs.old_tid).copied().unwrap_or(0);
-                let new_pid = sub.tid_to_pid.get(&cs.new_tid).copied().unwrap_or(0);
+            for sub in runs.values() {
+                let (old_pid, new_pid) = {
+                    let threads = lock(&sub.tid_to_pid);
+                    let pid_of = |tid| threads.get(tid).copied().unwrap_or(0);
+                    (pid_of(&cs.old_tid), pid_of(&cs.new_tid))
+                };
+                // Most are between threads of other programs.
+                if old_pid == 0 && new_pid == 0 {
+                    continue;
+                }
                 let mut raw = lock(&sub.raw);
-                if raw.pids.contains(&old_pid) || raw.pids.contains(&new_pid) {
-                    if raw.cswitches.len() < MAX_RAW_SAMPLES {
-                        raw.cswitches.push(RawCSwitch {
-                            qpc,
-                            old_pid,
-                            old_tid: cs.old_tid,
-                            new_pid,
-                            new_tid: cs.new_tid,
-                        });
-                    } else {
-                        count_drop(&mut raw);
-                    }
+                if raw.owns(old_pid, qpc) {
+                    raw.fold(old_pid, qpc, stops(cs.old_tid, cs.old_leaves));
+                }
+                if raw.owns(new_pid, qpc) {
+                    raw.fold(new_pid, qpc, FoldEvent::Switch { old: None, new: Some(cs.new_tid) });
                 }
             }
         }
         return;
     }
 
-    // Only record DXGI Present_Start (event ID 42, NOT Present_Stop ID 43) so `windows(2)`
-    // computes true frame-to-frame intervals rather than half-frame start/stop pairs.
-    if guid_eq(provider, GUID_DXGI) && event_id == 42 {
-        for sub in map.values_mut() {
+    if guid_eq(provider, GUID_DXGI) && matches!(event_id, 42 | 43) {
+        for sub in runs.values() {
             let mut raw = lock(&sub.raw);
-            if raw.pids.contains(&pid) {
-                if sub.tid_to_pid.len() < MAX_TID_MAP {
-                    sub.tid_to_pid.insert(tid, pid);
+            if !raw.owns(pid, qpc) {
+                continue;
+            }
+            if event_id == 42 {
+                sub.add_thread(tid, pid);
+                raw.fold(pid, qpc, FoldEvent::Present);
+                if sub.deep {
+                    raw.ways.start(pid, tid, qpc);
                 }
-                if raw.present_qpc.len() < MAX_RAW_FRAMES {
-                    raw.present_qpc.push(qpc);
-                } else {
-                    count_drop(&mut raw);
+            } else {
+                raw.faults.present_stop(pid, qpc, user_data);
+                if sub.deep {
+                    raw.ways.stop(pid, tid, qpc);
                 }
             }
         }
         return;
     }
 
-    // Allocations are only read from `GUID_DXGKRNL`, never from `GUID_D3D11`.
+    if guid_eq(provider, super::etw_render::GUID_RUXNUMD_LENS) {
+        for sub in runs.values() {
+            let mut raw = lock(&sub.raw);
+            if opcode == super::etw_render::FRAME_READ && sub.deep && qpc > raw.started {
+                raw.ways.read(pid, qpc, user_data);
+            } else if opcode == super::etw_render::FAULT {
+                raw.driver_fault(pid, qpc, user_data);
+            } else if opcode == super::etw_render::FRAME_COMMIT && sub.deep && raw.owns(pid, qpc) {
+                raw.ways.commit(pid, tid, qpc, user_data);
+            }
+        }
+        return;
+    }
+
     if guid_eq(provider, GUID_DXGKRNL)
         && let Some(alloc) = decode_dxgkrnl_alloc(rec, event_id, version, user_data)
     {
         let addrs = if alloc.is_create { extract_extended_stack64(rec) } else { Vec::new() };
-        for sub in map.values_mut() {
+        for sub in runs.values() {
             if !sub.track_vram {
                 continue;
             }
             let mut raw = lock(&sub.raw);
-            let pid_matches = raw.pids.contains(&pid);
+            let pid_matches = raw.owns(pid, qpc);
             let accept = if alloc.is_create {
                 pid_matches
             } else {
-                pid_matches || pid == 4 || pid == 0 || sub.live_vram_handles.contains(&alloc.handle)
+                pid_matches || pid == 4 || pid == 0 || lock(&sub.live_vram_handles).contains(&alloc.handle)
             };
             if accept {
-                if pid_matches && sub.tid_to_pid.len() < MAX_TID_MAP {
-                    sub.tid_to_pid.insert(tid, pid);
+                if pid_matches {
+                    sub.add_thread(tid, pid);
                 }
-                if alloc.is_create && sub.live_vram_handles.len() < MAX_RAW_SAMPLES {
-                    sub.live_vram_handles.insert(alloc.handle);
+                if alloc.is_create {
+                    let mut handles = lock(&sub.live_vram_handles);
+                    if handles.len() < MAX_RAW_SAMPLES {
+                        handles.insert(alloc.handle);
+                    }
                 }
                 if raw.vram_events.len() < MAX_RAW_SAMPLES {
                     raw.vram_events.push(RawVramEvent {
@@ -325,6 +416,11 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
                 }
             }
         }
+        return;
+    }
+
+    if guid_eq(provider, GUID_RUXNWDDM_KOSM) {
+        handle_kosm_region_event(opcode, qpc, pid, tid, user_data, || extract_extended_stack64(rec), runs);
     }
 }
 
