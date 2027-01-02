@@ -1395,3 +1395,70 @@ fn fallback_guest_pids_prefers_primary_pid_caps_length_and_ignores_legacy_status
         .collect();
     assert_eq!(extract_fallback_guest_pids(&flood).len(), 64);
 }
+
+#[test]
+fn exact_clock_scales_ntp_slew_across_long_runs() {
+    // 600 s run with +500 ppm Linux CLOCK_MONOTONIC slew relative to 24 MHz CNTVCT_EL0:
+    // without rate scaling, qpc_end would drift by 300 ms; with rate scaling it aligns within < 1 us.
+    let host_start_mach = 1_000 * S;
+    let cnt_dur_s = 600u64;
+    let cnt_freq = 24_000_000u64;
+    let cnt_start = 10_000_000u64;
+    let cnt_end = cnt_start + cnt_dur_s * cnt_freq; // exact 600.000_000 s on CNTVCT_EL0
+    let qpc_start = 50 * S;
+    // +500 ppm slew: CLOCK_MONOTONIC advances 600.300_000 s over the same 600.000_000 s hardware interval.
+    let qpc_end = qpc_start + cnt_dur_s * S + 300 * MS;
+
+    let sync = ClockSync {
+        guest_start_ns: 1_700_000_000 * S,
+        guest_end_ns: 1_700_000_000 * S + cnt_dur_s * S + 300 * MS,
+        qpc_freq: S,
+        qpc_start,
+        qpc_end,
+        counter_start: Some(cnt_start),
+        counter_end: Some(cnt_end),
+        counter_freq: Some(cnt_freq),
+    };
+    let host_start_ticks = (host_start_mach / S) * cnt_freq;
+    let offset = (host_start_ticks as i64) - (cnt_start as i64);
+    let clock_lines = vec![
+        ClockLine {
+            mach_ns: host_start_mach,
+            wall_ns: 1_700_000_000 * S,
+            counter_offset: offset,
+            timebase_numer: 125,
+            timebase_denom: 3,
+            flags: CLOCK_FLAG_HAS_COUNTER_OFFSET,
+            ..ClockLine::default()
+        },
+        ClockLine {
+            mach_ns: host_start_mach + cnt_dur_s * S,
+            wall_ns: 1_700_000_000 * S + cnt_dur_s * S,
+            counter_offset: offset,
+            timebase_numer: 125,
+            timebase_denom: 3,
+            flags: CLOCK_FLAG_HAS_COUNTER_OFFSET,
+            ..ClockLine::default()
+        },
+    ];
+    let bracket = HostClockBracket {
+        from_wall_ns: 1_700_000_000 * S,
+        to_wall_ns: 1_700_000_000 * S + cnt_dur_s * S + 50 * MS,
+        from_mach_ns: Some(host_start_mach),
+        to_mach_ns: Some(host_start_mach + cnt_dur_s * S + 50 * MS),
+    };
+    let model = ClockModel::build(Some(&sync), &clock_lines, bracket);
+    assert_eq!(model.alignment(), crate::clock::ClockAlignment::Exact);
+
+    // Start, midpoint (300 s), and end (600 s) all stay aligned within 1 microsecond.
+    let start_mapped = model.qpc_to_mach_ns(qpc_start).expect("start");
+    let mid_mapped = model.qpc_to_mach_ns(qpc_start + 300 * S + 150 * MS).expect("mid");
+    let end_mapped = model.qpc_to_mach_ns(qpc_end).expect("end");
+    let end_via_add =
+        model.qpc_plus_ns_to_mach_ns(qpc_start, cnt_dur_s * S + 300 * MS).expect("end_add").mach_ns;
+
+    assert!(start_mapped.abs_diff(host_start_mach) <= 1_000);
+    assert!(mid_mapped.abs_diff(host_start_mach + 300 * S) <= 1_000);
+    assert!(end_mapped.abs_diff(host_start_mach + cnt_dur_s * S) <= 1_000);
+    assert!(end_via_add.abs_diff(host_start_mach + cnt_dur_s * S) <= 1_000);
+}

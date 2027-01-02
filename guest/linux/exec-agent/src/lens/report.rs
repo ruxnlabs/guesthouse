@@ -10,7 +10,7 @@ use guesthouse_lens_capture::{
     pack_events_with_limits,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Event kind reporting what Linux guest Lens captured and what is unavailable.
 pub const STATUS_KIND: &str = "lens.status";
@@ -104,10 +104,11 @@ pub fn command_basename(command: &str) -> Option<String> {
     (!base.is_empty() && !base.contains(char::is_control)).then(|| base.to_owned())
 }
 
-/// Whether the leading presenter presented a frame within [`DREW_LATELY_MS`] of `clock.qpc_end`.
+/// Whether the leading presenter presented a frame within [`DREW_LATELY_MS`] of `clock.qpc_end`
+/// (including a present emitted right between `stop_clock()` and process termination).
 pub fn drew_to_the_end(last_present_ns: Option<u64>, clock: &ClockSync) -> bool {
     last_present_ns.is_some_and(|last| {
-        if clock.qpc_freq == 0 || last < clock.qpc_start || last > clock.qpc_end {
+        if clock.qpc_freq == 0 || last < clock.qpc_start {
             return false;
         }
         let elapsed_ticks = u128::from(clock.qpc_end.saturating_sub(last));
@@ -123,8 +124,8 @@ pub fn drew_to_the_end(last_present_ns: Option<u64>, clock: &ClockSync) -> bool 
 /// strictly non-overlapping across multiple generations of the same PID.
 type FrameSegment = Vec<(u64, FeedEntry)>;
 
-fn split_segments(raw: &[TaggedEntry]) -> Vec<FrameSegment> {
-    let mut sorted = raw.to_vec();
+fn split_segments(raw: &VecDeque<TaggedEntry>) -> Vec<FrameSegment> {
+    let mut sorted: Vec<TaggedEntry> = raw.iter().copied().collect();
     sorted.sort_unstable_by_key(|t| (t.generation, t.entry.frame_no, t.entry.present_start_ns));
 
     let mut segments: Vec<FrameSegment> = Vec::new();

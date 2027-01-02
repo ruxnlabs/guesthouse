@@ -74,8 +74,24 @@ struct OffsetJump {
 
 #[derive(Debug, Clone)]
 enum QpcMap {
-    Exact { qpc_start: u64, qpc_freq: u64, start_mach_ns: u64, end_mach_ns: u64, jumps: Vec<OffsetJump> },
-    Estimated { qpc_start: u64, qpc_freq: u64, guest_start_ns: u64, guest_ahead_ns: i128 },
+    Exact {
+        qpc_start: u64,
+        qpc_freq: u64,
+        start_mach_ns: u64,
+        end_mach_ns: u64,
+        /// Linear slew correction (`cnt_dur_ns / qpc_dur_ns`) so NTP-slewed guest monotonic
+        /// clocks (such as Linux `CLOCK_MONOTONIC`) stay aligned across long runs. Equal (`1/1`)
+        /// when clocks share the same rate or the run is shorter than 10 ms.
+        rate_num: i128,
+        rate_den: i128,
+        jumps: Vec<OffsetJump>,
+    },
+    Estimated {
+        qpc_start: u64,
+        qpc_freq: u64,
+        guest_start_ns: u64,
+        guest_ahead_ns: i128,
+    },
     None,
 }
 
@@ -162,11 +178,16 @@ impl ClockModel {
     /// crossing a VM pause or offset transition.
     pub fn qpc_plus_ns_to_mach_ns(&self, base_qpc: u64, add_ns: u64) -> Option<MappedTime> {
         match &self.qpc_map {
-            QpcMap::Exact { qpc_start, qpc_freq, start_mach_ns, jumps, .. } => {
+            QpcMap::Exact { qpc_start, qpc_freq, start_mach_ns, rate_num, rate_den, jumps, .. } => {
                 let delta_qpc = i128::from(base_qpc) - i128::from(*qpc_start);
                 let delta_ns = delta_qpc.checked_mul(1_000_000_000)? / i128::from(*qpc_freq);
-                let pre_mach =
-                    i128::from(*start_mach_ns).checked_add(delta_ns)?.checked_add(i128::from(add_ns))?;
+                let raw_offset_ns = delta_ns.checked_add(i128::from(add_ns))?;
+                let scaled_offset_ns = if *rate_num == *rate_den {
+                    raw_offset_ns
+                } else {
+                    raw_offset_ns.checked_mul(*rate_num)? / *rate_den
+                };
+                let pre_mach = i128::from(*start_mach_ns).checked_add(scaled_offset_ns)?;
                 let mut total_shift = 0i128;
                 let mut segment = 0usize;
                 let mut uncertain = false;
@@ -493,11 +514,18 @@ fn build_exact(
         return ExactBuild::OffsetMismatch;
     }
 
+    // Scale QPC deltas by `cnt_dur_ns / qpc_dur_ns` on runs >= 10 ms so steady NTP/chrony slew
+    // on Linux `CLOCK_MONOTONIC` does not accumulate milliseconds of drift over long runs.
+    let (rate_num, rate_den) =
+        if qpc_dur_ns >= 10_000_000 && cnt_dur_ns > 0 { (cnt_dur_ns, qpc_dur_ns) } else { (1, 1) };
+
     ExactBuild::Ok(QpcMap::Exact {
         qpc_start: sync.qpc_start,
         qpc_freq: sync.qpc_freq,
         start_mach_ns,
         end_mach_ns,
+        rate_num,
+        rate_den,
         jumps,
     })
 }

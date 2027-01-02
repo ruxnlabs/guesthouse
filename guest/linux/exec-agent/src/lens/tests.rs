@@ -242,8 +242,8 @@ fn feed_collector_handles_wrap_torn_reads_and_invalid_entries() {
     assert_eq!(collector2.resets, 1);
     assert_eq!(collector2.pids[&pid].next, 1);
     assert_eq!(collector2.pids[&pid].entries.len(), FEED_RING_LEN - 5);
-    assert_eq!(collector2.pids[&pid].entries.last().unwrap().generation, 1);
-    assert_eq!(collector2.pids[&pid].entries.last().unwrap().entry.frame_no, 1);
+    assert_eq!(collector2.pids[&pid].entries.back().unwrap().generation, 1);
+    assert_eq!(collector2.pids[&pid].entries.back().unwrap().entry.frame_no, 1);
 }
 
 #[test]
@@ -386,14 +386,14 @@ fn feed_collector_handles_inode_replacement_counter_reset_and_same_inode_reopen(
 }
 
 #[test]
-fn feed_collector_caps_retained_entries_while_tracking_last_present() {
+fn feed_collector_caps_retained_entries_keeping_newest_tail() {
     let mut collector = FeedCollector::default();
     let pid = 7;
     let mut buf = make_feed_buf(pid, 0);
     let mut written = 0u64;
-    let batches = (MAX_ENTRIES_PER_PID / 2048) + 2;
+    let batches = 45; // 45 * 2000 = 90,000 presents (> MAX_ENTRIES_PER_PID = 65,536)
     for _ in 0..batches {
-        for _ in 0..2048 {
+        for _ in 0..2000 {
             let n = written;
             let slot = (n % FEED_RING_LEN as u64) as usize;
             let start = 10_000 + n * 1_000;
@@ -404,10 +404,67 @@ fn feed_collector_caps_retained_entries_while_tracking_last_present() {
         assert!(collector.drain_buffer(pid, &buf));
     }
     let feed = &collector.pids[&pid];
+    assert_eq!(written, 90_000);
     assert_eq!(feed.entries.len(), MAX_ENTRIES_PER_PID);
+    assert_eq!(collector.total_retained, MAX_ENTRIES_PER_PID);
     assert_eq!(feed.total_presents, written);
     assert_eq!(feed.last_present_ns, Some(10_000 + (written - 1) * 1_000));
     assert_eq!(collector.dropped, written - MAX_ENTRIES_PER_PID as u64);
+    // Newest tail is kept (24,465..=90,000), not the oldest prefix (1..=65,536).
+    assert_eq!(feed.entries.front().unwrap().entry.frame_no, written - MAX_ENTRIES_PER_PID as u64 + 1);
+    assert_eq!(feed.entries.back().unwrap().entry.frame_no, written);
+}
+
+#[test]
+fn timeout_with_present_just_after_qpc_end_is_not_classified_as_hang() {
+    let mut feed = FeedCollector::default();
+    let pid = 777;
+    let mut buf = make_feed_buf(pid, 2);
+    // Command stopped clock at qpc_end = 2_000_000_000; uncapped app presented one more frame
+    // 40 us later before cgroup.kill terminated it.
+    write_entry(&mut buf, 0, &make_entry(1, 1_999_800_000, 1_999_810_000, 1));
+    write_entry(&mut buf, 1, &make_entry(2, 2_000_040_000, 2_000_050_000, 2));
+    assert!(feed.drain_buffer(pid, &buf));
+
+    let sync = ClockSync {
+        guest_start_ns: 100_000_000_000,
+        guest_end_ns: 101_000_000_000,
+        qpc_freq: CLOCK_HZ,
+        qpc_start: 1_000_000_000,
+        qpc_end: 2_000_000_000,
+        ..ClockSync::default()
+    };
+    assert!(drew_to_the_end(feed.pids[&pid].last_present_ns, &sync));
+
+    let mut seq = 0u64;
+    let mut next_id = || {
+        seq += 1;
+        format!("g777-{seq}")
+    };
+    let result = finalize_linux_result(
+        ReportInput {
+            run_id: "r-post-end-present",
+            depth: LensDepth::Light,
+            slow_frame_ms: 33.3,
+            clock_sync: sync,
+            feed: &feed,
+            observed_pids: &[pid],
+            proc_names: &BTreeMap::from([(pid, "vkcube".to_owned())]),
+            main_pid: Some(pid),
+            main_proc: Some("vkcube"),
+            exit_code: None,
+            signal: None,
+            error: Some(ExecError::Timeout),
+            hang_sample: None,
+            extra_notes: &[],
+            capture_failed: false,
+            env_conflict: false,
+        },
+        &mut next_id,
+    );
+    let digest = result.lens_digest.expect("digest");
+    assert_eq!(digest.signal, LensSignal::Quiet);
+    assert!(!result.lens_events.iter().any(|e| e["kind"] == "hang.stacks"));
 }
 
 #[test]

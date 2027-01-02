@@ -1,7 +1,7 @@
 //! Lock-free, bounded reader for Mesa's `kosm_lens_feed.h` shared-memory present ring
 //! (`<KOSM_LENS_DIR>/present-<pid>.bin`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{Ordering, fence};
 
 /// Little-endian magic `"1DFL"`, written last with atomic release by Mesa.
@@ -140,6 +140,7 @@ pub struct TaggedEntry {
 }
 
 /// Accumulated present entries and consumer cursor for one PID's feed file.
+/// Retains the newest `MAX_ENTRIES_PER_PID` presents so long runs stay aligned with the host ring's tail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PidFeed {
     pub pid: u32,
@@ -149,7 +150,7 @@ pub struct PidFeed {
     pub next: u64,
     pub total_presents: u64,
     pub last_present_ns: Option<u64>,
-    pub entries: Vec<TaggedEntry>,
+    pub entries: VecDeque<TaggedEntry>,
 }
 
 /// Multi-PID collector retaining bounded present history and tracking dropped/torn entries.
@@ -181,39 +182,44 @@ impl FeedCollector {
         if !self.pids.contains_key(&expected_pid) && self.pids.len() >= MAX_FEED_PIDS {
             return;
         }
-        let feed = self.pids.entry(expected_pid).or_insert_with(|| PidFeed {
-            pid: expected_pid,
-            identity,
-            generation: 0,
-            resets: 0,
-            next: 0,
-            total_presents: 0,
-            last_present_ns: None,
-            entries: Vec::new(),
-        });
+        let (start, count, generation) = {
+            let feed = self.pids.entry(expected_pid).or_insert_with(|| PidFeed {
+                pid: expected_pid,
+                identity,
+                generation: 0,
+                resets: 0,
+                next: 0,
+                total_presents: 0,
+                last_present_ns: None,
+                entries: VecDeque::new(),
+            });
+            let w1 = header.write_count;
+            let replaced_identity =
+                identity.is_some() && feed.identity.is_some() && feed.identity != identity;
+            let counter_reset = w1 < feed.next;
+            if replaced_identity || counter_reset {
+                feed.generation = feed.generation.saturating_add(1);
+                feed.resets = feed.resets.saturating_add(1);
+                self.resets = self.resets.saturating_add(1);
+                feed.next = 0;
+                feed.identity = identity;
+            } else if feed.identity.is_none() {
+                feed.identity = identity;
+            }
+            fence(Ordering::Acquire);
+            let oldest_live = w1.saturating_sub(FEED_RING_LEN as u64);
+            if feed.next < oldest_live {
+                self.dropped = self.dropped.saturating_add(oldest_live - feed.next);
+                feed.next = oldest_live;
+            }
+            let start = feed.next;
+            let count = usize::try_from(w1 - start).unwrap_or(0);
+            if count == 0 {
+                return;
+            }
+            (start, count, feed.generation)
+        };
         let w1 = header.write_count;
-        let replaced_identity = identity.is_some() && feed.identity.is_some() && feed.identity != identity;
-        let counter_reset = w1 < feed.next;
-        if replaced_identity || counter_reset {
-            feed.generation = feed.generation.saturating_add(1);
-            feed.resets = feed.resets.saturating_add(1);
-            self.resets = self.resets.saturating_add(1);
-            feed.next = 0;
-            feed.identity = identity;
-        } else if feed.identity.is_none() {
-            feed.identity = identity;
-        }
-        fence(Ordering::Acquire);
-        let oldest_live = w1.saturating_sub(FEED_RING_LEN as u64);
-        if feed.next < oldest_live {
-            self.dropped = self.dropped.saturating_add(oldest_live - feed.next);
-            feed.next = oldest_live;
-        }
-        let start = feed.next;
-        let count = usize::try_from(w1 - start).unwrap_or(0);
-        if count == 0 {
-            return;
-        }
 
         let total_bytes = count * FEED_ENTRY_SIZE;
         if scratch.len() < total_bytes {
@@ -236,10 +242,12 @@ impl FeedCollector {
         };
         if w2 < w1 {
             self.dropped = self.dropped.saturating_add(count as u64);
-            feed.generation = feed.generation.saturating_add(1);
-            feed.resets = feed.resets.saturating_add(1);
+            if let Some(feed) = self.pids.get_mut(&expected_pid) {
+                feed.generation = feed.generation.saturating_add(1);
+                feed.resets = feed.resets.saturating_add(1);
+                feed.next = 0;
+            }
             self.resets = self.resets.saturating_add(1);
-            feed.next = 0;
             return;
         }
 
@@ -256,18 +264,42 @@ impl FeedCollector {
                 self.dropped = self.dropped.saturating_add(1);
                 continue;
             };
+            let need_pid_evict = self.pids[&expected_pid].entries.len() >= MAX_ENTRIES_PER_PID;
+            if need_pid_evict {
+                if let Some(feed) = self.pids.get_mut(&expected_pid)
+                    && feed.entries.pop_front().is_some()
+                {
+                    self.total_retained = self.total_retained.saturating_sub(1);
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+            } else if self.total_retained >= MAX_TOTAL_ENTRIES {
+                let victim_pid = self
+                    .pids
+                    .iter()
+                    .filter_map(|(&pid, f)| {
+                        f.entries.front().map(|front| (front.entry.present_start_ns, pid))
+                    })
+                    .min()
+                    .map(|(_, pid)| pid);
+                if let Some(vpid) = victim_pid
+                    && let Some(victim) = self.pids.get_mut(&vpid)
+                    && victim.entries.pop_front().is_some()
+                {
+                    self.total_retained = self.total_retained.saturating_sub(1);
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+            }
+            let feed = self.pids.get_mut(&expected_pid).expect("feed entry exists");
             feed.total_presents = feed.total_presents.saturating_add(1);
             feed.last_present_ns = Some(
                 feed.last_present_ns.map_or(entry.present_start_ns, |prev| prev.max(entry.present_start_ns)),
             );
-            if feed.entries.len() < MAX_ENTRIES_PER_PID && self.total_retained < MAX_TOTAL_ENTRIES {
-                feed.entries.push(TaggedEntry { generation: feed.generation, entry });
-                self.total_retained += 1;
-            } else {
-                self.dropped = self.dropped.saturating_add(1);
-            }
+            feed.entries.push_back(TaggedEntry { generation, entry });
+            self.total_retained += 1;
         }
-        feed.next = w1;
+        if let Some(feed) = self.pids.get_mut(&expected_pid) {
+            feed.next = w1;
+        }
     }
 
     /// Convenience helper for draining an in-memory feed image (used by unit tests).

@@ -96,10 +96,11 @@ impl ClockBracket {
             let elapsed = |ticks: u64, hz: u64| u128::from(ticks) * 1_000_000_000 / u128::from(hz);
             let qpc = elapsed(end.qpc - self.start.qpc, self.freq);
             let counter = elapsed(b - a, freq);
-            // Linux CLOCK_MONOTONIC is NTP/chrony-slewed (kernel MAXFREQ up to 500 ppm),
-            // whereas CNTVCT_EL0 is the unslewed architectural counter. Allow up to 1000 ppm
-            // beyond sampling error so normal NTP slew preserves exact counter alignment while
-            // still rejecting a jump, VM pause, or stopped clock.
+            // Linux CLOCK_MONOTONIC is NTP/chrony-slewed (typically 10-500 ppm, though chronyd
+            // can slew faster via tick adjustment), whereas CNTVCT_EL0 is the unslewed
+            // architectural counter. Allow up to 1000 ppm beyond sampling error so normal NTP
+            // slew preserves exact counter alignment (with rate scaling in lens-join), while
+            // faster slews, jumps, VM pauses, or stopped clocks fall back to estimated sync.
             let tolerance = u128::from(start_err) + u128::from(end_err) + qpc / 1_000;
             if qpc.abs_diff(counter) > tolerance {
                 return sync;
