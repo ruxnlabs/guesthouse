@@ -181,6 +181,33 @@ fn a_compute_runtime_gets_its_range_on_every_adapter_where_the_backend_allows_it
     assert_eq!(reserve(&mut session, RUNTIME_BASE + 0x1_0000, 0, 0, 0x1_0000), RUNTIME_BASE + 0x1_0000);
 }
 
+#[test]
+fn a_shared_range_keeps_its_zero_pages_until_the_last_adapters_work_ends() {
+    use guesthouse_messages::address::PROTECTION_ZERO;
+
+    let mut session = session_of_several_adapters();
+    session.backend_mut().run_work = true;
+    let (queue, fence) = create_queue(&mut session);
+    let size = 0x1_0000;
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, WANTED, 0, 0, size), WANTED);
+    }
+    let space = session.spaces[&PROCESS];
+    assert!(session.map_no_allocation(WANTED, size, PROTECTION_ZERO, space));
+    for value in 1..=2 {
+        submit(&mut session, queue, value);
+        give_back(&mut session, WANTED, size);
+    }
+    session.memory_mut().write_u64(fence, 1).unwrap();
+    session.run_deferred();
+    assert_eq!(session.deferred.len(), 1);
+    assert_eq!(session.backend().zero_pieces(space), [(WANTED, WANTED + size)]);
+    session.memory_mut().write_u64(fence, 2).unwrap();
+    session.run_deferred();
+    assert!(session.deferred.is_empty());
+    assert!(session.backend().zero_pieces(space).is_empty());
+}
+
 /// How AMD's OpenCL driver goes about it with two adapters: a range for the memory of each, on both.
 /// The second comes with the first as its window.
 #[test]
