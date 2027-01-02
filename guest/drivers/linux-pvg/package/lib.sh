@@ -66,15 +66,13 @@ pvg_copy_helper() {
 # The v2 exec/copy agent and its systemd unit, which install.sh installs alongside the driver.
 # Usage: pvg_copy_exec_agent ROOT OUT BIN [UNIT]
 pvg_copy_exec_agent() {
-	if [ ! "$3" -ef "$2/guesthouse-exec-agent" ]; then
-		cp "$3" "$2/guesthouse-exec-agent"
-	fi
-	chmod 755 "$2/guesthouse-exec-agent"
+	cp "$3" "$2/guesthouse-exec-agent.tmp"
+	chmod 755 "$2/guesthouse-exec-agent.tmp"
+	mv -f "$2/guesthouse-exec-agent.tmp" "$2/guesthouse-exec-agent"
 	unit=${4:-$1/guest/linux/exec-agent/guesthouse-exec-agent.service}
-	if [ ! "$unit" -ef "$2/guesthouse-exec-agent.service" ]; then
-		cp "$unit" "$2/guesthouse-exec-agent.service"
-	fi
-	chmod 644 "$2/guesthouse-exec-agent.service"
+	cp "$unit" "$2/guesthouse-exec-agent.service.tmp"
+	chmod 644 "$2/guesthouse-exec-agent.service.tmp"
+	mv -f "$2/guesthouse-exec-agent.service.tmp" "$2/guesthouse-exec-agent.service"
 }
 
 pvg_sha256() {

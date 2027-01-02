@@ -21,6 +21,7 @@ mod no_frames;
 pub mod passes;
 pub mod way;
 mod way_decode;
+mod way_index;
 
 pub use clock::{ClockAlignment, ClockModel, HostClockBracket, MappedTime, guest_ahead_ns};
 pub use faults::{HostFaultSummary, RefusedPipelineLog, pipe_kind_name};
@@ -882,6 +883,8 @@ pub(crate) fn make_host_event(
 }
 
 #[cfg(test)]
+mod clock_slew_tests;
+#[cfg(test)]
 mod review_deep_tests;
 #[cfg(test)]
 mod review_second_tests;
@@ -891,5 +894,7 @@ mod review_tests;
 mod stretch_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod way_linux_tests;
 #[cfg(test)]
 mod way_tests;

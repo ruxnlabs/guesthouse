@@ -10,4 +10,6 @@ pub mod report;
 pub mod session;
 
 #[cfg(test)]
+mod report_tests;
+#[cfg(test)]
 mod tests;
