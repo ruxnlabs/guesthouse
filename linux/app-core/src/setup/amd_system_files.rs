@@ -6,6 +6,9 @@
 //! INF's `CopyToVmOverwrite` keys for a VM lent the driver), and also places `atidxx64.dll` and
 //! `atidxx32.dll` from the INF's `[DestinationDirs]` copy sections. Names come from the user's own
 //! driver, and a later driver that renames or adds a file is followed without a change here.
+//!
+//! The same keys list AMD's copy of the OpenCL loader. Windows 11 comes with that loader and it finds
+//! AMD's driver, so Windows' own stays.
 
 use super::amd_package::display_inf;
 use super::guest_files::{GuestFile, file_list};

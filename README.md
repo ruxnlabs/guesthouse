@@ -69,7 +69,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 
 - **Direct GPU sharing, no API translation overhead on Linux/Windows hosts.** Linux hosts speak Hyper-V GPU-PV over VMBus (`dxgkrnl`) so Windows guests load the stock NVIDIA, AMD, or Intel driver. Windows hosts partition the card through HCS / Virtual Machine Platform. Guesthouse's own VMM for Windows can give a guest the PC's AMD card too, with an option that is off by default (NVIDIA doesn't work yet, [docs/windows-host.md](docs/windows-host.md#the-pcs-graphics-card)).
 - **Zero-copy frame paths.** Local displays stay in GPU memory (DMA-BUF on Linux, DXGI on Windows, IOSurface on macOS) up to 4K, HDR, and high refresh rates.
-- **Hardware video &amp; compute.** NVENC, NVDEC, CUDA (`nvfwd`) and OpenCL on NVIDIA, and AMD's hardware decoders and encoders on Radeon.
+- **Hardware video &amp; compute.** NVENC, NVDEC, CUDA (`nvfwd`) and OpenCL on NVIDIA, and OpenCL and AMD's hardware decoders and encoders on Radeon.
 - **Portability &amp; isolation.** Snapshots, auto-snapshots before driver upgrades, instant clones, throwaway VMs, and portable machine exports ([docs/copies.md](docs/copies.md)). On Linux, QEMU and the GPU daemon run sandboxed under Landlock and seccomp ([docs/security.md](docs/security.md)).
 - **Remote access &amp; desktop integration.** LAN streaming with hardware video encode via [remoteman](https://remoteman.ruxn.com) ([docs/remote-view.md](docs/remote-view.md)), drag-and-drop file transfer, shared folders, Wayland app windows ([docs/app-windows.md](docs/app-windows.md)), and the host's shared CUPS printers in a Windows VM ([docs/windows-printers.md](docs/windows-printers.md)).
 

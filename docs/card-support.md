@@ -112,7 +112,7 @@ Supported codecs: H.264, HEVC, VP9, AV1 decode (Direct3D 11/12) and H.264, HEVC,
 | Direct3D 12 | Works |
 | Vulkan | Works |
 | OpenGL | Works |
-| OpenCL | Unknown |
+| OpenCL | Works, for 64-bit and 32-bit programs (tested on a Radeon 780M) |
 | Video Decode / Encode | Works on single-engine cards; default-on (untested) on dual-engine RDNA3+ |
 | FSR 4 | Works on RDNA4 |
 
