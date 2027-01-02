@@ -15,6 +15,10 @@ pub const ALLOCATION_ALIGN: u64 = 64 << 10;
 /// The alignment of mappings big enough for 2 MiB pages, which must start on a 2 MiB boundary.
 pub const LARGE_ALIGN: u64 = 2 << 20;
 
+/// How much has to be stepped over at once to be remembered. It is far more than alignment leaves, and
+/// bounds the list whatever a guest places, as there is room for only 16384 ranges of it.
+const SKIPPED_WORTH_KEEPING: u64 = 64 << 20;
+
 /// What a range of addresses is for. A range only ever goes back to the same use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AddressUse {
@@ -58,6 +62,10 @@ impl AddressUse {
 /// system memory was has made the vendor's compute launches fault with an invalid address space,
 /// however long the range rested and whatever caches were dropped first. Ranges that held video
 /// memory go back to video memory without trouble.
+///
+/// New addresses only ever go up, so what they step over stays behind them: a range a guest placed can
+/// be half of all there is, and would be lost once its program ends. It is remembered, and handed out
+/// when there are no new addresses left.
 #[derive(Debug)]
 pub struct GpuAddresses {
     next: u64,
@@ -67,6 +75,8 @@ pub struct GpuAddresses {
     /// (start, end) of each range a guest placed, which hand-outs stay clear of in every space. The
     /// same range can be here twice, as two processes can each hold it.
     placed: Vec<(u64, u64)>,
+    /// What new addresses stepped over, so never handed out. What blocked it can still be there.
+    skipped: Vec<GpuRange>,
     /// (start, end) of what the host took for itself.
     host: Vec<(u64, u64)>,
     /// Past the ranges, where only the guest may choose addresses. See
@@ -77,6 +87,8 @@ pub struct GpuAddresses {
     hold: Option<Duration>,
     /// When each resting range was given back, by its start. Only kept while there is a hold.
     freed_at: HashMap<u64, Instant>,
+    /// The same for the ranges a guest placed, as (start, end).
+    unplaced_at: Vec<((u64, u64), Instant)>,
 }
 
 /// Where a request will accept addresses: from `from`, with everything ending by `to`.
@@ -89,7 +101,8 @@ pub struct Window {
 impl Window {
     pub const ANYWHERE: Self = Self { from: 0, to: u64::MAX };
 
-    fn holds(&self, base: u64, size: u64) -> bool {
+    /// Whether all of `base..base + size` lies in it.
+    pub fn holds(&self, base: u64, size: u64) -> bool {
         base >= self.from && size <= self.to.saturating_sub(base)
     }
 
@@ -139,10 +152,12 @@ impl GpuAddresses {
             free: HashMap::new(),
             hand_out,
             placed: Vec::new(),
+            skipped: Vec::new(),
             host: Vec::new(),
             guest_only: &[],
             hold: None,
             freed_at: HashMap::new(),
+            unplaced_at: Vec::new(),
         }
     }
 
@@ -184,8 +199,10 @@ impl GpuAddresses {
     }
 
     /// As [`GpuAddresses::take`], but only if what comes next lies in `window`. Nothing changes if not.
+    /// It doesn't know what is mapped, so it leaves out what was stepped over: see
+    /// [`GpuAddresses::take_skipped`].
     pub fn take_within(&mut self, size: u64, align: u64, usage: AddressUse, window: Window) -> Option<u64> {
-        self.take_clear_of(size, align, usage, window, &[])
+        self.take_from(size, align, usage, window, None)
     }
 
     /// As [`GpuAddresses::take_within`], stepping over `mapped`: (start, end) of what is mapped now in
@@ -199,11 +216,29 @@ impl GpuAddresses {
         window: Window,
         mapped: &[(u64, u64)],
     ) -> Option<u64> {
+        self.take_from(size, align, usage, window, Some(mapped))
+    }
+
+    fn take_from(
+        &mut self,
+        size: u64,
+        align: u64,
+        usage: AddressUse,
+        window: Window,
+        known: Option<&[(u64, u64)]>,
+    ) -> Option<u64> {
         let now = Instant::now();
+        let mapped = known.unwrap_or_default();
         if let Some(spare) = self.spare(size, align, usage, window, mapped, Some(now)) {
             return Some(spare);
         }
         let Some(base) = self.next_clear(size, align, window, mapped) else {
+            // With a window there can be new addresses left outside it, and the caller looks in it.
+            if let Some(mapped) = known.filter(|_| window == Window::ANYWHERE)
+                && let Some(base) = self.take_skipped(size, align, usage, mapped)
+            {
+                return Some(base);
+            }
             let rested =
                 |addresses: &mut Self, usage| addresses.spare(size, align, usage, window, mapped, Some(now));
             let anyway =
@@ -214,11 +249,57 @@ impl GpuAddresses {
                 .or_else(|| anyway(self, usage))
                 .or_else(|| other.and_then(|other| anyway(self, other)));
         };
+        self.note_skipped(base);
         self.next = base + size;
+        self.note_host(base, size, usage);
+        Some(base)
+    }
+
+    fn note_host(&mut self, base: u64, size: u64, usage: AddressUse) {
         if usage == AddressUse::Host {
             self.host.push((base, base + size));
         }
+    }
+
+    /// Remembers what lies between the next new address and `base`, which is taken instead of it.
+    fn note_skipped(&mut self, base: u64) {
+        let over = Window { from: self.next, to: base };
+        let parts = self.hand_out.iter().filter_map(|range| over.limit(range));
+        self.skipped.extend(parts.filter(|part| part.end - part.start >= SKIPPED_WORTH_KEEPING));
+    }
+
+    /// Takes part of what new addresses stepped over, where nothing is placed any more, nothing is
+    /// mapped in any space (`mapped`), and nothing that went is still resting. For when there are no
+    /// new addresses left: what was there last isn't known, and a new address never had anything.
+    pub fn take_skipped(
+        &mut self,
+        size: u64,
+        align: u64,
+        usage: AddressUse,
+        mapped: &[(u64, u64)],
+    ) -> Option<u64> {
+        self.forget_rested();
+        let resting = self.unplaced_at.iter().map(|&(range, _)| range);
+        let blocked: Vec<_> = self.placed.iter().chain(mapped).copied().chain(resting).collect();
+        let fits = |range: &GpuRange| first_fit(range, range.start, size, align, &blocked);
+        let (index, base) =
+            self.skipped.iter().enumerate().find_map(|(index, range)| Some((index, fits(range)?)))?;
+        let GpuRange { start, end } = self.skipped.swap_remove(index);
+        if base - start >= SKIPPED_WORTH_KEEPING {
+            self.skipped.push(GpuRange { start, end: base });
+        }
+        if base + size < end {
+            self.skipped.push(GpuRange { start: base + size, end });
+        }
+        self.note_host(base, size, usage);
         Some(base)
+    }
+
+    /// Forgets when placed ranges went, once they have rested.
+    fn forget_rested(&mut self) {
+        let Some(hold) = self.hold else { return };
+        let now = Instant::now();
+        self.unplaced_at.retain(|&(_, went)| now.saturating_duration_since(went) < hold);
     }
 
     /// The newest range given back for this use that hasn't been placed or mapped over since. One
@@ -280,6 +361,10 @@ impl GpuAddresses {
     pub fn unplace(&mut self, base: u64, size: u64) {
         if let Some(index) = self.placed.iter().position(|&range| range == (base, base + size)) {
             self.placed.swap_remove(index);
+            if self.hold.is_some() {
+                self.forget_rested();
+                self.unplaced_at.push(((base, base + size), Instant::now()));
+            }
         }
     }
 
@@ -307,6 +392,9 @@ impl Default for GpuAddresses {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod skipped_tests;
 
 #[cfg(test)]
 mod tests {

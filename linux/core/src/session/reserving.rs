@@ -9,7 +9,7 @@ use super::{Handled, Session, answer_status};
 use crate::deferred::DeferredAction;
 use crate::gpu_addresses::{ALLOCATION_ALIGN, AddressUse, GPU_RANGES, Window};
 use crate::tables::{Mapping, ReservedRange};
-use guesthouse_backend::{Backend, GuestMemory, MemoryKind, RangeView, SpaceId};
+use guesthouse_backend::{Backend, BackendError, GuestMemory, MemoryKind, RangeView, SpaceId};
 use guesthouse_messages::address::{PAGE_SIZE, ReserveRequest, freed_address};
 use guesthouse_messages::wire::{align_up, put_u64};
 use guesthouse_messages::{MessageHeader, Status};
@@ -59,6 +59,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         mapped.map(|mapping| (mapping.address, mapping.address + mapping.length)).collect()
     }
 
+    /// Addresses the guest has no say in, as [`GpuAddresses::take`] gives them. Once none are new, they
+    /// are some that new ones stepped over, clear of what is mapped in any space.
+    pub(super) fn take_addresses(&mut self, size: u64, usage: AddressUse) -> Result<u64, BackendError> {
+        self.gpu_addresses.take(size, ALLOCATION_ALIGN, usage).or_else(|error| {
+            let mapped = self.mapped_anywhere();
+            self.gpu_addresses.take_skipped(size, ALLOCATION_ALIGN, usage, &mapped).ok_or(error)
+        })
+    }
+
     /// Why `base..base + size` cannot be placed in `space`, if anything blocks it.
     ///
     /// A guest-placed reservation only checks live state in this space: an allocation the guest
@@ -93,6 +102,29 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         None
     }
 
+    /// Whether the guest asks for a range it chose and already holds in `space`, and is taken to ask for
+    /// another of the adapters it sees: see [`Backend::one_range_for_every_adapter`]. Which adapter it is
+    /// can't be told, as the message names the host's, and the host has one. So it goes by how a compute
+    /// runtime asks, which will have that place and no other: it gives no window, or one the range isn't
+    /// in. Direct3D's drivers give the window the range lies in as well, and go on without it when they
+    /// are refused.
+    ///
+    /// A program that asks twice for one adapter in that way gets the range twice too, and what it maps
+    /// there second takes the place of the first. That stays within the process, whose addresses they
+    /// are. Two runtimes in one process aren't known to do it: what they share with the processor has the
+    /// same address there, and the process has that only once.
+    fn reserved_for_another_adapter(&self, request: &ReserveRequest, space: SpaceId) -> bool {
+        let size = request.size.checked_next_multiple_of(PAGE_SIZE);
+        let no_window = (request.lowest, request.limit) == (0, 0);
+        request.base != 0
+            && self.backend.one_range_for_every_adapter(request.base, request.size)
+            && (no_window || !window_of(request).holds(request.base, request.size))
+            && self.reserved_addresses.iter().any(|range| {
+                let same = range.address == request.base && Some(range.size) == size;
+                range.space == space && range.placed && same
+            })
+    }
+
     fn place(&mut self, base: u64, size: u64) -> u64 {
         self.gpu_addresses.place(base, size);
         base
@@ -109,7 +141,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if !self.gpu_addresses.reaches(window) {
             // Some drivers ask for addresses past what any space here covers, and work anywhere.
             log::warn!("a reservation asked for {window:x?}, past every range, and gets another place");
-            return self.gpu_addresses.take(size, ALLOCATION_ALIGN, usage).ok().map(|base| (base, false));
+            return self.take_addresses(size, usage).ok().map(|base| (base, false));
         }
         let taken = self.taken_in(space);
         let base = self.gpu_addresses.find_gap(window, size, ALLOCATION_ALIGN, &taken)?;
@@ -180,8 +212,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let (protection, driver_protection) = ReserveRequest::protections(message).unwrap_or_default();
         let view = RangeView { surface: self.described_surface(process, request.size), driver_protection };
         let align = if request.base == 0 { ALLOCATION_ALIGN } else { PAGE_SIZE };
+        // The same range again takes no more addresses.
+        let again = self.reserved_for_another_adapter(&request, space);
         let room = self.reserved_addresses.len() < super::limits::MOST_RESERVED_RANGES
-            && !self.address_share_passed(space, request.size);
+            && (again || !self.address_share_passed(space, request.size));
         let mut refused = None;
         let found = if !room {
             refused = Some("reservation limit reached");
@@ -199,6 +233,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     }
                     found
                 }
+                base if again => Some((self.place(base, size), true)),
                 base => match self.place_at_conflict(base, size, space) {
                     Some(why) => {
                         refused = Some(why);
@@ -207,7 +242,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     None => Some((self.place(base, size), true)),
                 },
             };
-            placed.map(|(address, placed)| ReservedRange { address, size, space, placed, view })
+            placed.map(|(address, placed)| ReservedRange { address, size, space, placed, again, view })
         };
         let address = found.map_or(NO_ADDRESS, |range| range.address);
         log::debug!(
@@ -234,7 +269,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let address = freed_address(message)?;
         let space = self.space_for(MessageHeader::process_of(message)?)?;
         let held = |range: &ReservedRange| range.address == address && range.space == space;
-        if let Some(index) = self.reserved_addresses.iter().position(held) {
+        // The last first, so the range counts for as long as any adapter has it.
+        if let Some(index) = self.reserved_addresses.iter().rposition(held) {
             let range = self.reserved_addresses.remove(index);
             self.defer(DeferredAction::GiveBackReserved(range));
         }
@@ -244,7 +280,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// Lets a reservation's addresses be used again.
     pub(crate) fn give_back_reserved(&mut self, range: ReservedRange) {
-        self.end_zero_of_reservation(range.address, range.size, range.space);
+        // The original reservation is returned last and waits for all the adapters' work.
+        // It can already be waiting off the live list when an earlier return finishes.
+        if !range.again {
+            self.end_zero_of_reservation(range.address, range.size, range.space);
+        }
         if range.placed {
             self.gpu_addresses.unplace(range.address, range.size);
         } else {

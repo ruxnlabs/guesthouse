@@ -135,7 +135,9 @@ pub fn unpack_amd(
         };
         match add_components(&folder) {
             Ok(()) => folder_problem(&folder),
-            Err(failure) => Some(format!("AMD's Vulkan and OpenGL could not be added: {}", failure.0)),
+            Err(failure) => {
+                Some(format!("AMD's Vulkan, OpenGL and OpenCL could not be added: {}", failure.0))
+            }
         }
     };
     extraction.unpack(context, &package.driver_entry, &target, &check, progress)?;
@@ -245,10 +247,10 @@ mod tests {
         assert_eq!(missing_files(&folder), Vec::<String>::new());
     }
 
-    /// The newer cards' package keeps Vulkan and OpenGL beside the user-mode driver, and the guest
-    /// gets only that one folder.
+    /// The newer cards' package keeps Vulkan, OpenGL and OpenCL beside the user-mode driver, and the
+    /// guest gets only that one folder.
     #[test]
-    fn the_newer_cards_driver_comes_out_with_vulkan_and_opengl_in_the_guests_folder() {
+    fn the_newer_cards_driver_comes_out_with_its_components_in_the_guests_folder() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let installer = make_installer(&scratch, &[0x744C]);
@@ -256,7 +258,7 @@ mod tests {
         let folder = unpack_amd(&Extraction::new(&installer), &context, &newer, &|_| {}).unwrap();
         assert!(folder.ends_with(NEWER_FOLDER));
         assert_eq!(missing_files(&folder), Vec::<String>::new());
-        for name in ["amd-vulkan64.json", "amdvlk64.dll", "amdvlk32.dll", "atio6axx.dll", "atioglxx.dll"] {
+        for name in ["amd-vulkan64.json", "amdvlk64.dll", "amdvlk32.dll", "atio6axx.dll", "amdocl64.dll"] {
             assert!(folder.join(name).is_file(), "{name}");
         }
         assert_eq!(amd_driver_folder(&context), Some(folder));

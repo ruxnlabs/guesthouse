@@ -662,7 +662,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         let (size, memory) = (allocation.size, allocation.memory.ok_or(UNKNOWN_ALLOCATION)?);
         let whole = align_up(size, ALLOCATION_ALIGN);
-        let address = self.gpu_addresses.take(whole, ALLOCATION_ALIGN, AddressUse::Host)?;
+        let address = self.take_addresses(whole, AddressUse::Host)?;
         let map = MapRequest {
             space,
             memory,

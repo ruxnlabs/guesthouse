@@ -1,9 +1,10 @@
-//! Where the guest's Vulkan and OpenGL loaders find AMD's drivers.
+//! Where the guest's Vulkan, OpenGL and OpenCL loaders find AMD's drivers.
 //!
-//! Neither loader reads the guest's own registry for a paravirtual adapter. Vulkan's asks the
-//! adapter for registry values by name, and OpenGL's asks with adapter query 2. The values are the
-//! ones AMD's INF adds for the adapter, pointing into the guest's copy of the driver store, where the
-//! Direct3D drivers are.
+//! None of these loaders finds the driver of a paravirtual adapter in the guest's own registry.
+//! Vulkan's and OpenCL's ask the adapter for registry values by name, and OpenGL's asks with adapter
+//! query 2. The values are the ones AMD's INF adds for the adapter, or for OpenCL the ones its
+//! installer registers, pointing into the guest's copy of the driver store, where the Direct3D
+//! drivers are.
 
 use super::guest_driver::DRIVER_STORE;
 use guesthouse_backend::guest_text::{utf16_list, utf16_zero};
@@ -28,8 +29,8 @@ enum Form {
     Number(u32),
 }
 
-/// The values, by the names the INF gives them. Registry names ignore case.
-const VALUES: [(&str, Form); 9] = [
+/// The values, by the names AMD gives them. Registry names ignore case.
+const VALUES: [(&str, Form); 11] = [
     ("VulkanDriverName", Form::File("amd-vulkan64.json")),
     ("VulkanDriverNameWow", Form::File("amd-vulkan32.json")),
     ("VulkanImplicitLayers", Form::File("amd-vulkan64.json")),
@@ -40,6 +41,9 @@ const VALUES: [(&str, Form); 9] = [
     ("OpenGLVendorName", Form::Files(&["atio6axx.dll", "atio6axx.dll"])),
     ("OpenGLVendorNameWoW", Form::Files(&["atioglxx.dll", "atioglxx.dll"])),
     ("OpenGLDynamicPX", Form::Number(1)),
+    // OpenCL's loader asks for a string first, and for a list only when that fails.
+    ("OpenCLDriverName", Form::File("amdocl64.dll")),
+    ("OpenCLDriverNameWow", Form::File("amdocl32.dll")),
 ];
 
 fn in_store(file: &str) -> String {
@@ -96,8 +100,17 @@ mod tests {
     }
 
     #[test]
-    fn a_name_the_inf_does_not_give_has_no_value() {
-        assert!(registry_value("OpenCLDriverName").is_none());
+    fn opencl_s_driver_is_one_file_for_each_kind_of_program() {
+        for (name, file) in [("opencldrivername", "amdocl64.dll"), ("OpenCLDriverNameWow", "amdocl32.dll")] {
+            let value = registry_value(name).unwrap();
+            assert_eq!(value.value_type, Some(TYPE_STRING), "{name}");
+            assert_eq!(text(&value.bytes), in_store(file), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_amd_does_not_give_has_no_value() {
+        assert!(registry_value("LevelZeroDriverPath").is_none());
     }
 
     fn opengl_answer(process_is_32_bit: bool) -> Vec<u8> {

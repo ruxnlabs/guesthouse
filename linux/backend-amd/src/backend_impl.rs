@@ -1,8 +1,24 @@
 use super::*;
 
+/// The steps in which AMD's OpenCL driver tries one place after another for its shared memory. Each
+/// range it asks for starts on one and is many times as long.
+const SHARED_MEMORY_STEP: u64 = 4 << 30;
+
+/// Whether AMD's OpenCL driver would ask for this range for shared virtual memory.
+fn shared_memory_range(base: u64, size: u64) -> bool {
+    base.is_multiple_of(SHARED_MEMORY_STEP) && size >= SHARED_MEMORY_STEP
+}
+
 impl Backend for AmdBackend {
     fn supports(card: &PciCard) -> bool {
         card.vendor == AMD_VENDOR
+    }
+
+    /// AMD's OpenCL driver sets a range aside for shared virtual memory on every adapter it finds, and
+    /// moves on through the address space until all of them take one. Refused each time, it came out
+    /// with no range and went on as if it had one: a program that used the memory crashed.
+    fn one_range_for_every_adapter(&self, base: u64, size: u64) -> bool {
+        shared_memory_range(base, size)
     }
 
     fn hold_freed_gpu_addresses(&self) -> Option<Duration> {
@@ -775,5 +791,18 @@ impl Backend for AmdBackend {
 
     fn poll_staging_copy(&mut self, _host: &mut dyn HostServices, _now: Instant) -> Option<Status> {
         Some(Status::UNSUCCESSFUL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_great_range_on_a_step_is_opencl_s_shared_memory() {
+        const ASKED_FOR: u64 = 256 << 30;
+        assert!(shared_memory_range(0x33_0000_0000, ASKED_FOR));
+        assert!(!shared_memory_range(0x33_0001_0000, ASKED_FOR));
+        assert!(!shared_memory_range(0x33_0000_0000, 64 << 20), "a resource, and not a runtime's range");
     }
 }

@@ -114,7 +114,8 @@ mod tests {
 
     const REPORT: &str = "-- opencl --\n  reached: nothing\n\nsummary, the furthest layer each API reached:\n\
         \x20 d3d 64-bit: furthest D3D12 device, feature level 12_0, on vendor 0x8086 (exit code 0 (0x00000000))\n\
-        \x20 opencl 64-bit: furthest kernel enqueued (TIMED OUT after 60 seconds, process killed)\n\
+        \x20 opencl 64-bit: furthest platform 0 device 0: kernel enqueued on a GPU of vendor 0x8086, platform \
+        \"P\" (TIMED OUT after 60 seconds, process killed)\n\
         \x20 levelzero 64-bit: furthest context (exit code 0 (0x00000000))\n\
         \x20 vulkan 64-bit: furthest nothing (exit code 0 (0x00000000))\n\
         \x20 opencl 32-bit: furthest nothing (exit code 0 (0x00000000))\n\napi-check done\n";

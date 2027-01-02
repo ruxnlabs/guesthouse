@@ -1,7 +1,7 @@
 //! Tests for guest-placed GPU address reservations.
 
 use super::*;
-use crate::{MemoryLimits, Session};
+use crate::{AddressUse, MemoryLimits, Session};
 use guesthouse_backend_standin::{SparseMemory, StandIn};
 use guesthouse_messages::wire::{set_u32, set_u64, u32_at, u64_at};
 use guesthouse_messages::{Command, HEADER_SIZE, Status};
@@ -146,4 +146,155 @@ fn size_overflow_is_refused_for_both_placed_and_unplaced() {
     let mut session = session();
     assert_eq!(reserve(&mut session, WANTED, 0, 0, u64::MAX), 0);
     assert_eq!(reserve(&mut session, 0, 0, 0, u64::MAX), 0);
+}
+
+fn give_back(session: &mut TestSession, address: u64, size: u64) {
+    let mut bytes = message(Command::FreeGpuAddresses, 0x30);
+    set_u64(&mut bytes, 0x20, address);
+    set_u64(&mut bytes, 0x28, size);
+    assert_eq!(u32_at(&send(session, &bytes), 0), Ok(SUCCESS));
+}
+
+/// A quarter of all addresses, of which a process may have just under three.
+const RUNTIME_RANGE: u64 = 0x40_0000_0000;
+const RUNTIME_BASE: u64 = 0x4_0000_0000;
+
+/// A session on a backend that lets a process have one range for every adapter.
+fn session_of_several_adapters() -> TestSession {
+    let mut session = session();
+    session.backend_mut().one_range_for_every_adapter = Some(0);
+    session
+}
+
+#[test]
+fn a_compute_runtime_gets_its_range_on_every_adapter_where_the_backend_allows_it() {
+    let mut session = session_of_several_adapters();
+    for adapter in 0..4 {
+        assert_eq!(reserve(&mut session, RUNTIME_BASE, 0, 0, RUNTIME_RANGE), RUNTIME_BASE, "{adapter}");
+    }
+    // It stays the process's until the last adapter has given it back.
+    for _ in 0..3 {
+        give_back(&mut session, RUNTIME_BASE, RUNTIME_RANGE);
+        assert_eq!(reserve(&mut session, RUNTIME_BASE + 0x1_0000, 0, 0, 0x1_0000), 0, "still held");
+    }
+    give_back(&mut session, RUNTIME_BASE, RUNTIME_RANGE);
+    assert_eq!(reserve(&mut session, RUNTIME_BASE + 0x1_0000, 0, 0, 0x1_0000), RUNTIME_BASE + 0x1_0000);
+}
+
+#[test]
+fn a_shared_range_keeps_its_zero_pages_until_the_last_adapters_work_ends() {
+    use guesthouse_messages::address::PROTECTION_ZERO;
+
+    let mut session = session_of_several_adapters();
+    session.backend_mut().run_work = true;
+    let (queue, fence) = create_queue(&mut session);
+    let size = 0x1_0000;
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, WANTED, 0, 0, size), WANTED);
+    }
+    let space = session.spaces[&PROCESS];
+    assert!(session.map_no_allocation(WANTED, size, PROTECTION_ZERO, space));
+    for value in 1..=2 {
+        submit(&mut session, queue, value);
+        give_back(&mut session, WANTED, size);
+    }
+    session.memory_mut().write_u64(fence, 1).unwrap();
+    session.run_deferred();
+    assert_eq!(session.deferred.len(), 1);
+    assert_eq!(session.backend().zero_pieces(space), [(WANTED, WANTED + size)]);
+    session.memory_mut().write_u64(fence, 2).unwrap();
+    session.run_deferred();
+    assert!(session.deferred.is_empty());
+    assert!(session.backend().zero_pieces(space).is_empty());
+}
+
+/// How AMD's OpenCL driver goes about it with two adapters: a range for the memory of each, on both.
+/// The second comes with the first as its window.
+#[test]
+fn a_range_for_each_adapter_s_memory_on_every_adapter_counts_once_and_keeps_to_the_share() {
+    let mut session = session_of_several_adapters();
+    let second = RUNTIME_BASE + RUNTIME_RANGE;
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, RUNTIME_BASE, 0, 0, RUNTIME_RANGE), RUNTIME_BASE);
+    }
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, second, RUNTIME_BASE, second, RUNTIME_RANGE), second);
+    }
+    let third = second + RUNTIME_RANGE;
+    // So with three adapters one has no shared memory: three ranges would pass the share.
+    assert_eq!(reserve(&mut session, third, 0, 0, RUNTIME_RANGE), 0, "past the share, as for anyone");
+    // With one adapter less the range still counts.
+    give_back(&mut session, second, RUNTIME_RANGE);
+    assert_eq!(reserve(&mut session, third, 0, 0, RUNTIME_RANGE), 0);
+    give_back(&mut session, second, RUNTIME_RANGE);
+    assert_eq!(reserve(&mut session, third, 0, 0, RUNTIME_RANGE), third);
+}
+
+#[test]
+fn only_the_very_same_range_is_had_again_and_only_when_no_other_place_would_do() {
+    let mut session = session_of_several_adapters();
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x2_0000), WANTED);
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), 0, "a part of it");
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x3_0000), 0, "more than it");
+    assert_eq!(reserve(&mut session, WANTED + 0x1_0000, 0, 0, 0x2_0000), 0, "beside it");
+    // As Direct3D's drivers ask, which go on without it.
+    assert_eq!(reserve(&mut session, WANTED, WANTED, WANTED + 0x10_0000, 0x2_0000), 0, "in its window");
+}
+
+#[test]
+fn the_same_range_again_is_refused_where_the_backend_does_not_allow_it() {
+    let mut session = session();
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), WANTED);
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), 0);
+}
+
+#[test]
+fn only_a_range_the_backend_knows_as_a_runtime_s_is_had_again() {
+    let mut session = session();
+    session.backend_mut().one_range_for_every_adapter = Some(RUNTIME_RANGE);
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, RUNTIME_BASE, 0, 0, RUNTIME_RANGE), RUNTIME_BASE);
+    }
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), WANTED);
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), 0, "a resource's range, asked for twice");
+}
+
+/// A runtime's range stands in the way of new addresses while its program runs. Once it has ended the
+/// host's own surfaces and other programs' memory can lie there, and not before.
+#[test]
+fn an_ended_runtime_s_range_has_room_for_others_once_no_new_addresses_are_left() {
+    let mut session = session_of_several_adapters();
+    session.backend_mut().run_work = true;
+    let (queue, fence) = create_queue(&mut session);
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, RUNTIME_BASE, 0, 0, 2 * RUNTIME_RANGE), RUNTIME_BASE);
+    }
+    let runtimes = RUNTIME_BASE..RUNTIME_BASE + 2 * RUNTIME_RANGE;
+    // New addresses go past it, up to the last there are, and then whatever it leaves free is used up.
+    let size = 1 << 30;
+    let over = session.take_addresses(RUNTIME_RANGE, AddressUse::Host);
+    assert_eq!(over, Ok(runtimes.end));
+    while let Ok(address) = session.take_addresses(size, AddressUse::Host) {
+        assert!(!runtimes.contains(&address), "{address:#x}");
+    }
+
+    for value in 1..=2 {
+        assert!(session.take_addresses(size, AddressUse::Host).is_err(), "{value}: it is still held");
+        submit(&mut session, queue, value);
+        give_back(&mut session, RUNTIME_BASE, 2 * RUNTIME_RANGE);
+        assert!(session.take_addresses(size, AddressUse::Host).is_err(), "{value}: its work still runs");
+        session.memory_mut().write_u64(fence, value).unwrap();
+        session.run_deferred();
+    }
+
+    // The guest has pages of its own there by now, outside any reservation.
+    let (_, page) = allocate(&mut session, 0x1_0000);
+    assert_eq!(map_at(&mut session, page, RUNTIME_BASE), (RUNTIME_BASE, SUCCESS));
+    let own = session.take_addresses(size, AddressUse::Host).unwrap();
+    assert!(runtimes.contains(&own) && own > RUNTIME_BASE, "{own:#x}");
+    assert_eq!(reserve(&mut session, own, 0, 0, 0x1_0000), 0, "the host's own now");
+    let (_, theirs) = allocate(&mut session, size);
+    let (address, status) = map_at(&mut session, theirs, 0);
+    assert_eq!(status, SUCCESS);
+    assert!(runtimes.contains(&address) && address >= own + size, "{address:#x}");
 }

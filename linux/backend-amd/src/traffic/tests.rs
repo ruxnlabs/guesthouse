@@ -679,7 +679,7 @@ fn a_registry_value_the_backend_gives_is_named_and_one_it_has_not_is_left_to_the
         [(Level::Debug, format!("amd registry name=\"<driver store path>\" type=- bytes={bytes}"))]
     );
 
-    let unknown = RegistryName::Value("opencldrivername".into());
+    let unknown = RegistryName::Value("levelzerodriverpath".into());
     let lines =
         lines::logged(|| assert_eq!(crate::registry_answer(&unknown, "card", TYPE_STRING, true), None));
     assert!(lines.is_empty(), "{lines:?}");

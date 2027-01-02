@@ -540,7 +540,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             }
         };
         let whole = align_up(given, ALLOCATION_ALIGN);
-        let address = match self.gpu_addresses.take(whole, ALLOCATION_ALIGN, AddressUse::FrameRing) {
+        let address = match self.take_addresses(whole, AddressUse::FrameRing) {
             Ok(address) => address,
             Err(error) => {
                 release(self);

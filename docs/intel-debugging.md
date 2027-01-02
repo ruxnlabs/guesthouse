@@ -40,7 +40,7 @@ You need one of those cards and Linux with the `xe` driver on it. It takes a Win
   result: exit code 0 (0x00000000)
 ```
 
-A line with `->` and no `<-` after it is the call that hung or crashed the process, and `result:` says whether it exited, crashed (an exit code like 0xC0000005) or timed out. The script's part ends with `api-check done` and a summary of the furthest layer each API reached. After it the app adds a line per API from the stage in `daemon.out`: "its work runs on the card", "withheld by stage=..." when the stage finishes its work without running it (its devices are still made, so that is as far as it can get), or "FAILED" when it reached nothing, which the stage doesn't explain. On the software desktop the Direct3D line also says that Direct3D 9 to 12 are refused.
+A line with `->` and no `<-` after it is the call that hung or crashed the process, and `result:` says whether it exited, crashed (an exit code like 0xC0000005) or timed out. The script's part ends with `api-check done` and a summary of the furthest layer each API reached, which for OpenCL is one for each device. After it the app adds a line per API from the stage in `daemon.out`: "its work runs on the card", "withheld by stage=..." when the stage finishes its work without running it (its devices are still made, so that is as far as it can get), or "FAILED" when it reached nothing, which the stage doesn't explain. On the software desktop the Direct3D line also says that Direct3D 9 to 12 are refused.
 
 You can shut the machine down afterwards. If you build from source, `guesthouse-task` and `intel-probe` are in `target/release`, and `cargo build --release -p guesthouse-app-core -p guesthouse-daemon --features guesthouse-daemon/intel` makes the daemon.
 

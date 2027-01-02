@@ -36,6 +36,10 @@ pub(crate) const PROCESS_FENCE_SHARE: usize = (FENCE_AREA / FENCE_PAGE / 2) as u
 
 /// The share of the guest's GPU addresses one process may reserve, in quarters: three, so a
 /// driver that reserves a great range still gets it, and the other processes always have a quarter.
+///
+/// AMD's OpenCL driver sets 256 GiB aside for the shared virtual memory of each device it finds. Two of
+/// those fit and a third doesn't, as three are just past the share. They would leave the others less
+/// than their quarter, and four are more than there is.
 const PROCESS_ADDRESS_QUARTERS: u64 = 3;
 
 /// The most the guest has had at once of what is limited here, to hold the limits against.
@@ -120,9 +124,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.gpu_addresses.guest_reach() / 4 * PROCESS_ADDRESS_QUARTERS
     }
 
-    /// Whether reserving `size` more bytes in a space would pass a process's share of addresses.
+    /// Whether reserving `size` more bytes in a space would pass a process's share of addresses. A range
+    /// it has for several adapters counts once.
     pub(crate) fn address_share_passed(&self, space: SpaceId, size: u64) -> bool {
-        let held = self.reserved_addresses.iter().filter(|range| range.space == space);
+        let held = self.reserved_addresses.iter().filter(|range| range.space == space && !range.again);
         let held = held.map(|range| range.size).fold(0, u64::saturating_add);
         held.saturating_add(size) > self.process_address_share()
     }

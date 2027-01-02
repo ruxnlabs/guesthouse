@@ -14,7 +14,7 @@
 //! and FSR 4 is then not offered.
 
 use super::adapter_header::{self, HEADER_SIZE};
-use super::adapter_info::{BLOCK_SIZE, QUERY_TYPE, build};
+use super::adapter_info::{BLOCK_SIZE, QUERY_TYPE, build_for};
 use super::adapter_records::{ADAPTER_RECORD_SIZE, DIRECTORY_SIZE, adapter_record, directory};
 use super::bytes::first_dwords;
 use crate::info::DeviceInfo;
@@ -30,10 +30,11 @@ pub fn answer(query: &VendorQuery<'_>, info: &DeviceInfo, out: &mut Vec<u8>) -> 
         out.resize(out.len() + query.size, 0);
         return Some(Status::BUFFER_TOO_SMALL);
     }
+    let block = || build_for(info, query.process_is_32_bit);
     let answer = match query.size {
         size if size == HEADER_SIZE => adapter_header::build(info, size),
-        size if size == HEADER_SIZE + BLOCK_SIZE => [adapter_header::build(info, size), build(info)].concat(),
-        BLOCK_SIZE => build(info),
+        size if size == HEADER_SIZE + BLOCK_SIZE => [adapter_header::build(info, size), block()].concat(),
+        BLOCK_SIZE => block(),
         size if size == HEADER_SIZE + ADAPTER_RECORD_SIZE => {
             [adapter_header::build(info, size), adapter_record(&info.details)].concat()
         }
@@ -84,7 +85,18 @@ mod tests {
         let both_size = HEADER_SIZE + BLOCK_SIZE;
         assert_eq!(answer(&query(QUERY_TYPE, both_size), &info, &mut out), Some(Status::SUCCESS));
         assert_eq!(out[..HEADER_SIZE], adapter_header::build(&info, both_size)[..]);
-        assert_eq!(out[HEADER_SIZE..], build(&info)[..]);
+        assert_eq!(out[HEADER_SIZE..], build_for(&info, false)[..]);
+    }
+
+    #[test]
+    fn a_32_bit_program_gets_its_own_block_with_the_header_or_without() {
+        let info = small_card();
+        for (size, header) in [(BLOCK_SIZE, 0), (HEADER_SIZE + BLOCK_SIZE, HEADER_SIZE)] {
+            let mut out = Vec::new();
+            let asked = VendorQuery { process_is_32_bit: true, ..query(QUERY_TYPE, size) };
+            assert_eq!(answer(&asked, &info, &mut out), Some(Status::SUCCESS));
+            assert_eq!(out[header..], build_for(&info, true)[..]);
+        }
     }
 
     /// How FidelityFX asks: 0x260 bytes first, then on `STATUS_BUFFER_TOO_SMALL` the header and the

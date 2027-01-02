@@ -305,6 +305,15 @@ pub trait Backend: Sized {
         &[]
     }
 
+    /// Whether a process may set the `size` GPU addresses from `base` aside more than once. Windows shows
+    /// the card as several adapters, and a compute runtime that uses them all names one range and asks
+    /// for it on each, as on a PC each has addresses of its own. Here they all have the process's. The
+    /// host can't tell for which adapter a range is, so a backend says it only of ranges such a runtime
+    /// asks for. `false`, the default, refuses it from the second on.
+    fn one_range_for_every_adapter(&self, _base: u64, _size: u64) -> bool {
+        false
+    }
+
     /// How long a range of GPU addresses the host chose rests, once its mapping is gone, before it
     /// is handed out again. `None`, the default, hands it out again at once. An experiment's switch:
     /// a vendor's firmware may hold on to an address after the memory there went.
