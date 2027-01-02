@@ -93,8 +93,8 @@ pub struct StandIn {
     pub mapped_cached: Vec<(u64, bool)>,
     /// How many maps to come are refused.
     pub refused_maps: u32,
-    /// Whether a process may set the same addresses aside for each adapter it sees, as on AMD.
-    pub one_range_for_every_adapter: bool,
+    /// The smallest range a process may set aside again for each adapter it sees, if any, as on AMD.
+    pub one_range_for_every_adapter: Option<u64>,
     /// Set to say that any two different driver protection values need different mappings.
     pub protections_differ: bool,
     /// Whether ranges can be put in the zero state, as AMD's can. On by default.
@@ -267,7 +267,7 @@ impl StandIn {
             mapped_protections: Vec::new(),
             mapped_cached: Vec::new(),
             refused_maps: 0,
-            one_range_for_every_adapter: false,
+            one_range_for_every_adapter: None,
             protections_differ: false,
             zero_pages: true,
             preserved: Vec::new(),
@@ -446,8 +446,8 @@ impl Backend for StandIn {
         card.vendor == STAND_IN_VENDOR
     }
 
-    fn one_range_for_every_adapter(&self) -> bool {
-        self.one_range_for_every_adapter
+    fn one_range_for_every_adapter(&self, _base: u64, size: u64) -> bool {
+        self.one_range_for_every_adapter.is_some_and(|smallest| size >= smallest)
     }
 
     fn survey(setup: &Setup) -> Result<DriverSurvey, Refusal> {

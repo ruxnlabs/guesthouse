@@ -162,7 +162,7 @@ const RUNTIME_BASE: u64 = 0x4_0000_0000;
 /// A session on a backend that lets a process have one range for every adapter.
 fn session_of_several_adapters() -> TestSession {
     let mut session = session();
-    session.backend_mut().one_range_for_every_adapter = true;
+    session.backend_mut().one_range_for_every_adapter = Some(0);
     session
 }
 
@@ -245,4 +245,15 @@ fn the_same_range_again_is_refused_where_the_backend_does_not_allow_it() {
     let mut session = session();
     assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), WANTED);
     assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), 0);
+}
+
+#[test]
+fn only_a_range_the_backend_knows_as_a_runtime_s_is_had_again() {
+    let mut session = session();
+    session.backend_mut().one_range_for_every_adapter = Some(RUNTIME_RANGE);
+    for _ in 0..2 {
+        assert_eq!(reserve(&mut session, RUNTIME_BASE, 0, 0, RUNTIME_RANGE), RUNTIME_BASE);
+    }
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), WANTED);
+    assert_eq!(reserve(&mut session, WANTED, 0, 0, 0x1_0000), 0, "a resource's range, asked for twice");
 }

@@ -93,15 +93,22 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         None
     }
 
-    /// Whether the guest asks for a range it chose and already holds in `space`, for another of the
-    /// adapters it sees: see [`Backend::one_range_for_every_adapter`]. Only a compute runtime will have
-    /// that place and no other: it gives no window, or one the range isn't in. Direct3D's drivers give
-    /// the window the range lies in as well, and go on without it when they are refused.
+    /// Whether the guest asks for a range it chose and already holds in `space`, and is taken to ask for
+    /// another of the adapters it sees: see [`Backend::one_range_for_every_adapter`]. Which adapter it is
+    /// can't be told, as the message names the host's, and the host has one. So it goes by how a compute
+    /// runtime asks, which will have that place and no other: it gives no window, or one the range isn't
+    /// in. Direct3D's drivers give the window the range lies in as well, and go on without it when they
+    /// are refused.
+    ///
+    /// A program that asks twice for one adapter in that way gets the range twice too, and what it maps
+    /// there second takes the place of the first. That stays within the process, whose addresses they
+    /// are. Two runtimes in one process aren't known to do it: what they share with the processor has the
+    /// same address there, and the process has that only once.
     fn reserved_for_another_adapter(&self, request: &ReserveRequest, space: SpaceId) -> bool {
         let size = request.size.checked_next_multiple_of(PAGE_SIZE);
         let no_window = (request.lowest, request.limit) == (0, 0);
-        self.backend.one_range_for_every_adapter()
-            && request.base != 0
+        request.base != 0
+            && self.backend.one_range_for_every_adapter(request.base, request.size)
             && (no_window || !window_of(request).holds(request.base, request.size))
             && self.reserved_addresses.iter().any(|range| {
                 let same = range.address == request.base && Some(range.size) == size;
