@@ -243,8 +243,14 @@ const ARRAYS_IN_BLOCK: usize = 2;
 /// From GFX10 a workgroup processor is two compute units, and the block counts processors.
 const FIRST_GFX_WITH_WGPS: u32 = 10;
 
-/// The whole block for this card.
+/// The whole block for this card, as a 64-bit program gets it.
 pub fn build(info: &DeviceInfo) -> Vec<u8> {
+    build_for(info, false)
+}
+
+/// The whole block for this card. A 32-bit program is told of other addresses: see
+/// [`fill_virtual_memory`].
+pub fn build_for(info: &DeviceInfo, process_is_32_bit: bool) -> Vec<u8> {
     let mut block = vec![0u8; BLOCK_SIZE];
     put_dword(&mut block, MAJOR_VERSION, BLOCK_VERSION.0);
     put_dword(&mut block, MINOR_VERSION, BLOCK_VERSION.1);
@@ -256,7 +262,7 @@ pub fn build(info: &DeviceInfo) -> Vec<u8> {
     fill_first_gpu(&mut block, info, super::adapter_header::shown_device(info.device_id));
     fill_graphics(&mut block, &info.details);
     fill_nodes(&mut block, info);
-    fill_virtual_memory(&mut block);
+    fill_virtual_memory(&mut block, process_is_32_bit);
     put_dword(&mut block, SOFTWARE_FEATURES, FEATURES);
     put_dword(&mut block, CHECKSUM_VERSION, SUBMISSION_CHECKSUM_VERSION);
     if crate::task_shaders::offered(info) {
@@ -281,13 +287,20 @@ fn fill_nodes(block: &mut [u8], info: &DeviceInfo) {
     }
 }
 
-/// The range the guest's driver places its own addresses in, which is the upper of the ranges every
-/// space covers. The lower one is below 4 GiB and too small for it.
-fn fill_virtual_memory(block: &mut [u8]) {
-    let range = GPU_RANGES[GPU_RANGES.len() - 1];
+/// The addresses the guest's driver places its own things in. A 64-bit program's is told of the upper
+/// of the ranges every space covers, as the lower one is below 4 GiB and too small for it.
+///
+/// A 32-bit program's is told of both. Its OpenCL driver keeps to addresses of 32 bits, as the
+/// pointers in its kernels have no more. Told of nothing below 4 GiB, it placed its things past that
+/// and cut their addresses short, so the card looked for a kernel's code where nothing was mapped.
+/// The gap between the two ranges isn't told: what is asked for there is refused, as an address
+/// already in use is, or placed past it.
+fn fill_virtual_memory(block: &mut [u8], process_is_32_bit: bool) {
+    let [lower, upper] = GPU_RANGES;
+    let first = if process_is_32_bit { lower.start } else { upper.start };
     put_dword(block, VM_INFO_VALID, 1);
-    put_qword(block, VM_FIRST_ADDRESS, range.start);
-    put_qword(block, VM_LAST_ADDRESS, range.end - 1);
+    put_qword(block, VM_FIRST_ADDRESS, first);
+    put_qword(block, VM_LAST_ADDRESS, upper.end - 1);
     put_dword(block, VM_PDE_SIZE, PAGE_TABLE_ENTRY_BYTES);
     put_dword(block, VM_PTE_SIZE, PAGE_TABLE_ENTRY_BYTES);
     put_dword(block, VM_SPACE_PER_PDE, SPACE_PER_PDE);
@@ -638,6 +651,19 @@ pub(crate) mod tests {
             .map(|at| dword_at(&block, at))
             .collect();
         assert_eq!(geometry, [8, 8, 0x20_0000, 0x1_0000]);
+    }
+
+    /// The rest is the card's, whoever asks. Only the checksum follows the address.
+    #[test]
+    fn a_32_bit_program_is_told_of_the_addresses_below_4_gib_as_well_and_of_nothing_else() {
+        let (wide, narrow) = (build(&small_card()), build_for(&small_card(), true));
+        assert_eq!(qword_at(&narrow, VM_FIRST_ADDRESS), 0x400_0000);
+        assert_eq!(qword_at(&narrow, VM_LAST_ADDRESS), 0xFF_FFFF_FFFF);
+        let differs: Vec<usize> =
+            (0..BLOCK_SIZE).step_by(4).filter(|&at| wide[at..at + 4] != narrow[at..at + 4]).collect();
+        assert_eq!(differs, [VM_FIRST_ADDRESS, VM_FIRST_ADDRESS + 4, CHECKSUM]);
+        let sum = dword_at(&narrow, CHECKSUM);
+        assert_eq!(index_xor_sum(&narrow, BLOCK_SIZE / 4, CHECKSUM), sum);
     }
 
     #[test]
