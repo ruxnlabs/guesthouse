@@ -512,7 +512,12 @@ pub fn finalize_linux_result(input: ReportInput<'_>, next_id: &mut impl FnMut() 
         .values()
         .filter(|feed| feed.total_presents > 0)
         .max_by_key(|feed| {
-            (feed.total_presents, feed.last_present_ns.unwrap_or(0), std::cmp::Reverse(feed.pid))
+            (
+                !feed.entries.is_empty(),
+                feed.total_presents,
+                feed.last_present_ns.unwrap_or(0),
+                std::cmp::Reverse(feed.pid),
+            )
         })
         .map(|feed| feed.pid);
     let primary_pid = leading_presenter_pid.or(input.main_pid);

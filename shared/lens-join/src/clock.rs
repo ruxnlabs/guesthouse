@@ -227,6 +227,18 @@ impl ClockModel {
         self.qpc_plus_ns_to_mach_ns(qpc, 0).filter(|m| !m.uncertain).map(|m| m.mach_ns)
     }
 
+    /// Scales a guest QPC nanosecond duration onto the host `mach_ns` clock rate (exact identity
+    /// unless `Exact` alignment applied linear NTP/chrony slew correction).
+    pub fn scale_dur_ns(&self, dur_ns: u64) -> Option<u64> {
+        match &self.qpc_map {
+            QpcMap::Exact { rate_num, rate_den, .. } if rate_num != rate_den => {
+                let scaled = i128::from(dur_ns).checked_mul(*rate_num)? / *rate_den;
+                u64::try_from(scaled).ok()
+            }
+            _ => Some(dur_ns),
+        }
+    }
+
     /// Converts a Mac `mach_ns` timestamp to host Unix wall nanoseconds via the nearest clock line.
     pub fn mach_to_wall_ns(&self, mach_ns: u64) -> Option<u64> {
         let line = nearest_by_mach(&self.clock_lines, mach_ns)?;

@@ -216,13 +216,16 @@ pub fn decode_frame_times_detailed(events: &[Value], clock: &ClockModel) -> Deco
             if dur_ns == 0 {
                 continue;
             }
+            let expected_mach_dur = clock.scale_dur_ns(dur_ns);
             match (start, end) {
                 (Some(s), Some(e))
                     if !s.uncertain
                         && !e.uncertain
                         && s.segment == e.segment
                         && e.mach_ns >= s.mach_ns
-                        && e.mach_ns.saturating_sub(s.mach_ns).abs_diff(dur_ns) <= 1_000 =>
+                        && expected_mach_dur.is_some_and(|exp| {
+                            e.mach_ns.saturating_sub(s.mach_ns).abs_diff(exp) <= 1_000
+                        }) =>
                 {
                     if let Some((win_start, win_end)) = cmd_window {
                         // A frame counts only if it genuinely overlaps the command AND both ends

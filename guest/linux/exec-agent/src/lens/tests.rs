@@ -1,8 +1,8 @@
 use crate::lens::clock::{CLOCK_HZ, ClockBracket, Sample, best_of_eight, qpc_to_unix_ns};
 use crate::lens::feed::{
     FEED_CLOCK_HZ, FEED_ENTRY_SIZE, FEED_HEADER_SIZE, FEED_MAGIC, FEED_RING_LEN, FEED_TOTAL_SIZE,
-    FEED_VERSION, FeedCollector, FeedEntry, MAX_ENTRIES_PER_PID, parse_entry, parse_feed_filename,
-    parse_header, validate_header,
+    FEED_VERSION, FeedCollector, FeedEntry, MAX_ENTRIES_PER_PID, MAX_TOTAL_ENTRIES, parse_entry,
+    parse_feed_filename, parse_header, validate_header,
 };
 use crate::lens::report::{
     HangSample, LINUX_CPU_NOTE, LINUX_HANG_NOTE, ProcSample, ReportInput, STATUS_KIND, command_basename,
@@ -465,6 +465,79 @@ fn timeout_with_present_just_after_qpc_end_is_not_classified_as_hang() {
     let digest = result.lens_digest.expect("digest");
     assert_eq!(digest.signal, LensSignal::Quiet);
     assert!(!result.lens_events.iter().any(|e| e["kind"] == "hang.stacks"));
+}
+
+#[test]
+fn cross_pid_eviction_prefers_retained_presenter_for_digest() {
+    let mut feed = FeedCollector::default();
+    let mut push_presents = |pid: u32, count: u64, start_ns_base: u64| {
+        let mut buf = make_feed_buf(pid, 0);
+        let mut written = 0u64;
+        while written < count {
+            let chunk = (count - written).min(2000);
+            for _ in 0..chunk {
+                let n = written;
+                let slot = (n % FEED_RING_LEN as u64) as usize;
+                let start = start_ns_base + n * 16_000_000;
+                write_entry(&mut buf, slot, &make_entry(n + 1, start, start + 1_000_000, n + 1));
+                written += 1;
+            }
+            set_write_count(&mut buf, written);
+            assert!(feed.drain_buffer(pid, &buf));
+        }
+    };
+
+    // PID 10 exits early after 100,000 presents; PID 20 and PID 30 then emit 90,000 each
+    // (2 * 65,536 = MAX_TOTAL_ENTRIES = 131,072), evicting all of PID 10's older entries.
+    push_presents(10, 100_000, 1_000_000_000);
+    push_presents(20, 90_000, 2_000_000_000_000);
+    push_presents(30, 90_000, 4_000_000_000_000);
+
+    assert_eq!(feed.total_retained, MAX_TOTAL_ENTRIES);
+    assert!(feed.pids[&10].entries.is_empty());
+    assert_eq!(feed.pids[&20].entries.len(), MAX_ENTRIES_PER_PID);
+    assert_eq!(feed.pids[&30].entries.len(), MAX_ENTRIES_PER_PID);
+
+    let sync = ClockSync {
+        guest_start_ns: 100_000_000_000,
+        guest_end_ns: 6_000_000_000_000,
+        qpc_freq: CLOCK_HZ,
+        qpc_start: 1_000_000_000,
+        qpc_end: 5_500_000_000_000,
+        ..ClockSync::default()
+    };
+    let mut seq = 0u64;
+    let mut next_id = || {
+        seq += 1;
+        format!("g10-{seq}")
+    };
+    let result = finalize_linux_result(
+        ReportInput {
+            run_id: "r-cross-pid-evict",
+            depth: LensDepth::Light,
+            slow_frame_ms: 33.3,
+            clock_sync: sync,
+            feed: &feed,
+            observed_pids: &[10, 20, 30],
+            proc_names: &BTreeMap::new(),
+            main_pid: Some(10),
+            main_proc: Some("launcher"),
+            exit_code: Some(0),
+            signal: None,
+            error: None,
+            hang_sample: None,
+            extra_notes: &[],
+            capture_failed: false,
+            env_conflict: false,
+        },
+        &mut next_id,
+    );
+    let digest = result.lens_digest.expect("digest");
+    let frames =
+        digest.frames.expect("digest.frames must come from a retained presenter, not evicted PID 10");
+    assert_eq!(frames.count, (MAX_ENTRIES_PER_PID - 1) as u64);
+    let status = result.lens_events.iter().find(|e| e["kind"] == STATUS_KIND).expect("lens.status");
+    assert_eq!(status["data"]["primary_pid"], 30);
 }
 
 #[test]
