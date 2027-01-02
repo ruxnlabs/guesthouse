@@ -654,6 +654,41 @@ if ($Probe) {
     exit 0
 }
 
+# Each probe's furthest layer, for the summary at the end. Direct3D tries every adapter, so for it
+# only a layer reached on a card counts, and not one on Microsoft's software adapter. OpenCL tries
+# every device, so each has its own there, by its place in the report: Windows shows one card as
+# several devices, and their names are the same.
+$reachedMark = 'reached: '
+$onCard = ' on vendor 0x(?!1414$)[0-9A-F]+$'
+function Get-Furthest([string]$probe, [string[]]$lines) {
+    $reached = @($lines | Where-Object { $_.StartsWith($reachedMark) } | ForEach-Object { $_.Substring($reachedMark.Length) })
+    if ($probe -eq 'd3d') {
+        $reached = @($reached | Where-Object { $_ -match $onCard })
+        if ($reached.Count -eq 0) { return 'no device on a card' }
+        $twelve = @($reached | Where-Object { $_.StartsWith('D3D12') })
+        $eleven = @($reached | Where-Object { $_.StartsWith('D3D11') })
+        return (@(($twelve | Select-Object -Last 1), ($eleven | Select-Object -Last 1)) | Where-Object { $_ }) -join '; '
+    }
+    if ($reached.Count -eq 0) { return 'nothing' }
+    if ($probe -eq 'opencl') {
+        $devices = [ordered]@{}
+        $platform = $device = ''
+        foreach ($line in $lines) {
+            if ($line -match '^platform \d+$') {
+                $platform = $line
+                $device = ''
+            } elseif ($line -match '^   (device \d+)$') {
+                $device = "$platform $($Matches[1])"
+                $devices[$device] = 'nothing'
+            } elseif ($device -and $line.StartsWith($reachedMark)) {
+                $devices[$device] = $line.Substring($reachedMark.Length)
+            }
+        }
+        if ($devices.Count -gt 0) { return ($devices.Keys | ForEach-Object { "${_}: $($devices[$_])" }) -join '; ' }
+    }
+    return $reached[-1]
+}
+
 # ---- Dry run: compile everything, check the struct sizes against the headers, call no API.
 if ($SelfCheck) {
     $bad = 0
@@ -668,6 +703,28 @@ if ($SelfCheck) {
             $bad++
         }
     }
+    # The summary of an OpenCL probe, by what it wrote of devices that all have the same name.
+    $named = ' on a GPU of vendor 0x1002, platform "P"'
+    $wrong = "result WRONG from item 0$named"
+    $right = "result right, all 64 values$named"
+    $first = @('reached: platform', 'platform 0', '   device 0', "reached: device$named")
+    $second = @('   device 1', "reached: device$named")
+    $summaries = @(
+        @(@(), 'nothing'),
+        @(@('reached: platform', 'platform 0'), 'platform'),
+        @(($first + "reached: $wrong" + $second + "reached: $right"), "platform 0 device 0: $wrong; platform 0 device 1: $right"),
+        @(($first + "reached: $right" + $second + "reached: context$named"), "platform 0 device 0: $right; platform 0 device 1: context$named"),
+        @(($first + "reached: $right" + '   device 1'), "platform 0 device 0: $right; platform 0 device 1: nothing"),
+        @(($first + "reached: $right" + 'platform 1' + '   device 0' + "reached: $wrong"), "platform 0 device 0: $right; platform 1 device 0: $wrong")
+    )
+    foreach ($case in $summaries) {
+        $said = Get-Furthest 'opencl' $case[0]
+        if ($said -cne $case[1]) {
+            "summary WRONG: '$said' and not '$($case[1])'"
+            $bad++
+        }
+    }
+    "opencl's summary checked: $($summaries.Count) reports"
     "self-check: $(if ($bad) { "$bad problem(s)" } else { 'all fine' }), $([IntPtr]::Size * 8)-bit"
     exit $bad
 }
@@ -696,29 +753,7 @@ foreach ($folder in 'System32', 'SysWOW64') {
     }
 }
 
-# Each probe's furthest layer, for the summary at the end. Direct3D tries every adapter, so for it
-# only a layer reached on a card counts, and not one on Microsoft's software adapter. OpenCL tries
-# every device, so each has its own there.
 $summary = New-Object System.Collections.Generic.List[string]
-$reachedMark = 'reached: '
-$onCard = ' on vendor 0x(?!1414$)[0-9A-F]+$'
-function Get-Furthest([string]$probe, [string[]]$lines) {
-    $reached = @($lines | Where-Object { $_.StartsWith($reachedMark) } | ForEach-Object { $_.Substring($reachedMark.Length) })
-    if ($probe -eq 'd3d') {
-        $reached = @($reached | Where-Object { $_ -match $onCard })
-        if ($reached.Count -eq 0) { return 'no device on a card' }
-        $twelve = @($reached | Where-Object { $_.StartsWith('D3D12') })
-        $eleven = @($reached | Where-Object { $_.StartsWith('D3D11') })
-        return (@(($twelve | Select-Object -Last 1), ($eleven | Select-Object -Last 1)) | Where-Object { $_ }) -join '; '
-    }
-    if ($reached.Count -eq 0) { return 'nothing' }
-    if ($probe -eq 'opencl') {
-        $devices = @($reached | Where-Object { $_ -match ' on ' } | Group-Object { ($_ -split ' on ', 2)[1] })
-        if ($devices.Count -gt 0) { return ($devices | ForEach-Object { $_.Group[-1] }) -join '; ' }
-    }
-    return $reached[-1]
-}
-
 function Invoke-Probe([string]$probe, [int]$bits) {
     Add-Report ''
     Add-Report "-- $probe, $bits-bit PowerShell --"
