@@ -221,6 +221,7 @@ fn a_range_for_each_adapter_s_memory_on_every_adapter_counts_once_and_keeps_to_t
         assert_eq!(reserve(&mut session, second, RUNTIME_BASE, second, RUNTIME_RANGE), second);
     }
     let third = second + RUNTIME_RANGE;
+    // So with three adapters one has no shared memory: three ranges would pass the share.
     assert_eq!(reserve(&mut session, third, 0, 0, RUNTIME_RANGE), 0, "past the share, as for anyone");
     // With one adapter less the range still counts.
     give_back(&mut session, second, RUNTIME_RANGE);
